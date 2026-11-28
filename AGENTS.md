@@ -119,16 +119,17 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 
 | 能力 | 方案 | 说明 |
 |---|---|---|
-| 跨会话 memory | **复用扩展 `@amaster.ai/pi-memory@^0.1.42`（已集成）** | Mode 2 宿主控制，每 chatKey 私有 MemoryStore（`stateDir/memories/<sanitizeId(chatKey)>/`，单聊才有，群聊无）；`memory_*` 工具 + `appendSystemPrompt` 快照注入；快照只在 `store.loadFromDisk()` 重建——写类工具成功后宿主刷新（`src/memory.ts` 包装层）；后台 extraction 默认关（`MINIPIBOT_MEMORY_EXTRACTION=1`），开启时每 5 turn 经 `turn_end` 驱动、用主模型 |
+| 跨会话 memory | **复用扩展 `@amaster.ai/pi-memory@^0.1.42`（已集成，e2e 验证）** | Mode 2 宿主控制，每 chatKey 私有 MemoryStore（`stateDir/memories/<sanitizeId(chatKey)>/`，单聊才有，群聊无）；`memory_*` 工具 + `appendSystemPrompt` 快照注入；快照只在 `store.loadFromDisk()` 重建——写类工具成功后宿主刷新（`src/memory.ts` 包装层）；后台 extraction 默认关（`MINIPIBOT_MEMORY_EXTRACTION=1`），开启时每 5 turn 经 `turn_end` 驱动、用主模型。**为什么不换 pi-memory@0.4.2（jayzeng）**：它是 extension 单例设计（模块级全局 MEMORY_DIR，无 per-scope 概念），多用户并发聊天会互串；qmd 语义搜索依赖外部二进制，与 2GB 内存预算冲突；其 systemPrompt 注入走 extension hook，与最小装配（noExtensions）冲突 |
 | 压缩 compaction | **SDK 内建（已启用兜底）** | `SettingsManager.inMemory({compaction:{enabled:true}})`；短会话主要靠 dispose，compaction 仅兜底 |
 | Session 管理 | **SDK 内建 + 宿主路由（已实现）** | 聊天 = `SessionManager.continueRecent` 持久 JSONL（`stateDir/sessions/<净化 chatKey>/`）+ TTL dispose 释放资源、重开恢复上下文；定时任务 = `SessionManager.inMemory()` 即用即弃；重开时超 `MINIPIBOT_SESSION_MAX_BYTES` 轮转 `chat.old`（非实时硬限） |
-| 权限 | **自研白名单（已实现）** | **SDK 无内建 per-call 审批**（headless 无审批 UI）；内建工具全关（`noTools:"builtin"`）；bash：管理员单聊 + 运营者配置的定时任务注入 `run_whitelisted_command`（模式白名单 + 直接 argv 无 shell（元字符拒绝）+ 超时 + 截断，`src/tools/bash.ts`）；群聊无 bash。未来可选：`permission-gate.ts` / pi-automode（规划项，暂未引入） |
+| 权限 | **自研白名单（已实现，e2e 验证；pi-permission-system 评估后未引入）** | **SDK 无内建 per-call 审批**（headless 无审批 UI）。pi-permission-system@0.8.0 评估结论：其 `ask` 政策在无 UI 时降级为 block（headless 下等于全拒，Bot 场景不可用）；`allow/deny` 政策能用但与自研白名单等价且更重（660KB、含 TUI dialog/设置面板）。自研：内建工具全关（`noTools:"builtin"`）；bash：管理员单聊 + 运营者定时任务注入 `run_whitelisted_command`（模式白名单 + 直接 argv 无 shell（元字符拒绝）+ 超时 + 截断，`src/tools/bash.ts`）；群聊无 bash。重新评估触发条件：若未来引入交互式审批场景（如管理员 IM 内确认高危命令） |
 | 定时调度 | **自研 `src/scheduler.ts`（已实现）** | pi-schedule/pi-cron 均假设"单一活跃会话"，与 per-chat 会话模型不匹配；自研零依赖 interval 调度，`jobs.json` 配置（迁移期兼容读旧 jobs.yaml），per-job 防重入 + 错误隔离 |
 | 企微通道 | **官方 `@wecom/aibot-node-sdk@^1.0.7`（已集成）** | AI Bot WebSocket 长连接，纯出站（NAT 友好）；SDK 承担认证/心跳/退避重连；上层 `WeComBotClient`（`src/channel/wecom.ts`）做 msgid 去重、Markdown 分帧（≤20480B）、瞬断交 SDK 重连、终态（重连/认证耗尽或被踢下线）退出交 systemd。弃用早期自研 KF sync_msg 轮询方案 |
 
 ## 验证状态（重要：勿把估算当实测）
 
 - **已验证（macOS，Node v26.13.1）**：`npm run build` 类型检查通过；`npm test` 全绿（数量不写入文档，避免过时）；离线冒烟（`MINIPIBOT_WECOM_ENABLED=0` + 临时 stateDir 子进程）确认文件日志落盘、memory 惰性初始化（无用例前不建 memories 目录）、SIGTERM 优雅退出（exit 0）。
+- **集成 e2e（`test/e2e.test.ts`，真实 SDK 装配、无网络）**：单聊注入 `memory_*` + `run_whitelisted_command` 且内建工具不暴露；群聊无任何工具；系统提示含记忆快照（写后刷新），无 memory 时不注入；白名单 bash 在真会话工具上放行/拒绝。集成判断方法：新增集成能力时必须在 e2e 加装配级断言（工具可见性 + system prompt 内容），库接缝单测不算数。
 - **未连接真实企业微信**：通道与 SDK 交互经 fake transport 做单元测试，真实智能机器人凭据/联通性未验证。
 - **未在树莓派上运行**：上文资源预算表与 systemd 护栏数值，除 macOS 的 SDK import RSS（92.5MB 实测）外均为估算/建议值；对外表述不得写成 Pi 实测。
 - 上机待办三点实测：import 后 RSS、10 轮会话后 RSS、峰值 RSS（systemd MemoryCurrent + process.memoryUsage() 打点）。
