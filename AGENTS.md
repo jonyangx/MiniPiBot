@@ -151,6 +151,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
 - 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
+- 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId> [--base-url URL] [--api-key KEY]` / `--copy-global [--overwrite]` 从全局 pi `models.json` 复制 / `--remove <provider>`）；`--set` 同步写 `<stateDir>/env`（600 权限），loadConfig 按“真实环境变量 > state/env 文件 > 默认值”解析，改后重启生效
 - 配置默认值统一在 `src/config.ts`，env 一览：
 
 | env 变量 | 默认 | 说明 |
@@ -160,8 +161,8 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据 |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
 | `MINIPIBOT_MODELS_JSON` | `<stateDir>/models.json` | pi 原生外部模型配置；存在才加载，启动时读一次 |
-| `MINIPIBOT_MODEL_PROVIDER` | `anthropic` | 默认 provider |
-| `MINIPIBOT_MODEL_ID` | `claude-haiku-4-5` | 默认模型 id |
+| `MINIPIBOT_MODEL_PROVIDER` | `anthropic` | 默认 provider（可由 `setup --set` 持久化到 `<stateDir>/env`） |
+| `MINIPIBOT_MODEL_ID` | `claude-haiku-4-5` | 默认模型 id（可由 `setup --set` 持久化到 `<stateDir>/env`） |
 | `<PROVIDER>_API_KEY` | 空 | 运行时凭据（如 `ANTHROPIC_API_KEY`）；或 `.pi/auth.json` |
 | `MINIPIBOT_SESSION_IDLE_TTL_MS` | `900000` | 聊天会话闲置 TTL（15min）；dispose 只释放内存，上下文持久化可恢复 |
 | `MINIPIBOT_TURN_TIMEOUT_MS` | `120000` | 单轮对话超时 |
@@ -173,4 +174,4 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error（大小/数量固定不可配） |
 
 - 部署单元：`deploy/minipibot.service`（Type=simple 起步，实现 sd_notify 心跳后升级 Type=notify）。
-- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.json 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）、`src/cli.ts` + `bin/minipibot.js`（CLI：start/stop/restart/status/chat/doctor，npm link 全局安装）、`src/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/doctor.ts`（doctor 体检项与 --fix）。
+- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.json 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）、`src/cli.ts` + `bin/minipibot.js`（CLI：start/stop/restart/status/chat/setup/doctor，npm link 全局安装）、`src/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/setup.ts`（模型配置：models.json 设置/复制/校验 + env 持久化）、`src/doctor.ts`（doctor 体检项与 --fix）。

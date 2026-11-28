@@ -36,46 +36,81 @@ function env(name: string, fallback = ""): string {
 	return v === undefined || v === "" ? fallback : v;
 }
 
+/**
+ * 读取 <stateDir>/env（KEY=VALUE 行，systemd EnvironmentFile 同格式）。
+ * 仅作 process.env 的补充：真实环境变量优先，文件值兜底 —— setup 命令持久化的默认模型由此生效。
+ */
+function readStateEnvFile(stateDir: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	try {
+		const p = path.join(stateDir, "env");
+		if (!fs.existsSync(p)) return out;
+		for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed || trimmed.startsWith("#")) continue;
+			const eq = trimmed.indexOf("=");
+			if (eq <= 0) continue;
+			out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+		}
+	} catch {
+		/* 读取失败按空处理 */
+	}
+	return out;
+}
+
+/** env 查找：真实环境变量优先，其次 <stateDir>/env，最后 fallback。 */
+function makeEnvLookup(stateDir: string) {
+	const fileEnv = readStateEnvFile(stateDir);
+	return (name: string, fallback = ""): string => {
+		const v = process.env[name];
+		if (v !== undefined && v !== "") return v;
+		const fv = fileEnv[name];
+		if (fv !== undefined && fv !== "") return fv;
+		return fallback;
+	};
+}
+
 /** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。 */
 export function sanitizeId(raw: string): string {
 	const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
 	return `${prefix}-${createHash("sha256").update(raw).digest("hex")}`;
 }
 
-function positiveInt(name: string, fallback: number): number {
-	const value = Number(env(name, String(fallback)));
+function positiveInt(name: string, fallback: number, lookup: (n: string, fb?: string) => string): number {
+	const value = Number(lookup(name, String(fallback)));
 	if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
 	return value;
 }
 
 export function loadConfig(): AppConfig {
 	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", "./state"));
+	const envf = makeEnvLookup(stateDir);
 	const agentDir = path.join(stateDir, ".pi");
 	fs.mkdirSync(agentDir, { recursive: true });
 	return {
 		stateDir,
 		agentDir,
-		modelsJsonPath: env("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
-		modelProvider: env("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
-		modelId: env("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
-		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000),
-		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000),
-		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16),
-		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000),
-		memoryExtraction: env("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
-		adminUserids: env("MINIPIBOT_ADMIN_USERIDS")
+		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
+		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
+		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
+		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000, envf),
+		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000, envf),
+		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
+		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
+		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
+		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
-		bashAllowlist: env("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
+		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
 		wecom: {
-			enabled: env("MINIPIBOT_WECOM_ENABLED", "1") === "1",
-			botId: env("WECOM_BOT_ID"),
-			secret: env("WECOM_BOT_SECRET"),
-			notifyChatid: env("WECOM_NOTIFY_CHATID"),
+			enabled: envf("MINIPIBOT_WECOM_ENABLED", "1") === "1",
+			botId: envf("WECOM_BOT_ID"),
+			secret: envf("WECOM_BOT_SECRET"),
+			notifyChatid: envf("WECOM_NOTIFY_CHATID"),
 		},
 	};
 }

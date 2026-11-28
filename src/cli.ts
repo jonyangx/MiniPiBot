@@ -19,8 +19,15 @@ import {
 	runSystemctl,
 } from "./service.ts";
 import { createBashTool } from "./tools/bash.ts";
+import {
+	copyModelsJson,
+	globalPiAgentDir,
+	listModels,
+	removeProvider,
+	setModel,
+} from "./setup.ts";
 
-const COMMANDS = ["start", "stop", "restart", "status", "chat", "doctor", "help"] as const;
+const COMMANDS = ["start", "stop", "restart", "status", "chat", "setup", "doctor", "help"] as const;
 type Command = (typeof COMMANDS)[number];
 
 const USAGE = `MiniPiBot CLI
@@ -32,6 +39,7 @@ const USAGE = `MiniPiBot CLI
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
+  setup            模型配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
   doctor [--fix]   体检：环境/配置/服务/磁盘/日志逐项诊断并给建议；--fix 主动修复可修复项
   help             显示本帮助
 
@@ -152,6 +160,43 @@ function safeLoadConfig(): AppConfig | null {
 	}
 }
 
+function runSetupCommand(config: AppConfig, argv: string[]): number {
+	const target = config.modelsJsonPath;
+	const [flag, ...rest] = argv;
+	const flagValue = (name: string): string => {
+		const i = rest.indexOf(name);
+		return i >= 0 ? (rest[i + 1] ?? "") : "";
+	};
+	try {
+		let result;
+		if (!flag || flag === "--list") {
+			result = listModels(target);
+		} else if (flag === "--set") {
+			const [provider, modelId] = rest.filter((s) => !s.startsWith("--"));
+			if (!provider || !modelId) throw new Error("用法: minipibot setup --set <provider> <modelId> [--base-url URL] [--api-key KEY]");
+			result = setModel(target, path.join(config.stateDir, "env"), provider, modelId, {
+				baseUrl: flagValue("--base-url") || undefined,
+				apiKey: flagValue("--api-key") || undefined,
+			});
+		} else if (flag === "--copy-global") {
+			result = copyModelsJson(path.join(globalPiAgentDir(), "models.json"), target, {
+				overwrite: rest.includes("--overwrite"),
+			});
+		} else if (flag === "--remove") {
+			const provider = rest.find((s) => !s.startsWith("--"));
+			if (!provider) throw new Error("用法: minipibot setup --remove <provider>");
+			result = removeProvider(target, provider);
+		} else {
+			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help）`);
+		}
+		console.log(result.summary);
+		return 0;
+	} catch (err) {
+		console.error(`setup 失败: ${(err as Error).message}`);
+		return 1;
+	}
+}
+
 async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number> {
 	console.log(`minipibot doctor${fix ? " --fix" : ""}（state: ${config.stateDir}）`);
 	const checks = await runDoctor(config, { fix });
@@ -219,6 +264,8 @@ export async function main(argv: string[]): Promise<number> {
 	switch (cmd) {
 		case "chat":
 			return runChat(config);
+		case "setup":
+			return runSetupCommand(config, argv.slice(1));
 		case "start":
 			return backend() === "systemd" ? runSystemctl("start") : daemonStart(config);
 		case "stop":
