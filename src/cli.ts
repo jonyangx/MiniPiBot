@@ -20,9 +20,13 @@ import {
 } from "./service.ts";
 import { createBashTool } from "./tools/bash.ts";
 import {
+	addJob,
 	copyModelsJson,
 	globalPiAgentDir,
+	listJobs,
 	listModels,
+	parseInterval,
+	removeJob,
 	removeProvider,
 	setChannel,
 	setModel,
@@ -41,8 +45,9 @@ const USAGE = `MiniPiBot CLI
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
-  setup            模型/通道配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
+  setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
                     setup channel wecom [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]
+                    setup job [列表] / job add <name> --every 1h --prompt <文本> / job remove <name>
   doctor [--fix]   体检：环境/配置/服务/磁盘/日志逐项诊断并给建议；--fix 主动修复可修复项
   help             显示本帮助
 
@@ -189,6 +194,30 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 			const provider = rest.find((s) => !s.startsWith("--"));
 			if (!provider) throw new Error("用法: minipibot setup --remove <provider>");
 			result = removeProvider(target, provider);
+		} else if (flag === "job") {
+			const [sub, ...jargs] = rest;
+			const jobsPath = path.join(config.stateDir, "jobs.json");
+			if (!sub || sub === "list") {
+				result = listJobs(jobsPath);
+			} else if (sub === "add") {
+				const name = jargs[0];
+				const everyIdx = jargs.indexOf("--every");
+				const promptIdx = jargs.indexOf("--prompt");
+				const rawInterval = everyIdx >= 0 ? jargs[everyIdx + 1] : "";
+				const prompt = promptIdx >= 0 ? jargs[promptIdx + 1] : "";
+				if (!name || !rawInterval || !prompt) {
+					throw new Error("用法: minipibot setup job add <name> --every <1h|30m|90s|ms> --prompt <文本>");
+				}
+				const intervalMs = parseInterval(rawInterval);
+				if (intervalMs === null) throw new Error(`无效的时间间隔: "${rawInterval}"（示例: 30s / 15m / 1h / 60000ms）`);
+				result = addJob(jobsPath, name, intervalMs, prompt);
+			} else if (sub === "remove") {
+				const name = jargs.find((a) => !a.startsWith("--"));
+				if (!name) throw new Error("用法: minipibot setup job remove <name>");
+				result = removeJob(jobsPath, name);
+			} else {
+				throw new Error(`未知 job 子命令: ${sub}（见 minipibot help）`);
+			}
 		} else if (flag === "channel") {
 			const [channel, ...cargs] = rest;
 			if (!channel) throw new Error("用法: minipibot setup channel <wecom> [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]");

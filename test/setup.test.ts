@@ -5,11 +5,15 @@ import path from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../src/config.ts";
 import {
+	addJob,
 	copyModelsJson,
+	listJobs,
 	listModels,
+	parseInterval,
 	parseModelsJson,
 	providerModelIds,
 	readModelsJson,
+	removeJob,
 	removeProvider,
 	setChannel,
 	setModel,
@@ -218,6 +222,63 @@ test("setChannel: 不支持的通道与空字段报错", () => {
 	assert.throws(() => setChannel(envFile, "telegram", { botId: "x" }), /不支持的通道/);
 	assert.throws(() => setChannel(envFile, "wecom", {}), /未给出任何字段/);
 	assert.throws(() => showChannel(envFile, "telegram"), /不支持的通道/);
+});
+
+test("parseInterval: 支持 s/m/h/ms/纯数字，非法返回 null", () => {
+	assert.equal(parseInterval("90s"), 90_000);
+	assert.equal(parseInterval("30m"), 1_800_000);
+	assert.equal(parseInterval("1h"), 3_600_000);
+	assert.equal(parseInterval("500ms"), 500);
+	assert.equal(parseInterval(" 2 m "), 120_000);
+	assert.equal(parseInterval("0"), null);
+	assert.equal(parseInterval("-5m"), null);
+	assert.equal(parseInterval("abc"), null);
+	assert.equal(parseInterval("1x"), null);
+});
+
+test("addJob/listJobs/removeJob: 增查删与覆盖，非法输入报错", () => {
+	const dir = tmpDir();
+	const jobsPath = path.join(dir, "jobs.json");
+
+	assert.match(listJobs(jobsPath).summary, /无任务/);
+
+	const r1 = addJob(jobsPath, "daily-report", 3_600_000, "汇总今天的日志");
+	assert.equal(r1.action, "job");
+	addJob(jobsPath, "health-check", 60_000, "检查磁盘");
+
+	const listed = listJobs(jobsPath).summary;
+	assert.match(listed, /daily-report/);
+	assert.match(listed, /health-check/);
+
+	// 覆盖同名任务，不产生重复
+	addJob(jobsPath, "daily-report", 1_800_000, "新提示词");
+	const raw = JSON.parse(fs.readFileSync(jobsPath, "utf8")) as { jobs: Array<{ name: string; intervalMs: number }> };
+	assert.equal(raw.jobs.length, 2);
+	assert.equal(raw.jobs.find((j) => j.name === "daily-report")?.intervalMs, 1_800_000);
+
+	// 非法输入
+	assert.throws(() => addJob(jobsPath, "bad name!", 1000, "p"), /任务名/);
+	assert.throws(() => addJob(jobsPath, "ok", 1000, "  "), /prompt/);
+	assert.throws(() => removeJob(jobsPath, "nonexistent"), /不存在/);
+
+	const r = removeJob(jobsPath, "health-check");
+	assert.equal(r.action, "job");
+	const raw2 = JSON.parse(fs.readFileSync(jobsPath, "utf8")) as { jobs: Array<{ name: string }> };
+	assert.deepEqual(raw2.jobs.map((j) => j.name), ["daily-report"]);
+});
+
+test("addJob: 保留 jobs.json 中未知顶层字段，损坏文件重建", () => {
+	const dir = tmpDir();
+	const jobsPath = path.join(dir, "jobs.json");
+	fs.writeFileSync(jobsPath, JSON.stringify({ _comment: "备注", jobs: [] }));
+	addJob(jobsPath, "j1", 1000, "p");
+	const raw = JSON.parse(fs.readFileSync(jobsPath, "utf8")) as Record<string, unknown>;
+	assert.equal(raw._comment, "备注");
+
+	fs.writeFileSync(jobsPath, "not json");
+	addJob(jobsPath, "j2", 1000, "p"); // 损坏文件按空重建，不抛
+	const raw2 = JSON.parse(fs.readFileSync(jobsPath, "utf8")) as { jobs: Array<{ name: string }> };
+	assert.deepEqual(raw2.jobs.map((j) => j.name), ["j2"]);
 });
 
 test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", () => {
