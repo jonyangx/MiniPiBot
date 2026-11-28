@@ -68,6 +68,8 @@ export interface ClaudeCodeToolOptions {
 	bin?: string;
 	/** Fixed by the operator, never by the model. */
 	permissionMode?: "plan" | "default" | "acceptEdits";
+	/** 额外放行给子 claude 的工具（如 "Bash"）；默认 acceptEdits 只覆盖文件编辑，不含 shell。 */
+	allowedTools?: string[];
 	timeoutMs?: number;
 }
 
@@ -87,25 +89,62 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 			if (params.workdir !== undefined && typeof params.workdir !== "string") return result("ERROR: 无效工作目录", true);
 			const requested = path.resolve(params.workdir ?? opts.workdirs[0]);
 			if (!opts.workdirs.some(w => requested === path.resolve(w) || requested.startsWith(path.resolve(w) + path.sep))) return result("ERROR: workdir 不在白名单内", true);
-			if (!fs.existsSync(requested)) return result(`ERROR: 工作目录不存在: ${requested}`, true);
-			const cwd = fs.realpathSync(requested);
-			if (!fs.statSync(cwd).isDirectory() || !opts.workdirs.some(w => {
-				const root = fs.realpathSync(w);
-				return cwd === root || cwd.startsWith(root + path.sep);
-			})) return result("ERROR: workdir 不在白名单内（符号链接）", true);
+			let cwd: string;
+			try {
+				if (!fs.existsSync(requested)) return result(`ERROR: 工作目录不存在: ${requested}`, true);
+				cwd = fs.realpathSync(requested);
+				if (!fs.statSync(cwd).isDirectory() || !opts.workdirs.some(w => {
+					const root = fs.realpathSync(w);
+					return cwd === root || cwd.startsWith(root + path.sep);
+				})) return result("ERROR: workdir 不在白名单内（符号链接）", true);
+			} catch (err) {
+				// 竞态：目录在校验与 realpath 间被删/权限变化；realpathSync 抛错不能冒泡出工具边界。
+				return result(`ERROR: 工作目录不可访问: ${(err as Error).message}`, true);
+			}
 			if (busy) return result("ERROR: Claude CLI 正在执行其他任务，请稍后重试", true);
 			busy = true;
 			try {
+				const bin = opts.bin ?? "claude";
+				// 仅对显式路径预检（PATH 上的名字交给 execFile，existsSync 查不到 PATH）。
+				if (path.isAbsolute(bin) && !fs.existsSync(bin)) {
+					return result(`ERROR: 找不到 claude 可执行文件（${bin}）；请确认已安装，或修正 bin 路径`, true);
+				}
+			} catch {
+				/* existsSync 异常（如权限）留给 execFile 兜底 */
+			}
+			try {
 				const stdout = await new Promise<string>((resolve, reject) => {
-					const child = execFile(opts.bin ?? "claude", ["-p", "--output-format", "json", "--permission-mode", opts.permissionMode ?? "acceptEdits", "--max-turns", "30"],
+					// SAFETY: 任务文本经 stdin 传入（非 argv），防选项注入；allowedTools 由运营者配置。
+					const args = [
+						"-p", "--output-format", "json", "--permission-mode", opts.permissionMode ?? "acceptEdits", "--max-turns", "30",
+					];
+					if (opts.allowedTools?.length) args.push("--allowedTools", ...opts.allowedTools);
+					const child = execFile(opts.bin ?? "claude", args,
 						{ cwd, signal, timeout: opts.timeoutMs ?? 120_000, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 },
-						(error, output) => error ? reject(new Error(`Claude CLI 未完成（${signal?.aborted ? "已取消" : "进程失败或超时"}）`)) : resolve(output));
-					// stdin prevents option injection and avoids exposing task text in process arguments.
+						(error, output) => {
+							if (!error) return resolve(output);
+							// 保留 stderr/部分 stdout：超时/非零退出时只有退出码信息，难以定位。
+							const detail = String((error as { stderr?: unknown }).stderr ?? "").trim();
+							const partial = String(output ?? "").trim();
+							const reason = (error as { killed?: boolean }).killed
+								? `超时或被取消（上限 ${opts.timeoutMs ?? 120_000}ms）`
+								: `退出码 ${(error as { code?: number }).code ?? "?"}`;
+							const extra = detail || partial;
+							reject(new Error(`Claude CLI 未完成（${reason}）${extra ? `：${extra.slice(0, 500)}` : ""}`));
+						});
+					// stdin 可能因子进程提前退出而 EPIPE；忽略，避免未处理错误事件。
 					child.stdin?.on("error", () => {});
 					child.stdin?.end(params.task);
 				});
-				const reply = JSON.parse(stdout) as { result?: string; is_error?: boolean; permission_denials?: unknown[] };
-				return result(JSON.stringify({ result: reply.result, permissionDenials: reply.permission_denials ?? [], isError: Boolean(reply.is_error) }), Boolean(reply.is_error));
+				// 防御：claude 异常退出可能输出非 JSON（如崩溃栈）；降级为原文返回而非抛出。
+				let reply: { result?: string; is_error?: boolean; permission_denials?: unknown[] };
+				try {
+					reply = JSON.parse(stdout) as typeof reply;
+					if (!reply || typeof reply !== "object") throw new Error("not an object");
+				} catch {
+					return result(`Claude 输出非 JSON（原始内容前 2000 字符）：\n${stdout.slice(0, 2000)}`, true);
+				}
+				return result(JSON.stringify({ result: reply.result ?? "", permissionDenials: Array.isArray(reply.permission_denials) ? reply.permission_denials : [], isError: Boolean(reply.is_error) }), Boolean(reply.is_error));
 			} catch (error) { return result(`ERROR: ${(error as Error).message}`, true); }
 			finally { busy = false; }
 		},

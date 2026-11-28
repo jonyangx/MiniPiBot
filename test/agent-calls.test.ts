@@ -130,3 +130,18 @@ test("claude_code: workdir 白名单子目录放行（真实 cli 冒烟）", { t
 	assert.ok(!text.startsWith("ERROR"), `不应报错: ${text.slice(0, 200)}`);
 	assert.match(text, /4/);
 });
+
+test("claude_code: 绝对路径 bin 不存在时前置报错；PATH 名交给 execFile", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-agentcalls-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const missing = path.join(dir, "no-such-claude");
+	const tool = createClaudeCodeTool({ workdirs: [dir], bin: missing });
+	const execute = tool.execute as unknown as Execute;
+	const result = await execute("id", { task: "t" });
+	assert.match(toolText(result), /找不到 claude 可执行文件/);
+
+	// PATH 上的假名字：execFile ENOENT → 错误信息含退出码/原因，而非崩溃
+	const toolPath = createClaudeCodeTool({ workdirs: [dir], bin: "no-such-claude-on-path" });
+	const result2 = await (toolPath.execute as unknown as Execute)("id", { task: "t" });
+	assert.match(toolText(result2), /ERROR: Claude CLI 未完成/);
+});

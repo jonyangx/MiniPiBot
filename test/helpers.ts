@@ -8,7 +8,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		turnTimeoutMs: 120000, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		queueMax: 8,
 		memoryExtraction: false, adminUserids: [], bashAllowlist: ["echo *"],
-		a2aAgents: [], claudeWorkdirs: [],
+		a2aAgents: [], claudeWorkdirs: [], claudeAllowedTools: ["Bash"],
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
 	};
 }

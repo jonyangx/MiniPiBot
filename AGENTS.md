@@ -175,6 +175,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_QUEUE_MAX` | `8` | 单会话忙时排队上限；排队消息在下一轮合并提交 |
 | `MINIPIBOT_A2A_AGENTS` | 空 | A2A 远端 agent：`name=http(s)://host[:port][@token]` 逗号分隔；管理员单聊/终端注入 `a2a_call` |
 | `MINIPIBOT_CLAUDE_WORKDIRS` | 空 | 本地 Claude CLI 允许的工作目录（逗号分隔）；管理员单聊/终端注入 `claude_code`；权限模式由运营者配置，模型不可覆盖 |
+| `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | 额外放行给子 claude 的工具（逗号分隔，经 `--allowedTools`）；默认 `Bash` 使子 claude 能执行 shell——acceptEdits 仅覆盖文件编辑，不含 shell |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开时的 JSONL 轮转阈值（非实时硬上限）：超限转 `chat.old` 并开新会话 |
 | `MINIPIBOT_MEMORY_EXTRACTION` | `0` | `1` = 开启后台记忆抽取（每 5 turn 调 LLM） |
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔）；仅管理员单聊注入 bash |

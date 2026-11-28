@@ -39,6 +39,8 @@ export interface AppConfig {
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
 	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
 	claudeWorkdirs: string[];
+	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
+	claudeAllowedTools: string[];
 	wecom: WecomConfig;
 }
 
@@ -183,6 +185,10 @@ export function loadConfig(): AppConfig {
 			.filter(Boolean),
 		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
 		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		claudeAllowedTools: envf("MINIPIBOT_CLAUDE_ALLOWED_TOOLS", "Bash")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
