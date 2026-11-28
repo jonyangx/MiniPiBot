@@ -17,7 +17,7 @@ export interface ModelsJson {
 
 /** setup 结果（供 CLI 展示与测试断言）。 */
 export interface SetupResult {
-	action: "set" | "copy" | "list" | "remove";
+	action: "set" | "copy" | "list" | "remove" | "channel";
 	/** 实际生效的目标 models.json */
 	targetPath: string;
 	provider?: string;
@@ -188,6 +188,63 @@ export function removeProvider(targetPath: string, provider: string): SetupResul
 	delete models.providers[provider];
 	writeFileAtomic(targetPath, `${JSON.stringify(models, null, 2)}\n`);
 	return { action: "remove", targetPath, provider, summary: `已移除 provider "${provider}"` };
+}
+
+/** 已支持的通道（与 src/config.ts 的 wecom 配置对应）。 */
+export const SUPPORTED_CHANNELS = ["wecom"] as const;
+export type ChannelName = (typeof SUPPORTED_CHANNELS)[number];
+
+/**
+ * 配置通道凭据：把键值写入 envFile（<stateDir>/env），真实环境变量仍优先。
+ * 只更新给出的字段（undefined 的不动）；enabled 显式传 true/false 才改。
+ */
+export function setChannel(
+	envFile: string,
+	channel: string,
+	fields: { botId?: string; secret?: string; notifyChatid?: string; enabled?: boolean },
+): SetupResult {
+	if (!(SUPPORTED_CHANNELS as readonly string[]).includes(channel)) {
+		throw new Error(`不支持的通道 "${channel}"（可用: ${SUPPORTED_CHANNELS.join("、")}）`);
+	}
+	const updates: Array<[string, string]> = [];
+	if (fields.botId !== undefined) updates.push(["WECOM_BOT_ID", fields.botId]);
+	if (fields.secret !== undefined) updates.push(["WECOM_BOT_SECRET", fields.secret]);
+	if (fields.notifyChatid !== undefined) updates.push(["WECOM_NOTIFY_CHATID", fields.notifyChatid]);
+	if (fields.enabled !== undefined) updates.push(["MINIPIBOT_WECOM_ENABLED", fields.enabled ? "1" : "0"]);
+	if (!updates.length) {
+		throw new Error("未给出任何字段（--bot-id / --secret / --notify-chatid / --enable / --disable）");
+	}
+	const env = readEnvFile(envFile);
+	for (const [k, v] of updates) env.set(k, v);
+	writeEnvFile(envFile, env);
+	const changed = updates.map(([k]) => k).join("、");
+	return {
+		action: "channel",
+		targetPath: envFile,
+		summary: `通道 ${channel} 已更新（${changed}）写入 ${envFile}\n  重启服务（minipibot restart）生效；doctor 可验证凭据状态`,
+	};
+}
+
+/** 通道配置概览（掩码显示 secret）。 */
+export function showChannel(envFile: string, channel: string): SetupResult {
+	if (!(SUPPORTED_CHANNELS as readonly string[]).includes(channel)) {
+		throw new Error(`不支持的通道 "${channel}"（可用: ${SUPPORTED_CHANNELS.join("、")}）`);
+	}
+	const env = readEnvFile(envFile);
+	const get = (k: string): string => env.get(k) ?? "";
+	const mask = (v: string): string => (v ? `${v.slice(0, 4)}***${v.slice(-2)}（len=${v.length}）` : "（未设置）");
+	const enabled = get("MINIPIBOT_WECOM_ENABLED") !== "0"; // 默认启用
+	const lines = [
+		`通道 ${channel}:`,
+		`  enabled:        ${enabled ? "true" : "false"}（MINIPIBOT_WECOM_ENABLED=${get("MINIPIBOT_WECOM_ENABLED") || "默认1"}）`,
+		`  WECOM_BOT_ID:   ${get("WECOM_BOT_ID") || "（未设置）"}`,
+		`  WECOM_BOT_SECRET: ${mask(get("WECOM_BOT_SECRET"))}`,
+		`  WECOM_NOTIFY_CHATID: ${get("WECOM_NOTIFY_CHATID") || "（未设置）"}`,
+	];
+	if (enabled && (!get("WECOM_BOT_ID") || !get("WECOM_BOT_SECRET"))) {
+		lines.push("  ⚠ 已启用但凭据缺失 — doctor 会报 error；补齐或 minipibot setup channel wecom --disable");
+	}
+	return { action: "channel", targetPath: envFile, summary: lines.join("\n") };
 }
 
 /* ---------------- 全局 pi 配置发现与概览 ---------------- */

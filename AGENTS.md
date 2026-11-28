@@ -152,6 +152,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 - 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
 - 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId> [--base-url URL] [--api-key KEY]` / `--copy-global [--overwrite]` 从全局 pi `models.json` 复制 / `--remove <provider>`）；`--set` 同步写 `<stateDir>/env`（600 权限），loadConfig 按“真实环境变量 > state/env 文件 > 默认值”解析，改后重启生效
+- 通道配置：`minipibot setup channel wecom`（查看）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`（写入 `<stateDir>/env`，doctor 可验证；真实环境变量优先）
 - 配置默认值统一在 `src/config.ts`，env 一览：
 
 | env 变量 | 默认 | 说明 |

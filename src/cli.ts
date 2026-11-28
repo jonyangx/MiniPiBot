@@ -24,7 +24,9 @@ import {
 	globalPiAgentDir,
 	listModels,
 	removeProvider,
+	setChannel,
 	setModel,
+	showChannel,
 } from "./setup.ts";
 
 const COMMANDS = ["start", "stop", "restart", "status", "chat", "setup", "doctor", "help"] as const;
@@ -39,7 +41,8 @@ const USAGE = `MiniPiBot CLI
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
-  setup            模型配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
+  setup            模型/通道配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
+                    setup channel wecom [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]
   doctor [--fix]   体检：环境/配置/服务/磁盘/日志逐项诊断并给建议；--fix 主动修复可修复项
   help             显示本帮助
 
@@ -186,6 +189,27 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 			const provider = rest.find((s) => !s.startsWith("--"));
 			if (!provider) throw new Error("用法: minipibot setup --remove <provider>");
 			result = removeProvider(target, provider);
+		} else if (flag === "channel") {
+			const [channel, ...cargs] = rest;
+			if (!channel) throw new Error("用法: minipibot setup channel <wecom> [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]");
+			const envFile = path.join(config.stateDir, "env");
+			const cval = (name: string): string | undefined => {
+				const i = cargs.indexOf(name);
+				return i >= 0 ? (cargs[i + 1] ?? "") : undefined;
+			};
+			const fieldFlags = ["--bot-id", "--secret", "--notify-chatid", "--enable", "--disable"];
+			if (cargs.some((a) => a.startsWith("--") && !fieldFlags.includes(a))) {
+				throw new Error(`未知 channel 参数: ${cargs.find((a) => a.startsWith("--") && !fieldFlags.includes(a))}`);
+			}
+			result = cargs.length
+				? setChannel(envFile, channel, {
+					botId: cval("--bot-id"),
+					secret: cval("--secret"),
+					notifyChatid: cval("--notify-chatid"),
+					...(cargs.includes("--enable") ? { enabled: true } : {}),
+					...(cargs.includes("--disable") ? { enabled: false } : {}),
+				})
+				: showChannel(envFile, channel);
 		} else {
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help）`);
 		}

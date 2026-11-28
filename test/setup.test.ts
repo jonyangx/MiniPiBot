@@ -11,7 +11,9 @@ import {
 	providerModelIds,
 	readModelsJson,
 	removeProvider,
+	setChannel,
 	setModel,
+	showChannel,
 	validateSelection,
 } from "../src/setup.ts";
 
@@ -176,6 +178,46 @@ test("listModels: 概览含 provider 与复制源提示", () => {
 	fs.unlinkSync(target);
 	const empty = listModels(target);
 	assert.match(empty.summary, /不存在或无效/);
+});
+
+test("setChannel/showChannel: 写入 wecom 凭据，掩码显示，未给出的字段保留", () => {
+	const dir = tmpDir();
+	const envFile = path.join(dir, "env");
+	fs.writeFileSync(envFile, envIn({
+		MINIPIBOT_MODEL_PROVIDER: "magpie",
+		WECOM_NOTIFY_CHATID: "old-chat",
+	}) + "\n");
+
+	const r = setChannel(envFile, "wecom", {
+		botId: "bot-123",
+		secret: "supersecretvalue",
+		enabled: true,
+	});
+	assert.equal(r.action, "channel");
+	const raw = fs.readFileSync(envFile, "utf8");
+	assert.match(raw, /WECOM_BOT_ID=bot-123/);
+	assert.match(raw, /WECOM_BOT_SECRET=supersecretvalue/);
+	assert.match(raw, /MINIPIBOT_WECOM_ENABLED=1/);
+	assert.match(raw, /MINIPIBOT_MODEL_PROVIDER=magpie/, "原有模型配置应保留");
+	assert.match(raw, /WECOM_NOTIFY_CHATID=old-chat/, "未传的字段保持原值");
+
+	const shown = showChannel(envFile, "wecom").summary;
+	assert.match(shown, /bot-123/);
+	assert.match(shown, /\*\*\*/, "secret 必须掩码");
+	assert.ok(!shown.includes("supersecretvalue"));
+	assert.match(shown, /enabled:\s+true/);
+
+	setChannel(envFile, "wecom", { enabled: false });
+	assert.match(showChannel(envFile, "wecom").summary, /enabled:\s+false/);
+	assert.match(fs.readFileSync(envFile, "utf8"), /WECOM_BOT_ID=bot-123/, "部分更新不清除已有字段");
+});
+
+test("setChannel: 不支持的通道与空字段报错", () => {
+	const dir = tmpDir();
+	const envFile = path.join(dir, "env");
+	assert.throws(() => setChannel(envFile, "telegram", { botId: "x" }), /不支持的通道/);
+	assert.throws(() => setChannel(envFile, "wecom", {}), /未给出任何字段/);
+	assert.throws(() => showChannel(envFile, "telegram"), /不支持的通道/);
 });
 
 test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", () => {
