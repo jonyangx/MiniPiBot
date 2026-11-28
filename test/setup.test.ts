@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { parse as parseYamlPkg } from "yaml";
 import { ensureGlobalHome, loadConfig } from "../src/config.ts";
 import {
 	addJob,
@@ -46,9 +45,9 @@ function envIn(kv: Record<string, string>): string {
 	return Object.entries(kv).map(([k, v]) => `${k}=${v}`).join("\n");
 }
 
-/** 解析测试用 jobs.yaml（listJobs/addJob/removeJob 的文件格式）。 */
-function readJobYaml(p: string): { jobs: Array<{ name: string; intervalMs: number; prompt: string }> } {
-	const doc = parseYamlPkg(fs.readFileSync(p, "utf8")) as { jobs?: Array<{ name: string; intervalMs: number; prompt: string }> };
+/** 解析测试用 jobs.json（listJobs/addJob/removeJob 的文件格式）。 */
+function readJobsJson(p: string): { jobs: Array<{ name: string; intervalMs: number; prompt: string }> } {
+	const doc = JSON.parse(fs.readFileSync(p, "utf8")) as { jobs?: Array<{ name: string; intervalMs: number; prompt: string }> };
 	return { jobs: doc.jobs ?? [] };
 }
 
@@ -195,10 +194,10 @@ test("listModels: 概览含 provider 与复制源提示", () => {
 	assert.match(empty.summary, /不存在或无效/);
 });
 
-test("setChannel/showChannel: 双写 channels.yaml + env，掩码/来源显示，部分更新保留", () => {
+test("setChannel/showChannel: 双写 channels.json + env，掩码/来源显示，部分更新保留", () => {
 	const dir = tmpDir();
 	const envFile = path.join(dir, "env");
-	const channelsPath = path.join(dir, "channels.yaml");
+	const channelsPath = path.join(dir, "channels.json");
 	fs.writeFileSync(envFile, envIn({
 		MINIPIBOT_MODEL_PROVIDER: "magpie",
 		WECOM_NOTIFY_CHATID: "old-chat",
@@ -217,18 +216,18 @@ test("setChannel/showChannel: 双写 channels.yaml + env，掩码/来源显示�
 	assert.match(raw, /MINIPIBOT_MODEL_PROVIDER=magpie/, "原有模型配置应保留");
 	assert.match(raw, /WECOM_NOTIFY_CHATID=old-chat/, "未传的字段保持原值");
 
-	const yaml = readChannelsJson(channelsPath)!;
-	assert.equal(yaml.channels.wecom.botId, "bot-123");
-	assert.equal(yaml.channels.wecom.secret, "supersecretvalue");
-	assert.equal(yaml.channels.wecom.enabled, true);
-	assert.equal(yaml.channels.wecom.notifyChatid, undefined, "未传入字段不应写入 channels.yaml");
+	const json = readChannelsJson(channelsPath)!;
+	assert.equal(json.channels.wecom.botId, "bot-123");
+	assert.equal(json.channels.wecom.secret, "supersecretvalue");
+	assert.equal(json.channels.wecom.enabled, true);
+	assert.equal(json.channels.wecom.notifyChatid, undefined, "未传入字段不应写入 channels.json");
 
 	const shown = showChannel(channelsPath, envFile, "wecom").summary;
 	assert.match(shown, /bot-123/);
 	assert.match(shown, /\*\*\*/, "secret 必须掩码");
 	assert.ok(!shown.includes("supersecretvalue"));
 	assert.match(shown, /enabled:\s+true/);
-	assert.match(shown, /来源: channels.yaml/);
+	assert.match(shown, /来源: channels.json/);
 
 	setChannel(channelsPath, envFile, "wecom", { enabled: false, notifyChatid: "chat-9" });
 	assert.match(showChannel(channelsPath, envFile, "wecom").summary, /enabled:\s+false/);
@@ -239,56 +238,52 @@ test("setChannel/showChannel: 双写 channels.yaml + env，掩码/来源显示�
 
 test("setChannel: 不支持的通道与空字段报错", () => {
 	const dir = tmpDir();
-	const channelsPath = path.join(dir, "channels.yaml");
+	const channelsPath = path.join(dir, "channels.json");
 	assert.throws(() => setChannel(channelsPath, path.join(dir, "env"), "telegram", { botId: "x" }), /不支持的通道/);
 	assert.throws(() => setChannel(channelsPath, path.join(dir, "env"), "wecom", {}), /未给出任何字段/);
 	assert.throws(() => showChannel(channelsPath, path.join(dir, "env"), "telegram"), /不支持的通道/);
 });
 
-test("channels.yaml: YAML 解析宽松、$ENV 插值、兼容读旧 channels.json", () => {
+test("channels.json: JSON 解析宽松、$ENV 插值、兼容读旧 channels.yaml", () => {
 	const dir = tmpDir();
-	const p = path.join(dir, "channels.yaml");
+	const p = path.join(dir, "channels.json");
 	assert.equal(parseChannelsJson("{}"), null);
-	assert.equal(parseChannelsJson("not yaml: ["), null);
+	assert.equal(parseChannelsJson("not json"), null);
 	assert.equal(readChannelsJson(p), null);
 
-	fs.writeFileSync(p, [
-		"channels:",
-		"  wecom:",
-		"    enabled: false",
-		"    botId: bot-y",
-		"    secret: $MY_SECRET",
-		"    notifyChatid: chat-y",
-		"    extra: 1",
-	].join("\n"));
+	fs.writeFileSync(p, JSON.stringify({
+		$schema: "x",
+		channels: {
+			wecom: { enabled: false, botId: "bot-j", secret: "$MY_SECRET", notifyChatid: "chat-j", extra: 1 },
+		},
+	}));
 	const parsed = readChannelsJson(p);
 	assert.ok(parsed);
 	assert.equal(parsed.channels.wecom.extra, 1, "未知字段保留");
 	assert.equal(expandEnvRef("$MY_SECRET"), process.env.MY_SECRET ?? "");
 	assert.equal(expandEnvRef("plain"), "plain");
 	const resolved = resolveChannelEnv(p, "wecom");
-	assert.equal(resolved.WECOM_BOT_ID, "bot-y");
+	assert.equal(resolved.WECOM_BOT_ID, "bot-j");
 	assert.equal(resolved.MINIPIBOT_WECOM_ENABLED, "0");
 	assert.equal("WECOM_BOT_SECRET" in resolved, Boolean(process.env.MY_SECRET));
 	assert.deepEqual(resolveChannelEnv(p, "telegram"), {});
 
-	// 旧 channels.json 兼容：yaml 缺失时回退 json（用子目录隔离，避免 yaml 残留干扰）
+	// 旧 channels.yaml 兼容：json 缺失时回退 yaml（用子目录隔离）
 	const dir2 = tmpDir();
-	fs.writeFileSync(path.join(dir2, "channels.json"), JSON.stringify({ channels: { wecom: { botId: "bot-legacy" } } }));
-	assert.equal(resolveChannelEnv(path.join(dir2, "channels.yaml"), "wecom").WECOM_BOT_ID, "bot-legacy", "yaml 缺失回退 json");
-});
-
-test("loadConfig: channels.yaml 提供 wecom 值，真实环境变量优先", () => {
-	const dir = tmpDir();
-	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
-	fs.writeFileSync(path.join(dir, "channels.yaml"), [
+	fs.writeFileSync(path.join(dir2, "channels.yaml"), [
 		"channels:",
 		"  wecom:",
-		"    enabled: false",
-		"    botId: bot-cfg",
-		"    secret: sec-cfg",
-		"    notifyChatid: chat-cfg",
+		"    botId: bot-legacy",
 	].join("\n"));
+	assert.equal(resolveChannelEnv(path.join(dir2, "channels.json"), "wecom").WECOM_BOT_ID, "bot-legacy", "json 缺失回退 yaml");
+});
+
+test("loadConfig: channels.json 提供 wecom 值，真实环境变量优先", () => {
+	const dir = tmpDir();
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "channels.json"), JSON.stringify({
+		channels: { wecom: { enabled: false, botId: "bot-cfg", secret: "sec-cfg", notifyChatid: "chat-cfg" } },
+	}));
 	fs.writeFileSync(path.join(dir, "env"), envIn({ WECOM_BOT_ID: "bot-env" }) + "\n");
 
 	const prev = {
@@ -328,9 +323,9 @@ test("parseInterval: 支持 s/m/h/ms/纯数字，非法返回 null", () => {
 	assert.equal(parseInterval("1x"), null);
 });
 
-test("addJob/listJobs/removeJob: 增查删与覆盖（YAML + 迁移旧 json），非法输入报错", () => {
+test("addJob/listJobs/removeJob: 增查删与覆盖（JSON + 迁移旧 yaml），非法输入报错", () => {
 	const dir = tmpDir();
-	const jobsPath = path.join(dir, "jobs.yaml");
+	const jobsPath = path.join(dir, "jobs.json");
 
 	assert.match(listJobs(jobsPath).summary, /无任务/);
 
@@ -344,7 +339,7 @@ test("addJob/listJobs/removeJob: 增查删与覆盖（YAML + 迁移旧 json）�
 
 	// 覆盖同名任务，不产生重复
 	addJob(jobsPath, "daily-report", 1_800_000, "新提示词");
-	const raw = readJobYaml(jobsPath);
+	const raw = readJobsJson(jobsPath);
 	assert.equal(raw.jobs.length, 2);
 	assert.equal(raw.jobs.find((j) => j.name === "daily-report")?.intervalMs, 1_800_000);
 
@@ -355,31 +350,31 @@ test("addJob/listJobs/removeJob: 增查删与覆盖（YAML + 迁移旧 json）�
 
 	const r = removeJob(jobsPath, "health-check");
 	assert.equal(r.action, "job");
-	assert.deepEqual(readJobYaml(jobsPath).jobs.map((j) => j.name), ["daily-report"]);
+	assert.deepEqual(readJobsJson(jobsPath).jobs.map((j) => j.name), ["daily-report"]);
 });
 
-test("addJob: 旧 jobs.json 迁移到新 jobs.yaml（yaml 不存在时）", () => {
+test("addJob: 旧 jobs.yaml 迁移到新 jobs.json（json 不存在时）", () => {
 	const dir = tmpDir();
-	const jobsPath = path.join(dir, "jobs.yaml");
-	const legacy = path.join(dir, "jobs.json");
-	fs.writeFileSync(legacy, JSON.stringify({ jobs: [{ name: "old-job", intervalMs: 5000, prompt: "旧任务" }] }));
+	const jobsPath = path.join(dir, "jobs.json");
+	const legacy = path.join(dir, "jobs.yaml");
+	fs.writeFileSync(legacy, "jobs:\n  - name: old-job\n    intervalMs: 5000\n    prompt: 旧任务\n");
 	addJob(jobsPath, "new-job", 10_000, "新任务");
-	assert.ok(!fs.existsSync(legacy), "旧 jobs.json 应被删除");
-	const names = readJobYaml(jobsPath).jobs.map((j) => j.name);
-	assert.ok(names.includes("old-job") && names.includes("new-job"), "旧任务并入 yaml");
+	assert.ok(!fs.existsSync(legacy), "旧 jobs.yaml 应被删除");
+	const names = readJobsJson(jobsPath).jobs.map((j) => j.name);
+	assert.ok(names.includes("old-job") && names.includes("new-job"), "旧任务并入 json");
 });
 
-test("addJob: 未知顶层字段保留（YAML），损坏文件重建", () => {
+test("addJob: 未知顶层字段保留（JSON），损坏文件重建", () => {
 	const dir = tmpDir();
-	const jobsPath = path.join(dir, "jobs.yaml");
-	fs.writeFileSync(jobsPath, "_comment: 备注\njobs: []\n");
+	const jobsPath = path.join(dir, "jobs.json");
+	fs.writeFileSync(jobsPath, JSON.stringify({ _comment: "备注", jobs: [] }));
 	addJob(jobsPath, "j1", 1000, "p");
-	const raw = parseYamlPkg(fs.readFileSync(jobsPath, "utf8")) as Record<string, unknown>;
+	const raw = JSON.parse(fs.readFileSync(jobsPath, "utf8")) as Record<string, unknown>;
 	assert.equal(raw._comment, "备注");
 
-	fs.writeFileSync(jobsPath, "not yaml: [");
+	fs.writeFileSync(jobsPath, "not json");
 	addJob(jobsPath, "j2", 1000, "p"); // 损坏文件按空重建，不抛
-	assert.deepEqual(readJobYaml(jobsPath).jobs.map((j) => j.name), ["j2"]);
+	assert.deepEqual(readJobsJson(jobsPath).jobs.map((j) => j.name), ["j2"]);
 });
 
 test("ensureGlobalHome: 启动创建 skills/commands/logs/memories 与 .env 模板，已存在不覆盖", () => {

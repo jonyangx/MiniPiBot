@@ -60,7 +60,7 @@ async function main(): Promise<void> {
 		return work;
 	}, (job, err) => log.error(`[scheduler] ${job.name} failed:`, err));
 
-	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.yaml")));
+	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.json")));
 	client?.start(async (m) => {
 		const started = Date.now();
 		try { return await router.handle(m.chatKey, m.text, m); }

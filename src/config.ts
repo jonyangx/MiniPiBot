@@ -144,8 +144,8 @@ export function loadConfig(): AppConfig {
 			.map((s) => s.trim())
 			.filter(Boolean),
 		wecom: (() => {
-			// 优先级：真实环境变量 > channels.yaml（$ENV 插值） > <stateDir>/env > 默认
-			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.yaml"), "wecom");
+			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
+			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
 			const pick = (k: string, fallback = ""): string => {
 				if (process.env[k]) return process.env[k];
 				if (fromJson[k]) return fromJson[k];

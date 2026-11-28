@@ -13,13 +13,13 @@
   "scripts": {
     "build": "tsc --noEmit",
     "test": "node --experimental-strip-types --test test/",
-    "start": "node --experimental-strip-types src/index.ts"
+    "start": "node --experimental-strip-types src/index.ts",
+    "build:bin": "bash scripts/build-bin.sh"
   },
   "dependencies": {
     "@amaster.ai/pi-memory": "^0.1.42",
     "@earendil-works/pi-coding-agent": "1.6.1",
-    "@wecom/aibot-node-sdk": "^1.0.7",
-    "yaml": "^2.9.1"
+    "@wecom/aibot-node-sdk": "^1.0.7"
   },
   "devDependencies": {
     "@types/node": "^24",

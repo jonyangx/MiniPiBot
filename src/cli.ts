@@ -42,7 +42,7 @@ const USAGE = `MiniPiBot CLI
 
   start            启动服务（有 systemd unit → systemctl；否则内置守护进程 + pid 文件）
   stop             停止服务（SIGTERM 优雅退出，等在途会话/任务收尾）
-  restart          重启服务（改 models.json / jobs.yaml / env / 代码后必须执行）
+  restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
   setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
@@ -188,7 +188,7 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 			result = removeProvider(target, provider);
 		} else if (flag === "job") {
 			const [sub, ...jargs] = rest;
-			const jobsPath = path.join(config.stateDir, "jobs.yaml");
+			const jobsPath = path.join(config.stateDir, "jobs.json");
 			if (!sub || sub === "list") {
 				result = listJobs(jobsPath);
 			} else if (sub === "add") {
@@ -214,7 +214,7 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 			const [channel, ...cargs] = rest;
 			if (!channel) throw new Error("用法: minipibot setup channel <wecom> [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]");
 			const envFile = path.join(config.stateDir, "env");
-			const channelsPath = path.join(config.stateDir, "channels.yaml");
+			const channelsPath = path.join(config.stateDir, "channels.json");
 			const cval = (name: string): string | undefined => {
 				const i = cargs.indexOf(name);
 				return i >= 0 ? (cargs[i + 1] ?? "") : undefined;

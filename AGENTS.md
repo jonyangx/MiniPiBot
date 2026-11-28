@@ -123,7 +123,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 | 压缩 compaction | **SDK 内建（已启用兜底）** | `SettingsManager.inMemory({compaction:{enabled:true}})`；短会话主要靠 dispose，compaction 仅兜底 |
 | Session 管理 | **SDK 内建 + 宿主路由（已实现）** | 聊天 = `SessionManager.continueRecent` 持久 JSONL（`stateDir/sessions/<净化 chatKey>/`）+ TTL dispose 释放资源、重开恢复上下文；定时任务 = `SessionManager.inMemory()` 即用即弃；重开时超 `MINIPIBOT_SESSION_MAX_BYTES` 轮转 `chat.old`（非实时硬限） |
 | 权限 | **自研白名单（已实现）** | **SDK 无内建 per-call 审批**（headless 无审批 UI）；内建工具全关（`noTools:"builtin"`）；bash：管理员单聊 + 运营者配置的定时任务注入 `run_whitelisted_command`（模式白名单 + 直接 argv 无 shell（元字符拒绝）+ 超时 + 截断，`src/tools/bash.ts`）；群聊无 bash。未来可选：`permission-gate.ts` / pi-automode（规划项，暂未引入） |
-| 定时调度 | **自研 `src/scheduler.ts`（已实现）** | pi-schedule/pi-cron 均假设"单一活跃会话"，与 per-chat 会话模型不匹配；自研零依赖 interval 调度，`jobs.yaml` 配置（兼容读旧 jobs.json），per-job 防重入 + 错误隔离 |
+| 定时调度 | **自研 `src/scheduler.ts`（已实现）** | pi-schedule/pi-cron 均假设"单一活跃会话"，与 per-chat 会话模型不匹配；自研零依赖 interval 调度，`jobs.json` 配置（迁移期兼容读旧 jobs.yaml），per-job 防重入 + 错误隔离 |
 | 企微通道 | **官方 `@wecom/aibot-node-sdk@^1.0.7`（已集成）** | AI Bot WebSocket 长连接，纯出站（NAT 友好）；SDK 承担认证/心跳/退避重连；上层 `WeComBotClient`（`src/channel/wecom.ts`）做 msgid 去重、Markdown 分帧（≤20480B）、瞬断交 SDK 重连、终态（重连/认证耗尽或被踢下线）退出交 systemd。弃用早期自研 KF sync_msg 轮询方案 |
 
 ## 验证状态（重要：勿把估算当实测）
@@ -144,23 +144,25 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 技术栈：TypeScript **erasable 语法**（禁 enum/namespace/参数属性），Node strip-types 直接运行（>=22.19，Pi 上装 Node 24 LTS）。
 
 ```bash
-npm install        # 运行时依赖：pi-coding-agent 1.6.1、@wecom/aibot-node-sdk、@amaster.ai/pi-memory、yaml；devDeps 仅类型检查用
+npm install        # 运行时依赖：pi-coding-agent 1.6.1、@wecom/aibot-node-sdk、@amaster.ai/pi-memory；devDeps 仅类型检查用
 npm run build      # tsc --noEmit 类型检查（必须过）
+npm run build:bin  # 构建独立二进制 dist/minipibot（需 bun；macOS 自动 ad-hoc codesign）
 npm test           # node --test test/（wecom / session / router / bash / scheduler / memory / logger；session 等含真实本地 SDK 装配用例，非全部 fake）
 npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器（env 见 src/config.ts）
 ```
 
 - 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
 - 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId> [--base-url URL] [--api-key KEY]` / `--copy-global [--overwrite]` 从全局 pi `models.json` 复制 / `--remove <provider>`）；`--set` 同步写 `<stateDir>/env`（600 权限），loadConfig 按“真实环境变量 > state/env 文件 > 默认值”解析，改后重启生效
-- 通道配置：`minipibot setup channel wecom`（查看，掩码+来源）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`；**主存储为 `<stateDir>/channels.yaml`（YAML，600 权限，启动自动加载，支持 `"$ENV"` secret 插值，兼容读旧 channels.json），同时同步 `<stateDir>/env`**；配置优先级：真实环境变量 > `.env` > channels.yaml > state/env > 默认；doctor 可验证生效值
-- 定时任务配置：`minipibot setup job`（列表）/ `setup job add <name> --every <1h\|30m\|90s\|ms> --prompt <文本>`（添加/覆盖）/ `setup job remove <name>`；写入 `<stateDir>/jobs.yaml`（兼容迁移旧 jobs.json），重启服务生效，结果经 `WECOM_NOTIFY_CHATID` 推送
-- 配置默认值统一在 `src/config.ts`，env 一览：
+- 通道配置：`minipibot setup channel wecom`（查看，掩码+来源）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`；**主存储为 `<stateDir>/channels.json`（与 pi 配置一致的 JSON 格式，600 权限，启动自动加载，支持 `"$ENV"` secret 插值，迁移期兼容读旧 channels.yaml），同时同步 `<stateDir>/env`**；配置优先级：真实环境变量 > `.env` > channels.json > state/env > 默认；doctor 可验证生效值
+- 定时任务配置：`minipibot setup job`（列表）/ `setup job add <name> --every <1h\|30m\|90s\|ms> --prompt <文本>`（添加/覆盖）/ `setup job remove <name>`；写入 `<stateDir>/jobs.json`（迁移期兼容读旧 jobs.yaml），重启服务生效，结果经 `WECOM_NOTIFY_CHATID` 推送
+- **配置文件格式统一 JSON**（与 pi agent 配置一致）：channels.json / jobs.json / models.json 全部 JSON；`.env` 保持 dotenv（密钥文件约定，systemd 兼容）；迁移读取在 `src/config-files.ts`（读 JSON，缺失时回退旧 yaml）
+- 独立二进制：`npm run build:bin`（`scripts/build-bin.sh` + `src/bin-entry.ts`）用 `bun build --compile` 把 runtime + 全部 JS 依赖打包为单文件 `dist/minipibot`（~67MB，内含 bun runtime v24.3.0，目标机无需 Node/bun/npm）；macOS 未签名二进制会被 SIGKILL，脚本自动 `codesign -s -`；Pi 4 交叉编译：`npm run build:bin -- --target=bun-linux-arm64`（需目标平台 bun runtime，详见 bun build --help）；产物 gitignore，不入库。
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories** 与 `.env` 模板（600，600 权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.yaml/channels.yaml/models.json/.pi 均在此 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories** 与 `.env` 模板（600，权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.json/channels.json/models.json/.pi 均在此 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
-| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.yaml` 持久化，真实环境变量优先） |
+| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.json` 持久化，真实环境变量优先） |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
 | `MINIPIBOT_MODELS_JSON` | `<stateDir>/models.json` | pi 原生外部模型配置；存在才加载，启动时读一次 |
 | `MINIPIBOT_MODEL_PROVIDER` | `anthropic` | 默认 provider（可由 `setup --set` 持久化到 `<stateDir>/env`） |
@@ -177,4 +179,4 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error（大小/数量固定不可配） |
 
 - 部署单元：`deploy/minipibot.service`（Type=simple 起步，实现 sd_notify 心跳后升级 Type=notify）。
-- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收 + 忙时消息合并队列）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.yaml 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值 + `~/.minipibot` 全局目录与 `.env` 加载）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）、`src/cli.ts` + `bin/minipibot.js`（CLI：start/stop/restart/status/chat/setup/doctor，npm link 全局安装）、`src/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/setup.ts`（模型/通道/任务配置：models.json + channels.yaml/jobs.yaml 读写与校验）、`src/doctor.ts`（doctor 体检项与 --fix）。
+- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收 + 忙时消息合并队列）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.json 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值 + `~/.minipibot` 全局目录与 `.env` 加载）、`src/config-files.ts`（JSON 配置原子读写 + 旧 yaml 迁移读取）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）、`src/cli.ts` + `bin/minipibot.js`（CLI：start/stop/restart/status/chat/setup/doctor，npm link 全局安装）、`src/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/setup.ts`（模型/通道/任务配置：models.json + channels.json/jobs.json 读写与校验）、`src/doctor.ts`（doctor 体检项与 --fix）。

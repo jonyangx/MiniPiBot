@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { parse as parseYaml } from "yaml";
+import { parseLegacyYamlObject } from "./config-files.ts";
 
 export interface JobDef {
 	name: string;
@@ -7,16 +7,17 @@ export interface JobDef {
 	prompt: string;
 }
 
-/** Load jobs from <stateDir>/jobs.yaml; falls back to legacy jobs.json. */
+/** Load jobs from <stateDir>/jobs.json; falls back to legacy jobs.yaml. */
 export function loadJobs(jobsPath: string): JobDef[] {
 	try {
 		let p = jobsPath;
-		if (!fs.existsSync(p) && p.endsWith(".yaml")) {
-			const legacy = p.replace(/\.yaml$/, ".json");
+		if (!fs.existsSync(p) && p.endsWith(".json")) {
+			const legacy = p.replace(/\.json$/, ".yaml");
 			if (fs.existsSync(legacy)) p = legacy;
 		}
 		const raw = fs.readFileSync(p, "utf8");
-		const parsed = (p.endsWith(".json") ? JSON.parse(raw) : parseYaml(raw)) as { jobs?: JobDef[] };
+		// 迁移期兼容：旧 jobs.yaml 仅在 jobs.json 缺失时读取；解析复用极简 YAML 规则（见 src/config-files.ts）。
+		const parsed = (p.endsWith(".yaml") ? parseLegacyYamlObject(raw) : JSON.parse(raw)) as { jobs?: JobDef[] };
 		return (parsed.jobs ?? []).filter(
 			(j) =>
 				typeof j.name === "string" &&

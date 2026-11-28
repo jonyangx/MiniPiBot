@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import {
+	legacyYamlPath,
+	parseLegacyYamlObject,
+	readConfigObject,
+	removeLegacyYaml,
+	writeJsonAtomic,
+} from "./config-files.ts";
 
 /** pi 原生 models.json 的 provider 条目（最小类型，宽松解析）。 */
 export interface ProviderEntry {
@@ -195,7 +201,7 @@ export function removeProvider(targetPath: string, provider: string): SetupResul
 export const SUPPORTED_CHANNELS = ["wecom"] as const;
 export type ChannelName = (typeof SUPPORTED_CHANNELS)[number];
 
-/** channels.yaml 的单通道条目（宽松解析，允许未知字段）。 */
+/** channels.json 的单通道条目（宽松解析，允许未知字段）。 */
 export interface ChannelEntry {
 	enabled?: boolean;
 	botId?: string;
@@ -204,15 +210,15 @@ export interface ChannelEntry {
 	[key: string]: unknown;
 }
 
-/** channels.yaml 结构（channels.<name> → 条目）。 */
+/** channels.json 结构（channels.<name> → 条目）。 */
 export interface ChannelsJson {
 	channels: Record<string, ChannelEntry>;
 }
 
-/** 解析 channels YAML（宽松：存在且含 channels 对象即可）。返回 null 表示不可用。 */
+/** 解析 channels JSON（宽松：存在且含 channels 对象即可）。返回 null 表示不可用。 */
 export function parseChannelsJson(raw: string): ChannelsJson | null {
 	try {
-		const data = parseYaml(raw) as unknown;
+		const data = JSON.parse(raw) as unknown;
 		if (!data || typeof data !== "object") return null;
 		const channels = (data as Record<string, unknown>).channels;
 		if (!channels || typeof channels !== "object" || Array.isArray(channels)) return null;
@@ -222,25 +228,23 @@ export function parseChannelsJson(raw: string): ChannelsJson | null {
 	}
 }
 
-/** 读取 channels.yaml；不存在或无效返回 null。 */
+/** 读取 channels.json；不存在或无效返回 null。 */
 export function readChannelsJson(p: string): ChannelsJson | null {
 	try {
-		if (!fs.existsSync(p)) return null;
-		return parseChannelsJson(fs.readFileSync(p, "utf8"));
+		const doc = readConfigObject(p);
+		if (!doc) return null;
+		const channels = doc.channels;
+		if (!channels || typeof channels !== "object" || Array.isArray(channels)) return null;
+		return { channels: channels as Record<string, ChannelEntry> };
 	} catch {
 		return null;
 	}
 }
 
-/** 写 channels.yaml（保留未知顶层字段；原子写 + 600）。 */
+/** 写 channels.json（原子写 + 600），并清理同名旧 yaml。 */
 function writeChannelsJson(p: string, _raw: string | null, channels: Record<string, ChannelEntry>): void {
-	const doc: Record<string, unknown> = { channels };
-	writeFileAtomic(p, stringifyYaml(doc, { lineWidth: 0 }));
-	try {
-		fs.chmodSync(p, 0o600); // 凭据文件
-	} catch {
-		/* chmod 失败不致命 */
-	}
+	writeJsonAtomic(p, { channels });
+	removeLegacyYaml(p);
 }
 
 /** 展开 secret 中的 $ENV 引用（与 models.json 的 apiKey 插值约定一致）；无 $ 前缀原样返回。 */
@@ -250,14 +254,10 @@ export function expandEnvRef(value: string | undefined): string {
 	return process.env[name] ?? "";
 }
 
-/** 把 channels.yaml 的 wecom 条目解析为 config 可用的键值（已插值）；兼容旧 channels.json。 */
+/** 把 channels.json 的 wecom 条目解析为 config 可用的键值（已插值）；兼容读旧 channels.yaml。 */
 export function resolveChannelEnv(channelsPath: string, channel: string): Record<string, string> {
 	const out: Record<string, string> = {};
-	let doc = readChannelsJson(channelsPath);
-	if (!doc) {
-		const legacy = channelsPath.replace(/\.yaml$/, ".json");
-		if (legacy !== channelsPath) doc = readChannelsJson(legacy);
-	}
+	const doc = readChannelsJson(channelsPath);
 	const entry = doc?.channels[channel];
 	if (!entry) return out;
 	if (typeof entry.enabled === "boolean") out.MINIPIBOT_WECOM_ENABLED = entry.enabled ? "1" : "0";
@@ -326,7 +326,7 @@ export function showChannel(channelsPath: string, envFile: string, channel: stri
 	const mask = (v: string): string => (v ? `${v.slice(0, 4)}***（len=${v.length}）` : "（未设置）");
 	const src = (fromJson: unknown, envKey: string): string => {
 		if (processGet(envKey)) return `${envKey}（环境变量）`;
-		if (fromJson !== undefined) return `channels.yaml`;
+		if (fromJson !== undefined) return `channels.json`;
 		if (envGet(envKey)) return "state/env";
 		return "（未设置）";
 	};
@@ -380,37 +380,48 @@ interface JobFile {
 	[key: string]: unknown;
 }
 
+function writeJobFile(jobsPath: string, file: JobFile): void {
+	writeJsonAtomic(jobsPath, file);
+	removeLegacyYaml(jobsPath);
+}
+
 function readJobFile(jobsPath: string): JobFile {
 	try {
-		if (!fs.existsSync(jobsPath)) return {};
-		const parsed = parseYaml(fs.readFileSync(jobsPath, "utf8")) as unknown;
-		return parsed && typeof parsed === "object" ? (parsed as JobFile) : {};
+		const doc = readConfigObject(jobsPath);
+		if (!doc) return {};
+		return doc as JobFile;
 	} catch {
 		return {};
 	}
 }
 
-function writeJobFile(jobsPath: string, file: JobFile): void {
-	writeFileAtomic(jobsPath, stringifyYaml(file, { lineWidth: 0 }));
-}
-
-/** 迁移期回退读取：yaml 路径无 jobs 内容（不存在/损坏/空列表）时读旧 json。 */
+/** 迁移期回退读取：json 路径无 jobs 内容（不存在/损坏/空列表）时读旧 yaml。 */
 function readJobFileWithLegacy(jobsPath: string): { file: JobFile; legacyPath: string } {
-	const legacy = jobsPath.replace(/\.yaml$/, ".json");
 	const file = readJobFile(jobsPath);
 	const hasJobs = Array.isArray(file.jobs) && file.jobs.length > 0;
-	if (!hasJobs && legacy !== jobsPath) {
-		const legacyFile = readJobFile(legacy);
+	const legacy = legacyYamlPath(jobsPath);
+	if (!hasJobs && legacy && fs.existsSync(legacy)) {
+		const legacyFile = readJobFileYaml(legacy);
 		if (Array.isArray(legacyFile.jobs) && legacyFile.jobs.length > 0) return { file: legacyFile, legacyPath: legacy };
 	}
-	return { file, legacyPath: legacy };
+	return { file, legacyPath: legacy ?? jobsPath };
 }
 
-/** 列出 jobs.yaml 中的任务概览（兼容读旧 jobs.json）。 */
+/** 兼容读旧 jobs.yaml（迁移期）：复用极简 YAML 解析。 */
+function readJobFileYaml(p: string): JobFile {
+	try {
+		const parsed = parseLegacyYamlObject(fs.readFileSync(p, "utf8")) as JobFile | null;
+		return parsed ?? {};
+	} catch {
+		return {};
+	}
+}
+
+/** 列出 jobs.json 中的任务概览（兼容读旧 jobs.yaml）。 */
 export function listJobs(jobsPath: string): SetupResult {
 	const { file } = readJobFileWithLegacy(jobsPath);
 	const jobs = Array.isArray(file.jobs) ? file.jobs : [];
-	const lines: string[] = [`jobs.yaml: ${jobsPath}`];
+	const lines: string[] = [`jobs.json: ${jobsPath}`];
 	if (!jobs.length) {
 		lines.push("  （无任务 — minipibot setup job add <name> --every 1h --prompt <文本> 添加）");
 	} else {
@@ -425,7 +436,7 @@ export function listJobs(jobsPath: string): SetupResult {
 	return { action: "job", targetPath: jobsPath, summary: lines.join("\n") };
 }
 
-/** 添加（或覆盖同名）定时任务；写入 jobs.yaml 并删除同名旧 jobs.json（迁移）。interval 已预解析为毫秒。 */
+/** 添加（或覆盖同名）定时任务；写入 jobs.json 并删除同名旧 jobs.yaml（迁移）。interval 已预解析为毫秒。 */
 export function addJob(
 	jobsPath: string,
 	name: string,
@@ -434,7 +445,7 @@ export function addJob(
 ): SetupResult {
 	if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error(`任务名只能含字母/数字/下划线/连字符: "${name}"`);
 	if (!prompt.trim()) throw new Error("prompt 不能为空");
-	// 旧 jobs.json 存在时先迁移到 YAML 之上再修改，避免双文件分叉。
+	// 旧 jobs.yaml 存在时先迁移到 json 之上再修改，避免双文件分叉。
 	const { file, legacyPath: legacy } = readJobFileWithLegacy(jobsPath);
 	const jobs = Array.isArray(file.jobs) ? file.jobs.filter((j) => j && typeof j === "object") : [];
 	const existed = jobs.some((j) => j.name === name);

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# 构建 MiniPiBot 独立二进制（bun --compile：把 bun runtime + 全部 JS 依赖打包为单文件）。
+# 用法: npm run build:bin [-- --target=bun-linux-x64]  (交叉编译目标见 bun build --help)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+if ! command -v bun >/dev/null 2>&1; then
+  echo "[build:bin] 需要 bun（>=1.2）: https://bun.sh" >&2
+  exit 1
+fi
+
+# 解析构建参数（构建脚本入口 src/bin-entry.ts 使用无守卫的 main()）
+EXTRA_ARGS=()
+for arg in "$@"; do
+  if [[ "$arg" == --target=* ]] || [[ "$arg" == --compile-executable-path=* ]]; then
+    EXTRA_ARGS+=("$arg")
+  fi
+done
+
+OUT="dist/minipibot"
+mkdir -p dist
+bun build src/bin-entry.ts \
+  --compile \
+  --target=bun \
+  --outfile="$OUT" \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
+# macOS 对未签名新二进制会 SIGKILL（exit 137）—— ad-hoc 签名即可，无需开发者证书。
+if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+  codesign -s - "$OUT" >/dev/null 2>&1 || echo "[build:bin] codesign 失败，运行时可能需手动: codesign -s - $OUT" >&2
+fi
+
+echo "[build:bin] 已生成 $OUT ($(du -h "$OUT" | cut -f1))"
