@@ -1,0 +1,236 @@
+import AiBot, { generateReqId as sdkGenerateReqId } from "@wecom/aibot-node-sdk";
+import { log } from "../logger.ts";
+
+/**
+ * 企业微信智能机器人通道 —— 复用腾讯官方 SDK @wecom/aibot-node-sdk
+ * （AGENTS.md 复用原则；verdict: 生态无 pi 原生实现，官方 SDK 为权威实现）。
+ *
+ * - WebSocket 长连接（无需公网 IP），SDK 内置认证/心跳/指数退避重连；
+ *   SDK debug 日志会打印完整消息帧，故注入静音 logger，业务日志走本模块。
+ * - 收信：message.text 事件 → frame.body（TextMessage：单聊 key=from.userid，
+ *   群聊 key=chatid）→ 会话 key 统一加 botId 前缀（`<botId>:u:<userid>` /
+ *   `<botId>:g:<chatid>`），多 bot/多维度互不串。
+ * - 回信：replyStream（Markdown，单帧 ≤20480 字节，超限分多条流式消息）。
+ * - 主动推送（定时任务）：sendMessage(chatid, markdown)。
+ * - msgid 去重（进程内有界 LRU，防断线重连后的重复投递）。
+ * - 生命周期：普通 disconnected 由 SDK 重连；认证/重连耗尽 error 或
+ *   event.disconnected_event（新连接替换）→ 退出进程，交 systemd Restart 拉起。
+ */
+
+export const STREAM_CHUNK_BYTES = 20480;
+const DEDUP_CAP = 512;
+
+export interface IncomingTextMessage {
+	msgid: string;
+	/** 全局会话 key：`<botId>:u:<userid>` 单聊 / `<botId>:g:<chatid>` 群聊 */
+	chatKey: string;
+	chatid?: string;
+	isGroup: boolean;
+	fromUserid: string;
+	text: string;
+}
+
+/** SDK WSClient 的最小结构（测试可注入 fake） */
+export interface TransportLike {
+	on(event: string, handler: (...args: unknown[]) => void): unknown;
+	connect(): unknown;
+	disconnect(): void;
+	replyStream(
+		frame: unknown,
+		streamId: string,
+		content: string,
+		finish?: boolean,
+	): Promise<unknown>;
+	sendMessage(chatid: string, body: Record<string, unknown>): Promise<unknown>;
+	replyWelcome(frame: unknown, body: Record<string, unknown>): Promise<unknown>;
+}
+
+export class WeComBotClient {
+	private readonly transport: TransportLike;
+	private readonly newReqId: (prefix?: string) => string;
+	private readonly botId: string;
+	private readonly onFatal: () => void;
+	private running = false;
+	private registered = false;
+	private onMessage?: (m: IncomingTextMessage, frame: unknown) => Promise<string>;
+	private readonly seenMsgIds = new Set<string>();
+	private readonly msgIdOrder: string[] = [];
+
+	constructor(opts: {
+		botId: string;
+		secret: string;
+		transport?: TransportLike;
+		generateReqId?: (prefix?: string) => string;
+		onFatal?: () => void;
+	}) {
+		this.botId = opts.botId;
+		this.onFatal = opts.onFatal ?? (() => process.exit(1));
+		this.newReqId = opts.generateReqId ?? ((prefix = "stream") => sdkGenerateReqId(prefix));
+		if (opts.transport) {
+			this.transport = opts.transport;
+		} else {
+			const wsClient = new AiBot.WSClient({
+				botId: opts.botId,
+				secret: opts.secret,
+				// SDK debug 日志含完整消息体——静音，业务日志统一走 log
+				logger: {
+					debug: () => {},
+					info: () => {},
+					warn: (...args: unknown[]) => log.warn("[wecom-sdk]", ...args),
+					error: (...args: unknown[]) => log.error("[wecom-sdk]", ...args),
+				},
+			});
+			this.transport = wsClient as unknown as TransportLike;
+		}
+	}
+
+	/** 连接并注册消息处理；幂等（运行中重复调用不重复注册）。 */
+	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>): void {
+		if (this.running) return;
+		this.running = true;
+		this.onMessage = onMessage;
+		if (this.registered) { this.transport.connect(); return; }
+		this.registered = true;
+
+		this.transport.on("connected", () => log.info("[wecom] connected"));
+		this.transport.on("authenticated", () => log.info("[wecom] authenticated"));
+		this.transport.on("reconnecting", (attempt: unknown) =>
+			log.warn("[wecom] reconnecting, attempt:", String(attempt)),
+		);
+		this.transport.on("error", (err: unknown) => {
+			log.error("[wecom] transport error:", err);
+			const code = (err as { code?: string } | null)?.code;
+			if (this.running && (code === "WS_AUTH_FAILURE_EXHAUSTED" || code === "WS_RECONNECT_EXHAUSTED")) this.onFatal();
+		});
+		// 普通 close 也会发 disconnected，重连交 SDK；只有踢下线/重试耗尽退出。
+		this.transport.on("disconnected", (reason: unknown) => log.warn("[wecom] disconnected:", String(reason)));
+		this.transport.on("event.disconnected_event", () => {
+			log.error("[wecom] replaced by another connection");
+			if (this.running) this.onFatal();
+		});
+
+		this.transport.on("message.text", (frame: unknown) => {
+			void (async () => {
+				if (!this.running) return;
+				const msg = extractTextMessage(frame);
+				if (!msg) return;
+				if (this.isDuplicate(msg.msgid)) {
+					log.warn("[wecom] duplicate msgid skipped:", msg.msgid);
+					return;
+				}
+				const chatKey = this.fullKey(msg);
+				let answer: string;
+				try {
+					answer = await this.onMessage!({ ...msg, chatKey }, frame);
+				} catch (err) {
+					log.error("[wecom] onMessage failed:", err);
+					answer = "处理消息时出错，请稍后重试。";
+				}
+				try {
+					await this.replyText(frame, answer);
+				} catch (err) {
+					log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
+				}
+			})();
+		});
+		this.transport.on("event.enter_chat", (frame: unknown) => {
+			void this.transport
+				.replyWelcome(frame, {
+					msgtype: "text",
+					text: { content: "MiniPiBot 已上线，直接输入即可对话。" },
+				})
+				.catch((err: unknown) => log.error("[wecom] welcome failed:", err));
+		});
+		this.transport.connect();
+	}
+
+	stop(): void {
+		if (!this.running) return;
+		this.running = false;
+		this.transport.disconnect();
+	}
+
+	/** 被动回复（Markdown）。超过单帧上限时分多条流式消息。 */
+	async replyText(frame: unknown, text: string): Promise<void> {
+		const chunks = chunkUtf8(text, STREAM_CHUNK_BYTES);
+		for (const chunk of chunks) {
+			await this.transport.replyStream(frame, this.newReqId("stream"), chunk, true);
+		}
+	}
+
+	/** 主动推送（定时任务报告）。 */
+	async pushMarkdown(chatid: string, markdown: string): Promise<void> {
+		for (const chunk of chunkUtf8(markdown, STREAM_CHUNK_BYTES)) {
+			await this.transport.sendMessage(chatid, {
+				msgtype: "markdown",
+				markdown: { content: chunk },
+			});
+		}
+	}
+
+	/** `<botId>:u:<userid>` / `<botId>:g:<chatid>` */
+	private fullKey(msg: IncomingTextMessage): string {
+		return msg.isGroup ? `${this.botId}:g:${msg.chatKey}` : `${this.botId}:u:${msg.chatKey}`;
+	}
+
+	private isDuplicate(msgid: string): boolean {
+		if (!msgid) return false;
+		if (this.seenMsgIds.has(msgid)) return true;
+		this.seenMsgIds.add(msgid);
+		this.msgIdOrder.push(msgid);
+		if (this.msgIdOrder.length > DEDUP_CAP) {
+			const oldest = this.msgIdOrder.shift();
+			if (oldest) this.seenMsgIds.delete(oldest);
+		}
+		return false;
+	}
+}
+
+/** TextMessage → 归一化消息（chatKey 为原始 userid/chatid）；非文本返回 null。 */
+export function extractTextMessage(frame: unknown): Omit<IncomingTextMessage, "chatKey"> & {
+	chatKey: string;
+} | null {
+	const f = frame as {
+		body?: {
+			msgid?: string;
+			msgtype?: string;
+			chatid?: string;
+			chattype?: string;
+			from?: { userid?: string };
+			text?: { content?: string };
+		};
+	};
+	const body = f?.body;
+	if (!body || body.msgtype !== "text" || !body.text?.content) return null;
+	if (body.chattype === "group" && !body.chatid) return null;
+	const isGroup = body.chattype === "group";
+	const fromUserid = body.from?.userid ?? "";
+	const chatKey = isGroup ? body.chatid! : fromUserid;
+	if (!chatKey) return null;
+	return {
+		msgid: body.msgid ?? "",
+		chatKey,
+		chatid: body.chatid,
+		isGroup,
+		fromUserid,
+		text: body.text.content,
+	};
+}
+
+/** 按 UTF-8 code point 边界切分，保证不劈开多字节字符。 */
+export function chunkUtf8(text: string, maxBytes: number): string[] {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error("maxBytes must be a positive integer");
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) return [text];
+	const chunks: string[] = [];
+	const dec = new TextDecoder("utf8");
+	let offset = 0;
+	while (offset < buf.length) {
+		let end = Math.min(offset + maxBytes, buf.length);
+		while (end < buf.length && (buf[end] & 0xc0) === 0x80) end--;
+		if (end === offset) throw new Error("maxBytes cannot fit a UTF-8 code point");
+		chunks.push(dec.decode(buf.subarray(offset, end)));
+		offset = end;
+	}
+	return chunks;
+}

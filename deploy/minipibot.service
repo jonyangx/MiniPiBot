@@ -1,0 +1,26 @@
+[Unit]
+Description=MiniPiBot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=minipibot
+WorkingDirectory=/opt/minipibot
+# Type=simple 起步：pi 不带 sd_notify，应用实现心跳后升级 Type=notify + WatchdogSec=30s
+ExecStart=/usr/bin/node --experimental-strip-types --max-old-space-size=256 src/index.ts
+Restart=always
+RestartSec=5
+MemoryHigh=350M
+MemoryMax=450M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/minipibot/state
+PrivateTmp=true
+Environment=MINIPIBOT_STATE_DIR=/opt/minipibot/state
+# 离线模式（不连企业微信、仅定时任务）：Environment=MINIPIBOT_WECOM_ENABLED=0
+# 凭据放 state/env（勿入库）：WECOM_BOT_ID / WECOM_BOT_SECRET / WECOM_NOTIFY_CHATID / ANTHROPIC_API_KEY 等；建议 chmod 600
+# EnvironmentFile=/opt/minipibot/state/env
+
+[Install]
+WantedBy=multi-user.target

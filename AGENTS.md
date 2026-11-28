@@ -1,0 +1,180 @@
+# AGENTS.md
+
+本文件为 AI 编码代理（Claude Code 等）提供本仓库的工作指南（单一来源，CLAUDE.md 指向此文件）。
+
+## 项目定位
+
+MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派**长期运行的**低资源占用 Bot**。
+
+- 仓库已有可运行的 TypeScript 实现（`src/` + `package.json` + `tsconfig.json`）；企业微信通道已定为智能机器人 AI Bot 方案（见「通道」），验证边界见「验证状态」。
+- 硬件基准（用户已确认）：**Raspberry Pi 4**（4 核 Cortex-A72 @1.5GHz，ARM64，千兆网口，microSD 存储）。RAM 档位（1/2/4/8GB）未指定——默认按 **2GB 档**设计、保证 1GB 档可用（待用户确认）。
+- 核心产品形态（用户已确认）：
+  1. 双向对话（IM 聊天）—— **企业微信**单聊/群聊里与 bot 对话
+  2. 定时自主任务（监控/汇总/主动推送）
+  3. 系统运维助手（管理 Pi 本机/家庭设备；管理员专属 + 白名单 bash）
+  4. 通道层：**企业微信·智能机器人（AI Bot API），官方 `@wecom/aibot-node-sdk`，WebSocket 长连接**——纯出站连接，无需公网 IP / 回调 URL（用户确认"双向、不做 webhook 回调"）；LAN Web UI 不做
+- LLM 接入方式（用户已确认）：**云端大模型 API** 为主（局域网 Ollama / vLLM 经 models.json 亦可），Pi 只做轻客户端。
+- Agent 底座（用户已确认）：**完整 coding-agent SDK**，按"装配不变量"最小化装配以控内存（Pi 稳态为估算 150–200MB+，贴近候选预算线；实测边界见「验证状态」）。
+- **复用原则（用户确认）**：能用开源/官方现成件满足的能力，不重复开发（例：memory 用现成扩展 `@amaster.ai/pi-memory`、企微通道用官方 `@wecom/aibot-node-sdk`）；自研仅限生态中没有、过重或不安全的部件。每引入一个扩展都要评估其内存与依赖代价。
+- **外部模型配置（用户需求）**：`<stateDir>/models.json`（pi 原生 `modelsPath` 机制，示例见 `deploy/models.example.json`）——支持任意 OpenAI 兼容端点 / Ollama / vLLM / 代理，`apiKey` 支持 `$ENV` 插值；文件存在即生效，**模型目录在进程启动时加载一次，改文件后需重启生效**，无需改代码。`MINIPIBOT_MODEL_PROVIDER` / `MINIPIBOT_MODEL_ID` 选默认模型，凭据用 `<PROVIDER>_API_KEY` 环境变量或 `<stateDir>/.pi/auth.json`。
+- **多轮对话（用户需求）**：ChatRouter 按会话 key（`<botId>:u:<userid>` 单聊 / `<botId>:g:<chatid>` 群聊）维持会话；闲置 TTL（默认 15min，`MINIPIBOT_SESSION_IDLE_TTL_MS` 可调）到点 dispose **只释放内存资源**——会话持久化为 JSONL，下次消息重开即恢复完整上下文；跨 TTL/重启的长期记忆由 memory 扩展承接（见「记忆与权限策略」）。
+- 技术栈（已落地）：Node.js + TypeScript **erasable 语法**（禁 enum/namespace/参数属性），Node `--experimental-strip-types` 直接运行（engines `>=22.19`；Pi 上装 Node 24 LTS）。
+
+## Pi Agent 基础（已在本机验证）
+
+本机 pi CLI：`/opt/homebrew/bin/pi`，v1.6.1（npm 包 `@earendil-works/pi-coding-agent@1.6.1`）。
+
+- **集成方式（已确认：完整 SDK，headless 进程内嵌）**：
+
+  ```typescript
+  import { createAgentSession } from "@earendil-works/pi-coding-agent";
+  const { session } = await createAgentSession();
+  ```
+
+- 本地权威文档：`/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/docs/`（重点：`sdk.md`、`extensions.md`、`packages.md`、`configuration.md`、`providers.md`、`cli-integration.md`）；配套示例 `examples/sdk/01-minimal.ts` … `14-codemode-mcp.ts`。
+- 子包：`pi-ai`（LLM 抽象/多 provider）、`pi-agent-core`（agent 循环）、`pi-tui`（终端 UI——本 Bot 不使用）。
+- 资源相关要点：
+  - `SessionManager.inMemory()` 可完全避免会话落盘（SD 卡友好）；持久会话用 `SessionManager.continueRecent(stateDir, dir)` 续接指定目录里最近的会话 JSONL（本 Bot 聊天即用此方式）。
+  - SDK 会话**不会**自动加载 CLI 默认的 codemode / tool_search / MCP 内置扩展，按需显式添加即可省内存。
+  - 凭据与配置目录（`settings.json`、`auth.json`、`models.json`）经 `agentDir` 指到 bot 自己的状态目录，勿用用户 `~/.pi/agent`。
+  - 若必须进程隔离，用 `docs/cli-integration.md` 的 RPC 子进程方式，不要拉起 TUI。
+- 工作区内 `../pi-ease-harness` 是 pi 的开发流程 harness 包，与本 Bot 的运行时无关，勿引用。
+
+## 架构设计（已实现）
+
+单 Node 进程承载全部形态；pi SDK 进程内嵌一次，**进程级唯一 ModelRuntime**（`src/agent/session.ts` 的 `createBotRuntime`；多个含 pi 的进程会互相挤压 2GB 档内存）。超预算退路：RPC 子进程隔离（pi 导出 `./rpc-entry`，见 docs/cli-integration.md）。
+
+### 模型接入
+
+- 凭据：`authPath = <stateDir>/.pi/auth.json`；外部模型 `modelsPath = <stateDir>/models.json`（路径可经 `MINIPIBOT_MODELS_JSON` 改）——文件存在传路径，**不存在时必须显式传 `null`**：省略会让 SDK 静默回退全局 `~/.pi/agent/models.json`（破坏隔离），`null` 显式禁用全局模型配置、改用内存模型库。
+- 默认模型：`MINIPIBOT_MODEL_PROVIDER`（默认 `anthropic`）+ `MINIPIBOT_MODEL_ID`（默认 `claude-haiku-4-5`）；运行时 API key 取 `<PROVIDER>_API_KEY`（如 `ANTHROPIC_API_KEY`）注入，或 auth.json。
+- 找不到配置的 provider/id 时回退第一个可用模型；**模型目录加载异常为致命错误**（`createBotRuntime` 直接 throw，启动失败）。
+- **models.json / 模型目录在启动时加载一次——改模型配置需重启进程。**
+
+### 会话策略（已实现；闲置回收自建，pi 无内置）
+
+| 形态 | 会话与持久化 | 工具 / 记忆 |
+|---|---|---|
+| 双向对话（单聊/群聊） | 每 chatKey 一个会话，JSONL 持久化到 `<stateDir>/sessions/<净化 chatKey>/`（`SessionManager.continueRecent`，目录名经 `sanitizeId` 生成：可读前缀（非法字符替换 `_`、截断 40）+ 原始 key 的 SHA256 摘要，防替换/截断导致的跨用户目录碰撞）；闲置 TTL dispose **只释放内存资源**，下次消息重开 JSONL 恢复完整上下文；`MINIPIBOT_SESSION_MAX_BYTES`（默认 2MB）只在**会话（重）打开时**对实际 transcript 文件（`getSessionFile()`——SDK 用时间戳/UUID 文件名）检查：超限转 `chat.old`（仅保留一份）并开新会话（旧上下文归档不续）；进行中的一轮不受实时硬限 | 单聊：`memory_*`（该 chatKey 私有 scope）；**管理员单聊**另注入白名单 bash；**群聊：无 memory、无 bash** |
+| 定时任务/推送 | 每 job 每次运行新建 `SessionManager.inMemory()` 会话，`runTurn` 结束立即 dispose，不落盘 | 白名单 bash（job prompt 由运营者配置，非聊天用户输入）；结果经通道推送到 `WECOM_NOTIFY_CHATID`（markdown），通道关闭时打 stdout |
+
+同一 chatKey 的消息严格串行（上一轮经 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 才算完成——`prompt()` 单独返回不足以判定，SDK 自动重试/队列都在其后）；**忙时新消息进入宿主层缓冲队列**（`ChatRouter`，非 SDK steer/followUp）：当前轮 settle 后把缓冲消息合并为一条 `[第 n 条] …` 输入提交下一轮；首批消息返回完整答案，其余返合并提示避免重复回复；排队上限 `MINIPIBOT_QUEUE_MAX`（默认 8），超限直接回繁忙提示，会话关闭时挂起队列一律 settle；终端 chat 入队即回显提示，并在退出时等在途答复收尾。单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（默认 120s）到点 abort；超时轮已产生的部分输出可能仍会返回（非整轮作废）。
+
+### 装配不变量（省内存硬规则，违反即评审不通过）
+
+1. 最小装配（已落地 `src/agent/session.ts`）：`DefaultResourceLoader` 显式 `noExtensions/noSkills/noPromptTemplates/noThemes/noContextFiles`；内建 read/bash/edit/write 全关（`noTools: "builtin"`），能力一律经 `customTools` 注入。需要新能力时**优先复用开源 pi 扩展/包**（复用原则），逐个评估内存与依赖后按需加载——不为省开发堆扩展，也不为洁癖重造轮子。注意不能传 `tools: []`：显式空 allowlist 会连同 customTools 一起过滤掉。
+2. `SettingsManager.inMemory()`；`cacheWarming: "off"`（闲置保温烧云 API 钱）；`thinkingLevel: "off"`；`compaction: { enabled: true }` 仅兜底。
+3. 工具按形态注入：单聊 = `memory_*`；管理员单聊 = 追加白名单 bash；群聊 = 无工具、无 memory；定时任务 = 白名单 bash（job 由运营者配置）。
+4. 聊天会话持久化 JSONL + TTL dispose（释放资源、重开恢复）；定时任务会话 inMemory 即用即弃；均不靠 compaction 续命。
+5. retry 保留默认 3 次；`runTurn` 内置单轮超时（默认 120s，超时 abort 信号），`prompt()` 真正 settle（含重试）后才返回——防云 API 卡死，也保证同会话消息不并发。
+6. `agentDir`/`authPath`/`modelsPath` 全部指向 bot 自己的状态目录（`<stateDir>/.pi/`、`<stateDir>/models.json`；models.json 缺失时 modelsPath 显式 `null`，省略会静默回退全局 `~/.pi/agent/models.json`）——勿用用户 `~/.pi/agent`。
+7. 完成判定以 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 为准（`prompt()` 单独返回不足以判定——SDK 自动重试/队列在其后）；本轮文本只取**本轮** `message_end` 的 assistant 文本——`getLastAssistantText()` 在失败/中止轮会漏回上一轮答案，勿用。
+
+### 资源预算（Pi 4；除标注外均为估算，无实测）
+
+| 项 | 数值 | 状态 |
+|---|---|---|
+| 裸 Node RSS（Pi 4） | ~35–50MB | 估算 |
+| 完整 SDK import RSS | 92.5MB 实测(macOS)；Pi ~120–150MB | 估算 |
+| Pi 4 稳态 | 150–200MB+，贴近 200MB 候选预算线 | 估算 |
+| systemd 护栏 | MemoryHigh=350M / MemoryMax=450M | 建议值 |
+
+上机实测三点定案：import 后 RSS、10 轮会话后 RSS、峰值 RSS（systemd MemoryCurrent + process.memoryUsage() 打点）。实测前上述数字不得对外表述为实测结论。
+
+### 通道：企业微信·智能机器人（AI Bot，官方 SDK WebSocket；已替代弃用的微信客服 sync_msg 轮询方案）
+
+- **已确认弃用**微信客服 KF sync_msg 游标轮询，改为**智能机器人（AI Bot API）+ 官方 `@wecom/aibot-node-sdk`** WebSocket 长连接（用户拍板）。长连接是纯出站连接，NAT 友好，无需公网 IP / 回调 URL。
+- 收信：`message.text` 事件 → 归一化（单聊 key=`from.userid`，群聊 key=`chatid`）；会话 key 统一加 botId 前缀（`<botId>:u:<userid>` / `<botId>:g:<chatid>`），多 bot 互不串。
+- 回信：`replyStream` Markdown，单帧 ≤20480 字节，超限按 UTF-8 码点边界切分多条流式消息。
+- 主动推送（定时任务）：`sendMessage(chatid, markdown)`，目标 `WECOM_NOTIFY_CHATID`（单聊填 userid，群聊填 chatid）。
+- SDK 内置认证 / 心跳 / 指数退避重连；其 debug 日志会打印完整消息帧，故注入静音 logger，业务日志统一走本模块。
+- msgid 去重：进程内有界 LRU（512 条），防断线重连后的重复投递。
+- 生命周期：`disconnected` 在**每次瞬断都会触发**——只记日志，重连交给 SDK（指数退避）；仅**终态**才退出进程交 systemd Restart 拉起：`error` 事件带错误码 `WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED`（认证/重连耗尽，SDK 不再自动重连），或 `event.disconnected_event`（被新连接踢下线）。
+- 前置条件：企业微信管理台开通**智能机器人**，取得 botId + secret；凭据放环境变量 / EnvironmentFile，勿入库。
+- 实现：`src/channel/wecom.ts`（`WeComBotClient` + 归一化/分帧工具函数，测试可注入 fake transport）。
+
+### 记忆与权限策略（已实现）
+
+- **memory（按 chatKey 私有）**：`@amaster.ai/pi-memory` Mode 2 宿主控制——每个单聊 scope 一个私有 `MemoryStore`（`<stateDir>/memories/<sanitizeId(chatKey)>/`——按完整 chatKey（含 botId 前缀）派生目录，单聊即 bot+用户私有），MEMORY.md / USER.md 均不跨用户共享；`memory_*` 工具注入该会话，MEMORY/USER 摘要经 `appendSystemPrompt` 注入（快照语义：只在 `store.loadFromDisk()` 重建，写类工具成功后宿主刷新，见 `src/memory.ts` 包装层）。**群聊无 memory。**
+- **后台记忆抽取默认关闭**：`MINIPIBOT_MEMORY_EXTRACTION=1` 开启（每 5 turn 经 `turn_end` 派生 LLM 调用，用主 provider/模型，进程内 ModelRegistry，不摸用户全局凭据）。`memory_*` 工具本身始终可用（单聊）。
+- **bash（聊天侧管理员专属）**：聊天用户里仅 `MINIPIBOT_ADMIN_USERIDS` 列出的管理员在**单聊**拿到 `run_whitelisted_command`；**群聊无 bash**。例外：定时任务会话注入白名单 bash（job prompt 由运营者配置，非聊天用户输入）；`minipibot chat`（本机终端，key `local:u:<用户名>`）是操作员运维形态，始终注入白名单 bash + 私有 memory。白名单模式逗号分隔、`*` 通配、锚定匹配（`src/tools/bash.ts`），默认 `uptime, free -m, df -h, vcgencmd measure_temp`；**不经 shell**：按空白切分后直接 argv `execFile` 执行，无引号/变量/glob 展开；含 shell 控制字符（`;` `&` `|` `$` 反引号 `<` `>` `(` `)` 引号、反斜杠、换行）的命令一律拒绝——即使 `*` 通配能匹配；120s 硬超时、输出截断 2 万字符。
+- **memory 初始化失败会使该单聊本轮失败**（当前实现：`createMemoryScope` 抛错 → 该轮以通用错误回复；无"无记忆降级"路径）；scope 目录按需惰性创建（无聊天前不建 `memories/`）。
+
+### 日志（已实现，src/logger.ts）
+
+- 零依赖轮转文件日志：`<stateDir>/logs/minipibot.log`（当前）+ `.1` + `.2`；单文件上限 50MiB、最多 3 个文件，轮转整体位移、**最旧的被删除覆盖**。
+- 大小/数量为**固定默认值，无环境变量可调**；级别默认 `info`，env `MINIPIBOT_LOG_LEVEL`（debug/info/warn/error）控制；默认镜像 stdout（systemd 下 journald 可见）。
+- `log.init()` 之前的调用只输出 stdout，不落盘。
+
+### 部署要点（建议值，实施时细化）
+
+- Node 24 LTS 经 NodeSource apt（pi 要求 engines >=22.19；Pi OS 自带 apt Node 太旧；nvm 不适合系统服务；OS 大版本升级后需重装）。
+- 依赖安装：Pi 上 `npm ci --omit=dev`——devDependencies 仅 `typescript` / `@types/node`（`npm run build` 类型检查用），运行时不需要。
+- systemd：**先 Type=simple 起步**（pi 不带 sd_notify，看门狗心跳需应用层自实现，实现后再升级 Type=notify + WatchdogSec=30s）；Restart=always / RestartSec=5（通道终态退出——重连/认证耗尽或被踢下线——依赖它拉起）；内存护栏 MemoryHigh=350M / MemoryMax=450M（见 unit）；硬件看门狗 `dtparam=watchdog=on` + `RuntimeWatchdogSec=10s`。
+- SD 保护：保持 Pi OS 默认 journald volatile + fstab `noatime` + 禁用 dphys-swapfile；进程写盘点均有界——会话 JSONL（重开时检查轮转）、memory 快照、日志（轮转）。
+- 更新流：Tailscale SSH → `git fetch origin && git reset --hard origin/main && npm ci --omit=dev && systemctl restart`；不做 cron 自动拉取。
+- 主要风险：断电坏 SD（第一故障源）、OOM 杀进行中会话（聊天会话可从 JSONL 恢复，进行中的一轮会丢）、NodeSource 随 OS 升级损坏。
+
+### 复用清单（复用原则的落实账本，随实现更新）
+
+| 能力 | 方案 | 说明 |
+|---|---|---|
+| 跨会话 memory | **复用扩展 `@amaster.ai/pi-memory@^0.1.42`（已集成）** | Mode 2 宿主控制，每 chatKey 私有 MemoryStore（`stateDir/memories/<sanitizeId(chatKey)>/`，单聊才有，群聊无）；`memory_*` 工具 + `appendSystemPrompt` 快照注入；快照只在 `store.loadFromDisk()` 重建——写类工具成功后宿主刷新（`src/memory.ts` 包装层）；后台 extraction 默认关（`MINIPIBOT_MEMORY_EXTRACTION=1`），开启时每 5 turn 经 `turn_end` 驱动、用主模型 |
+| 压缩 compaction | **SDK 内建（已启用兜底）** | `SettingsManager.inMemory({compaction:{enabled:true}})`；短会话主要靠 dispose，compaction 仅兜底 |
+| Session 管理 | **SDK 内建 + 宿主路由（已实现）** | 聊天 = `SessionManager.continueRecent` 持久 JSONL（`stateDir/sessions/<净化 chatKey>/`）+ TTL dispose 释放资源、重开恢复上下文；定时任务 = `SessionManager.inMemory()` 即用即弃；重开时超 `MINIPIBOT_SESSION_MAX_BYTES` 轮转 `chat.old`（非实时硬限） |
+| 权限 | **自研白名单（已实现）** | **SDK 无内建 per-call 审批**（headless 无审批 UI）；内建工具全关（`noTools:"builtin"`）；bash：管理员单聊 + 运营者配置的定时任务注入 `run_whitelisted_command`（模式白名单 + 直接 argv 无 shell（元字符拒绝）+ 超时 + 截断，`src/tools/bash.ts`）；群聊无 bash。未来可选：`permission-gate.ts` / pi-automode（规划项，暂未引入） |
+| 定时调度 | **自研 `src/scheduler.ts`（已实现）** | pi-schedule/pi-cron 均假设"单一活跃会话"，与 per-chat 会话模型不匹配；自研零依赖 interval 调度，`jobs.json` 配置，per-job 防重入 + 错误隔离 |
+| 企微通道 | **官方 `@wecom/aibot-node-sdk@^1.0.7`（已集成）** | AI Bot WebSocket 长连接，纯出站（NAT 友好）；SDK 承担认证/心跳/退避重连；上层 `WeComBotClient`（`src/channel/wecom.ts`）做 msgid 去重、Markdown 分帧（≤20480B）、瞬断交 SDK 重连、终态（重连/认证耗尽或被踢下线）退出交 systemd。弃用早期自研 KF sync_msg 轮询方案 |
+
+## 验证状态（重要：勿把估算当实测）
+
+- **已验证（macOS，Node v26.13.1）**：`npm run build` 类型检查通过；`npm test` 全绿（数量不写入文档，避免过时）；离线冒烟（`MINIPIBOT_WECOM_ENABLED=0` + 临时 stateDir 子进程）确认文件日志落盘、memory 惰性初始化（无用例前不建 memories 目录）、SIGTERM 优雅退出（exit 0）。
+- **未连接真实企业微信**：通道与 SDK 交互经 fake transport 做单元测试，真实智能机器人凭据/联通性未验证。
+- **未在树莓派上运行**：上文资源预算表与 systemd 护栏数值，除 macOS 的 SDK import RSS（92.5MB 实测）外均为估算/建议值；对外表述不得写成 Pi 实测。
+- 上机待办三点实测：import 后 RSS、10 轮会话后 RSS、峰值 RSS（systemd MemoryCurrent + process.memoryUsage() 打点）。
+
+## Git 工作流与部署
+
+- 远程：`git@github.com:jonyangx/MiniPiBot.git`。日常开发在 **develop** 分支，稳定后合入 main；develop 目前仅本地存在，首次推送用 `git push -u origin develop`。
+- 开发在 macOS 本机进行，设备端验证部署到树莓派：git 同步后以 systemd 服务方式常驻（详见「部署要点」与 `deploy/minipibot.service`）。
+- 本仓库位于多项目工作区 `/Users/jon/opensource` 内；父目录另有独立 git 仓库（origin 指向 claude-evolver），两者互不相干，勿混淆。
+
+## 构建 / 测试
+
+技术栈：TypeScript **erasable 语法**（禁 enum/namespace/参数属性），Node strip-types 直接运行（>=22.19，Pi 上装 Node 24 LTS）。
+
+```bash
+npm install        # 运行时依赖：pi-coding-agent 1.6.1、@wecom/aibot-node-sdk、@amaster.ai/pi-memory；devDeps 仅类型检查用
+npm run build      # tsc --noEmit 类型检查（必须过）
+npm test           # node --test test/（wecom / session / router / bash / scheduler / memory / logger；session 等含真实本地 SDK 装配用例，非全部 fake）
+npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器（env 见 src/config.ts）
+```
+
+- 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
+- 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId> [--base-url URL] [--api-key KEY]` / `--copy-global [--overwrite]` 从全局 pi `models.json` 复制 / `--remove <provider>`）；`--set` 同步写 `<stateDir>/env`（600 权限），loadConfig 按“真实环境变量 > state/env 文件 > 默认值”解析，改后重启生效
+- 通道配置：`minipibot setup channel wecom`（查看，掩码+来源）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`；**主存储为 `<stateDir>/channels.json`（600 权限，启动自动加载，支持 `"$ENV"` secret 插值），同时同步 `<stateDir>/env` 兼容迁移**；配置优先级：真实环境变量 > channels.json > state/env > 默认；doctor 可验证生效值
+- 定时任务配置：`minipibot setup job`（列表）/ `setup job add <name> --every <1h\|30m\|90s\|ms> --prompt <文本>`（添加/覆盖）/ `setup job remove <name>`；写入 `<stateDir>/jobs.json`，重启服务生效，结果经 `WECOM_NOTIFY_CHATID` 推送
+- 配置默认值统一在 `src/config.ts`，env 一览：
+
+| env 变量 | 默认 | 说明 |
+|---|---|---|
+| `MINIPIBOT_STATE_DIR` | `./state`（已 gitignore） | 状态根目录：会话/记忆/日志/jobs.json/models.json/.pi |
+| `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
+| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.json` 持久化，真实环境变量优先） |
+| `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
+| `MINIPIBOT_MODELS_JSON` | `<stateDir>/models.json` | pi 原生外部模型配置；存在才加载，启动时读一次 |
+| `MINIPIBOT_MODEL_PROVIDER` | `anthropic` | 默认 provider（可由 `setup --set` 持久化到 `<stateDir>/env`） |
+| `MINIPIBOT_MODEL_ID` | `claude-haiku-4-5` | 默认模型 id（可由 `setup --set` 持久化到 `<stateDir>/env`） |
+| `<PROVIDER>_API_KEY` | 空 | 运行时凭据（如 `ANTHROPIC_API_KEY`）；或 `.pi/auth.json` |
+| `MINIPIBOT_SESSION_IDLE_TTL_MS` | `900000` | 聊天会话闲置 TTL（15min）；dispose 只释放内存，上下文持久化可恢复 |
+| `MINIPIBOT_TURN_TIMEOUT_MS` | `120000` | 单轮对话超时 |
+| `MINIPIBOT_MAX_ACTIVE_SESSIONS` | `16` | 同时活跃会话数上限 |
+| `MINIPIBOT_QUEUE_MAX` | `8` | 单会话忙时排队上限；排队消息在下一轮合并提交 |
+| `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开时的 JSONL 轮转阈值（非实时硬上限）：超限转 `chat.old` 并开新会话 |
+| `MINIPIBOT_MEMORY_EXTRACTION` | `0` | `1` = 开启后台记忆抽取（每 5 turn 调 LLM） |
+| `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔）；仅管理员单聊注入 bash |
+| `MINIPIBOT_BASH_ALLOWLIST` | `uptime,free -m,df -h,vcgencmd measure_temp` | 白名单命令模式（逗号分隔，`*` 通配） |
+| `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error（大小/数量固定不可配） |
+
+- 部署单元：`deploy/minipibot.service`（Type=simple 起步，实现 sd_notify 心跳后升级 Type=notify）。
+- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.json 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）、`src/cli.ts` + `bin/minipibot.js`（CLI：start/stop/restart/status/chat/setup/doctor，npm link 全局安装）、`src/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/setup.ts`（模型配置：models.json 设置/复制/校验 + env 持久化）、`src/doctor.ts`（doctor 体检项与 --fix）。

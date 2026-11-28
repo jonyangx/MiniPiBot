@@ -1,0 +1,193 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	ModelRegistry,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	type AgentSession,
+	type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { sanitizeId, type AppConfig } from "../config.ts";
+import type { MemoryScope } from "../memory.ts";
+import { log } from "../logger.ts";
+
+export type BotModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
+
+export interface BotRuntime {
+	modelRuntime: ModelRuntime;
+	model: BotModel;
+}
+
+/**
+ * 进程级唯一 ModelRuntime + 模型解析（多会话共享，2GB 档不养多份副本）。
+ * 外部模型配置：<stateDir>/models.json 存在即经 modelsPath 加载（pi 原生
+ * 机制，见 deploy/models.example.json）——修改后重启服务，无需改代码。
+ */
+export async function createBotRuntime(
+	config: AppConfig,
+	apiKey?: string,
+	opts?: { inMemoryModelStore?: boolean },
+): Promise<BotRuntime> {
+	const modelRuntime = await ModelRuntime.create({
+		authPath: path.join(config.agentDir, "auth.json"),
+		// 省略会回退 ~/.pi/agent/models.json；null 显式禁用全局配置与磁盘模型缓存。
+		modelsPath: fs.existsSync(config.modelsJsonPath) ? config.modelsJsonPath : null,
+		// doctor/chat 探测用内存模型库，不与服务争抢 models-store.json 缓存文件。
+		...(opts?.inMemoryModelStore
+			? { modelsStore: { read: async () => undefined, write: async () => {}, delete: async () => {} } as never }
+			: {}),
+	});
+	const initError = modelRuntime.getError();
+	if (initError) throw new Error(`model catalog error: ${initError}`);
+	if (apiKey) await modelRuntime.setRuntimeApiKey(config.modelProvider, apiKey);
+	const model =
+		modelRuntime.getModel(config.modelProvider, config.modelId) ??
+		(await modelRuntime.getAvailable())[0];
+	if (!model) {
+		throw new Error(
+			`no model available (provider=${config.modelProvider} id=${config.modelId}); check credentials or models.json`,
+		);
+	}
+	return { modelRuntime, model };
+}
+
+/**
+ * 每个会话一个私有目录的持久 JSONL（多轮对话跨 TTL/重启存续）。
+ * 超过 sessionMaxBytes 轮转为 chat.old（仅保留一份），有界磁盘占用。
+ */
+export function openChatSessionManager(config: AppConfig, chatKey: string): SessionManager {
+	const dir = path.join(config.stateDir, "sessions", sanitizeId(chatKey));
+	fs.mkdirSync(dir, { recursive: true });
+	// SDK 使用时间戳/UUID 文件名，必须检查实际 getSessionFile()。
+	const manager = SessionManager.continueRecent(config.stateDir, dir);
+	const file = manager.getSessionFile();
+	if (file && fs.existsSync(file) && fs.statSync(file).size > config.sessionMaxBytes) {
+		fs.renameSync(file, path.join(dir, "chat.old"));
+		log.info("[session] oversized transcript rotated");
+		return SessionManager.create(config.stateDir, dir);
+	}
+	return manager;
+}
+
+/**
+ * 会话工厂。装配不变量：
+ * - noTools: "builtin" —— 内建 read/bash/edit/write 全部不暴露；customTools
+ *   按调用方注入（memory_* / 白名单 bash）。注意不能传 tools: []：显式空
+ *   allowlist 会连同 customTools 一起过滤。
+ * - sessionManager 由调用方显式给出：聊天 = openChatSessionManager（持久），
+ *   定时任务 = SessionManager.inMemory()（即用即弃）。
+ * - compaction 内建开启兜底；cacheWarming off；thinkingLevel off。
+ * - memory scope：工具 + appendSystemPrompt 注入（该 scope 私有）。
+ */
+export async function createBotSession(opts: {
+	config: AppConfig;
+	modelRuntime: ModelRuntime;
+	model: BotModel;
+	cwd?: string;
+	sessionManager?: SessionManager;
+	customTools?: ToolDefinition[];
+	memory?: MemoryScope;
+}): Promise<AgentSession> {
+	const { config } = opts;
+	const settings = SettingsManager.inMemory({
+		cacheWarming: "off",
+		compaction: { enabled: true },
+		retry: { enabled: true, maxRetries: 3 },
+	});
+
+	const loader = new DefaultResourceLoader({
+		cwd: opts.cwd ?? config.stateDir,
+		agentDir: config.agentDir,
+		settingsManager: settings,
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		...(opts.memory ? { appendSystemPrompt: opts.memory.appendSystemPrompt } : {}),
+	});
+	await loader.reload();
+
+	const { session } = await createAgentSession({
+		cwd: opts.cwd ?? config.stateDir,
+		agentDir: config.agentDir,
+		model: opts.model,
+		thinkingLevel: "off",
+		modelRuntime: opts.modelRuntime,
+		settingsManager: settings,
+		resourceLoader: loader,
+		sessionManager: opts.sessionManager ?? SessionManager.inMemory(),
+		noTools: "builtin",
+		customTools: [...(opts.customTools ?? []), ...(opts.memory ? opts.memory.tools : [])],
+	});
+	return session;
+}
+
+function assistantText(message: unknown): string {
+	const m = message as { role?: string; content?: unknown };
+	if (m?.role !== "assistant") return "";
+	if (typeof m.content === "string") return m.content;
+	if (Array.isArray(m.content)) {
+		return m.content
+			.map((b) => ((b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : ""))
+			.join("");
+	}
+	return "";
+}
+
+export interface TurnResult {
+	/** 本轮最终 assistant 文本（message_end 权威值；空 = 无有效输出） */
+	text: string;
+	timedOut: boolean;
+}
+
+/**
+ * 一轮对话：prompt 前先订阅，超时 abort。返回值只取**本轮** message_end 的
+ * assistant 文本——getLastAssistantText() 在失败/中止轮会漏回上一轮答案，
+ * 不能用。超时只发信号；prompt() 真正 settle（含重试）后才返回，调用方的
+ * 会话队列据此保证下一条消息不会与在途轮并发。
+ */
+export type TurnSession = Pick<AgentSession, "subscribe" | "prompt" | "abort" | "waitForIdle" | "dispose">;
+
+export async function runTurn(
+	session: TurnSession,
+	text: string,
+	opts: { timeoutMs?: number; onDelta?: (delta: string) => void } = {},
+): Promise<TurnResult> {
+	let last = "";
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "message_end") {
+			if ((event.message as { role?: string }).role === "assistant") last = assistantText(event.message);
+		} else if (opts.onDelta && event.type === "message_update") {
+			const ev = event.assistantMessageEvent;
+			if (ev?.type === "text_delta" && typeof ev.delta === "string") opts.onDelta(ev.delta);
+		}
+	});
+	let timedOut = false;
+	const timer =
+		opts.timeoutMs && opts.timeoutMs > 0
+			? setTimeout(() => {
+					timedOut = true;
+					void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
+				}, opts.timeoutMs)
+			: undefined;
+	try {
+		await session.prompt(text);
+	} finally {
+		try {
+			await session.waitForIdle(); // 包括 SDK 自动重试/队列，agent_settled 才算本轮完成
+		} finally {
+			if (timer) clearTimeout(timer);
+			unsubscribe();
+		}
+	}
+	return { text: last, timedOut };
+}
+
+/** 供 memory extraction 注入，避免子代理摸到用户全局凭据。 */
+export function memoryModelRegistry(modelRuntime: ModelRuntime): ModelRegistry {
+	return new ModelRegistry(modelRuntime);
+}
