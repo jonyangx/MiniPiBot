@@ -158,7 +158,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/子目录与 `.env` 模板（600）；会话/记忆/日志/jobs.yaml/channels.yaml/models.json/.pi 均在此 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories** 与 `.env` 模板（600，600 权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.yaml/channels.yaml/models.json/.pi 均在此 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.yaml` 持久化，真实环境变量优先） |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |

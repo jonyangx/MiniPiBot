@@ -71,7 +71,7 @@ function readEnvFileAt(p: string): Record<string, string> {
  */
 export function ensureGlobalHome(stateDir: string): void {
 	fs.mkdirSync(stateDir, { recursive: true });
-	for (const dir of ["skills", "commands", "logs"]) {
+	for (const dir of ["skills", "commands", "logs", "memories"]) {
 		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
 	}
 	try {

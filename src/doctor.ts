@@ -183,7 +183,7 @@ export async function runDoctor(
 	}
 
 	// ---- 状态目录（--fix 时最先执行，后续检查受益） ----
-	const wantedDirs = [config.stateDir, config.agentDir, path.join(config.stateDir, "logs")];
+	const wantedDirs = [config.stateDir, config.agentDir, path.join(config.stateDir, "logs"), path.join(config.stateDir, "memories")];
 	const missing = wantedDirs.filter((d) => !fs.existsSync(d));
 	let dirsCheck: DoctorCheck;
 	if (missing.length === 0) {

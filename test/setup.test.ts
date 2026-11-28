@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { parse as parseYamlPkg } from "yaml";
-import { loadConfig } from "../src/config.ts";
+import { ensureGlobalHome, loadConfig } from "../src/config.ts";
 import {
 	addJob,
 	copyModelsJson,
@@ -380,6 +380,22 @@ test("addJob: 未知顶层字段保留（YAML），损坏文件重建", () => {
 	fs.writeFileSync(jobsPath, "not yaml: [");
 	addJob(jobsPath, "j2", 1000, "p"); // 损坏文件按空重建，不抛
 	assert.deepEqual(readJobYaml(jobsPath).jobs.map((j) => j.name), ["j2"]);
+});
+
+test("ensureGlobalHome: 启动创建 skills/commands/logs/memories 与 .env 模板，已存在不覆盖", () => {
+	const dir = tmpDir();
+	ensureGlobalHome(dir);
+	for (const sub of ["skills", "commands", "logs", "memories"]) {
+		assert.ok(fs.existsSync(path.join(dir, sub)), `${sub}/ 应存在`);
+	}
+	const dotenv = path.join(dir, ".env");
+	assert.ok(fs.existsSync(dotenv), ".env 模板应存在");
+	assert.match(fs.readFileSync(dotenv, "utf8"), /MiniPiBot 全局配置/);
+
+	// 二次调用不覆盖已有 .env
+	fs.writeFileSync(dotenv, "MY_KEY=v1\n");
+	ensureGlobalHome(dir);
+	assert.equal(fs.readFileSync(dotenv, "utf8"), "MY_KEY=v1\n");
 });
 
 test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", () => {
