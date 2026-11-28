@@ -18,7 +18,8 @@
   "dependencies": {
     "@amaster.ai/pi-memory": "^0.1.42",
     "@earendil-works/pi-coding-agent": "1.6.1",
-    "@wecom/aibot-node-sdk": "^1.0.7"
+    "@wecom/aibot-node-sdk": "^1.0.7",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^24",

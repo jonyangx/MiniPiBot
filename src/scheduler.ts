@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { parse as parseYaml } from "yaml";
 
 export interface JobDef {
 	name: string;
@@ -6,11 +7,16 @@ export interface JobDef {
 	prompt: string;
 }
 
-/** Load jobs from <stateDir>/jobs.json: { "jobs": [{ name, intervalMs, prompt }] }. */
+/** Load jobs from <stateDir>/jobs.yaml; falls back to legacy jobs.json. */
 export function loadJobs(jobsPath: string): JobDef[] {
 	try {
-		const raw = fs.readFileSync(jobsPath, "utf8");
-		const parsed = JSON.parse(raw) as { jobs?: JobDef[] };
+		let p = jobsPath;
+		if (!fs.existsSync(p) && p.endsWith(".yaml")) {
+			const legacy = p.replace(/\.yaml$/, ".json");
+			if (fs.existsSync(legacy)) p = legacy;
+		}
+		const raw = fs.readFileSync(p, "utf8");
+		const parsed = (p.endsWith(".json") ? JSON.parse(raw) : parseYaml(raw)) as { jobs?: JobDef[] };
 		return (parsed.jobs ?? []).filter(
 			(j) =>
 				typeof j.name === "string" &&

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 import { createBotRuntime } from "./agent/session.ts";
 import type { AppConfig } from "./config.ts";
 import { MAX_LOG_BYTES } from "./logger.ts";
@@ -106,6 +107,7 @@ function permissionChecks(config: AppConfig): DoctorCheck {
 	const items: { p: string; want: number; label: string }[] = [
 		{ p: config.stateDir, want: 0o700, label: "state 目录权限" },
 		{ p: path.join(config.stateDir, "env"), want: 0o600, label: "env 文件权限" },
+		{ p: path.join(config.stateDir, ".env"), want: 0o600, label: ".env 权限" },
 		{ p: path.join(config.agentDir, "auth.json"), want: 0o600, label: "auth.json 权限" },
 	];
 	const looseOf = () =>
@@ -313,9 +315,14 @@ export async function runDoctor(
 		}
 	}
 
-	// ---- jobs.json ----
+	// ---- jobs.yaml（兼容读旧 jobs.json）----
 	try {
-		const parsed = JSON.parse(ctx.readText(path.join(config.stateDir, "jobs.json"))) as { jobs?: unknown[] };
+		let jobsPath = path.join(config.stateDir, "jobs.yaml");
+		if (!ctx.exists(jobsPath) && ctx.exists(path.join(config.stateDir, "jobs.json"))) {
+			jobsPath = path.join(config.stateDir, "jobs.json");
+		}
+		const raw = ctx.readText(jobsPath);
+		const parsed = (jobsPath.endsWith(".json") ? JSON.parse(raw) : parseYaml(raw)) as { jobs?: unknown[] };
 		const jobs = parsed.jobs ?? [];
 		const valid = jobs.filter(
 			(j) =>
@@ -327,7 +334,7 @@ export async function runDoctor(
 		).length;
 		const invalid = jobs.length - valid;
 		if (jobs.length === 0) {
-			checks.push({ id: "jobs", label: "定时任务", status: "info", detail: "jobs.json 无任务" });
+			checks.push({ id: "jobs", label: "定时任务", status: "info", detail: "jobs.yaml 无任务" });
 		} else if (invalid > 0) {
 			checks.push({
 				id: "jobs", label: "定时任务", status: "warn",
@@ -339,12 +346,12 @@ export async function runDoctor(
 		}
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-			checks.push({ id: "jobs", label: "定时任务", status: "info", detail: "未配置 jobs.json" });
+			checks.push({ id: "jobs", label: "定时任务", status: "info", detail: "未配置 jobs.yaml（setup job add 添加）" });
 		} else {
 			checks.push({
 				id: "jobs", label: "定时任务", status: "error",
-				detail: `jobs.json 解析失败: ${(err as Error).message}`,
-				suggestion: "修正 JSON 语法",
+				detail: `jobs.yaml 解析失败: ${(err as Error).message}`,
+				suggestion: "修正 YAML 语法",
 			});
 		}
 	}

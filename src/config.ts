@@ -40,20 +40,24 @@ function env(name: string, fallback = ""): string {
 }
 
 /**
- * 读取 <stateDir>/env（KEY=VALUE 行，systemd EnvironmentFile 同格式）。
- * 仅作 process.env 的补充：真实环境变量优先，文件值兜底 —— setup 命令持久化的默认模型由此生效。
+ * 读取 dotenv 文件（KEY=VALUE，支持引号与行内注释）。
+ * 用于 <stateDir>/.env（用户全局密钥）与 <stateDir>/env（systemd EnvironmentFile 兼容）。
  */
-function readStateEnvFile(stateDir: string): Record<string, string> {
+function readEnvFileAt(p: string): Record<string, string> {
 	const out: Record<string, string> = {};
 	try {
-		const p = path.join(stateDir, "env");
 		if (!fs.existsSync(p)) return out;
 		for (const line of fs.readFileSync(p, "utf8").split("\n")) {
 			const trimmed = line.trim();
 			if (!trimmed || trimmed.startsWith("#")) continue;
 			const eq = trimmed.indexOf("=");
 			if (eq <= 0) continue;
-			out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+			const key = trimmed.slice(0, eq).trim();
+			let value = trimmed.slice(eq + 1).trim();
+			if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+				value = value.slice(1, -1);
+			}
+			out[key] = value;
 		}
 	} catch {
 		/* 读取失败按空处理 */
@@ -61,12 +65,40 @@ function readStateEnvFile(stateDir: string): Record<string, string> {
 	return out;
 }
 
-/** env 查找：真实环境变量优先，其次 <stateDir>/env，最后 fallback。 */
+/**
+ * 全局 HOME 目录：默认 ~/.minipibot（可用 MINIPIBOT_STATE_DIR 显式覆盖）。
+ * 启动时创建 skills/commands/logs 子目录并初始化 .env 模板（已存在不覆盖）。
+ */
+export function ensureGlobalHome(stateDir: string): void {
+	fs.mkdirSync(stateDir, { recursive: true });
+	for (const dir of ["skills", "commands", "logs"]) {
+		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
+	}
+	try {
+		fs.chmodSync(stateDir, 0o700);
+	} catch {
+		/* chmod 失败不致命 */
+	}
+	const dotenv = path.join(stateDir, ".env");
+	if (!fs.existsSync(dotenv)) {
+		fs.writeFileSync(dotenv, [
+			"# MiniPiBot 全局配置（密钥/凭据等；不提交 git，权限建议 600）",
+			"# 例: ANTHROPIC_API_KEY=sk-...",
+			"# 例: WECOM_BOT_ID=...",
+			"",
+		].join("\n"), { mode: 0o600 });
+	}
+}
+
+/** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */
 function makeEnvLookup(stateDir: string) {
-	const fileEnv = readStateEnvFile(stateDir);
+	const dotenv = readEnvFileAt(path.join(stateDir, ".env"));
+	const fileEnv = readEnvFileAt(path.join(stateDir, "env"));
 	return (name: string, fallback = ""): string => {
 		const v = process.env[name];
 		if (v !== undefined && v !== "") return v;
+		const dv = dotenv[name];
+		if (dv !== undefined && dv !== "") return dv;
 		const fv = fileEnv[name];
 		if (fv !== undefined && fv !== "") return fv;
 		return fallback;
@@ -86,7 +118,8 @@ function positiveInt(name: string, fallback: number, lookup: (n: string, fb?: st
 }
 
 export function loadConfig(): AppConfig {
-	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", "./state"));
+	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(process.env.HOME || ".", ".minipibot")));
+	ensureGlobalHome(stateDir);
 	const envf = makeEnvLookup(stateDir);
 	const agentDir = path.join(stateDir, ".pi");
 	fs.mkdirSync(agentDir, { recursive: true });
@@ -111,8 +144,8 @@ export function loadConfig(): AppConfig {
 			.map((s) => s.trim())
 			.filter(Boolean),
 		wecom: (() => {
-			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
-			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
+			// 优先级：真实环境变量 > channels.yaml（$ENV 插值） > <stateDir>/env > 默认
+			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.yaml"), "wecom");
 			const pick = (k: string, fallback = ""): string => {
 				if (process.env[k]) return process.env[k];
 				if (fromJson[k]) return fromJson[k];
