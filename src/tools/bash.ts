@@ -5,21 +5,104 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 const execFileP = promisify(execFile);
 
 /**
- * Allowlist pattern → anchored regex. "*" matches any run of characters,
+ * 线性 glob 匹配：按 "*" 分段顺序扫描，无正则回溯——超长输入 + 多通配模式也只花
+ * O(段数×长度) 时间（评审实测：旧 "*"→".*" 翻译在 2 通配 × 4KB 不匹配输入上阻塞
+ * 事件循环 ~36s）。语义与旧翻译一致：* 匹配任意字符序列（含空），其余按字面匹配。
+ */
+export function globMatch(pattern: string, text: string): boolean {
+	const segs = pattern.split("*");
+	if (segs.length === 1) return text === segs[0];
+	let pos = 0;
+	const first = segs[0] ?? "";
+	if (first) {
+		if (!text.startsWith(first)) return false;
+		pos = first.length;
+	}
+	const last = segs[segs.length - 1] ?? "";
+	// 尾段被 endsWith 钉在末尾；中间段的最早出现不得侵入尾段的钉住区。
+	const endLimit = text.length - last.length;
+	for (let i = 1; i < segs.length - 1; i++) {
+		const seg = segs[i] ?? "";
+		if (!seg) continue;
+		const found = text.indexOf(seg, pos);
+		if (found < 0 || found + seg.length > endLimit) return false;
+		pos = found + seg.length;
+	}
+	if (last) return text.endsWith(last) && endLimit >= pos;
+	return true;
+}
+
+/**
+ * Allowlist pattern → anchored match. "*" matches any run of characters,
  * everything else is matched literally after whitespace collapsing.
  */
 export function matchesAllowlist(command: string, patterns: string[]): boolean {
 	const cmd = command.trim().replace(/\s+/g, " ");
 	// 禁止 shell 控制字符，即使模式含通配符也不能放行链式/替换命令。
 	if (cmd === "" || /[;&|$`<>()\\\r\n'\"]/.test(command)) return false;
+	return patterns.some((p) => globMatch(p.trim().replace(/\s+/g, " "), cmd));
+}
+
+/** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"。 */
+export function matchesSensitive(command: string, patterns: string[]): boolean {
+	const cmd = command.toLowerCase();
+	return patterns.some((p) => p !== "" && cmd.includes(p.toLowerCase()));
+}
+
+/**
+ * 硬拒清单：argv 首词及其 basename 匹配（/sbin/shutdown → shutdown 绕过无效），
+ * `*` 仅作后缀通配（mkfs* → mkfs.ext4）；busybox/toybox 类多调用二进制追加
+ * argv[1]（busybox mkfs.ext4 → mkfs.ext4）。已知边界：`nice dd` 等包装器首词
+ * 仍绕过——默认白名单不含此类通配，运营者扩白名单时须知。
+ */
+export function matchesHardDeny(command: string, patterns: string[]): boolean {
+	const argv = command.trim().split(/\s+/).map((w) => w.toLowerCase());
+	if (argv.length === 0) return false;
+	const candidates = new Set<string>();
+	const add = (w: string): void => {
+		candidates.add(w);
+		const base = w.split("/").pop();
+		if (base) candidates.add(base);
+	};
+	add(argv[0]);
+	// busybox/toybox 探测对任一候选（含 basename）测试：/bin/busybox dd 的 argv[1] 也要进候选。
+	const isMulticall = [...candidates].some((c) => /^(busybox|toybox)$/.test(c));
+	if (isMulticall && argv.length > 1) add(argv[1]);
 	return patterns.some((p) => {
-		const escaped = p
-			.trim()
-			.replace(/\s+/g, " ")
-			.replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-			.replace(/\*/g, ".*");
-		return new RegExp(`^${escaped}$`).test(cmd);
+		const pat = p.trim().toLowerCase();
+		if (!pat) return false;
+		return pat.endsWith("*")
+			? [...candidates].some((c) => c.startsWith(pat.slice(0, -1)))
+			: candidates.has(pat);
 	});
+}
+
+/** 相对路径穿越：任一 token 的路径段含 ".."（a..b 不算）。白名单内也不放行。 */
+export function containsParentDir(command: string): boolean {
+	return command.trim().split(/\s+/).some((tok) => tok.split("/").includes(".."));
+}
+
+/** 超长命令直接拒绝：多通配白名单 + 无上限输入存在多项式回溯（ReDoS），也压滥用面。 */
+export const MAX_COMMAND_CHARS = 4096;
+
+export type CommandVerdict = "run" | "reject" | "reject-sensitive" | "reject-harddeny";
+
+/**
+ * 三级分类（shell 安全原则）：元字符 → 硬拒清单 → 敏感目标 → 白名单。
+ * 硬拒/敏感优先于白名单：白名单放行不了密钥读取与系统破坏命令；
+ * 元字符拒绝任何配置都不可绕过。
+ */
+export function classifyCommand(
+	command: string,
+	opts: { allowlist: string[]; sensitivePatterns?: string[]; hardDeny?: string[] },
+): CommandVerdict {
+	const cmd = command.trim().replace(/\s+/g, " ");
+	if (cmd === "" || /[;&|$`<>()\\\r\n'\"]/.test(command)) return "reject";
+	if (command.length > MAX_COMMAND_CHARS) return "reject";
+	if (matchesHardDeny(cmd, opts.hardDeny ?? [])) return "reject-harddeny";
+	if (matchesSensitive(cmd, opts.sensitivePatterns ?? [])) return "reject-sensitive";
+	if (containsParentDir(cmd)) return "reject";
+	return matchesAllowlist(command, opts.allowlist) ? "run" : "reject";
 }
 
 /**
@@ -33,6 +116,10 @@ export function createBashTool(opts: {
 	timeoutMs?: number;
 	maxOutputChars?: number;
 	cwd?: string;
+	/** 敏感目标子串（命中即拒，白名单也不可越过）；不传 = 不启用该层 */
+	sensitivePatterns?: string[];
+	/** 硬拒清单（argv 首词，`*` 后缀通配；任何配置不可越过）；不传 = 不启用该层 */
+	hardDeny?: string[];
 }): ToolDefinition {
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
@@ -52,11 +139,22 @@ export function createBashTool(opts: {
 	return {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
-		description: `Run a shell command on this machine. Only commands matching the operator allowlist (${opts.allowlist.join(", ")}) are accepted; anything else is rejected without running.`,
+		description: `Run a shell command on this machine. Only commands matching the operator allowlist (${opts.allowlist.join(", ")}) are accepted; anything else is rejected without running. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();
-			if (!matchesAllowlist(command, opts.allowlist)) {
+			const verdict = classifyCommand(command, {
+				allowlist: opts.allowlist,
+				sensitivePatterns: opts.sensitivePatterns,
+				hardDeny: opts.hardDeny,
+			});
+			if (verdict === "reject-harddeny") {
+				return textResult("FORBIDDEN: 命令命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。");
+			}
+			if (verdict === "reject-sensitive") {
+				return textResult("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
+			}
+			if (verdict !== "run") {
 				return textResult(
 					`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
 				);
@@ -67,6 +165,8 @@ export function createBashTool(opts: {
 				const { stdout, stderr } = await execFileP(executable, args, {
 					cwd: opts.cwd,
 					timeout: timeoutMs,
+					// 超时必杀：忽略 SIGTERM 的子进程不会悬挂 promise（无外部看门狗时关停会被拖住）。
+					killSignal: "SIGKILL",
 					signal: signal ?? undefined,
 					maxBuffer: 4 * 1024 * 1024,
 					encoding: "utf8",

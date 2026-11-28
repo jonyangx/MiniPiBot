@@ -34,6 +34,16 @@ export interface AppConfig {
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
 	adminUserids: string[];
+	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1：所有单聊用户注入 bash/a2a/claude（群聊不受影响，始终无工具） */
+	toolsForAllUsers: boolean;
+	/** 敏感目标子串（大小写不敏感，命中即拒；白名单也不可越过） */
+	sensitivePatterns: string[];
+	/** 系统级破坏命令硬拒清单（argv 首词，支持 * 后缀通配；任何配置不可越过） */
+	shellHardDeny: string[];
+	/** /update 的 git 仓库目录（默认进程工作目录） */
+	repoDir: string;
+	/** /update 拉取的远端 ref（origin/<updateRef>） */
+	updateRef: string;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
@@ -158,6 +168,17 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 export function loadConfig(): AppConfig {
 	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(process.env.HOME || ".", ".minipibot")));
 	ensureGlobalHome(stateDir);
+	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
+	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则
+	// 按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
+	// 注意只并 .env：其文档优先级（真实环境变量 > .env > channels.json > state/env）中位于
+	// channels.json 之上；state/env 在其下，并入会破坏 wecom 配置优先级，仍走 envf/systemd。
+	const mergeEnvFile = (p: string): void => {
+		for (const [k, v] of Object.entries(readEnvFileAt(p))) {
+			if (process.env[k] === undefined || process.env[k] === "") process.env[k] = v;
+		}
+	};
+	mergeEnvFile(path.join(stateDir, ".env"));
 	const envf = makeEnvLookup(stateDir);
 	const agentDir = path.join(stateDir, ".pi");
 	fs.mkdirSync(agentDir, { recursive: true });
@@ -175,6 +196,17 @@ export function loadConfig(): AppConfig {
 		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
+		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
+		sensitivePatterns: envf("MINIPIBOT_SENSITIVE_PATTERNS", ".env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		shellHardDeny: envf("MINIPIBOT_SHELL_HARD_DENY", "mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", process.cwd())),
+		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
 			.split(",")
 			.map((s) => s.trim())

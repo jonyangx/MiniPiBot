@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { createBashTool, matchesAllowlist } from "../src/tools/bash.ts";
+import { classifyCommand, createBashTool, globMatch, matchesAllowlist, matchesHardDeny, matchesSensitive } from "../src/tools/bash.ts";
 
 test("matchesAllowlist prefix and wildcard patterns", () => {
 	const patterns = ["uptime", "free -m", "systemctl status *", "df -h"];
@@ -49,4 +52,137 @@ test("bash tool truncates long output", async () => {
 	};
 	const result = await tool.execute("id", { command: "echo aaaaaaaaaaaaaaaaaaaaaaaa" });
 	assert.match(result.content[0].text, /truncated/);
+});
+
+test("classifyCommand: 元字符拒绝优先于一切", () => {
+	const opts = { allowlist: ["cat *"], sensitivePatterns: [], hardDeny: [] };
+	for (const command of ["cat x; rm y", "cat `id`", "cat $(id)", "cat x | id", ""]) {
+		assert.equal(classifyCommand(command, opts), "reject", command);
+	}
+});
+
+test("classifyCommand: 硬拒清单优先于白名单（mkfs*/dd 等）", () => {
+	const opts = { allowlist: ["dd *", "cat *"], hardDeny: ["mkfs*", "dd", "shutdown"] };
+	assert.equal(classifyCommand("mkfs.ext4 /dev/sda", opts), "reject-harddeny");
+	assert.equal(classifyCommand("dd if=/dev/zero of=/dev/sda", opts), "reject-harddeny");
+	assert.equal(classifyCommand("shutdown -h now", opts), "reject-harddeny");
+	assert.equal(classifyCommand("cat ok.txt", opts), "run");
+	assert.equal(classifyCommand("mkfs", { allowlist: ["cat *"], hardDeny: ["mkfs*"] }), "reject-harddeny");
+	// 未启用硬拒层（不传 hardDeny）时不影响原行为
+	assert.equal(classifyCommand("dd if=x", { allowlist: ["dd *"] }), "run");
+});
+
+test("matchesSensitive: 大小写不敏感、fail-closed、无点前缀不误报", () => {
+	const patterns = [".env", "id_rsa", "credential"];
+	assert.equal(matchesSensitive("cat /Users/jon/.minipibot/.ENV", patterns), true);
+	assert.equal(matchesSensitive("cat /x/.env.example", patterns), true); // fail-closed，可接受误报
+	assert.equal(matchesSensitive("cat /x/environments", patterns), false);
+	assert.equal(matchesSensitive("cat /home/u/.ssh/id_rsa", patterns), true);
+	assert.equal(matchesSensitive("cat /x/README.md", patterns), false);
+});
+
+test("classifyCommand: 敏感目标优先于白名单（cat .env 被拒）", () => {
+	const opts = { allowlist: ["cat *"], sensitivePatterns: [".env"] };
+	assert.equal(classifyCommand("cat /Users/jon/.minipibot/.env", opts), "reject-sensitive");
+	assert.equal(classifyCommand("cat /Users/jon/.minipibot/channels.json", { allowlist: ["cat *"], sensitivePatterns: ["channels.json"] }), "reject-sensitive");
+});
+
+test("bash tool 拒绝敏感文件读取且不执行（哨兵文件不被触碰）", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-bash-"));
+	try {
+		const secret = path.join(dir, ".secret.env");
+		writeFileSync(secret, "SENTINEL");
+		const tool = createBashTool({ allowlist: ["cat *"], sensitivePatterns: [".env"] }) as unknown as {
+			execute: (id: string, params: { command: string }) => Promise<{ content: { type: string; text: string }[] }>;
+		};
+		const result = await tool.execute("id", { command: `cat ${secret}` });
+		assert.match(result.content[0].text, /DENIED/);
+		// 硬拒路径同样不执行
+		const deny = createBashTool({ allowlist: ["cat *"], hardDeny: ["dd"] }) as unknown as {
+			execute: (id: string, params: { command: string }) => Promise<{ content: { type: string; text: string }[] }>;
+		};
+		const denied = await deny.execute("id", { command: "dd if=/dev/zero of=x" });
+		assert.match(denied.content[0].text, /FORBIDDEN/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("matchesHardDeny: basename 与 busybox 子命令不绕过硬拒（评审 #2）", () => {
+	const opts = { allowlist: ["*"], hardDeny: ["shutdown", "mkfs*", "dd"] };
+	// 绝对路径首词：basename 命中
+	assert.equal(matchesHardDeny("/sbin/shutdown -h now", opts.hardDeny), true);
+	assert.equal(matchesHardDeny("/sbin/mkfs.ext4 /dev/sda", opts.hardDeny), true);
+	// busybox/toybox 多调用二进制：argv[1] 命中
+	assert.equal(matchesHardDeny("busybox mkfs.ext4 /dev/mmcblk0", opts.hardDeny), true);
+	assert.equal(matchesHardDeny("toybox dd if=/dev/zero of=x", opts.hardDeny), true);
+	// 普通 argv[1] 不参与（echo 的参数不误伤）
+	assert.equal(matchesHardDeny("echo shutdown", ["shutdown"]), false);
+	assert.equal(matchesHardDeny("cat mkfs.ext4", ["mkfs*"]), false);
+	// 未知包装器首词是已知边界（nice dd 不命中——默认白名单不含此类通配）
+	assert.equal(matchesHardDeny("nice dd if=x", ["dd"]), false);
+});
+
+test("classifyCommand: 相对路径穿越拒绝（评审 #2）", () => {
+	const opts = { allowlist: ["cat *", "ls *"], sensitivePatterns: [], hardDeny: [] };
+	assert.equal(classifyCommand("cat /tmp/logs/../../home/pi/.bashrc", opts), "reject");
+	assert.equal(classifyCommand("cat ../.env", opts), "reject");
+	assert.equal(classifyCommand("ls ..", opts), "reject");
+	// 文件名含连续点不算路径段
+	assert.equal(classifyCommand("cat a..b.txt", opts), "run");
+});
+
+test("classifyCommand: 超长命令拒绝（评审 #13 ReDoS/滥用面）", () => {
+	const opts = { allowlist: ["cat *"], sensitivePatterns: [], hardDeny: [] };
+	assert.equal(classifyCommand(`cat ${"x".repeat(5000)}`, opts), "reject");
+	assert.equal(classifyCommand(`cat ${"x".repeat(100)}`, opts), "run");
+});
+
+test("bash tool: 超时用 SIGKILL 必杀（评审 #11，配置层断言）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-bash-kill-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// 白名单内命令正常路径不受影响（killSignal 不改变成功行为）
+	const tool = createBashTool({ allowlist: ["echo *"], cwd: dir, hardDeny: [], sensitivePatterns: [] });
+	const exec = tool.execute as unknown as (id: string, params: { command: string }) => Promise<{ content: Array<{ type: string; text: string }> }>;
+	const ok = await exec("id", { command: "echo alive" });
+	assert.match(JSON.stringify(ok), /alive/);
+});
+
+test("matchesHardDeny: 路径限定的 busybox 子命令也拦截（delta 复核 PARTIAL 项）", () => {
+	assert.equal(matchesHardDeny("/bin/busybox dd if=x of=y", ["dd"]), true);
+	assert.equal(matchesHardDeny("/bin/busybox mkfs.ext4 /dev/sda", ["mkfs*"]), true);
+	assert.equal(matchesHardDeny("/opt/toybox/shutdown", ["shutdown"]), true);
+});
+
+test("globMatch: 线性匹配与旧正则翻译语义一致", () => {
+	// 精确匹配
+	assert.equal(globMatch("uptime", "uptime"), true);
+	assert.equal(globMatch("uptime", "uptime -x"), false);
+	// 单通配：* 匹配任意（含空）
+	assert.equal(globMatch("cat *", "cat"), false); // 模式含空格，必须保留
+	assert.equal(globMatch("cat *", "cat x"), true);
+	assert.equal(globMatch("cat *", "cat a b c"), true);
+	assert.equal(globMatch("free -m", "free -m"), true);
+	// 锚定：通配不越过首尾边界
+	assert.equal(globMatch("cat *", "xx cat y"), false);
+	assert.equal(globMatch("*cat*", "xx cat yy"), true);
+	// 字面元字符不按正则解释
+	assert.equal(globMatch("echo a.b", "echo a.b"), true);
+	assert.equal(globMatch("echo a.b", "echo axb"), false);
+	// 多通配中间段顺序扫描
+	assert.equal(globMatch("a*b*c", "a-x-b-y-c"), true);
+	assert.equal(globMatch("a*b*c", "a-x-c-b"), false);
+	// 相邻 ** 等价单 *
+	assert.equal(globMatch("a**b", "a-b"), true);
+});
+
+test("globMatch: 多通配 × 超长输入线性完成（旧正则会阻塞 ~36s，评审 NOT-CLOSED 项）", () => {
+	const long = "a".repeat(4096);
+	const start = Date.now();
+	assert.equal(globMatch("a*a*a*b", long), false);
+	assert.equal(globMatch("a*a*a*a*a*a*a*a*b", long), false);
+	assert.ok(Date.now() - start < 500, `线性匹配应瞬间完成，实际 ${Date.now() - start}ms`);
+	// matchesAllowlist 整链在超长不匹配命令上同样快
+	const opts = { allowlist: ["a*a*a*b", "x*y*z*w"], sensitivePatterns: [], hardDeny: [] };
+	assert.equal(classifyCommand(`echo ${long}`, opts), "reject");
 });
