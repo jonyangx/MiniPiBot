@@ -153,7 +153,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
 - 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
-- 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId> [--base-url URL] [--api-key KEY]` / `--copy-global [--overwrite]` 从全局 pi `models.json` 复制 / `--remove <provider>`）；`--set` 同步写 `<stateDir>/env`（600 权限），loadConfig 按“真实环境变量 > state/env 文件 > 默认值”解析，改后重启生效
+- 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId>` / `--add-provider <name> [--base-url URL] [--api-key KEY]` / `--add-model <provider> <modelId>` / `--copy-global [--overwrite]` / `--remove <provider>`）；可配置多 provider / 多 model；会话内 `/models` 查看模型目录、`/model <provider>/<modelId>` 切换（终端与企微均可用，选择按 chatKey 记忆，TTL 重建后恢复）
 - 通道配置：`minipibot setup channel wecom`（查看，掩码+来源）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`；**主存储为 `<stateDir>/channels.json`（与 pi 配置一致的 JSON 格式，600 权限，启动自动加载，支持 `"$ENV"` secret 插值，迁移期兼容读旧 channels.yaml），同时同步 `<stateDir>/env`**；配置优先级：真实环境变量 > `.env` > channels.json > state/env > 默认；doctor 可验证生效值
 - 定时任务配置：`minipibot setup job`（列表）/ `setup job add <name> --every <1h\|30m\|90s\|ms> --prompt <文本>`（添加/覆盖）/ `setup job remove <name>`；写入 `<stateDir>/jobs.json`（迁移期兼容读旧 jobs.yaml），重启服务生效，结果经 `WECOM_NOTIFY_CHATID` 推送
 - **配置文件格式统一 JSON**（与 pi agent 配置一致）：channels.json / jobs.json / models.json 全部 JSON；`.env` 保持 dotenv（密钥文件约定，systemd 兼容）；迁移读取在 `src/config-files.ts`（读 JSON，缺失时回退旧 yaml）
@@ -161,7 +161,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories** 与 `.env` 模板（600，权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.json/channels.json/models.json/.pi 均在此 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories**/tmp/**extensions** 与 `.env` 模板（600，权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.json/channels.json/models.json/.pi/run-state.json 均在此 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.json` 持久化，真实环境变量优先） |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
@@ -173,6 +173,8 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_TURN_TIMEOUT_MS` | `120000` | 单轮对话超时 |
 | `MINIPIBOT_MAX_ACTIVE_SESSIONS` | `16` | 同时活跃会话数上限 |
 | `MINIPIBOT_QUEUE_MAX` | `8` | 单会话忙时排队上限；排队消息在下一轮合并提交 |
+| `MINIPIBOT_A2A_AGENTS` | 空 | A2A 远端 agent：`name=http(s)://host[:port][@token]` 逗号分隔；管理员单聊/终端注入 `a2a_call` |
+| `MINIPIBOT_CLAUDE_WORKDIRS` | 空 | 本地 Claude CLI 允许的工作目录（逗号分隔）；管理员单聊/终端注入 `claude_code`；权限模式由运营者配置，模型不可覆盖 |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开时的 JSONL 轮转阈值（非实时硬上限）：超限转 `chat.old` 并开新会话 |
 | `MINIPIBOT_MEMORY_EXTRACTION` | `0` | `1` = 开启后台记忆抽取（每 5 turn 调 LLM） |
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔）；仅管理员单聊注入 bash |

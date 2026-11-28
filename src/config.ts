@@ -15,6 +15,10 @@ export interface WecomConfig {
 export interface AppConfig {
 	stateDir: string;
 	agentDir: string;
+	/** 用户临时文件目录（stateDir/tmp）；用于生成文件和传输中转 */
+	tmpDir: string;
+	/** 运营者放置的 pi 扩展目录（stateDir/extensions）；启动时随会话加载 */
+	extensionsDir: string;
 	/** pi-native models.json (外部模型配置); loaded only when the file exists */
 	modelsJsonPath: string;
 	modelProvider: string;
@@ -31,6 +35,10 @@ export interface AppConfig {
 	memoryExtraction: boolean;
 	adminUserids: string[];
 	bashAllowlist: string[];
+	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
+	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
+	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
+	claudeWorkdirs: string[];
 	wecom: WecomConfig;
 }
 
@@ -67,11 +75,11 @@ function readEnvFileAt(p: string): Record<string, string> {
 
 /**
  * 全局 HOME 目录：默认 ~/.minipibot（可用 MINIPIBOT_STATE_DIR 显式覆盖）。
- * 启动时创建 skills/commands/logs 子目录并初始化 .env 模板（已存在不覆盖）。
+ * 启动时创建 skills/commands/logs/memories/tmp 子目录并初始化 .env 模板（已存在不覆盖）。
  */
 export function ensureGlobalHome(stateDir: string): void {
 	fs.mkdirSync(stateDir, { recursive: true });
-	for (const dir of ["skills", "commands", "logs", "memories"]) {
+	for (const dir of ["skills", "commands", "logs", "memories", "tmp", "extensions"]) {
 		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
 	}
 	try {
@@ -88,6 +96,7 @@ export function ensureGlobalHome(stateDir: string): void {
 			"",
 		].join("\n"), { mode: 0o600 });
 	}
+	fs.chmodSync(path.join(stateDir, "tmp"), 0o700);
 }
 
 /** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */
@@ -117,6 +126,33 @@ function positiveInt(name: string, fallback: number, lookup: (n: string, fb?: st
 	return value;
 }
 
+/**
+ * 解析 MINIPIBOT_A2A_AGENTS：逗号分隔的 name=url 条目，url 可后缀 "@TOKEN"。
+ * 例: coder=http://10.0.0.5:41241,reviewer=https://a2a.example.com@sk-xxx
+ */
+function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; token?: string }> {
+	return raw
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.map((entry) => {
+			const eq = entry.indexOf("=");
+			if (eq <= 0) throw new Error(`MINIPIBOT_A2A_AGENTS 条目格式错误（应为 name=url[@token]）: ${entry}`);
+			const name = entry.slice(0, eq).trim();
+			let target = entry.slice(eq + 1).trim();
+			let token: string | undefined;
+			const at = target.lastIndexOf("@");
+			if (at > 0 && target.startsWith("http")) {
+				token = target.slice(at + 1);
+				target = target.slice(0, at);
+			}
+			if (!name || !/^https?:\/\//.test(target)) {
+				throw new Error(`MINIPIBOT_A2A_AGENTS 条目 url 必须为 http(s): ${entry}`);
+			}
+			return { name, baseUrl: target.replace(/\/$/, ""), token };
+		});
+}
+
 export function loadConfig(): AppConfig {
 	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(process.env.HOME || ".", ".minipibot")));
 	ensureGlobalHome(stateDir);
@@ -126,6 +162,8 @@ export function loadConfig(): AppConfig {
 	return {
 		stateDir,
 		agentDir,
+		tmpDir: path.join(stateDir, "tmp"),
+		extensionsDir: path.join(stateDir, "extensions"),
 		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
 		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
@@ -140,6 +178,11 @@ export function loadConfig(): AppConfig {
 			.map((s) => s.trim())
 			.filter(Boolean),
 		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
+		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),

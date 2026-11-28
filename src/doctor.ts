@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseLegacyYamlObject } from "./config-files.ts";
+import { readRecoveryStatus } from "./recovery.ts";
 import { createBotRuntime } from "./agent/session.ts";
 import type { AppConfig } from "./config.ts";
 import { MAX_LOG_BYTES } from "./logger.ts";
@@ -183,7 +184,7 @@ export async function runDoctor(
 	}
 
 	// ---- 状态目录（--fix 时最先执行，后续检查受益） ----
-	const wantedDirs = [config.stateDir, config.agentDir, path.join(config.stateDir, "logs"), path.join(config.stateDir, "memories")];
+	const wantedDirs = [config.stateDir, config.agentDir, path.join(config.stateDir, "logs"), path.join(config.stateDir, "memories"), config.tmpDir, config.extensionsDir];
 	const missing = wantedDirs.filter((d) => !fs.existsSync(d));
 	let dirsCheck: DoctorCheck;
 	if (missing.length === 0) {
@@ -403,6 +404,14 @@ export async function runDoctor(
 		checks.push({ id: "logs", label: "最近日志", status: "info", detail: "暂无日志文件" });
 	}
 
+	const recovery = readRecoveryStatus(config, { pidAlive: ctx.pidAlive });
+	checks.push({
+		id: "recovery", label: "崩溃恢复",
+		status: recovery?.uncleanCount ? "warn" : "ok",
+		detail: recovery
+			? `记录 ${recovery.runCount} 次运行，未正常收尾 ${recovery.uncleanCount} 次；最近状态 ${recovery.lastRun?.kind ?? "未知"}（原因需查系统日志）`
+			: "暂无服务运行记录",
+	});
 	checks.push(permissionChecks(config));
 
 	// ---- 其余 fix（state-dirs 之外的，检查后执行） ----

@@ -377,10 +377,10 @@ test("addJob: 未知顶层字段保留（JSON），损坏文件重建", () => {
 	assert.deepEqual(readJobsJson(jobsPath).jobs.map((j) => j.name), ["j2"]);
 });
 
-test("ensureGlobalHome: 启动创建 skills/commands/logs/memories 与 .env 模板，已存在不覆盖", () => {
+test("ensureGlobalHome: 启动创建 skills/commands/logs/memories/tmp 与 .env 模板，已存在不覆盖", () => {
 	const dir = tmpDir();
 	ensureGlobalHome(dir);
-	for (const sub of ["skills", "commands", "logs", "memories"]) {
+	for (const sub of ["skills", "commands", "logs", "memories", "tmp"]) {
 		assert.ok(fs.existsSync(path.join(dir, sub)), `${sub}/ 应存在`);
 	}
 	const dotenv = path.join(dir, ".env");
@@ -391,6 +391,35 @@ test("ensureGlobalHome: 启动创建 skills/commands/logs/memories 与 .env 模�
 	fs.writeFileSync(dotenv, "MY_KEY=v1\n");
 	ensureGlobalHome(dir);
 	assert.equal(fs.readFileSync(dotenv, "utf8"), "MY_KEY=v1\n");
+});
+
+test("ensureGlobalHome: tmp 文件跨启动保留且目录私有", (t) => {
+	const dir = tmpDir();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	ensureGlobalHome(dir);
+	const tmp = path.join(dir, "tmp");
+	const file = path.join(tmp, "report.txt");
+	fs.writeFileSync(file, "generated report");
+	const stale = new Date(Date.now() - 48 * 60 * 60 * 1000);
+	fs.utimesSync(file, stale, stale);
+	ensureGlobalHome(dir);
+	assert.equal(fs.readFileSync(file, "utf8"), "generated report");
+	assert.equal(fs.statSync(tmp).mode & 0o777, 0o700);
+});
+
+test("loadConfig: tmpDir 跟随显式状态目录", (t) => {
+	const dir = tmpDir();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const previous = process.env.MINIPIBOT_STATE_DIR;
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		const config = loadConfig();
+		assert.equal(config.tmpDir, path.join(dir, "tmp"));
+		assert.ok(fs.statSync(config.tmpDir).isDirectory());
+	} finally {
+		if (previous === undefined) delete process.env.MINIPIBOT_STATE_DIR;
+		else process.env.MINIPIBOT_STATE_DIR = previous;
+	}
 });
 
 test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", () => {

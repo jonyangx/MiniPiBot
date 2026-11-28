@@ -42,7 +42,7 @@ export function parseModelsJson(raw: string): ModelsJson | null {
 		if (!data || typeof data !== "object") return null;
 		const providers = (data as Record<string, unknown>).providers;
 		if (!providers || typeof providers !== "object" || Array.isArray(providers)) return null;
-		return { providers: providers as Record<string, ProviderEntry> };
+		return data as ModelsJson;
 	} catch {
 		return null;
 	}
@@ -91,6 +91,28 @@ function writeFileAtomic(p: string, content: string): void {
 	const tmp = `${p}.tmp`;
 	fs.writeFileSync(tmp, content);
 	fs.renameSync(tmp, p);
+}
+
+/** 读取 JSON 原始对象（解析失败/非对象返回 null），保留未知字段。 */
+function readJsonSafe(p: string): Record<string, unknown> | null {
+	try {
+		if (!fs.existsSync(p)) return null;
+		const data = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
+		return data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** 读取完整 models.json 文档：providers + providers 外的未知顶层字段（写入时原样保留）。 */
+function readModelsDoc(p: string): { providers: Record<string, ProviderEntry>; rest: Record<string, unknown> } | null {
+	const doc = readJsonSafe(p);
+	if (!doc) return null;
+	const providers = doc.providers;
+	if (!providers || typeof providers !== "object" || Array.isArray(providers)) return null;
+	const rest = { ...doc };
+	delete rest.providers;
+	return { providers: providers as Record<string, ProviderEntry>, rest };
 }
 
 function readEnvFile(p: string): Map<string, string> {
@@ -162,6 +184,129 @@ export function setModel(
 		provider,
 		modelId,
 		summary: `默认模型已设为 ${provider}/${modelId}\n  models.json: ${modelsPath}\n  已写入 ${envFile}（MINIPIBOT_MODEL_PROVIDER/MINIPIBOT_MODEL_ID；重启服务或重新运行 chat 生效）`,
+	};
+}
+
+/* ---------------- 逐项维护（addProvider / addModel） ---------------- */
+
+const INVALID_PROVIDER_RE = /[^A-Za-z0-9_.-]/;
+
+/**
+ * 校验 provider 名（严格）或 model id（宽松：允许 : 与 / 等常见路由字符，
+ * 如 "qwen2.5-coder:7b"、"group/free"）；仅拒绝空白、空串与路径逃逸。非法抛错。
+ */
+function assertValidIdentifier(kind: string, value: string): void {
+	if (typeof value !== "string" || !value || /\s|[\x00-\x1f\x7f]/.test(value) || value.startsWith("/") || value.includes("..") || ["__proto__", "constructor", "prototype"].includes(value)) {
+		throw new Error(`${kind} 名非法："${value}"（不能为空或含空白）`);
+	}
+	if (kind === "provider" && INVALID_PROVIDER_RE.test(value)) {
+		throw new Error(`provider 名非法："${value}"（只允许字母/数字/_ . -）`);
+	}
+}
+
+/** 校验可选 baseUrl / apiKey / api：非法值抛错（不静默丢弃）。 */
+function sanitizeOptionalFields(opts?: { baseUrl?: string; apiKey?: string; api?: string }): void {
+	if (opts?.baseUrl !== undefined) {
+		let url: URL;
+		try { url = new URL(opts.baseUrl); } catch { throw new Error("baseUrl 非法"); }
+		if (!["http:", "https:"].includes(url.protocol) || !url.hostname) throw new Error("baseUrl 非法");
+	}
+	if (opts?.apiKey !== undefined && (typeof opts.apiKey !== "string" || !opts.apiKey.trim())) {
+		throw new Error("apiKey 非法：不能为空字符串（省略即不写）");
+	}
+	if (opts?.api !== undefined && (typeof opts.api !== "string" || !opts.api.trim())) {
+		throw new Error("api 非法：不能为空字符串（省略即不写）");
+	}
+}
+
+/**
+ * 添加或合并一个 provider 条目：只写给出的字段，保留既有 provider 的全部字段
+ * （含未知字段）；models 列表在原基础上追加去重。已存在且无任何新字段时报错提示
+ * （用 addModel 加模型）。返回写入后的 SetupResult。
+ */
+export function addProvider(
+	modelsPath: string,
+	name: string,
+	opts?: { baseUrl?: string; apiKey?: string; api?: string; models?: string[] },
+): SetupResult {
+	assertValidIdentifier("provider", name);
+	sanitizeOptionalFields(opts);
+	// 原始文档读取：写入时保留 providers 外的未知顶层字段。
+	const doc = readModelsDoc(modelsPath);
+	if (!doc && fs.existsSync(modelsPath)) throw new Error(`models.json 无效，拒绝覆盖: ${modelsPath}`);
+	const providers = doc?.providers ?? {};
+	const rest = doc?.rest ?? {};
+	const raw = providers[name];
+	if (Object.hasOwn(providers, name) && (!raw || typeof raw !== "object" || Array.isArray(raw))) {
+		throw new Error(`provider "${name}" 已存在且条目类型异常，拒绝覆盖`);
+	}
+	const existing = (raw ?? {}) as ProviderEntry;
+	const updates: string[] = [];
+	const entry: ProviderEntry = { ...existing };
+	if (opts?.baseUrl !== undefined) { entry.baseUrl = opts.baseUrl; updates.push("baseUrl"); }
+	if (opts?.apiKey !== undefined) { entry.apiKey = opts.apiKey; updates.push("apiKey"); }
+	if (opts?.api !== undefined) { entry.api = opts.api; updates.push("api"); }
+	const modelIds = opts?.models ?? [];
+	if (!Array.isArray(modelIds)) throw new Error("models 必须是数组");
+	if (entry.models !== undefined && !Array.isArray(entry.models)) throw new Error("已有 models 非法，拒绝覆盖");
+	if (modelIds.length) {
+		for (const id of modelIds) assertValidIdentifier("model", id);
+		const list = [...(entry.models ?? [])];
+		const ids = new Set(providerModelIds(entry));
+		let added = 0;
+		for (const id of modelIds) if (!ids.has(id)) { list.push({ id }); ids.add(id); added++; }
+		entry.models = list;
+		updates.push(`models(${added} 新增)`);
+	}
+	if (!raw && !updates.length) throw new Error("未给出任何字段（--base-url / --api-key / --api / --model）；已存在的 provider 请用 add-model");
+	if (raw && !updates.length) throw new Error(`provider "${name}" 已存在且未给出任何字段；加模型用 add-model`);
+	if (!raw && !opts?.baseUrl && opts?.apiKey !== undefined) {
+		throw new Error("新 provider 需要 baseUrl（openai 兼容端点）");
+	}
+	providers[name] = entry;
+	writeFileAtomic(modelsPath, `${JSON.stringify({ ...rest, providers }, null, 2)}\n`);
+	return {
+		action: "set",
+		targetPath: modelsPath,
+		provider: name,
+		summary: raw
+			? `provider "${name}" 已合并（${updates.join("、")}）→ ${modelsPath}`
+			: `provider "${name}" 已添加${updates.length ? `（${updates.join("、")}）` : ""} → ${modelsPath}`,
+	};
+}
+
+/**
+ * 向指定 provider 追加一个模型（保留 models 列表其余形态与 provider 全部字段）；
+ * provider 不存在时报错（先 addProvider）。重复 id 抛错，避免静默覆盖。
+ */
+export function addModel(modelsPath: string, providerName: string, modelId: string, opts?: { baseUrl?: string; apiKey?: string; api?: string }): SetupResult {
+	assertValidIdentifier("provider", providerName);
+	assertValidIdentifier("model", modelId);
+	sanitizeOptionalFields(opts);
+	// 原始文档读取：写入时保留 providers 外的未知顶层字段。
+	const doc = readModelsDoc(modelsPath);
+	if (!doc) throw new Error(`models.json 不存在或无效: ${modelsPath}（先 addProvider）`);
+	const entry = doc.providers[providerName];
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+		throw new Error(`provider "${providerName}" 不存在或类型异常（先 addProvider；可用: ${Object.keys(doc.providers).join("、") || "无"}）`);
+	}
+	if (entry.models !== undefined && !Array.isArray(entry.models)) throw new Error("已有 models 非法，拒绝覆盖");
+	const current = providerModelIds(entry);
+	if (current.includes(modelId)) throw new Error(`模型 "${modelId}" 已存在于 provider "${providerName}"（无需重复添加）`);
+	const list = Array.isArray(entry.models) ? [...entry.models] : [];
+	list.push({ id: modelId });
+	const next: ProviderEntry = { ...entry, models: list };
+	if (opts?.baseUrl !== undefined) next.baseUrl = opts.baseUrl;
+	if (opts?.apiKey !== undefined) next.apiKey = opts.apiKey;
+	if (opts?.api !== undefined) next.api = opts.api;
+	doc.providers[providerName] = next;
+	writeFileAtomic(modelsPath, `${JSON.stringify({ ...doc.rest, providers: doc.providers }, null, 2)}\n`);
+	return {
+		action: "set",
+		targetPath: modelsPath,
+		provider: providerName,
+		modelId,
+		summary: `模型 ${providerName}/${modelId} 已加入 ${modelsPath}（重启服务或重新运行 chat 生效）`,
 	};
 }
 

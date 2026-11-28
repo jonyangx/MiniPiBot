@@ -18,9 +18,12 @@ import {
 	resolveBackend,
 	runSystemctl,
 } from "./service.ts";
+import { createA2ATool, createClaudeCodeTool } from "./tools/agent-calls.ts";
 import { createBashTool } from "./tools/bash.ts";
 import {
 	addJob,
+	addModel,
+	addProvider,
 	copyModelsJson,
 	globalPiAgentDir,
 	listJobs,
@@ -45,7 +48,7 @@ const USAGE = `MiniPiBot CLI
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
-  setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --copy-global / --remove <provider>
+  setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --add-provider <name> / --add-model <provider> <modelId> / --copy-global / --remove <provider>
                     setup channel wecom [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]
                     setup job [列表] / job add <name> --every 1h --prompt <文本> / job remove <name>
   doctor [--fix]   体检：环境/配置/服务/磁盘/日志逐项诊断并给建议；--fix 主动修复可修复项
@@ -178,6 +181,18 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 				baseUrl: flagValue("--base-url") || undefined,
 				apiKey: flagValue("--api-key") || undefined,
 			});
+		} else if (flag === "--add-provider") {
+			const name = rest.find((s) => !s.startsWith("--"));
+			if (!name) throw new Error("用法: minipibot setup --add-provider <name> [--base-url URL] [--api-key KEY] [--api openai-completions]");
+			result = addProvider(target, name, {
+				baseUrl: flagValue("--base-url") || undefined,
+				apiKey: flagValue("--api-key") || undefined,
+				api: flagValue("--api") || undefined,
+			});
+		} else if (flag === "--add-model") {
+			const [provider, modelId] = rest.filter((s) => !s.startsWith("--"));
+			if (!provider || !modelId) throw new Error("用法: minipibot setup --add-model <provider> <modelId>");
+			result = addModel(target, provider, modelId);
 		} else if (flag === "--copy-global") {
 			result = copyModelsJson(path.join(globalPiAgentDir(), "models.json"), target, {
 				overwrite: rest.includes("--overwrite"),
@@ -257,11 +272,17 @@ async function runChat(config: AppConfig): Promise<number> {
 	const username = os.userInfo().username || "operator";
 	const chatKey = `local:u:${username}`;
 	const bashTool = createBashTool({ allowlist: config.bashAllowlist, cwd: config.stateDir });
+	// 终端操作员 = 管理员形态：bash + A2A/claude 扩展工具（白名单化）。
+	const adminExtraTools = [
+		...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : []),
+		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs })] : []),
+	];
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
 		timeoutMs: config.turnTimeoutMs,
+		modelRuntime,
 		create: async (key) => {
 			// 终端 = 本机操作员运维形态：白名单 bash + 私有 memory；会话与聊天共用持久化目录。
 			const memory = await createMemoryScope(config, modelRuntime, key);
@@ -271,7 +292,7 @@ async function runChat(config: AppConfig): Promise<number> {
 					modelRuntime,
 					model,
 					sessionManager: openChatSessionManager(config, key),
-					customTools: [bashTool],
+					customTools: [bashTool, ...adminExtraTools],
 					memory,
 				});
 				return { session, detach: memory.attachExtraction(session), shutdown: () => memory.shutdown() };

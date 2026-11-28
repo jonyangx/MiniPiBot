@@ -39,8 +39,8 @@ test("same-key creation and turns serialize while other keys run concurrently", 
 	assert.deepEqual(sessions.get("b")!.calls, ["other"]);
 	sessions.get("b")!.finish(); assert.equal(await b, "answer:other");
 	sessions.get("a")!.finish(); assert.equal(await a1, "answer:first");
-	await flush(); assert.deepEqual(sessions.get("a")!.calls, ["first", "[第 1 条] second"]);
-	sessions.get("a")!.finish(); assert.match(await a2, /answer:\[第 1 条\] second/);
+	await flush(); assert.deepEqual(sessions.get("a")!.calls, ["first", "second"]);
+	sessions.get("a")!.finish(); assert.match(await a2, /answer:second/);
 	await router.disposeAll();
 	assert.ok([...sessions.values()].every((s) => s.disposed && s.listeners.size === 0));
 });
@@ -140,7 +140,7 @@ test("queued batch arriving during merged turn forms next batch", async () => {
 	session.finish();
 	await first;
 	await flush();
-	assert.deepEqual(session.calls[1], "[第 1 条] q1");
+	assert.deepEqual(session.calls[1], "q1");
 
 	// 合并轮进行中再排队
 	const q2 = router.handle("a", "q2", meta);

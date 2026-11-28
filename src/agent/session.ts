@@ -82,6 +82,24 @@ export function openChatSessionManager(config: AppConfig, chatKey: string): Sess
  * - compaction 内建开启兜底；cacheWarming off；thinkingLevel off。
  * - memory scope：工具 + appendSystemPrompt 注入（该 scope 私有）。
  */
+const SESSION_RULES = [
+	"## 回复规则",
+	"- 信息不足以完成任务时，先反问澄清：列出你理解的选项让用户选择，不要猜测后硬做。",
+	"- 用户消息含多个独立问题时，逐条编号回答。",
+].join("\n");
+
+/** <extensionsDir> 下的 .ts/.js 文件（不递归）；目录缺失返回空。 */
+function listExtensionFiles(extensionsDir: string): string[] {
+	try {
+		if (!fs.existsSync(extensionsDir)) return [];
+		return fs.readdirSync(extensionsDir)
+			.filter((name) => /\.(ts|js)$/.test(name) && !name.endsWith(".d.ts"))
+			.map((name) => path.join(extensionsDir, name));
+	} catch {
+		return [];
+	}
+}
+
 export async function createBotSession(opts: {
 	config: AppConfig;
 	modelRuntime: ModelRuntime;
@@ -102,12 +120,14 @@ export async function createBotSession(opts: {
 		cwd: opts.cwd ?? config.stateDir,
 		agentDir: config.agentDir,
 		settingsManager: settings,
+		// 禁用自动发现（全局 ~/.pi 与项目 .pi 均不加载）；只用 <stateDir>/extensions/ 下运营者显式放置的扩展。
 		noExtensions: true,
 		noSkills: true,
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
-		...(opts.memory ? { appendSystemPrompt: opts.memory.appendSystemPrompt } : {}),
+		additionalExtensionPaths: listExtensionFiles(config.extensionsDir),
+		appendSystemPrompt: [SESSION_RULES, ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
 	});
 	await loader.reload();
 
