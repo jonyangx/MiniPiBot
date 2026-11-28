@@ -1,0 +1,24 @@
+{
+  "name": "minipibot",
+  "version": "0.1.0",
+  "description": "Low-resource Raspberry Pi bot on the pi coding agent SDK: WeCom AI bot channel (WebSocket), scheduled jobs, ops assistant",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/",
+    "start": "node --experimental-strip-types src/index.ts"
+  },
+  "dependencies": {
+    "@amaster.ai/pi-memory": "^0.1.42",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@wecom/aibot-node-sdk": "^1.0.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5.8"
+  }
+}
