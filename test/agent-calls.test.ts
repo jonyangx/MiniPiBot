@@ -117,6 +117,18 @@ test("claude_code: workdir 白名单外拒绝、空 workdirs 拒绝、缺 task �
 	assert.match(toolText(await execute("id", { task: "t", workdir: missingDir })), /工作目录不存在/);
 });
 
+test("claude_code: taskWorkspace 启用时白名单根目录拒绝（防生成物污染根目录）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-agentcalls-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const workspace = path.join(dir, "tmp");
+	fs.mkdirSync(workspace);
+
+	const tool = createClaudeCodeTool({ workdirs: [dir], taskWorkspace: workspace });
+	const execute = tool.execute as unknown as Execute;
+	const result = await execute("id", { task: "t", workdir: dir });
+	assert.match(toolText(result), /根目录/);
+});
+
 test("claude_code: workdir 白名单子目录放行（真实 cli 冒烟）", { timeout: 120_000 }, async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-agentcalls-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

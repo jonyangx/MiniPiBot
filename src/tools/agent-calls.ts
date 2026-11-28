@@ -81,7 +81,7 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 	// SAFETY: plain JSON Schema is accepted by the SDK tool adapter.
 	return {
 		name: "claude_code", label: "Claude Code (local CLI)",
-		description: `Run a coding task via local Claude CLI. Allowed starting directories: ${opts.workdirs.join(", ")}. Claude retains its own permission checks.`,
+		description: `Run a coding task via local Claude CLI. Allowed starting directories: ${opts.workdirs.join(", ")}. For new/standalone tasks omit workdir: the task runs in a fresh auto-created directory under the task workspace, keeping generated files isolated and easy to clean. Only pass workdir to target an existing subdirectory (never a listed root). Claude retains its own permission checks.`,
 		parameters: { type: "object", properties: { task: { type: "string" }, workdir: { type: "string" } }, required: ["task"], additionalProperties: false },
 		async execute(_id: string, input: unknown, signal?: AbortSignal) {
 			const params = input as { task?: unknown; workdir?: unknown; "permission-mode"?: unknown };
@@ -104,6 +104,11 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 			requested = path.resolve(params.workdir ?? opts.workdirs[0]);
 		}
 			if (!opts.workdirs.some(w => requested === path.resolve(w) || requested.startsWith(path.resolve(w) + path.sep))) return result("ERROR: workdir 不在白名单内", true);
+			// 任务工作区启用时禁止以白名单根目录为 workdir：防止模型把生成物落在根目录
+			// （新任务应省略 workdir 走 taskWorkspace 自动目录，或指定已存在的子目录）。
+			if (opts.taskWorkspace && opts.workdirs.some(w => requested === path.resolve(w))) {
+				return result(`ERROR: workdir 不能是白名单根目录（生成物会污染根目录）。新任务请省略 workdir（自动在 ${opts.taskWorkspace} 下创建任务目录），或指定已存在的子目录`, true);
+			}
 			let cwd: string;
 			try {
 				if (!fs.existsSync(requested)) return result(`ERROR: 工作目录不存在: ${requested}`, true);
@@ -117,16 +122,18 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 				return result(`ERROR: 工作目录不可访问: ${(err as Error).message}`, true);
 			}
 			if (busy) return result("ERROR: Claude CLI 正在执行其他任务，请稍后重试", true);
-			busy = true;
-			try {
-				const bin = opts.bin ?? "claude";
-				// 仅对显式路径预检（PATH 上的名字交给 execFile，existsSync 查不到 PATH）。
-				if (path.isAbsolute(bin) && !fs.existsSync(bin)) {
-					return result(`ERROR: 找不到 claude 可执行文件（${bin}）；请确认已安装，或修正 bin 路径`, true);
+			// bin 预检放在 busy 锁外：早返回不复位锁会把工具进程级永久卡死（评审 finding）。
+			// 仅对显式路径预检（PATH 上的名字交给 execFile，existsSync 查不到 PATH）。
+			if (path.isAbsolute(opts.bin ?? "claude")) {
+				try {
+					if (!fs.existsSync(opts.bin ?? "claude")) {
+						return result(`ERROR: 找不到 claude 可执行文件（${opts.bin ?? "claude"}）；请确认已安装，或修正 bin 路径`, true);
+					}
+				} catch {
+					/* existsSync 异常（如权限）留给 execFile 兜底 */
 				}
-			} catch {
-				/* existsSync 异常（如权限）留给 execFile 兜底 */
 			}
+			busy = true;
 			try {
 				const stdout = await new Promise<string>((resolve, reject) => {
 					// SAFETY: 任务文本经 stdin 传入（非 argv），防选项注入；allowedTools 由运营者配置。
@@ -159,7 +166,7 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 				} catch {
 					return result(`Claude 输出非 JSON（原始内容前 2000 字符）：\n${stdout.slice(0, 2000)}`, true);
 				}
-				return result(JSON.stringify({ result: reply.result ?? "", permissionDenials: Array.isArray(reply.permission_denials) ? reply.permission_denials : [], isError: Boolean(reply.is_error) }), Boolean(reply.is_error));
+				return result(JSON.stringify({ result: reply.result ?? "", workdir: cwd, permissionDenials: Array.isArray(reply.permission_denials) ? reply.permission_denials : [], isError: Boolean(reply.is_error) }), Boolean(reply.is_error));
 			} catch (error) { return result(`ERROR: ${(error as Error).message}`, true); }
 			finally { busy = false; }
 		},
