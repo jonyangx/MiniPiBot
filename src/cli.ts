@@ -66,6 +66,8 @@ function backend(): "systemd" | "daemon" {
 /** 终端对话 REPL（router 可注入，便于测试）。 */
 export interface RouterLike {
 	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string>;
+	/** 该会话是否有在途轮；忙时消息进 router 缓冲队列，下一轮合并提交。 */
+	isBusy?(key: string): boolean;
 }
 export interface ChatIo {
 	input: NodeJS.ReadableStream;
@@ -88,9 +90,7 @@ export class TerminalChat {
 	run(banner?: string): Promise<void> {
 		const rl = createInterface({ input: this.io.input, output: this.io.output as never });
 		if (banner) this.io.output.write(`${banner}\n`);
-		// 处理期间到达的行先排队（同一 chunk 多行 / 处理中输入），保证逐条串行。
-		const pending: string[] = [];
-		let busy = false;
+		const inFlight = new Set<Promise<void>>();
 		const processLine = (line: string): void => {
 			const text = line.trim();
 			if (!text) {
@@ -101,10 +101,12 @@ export class TerminalChat {
 				rl.close();
 				return;
 			}
-			busy = true;
-			rl.pause();
+			// 忙时消息交给 router 缓冲队列：下一轮与其他排队消息合并提交，收到合并提示或完整答案。
+			if (this.router.isBusy?.(this.chatKey)) {
+				this.io.output.write("\n（已排队，将在下一轮一并处理）\n");
+			}
 			let streamed = false;
-			void this.router
+			const pending = this.router
 				.handle(this.chatKey, text, this.meta, (delta) => {
 					streamed = true;
 					this.io.output.write(delta);
@@ -115,31 +117,21 @@ export class TerminalChat {
 				})
 				.catch((err: unknown) => {
 					this.io.output.write(`出错了: ${(err as Error).message}\n`);
-				})
-				.finally(() => {
-					busy = false;
-					const next = pending.shift();
-					if (next !== undefined) processLine(next);
-					else {
-						rl.resume();
-						rl.prompt();
-					}
 				});
+			inFlight.add(pending);
+			void pending.finally(() => inFlight.delete(pending));
 		};
 		return new Promise((resolve) => {
 			rl.setPrompt("> ");
 			rl.prompt();
 			rl.on("line", (line: string) => {
-				if (busy) {
-					pending.push(line);
-					return;
-				}
 				processLine(line);
 			});
 			rl.on("SIGINT", () => rl.close());
 			rl.on("close", () => {
 				this.io.output.write("再见 👋\n");
-				resolve();
+				// 等在途答复收尾（含排队合并轮），避免退出时丢失已提交消息的回复。
+				void Promise.all(inFlight).finally(() => resolve());
 			});
 		});
 	}
@@ -267,6 +259,7 @@ async function runChat(config: AppConfig): Promise<number> {
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
+		queueMax: config.queueMax,
 		timeoutMs: config.turnTimeoutMs,
 		create: async (key) => {
 			// 终端 = 本机操作员运维形态：白名单 bash + 私有 memory；会话与聊天共用持久化目录。

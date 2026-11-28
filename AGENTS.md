@@ -58,7 +58,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 | 双向对话（单聊/群聊） | 每 chatKey 一个会话，JSONL 持久化到 `<stateDir>/sessions/<净化 chatKey>/`（`SessionManager.continueRecent`，目录名经 `sanitizeId` 生成：可读前缀（非法字符替换 `_`、截断 40）+ 原始 key 的 SHA256 摘要，防替换/截断导致的跨用户目录碰撞）；闲置 TTL dispose **只释放内存资源**，下次消息重开 JSONL 恢复完整上下文；`MINIPIBOT_SESSION_MAX_BYTES`（默认 2MB）只在**会话（重）打开时**对实际 transcript 文件（`getSessionFile()`——SDK 用时间戳/UUID 文件名）检查：超限转 `chat.old`（仅保留一份）并开新会话（旧上下文归档不续）；进行中的一轮不受实时硬限 | 单聊：`memory_*`（该 chatKey 私有 scope）；**管理员单聊**另注入白名单 bash；**群聊：无 memory、无 bash** |
 | 定时任务/推送 | 每 job 每次运行新建 `SessionManager.inMemory()` 会话，`runTurn` 结束立即 dispose，不落盘 | 白名单 bash（job prompt 由运营者配置，非聊天用户输入）；结果经通道推送到 `WECOM_NOTIFY_CHATID`（markdown），通道关闭时打 stdout |
 
-同一 chatKey 的消息严格串行（上一轮经 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 才算完成——`prompt()` 单独返回不足以判定，SDK 自动重试/队列都在其后）；单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（默认 120s）到点 abort；超时轮已产生的部分输出可能仍会返回（非整轮作废）。
+同一 chatKey 的消息严格串行（上一轮经 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 才算完成——`prompt()` 单独返回不足以判定，SDK 自动重试/队列都在其后）；**忙时新消息进入宿主层缓冲队列**（`ChatRouter`，非 SDK steer/followUp）：当前轮 settle 后把缓冲消息合并为一条 `[第 n 条] …` 输入提交下一轮；首批消息返回完整答案，其余返合并提示避免重复回复；排队上限 `MINIPIBOT_QUEUE_MAX`（默认 8），超限直接回繁忙提示，会话关闭时挂起队列一律 settle；终端 chat 入队即回显提示，并在退出时等在途答复收尾。单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（默认 120s）到点 abort；超时轮已产生的部分输出可能仍会返回（非整轮作废）。
 
 ### 装配不变量（省内存硬规则，违反即评审不通过）
 
@@ -169,6 +169,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_SESSION_IDLE_TTL_MS` | `900000` | 聊天会话闲置 TTL（15min）；dispose 只释放内存，上下文持久化可恢复 |
 | `MINIPIBOT_TURN_TIMEOUT_MS` | `120000` | 单轮对话超时 |
 | `MINIPIBOT_MAX_ACTIVE_SESSIONS` | `16` | 同时活跃会话数上限 |
+| `MINIPIBOT_QUEUE_MAX` | `8` | 单会话忙时排队上限；排队消息在下一轮合并提交 |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开时的 JSONL 轮转阈值（非实时硬上限）：超限转 `chat.old` 并开新会话 |
 | `MINIPIBOT_MEMORY_EXTRACTION` | `0` | `1` = 开启后台记忆抽取（每 5 turn 调 LLM） |
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔）；仅管理员单聊注入 bash |

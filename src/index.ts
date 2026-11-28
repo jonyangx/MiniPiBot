@@ -24,6 +24,7 @@ async function main(): Promise<void> {
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
+		queueMax: config.queueMax,
 		timeoutMs: config.turnTimeoutMs,
 		create: async (key, meta) => {
 			// 群聊不加载任何私有记忆或运维权限。

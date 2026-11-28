@@ -6,6 +6,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		stateDir, agentDir: path.join(stateDir, ".pi"), modelsJsonPath: path.join(stateDir, "models.json"),
 		modelProvider: "anthropic", modelId: "claude-haiku-4-5", sessionIdleTtlMs: 900000,
 		turnTimeoutMs: 120000, maxActiveSessions: 16, sessionMaxBytes: 2000000,
+		queueMax: 8,
 		memoryExtraction: false, adminUserids: [], bashAllowlist: ["echo *"],
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
 	};

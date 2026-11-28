@@ -22,6 +22,8 @@ export interface AppConfig {
 	/** 单轮对话超时：超时 abort，队列等 prompt 真正结束后才放行下一条 */
 	turnTimeoutMs: number;
 	maxActiveSessions: number;
+	/** 单会话忙时排队上限；排队消息在下一轮合并提交 */
+	queueMax: number;
 	/** JSONL 重开时的轮转阈值（保留一个 .old），不是运行中的硬上限 */
 	sessionMaxBytes: number;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
@@ -96,6 +98,7 @@ export function loadConfig(): AppConfig {
 		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000, envf),
 		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000, envf),
 		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
+		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")

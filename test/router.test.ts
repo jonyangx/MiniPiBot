@@ -39,8 +39,8 @@ test("same-key creation and turns serialize while other keys run concurrently", 
 	assert.deepEqual(sessions.get("b")!.calls, ["other"]);
 	sessions.get("b")!.finish(); assert.equal(await b, "answer:other");
 	sessions.get("a")!.finish(); assert.equal(await a1, "answer:first");
-	await flush(); assert.deepEqual(sessions.get("a")!.calls, ["first", "second"]);
-	sessions.get("a")!.finish(); assert.equal(await a2, "answer:second");
+	await flush(); assert.deepEqual(sessions.get("a")!.calls, ["first", "[第 1 条] second"]);
+	sessions.get("a")!.finish(); assert.match(await a2, /answer:\[第 1 条\] second/);
 	await router.disposeAll();
 	assert.ok([...sessions.values()].every((s) => s.disposed && s.listeners.size === 0));
 });
@@ -81,5 +81,76 @@ test("timeout aborts current turn without reusing previous answer", async () => 
 	assert.equal(await first, "answer:first");
 	assert.match(await router.handle("a", "stuck", meta), /超时/);
 	assert.equal(session.aborted, true); assert.equal(session.listeners.size, 0);
+	await router.disposeAll();
+});
+
+test("busy messages queue and are merged into one next turn", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	const first = router.handle("a", "first", meta);
+	await flush();
+	assert.equal(router.isBusy("a"), true);
+
+	const q1 = router.handle("a", "question 1", meta);
+	const q2 = router.handle("a", "question 2", meta);
+	await flush();
+	assert.deepEqual(session.calls, ["first"], "排队消息不应开新轮");
+	assert.equal(router.isBusy("a"), true);
+
+	session.finish();
+	assert.equal(await first, "answer:first");
+	await flush(); // 让合并轮的 prompt 发出
+	assert.deepEqual(session.calls, ["first", "[第 1 条] question 1\n[第 2 条] question 2"]);
+
+	session.finish();
+	assert.match(await q1, /answer:\[第 1 条\]/);
+	assert.match(await q2, /合并处理/);
+	await flush();
+	assert.equal(router.isBusy("a"), false);
+	await router.disposeAll();
+});
+
+test("queue cap rejects excess messages; disposeAll settles queued promises", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000, queueMax: 2,
+		create: async () => ({ session }) });
+	const first = router.handle("a", "first", meta);
+	await flush();
+	const q1 = router.handle("a", "q1", meta);
+	const q2 = router.handle("a", "q2", meta);
+	const q3 = router.handle("a", "q3", meta);
+	assert.match(await q3, /排队消息较多/);
+
+	// 在途轮未结束即关闭：排队的 Promise 必须 settle，不能悬挂
+	await router.disposeAll();
+	assert.match(await q1, /会话已关闭/);
+	assert.match(await q2, /会话已关闭/);
+	session.finish();
+	await first.catch(() => {});
+});
+
+test("queued batch arriving during merged turn forms next batch", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	const first = router.handle("a", "first", meta);
+	await flush();
+	const q1 = router.handle("a", "q1", meta);
+	session.finish();
+	await first;
+	await flush();
+	assert.deepEqual(session.calls[1], "[第 1 条] q1");
+
+	// 合并轮进行中再排队
+	const q2 = router.handle("a", "q2", meta);
+	const q3 = router.handle("a", "q3", meta);
+	session.finish();
+	await q1;
+	await flush();
+	assert.deepEqual(session.calls[2], "[第 1 条] q2\n[第 2 条] q3");
+	session.finish();
+	await q2;
+	await q3;
 	await router.disposeAll();
 });
