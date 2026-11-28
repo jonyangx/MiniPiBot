@@ -9,6 +9,7 @@ class FakeSession {
 	calls: string[] = [];
 	disposed = false;
 	aborted = false;
+	setModelCalls: unknown[] = [];
 	private release?: () => void;
 	subscribe: TurnSession["subscribe"] = (handler) => { this.listeners.add(handler); return () => { this.listeners.delete(handler); }; };
 	async prompt(text: string) {
@@ -22,6 +23,8 @@ class FakeSession {
 	async abort() { this.aborted = true; this.finish(); }
 	async waitForIdle() {}
 	dispose() { this.disposed = true; }
+	// biome-ignore lint: 测试桩，签名宽松即可
+	async setModel(model: unknown, _opts?: unknown) { this.setModelCalls.push(model); }
 }
 const meta = { isGroup: false, fromUserid: "u1" };
 
@@ -152,5 +155,104 @@ test("queued batch arriving during merged turn forms next batch", async () => {
 	session.finish();
 	await q2;
 	await q3;
+	await router.disposeAll();
+});
+
+test("/models、/model 只看配置列表，目录内模型一律拒绝", async () => {
+	const session = new FakeSession();
+	const fakeRuntime = {
+		getModels: () => [
+			{ provider: "anthropic", id: "claude-catalog" },
+			{ provider: "openai", id: "gpt-catalog" },
+		],
+		getModel: (provider: string, id: string) =>
+			provider === "magpie" && id === "m1" ? { provider: "magpie", id: "m1" } : undefined,
+	};
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
+		modelRuntime: fakeRuntime as never,
+		configuredModels: () => [{ provider: "magpie", id: "m1" }, { provider: "magpie", id: "m2" }],
+		create: async () => ({ session }),
+	});
+	try {
+		const list = await router.handle("a", "/models", meta);
+		assert.match(list, /magpie\/m1/);
+		assert.match(list, /magpie\/m2/);
+		assert.doesNotMatch(list, /claude-catalog|gpt-catalog/);
+
+		// runtime 认识的目录模型，只要不在配置列表就拒绝
+		const rejected = await router.handle("a", "/model anthropic/claude-catalog", meta);
+		assert.match(rejected, /不在 minipibot 配置列表/);
+		assert.equal(session.setModelCalls.length, 0);
+
+		// 配置列表内的模型可切换
+		const switched = await router.handle("a", "/model magpie/m1", meta);
+		assert.match(switched, /已切换模型：magpie\/m1/);
+		assert.deepEqual(session.setModelCalls, [{ provider: "magpie", id: "m1" }]);
+	} finally {
+		await router.disposeAll();
+	}
+});
+
+test("/models 未注入 configuredModels 时回退全目录（兼容旧行为）", async () => {
+	const session = new FakeSession();
+	const fakeRuntime = {
+		getModels: () => [{ provider: "anthropic", id: "claude-catalog" }],
+		getModel: () => undefined,
+	};
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
+		modelRuntime: fakeRuntime as never,
+		create: async () => ({ session }),
+	});
+	try {
+		assert.match(await router.handle("a", "/models", meta), /claude-catalog/);
+	} finally {
+		await router.disposeAll();
+	}
+});
+
+test("群聊 /models、/model 被门禁拒绝（共享会话，评审 #9）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: { getModels: () => [], getModel: () => undefined } as never,
+		configuredModels: () => [{ provider: "magpie", id: "m1" }],
+		create: async () => ({ session }),
+	});
+	try {
+		const group = { isGroup: true, fromUserid: "u1" };
+		assert.match(await router.handle("g", "/models", group), /群聊不支持模型命令/);
+		assert.match(await router.handle("g", "/model magpie/m1", group), /群聊不支持模型命令/);
+		assert.equal(session.setModelCalls.length, 0);
+	} finally {
+		await router.disposeAll();
+	}
+});
+
+test("sweep 对活跃但 JSONL 超限的会话 retire（重开时轮转，评审 #5）", async (t) => {
+	const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const path = await import("node:path");
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-router-rot-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const big = path.join(dir, "chat.jsonl");
+	writeFileSync(big, "x".repeat(100));
+
+	let now = 0;
+	const session = new FakeSession();
+	const router = new ChatRouter({
+		ttlMs: 100_000, maxActiveSessions: 1, timeoutMs: 1000, sessionMaxBytes: 50,
+		create: async () => ({ session, transcriptFile: () => big }),
+	});
+	const turn = router.handle("a", "hello", meta);
+	await flush();
+	session.finish();
+	await turn;
+	await flush();
+	// 未超时（now-lastUsed < ttl），但 transcript 超限 → sweep 仍应 retire
+	router.sweep();
+	await flush();
+	assert.equal(session.disposed, true, "超限会话应被 retire");
 	await router.disposeAll();
 });

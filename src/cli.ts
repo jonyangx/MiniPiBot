@@ -3,11 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
-import { createBotRuntime, createBotSession, openChatSessionManager } from "./agent/session.ts";
+import { buildChatToolset, configuredModelList, createChatResource } from "./assembly.ts";
+import { createBotRuntime } from "./agent/session.ts";
 import { loadConfig, type AppConfig } from "./config.ts";
 import { doctorExitCode, runDoctor, type DoctorCheck } from "./doctor.ts";
 import { log, type LogLevel } from "./logger.ts";
-import { createMemoryScope } from "./memory.ts";
+import { systemCommandReply, type OpsDeps } from "./ops.ts";
 import type { ChatMeta } from "./router.ts";
 import { ChatRouter } from "./router.ts";
 import {
@@ -18,8 +19,6 @@ import {
 	resolveBackend,
 	runSystemctl,
 } from "./service.ts";
-import { createA2ATool, createClaudeCodeTool } from "./tools/agent-calls.ts";
-import { createBashTool } from "./tools/bash.ts";
 import {
 	addJob,
 	addModel,
@@ -82,19 +81,28 @@ export class TerminalChat {
 	private readonly chatKey: string;
 	private readonly meta: ChatMeta;
 	private readonly io: ChatIo;
+	/** 系统 slash 命令门禁（/update、/restart）：命中返回回复文案（宿主直答），null 穿透给 router。 */
+	private readonly gate?: (text: string) => Promise<string | null>;
 
-	constructor(deps: { router: RouterLike; chatKey: string; meta: ChatMeta; io?: ChatIo }) {
+	constructor(deps: {
+		router: RouterLike;
+		chatKey: string;
+		meta: ChatMeta;
+		io?: ChatIo;
+		gate?: (text: string) => Promise<string | null>;
+	}) {
 		this.router = deps.router;
 		this.chatKey = deps.chatKey;
 		this.meta = deps.meta;
 		this.io = deps.io ?? { input: process.stdin, output: process.stdout };
+		this.gate = deps.gate;
 	}
 
 	run(banner?: string): Promise<void> {
 		const rl = createInterface({ input: this.io.input, output: this.io.output as never });
 		if (banner) this.io.output.write(`${banner}\n`);
 		const inFlight = new Set<Promise<void>>();
-		const processLine = (line: string): void => {
+		const processLine = async (line: string): Promise<void> => {
 			const text = line.trim();
 			if (!text) {
 				rl.prompt();
@@ -103,6 +111,21 @@ export class TerminalChat {
 			if (["/exit", "/quit", "/q"].includes(text.toLowerCase())) {
 				rl.close();
 				return;
+			}
+			// 系统 slash 命令门禁：命中即宿主直答，不进 LLM 路由。
+			if (this.gate) {
+				try {
+					const gated = await this.gate(text);
+					if (gated !== null) {
+						this.io.output.write(`${gated}\n`);
+						rl.prompt();
+						return;
+					}
+				} catch (err) {
+					this.io.output.write(`出错了: ${(err as Error).message}\n`);
+					rl.prompt();
+					return;
+				}
 			}
 			// 忙时消息交给 router 缓冲队列：下一轮与其他排队消息合并提交，收到合并提示或完整答案。
 			if (this.router.isBusy?.(this.chatKey)) {
@@ -271,42 +294,42 @@ async function runChat(config: AppConfig): Promise<number> {
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
 	const username = os.userInfo().username || "operator";
 	const chatKey = `local:u:${username}`;
-	const bashTool = createBashTool({ allowlist: config.bashAllowlist, cwd: config.stateDir });
-	// 终端操作员 = 管理员形态：bash + A2A/claude 扩展工具（白名单化）。
-	const adminExtraTools = [
-		...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : []),
-		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs, taskWorkspace: config.tmpDir, allowedTools: config.claudeAllowedTools })] : []),
-	];
+	// 聊天工具集与 index.ts 服务形态共享同一装配（claude_code busy 锁进程级单例语义）。
+	const toolset = buildChatToolset(config);
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
 		timeoutMs: config.turnTimeoutMs,
 		modelRuntime,
-		create: async (key) => {
-			// 终端 = 本机操作员运维形态：白名单 bash + 私有 memory；会话与聊天共用持久化目录。
-			const memory = await createMemoryScope(config, modelRuntime, key);
-			try {
-				const session = await createBotSession({
-					config,
-					modelRuntime,
-					model,
-					sessionManager: openChatSessionManager(config, key),
-					customTools: [bashTool, ...adminExtraTools],
-					memory,
-				});
-				return { session, detach: memory.attachExtraction(session), shutdown: () => memory.shutdown() };
-			} catch (err) {
-				memory.shutdown();
-				throw err;
-			}
-		},
+		configuredModels: () => configuredModelList(config),
+		sessionMaxBytes: config.sessionMaxBytes,
+		create: (key) => createChatResource(config, { modelRuntime, model }, {
+			key,
+			// 终端 = 本机操作员运维形态（operator）：全量工具 + 私有 memory。
+			meta: { isGroup: false, fromUserid: username },
+			trust: "operator",
+			toolset,
+		}),
 	});
 	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
+	// 系统 slash 命令（/update、/restart）：终端操作员 = 本机管理员（运维形态，始终可执行）。
+	// restart 走 minipibot restart 语义（systemd / 守护进程重启服务）。
+	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
+	const opsDeps: OpsDeps = {
+		repoDir: config.repoDir,
+		updateRef: config.updateRef,
+		restart: () => setTimeout(() => {
+			void restartService(config, backend())
+				.then((code) => log.info("[ops] service restart done", { exit: code }))
+				.catch((err: unknown) => log.error("[ops] service restart failed:", err));
+		}, 2_000),
+	};
 	const chat = new TerminalChat({
 		router,
 		chatKey,
 		meta: { isGroup: false, fromUserid: username },
+		gate: (text) => systemCommandReply(text, { userid: username, isGroup: false }, opsAdmins, opsDeps),
 	});
 	await chat.run(
 		`MiniPiBot 终端对话 — ${model.provider}/${model.id}；会话: ${path.join(config.stateDir, "sessions")}\n`

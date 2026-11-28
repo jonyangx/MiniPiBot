@@ -1,5 +1,8 @@
+import fs from "node:fs";
 import type { AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runTurn, type BotModel, type TurnSession } from "./agent/session.ts";
+import { sanitizeId } from "./config.ts";
+import { modelCommands, type BotCommand } from "./commands.ts";
 import { log } from "./logger.ts";
 
 export interface ChatMeta {
@@ -10,6 +13,8 @@ export interface ChatResource {
 	session: TurnSession;
 	detach?: () => void;
 	shutdown?: () => void;
+	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
+	transcriptFile?: () => string | undefined;
 }
 interface BufferedMessage {
 	text: string;
@@ -21,6 +26,10 @@ interface Slot {
 	queue: Promise<void>;
 	pending: number;
 	lastUsed: number;
+	/** 会话归属（isGroup 供命令门禁：群聊共享会话，模型切换须拒绝）。 */
+	meta: ChatMeta;
+	/** create 完成后回填；sweep 据此检查 JSONL 无界增长。 */
+	transcriptFile?: () => string | undefined;
 	/** 忙时到达的消息缓冲；本轮结束后合并为一条提交下一轮 */
 	buffer: BufferedMessage[];
 	/** 是否有 turn 在途（含缓冲合并轮） */
@@ -29,6 +38,19 @@ interface Slot {
 export interface RouterOptions {
 	/** Shared catalog; commands never create another SDK runtime. */
 	modelRuntime?: Pick<ModelRuntime, "getModels" | "getModel">;
+	/**
+	 * minipibot 自己配置的模型列表（<stateDir>/models.json + 默认模型）。
+	 * 注入后 /models 只列配置列表、/model 只允许切换列表内模型（不暴露 pi 内建目录）；
+	 * 未注入时回退 runtime.getModels() 全目录（兼容旧行为）。
+	 */
+	configuredModels?: () => Array<{ provider: string; id: string }>;
+	/**
+	 * 宿主直答命令注册表（不经 LLM；barrier=true 的命令单独成轮）。
+	 * 默认 = modelCommands()（/models、/model）。router 本体不内置任何具体命令。
+	 */
+	commands?: BotCommand[];
+	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
+	sessionMaxBytes?: number;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
 	maxActiveSessions: number;
@@ -47,12 +69,14 @@ export class ChatRouter {
 	private readonly slots = new Map<string, Slot>();
 	private readonly retiring = new Map<string, Promise<void>>();
 	private readonly opts: RouterOptions;
+	private readonly commands: readonly BotCommand[];
 	private closed = false;
 	private readonly now: () => number;
 
 	constructor(opts: RouterOptions) {
 		this.opts = opts;
 		this.queueMax = opts.queueMax ?? 8;
+		this.commands = opts.commands ?? modelCommands();
 		this.now = opts.now ?? Date.now;
 	}
 
@@ -87,8 +111,11 @@ export class ChatRouter {
 				}
 				return resource;
 			});
-			slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), buffer: [], running: false };
-			this.slots.set(key, slot);
+			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false };
+			this.slots.set(key, created);
+			slot = created;
+			// create 完成后回填 transcriptFile；sweep 据此检查活跃会话 JSONL 增长。
+			void ready.then((resource) => { created.transcriptFile = resource.transcriptFile; }, () => {});
 		}
 		const current = slot;
 		current.pending++;
@@ -107,37 +134,20 @@ export class ChatRouter {
 		return this.startRun(key, current, text, onDelta);
 	}
 
-	private isModelCommand(text: string): boolean {
-		return /^\/(?:models|model)(?:\s|$)/.test(text.trim());
+	/** 注册表命中：按注入顺序取第一个 matches 的命令；无命令返回 undefined。 */
+	private findCommand(text: string): BotCommand | undefined {
+		return this.commands.find((c) => c.matches(text));
+	}
+
+	/** barrier 命令 = 排序屏障：排队时不与普通消息合并成批，单独成轮直答。 */
+	private isBarrier(text: string): boolean {
+		return this.findCommand(text)?.barrier ?? false;
 	}
 
 	private async switchModel(session: TurnSession, model: BotModel): Promise<void> {
 		const mutable = session as TurnSession & Partial<Pick<AgentSession, "setModel">>;
 		if (!mutable.setModel) throw new Error("当前会话不支持切换模型。");
 		await mutable.setModel(model, { persist: false });
-	}
-
-	private async modelCommand(key: string, session: TurnSession, text: string): Promise<string> {
-		const runtime = this.opts.modelRuntime;
-		if (!runtime) return "模型命令未启用。";
-		const input = text.trim();
-		const current = this.selectedModels.get(key) ?? (session as TurnSession & Partial<Pick<AgentSession, "model">>).model;
-		if (input === "/model") return `当前模型：${current ? `${current.provider}/${current.id}` : "未选择"}\n用法：/model <provider>/<model-id>；/models 查看目录。`;
-		if (input === "/models") {
-			const models = runtime.getModels();
-			return `模型目录：\n${models.map((model) => `${model.provider}/${model.id}${current?.provider === model.provider && current.id === model.id ? " （当前）" : ""}`).join("\n") || "（无模型）"}\n切换：/model <provider>/<model-id>`;
-		}
-		const match = /^\/model\s+([^/\s]+)\/(\S+)$/.exec(input);
-		if (!match) return "用法：/models 或 /model <provider>/<model-id>";
-		const model = runtime.getModel(match[1], match[2]);
-		if (!model) return `模型不存在：${match[1]}/${match[2]}；用 /models 查看目录。`;
-		try {
-			await this.switchModel(session, model);
-			this.selectedModels.set(key, model);
-			return `已切换模型：${model.provider}/${model.id}`;
-		} catch (err) {
-			return `模型切换失败：${(err as Error).message}`;
-		}
 	}
 
 	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。 */
@@ -188,33 +198,71 @@ export class ChatRouter {
 		return result;
 	}
 
-	/** 从缓冲取下一批：命令单独成轮（屏障），普通消息合并相邻批。 */
+	/** 从缓冲取下一批：barrier 命令单独成轮（屏障），普通消息合并相邻批。 */
 	private nextBatch(slot: Slot): BufferedMessage[] {
 		if (!slot.buffer.length) return [];
 		const batch = [slot.buffer.shift()!];
-		if (!this.isModelCommand(batch[0].text)) {
-			while (slot.buffer.length && !this.isModelCommand(slot.buffer[0].text)) batch.push(slot.buffer.shift()!);
+		if (!this.isBarrier(batch[0].text)) {
+			while (slot.buffer.length && !this.isBarrier(slot.buffer[0].text)) batch.push(slot.buffer.shift()!);
 		}
 		return batch;
 	}
 
-	/** 多条合并为一条提交；单条原样；命令原样。 */
+	/** 多条合并为一条提交；单条原样；屏障命令原样。 */
 	private combinedText(batch: BufferedMessage[]): string {
-		return batch.length === 1 || this.isModelCommand(batch[0].text)
+		return batch.length === 1 || this.isBarrier(batch[0].text)
 			? batch[0].text
 			: batch.map((m, i) => `[第 ${i + 1} 条] ${m.text}`).join("\n");
 	}
 	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
 	private async runOnce(key: string, slot: Slot, input: string, delta?: (d: string) => void): Promise<string> {
 		const { session } = await slot.ready;
-		if (this.isModelCommand(input)) return this.modelCommand(key, session, input);
+		const command = this.findCommand(input);
+		if (command) {
+			return command.execute({
+				key,
+				session,
+				isGroup: slot.meta.isGroup,
+				runtime: this.opts.modelRuntime,
+				configuredModels: this.opts.configuredModels,
+				getSelectedModel: () => this.selectedModels.get(key),
+				setSelectedModel: (model) => { this.selectedModels.set(key, model); },
+				currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
+				switchModel: (model) => this.switchModel(session, model),
+			}, input);
+		}
 		const answer = await runTurn(session, input, { timeoutMs: this.opts.timeoutMs, onDelta: delta });
 		return answer.text || (answer.timedOut ? "本次处理超时，请稍后重试。" : "本轮未得到有效回复，请重试。");
 	}
 
 	sweep(): void {
 		for (const [key, slot] of this.slots) {
-			if (slot.pending === 0 && this.now() - slot.lastUsed >= this.opts.ttlMs) this.retire(key, slot);
+			if (slot.pending > 0 || slot.running) continue;
+			if (this.now() - slot.lastUsed >= this.opts.ttlMs) {
+				this.retire(key, slot);
+				continue;
+			}
+			// 超限护栏：永不闲置的会话（活跃群聊）赶不上 TTL，靠 transcript 大小 retire——
+			// 重开时 openChatSessionManager 轮转 chat.old，防 JSONL 无界增长写满 SD。
+			if (this.oversized(slot)) {
+				log.info("[router] session transcript oversized; retiring for rotation", {
+					key: sanitizeId(key),
+					limitBytes: this.opts.sessionMaxBytes,
+				});
+				this.retire(key, slot);
+			}
+		}
+	}
+
+	/** 活跃会话 JSONL 超限检查（无 sessionMaxBytes 或未回填 transcriptFile 时恒 false）。 */
+	private oversized(slot: Slot): boolean {
+		const limit = this.opts.sessionMaxBytes;
+		if (!limit || !slot.transcriptFile) return false;
+		try {
+			const file = slot.transcriptFile();
+			return Boolean(file && fs.existsSync(file) && fs.statSync(file).size > limit);
+		} catch {
+			return false;
 		}
 	}
 

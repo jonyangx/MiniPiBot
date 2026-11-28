@@ -119,6 +119,8 @@ export class WeComBotClient {
 					return;
 				}
 				const chatKey = this.fullKey(msg);
+				// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
+				log.info("[wecom] message", { chatKey, msgid: msg.msgid });
 				let answer: string;
 				try {
 					answer = await this.onMessage!({ ...msg, chatKey }, frame);

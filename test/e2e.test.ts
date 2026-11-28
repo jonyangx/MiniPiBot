@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../src/tools/bash.ts";
 import { createMemoryScope } from "../src/memory.ts";
+import { ChatRouter } from "../src/router.ts";
 import { fakeConfig } from "./helpers.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
@@ -104,4 +105,26 @@ test("e2e: 白名单 bash 在真会话工具上生效（放行 echo、拒绝任�
 	} finally {
 		await session.dispose();
 	}
+});
+
+test("e2e: 命令注册表在真实装配上直答 /models（真实会话、不经 LLM）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const session = await createBotSession({ config, ...runtime });
+	t.after(() => session.dispose());
+	// 默认注册表（modelCommands）+ 真实 SDK 会话走完整 router 路径；
+	// 若误走 LLM 轮，test-key 无网络只会得到错误文案而非模型列表——本断言因此同时验证"直答"。
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		configuredModels: () => [{ provider: runtime.model.provider, id: runtime.model.id }],
+		create: async () => ({ session }),
+	});
+	t.after(() => router.disposeAll());
+	const list = await router.handle("bot:u:e2e", "/models", { isGroup: false, fromUserid: "e2e" });
+	assert.match(list, /已配置模型/, `/models 应由注册表直答: ${list}`);
+	assert.match(list, new RegExp(`${runtime.model.provider}/${runtime.model.id}`));
+	assert.match(await router.handle("bot:u:e2e", "/model no-such/xx", { isGroup: false, fromUserid: "e2e" }), /不在 minipibot 配置列表/);
 });

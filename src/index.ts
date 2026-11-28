@@ -1,15 +1,14 @@
 import path from "node:path";
-import { SessionManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createBotRuntime, createBotSession, openChatSessionManager, runTurn } from "./agent/session.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "./assembly.ts";
+import { createBotRuntime, createBotSession, runTurn } from "./agent/session.ts";
 import { WeComBotClient } from "./channel/wecom.ts";
 import { loadConfig, type AppConfig } from "./config.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
-import { createMemoryScope } from "./memory.ts";
 import { log, type LogLevel } from "./logger.ts";
+import { systemCommandReply, type OpsDeps } from "./ops.ts";
 import { ChatRouter } from "./router.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
-import { createA2ATool, createClaudeCodeTool } from "./tools/agent-calls.ts";
-import { createBashTool } from "./tools/bash.ts";
 
 let activeConfig: AppConfig | undefined;
 
@@ -29,41 +28,42 @@ async function main(): Promise<void> {
 	if (enabled && (!botId || !secret)) throw new Error("WECOM_BOT_ID / WECOM_BOT_SECRET required");
 	const runtime = await createBotRuntime(config, process.env[`${config.modelProvider.toUpperCase()}_API_KEY`]);
 	log.info("[model] selected", `${runtime.model.provider}/${runtime.model.id}`);
-	const bashTool = createBashTool({ allowlist: config.bashAllowlist, cwd: config.stateDir });
-	// 管理员扩展工具：A2A 远端 agent 与本地 claude cli（均白名单化，见 config）。
-	const adminExtraTools: ToolDefinition[] = [
-		...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : []),
-		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs, taskWorkspace: config.tmpDir, allowedTools: config.claudeAllowedTools })] : []),
-	];
+	// 聊天工具集每进程一份（claude_code 的 busy 锁是进程级单并发语义，必须保持单例）。
+	const toolset = buildChatToolset(config);
 	const client = enabled ? new WeComBotClient({ botId, secret }) : null;
+	// 系统 slash 命令（/update、/restart）依赖：restart 延迟 2s 触发——先让回复经
+	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）
+	// → exit(0) → systemd Restart=always 拉起（Pi）。shutdown 声明在下方，调用发生在消息期。
+	const opsDeps: OpsDeps = {
+		repoDir: config.repoDir,
+		updateRef: config.updateRef,
+		restart: () => setTimeout(() => shutdown("restart"), 2_000),
+	};
+	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
+	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
 		timeoutMs: config.turnTimeoutMs,
 		modelRuntime: runtime.modelRuntime,
-		create: async (key, meta) => {
-			// 群聊不加载任何私有记忆或运维权限。
-			const memory = meta.isGroup ? undefined : await createMemoryScope(config, runtime.modelRuntime, key);
-			try {
-				const session = await createBotSession({
-					config, ...runtime,
-					sessionManager: openChatSessionManager(config, key),
-					customTools: !meta.isGroup && config.adminUserids.includes(meta.fromUserid) ? [bashTool, ...adminExtraTools] : [],
-					memory,
-				});
-				return { session, detach: memory?.attachExtraction(session), shutdown: () => memory?.shutdown() };
-			} catch (err) {
-				memory?.shutdown();
-				throw err;
-			}
-		},
+		configuredModels: () => configuredModelList(config),
+		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
+		sessionMaxBytes: config.sessionMaxBytes,
+		create: (key, meta) => createChatResource(config, runtime, {
+			key,
+			meta,
+			// 信任档位在 assembly：admin=全量工具；TOOLS_FOR_ALL_USERS=仅白名单 bash
+			// （claude_code/a2a 是白名单外执行面，只给管理员）；群聊=无。
+			trust: trustFor(meta, config),
+			toolset,
+		}),
 	});
 	const jobsInFlight = new Set<Promise<void>>();
 	const scheduler = new Scheduler((job) => {
 		const work = (async () => {
 			const session = await createBotSession({ config, ...runtime,
-				sessionManager: SessionManager.inMemory(), customTools: [bashTool] });
+				sessionManager: SessionManager.inMemory(), customTools: [toolset.bashTool] });
 			try {
 				const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });
 				const text = result.text || (result.timedOut ? "任务超时" : "未得到有效回复");
@@ -79,8 +79,18 @@ async function main(): Promise<void> {
 	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.json")));
 	client?.start(async (m) => {
 		const started = Date.now();
-		try { return await router.handle(m.chatKey, m.text, m); }
-		finally { log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss }); }
+		try {
+			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由；
+			// 未命中/群聊返回 null 穿透。审计在 ops 内记录。
+			const sysReply = await systemCommandReply(
+				m.text,
+				{ userid: m.fromUserid, isGroup: m.isGroup },
+				config.adminUserids,
+				opsDeps,
+			);
+			if (sysReply !== null) return sysReply;
+			return await router.handle(m.chatKey, m.text, m);
+		} finally { log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss }); }
 	});
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 	const sweeper = setInterval(() => router.sweep(), 60_000);
@@ -92,7 +102,11 @@ async function main(): Promise<void> {
 		client?.stop();
 		scheduler.stop();
 		clearInterval(sweeper);
-		void Promise.all([router.disposeAll(), ...jobsInFlight]).then(() => {
+		void Promise.all([
+			router.disposeAll(),
+			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
+			...[...jobsInFlight].map((p) => p.catch(() => {})),
+		]).then(() => {
 			log.info("[minipibot] stopped");
 			markCleanShutdown(config, signal);
 			log.close();
