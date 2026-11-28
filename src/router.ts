@@ -37,7 +37,7 @@ export class ChatRouter {
 		this.now = opts.now ?? Date.now;
 	}
 
-	handle(key: string, text: string, meta: ChatMeta): Promise<string> {
+	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string> {
 		if (this.closed) return Promise.reject(new Error("router is shutting down"));
 		let slot = this.slots.get(key);
 		if (!slot) {
@@ -56,7 +56,7 @@ export class ChatRouter {
 		current.pending++;
 		const result = current.queue.then(async () => {
 			const { session } = await current.ready;
-			const answer = await runTurn(session, text, { timeoutMs: this.opts.timeoutMs });
+			const answer = await runTurn(session, text, { timeoutMs: this.opts.timeoutMs, onDelta });
 			return answer.text || (answer.timedOut ? "本次处理超时，请稍后重试。" : "本轮未得到有效回复，请重试。");
 		});
 		current.queue = result.then(() => {}, () => {}).finally(() => {

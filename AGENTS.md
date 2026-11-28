@@ -97,7 +97,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 
 - **memory（按 chatKey 私有）**：`@amaster.ai/pi-memory` Mode 2 宿主控制——每个单聊 scope 一个私有 `MemoryStore`（`<stateDir>/memories/<sanitizeId(chatKey)>/`——按完整 chatKey（含 botId 前缀）派生目录，单聊即 bot+用户私有），MEMORY.md / USER.md 均不跨用户共享；`memory_*` 工具注入该会话，MEMORY/USER 摘要经 `appendSystemPrompt` 注入（快照语义：只在 `store.loadFromDisk()` 重建，写类工具成功后宿主刷新，见 `src/memory.ts` 包装层）。**群聊无 memory。**
 - **后台记忆抽取默认关闭**：`MINIPIBOT_MEMORY_EXTRACTION=1` 开启（每 5 turn 经 `turn_end` 派生 LLM 调用，用主 provider/模型，进程内 ModelRegistry，不摸用户全局凭据）。`memory_*` 工具本身始终可用（单聊）。
-- **bash（聊天侧管理员专属）**：聊天用户里仅 `MINIPIBOT_ADMIN_USERIDS` 列出的管理员在**单聊**拿到 `run_whitelisted_command`；**群聊无 bash**。例外：定时任务会话注入白名单 bash（job prompt 由运营者配置，非聊天用户输入）。白名单模式逗号分隔、`*` 通配、锚定匹配（`src/tools/bash.ts`），默认 `uptime, free -m, df -h, vcgencmd measure_temp`；**不经 shell**：按空白切分后直接 argv `execFile` 执行，无引号/变量/glob 展开；含 shell 控制字符（`;` `&` `|` `$` 反引号 `<` `>` `(` `)` 引号、反斜杠、换行）的命令一律拒绝——即使 `*` 通配能匹配；120s 硬超时、输出截断 2 万字符。
+- **bash（聊天侧管理员专属）**：聊天用户里仅 `MINIPIBOT_ADMIN_USERIDS` 列出的管理员在**单聊**拿到 `run_whitelisted_command`；**群聊无 bash**。例外：定时任务会话注入白名单 bash（job prompt 由运营者配置，非聊天用户输入）；`minipibot chat`（本机终端，key `local:u:<用户名>`）是操作员运维形态，始终注入白名单 bash + 私有 memory。白名单模式逗号分隔、`*` 通配、锚定匹配（`src/tools/bash.ts`），默认 `uptime, free -m, df -h, vcgencmd measure_temp`；**不经 shell**：按空白切分后直接 argv `execFile` 执行，无引号/变量/glob 展开；含 shell 控制字符（`;` `&` `|` `$` 反引号 `<` `>` `(` `)` 引号、反斜杠、换行）的命令一律拒绝——即使 `*` 通配能匹配；120s 硬超时、输出截断 2 万字符。
 - **memory 初始化失败会使该单聊本轮失败**（当前实现：`createMemoryScope` 抛错 → 该轮以通用错误回复；无"无记忆降级"路径）；scope 目录按需惰性创建（无聊天前不建 `memories/`）。
 
 ### 日志（已实现，src/logger.ts）
@@ -173,4 +173,4 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error（大小/数量固定不可配） |
 
 - 部署单元：`deploy/minipibot.service`（Type=simple 起步，实现 sd_notify 心跳后升级 Type=notify）。
-- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.json 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）。
+- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn）、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收）、`src/tools/bash.ts`（白名单 bash）、`src/scheduler.ts`（jobs.json 调度）、`src/logger.ts`（轮转日志）、`src/memory.ts`（pi-memory 集成）、`src/config.ts`（全部配置默认值）、`src/index.ts`（装配入口：通道→ChatRouter、scheduler、退出处理）、`src/cli.ts` + `bin/minipibot.js`（CLI：start/stop/restart/status/chat/doctor，npm link 全局安装）、`src/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/doctor.ts`（doctor 体检项与 --fix）。

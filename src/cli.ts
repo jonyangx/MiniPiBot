@@ -1,0 +1,245 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createInterface } from "node:readline";
+import { createBotRuntime, createBotSession, openChatSessionManager } from "./agent/session.ts";
+import { loadConfig, type AppConfig } from "./config.ts";
+import { doctorExitCode, runDoctor, type DoctorCheck } from "./doctor.ts";
+import { log, type LogLevel } from "./logger.ts";
+import { createMemoryScope } from "./memory.ts";
+import type { ChatMeta } from "./router.ts";
+import { ChatRouter } from "./router.ts";
+import {
+	daemonStart,
+	daemonStatus,
+	daemonStop,
+	restartService,
+	resolveBackend,
+	runSystemctl,
+} from "./service.ts";
+import { createBashTool } from "./tools/bash.ts";
+
+const COMMANDS = ["start", "stop", "restart", "status", "chat", "doctor", "help"] as const;
+type Command = (typeof COMMANDS)[number];
+
+const USAGE = `MiniPiBot CLI
+
+用法: minipibot <命令>
+
+  start            启动服务（有 systemd unit → systemctl；否则内置守护进程 + pid 文件）
+  stop             停止服务（SIGTERM 优雅退出，等在途会话/任务收尾）
+  restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
+  status           查看运行状态
+  chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
+  doctor [--fix]   体检：环境/配置/服务/磁盘/日志逐项诊断并给建议；--fix 主动修复可修复项
+  help             显示本帮助
+
+配置与默认值见 src/config.ts；日志在 <stateDir>/logs/。
+`;
+
+export function parseCommand(argv: string[]): Command | null {
+	const cmd = (argv[0] ?? "").trim().toLowerCase();
+	return (COMMANDS as readonly string[]).includes(cmd) ? (cmd as Command) : null;
+}
+
+function backend(): "systemd" | "daemon" {
+	return resolveBackend((p) => fs.existsSync(p), process.platform);
+}
+
+/** 终端对话 REPL（router 可注入，便于测试）。 */
+export interface RouterLike {
+	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string>;
+}
+export interface ChatIo {
+	input: NodeJS.ReadableStream;
+	output: NodeJS.WritableStream;
+}
+
+export class TerminalChat {
+	private readonly router: RouterLike;
+	private readonly chatKey: string;
+	private readonly meta: ChatMeta;
+	private readonly io: ChatIo;
+
+	constructor(deps: { router: RouterLike; chatKey: string; meta: ChatMeta; io?: ChatIo }) {
+		this.router = deps.router;
+		this.chatKey = deps.chatKey;
+		this.meta = deps.meta;
+		this.io = deps.io ?? { input: process.stdin, output: process.stdout };
+	}
+
+	run(banner?: string): Promise<void> {
+		const rl = createInterface({ input: this.io.input, output: this.io.output as never });
+		if (banner) this.io.output.write(`${banner}\n`);
+		// 处理期间到达的行先排队（同一 chunk 多行 / 处理中输入），保证逐条串行。
+		const pending: string[] = [];
+		let busy = false;
+		const processLine = (line: string): void => {
+			const text = line.trim();
+			if (!text) {
+				rl.prompt();
+				return;
+			}
+			if (["/exit", "/quit", "/q"].includes(text.toLowerCase())) {
+				rl.close();
+				return;
+			}
+			busy = true;
+			rl.pause();
+			let streamed = false;
+			void this.router
+				.handle(this.chatKey, text, this.meta, (delta) => {
+					streamed = true;
+					this.io.output.write(delta);
+				})
+				.then((answer) => {
+					if (!streamed) this.io.output.write(answer ? `${answer}\n` : "");
+					else this.io.output.write("\n");
+				})
+				.catch((err: unknown) => {
+					this.io.output.write(`出错了: ${(err as Error).message}\n`);
+				})
+				.finally(() => {
+					busy = false;
+					const next = pending.shift();
+					if (next !== undefined) processLine(next);
+					else {
+						rl.resume();
+						rl.prompt();
+					}
+				});
+		};
+		return new Promise((resolve) => {
+			rl.setPrompt("> ");
+			rl.prompt();
+			rl.on("line", (line: string) => {
+				if (busy) {
+					pending.push(line);
+					return;
+				}
+				processLine(line);
+			});
+			rl.on("SIGINT", () => rl.close());
+			rl.on("close", () => {
+				this.io.output.write("再见 👋\n");
+				resolve();
+			});
+		});
+	}
+}
+
+function printChecks(checks: DoctorCheck[]): void {
+	for (const c of checks) {
+		const tag = c.status.toUpperCase().padEnd(5);
+		console.log(`[${tag}] ${c.label} — ${c.detail}`);
+		if (c.fixedNote) console.log(`        ↳ 已修复: ${c.fixedNote}`);
+		if (c.suggestion) console.log(`        ↳ 建议: ${c.suggestion}`);
+	}
+	const n = (s: string) => checks.filter((c) => c.status === s).length;
+	console.log(
+		`诊断完成: ${n("ok")} ok / ${n("warn")} warn / ${n("error")} error / ${n("info")} info`
+			+ (n("error") > 0 ? "（存在 error，请先处理）" : ""),
+	);
+}
+
+function safeLoadConfig(): AppConfig | null {
+	try {
+		return loadConfig();
+	} catch (err) {
+		console.error(`配置无效（检查 MINIPIBOT_* 环境变量）: ${(err as Error).message}`);
+		return null;
+	}
+}
+
+async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number> {
+	console.log(`minipibot doctor${fix ? " --fix" : ""}（state: ${config.stateDir}）`);
+	const checks = await runDoctor(config, { fix });
+	printChecks(checks);
+	return doctorExitCode(checks);
+}
+
+async function runChat(config: AppConfig): Promise<number> {
+	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel() });
+	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
+	const { modelRuntime, model } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
+	const username = os.userInfo().username || "operator";
+	const chatKey = `local:u:${username}`;
+	const bashTool = createBashTool({ allowlist: config.bashAllowlist, cwd: config.stateDir });
+	const router = new ChatRouter({
+		ttlMs: config.sessionIdleTtlMs,
+		maxActiveSessions: config.maxActiveSessions,
+		timeoutMs: config.turnTimeoutMs,
+		create: async (key) => {
+			// 终端 = 本机操作员运维形态：白名单 bash + 私有 memory；会话与聊天共用持久化目录。
+			const memory = await createMemoryScope(config, modelRuntime, key);
+			try {
+				const session = await createBotSession({
+					config,
+					modelRuntime,
+					model,
+					sessionManager: openChatSessionManager(config, key),
+					customTools: [bashTool],
+					memory,
+				});
+				return { session, detach: memory.attachExtraction(session), shutdown: () => memory.shutdown() };
+			} catch (err) {
+				memory.shutdown();
+				throw err;
+			}
+		},
+	});
+	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
+	const chat = new TerminalChat({
+		router,
+		chatKey,
+		meta: { isGroup: false, fromUserid: username },
+	});
+	await chat.run(
+		`MiniPiBot 终端对话 — ${model.provider}/${model.id}；会话: ${path.join(config.stateDir, "sessions")}\n`
+		+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
+	);
+	log.info("[cli] terminal chat ended");
+	return 0;
+}
+
+function envLogLevel(): LogLevel {
+	const level = process.env.MINIPIBOT_LOG_LEVEL ?? "info";
+	return (["debug", "info", "warn", "error"] as const).includes(level as LogLevel) ? (level as LogLevel) : "info";
+}
+
+export async function main(argv: string[]): Promise<number> {
+	const cmd = parseCommand(argv);
+	if (!cmd || cmd === "help") {
+		process.stdout.write(USAGE);
+		return cmd ? 0 : 1;
+	}
+	const config = safeLoadConfig();
+	if (!config) return 1;
+	switch (cmd) {
+		case "chat":
+			return runChat(config);
+		case "start":
+			return backend() === "systemd" ? runSystemctl("start") : daemonStart(config);
+		case "stop":
+			return backend() === "systemd" ? runSystemctl("stop") : daemonStop(config);
+		case "restart":
+			return restartService(config, backend());
+		case "status":
+			return backend() === "systemd" ? runSystemctl("status") : daemonStatus(config);
+		case "doctor":
+			return runDoctorCommand(config, argv.slice(1).includes("--fix"));
+		default:
+			return 1;
+	}
+}
+
+/* 直接执行时自动运行；被测试 import 时不执行 */
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+	main(process.argv.slice(2))
+		.then((code) => process.exit(code))
+		.catch((err: unknown) => {
+			console.error("[cli]", err);
+			process.exit(1);
+		});
+}

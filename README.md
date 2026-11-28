@@ -127,11 +127,75 @@ cd /opt/minipibot && sudo -u minipibot git fetch origin \
 
 建议的系统级配套（SD 卡保护 / 硬件看门狗）：journald 保持 volatile、fstab 加 `noatime`、禁用 dphys-swapfile、`dtparam=watchdog=on` + `RuntimeWatchdogSec=10s`；详见 AGENTS.md「部署要点」。
 
+## 启动 / 停止 / 重启（agent 服务）
+
+### `minipibot` CLI（推荐）
+
+仓库目录内执行一次安装（全局命令直指仓库，代码更新无需重装）：
+
+```bash
+cd /opt/minipibot && sudo npm link    # 本地开发在仓库目录直接 npm link
+```
+
+| 命令 | 作用 |
+|---|---|
+| `minipibot start` | 启动：装了 systemd unit → 转 systemctl（非 root 自动加 sudo）；否则内置守护进程（后台进程 + `<stateDir>/minipibot.pid`） |
+| `minipibot stop` | 停止：SIGTERM 优雅退出，等在途会话/任务收尾（最长 90s 后强杀；systemd 下转 systemctl） |
+| `minipibot restart` | 重启——改 `models.json` / `jobs.json` / `state/env` / 代码后必须执行 |
+| `minipibot status` | 运行状态（守护进程模式含 pid；systemd 下转 systemctl status） |
+| `minipibot doctor` | 体检：Node 版本 / 状态目录 / 模型配置与可用性 / 企微凭据 / 服务状态 / jobs.json / 磁盘空间 / 近 24h 日志 ERROR，逐项给建议；存在 error 时退出码 1 |
+| `minipibot doctor --fix` | 诊断并主动修复可修复项：创建缺失目录、收紧 `state/` 与 `env`/`auth.json` 权限（700/600）、清理过期 pid 文件 |
+| `minipibot chat` | 本机终端与 bot 对话（见下节） |
+
+### `minipibot chat`（终端对话）
+
+```
+$ minipibot chat
+MiniPiBot 终端对话 — anthropic/claude-haiku-4-5；会话: <stateDir>/sessions
+直接输入消息；/exit（或 Ctrl+C/D）退出。
+> 帮我看下系统负载
+（流式输出回答）
+> /exit
+```
+
+- 与企业微信通道共用同一套装配：持久 JSONL 会话（key `local:u:<用户名>`，多轮上下文跨退出恢复）、私有 memory、白名单 bash（终端 = 本机操作员的运维形态）。
+- 需要模型凭据（`ANTHROPIC_API_KEY` 或 `models.json`），**不需要**企业微信凭据；处理中的新输入自动排队。
+
+### systemd 手工操作（与 CLI 等价）
+
+```bash
+sudo systemctl start minipibot      # 启动（enable --now 已含首次启动）
+sudo systemctl stop minipibot       # 停止：发 SIGTERM，等在途会话/定时任务收尾后退出
+sudo systemctl restart minipibot    # 重启：改 models.json / jobs.json / state/env / 代码后必须执行
+sudo systemctl status minipibot     # 运行状态（active / 最近日志几行）
+journalctl -u minipibot -f          # 实时日志（stdout 镜像）
+```
+
+- **自动拉起**：unit 配置 `Restart=always`——进程异常退出（含通道终态：重连/认证耗尽、被新连接踢下线）5 秒后自动重启；`stop` 期间不会自动拉起。
+- **开机自启**：`sudo systemctl enable minipibot` 开启，`sudo systemctl disable minipibot` 关闭。
+- **配置生效时机**：`models.json`、`jobs.json`、`state/env`、`MINIPIBOT_*` 环境变量都在**启动时读取一次**——改完必须 `restart` 才生效。
+- 停止/重启会等在途会话与定时任务收尾（单轮最长 `MINIPIBOT_TURN_TIMEOUT_MS`＝120s）；systemd 默认 90s 后强杀兜底。
+- 日志两处：journald（stdout 镜像）与 `<stateDir>/logs/minipibot.log`（落盘轮转文件）。
+
+### 本地开发（前台进程）
+
+```bash
+MINIPIBOT_WECOM_ENABLED=0 npm start   # 启动（离线模式）
+# 停止：Ctrl+C（SIGINT，同样走优雅退出）
+```
+
+前台进程没有自动重启；改配置或代码后 Ctrl+C 再 `npm start` 即可。终端对话直接用 `minipibot chat`（无需企业微信凭据）。
+
 ## 目录结构
 
 ```
+bin/
+└── minipibot.js      # CLI 入口（npm link 后全局 minipibot 命令）
 src/
 ├── index.ts          # 装配入口：通道 → ChatRouter、scheduler、退出处理
+├── cli.ts            # CLI 命令：start/stop/restart/status/chat/doctor
+├── service.ts        # 服务管理：systemd 转发 / 内置守护进程（pid 文件）
+├── doctor.ts         # doctor 体检项与 --fix 修复
 ├── config.ts         # 全部配置与默认值（env 解析）
 ├── router.ts         # ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收
 ├── agent/session.ts  # 进程级 ModelRuntime、会话工厂、runTurn（超时/串行）
@@ -143,7 +207,7 @@ src/
 deploy/
 ├── minipibot.service # systemd 部署单元
 └── models.example.json
-test/                # wecom / session / router / bash / scheduler / memory / logger（+ helpers；session 等含真实本地 SDK 装配用例）
+test/                # wecom / session / router / bash / scheduler / memory / logger / cli / doctor（+ helpers；session 等含真实本地 SDK 装配用例）
 ```
 
 ## License

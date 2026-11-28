@@ -29,11 +29,16 @@ export interface BotRuntime {
 export async function createBotRuntime(
 	config: AppConfig,
 	apiKey?: string,
+	opts?: { inMemoryModelStore?: boolean },
 ): Promise<BotRuntime> {
 	const modelRuntime = await ModelRuntime.create({
 		authPath: path.join(config.agentDir, "auth.json"),
 		// 省略会回退 ~/.pi/agent/models.json；null 显式禁用全局配置与磁盘模型缓存。
 		modelsPath: fs.existsSync(config.modelsJsonPath) ? config.modelsJsonPath : null,
+		// doctor/chat 探测用内存模型库，不与服务争抢 models-store.json 缓存文件。
+		...(opts?.inMemoryModelStore
+			? { modelsStore: { read: async () => undefined, write: async () => {}, delete: async () => {} } as never }
+			: {}),
 	});
 	const initError = modelRuntime.getError();
 	if (initError) throw new Error(`model catalog error: ${initError}`);
