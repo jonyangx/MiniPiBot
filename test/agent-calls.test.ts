@@ -145,3 +145,20 @@ test("claude_code: 绝对路径 bin 不存在时前置报错；PATH 名交给 ex
 	const result2 = await (toolPath.execute as unknown as Execute)("id", { task: "t" });
 	assert.match(toolText(result2), /ERROR: Claude CLI 未完成/);
 });
+
+test("claude_code: taskWorkspace 未指定 workdir 时自动新建任务子目录", { timeout: 120_000 }, async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-agentcalls-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const workspace = path.join(dir, "tmp");
+	fs.mkdirSync(workspace);
+
+	const tool = createClaudeCodeTool({ workdirs: [dir], taskWorkspace: workspace });
+	const execute = tool.execute as unknown as Execute;
+	const result = await execute("id", { task: "只回答数字：3+3=?" });
+	const text = toolText(result);
+	assert.ok(!text.startsWith("ERROR"), `不应报错: ${text.slice(0, 200)}`);
+	assert.match(text, /6/);
+	// 任务子目录已创建
+	const entries = fs.readdirSync(workspace).filter((n) => n.startsWith("task-"));
+	assert.ok(entries.length >= 1, `task- 子目录应存在: ${entries}`);
+});

@@ -275,7 +275,7 @@ async function runChat(config: AppConfig): Promise<number> {
 	// 终端操作员 = 管理员形态：bash + A2A/claude 扩展工具（白名单化）。
 	const adminExtraTools = [
 		...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : []),
-		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs })] : []),
+		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs, taskWorkspace: config.tmpDir, allowedTools: config.claudeAllowedTools })] : []),
 	];
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,

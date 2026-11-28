@@ -88,13 +88,29 @@ const SESSION_RULES = [
 	"- 用户消息含多个独立问题时，逐条编号回答。",
 ].join("\n");
 
-/** <extensionsDir> 下的 .ts/.js 文件（不递归）；目录缺失返回空。 */
+/**
+ * <extensionsDir> 下的扩展路径：.ts/.js 单文件，或子目录（取其 index.ts/index.js，
+ * 兼容 npm 包形态如 pi-agentshell-extension/）；目录缺失返回空。
+ */
 function listExtensionFiles(extensionsDir: string): string[] {
 	try {
 		if (!fs.existsSync(extensionsDir)) return [];
-		return fs.readdirSync(extensionsDir)
-			.filter((name) => /\.(ts|js)$/.test(name) && !name.endsWith(".d.ts"))
-			.map((name) => path.join(extensionsDir, name));
+		const paths: string[] = [];
+		for (const name of fs.readdirSync(extensionsDir)) {
+			if (name.endsWith(".d.ts")) continue;
+			const full = path.join(extensionsDir, name);
+			try {
+				if (fs.statSync(full).isDirectory()) {
+					const entry = ["index.ts", "index.js"].map((f) => path.join(full, f)).find((f) => fs.existsSync(f));
+					if (entry) paths.push(entry);
+				} else if (/\.(ts|js)$/.test(name)) {
+					paths.push(full);
+				}
+			} catch {
+				/* 单个条目不可访问时跳过 */
+			}
+		}
+		return paths;
 	} catch {
 		return [];
 	}

@@ -17,7 +17,7 @@ export interface AppConfig {
 	agentDir: string;
 	/** 用户临时文件目录（stateDir/tmp）；用于生成文件和传输中转 */
 	tmpDir: string;
-	/** 运营者放置的 pi 扩展目录（stateDir/extensions）；启动时随会话加载 */
+	/** pi 扩展目录（pi agent 缺省目录 ~/.pi/agent/extensions，可用 PI_CODING_AGENT_DIR 改） */
 	extensionsDir: string;
 	/** pi-native models.json (外部模型配置); loaded only when the file exists */
 	modelsJsonPath: string;
@@ -81,7 +81,7 @@ function readEnvFileAt(p: string): Record<string, string> {
  */
 export function ensureGlobalHome(stateDir: string): void {
 	fs.mkdirSync(stateDir, { recursive: true });
-	for (const dir of ["skills", "commands", "logs", "memories", "tmp", "extensions"]) {
+	for (const dir of ["skills", "commands", "logs", "memories", "tmp"]) {
 		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
 	}
 	try {
@@ -165,7 +165,7 @@ export function loadConfig(): AppConfig {
 		stateDir,
 		agentDir,
 		tmpDir: path.join(stateDir, "tmp"),
-		extensionsDir: path.join(stateDir, "extensions"),
+		extensionsDir: path.join(process.env.PI_CODING_AGENT_DIR || path.join(process.env.HOME || "", ".pi", "agent"), "extensions"),
 		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
 		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),

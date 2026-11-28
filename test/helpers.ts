@@ -3,7 +3,7 @@ import type { AppConfig } from "../src/config.ts";
 
 export function fakeConfig(stateDir: string): AppConfig {
 	return {
-		stateDir, agentDir: path.join(stateDir, ".pi"), tmpDir: path.join(stateDir, "tmp"), extensionsDir: path.join(stateDir, "extensions"), modelsJsonPath: path.join(stateDir, "models.json"),
+		stateDir, agentDir: path.join(stateDir, ".pi"), tmpDir: path.join(stateDir, "tmp"), extensionsDir: path.join(stateDir, "test-pi-agent", "extensions"), modelsJsonPath: path.join(stateDir, "models.json"),
 		modelProvider: "anthropic", modelId: "claude-haiku-4-5", sessionIdleTtlMs: 900000,
 		turnTimeoutMs: 120000, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		queueMax: 8,

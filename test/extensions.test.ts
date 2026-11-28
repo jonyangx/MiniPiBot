@@ -27,8 +27,8 @@ const EXTENSION_SOURCE = `export default function (pi) {
 test("e2e: extensions 目录中的扩展随会话装载，注册工具可见", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ext-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	mkdirSync(path.join(dir, "extensions"));
-	writeFileSync(path.join(dir, "extensions", "probe.ts"), EXTENSION_SOURCE);
+	mkdirSync(path.join(dir, "test-pi-agent", "extensions"), { recursive: true });
+	writeFileSync(path.join(dir, "test-pi-agent", "extensions", "probe.ts"), EXTENSION_SOURCE);
 
 	const config = fakeConfig(dir);
 	const runtime = await createBotRuntime(config, "test-key-no-network");
@@ -54,6 +54,23 @@ test("e2e: extensions 目录为空/缺失时不引入额外工具", async (t) =>
 	const session = await createBotSession({ config, ...runtime });
 	try {
 		assert.deepEqual(session.getActiveToolNames(), [], "无扩展时应无工具");
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("e2e: extensions 子目录（npm 包形态，index.ts 入口）也能装载", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ext-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const pkg = path.join(dir, "test-pi-agent", "extensions", "some-package");
+	mkdirSync(pkg, { recursive: true });
+	writeFileSync(path.join(pkg, "index.ts"), EXTENSION_SOURCE);
+
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const session = await createBotSession({ config, ...runtime });
+	try {
+		assert.ok(session.getActiveToolNames().includes("e2e_extension_probe"), "子目录包的工具应可见");
 	} finally {
 		await session.dispose();
 	}

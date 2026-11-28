@@ -70,6 +70,8 @@ export interface ClaudeCodeToolOptions {
 	permissionMode?: "plan" | "default" | "acceptEdits";
 	/** 额外放行给子 claude 的工具（如 "Bash"）；默认 acceptEdits 只覆盖文件编辑，不含 shell。 */
 	allowedTools?: string[];
+	/** 任务工作区根目录（默认 <stateDir>/tmp）：未显式指定 workdir 时在此新建任务子目录执行 */
+	taskWorkspace?: string;
 	timeoutMs?: number;
 }
 
@@ -86,8 +88,21 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 			if (typeof params?.task !== "string" || !params.task.trim()) return result("ERROR: task 必填", true);
 			if (!opts.workdirs.length) return result("ERROR: 未配置任何允许的工作目录", true);
 			if (params["permission-mode"] !== undefined) return result("ERROR: 权限模式只能由运营者配置", true);
-			if (params.workdir !== undefined && typeof params.workdir !== "string") return result("ERROR: 无效工作目录", true);
-			const requested = path.resolve(params.workdir ?? opts.workdirs[0]);
+		if (params.workdir !== undefined && typeof params.workdir !== "string") return result("ERROR: 无效工作目录", true);
+		// 未显式指定 workdir 时：在 taskWorkspace（默认白名单首目录）下新建任务子目录执行，
+		// 生成的代码/产物集中在 tmp 类目录，便于清理，不污染既有项目。
+		let requested: string;
+		if (params.workdir === undefined && opts.taskWorkspace) {
+			try {
+				fs.mkdirSync(opts.taskWorkspace, { recursive: true });
+				requested = path.join(opts.taskWorkspace, `task-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+				fs.mkdirSync(requested);
+			} catch (err) {
+				return result(`ERROR: 任务工作区创建失败: ${(err as Error).message}`, true);
+			}
+		} else {
+			requested = path.resolve(params.workdir ?? opts.workdirs[0]);
+		}
 			if (!opts.workdirs.some(w => requested === path.resolve(w) || requested.startsWith(path.resolve(w) + path.sep))) return result("ERROR: workdir 不在白名单内", true);
 			let cwd: string;
 			try {

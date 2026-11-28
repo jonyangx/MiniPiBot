@@ -33,7 +33,7 @@ async function main(): Promise<void> {
 	// 管理员扩展工具：A2A 远端 agent 与本地 claude cli（均白名单化，见 config）。
 	const adminExtraTools: ToolDefinition[] = [
 		...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : []),
-		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs })] : []),
+		...(config.claudeWorkdirs.length ? [createClaudeCodeTool({ workdirs: config.claudeWorkdirs, taskWorkspace: config.tmpDir, allowedTools: config.claudeAllowedTools })] : []),
 	];
 	const client = enabled ? new WeComBotClient({ botId, secret }) : null;
 	const router = new ChatRouter({
