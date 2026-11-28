@@ -7,14 +7,18 @@ import { loadConfig } from "../src/config.ts";
 import {
 	addJob,
 	copyModelsJson,
+	expandEnvRef,
 	listJobs,
 	listModels,
+	parseChannelsJson,
 	parseInterval,
 	parseModelsJson,
 	providerModelIds,
+	readChannelsJson,
 	readModelsJson,
 	removeJob,
 	removeProvider,
+	resolveChannelEnv,
 	setChannel,
 	setModel,
 	showChannel,
@@ -184,15 +188,16 @@ test("listModels: 概览含 provider 与复制源提示", () => {
 	assert.match(empty.summary, /不存在或无效/);
 });
 
-test("setChannel/showChannel: 写入 wecom 凭据，掩码显示，未给出的字段保留", () => {
+test("setChannel/showChannel: 双写 channels.json + env，掩码/来源显示，部分更新保留", () => {
 	const dir = tmpDir();
 	const envFile = path.join(dir, "env");
+	const channelsPath = path.join(dir, "channels.json");
 	fs.writeFileSync(envFile, envIn({
 		MINIPIBOT_MODEL_PROVIDER: "magpie",
 		WECOM_NOTIFY_CHATID: "old-chat",
 	}) + "\n");
 
-	const r = setChannel(envFile, "wecom", {
+	const r = setChannel(channelsPath, envFile, "wecom", {
 		botId: "bot-123",
 		secret: "supersecretvalue",
 		enabled: true,
@@ -205,23 +210,90 @@ test("setChannel/showChannel: 写入 wecom 凭据，掩码显示，未给出的�
 	assert.match(raw, /MINIPIBOT_MODEL_PROVIDER=magpie/, "原有模型配置应保留");
 	assert.match(raw, /WECOM_NOTIFY_CHATID=old-chat/, "未传的字段保持原值");
 
-	const shown = showChannel(envFile, "wecom").summary;
+	const json = JSON.parse(fs.readFileSync(channelsPath, "utf8")) as { channels: Record<string, Record<string, unknown>> };
+	assert.equal(json.channels.wecom.botId, "bot-123");
+	assert.equal(json.channels.wecom.secret, "supersecretvalue");
+	assert.equal(json.channels.wecom.enabled, true);
+	assert.equal(json.channels.wecom.notifyChatid, undefined, "未传入字段不应写入 channels.json");
+
+	const shown = showChannel(channelsPath, envFile, "wecom").summary;
 	assert.match(shown, /bot-123/);
 	assert.match(shown, /\*\*\*/, "secret 必须掩码");
 	assert.ok(!shown.includes("supersecretvalue"));
 	assert.match(shown, /enabled:\s+true/);
+	assert.match(shown, /来源: channels.json/);
 
-	setChannel(envFile, "wecom", { enabled: false });
-	assert.match(showChannel(envFile, "wecom").summary, /enabled:\s+false/);
-	assert.match(fs.readFileSync(envFile, "utf8"), /WECOM_BOT_ID=bot-123/, "部分更新不清除已有字段");
+	setChannel(channelsPath, envFile, "wecom", { enabled: false, notifyChatid: "chat-9" });
+	assert.match(showChannel(channelsPath, envFile, "wecom").summary, /enabled:\s+false/);
+	const json2 = JSON.parse(fs.readFileSync(channelsPath, "utf8")) as { channels: Record<string, Record<string, unknown>> };
+	assert.equal(json2.channels.wecom.botId, "bot-123", "部分更新不清除已有字段");
+	assert.equal(json2.channels.wecom.notifyChatid, "chat-9");
 });
 
 test("setChannel: 不支持的通道与空字段报错", () => {
 	const dir = tmpDir();
-	const envFile = path.join(dir, "env");
-	assert.throws(() => setChannel(envFile, "telegram", { botId: "x" }), /不支持的通道/);
-	assert.throws(() => setChannel(envFile, "wecom", {}), /未给出任何字段/);
-	assert.throws(() => showChannel(envFile, "telegram"), /不支持的通道/);
+	const channelsPath = path.join(dir, "channels.json");
+	assert.throws(() => setChannel(channelsPath, path.join(dir, "env"), "telegram", { botId: "x" }), /不支持的通道/);
+	assert.throws(() => setChannel(channelsPath, path.join(dir, "env"), "wecom", {}), /未给出任何字段/);
+	assert.throws(() => showChannel(channelsPath, path.join(dir, "env"), "telegram"), /不支持的通道/);
+});
+
+test("channels.json: 解析宽松、$ENV 插值、resolveChannelEnv 优先级数据", () => {
+	const dir = tmpDir();
+	const p = path.join(dir, "channels.json");
+	assert.equal(parseChannelsJson("{}"), null);
+	assert.equal(parseChannelsJson("not json"), null);
+	assert.equal(readChannelsJson(p), null);
+
+	fs.writeFileSync(p, JSON.stringify({
+		$schema: "x",
+		channels: {
+			wecom: { enabled: false, botId: "bot-j", secret: "$MY_SECRET", notifyChatid: "chat-j", extra: 1 },
+		},
+	}));
+	const parsed = readChannelsJson(p);
+	assert.ok(parsed);
+	assert.equal(parsed.channels.wecom.extra, 1, "未知字段保留");
+	assert.equal(expandEnvRef("$MY_SECRET"), process.env.MY_SECRET ?? "");
+	assert.equal(expandEnvRef("plain"), "plain");
+	const resolved = resolveChannelEnv(p, "wecom");
+	assert.equal(resolved.WECOM_BOT_ID, "bot-j");
+	assert.equal(resolved.MINIPIBOT_WECOM_ENABLED, "0");
+	assert.equal("WECOM_BOT_SECRET" in resolved, Boolean(process.env.MY_SECRET));
+	assert.deepEqual(resolveChannelEnv(p, "telegram"), {});
+});
+
+test("loadConfig: channels.json 提供 wecom 值，真实环境变量优先", () => {
+	const dir = tmpDir();
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "channels.json"), JSON.stringify({
+		channels: { wecom: { enabled: false, botId: "bot-cfg", secret: "sec-cfg", notifyChatid: "chat-cfg" } },
+	}));
+	fs.writeFileSync(path.join(dir, "env"), envIn({ WECOM_BOT_ID: "bot-env" }) + "\n");
+
+	const prev = {
+		state: process.env.MINIPIBOT_STATE_DIR,
+		botId: process.env.WECOM_BOT_ID,
+		secret: process.env.WECOM_BOT_SECRET,
+	};
+	delete process.env.WECOM_BOT_ID;
+	delete process.env.WECOM_BOT_SECRET;
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		const c = loadConfig();
+		assert.equal(c.wecom.enabled, false);
+		assert.equal(c.wecom.botId, "bot-cfg", "channels.json 优先于 state/env");
+		assert.equal(c.wecom.secret, "sec-cfg");
+		assert.equal(c.wecom.notifyChatid, "chat-cfg");
+
+		process.env.WECOM_BOT_ID = "bot-process";
+		assert.equal(loadConfig().wecom.botId, "bot-process", "真实环境变量优先于 channels.json");
+	} finally {
+		for (const [k, v] of Object.entries(prev)) {
+			if (v !== undefined) process.env[k] = v;
+			else delete process.env[k];
+		}
+	}
 });
 
 test("parseInterval: 支持 s/m/h/ms/纯数字，非法返回 null", () => {

@@ -214,6 +214,7 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 			const [channel, ...cargs] = rest;
 			if (!channel) throw new Error("用法: minipibot setup channel <wecom> [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]");
 			const envFile = path.join(config.stateDir, "env");
+			const channelsPath = path.join(config.stateDir, "channels.json");
 			const cval = (name: string): string | undefined => {
 				const i = cargs.indexOf(name);
 				return i >= 0 ? (cargs[i + 1] ?? "") : undefined;
@@ -223,14 +224,14 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 				throw new Error(`未知 channel 参数: ${cargs.find((a) => a.startsWith("--") && !fieldFlags.includes(a))}`);
 			}
 			result = cargs.length
-				? setChannel(envFile, channel, {
+				? setChannel(channelsPath, envFile, channel, {
 					botId: cval("--bot-id"),
 					secret: cval("--secret"),
 					notifyChatid: cval("--notify-chatid"),
 					...(cargs.includes("--enable") ? { enabled: true } : {}),
 					...(cargs.includes("--disable") ? { enabled: false } : {}),
 				})
-				: showChannel(envFile, channel);
+				: showChannel(channelsPath, envFile, channel);
 		} else {
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help）`);
 		}

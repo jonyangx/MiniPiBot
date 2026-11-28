@@ -152,7 +152,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 - 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
 - 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId> [--base-url URL] [--api-key KEY]` / `--copy-global [--overwrite]` 从全局 pi `models.json` 复制 / `--remove <provider>`）；`--set` 同步写 `<stateDir>/env`（600 权限），loadConfig 按“真实环境变量 > state/env 文件 > 默认值”解析，改后重启生效
-- 通道配置：`minipibot setup channel wecom`（查看）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`（写入 `<stateDir>/env`，doctor 可验证；真实环境变量优先）
+- 通道配置：`minipibot setup channel wecom`（查看，掩码+来源）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]`；**主存储为 `<stateDir>/channels.json`（600 权限，启动自动加载，支持 `"$ENV"` secret 插值），同时同步 `<stateDir>/env` 兼容迁移**；配置优先级：真实环境变量 > channels.json > state/env > 默认；doctor 可验证生效值
 - 定时任务配置：`minipibot setup job`（列表）/ `setup job add <name> --every <1h\|30m\|90s\|ms> --prompt <文本>`（添加/覆盖）/ `setup job remove <name>`；写入 `<stateDir>/jobs.json`，重启服务生效，结果经 `WECOM_NOTIFY_CHATID` 推送
 - 配置默认值统一在 `src/config.ts`，env 一览：
 
@@ -160,7 +160,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 |---|---|---|
 | `MINIPIBOT_STATE_DIR` | `./state`（已 gitignore） | 状态根目录：会话/记忆/日志/jobs.json/models.json/.pi |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
-| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据 |
+| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.json` 持久化，真实环境变量优先） |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
 | `MINIPIBOT_MODELS_JSON` | `<stateDir>/models.json` | pi 原生外部模型配置；存在才加载，启动时读一次 |
 | `MINIPIBOT_MODEL_PROVIDER` | `anthropic` | 默认 provider（可由 `setup --set` 持久化到 `<stateDir>/env`） |

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { resolveChannelEnv } from "./setup.ts";
 
 export interface WecomConfig {
 	enabled: boolean;
@@ -109,11 +110,20 @@ export function loadConfig(): AppConfig {
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
-		wecom: {
-			enabled: envf("MINIPIBOT_WECOM_ENABLED", "1") === "1",
-			botId: envf("WECOM_BOT_ID"),
-			secret: envf("WECOM_BOT_SECRET"),
-			notifyChatid: envf("WECOM_NOTIFY_CHATID"),
-		},
+		wecom: (() => {
+			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
+			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
+			const pick = (k: string, fallback = ""): string => {
+				if (process.env[k]) return process.env[k];
+				if (fromJson[k]) return fromJson[k];
+				return envf(k, fallback);
+			};
+			return {
+				enabled: pick("MINIPIBOT_WECOM_ENABLED", "1") === "1",
+				botId: pick("WECOM_BOT_ID"),
+				secret: pick("WECOM_BOT_SECRET"),
+				notifyChatid: pick("WECOM_NOTIFY_CHATID"),
+			};
+		})(),
 	};
 }
