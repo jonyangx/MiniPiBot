@@ -39,7 +39,7 @@ export function globMatch(pattern: string, text: string): boolean {
 export function matchesAllowlist(command: string, patterns: string[]): boolean {
 	const cmd = command.trim().replace(/\s+/g, " ");
 	// 禁止 shell 控制字符，即使模式含通配符也不能放行链式/替换命令。
-	if (cmd === "" || /[;&|$`<>()\\\r\n'\"]/.test(command)) return false;
+	if (cmd === "" || /[;&|$`<>()\\\r\n'\x22]/.test(command)) return false;
 	return patterns.some((p) => globMatch(p.trim().replace(/\s+/g, " "), cmd));
 }
 
@@ -95,7 +95,7 @@ export function classifyCommand(
 	opts: { allowlist: string[]; sensitivePatterns?: string[]; hardDeny?: string[] },
 ): CommandVerdict {
 	const cmd = command.trim().replace(/\s+/g, " ");
-	if (cmd === "" || /[;&|$`<>()\\\r\n'\"]/.test(command)) return "reject";
+	if (cmd === "" || /[;&|$`<>()\\\r\n'\x22]/.test(command)) return "reject";
 	if (command.length > MAX_COMMAND_CHARS) return "reject";
 	if (matchesHardDeny(cmd, opts.hardDeny ?? [])) return "reject-harddeny";
 	if (matchesSensitive(cmd, opts.sensitivePatterns ?? [])) return "reject-sensitive";
@@ -127,6 +127,7 @@ export function createBashTool(opts: {
 			command: { type: "string", description: "The shell command to run" },
 		},
 		required: ["command"],
+		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
 	} as never;
 
 	const truncate = (s: string): string =>

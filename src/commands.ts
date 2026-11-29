@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "./agent/session.ts";
 import { ICON } from "./ui.ts";
-import type { CodingAccess, WebAccess } from "./router.ts";
+import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -24,6 +24,7 @@ export interface CommandContext {
 	startNewSession?: () => Promise<boolean>;
 	coding?: CodingAccess;
 	web?: WebAccess;
+	docs?: DocsAccess;
 	promptPi?: (task: string) => Promise<string>;
 	/** 会话形态：群聊共享会话，/model 切换影响全群——命令须自行门禁。 */
 	isGroup: boolean;
@@ -200,9 +201,41 @@ const fetchCommand: BotCommand = {
 	},
 };
 
+const DOC_COMMAND = /^\/doc(?:\s|$)/;
+const PACK_COMMAND = /^\/pack(?:\s|$)/;
+
+const docCommand: BotCommand = {
+	matches: (text) => DOC_COMMAND.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.docs || ctx.isGroup) return `${ICON.deny} 文档与压缩包读取仅在管理员单聊和本机终端中可用。`;
+		const arg = text.trim().replace(DOC_COMMAND, "").trim();
+		const member = /(?:^|\s)--member\s+(\S+)$/i.exec(arg)?.[1];
+		const target = (member ? arg.replace(/(?:^|\s)--member\s+\S+$/i, "") : arg).trim();
+		if (!target) return `${ICON.info} 用法：/doc <文件|压缩包> [--member 成员名]（支持 txt/md、docx、xlsx、pdf；zip/7z/tar/gz 列表与成员预览）`;
+		try {
+			return await ctx.docs.read(target, member);
+		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+	},
+};
+
+const packCommand: BotCommand = {
+	matches: (text) => PACK_COMMAND.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.docs || ctx.isGroup) return `${ICON.deny} 压缩打包仅在管理员单聊和本机终端中可用。`;
+		const rest = text.trim().replace(PACK_COMMAND, "").trim();
+		const [source, output] = rest.split(/\s+/).filter(Boolean);
+		if (!source) return `${ICON.info} 用法：/pack <文件|目录> [输出.zip|输出.gz|输出.7z]`;
+		try {
+			return await ctx.docs.pack(source, output);
+		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+	},
+};
+
 /** 默认命令注册表。 */
 export function defaultCommands(): BotCommand[] {
-	return [...modelCommands(), statusCommand, newSessionCommand, workCommand, codeCommand, fetchCommand];
+	return [...modelCommands(), statusCommand, newSessionCommand, workCommand, codeCommand, fetchCommand, docCommand, packCommand];
 }
 
 /** /models、/model：查看/切换 minipibot 自己配置的模型。 */

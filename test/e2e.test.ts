@@ -101,6 +101,9 @@ test("e2e: installed fetch skill is available with the real SDK only in trusted 
 			assert.equal(session.getActiveToolNames().includes("fetch_url"), canFetch);
 			assert.equal(session.systemPrompt.includes("fetch-url"), canFetch);
 			assert.equal(Boolean(resource.web), canFetch);
+			assert.equal(Boolean(resource.docs), canFetch);
+			assert.equal(session.getActiveToolNames().includes("read_document"), canFetch);
+			assert.equal(session.getActiveToolNames().includes("pack_archive"), canFetch);
 		} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 	}
 	writeFileSync(file, "locally edited skill");
@@ -140,6 +143,11 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.ok(!tools.includes("claude_code"));
 		assert.match(await router.handle(key, "/work", meta), /scratch/);
 		assert.match(await router.handle(key, "/work project", meta), /project/);
+		writeFileSync(path.join(project, "报告.txt"), "文档正文");
+		assert.match(await router.handle(key, "/doc 报告.txt", meta), /文档正文/);
+		assert.match(await router.handle(key, "/doc linked.txt", meta), /当前工作区/);
+		assert.match(await router.handle(key, "/pack 报告.txt packed.zip", meta), /已创建 zip/);
+		assert.match(await router.handle(key, "/doc packed.zip --member 报告.txt", meta), /文档正文/);
 		assert.match(await router.handle(key, "/code --engine unknown do work", meta), /可用引擎/);
 
 		const invoke = async (name: string, params: unknown) => {

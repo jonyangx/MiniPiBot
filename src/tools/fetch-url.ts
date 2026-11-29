@@ -123,7 +123,7 @@ interface PageResponse {
 	ok: boolean;
 }
 
-function requestPage(url: URL, address: string, signal: AbortSignal): Promise<PageResponse> {
+function requestPage(url: URL, address: string, signal: AbortSignal, accept = "text/html,application/json,text/*;q=0.8"): Promise<PageResponse> {
 	const request = url.protocol === "https:" ? httpsRequest : httpRequest;
 	const family = address.includes(":") ? 6 : 4;
 	return new Promise((resolve, reject) => {
@@ -131,7 +131,7 @@ function requestPage(url: URL, address: string, signal: AbortSignal): Promise<Pa
 			agent: false, signal, family,
 			// Pin the validated address while keeping the URL hostname for Host and TLS.
 			lookup: (_hostname, _options, callback) => callback(null, address, family),
-			headers: { "user-agent": USER_AGENT, accept: "text/html,application/json,text/*;q=0.8", "accept-encoding": "identity" },
+			headers: { "user-agent": USER_AGENT, accept, "accept-encoding": "identity" },
 		}, (message) => {
 			const headers = new Headers();
 			for (const [key, value] of Object.entries(message.headers)) {
@@ -195,13 +195,15 @@ export interface FetchUrlOptions {
 	maxChars?: number;
 }
 
-async function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: AbortSignal): Promise<string> {
+async function withPublicResponse<T>(raw: string, opts: FetchUrlOptions, signal: AbortSignal,
+	consume: (response: PageResponse, url: URL) => Promise<T>, attachment = false): Promise<T> {
+	if (!raw.trim() || raw.length > 4096) throw new Error("链接长度无效。");
 	for (let hop = 0; ; hop++) {
 		const { url, address } = await resolveTarget(raw, opts.resolveHost ?? defaultResolver, signal, opts.fallbackResolveHost);
+		if (attachment && url.protocol !== "https:") throw new Error("附件下载需要 HTTPS。");
 		const response = await (opts.fetchImpl
 			? abortable(opts.fetchImpl(url, { redirect: "manual", signal }), signal)
-			: requestPage(url, address, signal));
-		let reading = false;
+			: requestPage(url, address, signal, attachment ? "*/*" : undefined));
 		try {
 			const location = response.headers.get("location");
 			if (REDIRECT_STATUS.has(response.status) && location) {
@@ -210,16 +212,43 @@ async function fetchText(raw: string, limit: number, opts: FetchUrlOptions, sign
 				continue;
 			}
 			if (!response.ok) throw new Error(`HTTP ${response.status}（${url.hostname}）`);
-			const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
-			if (!type.startsWith("text/") && type !== "application/json" && type !== "application/xhtml+xml" && !type.endsWith("+json")) {
-				throw new Error("链接返回的内容类型暂不支持。请提供网页、文本或 JSON 链接。");
-			}
-			reading = true;
-			return formatPage(url, await readCapped(response, signal), type, limit);
-		} finally {
-			if (!reading) void response.body?.cancel().catch(() => {});
-		}
+			return await consume(response, url);
+		} finally { void response.body?.cancel().catch(() => {}); }
 	}
+}
+
+function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: AbortSignal): Promise<string> {
+	return withPublicResponse(raw, opts, signal, async (response, url) => {
+		const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
+		if (!type.startsWith("text/") && type !== "application/json" && type !== "application/xhtml+xml" && !type.endsWith("+json")) {
+			throw new Error("链接返回的内容类型暂不支持。请提供网页、文本或 JSON 链接。");
+		}
+		return formatPage(url, await readCapped(response, signal), type, limit);
+	});
+}
+
+/** Download an attachment over validated public HTTPS with a cap on bytes received. */
+export async function downloadPublicAttachment(raw: string, maxBytes: number, opts: FetchUrlOptions, signal: AbortSignal) {
+	const abort = AbortSignal.any([signal, AbortSignal.timeout(opts.timeoutMs ?? 30_000)]);
+	return withPublicResponse(raw, opts, abort, async (response) => {
+		const encoding = response.headers.get("content-encoding")?.toLowerCase();
+		if (encoding && encoding !== "identity") throw new Error("不支持的附件传输编码。");
+		if (Number(response.headers.get("content-length")) > maxBytes) throw new Error("附件超过大小上限。");
+		const reader = response.body?.getReader();
+		if (!reader) throw new Error("附件响应没有内容。");
+		const chunks: Uint8Array[] = [];
+		let bytes = 0;
+		try {
+			for (;;) {
+				const { value, done } = await abortable(reader.read(), abort);
+				if (done) break;
+				bytes += value.byteLength;
+				if (bytes > maxBytes) throw new Error("附件超过大小上限。");
+				chunks.push(value);
+			}
+		} finally { void reader.cancel().catch(() => {}); }
+		return { buffer: Buffer.concat(chunks, bytes), disposition: response.headers.get("content-disposition") };
+	}, true);
 }
 
 export async function readPublicPage(raw: string, opts: FetchUrlOptions = {}, signal?: AbortSignal, maxChars?: number): Promise<string> {

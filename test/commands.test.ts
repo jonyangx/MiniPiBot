@@ -69,6 +69,34 @@ function fakeCtx(over: Partial<CommandContext> = {}): CommandContext {
 	};
 }
 
+test("文档与打包命令：门禁、固定流程与参数解析", async () => {
+	const doc = defaultCommands().find((command) => command.matches("/doc"))!;
+	const pack = defaultCommands().find((command) => command.matches("/pack"))!;
+	const calls: string[] = [];
+	const ctx = fakeCtx({ docs: {
+		read: async (target, member) => { calls.push(`read:${target}:${member ?? ""}`); return "正文"; },
+		pack: async (source, output) => { calls.push(`pack:${source}:${output ?? ""}`); return "已打包"; },
+	} });
+	assert.ok(doc.matches("/doc /tmp/a.pdf"));
+	assert.ok(doc.matches("/doc"));
+	assert.ok(!doc.matches("/docx"));
+	assert.ok(pack.matches("/pack /tmp/dir"));
+	assert.ok(!pack.matches("/package"));
+	assert.equal(await doc.execute(ctx, "/doc /tmp/a.pdf --member notes.txt"), "正文");
+	assert.equal(await doc.execute(ctx, "/doc /tmp/a.docx"), "正文");
+	assert.equal(await pack.execute(ctx, "/pack /tmp/dir /tmp/out.7z"), "已打包");
+	assert.equal(await pack.execute(ctx, "/pack /tmp/log"), "已打包");
+	assert.deepEqual(calls, ["read:/tmp/a.pdf:notes.txt", "read:/tmp/a.docx:", "pack:/tmp/dir:/tmp/out.7z", "pack:/tmp/log:"]);
+	assert.match(await doc.execute(ctx, "/doc"), /用法/);
+	assert.match(await pack.execute(ctx, "/pack"), /用法/);
+	for (const [command, request] of [[doc, "/doc /x"], [pack, "/pack /x"]] as const) {
+		assert.match(await command.execute({ ...ctx, isGroup: true }, request), /仅在管理员/);
+		assert.match(await command.execute(fakeCtx(), request), /仅在管理员/);
+	}
+	assert.equal(doc.barrier, true);
+	assert.equal(pack.barrier, true);
+});
+
 test("网页直读走固定流程，只在请求总结且抓取成功时调用摘要", async () => {
 	const cmd = defaultCommands().find((command) => command.matches("/fetch"))!;
 	const url = "https://example.com/article?a=1&b=2";

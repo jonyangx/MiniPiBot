@@ -118,7 +118,7 @@ test("doctor: 守护进程过期 pid 可 fix；最近 24h ERROR warn", async (t)
 	assert.ok(!existsSync(pidPath), "pid file removed");
 
 	mkdirSync(path.join(dir, "logs"), { recursive: true });
-	const old = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+	const old = new Date(Date.parse("2026-11-28T12:00:00Z") - 48 * 3600 * 1000).toISOString();
 	const recent = "2026-11-28T11:00:00.000Z";
 	writeFileSync(path.join(dir, "logs", "minipibot.log"),
 		`${old} [ERROR] old-noise\n${recent} [ERROR] recent-failure\n2026-11-28T10:00:00.000Z [INFO] fine\n`);

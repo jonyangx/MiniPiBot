@@ -91,6 +91,19 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 
 若本机代理启用了 Fake-IP，网页工具可能收到 `198.18.0.0/15` 内的保留地址。可在 `<stateDir>/.env` 设置 `MINIPIBOT_FETCH_DNS_SERVERS`，填可达且信任的 DNS 地址（逗号分隔），再重启。只有系统 DNS 返回的地址全部属于该代理网段时，网页工具才使用备用 DNS，随后仍校验解析结果和每次重定向。
 
+## 接收文档附件（企业微信）
+
+管理员在企业微信单聊发送文件附件后，MiniPiBot 会下载到 `<stateDir>/tmp/wecom-attachments/` 下的专用临时目录（600 权限），并回复处理选项：
+
+```text
+/attachment <id>          转为 Markdown 返回
+/attachment <id> 总结     交给模型总结
+/attachment <id> 提问 <问题>
+/attachment <id> 取消     删除临时文件
+```
+
+支持的解析格式与 `/doc` 一致（txt/md、docx、xlsx、pdf，压缩包 zip/tar/gz/7z 先列出成员）。附件确认前不会解析内容；临时文件 15 分钟后自动清理，处理完成立即删除。附件大小上限 8 MiB；下载经 SSRF 校验（HTTPS、公网地址、逐跳重定向校验）。解析失败或需要解密密钥的附件会明确提示。
+
 ## 更新和卸载
 
 ### 更新私有 Pi 和扩展

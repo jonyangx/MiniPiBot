@@ -44,6 +44,7 @@ export async function createMemoryScope(
 	await store.loadFromDisk();
 
 	const tools = createMemoryTools(store).map((tool) => {
+		// SAFETY: pi-memory 工具与 SDK ToolDefinition 同构（execute 五参）；仅读取 name 并按原签名转发参数。
 		const def = tool as unknown as {
 			name: string;
 			execute: (
@@ -55,6 +56,7 @@ export async function createMemoryScope(
 			) => Promise<unknown>;
 		};
 		if (!WRITE_TOOLS.has(def.name)) return tool;
+		// SAFETY: 仅覆写 execute，其余字段原样保留，签名与 SDK ToolDefinition 一致。
 		return {
 			...tool,
 			execute: async (

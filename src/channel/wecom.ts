@@ -1,4 +1,5 @@
 import AiBot, { generateReqId as sdkGenerateReqId } from "@wecom/aibot-node-sdk";
+import type { AttachmentMessage, WeComAttachment } from "../attachments.ts";
 import { log } from "../logger.ts";
 import { ICON } from "../ui.ts";
 
@@ -60,6 +61,7 @@ export class WeComBotClient {
 	private registered = false;
 	private connectedState: "connecting" | "connected" | "reconnecting" = "connecting";
 	private onMessage?: (m: IncomingTextMessage, frame: unknown) => Promise<string>;
+	private onFile?: (meta: AttachmentMessage, file: WeComAttachment) => Promise<string>;
 	private readonly seenMsgIds = new Set<string>();
 	private readonly msgIdOrder: string[] = [];
 
@@ -92,10 +94,12 @@ export class WeComBotClient {
 	}
 
 	/** 连接并注册消息处理；幂等（运行中重复调用不重复注册）。 */
-	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>): void {
+	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>,
+		onFile?: (meta: AttachmentMessage, file: WeComAttachment) => Promise<string>): void {
 		if (this.running) return;
 		this.running = true;
 		this.onMessage = onMessage;
+		this.onFile = onFile;
 		if (this.registered) { this.transport.connect(); return; }
 		this.registered = true;
 
@@ -147,6 +151,17 @@ export class WeComBotClient {
 					log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
 				}
 			})();
+		});
+		this.transport.on("message.file", (frame: unknown) => {
+			const handle = this.onFile;
+			if (!this.running || !handle) return;
+			const message = extractFileMessage(frame);
+			if (!message || this.isDuplicate(message.msgid)) return;
+			const { attachment, ...meta } = message;
+			void handle({ ...meta, chatKey: this.fullKey(meta) }, attachment)
+				.catch(() => `${ICON.warn} 附件处理失败，请重新发送。`)
+				.then((answer) => this.replyText(frame, answer))
+				.catch(() => log.warn("[wecom] attachment reply failed"));
 		});
 		this.transport.on("event.enter_chat", (frame: unknown) => {
 			void this.transport
@@ -202,7 +217,7 @@ export class WeComBotClient {
 	}
 
 	/** `<botId>:u:<userid>` / `<botId>:g:<chatid>` */
-	private fullKey(msg: IncomingTextMessage): string {
+	private fullKey(msg: Pick<IncomingTextMessage, "isGroup" | "chatKey">): string {
 		return msg.isGroup ? `${this.botId}:g:${msg.chatKey}` : `${this.botId}:u:${msg.chatKey}`;
 	}
 
@@ -248,6 +263,23 @@ export function extractTextMessage(frame: unknown): Omit<IncomingTextMessage, "c
 		fromUserid,
 		text: body.text.content,
 	};
+}
+
+/** Only direct file events supply attachment URLs. Quoted text stays in the text path. */
+function extractFileMessage(frame: unknown): (AttachmentMessage & { msgid: string; attachment: WeComAttachment }) | null {
+	const body = (frame as { body?: {
+		msgtype?: string; msgid?: string; chattype?: string; chatid?: string;
+		from?: { userid?: string }; file?: { url?: string; aeskey?: string };
+	} } | null)?.body;
+	if (body?.msgtype !== "file" || typeof body.file?.url !== "string" || !body.file.url) return null;
+	if (body.chattype !== "single" && body.chattype !== "group") return null;
+	if (body.file.aeskey !== undefined && typeof body.file.aeskey !== "string") return null;
+	const isGroup = body.chattype === "group";
+	const fromUserid = body.from?.userid;
+	const chatKey = isGroup ? body.chatid : fromUserid;
+	if (typeof fromUserid !== "string" || !fromUserid || typeof chatKey !== "string" || !chatKey) return null;
+	return { msgid: typeof body.msgid === "string" ? body.msgid : "", chatKey, fromUserid, isGroup,
+		attachment: { url: body.file.url, aesKey: body.file.aeskey } };
 }
 
 /** 按 UTF-8 code point 边界切分，保证不劈开多字节字符。 */

@@ -23,10 +23,15 @@ export interface WebAccess {
 	read: (url: string) => Promise<string>;
 	summarize: (page: string) => Promise<string>;
 }
+export interface DocsAccess {
+	read: (path: string, member?: string) => Promise<string>;
+	pack: (source: string, output?: string) => Promise<string>;
+}
 export interface ChatResource {
 	session: TurnSession;
 	web?: WebAccess;
 	coding?: CodingAccess;
+	docs?: DocsAccess;
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
@@ -283,6 +288,7 @@ export class ChatRouter {
 				startNewSession: () => this.startNewSession(key, slot, resource),
 				coding: resource.coding,
 				web: resource.web,
+				docs: resource.docs,
 				promptPi: (task) => this.prompt(resource, task, callbacks),
 				isGroup: slot.meta.isGroup,
 				runtime: this.opts.modelRuntime,

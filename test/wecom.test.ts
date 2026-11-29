@@ -56,6 +56,24 @@ test("start is idempotent; keys scoped by bot and msgid deduplicated", async () 
 	client.stop();
 });
 
+test("direct file events preserve URL and key, share deduplication and return a reply", async () => {
+	const { transport, client } = setup();
+	const calls: unknown[] = [];
+	client.start(async () => assert.fail("file events must not be sent to the text handler"), async (meta, attachment) => {
+		calls.push([meta.chatKey, meta.fromUserid, meta.isGroup, attachment]);
+		return "请确认附件操作";
+	});
+	const file = { url: "https://example.com/download?token=test", aeskey: "key" };
+	const event = { body: { ...frame("file1").body, msgtype: "file", file } };
+	transport.emit("message.file", event);
+	transport.emit("message.file", event);
+	transport.emit("message.file", { body: { ...event.body, msgid: "bad", file: { url: 42 } } });
+	await flush();
+	assert.deepEqual(calls, [["bot1:u:u1", "u1", false, { url: file.url, aesKey: file.aeskey }]]);
+	assert.deepEqual(transport.replies.map(({ content }) => content), ["请确认附件操作"]);
+	client.stop();
+});
+
 test("reply and proactive messages respect byte limit and preserve Unicode", async () => {
 	const { transport, client } = setup();
 	const text = "中🙂".repeat(5000);

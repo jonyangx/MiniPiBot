@@ -1,7 +1,6 @@
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "./agent/session.ts";
 import type { AppConfig } from "./config.ts";
-import path from "node:path";
 import { createMemoryScope } from "./memory.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "./setup.ts";
@@ -9,6 +8,7 @@ import { createA2ATool } from "./tools/agent-calls.ts";
 import { createBashTool } from "./tools/bash.ts";
 import { createPiCodingTools } from "./tools/pi-coding.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "./tools/fetch-url.ts";
+import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "./tools/doc-read.ts";
 import { runExternalCoding } from "./tools/external-coding.ts";
 import { CodingWorkspace } from "./workspaces.ts";
 import { loadSdk } from "./sdk.ts";
@@ -125,6 +125,8 @@ export async function createChatResource(
 		// 否则每次失败的 create 泄漏一份 MemoryStore + extraction runner（评审 delta 复核）。
 		const sessionManager = await openChatSessionManager(config, opts.key, opts.fresh);
 		const tools = chatToolsFor(opts.meta, opts.toolset, opts.trust);
+		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
+		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
 		if (workspace) tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config.turnTimeoutMs));
 		const session = await createBotSession({
 			config,
@@ -144,6 +146,10 @@ export async function createChatResource(
 				web: privileged && opts.toolset.readPublicPage ? {
 					read: opts.toolset.readPublicPage,
 					summarize: (page) => summarizePage(config, runtime.modelRuntime, session.model ?? runtime.model, page),
+				} : undefined,
+				docs: workspace && docOptions ? {
+					read: (filePath, member) => workspace.run(() => readDocumentPath(filePath, { ...docOptions, member })),
+					pack: (source, output) => workspace.run(() => packArchivePath(source, output, docOptions)),
 				} : undefined,
 				coding: workspace && {
 					workspace,
