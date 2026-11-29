@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "./agent/session.ts";
 
@@ -31,6 +32,10 @@ export interface CommandContext {
 	currentModel(): BotModel | undefined;
 	/** 会话切换模型（含能力探测与 persist:false）。 */
 	switchModel(model: BotModel): Promise<void>;
+	/** 进程级会话统计（活跃会话数 / 排队消息总数）；注入后 /status 显示对应行。 */
+	stats?: () => { sessions: number; pending: number };
+	/** 通道连接状态文案；注入后 /status 显示 Connected Platforms。 */
+	platformStatus?: () => string;
 }
 
 export interface BotCommand {
@@ -51,7 +56,85 @@ function markCurrent(models: readonly { provider: string; id: string }[], curren
 		.join("\n");
 }
 
-/** /models、/model：查看/切换 minipibot 自己配置的模型（默认注册表）。 */
+const fmtInt = (n: number): string => n.toLocaleString("en-US");
+
+function fmtDate(ms: number): string {
+	const d = new Date(ms);
+	const p = (n: number): string => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+interface UsageLike { totalTokens?: number; cost?: { total?: number } }
+
+/** 生命周期累计：assistant 消息 usage 求和（totalTokens / cost.total）。 */
+export function lifetimeUsage(session: TurnSession): { tokens: number; cost: number } {
+	let tokens = 0;
+	let cost = 0;
+	for (const m of session.messages as Array<{ role?: string; usage?: UsageLike }>) {
+		if (m.role !== "assistant") continue;
+		tokens += m.usage?.totalTokens ?? 0;
+		cost += m.usage?.cost?.total ?? 0;
+	}
+	return { tokens, cost };
+}
+
+/**
+ * /status：会话基本信息直答（对齐 pi CLI status 形态）。
+ * 只读聚合，不变更任何状态——单聊群聊均可用（群聊显示的是共享会话的信息）。
+ */
+const statusCommand: BotCommand = {
+	matches: (text) => /^\/status(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx) => {
+		const session = ctx.session;
+		let sessionId = "未知";
+		let created = "未知";
+		let lastActivity = "未知";
+		try {
+			const sm = session.sessionManager;
+			sessionId = sm.getSessionId() || sessionId;
+			// JSONL 会话才有文件（定时任务的 inMemory 会话不走命令路径，防御性兜底）
+			const file = sm.getSessionFile?.();
+			if (file && fs.existsSync(file)) {
+				const st = fs.statSync(file);
+				created = fmtDate(st.birthtimeMs);
+				lastActivity = fmtDate(st.mtimeMs);
+			}
+		} catch {
+			/* 会话元数据不可用时字段保持未知，不影响其余行 */
+		}
+		const model = ctx.getSelectedModel() ?? ctx.currentModel();
+		const lines = [
+			`Session ID:  ${sessionId}`,
+			`Created:     ${created}`,
+			`Last Activity: ${lastActivity}`,
+			`Model:       ${model ? `${model.provider}/${model.id}` : "未选择"}`,
+		];
+		const usage = session.getContextUsage?.();
+		lines.push(usage && usage.tokens !== null && usage.tokens !== undefined
+			? `Context:     ${fmtInt(usage.tokens)} / ${fmtInt(usage.contextWindow)} (${Math.round(usage.percent ?? 0)}%)`
+			: "Context:     未知（本会话尚无 LLM 往返）");
+		const lifetime = lifetimeUsage(session);
+		if (lifetime.tokens > 0) {
+			lines.push(`Lifetime tokens billed: ${fmtInt(lifetime.tokens)}${lifetime.cost > 0 ? `（约 $${lifetime.cost.toFixed(2)}）` : ""}`);
+		}
+		// 命令直答执行时本 chatKey 的 LLM 轮必然不在途（同会话消息严格串行）。
+		lines.push("Agent Running: No（命令直答，不经 LLM）");
+		const stats = ctx.stats?.();
+		if (stats) lines.push(`会话: ${fmtInt(stats.sessions)} 个活跃 / ${fmtInt(stats.pending)} 条排队`);
+		if (ctx.platformStatus) {
+			lines.push("Connected Platforms:", `  ${ctx.platformStatus()}`);
+		}
+		return lines.join("\n");
+	},
+};
+
+/** 默认命令注册表：模型命令 + /status。 */
+export function defaultCommands(): BotCommand[] {
+	return [...modelCommands(), statusCommand];
+}
+
+/** /models、/model：查看/切换 minipibot 自己配置的模型。 */
 export function modelCommands(): BotCommand[] {
 	return [
 		{

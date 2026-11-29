@@ -39,6 +39,10 @@ class FakeSession {
 	release?: () => void;
 	aborted = false;
 	modelGetter?: BotModel;
+	// TurnSession 只读面（/status 聚合用）：最小实现。
+	sessionManager = { getSessionId: () => "test-session", getSessionFile: () => undefined } as never;
+	getContextUsage(): undefined { return undefined; }
+	messages: never[] = [];
 
 	subscribe: TurnSession["subscribe"] = (handler) => {
 		this.listeners.add(handler);
@@ -69,6 +73,9 @@ class FakeSession {
 class BareSession {
 	listeners = new Set<Parameters<TurnSession["subscribe"]>[0]>();
 	calls: string[] = [];
+	sessionManager = { getSessionId: () => "test-session", getSessionFile: () => undefined } as never;
+	getContextUsage(): undefined { return undefined; }
+	messages: never[] = [];
 	subscribe: TurnSession["subscribe"] = (handler) => {
 		this.listeners.add(handler);
 		return () => { this.listeners.delete(handler); };

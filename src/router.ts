@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runTurn, type BotModel, type TurnSession } from "./agent/session.ts";
 import { sanitizeId } from "./config.ts";
-import { modelCommands, type BotCommand } from "./commands.ts";
+import { defaultCommands, type BotCommand } from "./commands.ts";
 import { log } from "./logger.ts";
 
 export interface ChatMeta {
@@ -46,9 +46,11 @@ export interface RouterOptions {
 	configuredModels?: () => Array<{ provider: string; id: string }>;
 	/**
 	 * 宿主直答命令注册表（不经 LLM；barrier=true 的命令单独成轮）。
-	 * 默认 = modelCommands()（/models、/model）。router 本体不内置任何具体命令。
+	 * 默认 = defaultCommands()（/models、/model、/status）。router 本体不内置任何具体命令。
 	 */
 	commands?: BotCommand[];
+	/** 通道连接状态文案（/status 的 Connected Platforms 行）；未注入则该行省略。 */
+	platformStatus?: () => string;
 	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
 	sessionMaxBytes?: number;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
@@ -76,7 +78,7 @@ export class ChatRouter {
 	constructor(opts: RouterOptions) {
 		this.opts = opts;
 		this.queueMax = opts.queueMax ?? 8;
-		this.commands = opts.commands ?? modelCommands();
+		this.commands = opts.commands ?? defaultCommands();
 		this.now = opts.now ?? Date.now;
 	}
 
@@ -229,6 +231,12 @@ export class ChatRouter {
 				setSelectedModel: (model) => { this.selectedModels.set(key, model); },
 				currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
 				switchModel: (model) => this.switchModel(session, model),
+				// /status 用的进程级只读状态：活跃会话数 + 排队消息总数。
+				stats: () => ({
+					sessions: this.slots.size,
+					pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
+				}),
+				platformStatus: this.opts.platformStatus,
 			}, input);
 		}
 		const answer = await runTurn(session, input, { timeoutMs: this.opts.timeoutMs, onDelta: delta });

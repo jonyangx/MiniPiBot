@@ -54,6 +54,8 @@ export async function serveMain(): Promise<void> {
 		configuredModels: () => configuredModelList(config),
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
 		sessionMaxBytes: config.sessionMaxBytes,
+		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
+		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
 		create: (key, meta) => createChatResource(config, runtime, {
 			key,
 			meta,

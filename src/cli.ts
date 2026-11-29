@@ -321,6 +321,8 @@ async function runChat(config: AppConfig): Promise<number> {
 		modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		sessionMaxBytes: config.sessionMaxBytes,
+		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
+		platformStatus: () => "终端（本机 REPL）",
 		create: (key) => createChatResource(config, { modelRuntime, model }, {
 			key,
 			// 终端 = 本机操作员运维形态（operator）：全量工具 + 私有 memory。

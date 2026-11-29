@@ -52,6 +52,7 @@ export class WeComBotClient {
 	private readonly onFatal: () => void;
 	private running = false;
 	private registered = false;
+	private connectedState: "connecting" | "connected" | "reconnecting" = "connecting";
 	private onMessage?: (m: IncomingTextMessage, frame: unknown) => Promise<string>;
 	private readonly seenMsgIds = new Set<string>();
 	private readonly msgIdOrder: string[] = [];
@@ -92,18 +93,22 @@ export class WeComBotClient {
 		if (this.registered) { this.transport.connect(); return; }
 		this.registered = true;
 
-		this.transport.on("connected", () => log.info("[wecom] connected"));
+		this.transport.on("connected", () => { this.connectedState = "connected"; log.info("[wecom] connected"); });
 		this.transport.on("authenticated", () => log.info("[wecom] authenticated"));
-		this.transport.on("reconnecting", (attempt: unknown) =>
-			log.warn("[wecom] reconnecting, attempt:", String(attempt)),
-		);
+		this.transport.on("reconnecting", (attempt: unknown) => {
+			this.connectedState = "reconnecting";
+			log.warn("[wecom] reconnecting, attempt:", String(attempt));
+		});
 		this.transport.on("error", (err: unknown) => {
 			log.error("[wecom] transport error:", err);
 			const code = (err as { code?: string } | null)?.code;
 			if (this.running && (code === "WS_AUTH_FAILURE_EXHAUSTED" || code === "WS_RECONNECT_EXHAUSTED")) this.onFatal();
 		});
 		// 普通 close 也会发 disconnected，重连交 SDK；只有踢下线/重试耗尽退出。
-		this.transport.on("disconnected", (reason: unknown) => log.warn("[wecom] disconnected:", String(reason)));
+		this.transport.on("disconnected", (reason: unknown) => {
+			this.connectedState = "reconnecting";
+			log.warn("[wecom] disconnected:", String(reason));
+		});
 		this.transport.on("event.disconnected_event", () => {
 			log.error("[wecom] replaced by another connection");
 			if (this.running) this.onFatal();
@@ -149,7 +154,14 @@ export class WeComBotClient {
 	stop(): void {
 		if (!this.running) return;
 		this.running = false;
+		this.connectedState = "reconnecting";
 		this.transport.disconnect();
+	}
+
+	/** 连接状态文案（/status 的 Connected Platforms 行）。 */
+	statusLabel(): string {
+		const label = { connecting: "连接中", connected: "已连接", reconnecting: "重连中" }[this.connectedState];
+		return `企业微信智能机器人（WebSocket，${label}）`;
 	}
 
 	/** 被动回复（Markdown）。超过单帧上限时分多条流式消息。 */

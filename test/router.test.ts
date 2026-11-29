@@ -11,6 +11,10 @@ class FakeSession {
 	aborted = false;
 	setModelCalls: unknown[] = [];
 	private release?: () => void;
+	// TurnSession 只读面（/status 聚合用）：最小实现。
+	sessionManager = { getSessionId: () => "test-session", getSessionFile: () => undefined } as never;
+	getContextUsage(): undefined { return undefined; }
+	messages: never[] = [];
 	subscribe: TurnSession["subscribe"] = (handler) => { this.listeners.add(handler); return () => { this.listeners.delete(handler); }; };
 	async prompt(text: string) {
 		this.calls.push(text);

@@ -143,6 +143,8 @@ export async function createBotSession(opts: {
 		noThemes: true,
 		noContextFiles: true,
 		additionalExtensionPaths: listExtensionFiles(config.extensionsDir),
+		// Explicit skill mount: <stateDir>/skills is the only skill source exposed to the bot.
+		additionalSkillPaths: [path.join(config.stateDir, "skills")],
 		appendSystemPrompt: [SESSION_RULES, ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
 	});
 	await loader.reload();
@@ -185,8 +187,11 @@ export interface TurnResult {
  * assistant 文本——getLastAssistantText() 在失败/中止轮会漏回上一轮答案，
  * 不能用。超时只发信号；prompt() 真正 settle（含重试）后才返回，调用方的
  * 会话队列据此保证下一条消息不会与在途轮并发。
+ * messages / getContextUsage / sessionManager 供 /status 只读聚合（commands.ts）。
  */
-export type TurnSession = Pick<AgentSession, "subscribe" | "prompt" | "abort" | "waitForIdle" | "dispose">;
+export type TurnSession = Pick<AgentSession,
+	"subscribe" | "prompt" | "abort" | "waitForIdle" | "dispose"
+	| "messages" | "getContextUsage" | "sessionManager">;
 
 export async function runTurn(
 	session: TurnSession,
