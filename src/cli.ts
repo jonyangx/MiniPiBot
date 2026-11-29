@@ -11,6 +11,7 @@ import { log, type LogLevel } from "./logger.ts";
 import { systemCommandReply, type OpsDeps } from "./ops.ts";
 import type { ChatMeta } from "./router.ts";
 import { ChatRouter } from "./router.ts";
+import { serveFatal, serveMain } from "./serve.ts";
 import {
 	daemonStart,
 	daemonStatus,
@@ -24,6 +25,8 @@ import {
 	addModel,
 	addProvider,
 	copyModelsJson,
+	enableModel,
+	enabledModelsPath,
 	globalPiAgentDir,
 	listJobs,
 	listModels,
@@ -35,19 +38,28 @@ import {
 	showChannel,
 } from "./setup.ts";
 
-const COMMANDS = ["start", "stop", "restart", "status", "chat", "setup", "doctor", "help"] as const;
+const COMMANDS = ["start", "run", "stop", "restart", "status", "chat", "setup", "doctor", "help"] as const;
 type Command = (typeof COMMANDS)[number];
+
+/**
+ * bun --compile 打包后所有模块的 import.meta.url 指向 $bunfs 虚拟路径。
+ * daemon 自 spawn 依赖 node --experimental-strip-types + 真实源码路径，二进制内
+ * 不成立（实测子进程直接 USAGE 退出）——编译二进制的 start 回退为前台运行。
+ */
+const COMPILED = import.meta.url.includes("$bunfs");
 
 const USAGE = `MiniPiBot CLI
 
 用法: minipibot <命令>
 
-  start            启动服务（有 systemd unit → systemctl；否则内置守护进程 + pid 文件）
+  start            启动服务（有 systemd unit → systemctl；否则内置守护进程 + pid 文件；编译二进制回退前台运行）
+  run              前台运行服务（二进制部署 / systemd ExecStart 用；SIGTERM/SIGINT 优雅退出）
   stop             停止服务（SIGTERM 优雅退出，等在途会话/任务收尾）
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
-  setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --add-provider <name> / --add-model <provider> <modelId> / --copy-global / --remove <provider>
+  setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId>（同时启用进 /models 生效列表）/ --add-provider <name> / --add-model <provider> <modelId>（同上）/ --copy-global / --remove <provider>
+                    注：/models、/model 只显示生效列表（models.enabled.json）∪ 默认模型；--copy-global 只复制目录不自动生效
                     setup channel wecom [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]
                     setup job [列表] / job add <name> --every 1h --prompt <文本> / job remove <name>
   doctor [--fix]   体检：环境/配置/服务/磁盘/日志逐项诊断并给建议；--fix 主动修复可修复项
@@ -204,6 +216,8 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 				baseUrl: flagValue("--base-url") || undefined,
 				apiKey: flagValue("--api-key") || undefined,
 			});
+			// 显式设置 = 生效（/models、/model 的列表来源）。
+			enableModel(enabledModelsPath(config.stateDir), provider, modelId);
 		} else if (flag === "--add-provider") {
 			const name = rest.find((s) => !s.startsWith("--"));
 			if (!name) throw new Error("用法: minipibot setup --add-provider <name> [--base-url URL] [--api-key KEY] [--api openai-completions]");
@@ -216,6 +230,8 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 			const [provider, modelId] = rest.filter((s) => !s.startsWith("--"));
 			if (!provider || !modelId) throw new Error("用法: minipibot setup --add-model <provider> <modelId>");
 			result = addModel(target, provider, modelId);
+			// 显式添加 = 生效；copy-global 复制的目录条目不自动生效（运营者按需 --add-model）。
+			enableModel(enabledModelsPath(config.stateDir), provider, modelId);
 		} else if (flag === "--copy-global") {
 			result = copyModelsJson(path.join(globalPiAgentDir(), "models.json"), target, {
 				overwrite: rest.includes("--overwrite"),
@@ -344,6 +360,18 @@ function envLogLevel(): LogLevel {
 	return (["debug", "info", "warn", "error"] as const).includes(level as LogLevel) ? (level as LogLevel) : "info";
 }
 
+/**
+ * 常驻服务命令（run / 编译二进制的 start）的返回约定：main() 的 Promise 永不 resolve——
+ * serveMain resolve 只代表装配完成，进程靠事件循环（sweeper 等）保活；退出只由
+ * shutdown 信号路径与 serveFatal 的 process.exit 负责。绝不能在 resolve 后
+ * process.exit：bin-entry 与直跑守卫的 `.then((code) => process.exit(code))` 会把
+ * resolve 当作命令结束，在启动 ~250ms 后杀掉刚起的服务（编译二进制实测）。
+ */
+function serveForever(): Promise<number> {
+	void serveMain().catch(serveFatal);
+	return new Promise<number>(() => {});
+}
+
 export async function main(argv: string[]): Promise<number> {
 	const cmd = parseCommand(argv);
 	if (!cmd || cmd === "help") {
@@ -358,7 +386,11 @@ export async function main(argv: string[]): Promise<number> {
 		case "setup":
 			return runSetupCommand(config, argv.slice(1));
 		case "start":
+			// 编译二进制：daemon 自 spawn 不成立（node 语义 + $bunfs 虚拟路径），前台运行。
+			if (COMPILED) return serveForever();
 			return backend() === "systemd" ? runSystemctl("start") : daemonStart(config);
+		case "run":
+			return serveForever();
 		case "stop":
 			return backend() === "systemd" ? runSystemctl("stop") : daemonStop(config);
 		case "restart":
@@ -372,8 +404,11 @@ export async function main(argv: string[]): Promise<number> {
 	}
 }
 
-/* 直接执行时自动运行；被测试 import 时不执行 */
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+/* 直接执行时自动运行；被测试 import 时不执行。编译二进制必须排除：bun --compile 下
+ * argv[1] 与本模块的 import.meta.url 同为 $bunfs 路径，守卫会误触发 → main 双重执行
+ * （第二实例把第一实例的 run-state 误判为 live → "另一个服务进程仍存活"退出）。
+ * 二进制的唯一入口是 src/bin-entry.ts。 */
+if (!COMPILED && process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
 	main(process.argv.slice(2))
 		.then((code) => process.exit(code))
 		.catch((err: unknown) => {

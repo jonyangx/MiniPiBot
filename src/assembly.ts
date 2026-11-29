@@ -1,9 +1,10 @@
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, type BotModel } from "./agent/session.ts";
 import type { AppConfig } from "./config.ts";
+import path from "node:path";
 import { createMemoryScope } from "./memory.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
-import { providerModelIds, readModelsJson } from "./setup.ts";
+import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "./setup.ts";
 import { createA2ATool, createClaudeCodeTool } from "./tools/agent-calls.ts";
 import { createBashTool } from "./tools/bash.ts";
 
@@ -41,19 +42,28 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 }
 
 /**
- * /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
- * 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启。
+ * /models、/model 只看 minipibot 生效模型列表，不暴露 pi 内建目录。
+ * 生效 = models.enabled.json（运营者经 setup --set / --add-model 显式启用）∪ 默认模型；
+ * enabled 文件缺失/为空时回退整个 models.json 目录（向后兼容手工维护的配置，
+ * copy-global 复制的整本目录在运营者显式启用前不进入列表）。
+ * models.json 启动时加载一次，改配置需重启。
  */
 export function configuredModelList(config: AppConfig): Array<{ provider: string; id: string }> {
 	const models = readModelsJson(config.modelsJsonPath);
-	const out: Array<{ provider: string; id: string }> = [];
+	const catalog: Array<{ provider: string; id: string }> = [];
 	for (const [name, entry] of Object.entries(models?.providers ?? {})) {
-		for (const id of providerModelIds(entry)) out.push({ provider: name, id });
+		for (const id of providerModelIds(entry)) catalog.push({ provider: name, id });
 	}
-	if (!out.some((m) => m.provider === config.modelProvider && m.id === config.modelId)) {
-		out.unshift({ provider: config.modelProvider, id: config.modelId });
+	const enabled = readEnabledModels(enabledModelsPath(config.stateDir));
+	let list = catalog;
+	if (enabled.length) {
+		const keys = new Set(enabled);
+		list = catalog.filter((m) => keys.has(`${m.provider}/${m.id}`));
 	}
-	return out;
+	if (!list.some((m) => m.provider === config.modelProvider && m.id === config.modelId)) {
+		list = [{ provider: config.modelProvider, id: config.modelId }, ...list];
+	}
+	return list;
 }
 
 /**

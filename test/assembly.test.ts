@@ -79,3 +79,42 @@ test("configuredModelList：默认模型已在 models.json 中时不重复", () 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("configuredModelList：enabled 文件限定生效子集，默认模型永远生效（/models 修复）", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-asm-en-"));
+	try {
+		const config = fakeConfig(dir);
+		writeFileSync(path.join(dir, "models.json"), JSON.stringify({
+			providers: { magpie: { models: ["zhipu/glm-5.3", "zhipu/glm-5.3-flash", "minimax-cn/MiniMax-M3.1-Flash", "codex/gpt-6.2-sol"] } },
+		}));
+		// enabled 文件缺失 → 回退整个目录 + 默认模型（向后兼容手工维护）
+		const full = configuredModelList(config);
+		assert.equal(full.length, 5); // 4 条目录 + 默认 anthropic/claude-haiku-4-5
+
+		// enabled 生效子集：只显示显式启用的 + 默认模型（copy-global 整本目录不进来）
+		writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({
+			models: ["magpie/zhipu/glm-5.3-flash", "magpie/codex/gpt-6.2-sol"],
+		}));
+		const effective = configuredModelList(config);
+		assert.deepEqual(effective, [
+			{ provider: "anthropic", id: "claude-haiku-4-5" },
+			{ provider: "magpie", id: "zhipu/glm-5.3-flash" },
+			{ provider: "magpie", id: "codex/gpt-6.2-sol" },
+		]);
+
+		// enabled 含默认模型时不重复
+		writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({
+			models: ["anthropic/claude-haiku-4-5", "magpie/zhipu/glm-5.3"],
+		}));
+		const withDefault = configuredModelList(config);
+		assert.equal(withDefault.length, 2);
+		assert.deepEqual(withDefault[0], { provider: "anthropic", id: "claude-haiku-4-5" });
+		assert.deepEqual(withDefault[1], { provider: "magpie", id: "zhipu/glm-5.3" });
+
+		// enabled 空数组 → 回退整个目录
+		writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({ models: [] }));
+		assert.equal(configuredModelList(config).length, 5);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

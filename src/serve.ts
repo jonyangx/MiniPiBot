@@ -1,0 +1,135 @@
+import path from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "./assembly.ts";
+import { createBotRuntime, createBotSession, runTurn } from "./agent/session.ts";
+import { WeComBotClient } from "./channel/wecom.ts";
+import { loadConfig, type AppConfig } from "./config.ts";
+import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
+import { log, type LogLevel } from "./logger.ts";
+import { systemCommandReply, type OpsDeps } from "./ops.ts";
+import { ChatRouter } from "./router.ts";
+import { loadJobs, Scheduler } from "./scheduler.ts";
+
+let activeConfig: AppConfig | undefined;
+
+/**
+ * 服务主循环（前台运行直到 shutdown 退出）。src/index.ts 是自动运行薄壳，
+ * cli 的 `run` 命令与编译二进制的 start 前台回退也走这里。
+ */
+export async function serveMain(): Promise<void> {
+	const config = loadConfig();
+	const level = process.env.MINIPIBOT_LOG_LEVEL ?? "info";
+	if (!["debug", "info", "warn", "error"].includes(level)) throw new Error("invalid MINIPIBOT_LOG_LEVEL");
+	log.init({ dir: path.join(config.stateDir, "logs"), level: level as LogLevel });
+	const run = beginRun(config, { refuseLive: () => 3 });
+	if (run.prior?.kind === "live") throw new Error("另一个服务进程仍存活，请先检查 minipibot status");
+	activeConfig = config;
+	if (run.prior?.kind === "stale-unclean" || run.prior?.kind === "unclean") {
+		log.warn("[recovery] 上次运行未正常收尾，原因需结合系统日志确认", run.prior.kind);
+	}
+	log.info("[minipibot] starting", { node: process.version, rss: process.memoryUsage().rss });
+	const { enabled, botId, secret, notifyChatid } = config.wecom;
+	if (enabled && (!botId || !secret)) throw new Error("WECOM_BOT_ID / WECOM_BOT_SECRET required");
+	const runtime = await createBotRuntime(config, process.env[`${config.modelProvider.toUpperCase()}_API_KEY`]);
+	log.info("[model] selected", `${runtime.model.provider}/${runtime.model.id}`);
+	// 聊天工具集每进程一份（claude_code 的 busy 锁是进程级单并发语义，必须保持单例）。
+	const toolset = buildChatToolset(config);
+	const client = enabled ? new WeComBotClient({ botId, secret }) : null;
+	// 系统 slash 命令（/update、/restart）依赖：restart 延迟 2s 触发——先让回复经
+	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）
+	// → exit(0) → systemd Restart=always 拉起（Pi）。shutdown 声明在下方，调用发生在消息期。
+	const opsDeps: OpsDeps = {
+		repoDir: config.repoDir,
+		updateRef: config.updateRef,
+		restart: () => setTimeout(() => shutdown("restart"), 2_000),
+	};
+	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
+	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
+	const router = new ChatRouter({
+		ttlMs: config.sessionIdleTtlMs,
+		maxActiveSessions: config.maxActiveSessions,
+		queueMax: config.queueMax,
+		timeoutMs: config.turnTimeoutMs,
+		modelRuntime: runtime.modelRuntime,
+		configuredModels: () => configuredModelList(config),
+		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
+		sessionMaxBytes: config.sessionMaxBytes,
+		create: (key, meta) => createChatResource(config, runtime, {
+			key,
+			meta,
+			// 信任档位在 assembly：admin=全量工具；TOOLS_FOR_ALL_USERS=仅白名单 bash
+			// （claude_code/a2a 是白名单外执行面，只给管理员）；群聊=无。
+			trust: trustFor(meta, config),
+			toolset,
+		}),
+	});
+	const jobsInFlight = new Set<Promise<void>>();
+	const scheduler = new Scheduler((job) => {
+		const work = (async () => {
+			const session = await createBotSession({ config, ...runtime,
+				sessionManager: SessionManager.inMemory(), customTools: [toolset.bashTool] });
+			try {
+				const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });
+				const text = result.text || (result.timedOut ? "任务超时" : "未得到有效回复");
+				if (client && notifyChatid) await client.pushMarkdown(notifyChatid, `[${job.name}] ${text}`);
+				else log.info(`[job:${job.name}]`, text);
+			} finally { await session.dispose(); }
+		})();
+		jobsInFlight.add(work);
+		void work.then(() => jobsInFlight.delete(work), () => jobsInFlight.delete(work));
+		return work;
+	}, (job, err) => log.error(`[scheduler] ${job.name} failed:`, err));
+
+	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.json")));
+	client?.start(async (m) => {
+		const started = Date.now();
+		try {
+			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由；
+			// 未命中/群聊返回 null 穿透。审计在 ops 内记录。
+			const sysReply = await systemCommandReply(
+				m.text,
+				{ userid: m.fromUserid, isGroup: m.isGroup },
+				config.adminUserids,
+				opsDeps,
+			);
+			if (sysReply !== null) return sysReply;
+			return await router.handle(m.chatKey, m.text, m);
+		} finally { log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss }); }
+	});
+	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
+	const sweeper = setInterval(() => router.sweep(), 60_000);
+	let stopping = false;
+	const shutdown = (signal: string): void => {
+		if (stopping) return;
+		stopping = true;
+		log.info(`[minipibot] ${signal}, shutting down`);
+		client?.stop();
+		scheduler.stop();
+		clearInterval(sweeper);
+		void Promise.all([
+			router.disposeAll(),
+			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
+			...[...jobsInFlight].map((p) => p.catch(() => {})),
+		]).then(() => {
+			log.info("[minipibot] stopped");
+			markCleanShutdown(config, signal);
+			log.close();
+			process.exit(0);
+		}, (err: unknown) => {
+			log.error("[minipibot] shutdown failed:", err);
+			markUncleanShutdown(config, "shutdown failed");
+			log.close();
+			process.exit(1);
+		});
+	};
+	process.on("SIGTERM", () => shutdown("SIGTERM"));
+	process.on("SIGINT", () => shutdown("SIGINT"));
+}
+
+/** 统一的致命错误收尾：serveMain 直接调用方（index 薄壳 / cli）共用。 */
+export function serveFatal(err: unknown): void {
+	if (activeConfig) markUncleanShutdown(activeConfig, "fatal startup/runtime error");
+	log.error("[minipibot] fatal:", err);
+	log.close();
+	process.exit(1);
+}

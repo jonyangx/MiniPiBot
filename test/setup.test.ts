@@ -7,6 +7,8 @@ import { ensureGlobalHome, loadConfig } from "../src/config.ts";
 import {
 	addJob,
 	copyModelsJson,
+	enableModel,
+	enabledModelsPath,
 	expandEnvRef,
 	listJobs,
 	listModels,
@@ -15,6 +17,7 @@ import {
 	parseModelsJson,
 	providerModelIds,
 	readChannelsJson,
+	readEnabledModels,
 	readModelsJson,
 	removeJob,
 	removeProvider,
@@ -450,4 +453,22 @@ test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", ()
 		else delete process.env.MINIPIBOT_MODEL_ID;
 		delete process.env.MINIPIBOT_STATE_DIR;
 	}
+});
+
+test("enabled 模型列表：enableModel 去重原子写、readEnabledModels 跳过非法条目", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-en-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const p = enabledModelsPath(dir);
+	assert.deepEqual(readEnabledModels(p), [], "缺失文件返回空");
+
+	enableModel(p, "magpie", "zhipu/glm-5.3-flash");
+	enableModel(p, "magpie", "codex/gpt-6.2-sol");
+	enableModel(p, "magpie", "zhipu/glm-5.3-flash"); // 重复添加去重
+	const list = readEnabledModels(p);
+	assert.deepEqual(list, ["magpie/codex/gpt-6.2-sol", "magpie/zhipu/glm-5.3-flash"]);
+	assert.equal(fs.statSync(p).mode & 0o777, 0o600, "生效列表应 600");
+
+	// 非法条目读取时跳过（不抛错）
+	fs.writeFileSync(p, JSON.stringify({ models: ["ok/a", "no-slash", 42, null, "x/y/z"] }));
+	assert.deepEqual(readEnabledModels(p), ["ok/a", "x/y/z"]);
 });
