@@ -70,6 +70,9 @@ export function systemctlCapture(args: string[], platform: string = process.plat
 
 const daemonEntry = (): string => fileURLToPath(new URL("./index.ts", import.meta.url));
 
+/** bun --compile 打包后 import.meta.url 指向 $bunfs 虚拟路径（见 cli.ts COMPILED）。 */
+const COMPILED = import.meta.url.includes("$bunfs");
+
 /** 后台启动主进程（detached + pid 文件）；1.2s 内即退视为失败并提示看日志。 */
 export async function daemonStart(config: AppConfig): Promise<number> {
 	const pid = readPidFile(config);
@@ -78,11 +81,16 @@ export async function daemonStart(config: AppConfig): Promise<number> {
 		return 0;
 	}
 	clearPidFile(config);
-	const child = spawn(process.execPath, ["--experimental-strip-types", daemonEntry()], {
-		detached: true,
-		stdio: "ignore",
-		env: process.env,
-	});
+	// 编译二进制：exec 自己的 run（前台 serve）再 detached——node 语义 +
+	// $bunfs 虚拟路径使 --experimental-strip-types 自 spawn 不成立（子进程
+	// 把该 flag 当子命令 → USAGE 退出，实测）。
+	const child = COMPILED
+		? spawn(process.execPath, ["run"], { detached: true, stdio: "ignore", env: process.env })
+		: spawn(process.execPath, ["--experimental-strip-types", daemonEntry()], {
+			detached: true,
+			stdio: "ignore",
+			env: process.env,
+		});
 	fs.writeFileSync(pidFilePath(config), String(child.pid));
 	child.unref();
 	await new Promise((r) => setTimeout(r, 1200));
