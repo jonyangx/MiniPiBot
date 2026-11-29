@@ -50,24 +50,22 @@ export function matchesSensitive(command: string, patterns: string[]): boolean {
 }
 
 /**
- * 硬拒清单：argv 首词及其 basename 匹配（/sbin/shutdown → shutdown 绕过无效），
- * `*` 仅作后缀通配（mkfs* → mkfs.ext4）；busybox/toybox 类多调用二进制追加
- * argv[1]（busybox mkfs.ext4 → mkfs.ext4）。已知边界：`nice dd` 等包装器首词
- * 仍绕过——默认白名单不含此类通配，运营者扩白名单时须知。
+ * 硬拒清单：argv **全词**及其 basename 匹配（/sbin/shutdown → shutdown；
+ * nice dd / sudo nice reboot 等任意深度包装器均拦）。代价是参数 basename
+ * 撞词也拒（`df -h /mnt/dd` 被拒）——fail-closed 方向，按零风险原则可接受。
+ * `*` 仅作后缀通配（mkfs* → mkfs.ext4）。全词探测同时覆盖 busybox/toybox
+ * 多调用二进制（busybox mkfs.ext4 → mkfs.ext4 本身就是 argv 词）。
  */
 export function matchesHardDeny(command: string, patterns: string[]): boolean {
-	const argv = command.trim().split(/\s+/).map((w) => w.toLowerCase());
-	if (argv.length === 0) return false;
 	const candidates = new Set<string>();
-	const add = (w: string): void => {
-		candidates.add(w);
-		const base = w.split("/").pop();
+	for (const w of command.trim().split(/\s+/)) {
+		const word = w.toLowerCase();
+		if (!word) continue;
+		candidates.add(word);
+		const base = word.split("/").pop();
 		if (base) candidates.add(base);
-	};
-	add(argv[0]);
-	// busybox/toybox 探测对任一候选（含 basename）测试：/bin/busybox dd 的 argv[1] 也要进候选。
-	const isMulticall = [...candidates].some((c) => /^(busybox|toybox)$/.test(c));
-	if (isMulticall && argv.length > 1) add(argv[1]);
+	}
+	if (candidates.size === 0) return false;
 	return patterns.some((p) => {
 		const pat = p.trim().toLowerCase();
 		if (!pat) return false;

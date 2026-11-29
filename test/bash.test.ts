@@ -108,19 +108,32 @@ test("bash tool 拒绝敏感文件读取且不执行（哨兵文件不被触碰�
 	}
 });
 
-test("matchesHardDeny: basename 与 busybox 子命令不绕过硬拒（评审 #2）", () => {
+test("matchesHardDeny: basename/busybox/任意深度包装器均不绕过硬拒（评审 #2 + nice dd 修复）", () => {
 	const opts = { allowlist: ["*"], hardDeny: ["shutdown", "mkfs*", "dd"] };
 	// 绝对路径首词：basename 命中
 	assert.equal(matchesHardDeny("/sbin/shutdown -h now", opts.hardDeny), true);
 	assert.equal(matchesHardDeny("/sbin/mkfs.ext4 /dev/sda", opts.hardDeny), true);
-	// busybox/toybox 多调用二进制：argv[1] 命中
+	// busybox/toybox 多调用二进制：子命令本身是 argv 词
 	assert.equal(matchesHardDeny("busybox mkfs.ext4 /dev/mmcblk0", opts.hardDeny), true);
 	assert.equal(matchesHardDeny("toybox dd if=/dev/zero of=x", opts.hardDeny), true);
-	// 普通 argv[1] 不参与（echo 的参数不误伤）
-	assert.equal(matchesHardDeny("echo shutdown", ["shutdown"]), false);
-	assert.equal(matchesHardDeny("cat mkfs.ext4", ["mkfs*"]), false);
-	// 未知包装器首词是已知边界（nice dd 不命中——默认白名单不含此类通配）
-	assert.equal(matchesHardDeny("nice dd if=x", ["dd"]), false);
+	// 包装器任意深度：nice/sudo 及嵌套均拦（原已知边界「nice dd 绕过」已修复——argv 全词探测）
+	assert.equal(matchesHardDeny("nice dd if=x of=y", ["dd"]), true);
+	assert.equal(matchesHardDeny("sudo shutdown -h now", ["shutdown"]), true);
+	assert.equal(matchesHardDeny("sudo nice reboot", ["reboot"]), true);
+	// 代价（fail-closed 方向，可接受）：参数词/basename 撞 deny 词条也拒；
+	// 精确词匹配限定误伤面——点后缀等子串形态不误伤
+	assert.equal(matchesHardDeny("echo shutdown", ["shutdown"]), true);
+	assert.equal(matchesHardDeny("cat mkfs.ext4", ["mkfs*"]), true);
+	assert.equal(matchesHardDeny("journalctl -u shutdown.target", ["shutdown"]), false);
+});
+
+test("classifyCommand: 扩白名单含包装器通配时硬拒仍拦截（nice dd 回归）", () => {
+	// 原已知边界：运营者扩白名单 `nice *` 后 nice dd 走硬拒绕过放行 → 全词探测后拦截
+	const opts = { allowlist: ["nice *", "cat *"], sensitivePatterns: [], hardDeny: ["dd", "mkfs*", "shutdown"] };
+	assert.equal(classifyCommand("nice dd if=/dev/zero of=/dev/sda", opts), "reject-harddeny");
+	assert.equal(classifyCommand("sudo shutdown -h now", opts), "reject-harddeny");
+	assert.equal(classifyCommand("nice uptime", opts), "run");
+	assert.equal(classifyCommand("cat ok.txt", opts), "run");
 });
 
 test("classifyCommand: 相对路径穿越拒绝（评审 #2）", () => {

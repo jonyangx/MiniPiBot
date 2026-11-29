@@ -232,8 +232,8 @@ sudo systemctl restart minipibot
 | `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | 放行给子 claude 的工具 |
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员（决定 bash/a2a/claude 工具与 /update、/restart 系统命令是否可用） |
 | `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1` = 所有单聊用户注入白名单 bash（不含 a2a/claude_code） |
-| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,...` | 敏感目标子串硬拒（白名单也不可越过） |
-| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,...` | 系统破坏命令硬拒清单 |
+| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,...` | 敏感目标子串硬拒（白名单也不可越过；union 语义：env 只增不减） |
+| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,...` | 系统破坏命令硬拒清单（union 语义：env 只增不减） |
 | `MINIPIBOT_REPO_DIR` / `MINIPIBOT_UPDATE_REF` | cwd / `main` | `/update` 仓库目录与远端 ref |
 
 ## 十、常见问题

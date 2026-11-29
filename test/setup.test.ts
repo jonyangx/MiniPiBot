@@ -474,6 +474,41 @@ test("enabled 模型列表：enableModel 去重原子写、readEnabledModels 跳
 	assert.deepEqual(readEnabledModels(p), ["ok/a", "x/y/z"]);
 });
 
+test("loadConfig: DENY 类配置 union 语义——env 只增不减，不可缩小默认保护", () => {
+	const dir = tmpDir();
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	const prev = {
+		state: process.env.MINIPIBOT_STATE_DIR,
+		deny: process.env.MINIPIBOT_SHELL_HARD_DENY,
+		sens: process.env.MINIPIBOT_SENSITIVE_PATTERNS,
+	};
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		// 「追加」意图：只写新词条，默认保护必须保留（replace 语义会静默丢掉 dd/mkfs 等）
+		process.env.MINIPIBOT_SHELL_HARD_DENY = "nvram,extra_danger";
+		process.env.MINIPIBOT_SENSITIVE_PATTERNS = "mysecret";
+		const c = loadConfig();
+		for (const d of ["mkfs*", "dd", "shutdown", "nvram", "extra_danger"]) {
+			assert.ok(c.shellHardDeny.includes(d), `硬拒清单应含 ${d}`);
+		}
+		for (const s of [".env", "auth.json", "mysecret"]) {
+			assert.ok(c.sensitivePatterns.includes(s), `敏感清单应含 ${s}`);
+		}
+
+		// 空值回落默认（不产生空保护）
+		delete process.env.MINIPIBOT_SHELL_HARD_DENY;
+		delete process.env.MINIPIBOT_SENSITIVE_PATTERNS;
+		const c2 = loadConfig();
+		assert.ok(c2.shellHardDeny.includes("dd"));
+		assert.ok(c2.sensitivePatterns.includes(".env"));
+	} finally {
+		for (const [k, v] of Object.entries(prev)) {
+			if (v !== undefined) process.env[k] = v;
+			else delete process.env[k];
+		}
+	}
+});
+
 test("ensureModel: 目录已有条目不报错（--add-model = 确保存在 + 启用），无条目则新增", (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-en2-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -126,6 +126,18 @@ function makeEnvLookup(stateDir: string) {
 	};
 }
 
+/** 逗号分隔列表解析（trim + 去空）。 */
+function splitList(raw: string): string[] {
+	return raw.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/** DENY 类配置 union 语义：默认值 ∪ env（env 只增不减，空值回落默认）。 */
+function unionEnvList(envf: (name: string, fallback?: string) => string, name: string, defaults: string): string[] {
+	const seen = new Set(splitList(defaults));
+	for (const item of splitList(envf(name, ""))) seen.add(item);
+	return [...seen];
+}
+
 /** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。 */
 export function sanitizeId(raw: string): string {
 	const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
@@ -197,14 +209,13 @@ export function loadConfig(): AppConfig {
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
-		sensitivePatterns: envf("MINIPIBOT_SENSITIVE_PATTERNS", ".env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
-		shellHardDeny: envf("MINIPIBOT_SHELL_HARD_DENY", "mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
+		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
+		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
+		// replace——白名单本就是运营者自定义集。
+		sensitivePatterns: unionEnvList(envf, "MINIPIBOT_SENSITIVE_PATTERNS",
+			".env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential"),
+		shellHardDeny: unionEnvList(envf, "MINIPIBOT_SHELL_HARD_DENY",
+			"mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard"),
 		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", process.cwd())),
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
