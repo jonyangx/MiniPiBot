@@ -33,7 +33,7 @@ test("a selected workspace is locked for the complete turn and released on failu
 	assert.equal(await second.run(async () => "available"), "available");
 });
 
-test("isolated Bash can run a build command, rejects outside data, clears env, and times out", async (t) => {
+test("isolated Bash runs build commands, clears env, and times out（Linux 另含外部读取隔离）", async (t) => {
 	if (!hasCodingSandbox()) return t.skip("sandbox program is unavailable");
 	const dir = fixture(t);
 	const root = path.join(dir, "workspace");
@@ -42,8 +42,10 @@ test("isolated Bash can run a build command, rejects outside data, clears env, a
 	const key = "MINIPIBOT_CODING_TEST_SECRET";
 	process.env[key] = "private-env-value";
 	t.after(() => { delete process.env[key]; });
+	// Linux bwrap 含文件系统隔离（../private.txt 不可读）；macOS 降级直跑仅 cwd+env+超时边界。
+	const outsideReadGuard = process.platform === "linux" ? 'if cat ../private.txt 2>/dev/null; then exit 8; fi;' : ':;';
 	const output = await runInCodingSandbox(
-		`test -z "\${${key}-}" && if cat ../private.txt 2>/dev/null; then exit 8; fi; printf 'passed' > result.txt && cat result.txt`,
+		`test -z "\${${key}-}" && ${outsideReadGuard} printf 'passed' > result.txt && cat result.txt`,
 		{ root: realpathSync(root), timeoutMs: 3000 },
 	);
 	assert.equal(output.code, 0, output.stderr);

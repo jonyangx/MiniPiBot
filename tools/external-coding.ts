@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
@@ -23,6 +24,13 @@ export async function runExternalCoding(config: AppConfig, root: string, engine:
 	const home = path.join(homes, engine);
 	fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 	if (fs.realpathSync(home) !== home) throw new Error("编码 CLI 的主目录不允许使用符号链接。");
+	// 外部引擎凭据：种子用户 claude 配置（代理网关地址与令牌在 settings.json env 块），
+	// 否则引擎在独立 home 中无法认证而挂起。
+	const userClaudeSettings = path.join(os.homedir(), ".claude", "settings.json");
+	if (engine === "claude" && fs.existsSync(userClaudeSettings)) {
+		fs.mkdirSync(path.join(home, ".claude"), { recursive: true, mode: 0o700 });
+		fs.copyFileSync(userClaudeSettings, path.join(home, ".claude", "settings.json"));
+	}
 
 	log.info("[coding] starting explicit external CLI", { engine });
 	const result = await runInCodingSandbox("", {

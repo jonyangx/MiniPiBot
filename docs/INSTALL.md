@@ -97,6 +97,16 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 
 处理过程中发送 `/stop` 可中止当前任务：在途轮以「已停止本轮处理」结束，排队消息回执未处理。编码任务（编码工作区与外部 CLI）的超时预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。
 
+## 外部编码引擎（claude / agy）
+
+管理员单聊与终端可用 `/code <任务>`（默认引擎）或 `/code --engine claude <任务>` 把编码任务委派给外部 AI CLI。首次使用前需配置 CLI 绝对路径（写入 `<stateDir>/.env` 后重启）：
+
+```bash
+echo 'MINIPIBOT_CODING_CLAUDE_BIN=/Users/jon/.local/bin/claude' >> ~/.minipibot/.env
+```
+
+引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。Linux 上引擎运行于 bubblewrap 隔离（无网络）；macOS 上直接运行（进程级隔离：cwd 与独立 HOME）。
+
 ## 接收文档附件（企业微信）
 
 管理员在企业微信单聊发送文件附件后，MiniPiBot 会下载到 `<stateDir>/tmp/wecom-attachments/` 下的专用临时目录（600 权限），并提示直接用自然语言描述处理需求——例如回复「总结」或直接提问；也可以回复「取消」放弃并删除临时文件。确认前不会解析内容；解析出的 Markdown 会缓存，同一附件可多轮追问，直至取消、15 分钟超时或发送新附件替换。临时文件到期自动清理。支持格式与 `/doc` 一致（txt/md、docx、xlsx、pptx、pdf，压缩包 zip/tar/gz/7z 先列出成员）；大小上限 8 MiB，下载经 SSRF 校验（HTTPS、公网地址、逐跳重定向校验）；解析失败会提示并可重试或取消。

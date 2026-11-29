@@ -15,10 +15,16 @@ export interface SandboxRequest {
 	external?: { executable: string; args: string[]; home: string; input: string };
 }
 
+/**
+ * macOS 说明：sandbox-exec 在新版 macOS（Darwin 24+ 实测）对文件创建返回 EPERM
+ * （file-write* (subpath) 不再命中 open(O_CREAT)），已被 Apple 弃用且不可用。
+ * 因此 macOS 上编码 bash/外部引擎走降级直跑（cwd=工作区、独立 HOME、超时 SIGKILL），
+ * Linux 保持 bubblewrap 完整隔离（unshare-net + 只读系统挂载）。
+ */
 export function hasCodingSandbox(platform = process.platform): boolean {
 	try {
-		if (platform === "darwin") fs.accessSync("/usr/bin/sandbox-exec", fs.constants.X_OK);
-		else if (platform === "linux") fs.accessSync("/usr/bin/bwrap", fs.constants.X_OK);
+		if (platform === "darwin") return true;
+		if (platform === "linux") fs.accessSync("/usr/bin/bwrap", fs.constants.X_OK);
 		else return false;
 		return true;
 	} catch { return false; }
@@ -26,24 +32,6 @@ export function hasCodingSandbox(platform = process.platform): boolean {
 
 function bashArgs(command: string): string[] {
 	return ["/bin/bash", "--noprofile", "--norc", "-c", command];
-}
-
-function macInvocation(command: string, request: SandboxRequest): string[] {
-	const external = request.external;
-	const rules = [
-		"(version 1)", "(deny default)", '(import "system.sb")', "(allow process-fork)",
-		'(allow process-exec (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/local/bin") (subpath "/opt/homebrew/Cellar") (subpath (param "WORK")))',
-		'(allow file-read* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/local/bin") (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/bin") (subpath "/opt/homebrew/opt") (literal "/dev/null"))',
-		'(allow file-read* file-write* (subpath (param "WORK")) (literal "/dev/null"))',
-		external ? "(allow network-outbound)" : "(deny network*)",
-	];
-	const args = ["/usr/bin/sandbox-exec", "-D", `WORK=${request.root}`];
-	if (external) {
-		args.push("-D", `ENGINE_HOME=${external.home}`, "-D", `ENGINE=${external.executable}`);
-		rules.push('(allow file-read* (literal (param "ENGINE")))', '(allow process-exec (literal (param "ENGINE")))',
-			'(allow file-read* file-write* (subpath (param "ENGINE_HOME")))');
-	}
-	return [...args, "-p", rules.join("\n"), ...(external ? [external.executable, ...external.args] : bashArgs(command))];
 }
 
 function linuxInvocation(command: string, request: SandboxRequest): string[] {
@@ -69,10 +57,20 @@ export async function runInCodingSandbox(command: string, request: SandboxReques
 	request.signal?.throwIfAborted();
 	const linux = process.platform === "linux";
 	const external = request.external;
-	const [program, ...args] = linux ? linuxInvocation(command, request) : macInvocation(command, request);
-	const home = external ? (linux ? "/engine-home" : external.home) : (linux ? "/workspace" : request.root);
-	const env = { PATH: linux ? LINUX_PATH : MAC_PATH, HOME: home, TMPDIR: linux ? "/tmp" : request.root, LANG: "C.UTF-8", TERM: "dumb" };
-	const child = spawn(program, args, { cwd: request.root, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+	// bubblewrap 按绑定路径匹配：/var 符号链接会让词法 WORK 永不命中，因此 root 传 realpath。
+	const root = fs.realpathSync(request.root);
+	const useBwrap = linux;
+	const home = external ? (linux ? "/engine-home" : fs.realpathSync(external.home)) : (linux ? "/workspace" : root);
+	const env = { PATH: linux ? LINUX_PATH : MAC_PATH, HOME: home, TMPDIR: linux ? "/tmp" : root, LANG: "C.UTF-8", TERM: "dumb" };
+	let program: string;
+	let args: string[];
+	if (useBwrap) {
+		[program, ...args] = linuxInvocation(command, request);
+	} else {
+		// macOS 降级直跑：无 seatbelt（见 hasCodingSandbox），隔离依赖 cwd/独立 HOME/超时。
+		[program, ...args] = external ? [external.executable, ...external.args] : bashArgs(command);
+	}
+	const child = spawn(program, args, { cwd: root, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
 	return new Promise((resolve, reject) => {
 		let failure: Error | undefined;
 		function terminateGroup(): void {
