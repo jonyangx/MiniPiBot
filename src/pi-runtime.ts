@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import versions from "../deploy/pi-runtime.json" with { type: "json" };
+import { installBundledSkills } from "./bundled-skills.ts";
 import { writeJsonAtomic } from "./config-files.ts";
 import { currentRuntime, MEMORY_PACKAGE, piRuntimeDir, runtimePackageDir, SDK_PACKAGE } from "./sdk.ts";
 
@@ -120,7 +121,10 @@ export async function installRuntime(
 	const baseline = dependencyMap(opts.manifest ? JSON.parse(fs.readFileSync(opts.manifest, "utf8")) : versions);
 	if (!baseline[SDK_PACKAGE] || !baseline[MEMORY_PACKAGE]) throw new Error("Pi 依赖清单必须包含 SDK 和 pi-memory");
 	const dependencies = Object.fromEntries(Object.entries({ ...currentDeps, ...baseline, ...parseSources(opts.sources ?? []) }).sort());
-	if (previous && !opts.update && JSON.stringify(dependencies) === JSON.stringify(currentDeps)) return listRuntime(stateDir);
+	if (previous && !opts.update && JSON.stringify(dependencies) === JSON.stringify(currentDeps)) {
+		installBundledSkills(stateDir);
+		return listRuntime(stateDir);
+	}
 
 	const releases = path.join(root, "releases");
 	fs.mkdirSync(releases, { recursive: true });
@@ -136,10 +140,12 @@ export async function installRuntime(
 		});
 		const report = installedVersions(stage);
 		if (previous && await matchesInstalledRelease(stage, previous, env)) {
+			installBundledSkills(stateDir);
 			await opts.beforeActivate?.();
 			return `私有 Pi 运行时与扩展已是最新\n${report}`;
 		}
 		await verifyRuntime(stage, env);
+		installBundledSkills(stateDir);
 		fs.symlinkSync(path.relative(root, stage), pointer);
 		await opts.beforeActivate?.();
 		fs.renameSync(pointer, path.join(root, "current"));

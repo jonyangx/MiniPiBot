@@ -25,7 +25,9 @@ done
 mkdir -p "$(dirname "$OUT")"
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
-bun build src/bin-entry.ts --target=node --format=esm --outfile="$BUILD_DIR/app.mjs"
+FETCH_URL_SKILL_JSON="$(node -p 'JSON.stringify(require("node:fs").readFileSync("skills/fetch-url/SKILL.md", "utf8"))')"
+bun build src/bin-entry.ts --target=node --format=esm --outfile="$BUILD_DIR/app.mjs" \
+  --define "MINIPIBOT_FETCH_URL_SKILL=$FETCH_URL_SKILL_JSON"
 cp scripts/bin-launcher.mjs "$BUILD_DIR/launcher.mjs"
 bun build "$BUILD_DIR/launcher.mjs" \
   --compile \

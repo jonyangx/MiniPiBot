@@ -4,15 +4,19 @@
  * 工具确实注入会话、系统提示确实带记忆快照、白名单在真会话工具上生效。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { buildChatToolset, createChatResource } from "../src/assembly.ts";
+import { installBundledSkills } from "../src/bundled-skills.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../src/tools/bash.ts";
 import { createMemoryScope } from "../src/memory.ts";
 import { ChatRouter } from "../src/router.ts";
 import { fakeConfig } from "./helpers.ts";
+import { hasCodingSandbox } from "../src/tools/coding-sandbox.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -74,6 +78,135 @@ test("e2e: 系统提示含记忆快照（写后刷新）；无 memory 时不注�
 	} finally {
 		await noMemory.dispose();
 	}
+});
+
+test("e2e: installed fetch skill is available with the real SDK only in trusted chats", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-fetch-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	installBundledSkills(dir);
+	const file = path.join(dir, "skills", "fetch-url", "SKILL.md");
+	assert.equal(readFileSync(file, "utf8"), readFileSync(new URL("../skills/fetch-url/SKILL.md", import.meta.url), "utf8"));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	for (const trust of ["admin", "operator", "all-users", "none", "group"] as const) {
+		const canFetch = trust === "admin" || trust === "operator";
+		const resource = await createChatResource(config, runtime, {
+			key: `fetch:${trust}`,
+			meta: { fromUserid: trust, isGroup: trust === "group" },
+			trust: trust === "group" ? "admin" : trust, toolset,
+		});
+		try {
+			const session = resource.session as AgentSession;
+			assert.equal(session.getActiveToolNames().includes("fetch_url"), canFetch);
+			assert.equal(session.systemPrompt.includes("fetch-url"), canFetch);
+			assert.equal(Boolean(resource.web), canFetch);
+		} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+	}
+	writeFileSync(file, "locally edited skill");
+	installBundledSkills(dir);
+	assert.equal(readFileSync(file, "utf8"), "locally edited skill");
+});
+
+test("e2e: trusted chats get Pi coding tools and external engines require a host command", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const project = path.join(dir, "project");
+	const state = path.join(dir, "state");
+	mkdirSync(project);
+	mkdirSync(state);
+	writeFileSync(path.join(state, "workspaces.json"), JSON.stringify({ workspaces: { project } }));
+	const privateFile = path.join(state, "private.txt");
+	writeFileSync(privateFile, "private");
+	symlinkSync(privateFile, path.join(project, "linked.txt"));
+	linkSync(privateFile, path.join(project, "hardlinked.txt"));
+	const config = fakeConfig(state);
+	const fakeBin = (engine: string) => {
+		const bin = path.join(dir, engine);
+		writeFileSync(bin, `#!/bin/sh\ninput=$(cat)\nprintf '%s' "$input" > ${engine}.txt\nprintf '{"result":"${engine} result"}\\n'\n`, { mode: 0o700 });
+		return bin;
+	};
+	config.codingCli = { claude: fakeBin("claude"), agy: fakeBin("agy") };
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const meta = { isGroup: false, fromUserid: "operator" };
+	const key = "local:u:coding";
+	const toolset = buildChatToolset(config);
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset });
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	try {
+		const session = resource.session as AgentSession;
+		const tools = session.getActiveToolNames();
+		for (const name of ["read", "write", "edit", "grep", "find", "ls"]) assert.ok(tools.includes(name), name);
+		assert.ok(!tools.includes("claude_code"));
+		assert.match(await router.handle(key, "/work", meta), /scratch/);
+		assert.match(await router.handle(key, "/work project", meta), /project/);
+		assert.match(await router.handle(key, "/code --engine unknown do work", meta), /可用引擎/);
+
+		const invoke = async (name: string, params: unknown) => {
+			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
+			return tool.execute("test", params);
+		};
+		const prompt = t.mock.method(session, "prompt", async (text: string) => {
+			assert.equal(text, "Compare Claude and Agy, then write a local file");
+			await invoke("write", { path: "index.txt", content: "hello Pi" });
+			await invoke("edit", { path: "index.txt", edits: [{ oldText: "hello Pi", newText: "hello MiniPiBot" }] });
+			const value = await invoke("read", { path: "index.txt" });
+			assert.match(JSON.stringify(value.content), /hello MiniPiBot/);
+			for (const file of ["linked.txt", "hardlinked.txt", "../state/private.txt", privateFile]) {
+				await assert.rejects(invoke("read", { path: file }), /工作区/);
+			}
+		});
+		await router.handle(key, "/code Compare Claude and Agy, then write a local file", meta);
+		assert.equal(prompt.mock.callCount(), 1);
+		assert.equal(readFileSync(path.join(project, "index.txt"), "utf8"), "hello MiniPiBot");
+		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
+		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
+		if (hasCodingSandbox()) {
+			assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
+			assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
+			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
+			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "agy result");
+			assert.equal(prompt.mock.callCount(), 1);
+		}
+	} finally { await router.disposeAll(); }
+});
+
+test("e2e: /new opens a fresh persistent session and keeps pi-memory out of the reply", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-new-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "bot:u:new-session";
+	const meta = { isGroup: false, fromUserid: "user" };
+	const memory = await createMemoryScope(config, runtime.modelRuntime, key);
+	try {
+		const tool = memory.tools.find(({ name }) => name === "memory_add")!;
+		const save = tool.execute as unknown as (id: string, params: unknown) => Promise<unknown>;
+		await save("id", { target: "memory", content: "private-memory-marker" });
+	} finally { memory.shutdown(); }
+
+	const toolset = buildChatToolset(config);
+	const create = () => createChatResource(config, runtime, { key, meta, trust: "none", toolset });
+	const original = await create();
+	original.session.sessionManager.appendMessage({ role: "user", content: "old-chat-marker", timestamp: Date.now() });
+	const oldTranscript = original.transcriptFile!();
+	assert.ok(oldTranscript);
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 50, create: async () => original });
+	t.mock.method(original.session, "prompt", async () => { assert.fail("/new must not prompt the model"); });
+	const fetch = t.mock.method(globalThis, "fetch", async () => { assert.fail("/new must not fetch"); });
+	try {
+		assert.equal(await router.handle(key, "/new", meta), "新会话已开始。");
+		assert.equal(fetch.mock.callCount(), 0);
+		assert.match(await router.handle(key, "/status", meta), /Session ID:/);
+		assert.match(readFileSync(oldTranscript, "utf8"), /old-chat-marker/);
+	} finally { await router.disposeAll(); }
+
+	const reopened = await create();
+	try {
+		assert.notEqual(reopened.session.sessionManager.getSessionId(), original.session.sessionManager.getSessionId());
+		assert.deepEqual(reopened.session.messages, []);
+		assert.match(Reflect.get(reopened.session, "systemPrompt"), /private-memory-marker/);
+	} finally { await reopened.session.dispose(); reopened.shutdown?.(); }
 });
 
 test("e2e: 白名单 bash 在真会话工具上生效（放行 echo、拒绝任意命令）", async (t) => {

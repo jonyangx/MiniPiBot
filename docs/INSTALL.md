@@ -71,9 +71,25 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 | `~/.minipibot/bin/minipibot run` | 前台运行，按 `Ctrl+C` 退出 |
 | `~/.minipibot/bin/minipibot chat` | 仅在终端对话，输入 `/exit` 退出，需要模型凭据 |
 
+在企微单聊或终端对话发送 `/new` 可开始新会话。MiniPiBot 会回复「新会话已开始。」，长期记忆仍可在新会话中使用。群聊的会话由成员共享，`/new` 仅在单聊和终端可用。
+
 脚本把启动器进程记录在 `<stateDir>/launcher.pid`，将输出追加到 `<stateDir>/logs/launcher.log`。程序自己的 `minipibot.log` 会自动轮转。查看进程是否启动可重复运行 `start.sh`，检查企业微信是否连通请查看日志中的连接和认证记录。
 
 脚本和内置守护进程各自管理 PID。从脚本启动的实例统一用这三个脚本管理。如果通过 `MINIPIBOT_STATE_DIR` 指定了自定义状态目录，启动、停止和重启都应传入相同的目录。脚本依赖 `nohup` 让进程在退出终端后继续运行。需要开机自启或异常退出后自动拉起时，使用系统服务管理器。
+
+## 读取公开网页
+
+管理员在企业微信单聊和本机终端可以使用以下命令。先用新版 `minipibot pi install` 将仓库的 `skills/fetch-url/SKILL.md` 安装到 `<stateDir>/skills/fetch-url/`。已有的本地 `SKILL.md` 会保留。
+
+```text
+/fetch https://example.com/article
+/skill:fetch-url https://example.com/article
+/fetch --summary https://example.com/article
+```
+
+前两条直接返回提取的正文，不调用模型。第三条先获取正文，成功后才开一个不带工具和长期记忆的模型轮生成摘要。也可发送「访问 https://example.com/article，阅读文字，总结」。取网页不需要浏览器或搜索 API。该工具读取公开 HTML、文本和 JSON，页面依赖登录或 JavaScript 时可能无法提取正文。
+
+若本机代理启用了 Fake-IP，网页工具可能收到 `198.18.0.0/15` 内的保留地址。可在 `<stateDir>/.env` 设置 `MINIPIBOT_FETCH_DNS_SERVERS`，填可达且信任的 DNS 地址（逗号分隔），再重启。只有系统 DNS 返回的地址全部属于该代理网段时，网页工具才使用备用 DNS，随后仍校验解析结果和每次重定向。
 
 ## 更新和卸载
 

@@ -69,6 +69,32 @@ function fakeCtx(over: Partial<CommandContext> = {}): CommandContext {
 	};
 }
 
+test("网页直读走固定流程，只在请求总结且抓取成功时调用摘要", async () => {
+	const cmd = defaultCommands().find((command) => command.matches("/fetch"))!;
+	const url = "https://example.com/article?a=1&b=2";
+	const calls: string[] = [];
+	const ctx = fakeCtx({ web: {
+		read: async (target) => { calls.push(target); return "正文"; },
+		summarize: async (page) => { calls.push(page); return "摘要"; },
+	} });
+	for (const request of [`/fetch ${url}`, `/skill:fetch-url ${url}`, `请阅读 ${url}`]) {
+		assert.ok(cmd.matches(request));
+		assert.equal(await cmd.execute(ctx, request), "正文");
+	}
+	assert.deepEqual(calls, [url, url, url]);
+	for (const request of [`/fetch --summary ${url}`, `访问 ${url}，阅读文字，总结`, `阅读${url}，并总结`]) {
+		assert.ok(cmd.matches(request));
+		assert.equal(await cmd.execute(ctx, request), "摘要");
+	}
+	assert.deepEqual(calls.slice(3), [url, "正文", url, "正文", url, "正文"]);
+	assert.match(await cmd.execute({ ...ctx, isGroup: true }, `/fetch ${url}`), /仅在管理员/);
+	assert.match(await cmd.execute(fakeCtx(), `/fetch ${url}`), /仅在管理员/);
+	assert.match(await cmd.execute({ ...ctx, web: {
+		read: async () => { throw new Error("HTTP 403"); },
+		summarize: async () => assert.fail("抓取失败不能调用模型"),
+	} }, `/fetch --summary ${url}`), /HTTP 403/);
+});
+
 test("modelCommands：matches 真值表与 barrier 屏障标记", () => {
 	const cmds = modelCommands();
 	const modelsCmd = cmds.find((c) => c.matches("/models"))!;

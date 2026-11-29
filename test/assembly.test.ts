@@ -8,21 +8,19 @@ import { fakeConfig } from "./helpers.ts";
 
 const toolset = {
 	bashTool: { name: "run_whitelisted_command" } as never,
-	adminExtraTools: [{ name: "a2a_call" } as never, { name: "claude_code" } as never],
+	adminExtraTools: [{ name: "a2a_call" } as never],
 };
 const names = (tools: readonly { name: string }[]) => tools.map((t) => t.name);
 
-// 信任档位真值表（安全边界，AGENTS.md「记忆与权限策略」）：
-// admin/operator = 全量；all-users = 仅白名单 bash（claude_code/a2a 是白名单外
-// 任意执行面，子 claude 的 Bash 不经门禁，绝不全员放开）；none / 群聊 = 无工具。
-test("chatToolsFor 信任档位：admin/operator 全量，all-users 仅 bash，群聊永远无工具", () => {
+// Coding tools have a separate per-chat workspace; groups never get host tools.
+test("chatToolsFor：管理员可用白名单运维和 A2A，群聊始终无工具", () => {
 	const admin = { isGroup: false, fromUserid: "admin1" };
 	const group = { isGroup: true, fromUserid: "admin1" };
 
 	assert.deepEqual(names(chatToolsFor(admin, toolset, "admin")),
-		["run_whitelisted_command", "a2a_call", "claude_code"]);
+		["run_whitelisted_command", "a2a_call"]);
 	assert.deepEqual(names(chatToolsFor(admin, toolset, "operator")),
-		["run_whitelisted_command", "a2a_call", "claude_code"]);
+		["run_whitelisted_command", "a2a_call"]);
 	assert.deepEqual(names(chatToolsFor(admin, toolset, "all-users")), ["run_whitelisted_command"]);
 	assert.deepEqual(chatToolsFor(admin, toolset, "none"), []);
 	// 群聊不受任何档位影响：即使 admin 也无工具

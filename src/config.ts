@@ -34,7 +34,8 @@ export interface AppConfig {
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
 	adminUserids: string[];
-	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1：所有单聊用户注入 bash/a2a/claude（群聊不受影响，始终无工具） */
+	fetchDnsServers?: string[];
+	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1 给普通单聊开放白名单运维命令。 */
 	toolsForAllUsers: boolean;
 	/** 敏感目标子串（大小写不敏感，命中即拒；白名单也不可越过） */
 	sensitivePatterns: string[];
@@ -51,6 +52,7 @@ export interface AppConfig {
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
+	codingCli?: { claude: string; agy: string };
 	wecom: WecomConfig;
 }
 
@@ -235,6 +237,11 @@ export function loadConfig(): AppConfig {
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
+		fetchDnsServers: envf("MINIPIBOT_FETCH_DNS_SERVERS", "").split(",").map((server) => server.trim()).filter(Boolean),
+		codingCli: {
+			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),
+			agy: envf("MINIPIBOT_CODING_AGY_BIN", ""),
+		},
 		wecom: (() => {
 			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
 			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");

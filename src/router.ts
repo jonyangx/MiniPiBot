@@ -6,6 +6,8 @@ import { defaultCommands, type BotCommand } from "./commands.ts";
 import { log } from "./logger.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
+import type { CodingWorkspace } from "./workspaces.ts";
+import type { ExternalCodingEngine } from "./tools/external-coding.ts";
 
 export interface ChatMeta {
 	isGroup: boolean;
@@ -13,16 +15,31 @@ export interface ChatMeta {
 	/** 轮次进度提示回调（思考中 / 检索中…）；由通道注入，router 只负责转发。 */
 	onProgress?: ProgressSink;
 }
+export interface CodingAccess {
+	workspace: CodingWorkspace;
+	executeExternal: (engine: ExternalCodingEngine, task: string) => Promise<string>;
+}
+export interface WebAccess {
+	read: (url: string) => Promise<string>;
+	summarize: (page: string) => Promise<string>;
+}
 export interface ChatResource {
 	session: TurnSession;
+	web?: WebAccess;
+	coding?: CodingAccess;
+	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
 	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
 	transcriptFile?: () => string | undefined;
 }
+interface TurnCallbacks {
+	onDelta?: (delta: string) => void;
+	onProgress?: ProgressSink;
+}
 interface BufferedMessage {
 	text: string;
-	onDelta?: (delta: string) => void;
+	callbacks: TurnCallbacks;
 	resolve: (answer: string) => void;
 }
 interface Slot {
@@ -50,7 +67,7 @@ export interface RouterOptions {
 	configuredModels?: () => Array<{ provider: string; id: string }>;
 	/**
 	 * 宿主直答命令注册表（不经 LLM；barrier=true 的命令单独成轮）。
-	 * 默认 = defaultCommands()（/models、/model、/status）。router 本体不内置任何具体命令。
+	 * 默认 = defaultCommands()。router 本体不内置任何具体命令。
 	 */
 	commands?: BotCommand[];
 	/** 通道连接状态文案（/status 的 Connected Platforms 行）；未注入则该行省略。 */
@@ -127,6 +144,7 @@ export class ChatRouter {
 			void ready.then((resource) => { created.transcriptFile = resource.transcriptFile; }, () => {});
 		}
 		const current = slot;
+		const callbacks = { onDelta, onProgress: meta.onProgress };
 		current.pending++;
 		current.lastUsed = this.now();
 
@@ -137,10 +155,10 @@ export class ChatRouter {
 				return Promise.resolve(QUEUE_FULL_REPLY);
 			}
 			return new Promise<string>((resolve) => {
-				current.buffer.push({ text, onDelta, resolve });
+				current.buffer.push({ text, callbacks, resolve });
 			});
 		}
-		return this.startRun(key, current, text, onDelta);
+		return this.startRun(key, current, text, callbacks);
 	}
 
 	/** 注册表命中：按注入顺序取第一个 matches 的命令；无命令返回 undefined。 */
@@ -160,9 +178,9 @@ export class ChatRouter {
 	}
 
 	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。 */
-	private startRun(key: string, slot: Slot, text: string, onDelta?: (d: string) => void, batch?: BufferedMessage[]): Promise<string> {
+	private startRun(key: string, slot: Slot, text: string, callbacks: TurnCallbacks, batch?: BufferedMessage[]): Promise<string> {
 		slot.running = true;
-		const result = slot.queue.then(() => this.runOnce(key, slot, text, onDelta));
+		const result = slot.queue.then(() => this.runOnce(key, slot, text, callbacks));
 		if (batch) {
 			void result.then(
 				(reply) => {
@@ -180,7 +198,7 @@ export class ChatRouter {
 			while (slot.buffer.length > 0) {
 				const next = this.nextBatch(slot);
 				try {
-					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].onDelta);
+					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks);
 					this.settleBatch(next, reply);
 				} catch (err) {
 					this.settleBatch(next, err as Error);
@@ -194,7 +212,7 @@ export class ChatRouter {
 			// 兑底：清空循环退出后迟到的缓冲消息（handle 入队与循环退出的竞速窗口），
 			// 开新链处理，避免其 Promise 永不 settle。
 			const late = this.nextBatch(slot);
-			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].onDelta, late);
+			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late);
 		});
 		// 创建失败的 slot 不留在缓存中，后续消息可重建。
 		void slot.ready.catch(() => {
@@ -230,15 +248,42 @@ export class ChatRouter {
 			? batch[0].text
 			: batch.map((m, i) => `[第 ${i + 1} 条] ${m.text}`).join("\n");
 	}
+	private async release(resource: ChatResource): Promise<void> {
+		try { resource.detach?.(); }
+		finally {
+			try { await resource.session.dispose(); }
+			finally { resource.shutdown?.(); }
+		}
+	}
+
+	private async startNewSession(key: string, slot: Slot, previous: ChatResource): Promise<boolean> {
+		if (!previous.startNewSession) return false;
+		try {
+			const next = await previous.startNewSession(this.selectedModels.get(key));
+			slot.ready = Promise.resolve(next);
+			slot.transcriptFile = next.transcriptFile;
+		} catch (error) {
+			log.warn("[router] could not start a new session:", error);
+			return false;
+		}
+		await this.release(previous).catch((error) => log.error("[router] release failed:", error));
+		return true;
+	}
+
 	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
-	private async runOnce(key: string, slot: Slot, input: string, delta?: (d: string) => void): Promise<string> {
-		const { session } = await slot.ready;
+	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks): Promise<string> {
+		const resource = await slot.ready;
+		const { session } = resource;
 		const command = this.findCommand(input);
 		if (command) {
 			this.opts.onCommand?.(input, slot.meta.isGroup, key);
 			return command.execute({
 				key,
 				session,
+				startNewSession: () => this.startNewSession(key, slot, resource),
+				coding: resource.coding,
+				web: resource.web,
+				promptPi: (task) => this.prompt(resource, task, callbacks),
 				isGroup: slot.meta.isGroup,
 				runtime: this.opts.modelRuntime,
 				configuredModels: this.opts.configuredModels,
@@ -254,11 +299,12 @@ export class ChatRouter {
 				platformStatus: this.opts.platformStatus,
 			}, input);
 		}
-		const answer = await runTurn(session, input, {
-			timeoutMs: this.opts.timeoutMs,
-			onDelta: delta,
-			onProgress: slot.meta.onProgress,
-		});
+		return this.prompt(resource, input, callbacks);
+	}
+
+	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks): Promise<string> {
+		const run = () => runTurn(resource.session, input, { timeoutMs: this.opts.timeoutMs, ...callbacks });
+		const answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
 		return answer.text || (answer.timedOut ? `${ICON.warn} 本次处理超时，请稍后重试。` : `${ICON.warn} 本轮未得到有效回复，请重试。`);
 	}
 
@@ -297,13 +343,8 @@ export class ChatRouter {
 		this.slots.delete(key);
 		// 挂起的缓冲消息必须收尾，否则其 Promise 永不 settle。
 		for (const m of slot.buffer.splice(0)) m.resolve("会话已关闭，请重试。");
-		const done = slot.queue.then(() => slot.ready).then(async (resource) => {
-			try { resource.detach?.(); }
-			finally {
-				try { await resource.session.dispose(); }
-				finally { resource.shutdown?.(); }
-			}
-		}).catch((err: unknown) => log.error("[router] release failed:", err));
+		const done = slot.queue.then(() => slot.ready).then((resource) => this.release(resource))
+			.catch((err: unknown) => log.error("[router] release failed:", err));
 		this.retiring.set(key, done);
 		void done.finally(() => {
 			if (this.retiring.get(key) === done) this.retiring.delete(key);

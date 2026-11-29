@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "./agent/session.ts";
 import { ICON } from "./ui.ts";
+import type { CodingAccess, WebAccess } from "./router.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -20,6 +21,10 @@ export interface CommandContext {
 	key: string;
 	/** 本轮的会话（命令直答不经 LLM，但 /model 切换要改会话模型）。 */
 	session: TurnSession;
+	startNewSession?: () => Promise<boolean>;
+	coding?: CodingAccess;
+	web?: WebAccess;
+	promptPi?: (task: string) => Promise<string>;
 	/** 会话形态：群聊共享会话，/model 切换影响全群——命令须自行门禁。 */
 	isGroup: boolean;
 	/** 共享模型目录（进程级 ModelRuntime；命令不另建 SDK runtime）。 */
@@ -130,9 +135,74 @@ const statusCommand: BotCommand = {
 	},
 };
 
-/** 默认命令注册表：模型命令 + /status。 */
+const newSessionCommand: BotCommand = {
+	matches: (text) => text.trim() === "/new",
+	barrier: true,
+	execute: async (ctx) => {
+		if (ctx.isGroup) return `${ICON.deny} 请在单聊中使用 /new。`;
+		if (!await ctx.startNewSession?.()) return `${ICON.warn} 当前无法新建会话，请稍后重试。`;
+		return "新会话已开始。";
+	},
+};
+
+const codingDenied = `${ICON.deny} 编码工具仅在管理员单聊和本机终端中可用。`;
+
+const workCommand: BotCommand = {
+	matches: (text) => /^\/work(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.coding || ctx.isGroup) return codingDenied;
+		const alias = text.trim().slice("/work".length).trim();
+		try { return alias ? ctx.coding.workspace.select(alias) : ctx.coding.workspace.status(); }
+		catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+	},
+};
+
+const codeCommand: BotCommand = {
+	matches: (text) => /^\/code(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.coding || ctx.isGroup) return codingDenied;
+		const body = text.trim().slice("/code".length).trim();
+		if (!body) return "用法：/code <任务> 或 /code --engine <pi|claude|agy> <任务>";
+		const explicit = /^--engine(?:\s|=|$)/.test(body);
+		const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(body);
+		const engine = match?.[1]?.toLowerCase() ?? (explicit ? "" : "pi");
+		const task = explicit ? (match?.[2]?.trim() ?? "") : body;
+		if (engine !== "pi" && engine !== "claude" && engine !== "agy") return "可用引擎为 pi、claude 和 agy。";
+		if (!task) return "请在引擎名称后写明编码任务。";
+		try {
+			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task);
+			return ctx.promptPi ? await ctx.promptPi(task) : "Pi 编码会话未启用。";
+		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+	},
+};
+
+const FETCH_COMMAND = /^(?:\/fetch|\/skill:fetch-url)(?:\s|$)/;
+const PAGE_REQUEST = /^(?:请(?:帮我)?\s*)?(?<verb>打开|访问|读取|阅读|总结|摘要|概括)\s*[:：]?\s*(?<url>https?:\/\/\S+?)(?:\s*[，,]\s*(?:阅读(?:正文|文字)?\s*[，,、]\s*)?(?:并\s*)?(?<summary>总结(?:一下)?|摘要|概括))?[。！]?$/i;
+
+const fetchCommand: BotCommand = {
+	matches: (text) => FETCH_COMMAND.test(text.trim()) || PAGE_REQUEST.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.web || ctx.isGroup) return `${ICON.deny} 网页读取仅在管理员单聊和本机终端中可用。`;
+		const input = text.trim();
+		const page = PAGE_REQUEST.exec(input)?.groups;
+		const args = input.replace(FETCH_COMMAND, "").trim();
+		const option = /^--summary(?:\s+|$)/;
+		const summarize = page ? Boolean(page.summary || /^(总结|摘要|概括)$/.test(page.verb)) : option.test(args);
+		const url = page?.url ?? args.replace(option, "").trim();
+		if (!/^https?:\/\/\S+$/i.test(url)) return "用法：/fetch <URL> 或 /fetch --summary <URL>";
+		try {
+			const content = await ctx.web.read(url);
+			return summarize ? await ctx.web.summarize(content) : content;
+		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+	},
+};
+
+/** 默认命令注册表。 */
 export function defaultCommands(): BotCommand[] {
-	return [...modelCommands(), statusCommand];
+	return [...modelCommands(), statusCommand, newSessionCommand, workCommand, codeCommand, fetchCommand];
 }
 
 /** /models、/model：查看/切换 minipibot 自己配置的模型。 */
