@@ -1,0 +1,180 @@
+import path from "node:path";
+import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
+import { ICON } from "./ui.ts";
+
+export interface ApprovalMessage {
+	chatKey: string;
+	fromUserid: string;
+	isGroup: boolean;
+}
+
+export interface ApprovalGateOptions {
+	stateDir: string;
+	isAllowed: (meta: ApprovalMessage) => boolean;
+	/** 执行已批准的命令并返回格式化回执（运行方注入：超时/截断/退出码语义由运行方定义）。 */
+	execute: (command: string) => Promise<string>;
+	now?: () => number;
+	pendingTtlMs?: number;
+	sessionTtlMs?: number;
+	maxAlways?: number;
+}
+
+interface PendingCommand {
+	command: string;
+	expires: number;
+}
+
+const DEFAULT_PENDING_TTL_MS = 60_000;
+const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
+const DEFAULT_MAX_ALWAYS = 100;
+const MAX_COMMAND_DISPLAY = 400;
+
+function normalizeCommand(command: string): string {
+	return command.trim().replace(/\s+/g, " ").slice(0, 2048);
+}
+
+function approvalCard(command: string): string {
+	const display = command.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
+	return `${ICON.warn} 需要批准才能执行以下命令：\n\n💻 ${display}\n原因：不在白名单（命令审批模式已开启）\n\n`
+		+ `1️⃣ ✅ 仅本次执行：/approve\n`
+		+ `2️⃣ 🔁 本会话放行该命令：/approve session\n`
+		+ `3️⃣ ♾️ 永久放行：/approve always\n`
+		+ `0️⃣ 🚫 取消：/deny\n\n`
+		+ `⏱ 60 秒内未回复将自动取消。`;
+}
+
+/**
+ * Hermes 式三级命令审批（管理员单聊）：
+ * 白名单外命令不执行，转为本轮审批卡；下一轮 /approve（一次）/ session（会话内同命令免批）/
+ * always（持久化 approvals.json）后才运行，/deny 或超时（默认 60s，fail-closed）取消。
+ * 敏感目标与硬拒清单在 bash 分类层先行拒绝，永远不可经审批放行。
+ */
+export class ApprovalGate {
+	private readonly options: ApprovalGateOptions;
+	private readonly pending = new Map<string, PendingCommand>();
+	private readonly sessionOk = new Map<string, Map<string, number>>();
+	private readonly active = new Set<Promise<string>>();
+	private always: string[] | undefined;
+
+	constructor(options: ApprovalGateOptions) { this.options = options; }
+
+	private now(): number { return this.options.now?.() ?? Date.now(); }
+
+	private alwaysPath(): string { return path.join(this.options.stateDir, "approvals.json"); }
+
+	private loadAlways(): string[] {
+		if (this.always) return this.always;
+		let commands: string[] = [];
+		try {
+			const doc = readConfigObjectSafe(this.alwaysPath()) as { commands?: unknown };
+			if (Array.isArray(doc.commands)) {
+				commands = doc.commands.filter((item): item is string => typeof item === "string")
+					.slice(0, this.options.maxAlways ?? DEFAULT_MAX_ALWAYS);
+			}
+		} catch { /* 缺失或损坏按空处理 */ }
+		this.always = commands;
+		return commands;
+	}
+
+	private saveAlways(): void {
+		writeJsonAtomic(this.alwaysPath(), { commands: this.always ?? [] });
+	}
+
+	private track(work: Promise<string>): Promise<string> {
+		this.active.add(work);
+		void work.then(() => this.active.delete(work), () => this.active.delete(work));
+		return work;
+	}
+
+	/**
+	 * bash 白名单未命中时调用：返回审批卡文本（本轮不执行），或 null 表示
+	 * 该命令已在会话/永久作用域放行、可直接执行。
+	 */
+	async request(meta: ApprovalMessage, command: string): Promise<string | null> {
+		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
+		const normalized = normalizeCommand(command);
+		if (!normalized) return null;
+		if (this.loadAlways().includes(normalized)) return null;
+		const sessionExpiry = this.sessionOk.get(meta.chatKey)?.get(normalized);
+		if (sessionExpiry !== undefined && sessionExpiry > this.now()) return null;
+		await this.sweep();
+		if (this.pending.has(meta.chatKey)) {
+			return `${ICON.queue} 已有待批准的命令，请先回复 /approve、/deny，或等待超时。`;
+		}
+		this.pending.set(meta.chatKey, { command: normalized, expires: this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) });
+		return approvalCard(normalized);
+	}
+
+	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。 */
+	async handleText(meta: ApprovalMessage, text: string): Promise<string | null> {
+		const input = text.trim();
+		if (!input.startsWith("/")) return null;
+		if (!this.options.isAllowed(meta)) return null;
+		const match = /^\/approve(?<scope> session| always)?$|^\/deny$|^\/approvals(?:\s+(?<sub>list|clear))?$/i.exec(input);
+		if (!match) return null;
+		if (input.toLowerCase().startsWith("/approvals")) return this.handleApprovalsList((match.groups?.sub ?? "list").toLowerCase());
+		const pending = this.pending.get(meta.chatKey);
+		if (input.toLowerCase() === "/deny") {
+			if (!pending) return `${ICON.info} 当前没有待批准的命令。`;
+			this.pending.delete(meta.chatKey);
+			return `${ICON.ok} 已取消该命令，未执行。`;
+		}
+		if (!pending) return `${ICON.info} 当前没有待批准的命令。`;
+		if (this.now() >= pending.expires) {
+			this.pending.delete(meta.chatKey);
+			return `${ICON.warn} 批准已超时（60 秒），命令未执行。请重新发起命令后再批准。`;
+		}
+		this.pending.delete(meta.chatKey);
+		const scope = (match.groups?.scope ?? "").trim().toLowerCase();
+		if (scope === "session") {
+			const map = this.sessionOk.get(meta.chatKey) ?? new Map<string, number>();
+			map.set(pending.command, this.now() + (this.options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS));
+			this.sessionOk.set(meta.chatKey, map);
+		} else if (scope === "always") {
+			const list = this.loadAlways();
+			if (!list.includes(pending.command)) {
+				list.push(pending.command);
+				while (list.length > (this.options.maxAlways ?? DEFAULT_MAX_ALWAYS)) list.shift();
+				this.saveAlways();
+			}
+		}
+		return this.track(this.run(pending.command));
+	}
+
+	private handleApprovalsList(sub: string): string {
+		if (sub === "clear") {
+			const count = this.loadAlways().length;
+			this.always = [];
+			this.saveAlways();
+			return `${ICON.ok} 已清空永久放行列表（原 ${count} 条）。`;
+		}
+		const list = this.loadAlways();
+		if (!list.length) return `${ICON.info} 永久放行列表为空。`;
+		return `${ICON.note} 永久放行 ${list.length} 条：\n${list.map((command) => `- ${command}`).join("\n")}`;
+	}
+
+	private async run(command: string): Promise<string> {
+		try {
+			return await this.options.execute(command);
+		} catch (error) {
+			return `${ICON.error} 命令执行失败：${(error as Error).message.slice(0, 240)}`;
+		}
+	}
+
+	async sweep(): Promise<void> {
+		for (const [chatKey, pending] of this.pending) {
+			if (pending.expires <= this.now()) this.pending.delete(chatKey);
+		}
+		for (const [chatKey, map] of this.sessionOk) {
+			for (const [command, expires] of map) {
+				if (expires <= this.now()) map.delete(command);
+			}
+			if (!map.size) this.sessionOk.delete(chatKey);
+		}
+	}
+
+	async close(): Promise<void> {
+		await Promise.allSettled(this.active);
+		this.pending.clear();
+	}
+}

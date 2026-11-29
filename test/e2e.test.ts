@@ -9,14 +9,15 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { buildChatToolset, createChatResource } from "../src/assembly.ts";
+import { buildChatToolset, createChatResource, trustFor } from "../src/assembly.ts";
+import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/bundled-skills.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
-import { createBashTool } from "../src/tools/bash.ts";
-import { createMemoryScope } from "../src/memory.ts";
-import { ChatRouter } from "../src/router.ts";
+import { createBashTool } from "../tools/bash.ts";
+import { createMemoryScope } from "../src/chat/memory.ts";
+import { ChatRouter } from "../src/chat/router.ts";
 import { fakeConfig } from "./helpers.ts";
-import { hasCodingSandbox } from "../src/tools/coding-sandbox.ts";
+import { hasCodingSandbox } from "../tools/coding-sandbox.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -268,4 +269,43 @@ test("e2e: 命令注册表在真实装配上直答 /models（真实会话、不�
 	assert.match(list, /已配置模型/, `/models 应由注册表直答: ${list}`);
 	assert.match(list, new RegExp(`${runtime.model.provider}/${runtime.model.id}`));
 	assert.match(await router.handle("bot:u:e2e", "/model no-such/xx", { isGroup: false, fromUserid: "e2e" }), /不在 minipibot 配置列表/);
+});
+
+test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-approval-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const executed: string[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => { executed.push(command); return `ran:${command}`; },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+		const prompt = await execute("id", { command: "ls -la" });
+		assert.match(prompt.content[0].text, /\/approve/);
+		assert.deepEqual(executed, []);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /ran:ls -la/);
+		assert.deepEqual(executed, ["ls -la"]);
+		// 一次性作用域：同命令再次执行需重新批准
+		assert.match((await execute("id", { command: "ls -la" })).content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["ls -la"]);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session")) ?? "", /ran:ls -la/);
+		assert.deepEqual(executed, ["ls -la", "ls -la"]);
+		// 会话作用域：同命令免批，由 bash 工具直行（不经 Gate 执行器）
+		const third = await execute("id", { command: "ls -la" });
+		assert.doesNotMatch(third.content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["ls -la", "ls -la"]);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });

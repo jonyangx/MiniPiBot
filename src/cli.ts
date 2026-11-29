@@ -5,15 +5,15 @@ import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { buildChatToolset, configuredModelList, createChatResource } from "./assembly.ts";
 import { createBotRuntime } from "./agent/session.ts";
-import { loadConfig, type AppConfig } from "./config.ts";
-import { doctorExitCode, runDoctor, type DoctorCheck } from "./doctor.ts";
-import { log, type LogLevel } from "./logger.ts";
-import { systemCommandReply, sourceUpdateDeps, type OpsDeps } from "./ops.ts";
-import type { ProgressSink } from "./progress.ts";
-import type { ChatMeta } from "./router.ts";
-import { ChatRouter } from "./router.ts";
+import { loadConfig, type AppConfig } from "./config/config.ts";
+import { doctorExitCode, runDoctor, type DoctorCheck } from "./ops/doctor.ts";
+import { log, type LogLevel } from "./infra/logger.ts";
+import { systemCommandReply, sourceUpdateDeps, type OpsDeps } from "./ops/ops.ts";
+import type { ProgressSink } from "./chat/progress.ts";
+import type { ChatMeta } from "./chat/router.ts";
+import { ChatRouter } from "./chat/router.ts";
 import { serveFatal, serveMain } from "./serve.ts";
-import { ICON } from "./ui.ts";
+import { ICON } from "./chat/ui.ts";
 import {
 	daemonStart,
 	daemonStatus,
@@ -21,9 +21,9 @@ import {
 	restartService,
 	resolveBackend,
 	runSystemctl,
-} from "./service.ts";
-import { runPiCommand } from "./pi-runtime.ts";
-import { runSetupCommand } from "./setup-cli.ts";
+} from "./ops/service.ts";
+import { runPiCommand } from "./ops/pi-runtime.ts";
+import { runSetupCommand } from "./config/setup-cli.ts";
 
 const COMMANDS = ["start", "run", "stop", "restart", "status", "chat", "setup", "doctor", "pi", "help"] as const;
 type Command = (typeof COMMANDS)[number];

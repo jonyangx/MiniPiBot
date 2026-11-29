@@ -1,7 +1,7 @@
 import AiBot, { generateReqId as sdkGenerateReqId } from "@wecom/aibot-node-sdk";
-import type { AttachmentMessage, WeComAttachment } from "../attachments.ts";
-import { log } from "../logger.ts";
-import { ICON } from "../ui.ts";
+import type { AttachmentMessage, WeComAttachment } from "./attachments.ts";
+import { log } from "../infra/logger.ts";
+import { ICON } from "../chat/ui.ts";
 
 /**
  * 企业微信智能机器人通道 —— 复用腾讯官方 SDK @wecom/aibot-node-sdk
@@ -39,8 +39,8 @@ export interface IncomingTextMessage {
 
 /** SDK WSClient 的最小结构（测试可注入 fake） */
 export interface TransportLike {
-	on(event: string, handler: (...args: unknown[]) => void): unknown;
-	connect(): unknown;
+	on(event: string, handler: (...args: unknown[]) => void): void;
+	connect(): void;
 	disconnect(): void;
 	replyStream(
 		frame: unknown,
@@ -89,6 +89,7 @@ export class WeComBotClient {
 					error: (...args: unknown[]) => log.error("[wecom-sdk]", ...args),
 				},
 			});
+			// SAFETY: WSClient 与 TransportLike 的方法面一致（on/connect/disconnect/回复与推送），仅收窄类型供测试注入 fake。
 			this.transport = wsClient as unknown as TransportLike;
 		}
 	}

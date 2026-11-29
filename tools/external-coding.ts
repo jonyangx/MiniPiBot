@@ -1,0 +1,47 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AppConfig } from "../src/config/config.ts";
+import { log } from "../src/infra/logger.ts";
+import { resolveEngineExecutable, runInCodingSandbox } from "./coding-sandbox.ts";
+
+export type ExternalCodingEngine = "claude" | "agy";
+
+function engineArgs(engine: ExternalCodingEngine, config: AppConfig): string[] {
+	if (engine === "agy") return ["--print", "--input-format", "text", "--output-format", "json", "--mode", "accept-edits", "--disable-slash-commands"];
+	return ["-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--max-turns", "30",
+		...(config.claudeAllowedTools.length ? ["--allowedTools", ...config.claudeAllowedTools] : [])];
+}
+
+export async function runExternalCoding(config: AppConfig, root: string, engine: ExternalCodingEngine, input: string): Promise<string> {
+	const configured = config.codingCli?.[engine];
+	if (!configured) throw new Error(`尚未配置 ${engine} CLI。请设置 MINIPIBOT_CODING_${engine.toUpperCase()}_BIN。`);
+	const executable = resolveEngineExecutable(configured);
+	const state = fs.realpathSync(config.stateDir);
+	const homes = path.join(state, "coding-homes");
+	fs.mkdirSync(homes, { recursive: true, mode: 0o700 });
+	if (fs.realpathSync(homes) !== homes) throw new Error("编码 CLI 的主目录不允许使用符号链接。");
+	const home = path.join(homes, engine);
+	fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+	if (fs.realpathSync(home) !== home) throw new Error("编码 CLI 的主目录不允许使用符号链接。");
+
+	log.info("[coding] starting explicit external CLI", { engine });
+	const result = await runInCodingSandbox("", {
+		root, timeoutMs: config.codingTimeoutMs,
+		external: { executable, args: engineArgs(engine, config), home, input },
+	});
+	if (result.code !== 0) {
+		log.warn("[coding] external CLI failed", { engine, code: result.code });
+		throw new Error(`${engine} CLI 执行失败（退出码 ${result.code ?? "未知"}）。请检查隔离环境及该 CLI 的登录状态。`);
+	}
+	let reply: unknown;
+	try { reply = JSON.parse(result.stdout); }
+	catch { throw new Error(`${engine} CLI 没有返回有效的 JSON 响应。`); }
+	if (reply && typeof reply === "object") {
+		if ("is_error" in reply && reply.is_error === true) throw new Error(`${engine} CLI 报告任务失败。`);
+		for (const field of ["result", "response", "message", "text"] as const) {
+			const text = (reply as Record<string, unknown>)[field];
+			if (typeof text === "string" && text.trim()) return text.slice(0, 20_000);
+		}
+	}
+	throw new Error(`${engine} CLI 没有返回可识别的任务结果。`);
+}

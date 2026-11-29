@@ -1,21 +1,26 @@
+import { exec } from "node:child_process";
 import path from "node:path";
+import { promisify } from "node:util";
 import { decryptFile } from "@wecom/aibot-node-sdk";
-import { AttachmentInbox, MAX_ATTACHMENT_BYTES } from "./attachments.ts";
+import { AttachmentInbox, MAX_ATTACHMENT_BYTES } from "./channel/attachments.ts";
+import { ApprovalGate } from "./chat/approval.ts";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "./assembly.ts";
 import { createBotRuntime, createBotSession, runTurn } from "./agent/session.ts";
 import { WeComBotClient } from "./channel/wecom.ts";
-import { loadConfig, type AppConfig } from "./config.ts";
-import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
-import { log, type LogLevel } from "./logger.ts";
-import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
-import { sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
-import { withRuntimeLock } from "./pi-runtime.ts";
-import { ChatRouter } from "./router.ts";
-import { loadJobs, Scheduler } from "./scheduler.ts";
-import { pruneOldRuntimes } from "./sdk.ts";
-import { ICON } from "./ui.ts";
-import { documentMarkdown } from "./tools/doc-read.ts";
-import { createFallbackDnsResolver, downloadPublicAttachment } from "./tools/fetch-url.ts";
+import { loadConfig, type AppConfig } from "./config/config.ts";
+import { beginRun, markCleanShutdown, markUncleanShutdown } from "./ops/recovery.ts";
+import { log, type LogLevel } from "./infra/logger.ts";
+import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./ops/hooks.ts";
+import { sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops/ops.ts";
+import { withRuntimeLock } from "./ops/pi-runtime.ts";
+import { ChatRouter } from "./chat/router.ts";
+import { loadJobs, Scheduler } from "./ops/scheduler.ts";
+import { pruneOldRuntimes } from "./infra/sdk.ts";
+import { ICON } from "./chat/ui.ts";
+import { documentMarkdown } from "../tools/doc-read.ts";
+import { createFallbackDnsResolver, downloadPublicAttachment } from "../tools/fetch-url.ts";
+
+const execP = promisify(exec);
 
 function attachmentFilename(disposition: string | null): string | undefined {
 	const header = disposition ?? "";
@@ -74,6 +79,29 @@ export async function serveMain(): Promise<void> {
 			} finally { await session.dispose(); }
 		},
 	}) : undefined;
+	// 命令审批（Hermes 式三级）：管理员单聊白名单外命令转审批卡，跨轮 /approve 执行。
+	const approvalGate = client && config.approvalMode === "admin"
+		? new ApprovalGate({
+			stateDir: config.stateDir,
+			isAllowed: (meta) => trustFor(meta, config) === "admin",
+			execute: async (command) => {
+				try {
+					const { stdout, stderr } = await execP(command, {
+						timeout: config.turnTimeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+						cwd: config.stateDir, windowsHide: true,
+					});
+					const output = `${stdout}${stderr}`.trimEnd();
+					return `${ICON.ok} 已执行：${command}\n\n${output ? output.slice(0, 20_000) : "（无输出）"}`;
+				} catch (error) {
+					const err = error as { stdout?: string; stderr?: string; code?: string | number; killed?: boolean; message?: string };
+					if (err.killed) return `${ICON.error} 命令执行超时已终止。`;
+					const output = `${err.stdout ?? ""}${err.stderr ?? ""}`.trimEnd();
+					const reason = err.code !== undefined && err.code !== "" ? `退出码 ${err.code}` : (err.message ?? "未知错误").slice(0, 200);
+					return `${ICON.error} 命令执行失败（${reason}）：\n\n${output ? output.slice(0, 20_000) : "（无输出）"}`;
+				}
+			},
+		})
+		: undefined;
 	// Hooks：运营者配置的外部动作（命令 / webhook），每次触发重新读配置——改完即生效。
 	const hookFile = hooksPath(config.stateDir);
 	const emitHook = (payload: HookPayload): void => {
@@ -94,6 +122,7 @@ export async function serveMain(): Promise<void> {
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
 		timeoutMs: config.turnTimeoutMs,
+		codingTimeoutMs: config.codingTimeoutMs,
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
@@ -109,6 +138,7 @@ export async function serveMain(): Promise<void> {
 			// （claude_code/a2a 是白名单外执行面，只给管理员）；群聊=无。
 			trust: trustFor(meta, config),
 			toolset,
+			approvalGate,
 		}),
 	});
 	const jobsInFlight = new Set<Promise<void>>();
@@ -132,8 +162,15 @@ export async function serveMain(): Promise<void> {
 	client?.start(async (m) => {
 		const started = Date.now();
 		try {
+			const approvalReply = await approvalGate?.handleText(m, m.text);
+			if (approvalReply != null) return approvalReply;
 			const attachmentReply = await inbox?.handleText(m, m.text);
 			if (attachmentReply != null) return attachmentReply;
+			if (m.text.trim().toLowerCase() === "/stop") {
+				return router.stop(m.chatKey)
+					? `${ICON.stop} 已发送停止指令，正在结束当前处理。`
+					: `${ICON.info} 当前没有正在处理的任务。`;
+			}
 			// Hooks：消息到达即广播（运营者可据此做审计 / 转发）。
 			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由；
@@ -155,7 +192,7 @@ export async function serveMain(): Promise<void> {
 		} finally { log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss }); }
 	}, inbox ? (meta, file) => inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
-	const sweeper = setInterval(() => { router.sweep(); void inbox?.sweep(); }, 60_000);
+	const sweeper = setInterval(() => { router.sweep(); void inbox?.sweep(); void approvalGate?.sweep(); }, 60_000);
 	let stopping = false;
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
@@ -167,6 +204,7 @@ export async function serveMain(): Promise<void> {
 		void Promise.all([
 			router.disposeAll(),
 			inbox?.close(),
+			approvalGate?.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
 		]).then(() => {

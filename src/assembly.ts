@@ -1,17 +1,18 @@
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "./agent/session.ts";
-import type { AppConfig } from "./config.ts";
-import { createMemoryScope } from "./memory.ts";
-import type { ChatMeta, ChatResource } from "./router.ts";
-import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "./setup.ts";
-import { createA2ATool } from "./tools/agent-calls.ts";
-import { createBashTool } from "./tools/bash.ts";
-import { createPiCodingTools } from "./tools/pi-coding.ts";
-import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "./tools/fetch-url.ts";
-import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "./tools/doc-read.ts";
-import { runExternalCoding } from "./tools/external-coding.ts";
-import { CodingWorkspace } from "./workspaces.ts";
-import { loadSdk } from "./sdk.ts";
+import type { AppConfig } from "./config/config.ts";
+import type { ApprovalGate } from "./chat/approval.ts";
+import { createMemoryScope } from "./chat/memory.ts";
+import type { ChatMeta, ChatResource } from "./chat/router.ts";
+import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "./config/setup.ts";
+import { createA2ATool } from "../tools/agent-calls.ts";
+import { createBashTool } from "../tools/bash.ts";
+import { createPiCodingTools } from "../tools/pi-coding.ts";
+import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../tools/fetch-url.ts";
+import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../tools/doc-read.ts";
+import { runExternalCoding } from "../tools/external-coding.ts";
+import { CodingWorkspace } from "./infra/workspaces.ts";
+import { loadSdk } from "./infra/sdk.ts";
 
 /**
  * 共享装配（src/index.ts 服务形态与 src/cli.ts 终端形态的唯一来源）。
@@ -114,7 +115,7 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -125,6 +126,23 @@ export async function createChatResource(
 		// 否则每次失败的 create 泄漏一份 MemoryStore + extraction runner（评审 delta 复核）。
 		const sessionManager = await openChatSessionManager(config, opts.key, opts.fresh);
 		const tools = chatToolsFor(opts.meta, opts.toolset, opts.trust);
+		// 审批模式：管理员单聊将共享 bash 工具替换为带审批钩子的按会话实例（bash 无共享可变状态，安全）。
+		const approvalGate = opts.approvalGate;
+		if (privileged && approvalGate && config.approvalMode === "admin") {
+			const shared = opts.toolset.bashTool;
+			const index = tools.indexOf(shared);
+			if (index >= 0) tools[index] = createBashTool({
+				allowlist: config.bashAllowlist,
+				cwd: config.stateDir,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				needsApprovalVerdict: true,
+				onNeedsApproval: (command) => approvalGate.request(
+					{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup },
+					command,
+				),
+			});
+		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
 		if (workspace) tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config.turnTimeoutMs));

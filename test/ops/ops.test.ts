@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { parseSystemCommand, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
+
+/** 计数型依赖构造：restart 调用计数 + 临时目录清理。 */
+function makeDeps(overrides: Partial<OpsDeps> = {}): { deps: OpsDeps; state: { restarts: number }; cleanup: () => void } {
+	const state = { restarts: 0 };
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ops-"));
+	const deps: OpsDeps = {
+		repoDir: dir,
+		updateRef: "main",
+		restart: () => {
+			state.restarts++;
+		},
+		...overrides,
+	};
+	return { deps, state, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/** git/npm 命令 fake：按子命令分发，记录全部调用。 */
+function fakeRun(opts: {
+	gitStatus?: string;
+	head?: string;
+	remote?: string;
+	npmError?: Error;
+	calls?: Array<{ cmd: string; args: string[] }>;
+}) {
+	return async (cmd: string, args: string[], _timeoutMs: number): Promise<{ stdout: string; stderr: string }> => {
+		opts.calls?.push({ cmd, args });
+		if (cmd === "git") {
+			if (args.includes("status")) return { stdout: opts.gitStatus ?? "", stderr: "" };
+			if (args.includes("rev-parse")) {
+				const target = args[args.length - 1];
+				if (target === "HEAD") return { stdout: `${opts.head ?? "aaa"}\n`, stderr: "" };
+				return { stdout: `${opts.remote ?? "aaa"}\n`, stderr: "" };
+			}
+			return { stdout: "", stderr: "" }; // fetch / reset
+		}
+		if (cmd === "npm") {
+			if (opts.npmError) throw opts.npmError;
+			return { stdout: "added 1 package\n", stderr: "" };
+		}
+		throw new Error(`unexpected cmd: ${cmd}`);
+	};
+}
+
+test("parseSystemCommand: 全等匹配（trim + 小写），带参数/普通文本返回 null", () => {
+	assert.equal(parseSystemCommand("/update"), "update");
+	assert.equal(parseSystemCommand("  /restart "), "restart");
+	assert.equal(parseSystemCommand("/Restart"), "restart");
+	assert.equal(parseSystemCommand("/restart now"), null);
+	assert.equal(parseSystemCommand("hello"), null);
+	assert.equal(parseSystemCommand("/models"), null);
+	assert.equal(parseSystemCommand(""), null);
+});
+
+test("systemCommandReply 门禁：群聊穿透、非管理员拒绝、管理员放行", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		// 群聊：穿透（null）
+		assert.equal(await systemCommandReply("/restart", { userid: "admin1", isGroup: true }, ["admin1"], deps), null);
+		// 非命令文本：穿透
+		assert.equal(await systemCommandReply("帮我看看天气", { userid: "admin1", isGroup: false }, ["admin1"], deps), null);
+		// 单聊非管理员：固定权限文案，不触发 restart
+		const denied = await systemCommandReply("/restart", { userid: "guest", isGroup: false }, ["admin1"], deps);
+		assert.match(denied ?? "", /仅管理员/);
+		assert.equal(state.restarts, 0);
+		// 管理员：ack + restart 触发一次
+		const ack = await systemCommandReply("/restart", { userid: "admin1", isGroup: false }, ["admin1"], deps);
+		assert.match(ack ?? "", /重启/);
+		assert.equal(state.restarts, 1);
+	} finally {
+		cleanup();
+	}
+});
+
+test("runRestart: 返回 ack 并触发注入的 restart", () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const reply = runRestart(deps);
+		assert.match(reply, /重启/);
+		assert.equal(state.restarts, 1);
+	} finally {
+		cleanup();
+	}
+});
+
+test("runUpdate: 非 git 仓库直接拒绝", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const reply = await runUpdate(deps); // mkdtemp 目录没有 .git
+		assert.match(reply, /不是 git 仓库/);
+		assert.equal(state.restarts, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test("runUpdate: 脏工作树拒绝且不重启", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		const reply = await runUpdate({ ...deps, run: fakeRun({ gitStatus: " M src/x.ts\n?? tmp.txt", calls }) });
+		assert.match(reply, /未提交改动/);
+		assert.match(reply, /src\/x\.ts/);
+		assert.equal(state.restarts, 0);
+		// 只跑了 status，未到 fetch/reset/npm
+		assert.equal(calls.filter((c) => c.cmd === "npm").length, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test("runUpdate: 已是最新则不重启", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		const reply = await runUpdate({ ...deps, run: fakeRun({ head: "aaa1234", remote: "aaa1234", calls }) });
+		assert.match(reply, /已是最新/);
+		assert.match(reply, /aaa1234/);
+		assert.equal(state.restarts, 0);
+		// 不应跑 npm ci / reset
+		assert.equal(calls.some((c) => c.cmd === "npm"), false);
+		assert.equal(calls.some((c) => c.args.includes("reset")), false);
+	} finally {
+		cleanup();
+	}
+});
+
+test("runUpdate: 即使应用已是最新也刷新私有 runtime，并在刷新后重启", async (t) => {
+	const calls: string[] = [];
+	const { deps, cleanup } = makeDeps({
+		run: fakeRun({ head: "aaa", remote: "aaa" }),
+		refreshRuntime: async () => { calls.push("runtime"); return "Pi 1.6.1"; },
+		restart: () => { calls.push("restart"); },
+	});
+	t.after(cleanup);
+	const { mkdirSync } = await import("node:fs");
+	mkdirSync(path.join(deps.repoDir, ".git"));
+	assert.match(await runUpdate(deps), /Pi 1\.6\.1/);
+	assert.deepEqual(calls, ["runtime", "restart"]);
+});
+
+test("runUpdate: 完整流程 fetch → reset → npm ci → 重启", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		const reply = await runUpdate({ ...deps, run: fakeRun({ head: "aaa", remote: "bbb5678", calls }) });
+		assert.match(reply, /更新完成/);
+		assert.match(reply, /bbb5678|bbb/);
+		assert.match(reply, /重启/);
+		assert.equal(state.restarts, 1);
+		// 固定 argv：fetch、reset --hard origin/main、npm ci --omit=dev --prefix
+		assert.ok(calls.some((c) => c.cmd === "git" && c.args.includes("fetch") && c.args.includes("origin")));
+		assert.ok(calls.some((c) => c.cmd === "git" && c.args.includes("reset") && c.args.includes("origin/main")));
+		const npm = calls.find((c) => c.cmd === "npm");
+		assert.ok(npm, "应有 npm ci 步骤");
+		assert.ok(npm.args.includes("ci") && npm.args.includes("--omit=dev"));
+	} finally {
+		cleanup();
+	}
+});
+
+test("runUpdate: npm ci 失败则报错不重启", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		const reply = await runUpdate({
+			...deps,
+			run: fakeRun({ head: "aaa", remote: "bbb", npmError: new Error("npm ci boom") }),
+		});
+		assert.match(reply, /失败/);
+		assert.match(reply, /未重启/);
+		assert.equal(state.restarts, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test("runUpdate 互斥：进行中再次 /update 直接拒绝（评审 #4）", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		// gate run 挂起：模拟 npm ci 进行中
+		let release!: () => void;
+		const blocked = new Promise<{ stdout: string; stderr: string }>((resolve) => { release = () => resolve({ stdout: "", stderr: "" }); });
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		const run = async (cmd: string, args: string[], _t: number): Promise<{ stdout: string; stderr: string }> => {
+			calls.push({ cmd, args });
+			if (cmd === "npm") return blocked;
+			if (cmd === "git") {
+				if (args.includes("status")) return { stdout: "", stderr: "" };
+				if (args.includes("rev-parse")) return { stdout: args.includes("HEAD") ? "aaa\n" : "bbb\n", stderr: "" };
+				return { stdout: "", stderr: "" };
+			}
+			return { stdout: "", stderr: "" };
+		};
+		const first = runUpdate({ ...deps, run });
+		await new Promise((r) => setTimeout(r, 10));
+		const second = await runUpdate({ ...deps, run });
+		assert.match(second, /已在进行中/);
+		assert.equal(state.restarts, 0);
+		release();
+		const firstReply = await first;
+		assert.match(firstReply, /更新完成/);
+		assert.equal(state.restarts, 1);
+		// 完成后互斥释放，可再次执行
+		const third = await runUpdate({ ...deps, run: fakeRun({ head: "aaa", remote: "aaa", calls }) });
+		assert.match(third, /已是最新/);
+	} finally {
+		cleanup();
+	}
+});

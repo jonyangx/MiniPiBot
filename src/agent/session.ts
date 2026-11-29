@@ -6,12 +6,12 @@ import type {
 	SessionManager,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { sanitizeId, type AppConfig } from "../config.ts";
-import type { MemoryScope } from "../memory.ts";
-import { log } from "../logger.ts";
-import { loadSdk, managedExtensionPaths } from "../sdk.ts";
-import { TurnProgress, type ProgressSink } from "../progress.ts";
-import { ICON } from "../ui.ts";
+import { sanitizeId, type AppConfig } from "../config/config.ts";
+import type { MemoryScope } from "../chat/memory.ts";
+import { log } from "../infra/logger.ts";
+import { loadSdk, managedExtensionPaths } from "../infra/sdk.ts";
+import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
+import { ICON } from "../chat/ui.ts";
 
 /**
  * pi SDK 经 loadSdk() 动态加载（<stateDir>/runtime，见 src/sdk.ts）。
@@ -219,6 +219,8 @@ export interface TurnResult {
 	/** 本轮最终 assistant 文本（message_end 权威值；空 = 无有效输出） */
 	text: string;
 	timedOut: boolean;
+	/** 被外部信号（/stop）中止 */
+	stopped?: boolean;
 }
 
 /** 首条进度提示的延迟（秒回轮次不提示，慢轮次才播报）。 */
@@ -238,9 +240,10 @@ export type TurnSession = Pick<AgentSession,
 export async function runTurn(
 	session: TurnSession,
 	text: string,
-	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink } = {},
+	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink; signal?: AbortSignal } = {},
 ): Promise<TurnResult> {
 	let last = "";
+	let stopped = false;
 	// 进度播报：等待期告诉用户在做什么（工具调用 / 思考 / 组织回答）。
 	// 首条提示延迟 1.2s：秒回轮次不提示，慢轮次才播报。
 	const progress = new TurnProgress(opts.onProgress, { delayMs: PROGRESS_FIRST_DELAY_MS });
@@ -257,6 +260,11 @@ export async function runTurn(
 	});
 	progress.hint(`${ICON.thinking} 思考中…`);
 	let timedOut = false;
+	const onAbort = (): void => {
+		stopped = true;
+		void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
+	};
+	opts.signal?.addEventListener("abort", onAbort, { once: true });
 	const timer =
 		opts.timeoutMs && opts.timeoutMs > 0
 			? setTimeout(() => {
@@ -271,11 +279,12 @@ export async function runTurn(
 			await session.waitForIdle(); // 包括 SDK 自动重试/队列，agent_settled 才算本轮完成
 		} finally {
 			if (timer) clearTimeout(timer);
+			opts.signal?.removeEventListener("abort", onAbort);
 			progress.dispose(); // 丢弃未发出的延迟提示
 			unsubscribe();
 		}
 	}
-	return { text: last, timedOut };
+	return stopped ? { text: last, timedOut, stopped: true } : { text: last, timedOut };
 }
 
 /** 供 memory extraction 注入，避免子代理摸到用户全局凭据。 */
