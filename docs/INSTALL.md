@@ -1,249 +1,155 @@
-# MiniPiBot 安装指南
+# MiniPiBot 安装与使用
 
-本文档覆盖 MiniPiBot 的全部安装环节：pi agent（CLI）安装、pi extensions 安装、编译（源码 / 独立二进制）、macOS 开发机与树莓派（Pi 4）部署、编译后启动。
+## 选择部署方式
 
-## 部署方式选择
+| 方式 | 适用场景 | 如何管理服务 |
+| --- | --- | --- |
+| 二进制和运维脚本 | macOS 或 Linux 用户目录，可脱离源码运行 | `start.sh`、`stop.sh`、`restart.sh` |
+| 树莓派 systemd | 开机自启和退出后自动拉起 | `systemctl` |
+| 源码运行 | 开发和调试 | `npm start` 或 `bin/minipibot.js` |
 
-| 方式 | 目标机要求 | 适合场景 |
-|---|---|---|
-| **A. 源码 + Node** | Node >= 22.19（推荐 24 LTS）+ npm | 开发机、Pi 上已有 Node、想跟随 git 更新流 |
-| **B. 二进制启动器** | Node >= 22.19 + npm；Bun 仅用于构建及设备端重新编译 | 单文件分发 MiniPiBot 应用，保留独立的 Pi 运行时 |
+运行机器需要 Node.js 22.19+ 和 npm，推荐 Node.js 24 LTS。构建机另外需要 Bun。MiniPiBot 将 Pi SDK 和扩展安装到自己的状态目录。
 
-两种方式共用同一套配置（`~/.minipibot/`）与 systemd unit，只差 `ExecStart`（见 `deploy/minipibot.service` 内两种写法）。
+## 安装到 `~/.minipibot/bin`
 
-## 一、安装私有 Pi 运行时
-
-```bash
-minipibot pi install
-minipibot pi list
-```
-
-一键安装 SDK 和 `pi-memory`。应用启动时从 `<stateDir>/runtime/current` 所指向的版本加载两者，模型和凭据仍在 MiniPiBot 的状态目录。默认状态目录为 `~/.minipibot`，当前 SDK 兼容版本见 `deploy/pi-runtime.json`。通过 systemd 运行时，请以服务用户执行安装。
-
-## 二、安装和更新扩展
+在构建机的仓库根目录执行。macOS 构建脚本会自动进行 ad-hoc 签名。
 
 ```bash
-minipibot pi install 'npm:<包名>@<版本或标签>'
-minipibot pi update --extensions
+npm ci
+npm run build:bin
+install -d -m 755 "$HOME/.minipibot/bin"
+install -m 755 dist/minipibot scripts/start.sh scripts/stop.sh scripts/restart.sh "$HOME/.minipibot/bin/"
 ```
 
-可指定多个 npm 包。预装的 `pi-memory` 由 MiniPiBot 按会话管理。其他 npm 扩展与手工放在 `<stateDir>/extensions/` 的扩展供管理员单聊和终端对话加载。锁定版本的 npm 包按原版本安装，使用标签或范围的包在更新时重新解析。重启服务后使用新版本。
+跨机器部署时，复制目标平台对应的 `dist/minipibot` 和三个脚本到目标用户的 `~/.minipibot/bin/`。从 macOS 为 64 位树莓派构建时，使用 `npm run build:bin -- --target=bun-linux-arm64`。
 
-服务通过 `start`、`restart` 或 `run` 成功加载当前运行时后，会清理闲置的旧版本。仍被运行中会话占用的版本会保留，进程退出后可在下次服务启动时清理。
-
-需要卸载时先退出聊天并停止服务，再执行 `minipibot pi uninstall`。它移除运行时和扩展，保留会话、记忆、凭据和应用配置。
-
-## 三、编译
+以下命令可从任意工作目录执行。`pi install` 安装当前应用版本兼容的 Pi SDK 和 `pi-memory`，并初始化状态目录与 `.env` 模板。
 
 ```bash
-git clone git@github.com:jonyangx/MiniPiBot.git
-cd MiniPiBot
-npm install          # 应用依赖及类型检查、测试依赖
-npm run build        # tsc --noEmit 类型检查（必须通过）
-npm test             # node --test 全量测试
+"$HOME/.minipibot/bin/minipibot" pi install
+"$HOME/.minipibot/bin/minipibot" pi list
 ```
 
-**独立二进制（方式 B 产物，可选）**：
+## 配置模型和企业微信
+
+MiniPiBot 默认读取 `~/.minipibot/.env`。根据所用模型填写密钥。使用企业微信时，在管理台开通智能机器人并填写 Bot ID 和 Secret。定时任务需要主动推送时，再填写 `WECOM_NOTIFY_CHATID`。
+
+```dotenv
+ANTHROPIC_API_KEY=你的模型密钥
+WECOM_BOT_ID=你的BotID
+WECOM_BOT_SECRET=你的BotSecret
+WECOM_NOTIFY_CHATID=接收定时报告的userid或chatid
+MINIPIBOT_ADMIN_USERIDS=你的企微userid
+```
+
+使用 Ollama、vLLM 或 OpenAI 兼容端点时，可从仓库的 `deploy/models.example.json` 创建 `~/.minipibot/models.json`，也可导入已有的模型文件。`--set` 选择启动默认模型，`--add-model` 将模型加入会话内 `/models` 的生效列表。
 
 ```bash
-brew install bun     # macOS；>= 1.2
-npm run build:bin    # 产物 dist/minipibot，macOS 自动 ad-hoc 签名
-# 树莓派交叉编译（在 macOS 上产出 arm64 二进制）：
-npm run build:bin -- --target=bun-linux-arm64
+"$HOME/.minipibot/bin/minipibot" setup --import-models ./models.json
+"$HOME/.minipibot/bin/minipibot" setup --set '<provider>' '<model-id>'
+"$HOME/.minipibot/bin/minipibot" doctor
 ```
 
-## 四、macOS 开发机
+在命令中将 `<provider>` 和 `<model-id>` 换为实际值。凭据文件权限保持 `600`。修改 `.env`、模型目录、通道配置或定时任务后重启服务。
 
-1. **Node.js**：`brew install node@24`（>= 22.19）。
-2. **编译**：见第三节。
-3. **模型配置**：
+## 后台启动、停止和重启
 
-   ```bash
-   npm link                                    # 可选：全局 minipibot 命令
-   minipibot pi install
-   minipibot setup --import-models ./models.json    # 可选，导入指定文件
-   minipibot setup --add-model magpie zhipu/glm-5.3-flash   # 添加并启用进 /models 生效列表
-   minipibot setup --set magpie zhipu/glm-5.3-flash          # 默认模型（写 state/.env + 生效列表）
-   ```
-
-   会话内 `/models`、`/model` 只显示**生效列表**（`models.enabled.json` ∪ 默认模型）；导入的模型在显式 `--add-model` / `--set` 启用前不进入列表。
-
-4. **可选能力**：pi extensions（第二节）、Claude Code CLI（`curl -fsSL https://claude.ai/install.sh | bash`，claude_code 工具用）。
-
-## 五、树莓派（Pi 4）部署
-
-### 方式 A1：一键脚本（推荐）
+第一次可以先用离线模式启动，确认应用和定时任务调度器能运行。离线模式跳过企业微信连接，定时任务仍需要可用的模型。
 
 ```bash
-bash scripts/install-pi.sh            # 源码方式：Node + git clone + npm ci + systemd enable --now
-# 可选参数：--ref main / --dir /opt/minipibot / --skip-node
+MINIPIBOT_WECOM_ENABLED=0 "$HOME/.minipibot/bin/start.sh"
+tail -f "$HOME/.minipibot/logs/launcher.log"
 ```
 
-脚本完成后按输出提示配置凭据（`~/.minipibot/.env`），再 `sudo systemctl restart minipibot`。
+按 `Ctrl+C` 退出日志查看，后台服务继续运行。填好企微凭据后，运行 `restart.sh` 启用正式配置。上述命令中的离线环境变量仅作用于那次启动。
 
-### 方式 A2：手动源码部署
+| 命令 | 行为 |
+| --- | --- |
+| `~/.minipibot/bin/start.sh` | 用 `nohup` 在后台运行，打印 PID 和日志路径。重复执行会报告已有进程 |
+| `~/.minipibot/bin/stop.sh` | 发出 `SIGTERM` 并等待优雅退出。若超时会保留 PID 以便再次检查 |
+| `~/.minipibot/bin/restart.sh` | 等旧进程停止后启动新进程 |
+| `~/.minipibot/bin/minipibot run` | 前台运行，按 `Ctrl+C` 退出 |
+| `~/.minipibot/bin/minipibot chat` | 仅在终端对话，输入 `/exit` 退出，需要模型凭据 |
 
-1. **Node.js**（apt 源，勿用系统自带）：
+脚本把启动器进程记录在 `<stateDir>/launcher.pid`，将输出追加到 `<stateDir>/logs/launcher.log`。程序自己的 `minipibot.log` 会自动轮转。查看进程是否启动可重复运行 `start.sh`，检查企业微信是否连通请查看日志中的连接和认证记录。
 
-   ```bash
-   curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
-   sudo apt-get install -y nodejs && node --version   # >= 22.19
-   ```
+脚本和内置守护进程各自管理 PID。从脚本启动的实例统一用这三个脚本管理。如果通过 `MINIPIBOT_STATE_DIR` 指定了自定义状态目录，启动、停止和重启都应传入相同的目录。脚本依赖 `nohup` 让进程在退出终端后继续运行。需要开机自启或异常退出后自动拉起时，使用系统服务管理器。
 
-   > nvm 不适合系统服务（systemd 不加载 nvm 环境）；OS 大版本升级后 NodeSource 需重装。
+## 更新和卸载
 
-2. **代码与依赖**：
-
-   ```bash
-   sudo mkdir -p /opt/minipibot && sudo chown $USER /opt/minipibot
-   git clone git@github.com:jonyangx/MiniPiBot.git /opt/minipibot
-   cd /opt/minipibot && npm ci --omit=dev
-   sudo -u minipibot -H node --experimental-strip-types src/cli.ts pi install
-   ```
-
-3. **systemd**：见下方「systemd 服务」。
-
-### 方式 B：二进制启动器部署
-
-在 macOS 开发机（或任意 bun 机器）：
+### 更新私有 Pi 和扩展
 
 ```bash
-npm run build:bin -- --target=bun-linux-arm64
-scp dist/minipibot pi@<pi-host>:/tmp/
+"$HOME/.minipibot/bin/minipibot" pi update --extensions
+"$HOME/.minipibot/bin/restart.sh"
+"$HOME/.minipibot/bin/minipibot" pi list
 ```
 
-在 Pi 上：
+SDK 和 `pi-memory` 的目标版本由当前应用的兼容清单指定（仓库中的 `deploy/pi-runtime.json`）。如需安装其他扩展，可以运行 `minipibot pi install 'npm:包名@版本'`。固定版本会按原版本安装，标签或范围会在更新时重新解析。运营者也可把本地扩展放在 `<stateDir>/extensions/`。这些附加扩展用于管理员单聊和终端对话。
+
+服务成功启动后会清理闲置的旧运行时。仍被其他进程占用的版本会保留，进程退出后可在下次启动清理。
+
+### 更新应用
+
+**脱离源码部署**时，先用 `stop.sh` 停止服务，复制新编译的 `minipibot` 和脚本到安装目录，执行新二进制的 `pi update --extensions`，再用 `start.sh` 启动。
+
+**保留 Git 工作树并由服务管理器托管**时，管理员可在企业微信单聊发送 `/update`，统一更新应用和私有依赖。它需要服务用户可写的 Git 工作树，路径由 `MINIPIBOT_REPO_DIR` 指定，默认使用工作目录。编译版还需要 Bun 和可替换的启动器路径。采用 `nohup` 脚本时，服务退出后需手动执行 `start.sh`。
+
+### 卸载私有 Pi
 
 ```bash
-# 目标机已安装 Node 24 和 npm，并已准备 /opt/minipibot 源码部署目录。
-sudo install -d -o minipibot -g minipibot /opt/minipibot/dist
-sudo install -o minipibot -g minipibot -m 755 /tmp/minipibot /opt/minipibot/dist/minipibot
-sudo -u minipibot -H /opt/minipibot/dist/minipibot pi install
+"$HOME/.minipibot/bin/stop.sh"
+"$HOME/.minipibot/bin/minipibot" pi uninstall
 ```
 
-`deploy/minipibot.service` 改用二进制 ExecStart（unit 内注释有现成写法）：
+先关闭所有终端对话和服务进程。卸载会移除私有运行时及扩展，保留应用二进制、运维脚本、会话、记忆、凭据和配置。
 
-```ini
-ExecStart=/opt/minipibot/dist/minipibot run
-```
+## 树莓派 systemd 部署
 
-> 用 `run` 前台运行，启动器会将退出信号转发给 Node 应用。
-
-### systemd 服务（方式 A 共用）
+在 64 位树莓派上推荐使用 Node.js 24 LTS。仓库内的一键脚本用源码部署到 `/opt/minipibot` 并创建专用服务用户。
 
 ```bash
-sudo cp deploy/minipibot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now minipibot
+bash scripts/install-pi.sh --ref main
+```
+
+安装后编辑 `/home/minipibot/.minipibot/.env`，配置模型和企微凭据。该脚本会启用并尝试启动服务，完成配置后执行 `sudo systemctl restart minipibot`。
+
+如果已有 `/opt/minipibot` 部署目录并希望使用编译产物，把 Linux ARM64 版本放在 `/opt/minipibot/dist/minipibot`，以服务用户运行其 `pi install`。再按 `deploy/minipibot.service` 注释把 `ExecStart` 切换为 `/opt/minipibot/dist/minipibot run`，执行 `sudo systemctl daemon-reload` 后重启。源码部署也可按单元中已有的 `ExecStart` 继续运行。
+
+```bash
+sudo systemctl start minipibot
+sudo systemctl stop minipibot
+sudo systemctl restart minipibot
 systemctl status minipibot
-journalctl -u minipibot -f
+sudo journalctl -u minipibot -f
 ```
 
-服务内置护栏：`MemoryHigh=350M / MemoryMax=450M`、`Restart=always`（通道终态退出自动拉起）、`ProtectSystem=strict`。
+服务默认在退出后自动拉起，`systemctl stop` 会停止托管的实例。状态目录属于 `minipibot` 用户，安装私有依赖与修改配置时使用同一服务账号。
 
-## 六、编译后启动（启动命令速查）
+## 状态目录速查
 
-| 命令 | 作用 |
-|---|---|
-| `minipibot doctor [--fix]` | 体检：Node/凭据/目录权限/崩溃恢复；先跑一次确认环境 |
-| `minipibot run` | **前台运行服务**（二进制部署 / systemd ExecStart 用；SIGTERM/SIGINT 优雅退出） |
-| `minipibot start` | 后台启动（systemd 环境 → `systemctl start`；否则内置守护进程 + pid 文件；编译二进制回退前台 run） |
-| `minipibot stop` / `restart` | 停止 / 重启（改 models.json / jobs.json / env / 代码后必须 restart） |
-| `minipibot status` | 运行状态 |
-| `minipibot chat` | 本机终端与 bot 对话（operator 形态：全量工具；`/exit` 退出） |
+| 位置 | 内容 |
+| --- | --- |
+| `bin/` | 编译后的 MiniPiBot 和运维脚本 |
+| `runtime/current` | 当前私有 Pi SDK 与扩展版本的指针 |
+| `.env`、`.pi/auth.json` | 服务环境变量和模型认证 |
+| `models.json`、`models.enabled.json` | 模型目录和已启用列表 |
+| `channels.json` | 企微通道配置，可用 `setup channel wecom` 管理 |
+| `jobs.json`、`hooks.json` | 定时任务和事件钩子 |
+| `sessions/`、`memories/` | 持久会话和按会话隔离的记忆 |
+| `skills/`、`extensions/` | 运营者安装的本地技能和扩展 |
+| `launcher.pid`、`logs/` | 后台脚本的进程记录和日志 |
 
-**首次启动验证**（离线模式，不连企微）：
+`MINIPIBOT_STATE_DIR` 默认是 `~/.minipibot`。详细环境变量、装配和权限说明见 [AGENTS.md](../AGENTS.md)。
+
+## 从源码开发
 
 ```bash
-MINIPIBOT_WECOM_ENABLED=0 minipibot run    # 前台看到 starting / model selected / wecom disabled
-# Ctrl+C 优雅退出后，正式启用企微：systemctl enable --now minipibot
+npm ci
+npm run build
+npm test
+bin/minipibot.js pi install
+MINIPIBOT_WECOM_ENABLED=0 npm start
 ```
 
-企微凭据（`~/.minipibot/.env`，600）：
-
-```ini
-WECOM_BOT_ID=...
-WECOM_BOT_SECRET=...
-WECOM_NOTIFY_CHATID=...
-MINIPIBOT_ADMIN_USERIDS=<你的 userid>       # bash/a2a/claude_code 与 /update /restart 只给管理员
-```
-
-## 七、SD 卡保护（Pi OS 默认已满足，确认即可）
-
-- journald volatile（日志不落 SD）
-- fstab `noatime`
-- 禁用 dphys-swapfile
-- 硬件看门狗：`dtparam=watchdog=on` + `RuntimeWatchdogSec=10s`
-
-## 八、更新流程
-
-管理员单聊发送 `/update`，会拉取 `origin/<MINIPIBOT_UPDATE_REF>`，按目标版本重新安装应用依赖和私有 Pi 运行时，并刷新已安装的 npm 扩展。全部成功后才重启。应用提交未变化时，仍检查私有运行时和扩展更新。
-
-源码部署需要服务用户可写的 Git 工作树。二进制部署还需要 Bun 在服务的 `PATH` 中，并且服务用户能替换启动器。若采用手工替换启动器的部署方式，替换后以服务用户执行 `minipibot pi update --extensions` 并重启。
-
-## 九、配置速查
-
-全部配置集中在 `<stateDir>`（默认 `~/.minipibot`，树莓派为 `/home/minipibot/.minipibot`）：
-
-| 文件/目录 | 说明 |
-|---|---|
-| `.env` | 全局密钥（600）：`WECOM_BOT_ID` / `WECOM_BOT_SECRET` / `WECOM_NOTIFY_CHATID` / `<PROVIDER>_API_KEY` |
-| `channels.json` | 企微通道配置（600，secret 支持 `$ENV` 插值） |
-| `models.json` | pi 原生模型目录（JSON，多 provider/多 model；启动加载一次，改后需重启） |
-| `models.enabled.json` | **生效模型列表**（`/models`、`/model` 的来源；`setup --set` / `--add-model` 写入；缺失时回退整个 models.json） |
-| `jobs.json` | 定时任务 |
-| `memories/<scope>/` | per-chatKey 私有记忆（MEMORY.md / USER.md） |
-| `.pi/auth.json` | pi 凭据（600） |
-| `runtime/` | 由 `minipibot pi` 管理的 SDK 和 npm 扩展 |
-| `extensions/` | 运营者放入的本地扩展 |
-| `tmp/` | 用户临时文件/传输中转（700） |
-| `skills/` | skill 唯一挂载点（additionalSkillPaths 显式挂载）：每个 skill 一个目录 + `SKILL.md`（含 `name`/`description` frontmatter）；全局/项目自动发现关闭，可用 `/skill:<name>` 显式调用 |
-| `run-state.json` | 崩溃恢复标记（600，doctor 读取） |
-
-### 放置 skill
-
-把 skill 目录放进 `<stateDir>/skills/`（默认 `~/.minipibot/skills/`）即生效，这是唯一开放的 skill 来源（隔离装配，全局 `~/.pi/agent/skills` 与项目 `.pi/skills` 均不扫描）：
-
-```text
-~/.minipibot/skills/my-skill/
-└── SKILL.md
-```
-
-SKILL.md 的 frontmatter 骨架：
-
-```markdown
----
-name: my-skill
-description: 一句话说明这个 skill 做什么、什么时候该用它
----
-
-# My Skill
-具体指令正文。
-```
-
-`description` 决定模型何时加载该 skill，需写清「做什么 + 何时用」；修改后重启 minipibot 生效。
-
-关键 env（完整表见 AGENTS.md）：
-
-| env | 默认 | 说明 |
-|---|---|---|
-| `MINIPIBOT_A2A_AGENTS` | 空 | A2A 远端 agent：`name=url[@token]` 逗号分隔 |
-| `MINIPIBOT_CLAUDE_WORKDIRS` | 空 | claude_code 允许的工作目录；空 = 工具不注入 |
-| `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | 放行给子 claude 的工具 |
-| `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员（决定 bash/a2a/claude 工具与 /update、/restart 系统命令是否可用） |
-| `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1` = 所有单聊用户注入白名单 bash（不含 a2a/claude_code） |
-| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,...` | 敏感目标子串硬拒（白名单也不可越过；union 语义：env 只增不减） |
-| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,...` | 系统破坏命令硬拒清单（union 语义：env 只增不减） |
-| `MINIPIBOT_REPO_DIR` / `MINIPIBOT_UPDATE_REF` | cwd / `main` | `/update` 仓库目录与远端 ref |
-
-## 十、常见问题
-
-| 现象 | 原因/处理 |
-|---|---|
-| `找不到 claude 可执行文件` | Claude CLI 未装或不在 PATH；systemd 环境需绝对路径或配置 `bin` |
-| agentshell 工具不出现 | AgentShell runtime 未装：在扩展目录执行 `uv sync --project . --locked --no-build` 后重启 |
-| models.json 报无效 | 必须 JSON（pi 约定），providers 为对象非数组 |
-| `/models` 列表太多 | 生效列表 = `models.enabled.json` ∪ 默认；用 `setup --add-model <provider> <id>` 逐个启用 |
-| 二进制被 SIGKILL（macOS） | 未签名：`codesign -s - dist/minipibot`（构建脚本已自动处理） |
-| 启动报「另一个服务进程仍存活」 | run-state.json 检测到并发实例；先 `minipibot status` 确认 |
-| 改了模型/任务/通道配置不生效 | models.json / jobs.json / channels.json 启动加载一次；`minipibot restart` |
+源码入口 `bin/minipibot.js` 与 `src/` 一起使用。要单独分发应用，使用 `npm run build:bin` 生成的 `dist/minipibot`。
