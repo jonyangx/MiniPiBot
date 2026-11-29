@@ -8,11 +8,11 @@ import { sanitizeId } from "../src/config.ts";
 import { createBashTool } from "../src/tools/bash.ts";
 import { fakeConfig } from "./helpers.ts";
 
-test("SDK session resumes real timestamp transcripts and rotates on reopening", (t) => {
+test("SDK session resumes real timestamp transcripts and rotates on reopening", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-session-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
-	const first = openChatSessionManager(config, "bot:u:a");
+	const first = await openChatSessionManager(config, "bot:u:a");
 	first.appendMessage({ role: "user", content: "persisted-context", timestamp: Date.now() });
 	// SDK defers file writes until an assistant message exists.
 	first.appendMessage({ role: "assistant", content: [{ type: "text", text: "ok" }],
@@ -21,11 +21,11 @@ test("SDK session resumes real timestamp transcripts and rotates on reopening", 
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now() });
 	const file = first.getSessionFile()!;
 	assert.ok(statSync(file).size > 0);
-	const reopened = openChatSessionManager(config, "bot:u:a");
+	const reopened = await openChatSessionManager(config, "bot:u:a");
 	assert.equal(reopened.getSessionFile(), file);
 	assert.ok(JSON.stringify(reopened.buildSessionContext()).includes("persisted-context"));
 	config.sessionMaxBytes = 1;
-	const rotated = openChatSessionManager(config, "bot:u:a");
+	const rotated = await openChatSessionManager(config, "bot:u:a");
 	assert.notEqual(rotated.getSessionFile(), file);
 	assert.deepEqual(readdirSync(path.dirname(file)), ["chat.old"]);
 	assert.notEqual(sanitizeId("bot:u:a"), sanitizeId("bot_u_a"));

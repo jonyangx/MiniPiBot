@@ -19,11 +19,14 @@
 要求 Node >= 22.19（树莓派上用 Node 24 LTS）。
 
 ```bash
-npm install        # devDependencies 仅 typescript / @types/node，类型检查用
+npm install
+node --experimental-strip-types src/cli.ts pi install  # 安装私有 Pi SDK 和 pi-memory
 npm run build      # tsc --noEmit 类型检查（必须过）
 npm test           # 单元测试
 npm start          # 启动（默认连企业微信，需 WECOM_* 凭据；本地先跑加 MINIPIBOT_WECOM_ENABLED=0，见下）
 ```
+
+默认将 SDK 和扩展安装到 `~/.minipibot/runtime/`。安装完成后可用 `minipibot pi list` 查看版本。管理员发送 `/update` 可同时更新应用、私有运行时和 npm 扩展。详细部署和卸载步骤见 [安装指南](docs/INSTALL.md)。
 
 不连企业微信、先跑定时任务的离线模式：
 
@@ -98,17 +101,16 @@ curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
 sudo apt-get install -y nodejs
 
 # 2. 专用用户 + 代码（私有仓库需给 minipibot 用户配 deploy key）
-sudo useradd -r -s /usr/sbin/nologin minipibot
+sudo useradd -r -m -d /home/minipibot -s /usr/sbin/nologin minipibot
 sudo mkdir -p /opt/minipibot && sudo chown minipibot:minipibot /opt/minipibot
 sudo -u minipibot git clone git@github.com:jonyangx/MiniPiBot.git /opt/minipibot
 
-# 3. 仅安装生产依赖
-cd /opt/minipibot && sudo -u minipibot npm ci --omit=dev
+# 3. 安装应用及私有 Pi 运行时
+cd /opt/minipibot && sudo -u minipibot -H npm ci --omit=dev
+sudo -u minipibot -H node --experimental-strip-types src/cli.ts pi install
 
-# 4. 凭据单独放 env 文件（勿入库），并在 unit 里解开 EnvironmentFile 注释
-sudo -u minipibot install -d -m 700 /opt/minipibot/state
-sudo -u minipibot editor /opt/minipibot/state/env   # WECOM_BOT_ID=... / WECOM_BOT_SECRET=... / WECOM_NOTIFY_CHATID=... / ANTHROPIC_API_KEY=...
-sudo chmod 600 /opt/minipibot/state/env
+# 4. 在服务用户的状态目录配置凭据
+sudo -u minipibot editor /home/minipibot/.minipibot/.env
 
 # 5. systemd 常驻
 sudo cp deploy/minipibot.service /etc/systemd/system/
@@ -117,13 +119,7 @@ sudo systemctl enable --now minipibot
 journalctl -u minipibot -f    # stdout 镜像进 journald
 ```
 
-后续更新（Tailscale SSH）：
-
-```bash
-cd /opt/minipibot && sudo -u minipibot git fetch origin \
-  && sudo -u minipibot git reset --hard origin/main \
-  && sudo -u minipibot npm ci --omit=dev && sudo systemctl restart minipibot
-```
+后续由管理员在企业微信单聊发送 `/update` 更新应用、私有 Pi 运行时和 npm 扩展。手工部署流程见 [安装指南](docs/INSTALL.md)。
 
 建议的系统级配套（SD 卡保护 / 硬件看门狗）：journald 保持 volatile、fstab 加 `noatime`、禁用 dphys-swapfile、`dtparam=watchdog=on` + `RuntimeWatchdogSec=10s`；详见 AGENTS.md「部署要点」。
 

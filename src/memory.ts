@@ -4,12 +4,8 @@ import type {
 	ModelRuntime,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import {
-	createExtractionRunner,
-	createMemoryTools,
-	MemoryStore,
-	type ExtractionRunner,
-} from "@amaster.ai/pi-memory";
+import type { ExtractionRunner } from "@amaster.ai/pi-memory";
+import { loadPiMemory } from "./sdk.ts";
 import { sanitizeId, type AppConfig } from "./config.ts";
 import { memoryModelRegistry } from "./agent/session.ts";
 import { log } from "./logger.ts";
@@ -43,6 +39,7 @@ export async function createMemoryScope(
 	modelRuntime: ModelRuntime,
 	scopeId: string,
 ): Promise<MemoryScope> {
+	const { MemoryStore, createMemoryTools, createExtractionRunner } = await loadPiMemory(config.stateDir);
 	const store = new MemoryStore({ dir: path.join(config.stateDir, "memories", sanitizeId(scopeId)) });
 	await store.loadFromDisk();
 
@@ -84,7 +81,7 @@ export async function createMemoryScope(
 			store,
 			modelConfig: { provider: config.modelProvider, model: config.modelId },
 			interval: 5,
-			modelRegistry: memoryModelRegistry(modelRuntime),
+			modelRegistry: await memoryModelRegistry(config.stateDir, modelRuntime),
 		});
 	}
 

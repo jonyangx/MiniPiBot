@@ -1,5 +1,6 @@
 import AiBot, { generateReqId as sdkGenerateReqId } from "@wecom/aibot-node-sdk";
 import { log } from "../logger.ts";
+import { ICON } from "../ui.ts";
 
 /**
  * 企业微信智能机器人通道 —— 复用腾讯官方 SDK @wecom/aibot-node-sdk
@@ -28,6 +29,11 @@ export interface IncomingTextMessage {
 	isGroup: boolean;
 	fromUserid: string;
 	text: string;
+	/**
+	 * 轮次进度提示回调（思考中 / 检索中…）。
+	 * 宿主（router）调用它 → 本模块以同一条流式消息覆写内容（用户只看到一条气泡）。
+	 */
+	onProgress?: (hint: string) => void;
 }
 
 /** SDK WSClient 的最小结构（测试可注入 fake） */
@@ -126,15 +132,17 @@ export class WeComBotClient {
 				const chatKey = this.fullKey(msg);
 				// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
 				log.info("[wecom] message", { chatKey, msgid: msg.msgid });
+				// 一条消息一条流式气泡：进度提示与最终答复共用 streamId（内容覆写）。
+				const streamId = this.newReqId("stream");
 				let answer: string;
 				try {
-					answer = await this.onMessage!({ ...msg, chatKey }, frame);
+					answer = await this.onMessage!({ ...msg, chatKey, onProgress: (hint) => this.streamHint(frame, streamId, hint) }, frame);
 				} catch (err) {
 					log.error("[wecom] onMessage failed:", err);
-					answer = "处理消息时出错，请稍后重试。";
+					answer = `${ICON.error} 处理消息时出错，请稍后重试。`;
 				}
 				try {
-					await this.replyText(frame, answer);
+					await this.replyText(frame, answer, streamId);
 				} catch (err) {
 					log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
 				}
@@ -144,7 +152,7 @@ export class WeComBotClient {
 			void this.transport
 				.replyWelcome(frame, {
 					msgtype: "text",
-					text: { content: "MiniPiBot 已上线，直接输入即可对话。" },
+					text: { content: `${ICON.hello} MiniPiBot 已上线，直接输入即可对话。` },
 				})
 				.catch((err: unknown) => log.error("[wecom] welcome failed:", err));
 		});
@@ -164,12 +172,23 @@ export class WeComBotClient {
 		return `企业微信智能机器人（WebSocket，${label}）`;
 	}
 
-	/** 被动回复（Markdown）。超过单帧上限时分多条流式消息。 */
-	async replyText(frame: unknown, text: string): Promise<void> {
+	/**
+	 * 被动回复（Markdown）。超过单帧上限时分多条流式消息。
+	 * streamId 传入时复用该流（进度提示已用过），首帧覆写提示内容；超限的后续分片另起新流。
+	 */
+	async replyText(frame: unknown, text: string, streamId?: string): Promise<void> {
 		const chunks = chunkUtf8(text, STREAM_CHUNK_BYTES);
-		for (const chunk of chunks) {
-			await this.transport.replyStream(frame, this.newReqId("stream"), chunk, true);
+		for (const [i, chunk] of chunks.entries()) {
+			const id = i === 0 && streamId ? streamId : this.newReqId("stream");
+			await this.transport.replyStream(frame, id, chunk, true);
 		}
+	}
+
+	/** 进度提示：同一流式气泡内覆写内容（finish=false，答复到达时再收尾）。 */
+	private streamHint(frame: unknown, streamId: string, hint: string): void {
+		void this.transport
+			.replyStream(frame, streamId, hint, false)
+			.catch((err: unknown) => log.warn("[wecom] progress hint failed:", err));
 	}
 
 	/** 主动推送（定时任务报告）。 */

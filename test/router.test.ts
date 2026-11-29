@@ -234,6 +234,24 @@ test("群聊 /models、/model 被门禁拒绝（共享会话，评审 #9）", as
 	}
 });
 
+test("轮次进度提示经 meta.onProgress 透传给宿主（思考中 / 工具调用）", async () => {
+	const session = new FakeSession();
+	const hints: string[] = [];
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	const turn = router.handle("a", "hello", { ...meta, onProgress: (h) => hints.push(h) });
+	await flush();
+	// 模拟 SDK 事件：工具开始执行。
+	for (const handler of session.listeners) {
+		handler({ type: "tool_execution_start", toolName: "run_whitelisted_command" } as never);
+	}
+	assert.match(hints[0] ?? "", /执行命令中/);
+	assert.ok(!hints.some((h) => /思考中/.test(h)), "更具体的状态出现后不再补发首条提示");
+	session.finish();
+	await turn;
+	await router.disposeAll();
+});
+
 test("sweep 对活跃但 JSONL 超限的会话 retire（重开时轮转，评审 #5）", async (t) => {
 	const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
 	const { tmpdir } = await import("node:os");

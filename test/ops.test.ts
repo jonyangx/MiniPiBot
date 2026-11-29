@@ -134,6 +134,20 @@ test("runUpdate: 已是最新则不重启", async () => {
 	}
 });
 
+test("runUpdate: 即使应用已是最新也刷新私有 runtime，并在刷新后重启", async (t) => {
+	const calls: string[] = [];
+	const { deps, cleanup } = makeDeps({
+		run: fakeRun({ head: "aaa", remote: "aaa" }),
+		refreshRuntime: async () => { calls.push("runtime"); return "Pi 1.6.1"; },
+		restart: () => { calls.push("restart"); },
+	});
+	t.after(cleanup);
+	const { mkdirSync } = await import("node:fs");
+	mkdirSync(path.join(deps.repoDir, ".git"));
+	assert.match(await runUpdate(deps), /Pi 1\.6\.1/);
+	assert.deepEqual(calls, ["runtime", "restart"]);
+});
+
 test("runUpdate: 完整流程 fetch → reset → npm ci → 重启", async () => {
 	const { deps, state, cleanup } = makeDeps();
 	try {

@@ -17,7 +17,7 @@ export interface AppConfig {
 	agentDir: string;
 	/** 用户临时文件目录（stateDir/tmp）；用于生成文件和传输中转 */
 	tmpDir: string;
-	/** pi 扩展目录（pi agent 缺省目录 ~/.pi/agent/extensions，可用 PI_CODING_AGENT_DIR 改） */
+	/** 运营者放入的本地扩展目录。 */
 	extensionsDir: string;
 	/** pi-native models.json (外部模型配置); loaded only when the file exists */
 	modelsJsonPath: string;
@@ -198,7 +198,7 @@ export function loadConfig(): AppConfig {
 		stateDir,
 		agentDir,
 		tmpDir: path.join(stateDir, "tmp"),
-		extensionsDir: path.join(process.env.PI_CODING_AGENT_DIR || path.join(process.env.HOME || "", ".pi", "agent"), "extensions"),
+		extensionsDir: path.join(stateDir, "extensions"),
 		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
 		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),

@@ -1,14 +1,17 @@
 import path from "node:path";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "./assembly.ts";
 import { createBotRuntime, createBotSession, runTurn } from "./agent/session.ts";
 import { WeComBotClient } from "./channel/wecom.ts";
 import { loadConfig, type AppConfig } from "./config.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
 import { log, type LogLevel } from "./logger.ts";
-import { systemCommandReply, type OpsDeps } from "./ops.ts";
+import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
+import { sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
+import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "./router.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
+import { pruneOldRuntimes } from "./sdk.ts";
+import { ICON } from "./ui.ts";
 
 let activeConfig: AppConfig | undefined;
 
@@ -35,12 +38,17 @@ export async function serveMain(): Promise<void> {
 	// 聊天工具集每进程一份（claude_code 的 busy 锁是进程级单并发语义，必须保持单例）。
 	const toolset = buildChatToolset(config);
 	const client = enabled ? new WeComBotClient({ botId, secret }) : null;
+	// Hooks：运营者配置的外部动作（命令 / webhook），每次触发重新读配置——改完即生效。
+	const hookFile = hooksPath(config.stateDir);
+	const emitHook = (payload: HookPayload): void => {
+		void fireHooks(loadHooks(hookFile), payload).catch((err: unknown) =>
+			log.warn("[hooks] 触发失败:", (err as Error).message));
+	};
 	// 系统 slash 命令（/update、/restart）依赖：restart 延迟 2s 触发——先让回复经
 	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）
 	// → exit(0) → systemd Restart=always 拉起（Pi）。shutdown 声明在下方，调用发生在消息期。
 	const opsDeps: OpsDeps = {
-		repoDir: config.repoDir,
-		updateRef: config.updateRef,
+		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
 		restart: () => setTimeout(() => shutdown("restart"), 2_000),
 	};
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
@@ -56,6 +64,8 @@ export async function serveMain(): Promise<void> {
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
 		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
+		// 命令事件钩子：注册表命令（/models、/model、/status）命中即回调。
+		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		create: (key, meta) => createChatResource(config, runtime, {
 			key,
 			meta,
@@ -69,11 +79,11 @@ export async function serveMain(): Promise<void> {
 	const scheduler = new Scheduler((job) => {
 		const work = (async () => {
 			const session = await createBotSession({ config, ...runtime,
-				sessionManager: SessionManager.inMemory(), customTools: [toolset.bashTool] });
+				loadExtensions: false, customTools: [toolset.bashTool] });
 			try {
 				const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });
 				const text = result.text || (result.timedOut ? "任务超时" : "未得到有效回复");
-				if (client && notifyChatid) await client.pushMarkdown(notifyChatid, `[${job.name}] ${text}`);
+				if (client && notifyChatid) await client.pushMarkdown(notifyChatid, `${ICON.job} **${job.name}**\n\n${text}`);
 				else log.info(`[job:${job.name}]`, text);
 			} finally { await session.dispose(); }
 		})();
@@ -86,6 +96,8 @@ export async function serveMain(): Promise<void> {
 	client?.start(async (m) => {
 		const started = Date.now();
 		try {
+			// Hooks：消息到达即广播（运营者可据此做审计 / 转发）。
+			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由；
 			// 未命中/群聊返回 null 穿透。审计在 ops 内记录。
 			const sysReply = await systemCommandReply(
@@ -94,8 +106,14 @@ export async function serveMain(): Promise<void> {
 				config.adminUserids,
 				opsDeps,
 			);
-			if (sysReply !== null) return sysReply;
-			return await router.handle(m.chatKey, m.text, m);
+			if (sysReply !== null) {
+				emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
+				emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: m.isGroup });
+				return sysReply;
+			}
+			const answer = await router.handle(m.chatKey, m.text, m);
+			emitHook({ event: "turn_end", text: m.text, answer, chatKey: m.chatKey, isGroup: m.isGroup });
+			return answer;
 		} finally { log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss }); }
 	});
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
@@ -126,6 +144,10 @@ export async function serveMain(): Promise<void> {
 	};
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
+
+	const removed = await withRuntimeLock(config.stateDir, async () => pruneOldRuntimes(config.stateDir))
+		.catch((error) => { log.warn("[sdk] 本次启动未清理旧 Pi 运行时:", error); return 0; });
+	if (removed) log.info(`[sdk] 已清理 ${removed} 个旧 Pi 运行时`);
 }
 
 /** 统一的致命错误收尾：serveMain 直接调用方（index 薄壳 / cli）共用。 */

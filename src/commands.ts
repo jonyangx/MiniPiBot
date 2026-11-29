@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "./agent/session.ts";
+import { ICON } from "./ui.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -48,7 +49,7 @@ export interface BotCommand {
 }
 
 const CONFIG_HINT = "（配置：<stateDir>/models.json 或 minipibot setup）";
-const GROUP_DENY = "群聊不支持模型命令；请在与 bot 的单聊中使用 /models、/model。";
+const GROUP_DENY = `${ICON.deny} 群聊不支持模型命令；请在与 bot 的单聊中使用 /models、/model。`;
 
 function markCurrent(models: readonly { provider: string; id: string }[], current?: BotModel): string {
 	return models
@@ -105,7 +106,7 @@ const statusCommand: BotCommand = {
 		}
 		const model = ctx.getSelectedModel() ?? ctx.currentModel();
 		const lines = [
-			`Session ID:  ${sessionId}`,
+			`${ICON.status} Session ID:  ${sessionId}`,
 			`Created:     ${created}`,
 			`Last Activity: ${lastActivity}`,
 			`Model:       ${model ? `${model.provider}/${model.id}` : "未选择"}`,
@@ -143,14 +144,14 @@ export function modelCommands(): BotCommand[] {
 			execute: async (ctx) => {
 				if (ctx.isGroup) return GROUP_DENY;
 				const runtime = ctx.runtime;
-				if (!runtime) return "模型命令未启用。";
+				if (!runtime) return `${ICON.warn} 模型命令未启用。`;
 				const current = ctx.getSelectedModel() ?? ctx.currentModel();
 				if (ctx.configuredModels) {
 					const configured = ctx.configuredModels();
-					return `已配置模型：\n${markCurrent(configured, current) || "（无）"}\n切换：/model <provider>/<model-id>${CONFIG_HINT}`;
+					return `${ICON.model} 已配置模型：\n${markCurrent(configured, current) || "（无）"}\n切换：/model <provider>/<model-id>${CONFIG_HINT}`;
 				}
 				const models = runtime.getModels();
-				return `模型目录：\n${markCurrent(models, current) || "（无模型）"}\n切换：/model <provider>/<model-id>`;
+				return `${ICON.model} 模型目录：\n${markCurrent(models, current) || "（无模型）"}\n切换：/model <provider>/<model-id>`;
 			},
 		},
 		{
@@ -159,28 +160,28 @@ export function modelCommands(): BotCommand[] {
 			execute: async (ctx, text) => {
 				if (ctx.isGroup) return GROUP_DENY;
 				const runtime = ctx.runtime;
-				if (!runtime) return "模型命令未启用。";
+				if (!runtime) return `${ICON.warn} 模型命令未启用。`;
 				const input = text.trim();
 				const current = ctx.getSelectedModel() ?? ctx.currentModel();
 				if (input === "/model") {
-					return `当前模型：${current ? `${current.provider}/${current.id}` : "未选择"}\n用法：/model <provider>/<model-id>；/models 查看配置列表。`;
+					return `${ICON.model} 当前模型：${current ? `${current.provider}/${current.id}` : "未选择"}\n用法：/model <provider>/<model-id>；/models 查看配置列表。`;
 				}
 				const match = /^\/model\s+([^/\s]+)\/(\S+)$/.exec(input);
-				if (!match) return "用法：/models 或 /model <provider>/<model-id>";
+				if (!match) return `${ICON.info} 用法：/models 或 /model <provider>/<model-id>`;
 				const [, provider, modelId] = match;
 				// 只允许切换 minipibot 自己配置的模型；目录里其他模型一律拒绝。
 				const configured = ctx.configuredModels?.();
 				if (configured && !configured.some((m) => m.provider === provider && m.id === modelId)) {
-					return `模型 ${provider}/${modelId} 不在 minipibot 配置列表中；可用：\n${configured.map((m) => `${m.provider}/${m.id}`).join("\n") || "（无）"}\n${CONFIG_HINT}`;
+					return `${ICON.warn} 模型 ${provider}/${modelId} 不在 minipibot 配置列表中；可用：\n${configured.map((m) => `${m.provider}/${m.id}`).join("\n") || "（无）"}\n${CONFIG_HINT}`;
 				}
 				const model = runtime.getModel(provider, modelId);
-				if (!model) return `模型不存在：${provider}/${modelId}；用 /models 查看配置列表。`;
+				if (!model) return `${ICON.warn} 模型不存在：${provider}/${modelId}；用 /models 查看配置列表。`;
 				try {
 					await ctx.switchModel(model);
 					ctx.setSelectedModel(model);
-					return `已切换模型：${model.provider}/${model.id}`;
+					return `${ICON.ok} 已切换模型：${model.provider}/${model.id}`;
 				} catch (err) {
-					return `模型切换失败：${(err as Error).message}`;
+					return `${ICON.error} 模型切换失败：${(err as Error).message}`;
 				}
 			},
 		},

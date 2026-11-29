@@ -104,12 +104,13 @@ export async function createChatResource(
 	try {
 		// sessionManager 创建（mkdir/rename，SD 满会抛）必须在 try 内：失败时回收 memory 再抛，
 		// 否则每次失败的 create 泄漏一份 MemoryStore + extraction runner（评审 delta 复核）。
-		const sessionManager = openChatSessionManager(config, opts.key);
+		const sessionManager = await openChatSessionManager(config, opts.key);
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,
 			model: runtime.model,
 			sessionManager,
+			loadExtensions: opts.trust === "admin" || opts.trust === "operator",
 			customTools: chatToolsFor(opts.meta, opts.toolset, opts.trust),
 			memory,
 		});

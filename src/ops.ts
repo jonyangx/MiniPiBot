@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { log } from "./logger.ts";
+import type { AppConfig } from "./config.ts";
+import { installRuntime, withRuntimeLock } from "./pi-runtime.ts";
 
 const execFileP = promisify(execFile);
 
@@ -31,13 +33,20 @@ export interface OpsDeps {
 	updateRef: string;
 	/** 触发服务重启。注入侧负责延迟执行（先让回复送达再重启），ops 不持有进程副作用。 */
 	restart: () => void;
+	/** 更新已安装的私有运行时，读取当前检出的应用版本所需依赖。 */
+	refreshRuntime?: () => Promise<string>;
+	stateDir?: string;
+	compiledExecutable?: string;
 	/** 外部命令执行（测试可注入 fake）；固定 argv，不经 shell。 */
-	run?: (cmd: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
+	run?: (cmd: string, args: string[], timeoutMs: number, cwd?: string) => Promise<{ stdout: string; stderr: string }>;
 }
 
-const DEFAULT_RUN = (cmd: string, args: string[], timeoutMs: number) =>
-	// 超时必杀（SIGKILL）：忽略 SIGTERM 的子进程不会悬挂 promise，/update 不会永不回复。
-	execFileP(cmd, args, { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
+export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string): Pick<OpsDeps, "repoDir" | "updateRef" | "stateDir" | "compiledExecutable"> {
+	return { repoDir: config.repoDir, updateRef: config.updateRef, stateDir: config.stateDir, compiledExecutable };
+}
+
+const DEFAULT_RUN = (cmd: string, args: string[], timeoutMs: number, cwd?: string) =>
+	execFileP(cmd, args, { cwd, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
 
 const truncate = (s: string, n = 1500): string =>
 	s.length > n ? `${s.slice(0, n)}…(truncated, ${s.length} chars)` : s;
@@ -73,11 +82,7 @@ export function runRestart(deps: OpsDeps): string {
 }
 
 /**
- * /update：AGENTS.md 更新流的命令化（fetch → reset --hard origin/<ref> → npm ci --omit=dev → 重启）。
- * 守卫：必须是 git 仓库；工作树必须干净（防 reset --hard 清掉未提交改动，保护开发机）；
- * 已是最新不重启；任何一步失败报错并不重启（bot 继续跑旧代码，系统未被破坏）。
- * 互斥：更新进行中再次 /update 直接拒绝（并发 git reset + npm ci 会损坏 node_modules；
- * 命令在 router 串行化之外执行，宿主层必须自锁）。
+ * /update 由宿主串行执行。应用依赖和二进制保留备份，私有运行时通过版本指针切换。
  */
 let updateInFlight = false;
 
@@ -88,7 +93,10 @@ export async function runUpdate(deps: OpsDeps): Promise<string> {
 	}
 	updateInFlight = true;
 	try {
-		return await doRunUpdate(deps);
+		const stateDir = deps.stateDir;
+		return await (stateDir ? withRuntimeLock(stateDir, () => doRunUpdate(deps)) : doRunUpdate(deps));
+	} catch (error) {
+		return `❌ 无法开始更新：${error instanceof Error ? error.message : String(error)}`;
 	} finally {
 		updateInFlight = false;
 	}
@@ -99,6 +107,13 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 	const git = (args: string[]) => run("git", ["-C", deps.repoDir, ...args], GIT_TIMEOUT_MS);
 	const steps: string[] = [];
 	let step = "环境检查";
+	let restoreHead: string | undefined;
+	let backup: string | undefined;
+	let appModulesMoved = false;
+	const modules = path.join(deps.repoDir, "node_modules");
+	let binaryBackup: string | undefined;
+	let binaryStage: string | undefined;
+	let binaryActivated = false;
 	try {
 		if (!fs.existsSync(path.join(deps.repoDir, ".git"))) {
 			return `❌ ${deps.repoDir} 不是 git 仓库，/update 不可用（可用 MINIPIBOT_REPO_DIR 指定仓库目录）。`;
@@ -117,23 +132,78 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 		step = "版本比对";
 		const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
 		const remote = (await git(["rev-parse", target])).stdout.trim();
-		if (head === remote) {
+		if (head === remote && !deps.refreshRuntime && !deps.stateDir) {
 			log.info("[ops] already up to date", { head: head.slice(0, 7) });
 			return `✅ 已是最新（${head.slice(0, 7)}），无需更新。`;
 		}
-		step = "git reset";
-		await git(["reset", "--hard", target]);
-		const newHead = remote.slice(0, 7);
-		steps.push(`git reset --hard ${target} → ${newHead} ✓`);
-		step = "npm ci";
-		await run("npm", ["ci", "--omit=dev", "--prefix", deps.repoDir], NPM_TIMEOUT_MS);
-		steps.push("npm ci --omit=dev ✓");
+		if (head !== remote) {
+			step = "git reset";
+			await git(["reset", "--hard", target]);
+			restoreHead = head;
+			steps.push(`应用更新至 ${remote.slice(0, 7)}`);
+			step = "npm ci";
+			if (deps.stateDir) {
+				backup = fs.mkdtempSync(path.join(deps.repoDir, ".minipibot-update-"));
+				if (fs.existsSync(modules)) fs.renameSync(modules, path.join(backup, "node_modules"));
+				appModulesMoved = true;
+			}
+			const npmArgs = ["ci", "--omit=dev", "--no-audit", "--no-fund"];
+			if (deps.stateDir) npmArgs.push("--cache", path.join(deps.stateDir, "tmp", "npm-cache"));
+			await run("npm", npmArgs, NPM_TIMEOUT_MS, deps.repoDir);
+			steps.push("应用依赖已安装");
+		}
+		const executable = deps.compiledExecutable;
+		if (executable && restoreHead) {
+			step = "构建 MiniPiBot 二进制";
+			const dir = fs.mkdtempSync(path.join(path.dirname(executable), ".minipibot-build-"));
+			binaryStage = dir;
+			const candidate = path.join(dir, "minipibot");
+			await run("bash", [path.join(deps.repoDir, "scripts/build-bin.sh"), `--outfile=${candidate}`], NPM_TIMEOUT_MS);
+			await run(candidate, ["help"], 30_000);
+			binaryBackup = path.join(dir, "previous");
+			fs.copyFileSync(executable, binaryBackup, fs.constants.COPYFILE_EXCL);
+		}
+		if (deps.stateDir) {
+			step = "Pi 运行时与扩展";
+			steps.push(await installRuntime(deps.stateDir, {
+				update: true,
+				manifest: path.join(deps.repoDir, "deploy/pi-runtime.json"),
+				beforeActivate: async () => {
+					if (executable && binaryStage) {
+						fs.renameSync(path.join(binaryStage, "minipibot"), executable);
+						binaryActivated = true;
+					}
+				},
+			}));
+		} else if (deps.refreshRuntime) {
+			step = "Pi 运行时与扩展";
+			steps.push(await deps.refreshRuntime());
+		}
 	} catch (err) {
 		const detail = err as { stderr?: string; stdout?: string; message?: string };
 		const text = [detail.stderr, detail.stdout, detail.message].filter(Boolean).join("\n");
-		log.error("[ops] update failed", { step, detail: truncate(text, 500) });
-		// stderr 包代码围栏：防仓库内容构造的输出渲染成假"✅" markdown 误导管理员。
-		return `❌ 更新在「${step}」失败，未重启（bot 继续运行旧代码）：\n\`\`\`\n${truncate(text)}\n\`\`\``;
+		let recovery = "";
+		try {
+			if (binaryActivated && binaryBackup && deps.compiledExecutable) fs.renameSync(binaryBackup, deps.compiledExecutable);
+			if (deps.stateDir && restoreHead) await git(["reset", "--hard", restoreHead]);
+			if (appModulesMoved && backup) {
+				fs.rmSync(modules, { recursive: true, force: true });
+				const previousModules = path.join(backup, "node_modules");
+				if (fs.existsSync(previousModules)) fs.renameSync(previousModules, modules);
+			}
+		} catch (rollbackError) {
+			recovery = `\n回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}\n备份：${[backup, binaryStage].filter(Boolean).join("、")}`;
+			backup = undefined;
+			binaryStage = undefined;
+		}
+		log.error("[ops] update failed", { step, detail: truncate(text, 500), recovery });
+		return `❌ 更新在「${step}」失败，未重启：\n\`\`\`\n${truncate(text)}${recovery}\n\`\`\``;
+	} finally {
+		for (const dir of [backup, binaryStage]) {
+			if (!dir) continue;
+			try { fs.rmSync(dir, { recursive: true, force: true }); }
+			catch (error) { log.warn("[ops] 无法清理更新目录", dir, error); }
+		}
 	}
 	log.info("[ops] updated, restarting", { ref: deps.updateRef, steps: steps.join(" | ") });
 	deps.restart();

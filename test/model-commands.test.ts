@@ -6,6 +6,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
 import type { BotModel, TurnSession } from "../src/agent/session.ts";
 import { ChatRouter } from "../src/router.ts";
+import { ICON } from "../src/ui.ts";
 import {
 	addModel,
 	addProvider,
@@ -229,7 +230,7 @@ test("ordinary prompt and /model interleaving: command barrier prevents merging"
 	assert.deepEqual(session.calls, ["first", "[第 1 条] question 1\n[第 2 条] question 2"], "屏障前先排空普通消息");
 	session.finish();
 	assert.match(await withTimeout(q1), /answer:\[第 1 条\] question 1\n\[第 2 条\] question 2/);
-	assert.equal(await withTimeout(q2), "（已与前面排队的消息合并处理，回复见上一条。）");
+	assert.equal(await withTimeout(q2), `${ICON.note} 已与前面排队的消息合并处理，回复见上一条。`);
 	await flush();
 	// 命令单独成轮，不与任何消息合并
 	assert.match(await withTimeout(cmd), /模型目录/);

@@ -4,10 +4,14 @@ import { runTurn, type BotModel, type TurnSession } from "./agent/session.ts";
 import { sanitizeId } from "./config.ts";
 import { defaultCommands, type BotCommand } from "./commands.ts";
 import { log } from "./logger.ts";
+import type { ProgressSink } from "./progress.ts";
+import { ICON } from "./ui.ts";
 
 export interface ChatMeta {
 	isGroup: boolean;
 	fromUserid: string;
+	/** 轮次进度提示回调（思考中 / 检索中…）；由通道注入，router 只负责转发。 */
+	onProgress?: ProgressSink;
 }
 export interface ChatResource {
 	session: TurnSession;
@@ -59,11 +63,14 @@ export interface RouterOptions {
 	timeoutMs: number;
 	/** 单会话排队上限；忙时到达超出即直接回繁忙提示（默认 8） */
 	queueMax?: number;
+	/** 命中注册表命令时的回调（供 hooks 挂钩命令事件）；未注入则不回调。 */
+	onCommand?: (text: string, isGroup: boolean, key: string) => void;
 	now?: () => number;
 }
 
-const QUEUE_FULL_REPLY = "当前排队消息较多，请稍后重试。";
-const MERGED_NOTICE = "（已与前面排队的消息合并处理，回复见上一条。）";
+const QUEUE_FULL_REPLY = `${ICON.queue} 当前排队消息较多，请稍后重试。`;
+const MERGED_NOTICE = `${ICON.note} 已与前面排队的消息合并处理，回复见上一条。`;
+const ERROR_PREFIX = `${ICON.error} 出错了`;
 
 /** 每 key 队列；创建也占用容量，忙碌会话不被回收或驱逐。 */
 export class ChatRouter {
@@ -159,13 +166,11 @@ export class ChatRouter {
 		if (batch) {
 			void result.then(
 				(reply) => {
-					batch[0].resolve(reply);
-					for (const m of batch.slice(1)) m.resolve(MERGED_NOTICE);
+					this.settleBatch(batch, reply);
 					slot.pending -= batch.length;
 				},
 				(err) => {
-					const msg = `出错了: ${(err as Error).message}`;
-					for (const m of batch) m.resolve(msg);
+					this.settleBatch(batch, err as Error);
 					slot.pending -= batch.length;
 				},
 			);
@@ -176,11 +181,9 @@ export class ChatRouter {
 				const next = this.nextBatch(slot);
 				try {
 					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].onDelta);
-					next[0].resolve(reply);
-					for (const m of next.slice(1)) m.resolve(MERGED_NOTICE);
+					this.settleBatch(next, reply);
 				} catch (err) {
-					const msg = `出错了: ${(err as Error).message}`;
-					for (const m of next) m.resolve(msg);
+					this.settleBatch(next, err as Error);
 				}
 			slot.lastUsed = this.now();
 			}
@@ -198,6 +201,17 @@ export class ChatRouter {
 			if (this.slots.get(key) === slot) this.slots.delete(key);
 		});
 		return result;
+	}
+
+	/** 批次结算：首条拿完整答复，其余拿合并提示；整批失败则每条回错误文案。 */
+	private settleBatch(batch: BufferedMessage[], reply: string | Error): void {
+		if (reply instanceof Error) {
+			const msg = `${ERROR_PREFIX}: ${reply.message}`;
+			for (const m of batch) m.resolve(msg);
+			return;
+		}
+		batch[0].resolve(reply);
+		for (const m of batch.slice(1)) m.resolve(MERGED_NOTICE);
 	}
 
 	/** 从缓冲取下一批：barrier 命令单独成轮（屏障），普通消息合并相邻批。 */
@@ -221,6 +235,7 @@ export class ChatRouter {
 		const { session } = await slot.ready;
 		const command = this.findCommand(input);
 		if (command) {
+			this.opts.onCommand?.(input, slot.meta.isGroup, key);
 			return command.execute({
 				key,
 				session,
@@ -239,8 +254,12 @@ export class ChatRouter {
 				platformStatus: this.opts.platformStatus,
 			}, input);
 		}
-		const answer = await runTurn(session, input, { timeoutMs: this.opts.timeoutMs, onDelta: delta });
-		return answer.text || (answer.timedOut ? "本次处理超时，请稍后重试。" : "本轮未得到有效回复，请重试。");
+		const answer = await runTurn(session, input, {
+			timeoutMs: this.opts.timeoutMs,
+			onDelta: delta,
+			onProgress: slot.meta.onProgress,
+		});
+		return answer.text || (answer.timedOut ? `${ICON.warn} 本次处理超时，请稍后重试。` : `${ICON.warn} 本轮未得到有效回复，请重试。`);
 	}
 
 	sweep(): void {

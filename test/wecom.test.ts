@@ -82,6 +82,23 @@ test("handler failure replies with fallback and enter-chat sends welcome", async
 	client.stop();
 });
 
+test("进度提示与最终答复共用一条流式气泡（同一 streamId，提示 finish=false）", async () => {
+	const { transport, client } = setup();
+	client.start(async (m) => {
+		m.onProgress?.("🤔 思考中…");
+		m.onProgress?.("🔍 检索中…");
+		return "最终答复";
+	});
+	transport.emit("message.text", frame());
+	await flush();
+	assert.equal(transport.replies.length, 3);
+	assert.deepEqual(transport.replies.map((r) => r.content), ["🤔 思考中…", "🔍 检索中…", "最终答复"]);
+	assert.equal(transport.replies[0].finish, false, "进度提示不结束流");
+	assert.equal(transport.replies[2].finish, true, "最终答复结束流");
+	assert.equal(new Set(transport.replies.map((r) => r.id)).size, 1, "同一条气泡覆写内容");
+	client.stop();
+});
+
 test("transient close allows SDK reconnection; only terminal errors or kick exit", () => {
 	const { transport, client, fatals } = setup();
 	client.start(async () => "ok");

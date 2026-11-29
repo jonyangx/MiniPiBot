@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 构建 MiniPiBot 独立二进制（bun --compile：把 bun runtime + 全部 JS 依赖打包为单文件）。
+# 构建携带 MiniPiBot 应用代码的单文件启动器。Pi SDK 在目标机由 Node 从私有目录加载。
 # 用法: npm run build:bin [-- --target=bun-linux-x64]  (交叉编译目标见 bun build --help)
 set -euo pipefail
 
@@ -13,15 +13,21 @@ fi
 
 # 解析构建参数（构建脚本入口 src/bin-entry.ts 使用无守卫的 main()）
 EXTRA_ARGS=()
+OUT="dist/minipibot"
 for arg in "$@"; do
-  if [[ "$arg" == --target=* ]] || [[ "$arg" == --compile-executable-path=* ]]; then
+  if [[ "$arg" == --outfile=* ]]; then
+    OUT="${arg#--outfile=}"
+  elif [[ "$arg" == --target=* ]] || [[ "$arg" == --compile-executable-path=* ]]; then
     EXTRA_ARGS+=("$arg")
   fi
 done
 
-OUT="dist/minipibot"
-mkdir -p dist
-bun build src/bin-entry.ts \
+mkdir -p "$(dirname "$OUT")"
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+bun build src/bin-entry.ts --target=node --format=esm --outfile="$BUILD_DIR/app.mjs"
+cp scripts/bin-launcher.mjs "$BUILD_DIR/launcher.mjs"
+bun build "$BUILD_DIR/launcher.mjs" \
   --compile \
   --target=bun \
   --outfile="$OUT" \

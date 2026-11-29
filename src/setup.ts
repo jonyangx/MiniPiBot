@@ -665,13 +665,6 @@ export function removeJob(jobsPath: string, name: string): SetupResult {
 	return { action: "job", targetPath: jobsPath, summary: `任务 "${name}" 已移除（重启服务生效）` };
 }
 
-/* ---------------- 全局 pi 配置发现与概览 ---------------- */
-
-/** 全局 pi agent 目录（PI_CODING_AGENT_DIR 优先，默认 ~/.pi/agent）。 */
-export function globalPiAgentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR || path.join(process.env.HOME || "", ".pi", "agent");
-}
-
 /** 列出目标 models.json 的 provider 与模型概览（人读多行文本）。 */
 export function listModels(targetPath: string): SetupResult {
 	const models = readModelsJson(targetPath);
@@ -683,13 +676,7 @@ export function listModels(targetPath: string): SetupResult {
 			for (const id of ids) lines.push(`    · ${id}`);
 		}
 	} else {
-		lines.push("  （不存在或无效 — 可用 minipibot setup --copy-global 或 --set 初始化）");
-	}
-	const globalPath = path.join(globalPiAgentDir(), "models.json");
-	if (path.resolve(globalPath) !== path.resolve(targetPath)) {
-		lines.push(readModelsJson(globalPath)
-			? `全局 pi 配置可用作复制源: ${globalPath}（minipibot setup --copy-global）`
-			: `全局 pi 配置无 models.json: ${globalPath}`);
+		lines.push("  （不存在或无效 — 可用 minipibot setup --import-models <文件> 或 --set 初始化）");
 	}
 	return { action: "list", targetPath, summary: lines.join("\n") };
 }

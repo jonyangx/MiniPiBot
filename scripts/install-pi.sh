@@ -73,9 +73,9 @@ log "安装运行时依赖（npm ci --omit=dev）"
 ( cd "$DIR" && npm ci --omit=dev )
 sudo chown -R minipibot:minipibot "$DIR"
 
-# --- 4. 状态目录（凭据放这里，勿入库） ---
-sudo -u minipibot mkdir -p /home/minipibot/.minipibot
-chmod 700 /home/minipibot/.minipibot
+# --- 4. 安装服务用户的私有 Pi 运行时 ---
+sudo -u minipibot -H env MINIPIBOT_STATE_DIR=/home/minipibot/.minipibot \
+  node --experimental-strip-types "$DIR/src/cli.ts" pi update --extensions
 
 # --- 5. systemd 服务 ---
 log "安装 systemd unit"

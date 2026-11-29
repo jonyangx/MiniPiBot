@@ -185,13 +185,13 @@ test("removeProvider: 删除生效，不存在报错", () => {
 	assert.throws(() => removeProvider(target, "ollama"), /不存在/);
 });
 
-test("listModels: 概览含 provider 与复制源提示", () => {
+test("listModels: 概览只读取 MiniPiBot 的模型文件", () => {
 	const dir = tmpDir();
 	const target = path.join(dir, "models.json");
 	fs.writeFileSync(target, GLOBAL_SAMPLE);
 	const r = listModels(target);
 	assert.match(r.summary, /magpie/);
-	assert.match(r.summary, /全局 pi 配置/);
+	assert.doesNotMatch(r.summary, /全局 pi 配置/);
 
 	fs.unlinkSync(target);
 	const empty = listModels(target);

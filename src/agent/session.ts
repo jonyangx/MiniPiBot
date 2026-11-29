@@ -1,18 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-	createAgentSession,
-	DefaultResourceLoader,
-	ModelRegistry,
+import type {
+	AgentSession,
 	ModelRuntime,
 	SessionManager,
-	SettingsManager,
-	type AgentSession,
-	type ToolDefinition,
+	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { sanitizeId, type AppConfig } from "../config.ts";
 import type { MemoryScope } from "../memory.ts";
 import { log } from "../logger.ts";
+import { loadSdk, managedExtensionPaths } from "../sdk.ts";
+import { TurnProgress, type ProgressSink } from "../progress.ts";
+import { ICON } from "../ui.ts";
+
+/**
+ * pi SDK 经 loadSdk() 动态加载（<stateDir>/runtime，见 src/sdk.ts）。
+ * 本文件只留 type import（编译期擦除），运行时值一律来自 loader。
+ */
 
 export type BotModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
 
@@ -31,6 +35,7 @@ export async function createBotRuntime(
 	apiKey?: string,
 	opts?: { inMemoryModelStore?: boolean },
 ): Promise<BotRuntime> {
+	const { ModelRuntime } = await loadSdk(config.stateDir);
 	const modelRuntime = await ModelRuntime.create({
 		authPath: path.join(config.agentDir, "auth.json"),
 		// 省略会回退 ~/.pi/agent/models.json；null 显式禁用全局配置与磁盘模型缓存。
@@ -58,7 +63,8 @@ export async function createBotRuntime(
  * 每个会话一个私有目录的持久 JSONL（多轮对话跨 TTL/重启存续）。
  * 超过 sessionMaxBytes 轮转为 chat.old（仅保留一份），有界磁盘占用。
  */
-export function openChatSessionManager(config: AppConfig, chatKey: string): SessionManager {
+export async function openChatSessionManager(config: AppConfig, chatKey: string): Promise<SessionManager> {
+	const { SessionManager } = await loadSdk(config.stateDir);
 	const dir = path.join(config.stateDir, "sessions", sanitizeId(chatKey));
 	fs.mkdirSync(dir, { recursive: true });
 	// SDK 使用时间戳/UUID 文件名，必须检查实际 getSessionFile()。
@@ -124,8 +130,10 @@ export async function createBotSession(opts: {
 	sessionManager?: SessionManager;
 	customTools?: ToolDefinition[];
 	memory?: MemoryScope;
+	loadExtensions?: boolean;
 }): Promise<AgentSession> {
 	const { config } = opts;
+	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager } = await loadSdk(config.stateDir);
 	const settings = SettingsManager.inMemory({
 		cacheWarming: "off",
 		compaction: { enabled: true },
@@ -142,7 +150,10 @@ export async function createBotSession(opts: {
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
-		additionalExtensionPaths: listExtensionFiles(config.extensionsDir),
+		additionalExtensionPaths: opts.loadExtensions === false ? [] : [
+			...listExtensionFiles(config.extensionsDir),
+			...managedExtensionPaths(config.stateDir),
+		],
 		// Explicit skill mount: <stateDir>/skills is the only skill source exposed to the bot.
 		additionalSkillPaths: [path.join(config.stateDir, "skills")],
 		appendSystemPrompt: [SESSION_RULES, ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
@@ -182,6 +193,9 @@ export interface TurnResult {
 	timedOut: boolean;
 }
 
+/** 首条进度提示的延迟（秒回轮次不提示，慢轮次才播报）。 */
+const PROGRESS_FIRST_DELAY_MS = 1200;
+
 /**
  * 一轮对话：prompt 前先订阅，超时 abort。返回值只取**本轮** message_end 的
  * assistant 文本——getLastAssistantText() 在失败/中止轮会漏回上一轮答案，
@@ -196,17 +210,24 @@ export type TurnSession = Pick<AgentSession,
 export async function runTurn(
 	session: TurnSession,
 	text: string,
-	opts: { timeoutMs?: number; onDelta?: (delta: string) => void } = {},
+	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink } = {},
 ): Promise<TurnResult> {
 	let last = "";
+	// 进度播报：等待期告诉用户在做什么（工具调用 / 思考 / 组织回答）。
+	// 首条提示延迟 1.2s：秒回轮次不提示，慢轮次才播报。
+	const progress = new TurnProgress(opts.onProgress, { delayMs: PROGRESS_FIRST_DELAY_MS });
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "message_end") {
 			if ((event.message as { role?: string }).role === "assistant") last = assistantText(event.message);
-		} else if (opts.onDelta && event.type === "message_update") {
+		} else if (event.type === "message_update") {
 			const ev = event.assistantMessageEvent;
-			if (ev?.type === "text_delta" && typeof ev.delta === "string") opts.onDelta(ev.delta);
+			if (opts.onDelta && ev?.type === "text_delta" && typeof ev.delta === "string") opts.onDelta(ev.delta);
+			progress.fromEvent(event);
+		} else {
+			progress.fromEvent(event);
 		}
 	});
+	progress.hint(`${ICON.thinking} 思考中…`);
 	let timedOut = false;
 	const timer =
 		opts.timeoutMs && opts.timeoutMs > 0
@@ -222,6 +243,7 @@ export async function runTurn(
 			await session.waitForIdle(); // 包括 SDK 自动重试/队列，agent_settled 才算本轮完成
 		} finally {
 			if (timer) clearTimeout(timer);
+			progress.dispose(); // 丢弃未发出的延迟提示
 			unsubscribe();
 		}
 	}
@@ -229,6 +251,7 @@ export async function runTurn(
 }
 
 /** 供 memory extraction 注入，避免子代理摸到用户全局凭据。 */
-export function memoryModelRegistry(modelRuntime: ModelRuntime): ModelRegistry {
+export async function memoryModelRegistry(stateDir: string, modelRuntime: ModelRuntime) {
+	const { ModelRegistry } = await loadSdk(stateDir);
 	return new ModelRegistry(modelRuntime);
 }
