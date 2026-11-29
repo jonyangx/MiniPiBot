@@ -1,0 +1,505 @@
+{
+  "records": [
+    {
+      "id": "run-source-deploy",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "应用的源码部署入口为 src/index.ts，使用 Node 的 TypeScript 类型剥离运行。包要求 Node ≥22.19.0，npm run build 仅执行 tsc --noEmit，npm 暴露的 minipibot 命令由 bin/minipibot.js 承接。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "package.json:6",
+          "symbol": "bin"
+        },
+        {
+          "type": "source",
+          "location": "package.json:9",
+          "symbol": "engines"
+        },
+        {
+          "type": "source",
+          "location": "package.json:13",
+          "symbol": "scripts"
+        },
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:11",
+          "symbol": "ExecStart"
+        }
+      ]
+    },
+    {
+      "id": "run-systemd-deploy",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "随仓库交付的 systemd unit 在 /opt/minipibot 以源码形态启动，Node old-space 上限为 256 MiB，服务设 Restart=always、5 秒重启间隔以及 350M/450M 的 MemoryHigh/MemoryMax。安装脚本面向 ARM64，其他架构打印警告后继续。脚本要求 systemctl，安装应用生产依赖和私有 Pi 运行时，再安装并启用 unit。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:8",
+          "symbol": "WorkingDirectory"
+        },
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:11",
+          "symbol": "ExecStart"
+        },
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:16",
+          "symbol": "Restart"
+        },
+        {
+          "type": "source",
+          "location": "scripts/install-pi.sh:33",
+          "symbol": "systemctl"
+        },
+        {
+          "type": "source",
+          "location": "scripts/install-pi.sh:72",
+          "symbol": "npm ci"
+        },
+        {
+          "type": "source",
+          "location": "scripts/install-pi.sh:82",
+          "symbol": "systemd unit"
+        }
+      ]
+    },
+    {
+      "id": "run-compiled-launcher",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "build:bin 用 Bun 先生成面向 Node 的 ESM 应用，再编译带应用负载的启动器，macOS 构建执行临时签名。启动器在临时目录写出负载，调用 PATH 上的 node 执行并传递原执行文件路径。二进制部署仍依赖 Node 和状态目录内的私有 Pi 运行时。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "scripts/build-bin.sh:28",
+          "symbol": "bun build"
+        },
+        {
+          "type": "source",
+          "location": "scripts/build-bin.sh:38",
+          "symbol": "codesign"
+        },
+        {
+          "type": "source",
+          "location": "scripts/bin-launcher.mjs:8",
+          "symbol": "mkdtempSync"
+        },
+        {
+          "type": "source",
+          "location": "scripts/bin-launcher.mjs:12",
+          "symbol": "spawn"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/sdk.ts:112",
+          "symbol": "loadPackage"
+        }
+      ]
+    },
+    {
+      "id": "run-service-backends",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "CLI 在 Linux 检测到 systemd 及已安装 unit 时通过 systemctl 管理服务，否则使用内置守护进程及状态目录下的 minipibot.pid。编译版 start 直接在前台运行。另有发布脚本以 nohup 启动二进制的 run 子命令，通过 launcher.pid 中保存的进程标识定位待停止进程。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/service.ts:13",
+          "symbol": "resolveBackend"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/service.ts:34",
+          "symbol": "pidFilePath"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/service.ts:74",
+          "symbol": "daemonStart"
+        },
+        {
+          "type": "source",
+          "location": "src/cli.ts:269",
+          "symbol": "main"
+        },
+        {
+          "type": "source",
+          "location": "scripts/start.sh:30",
+          "symbol": "read_running_pid"
+        },
+        {
+          "type": "source",
+          "location": "scripts/start.sh:48",
+          "symbol": "nohup"
+        },
+        {
+          "type": "source",
+          "location": "scripts/start.sh:66",
+          "symbol": "kill"
+        }
+      ]
+    },
+    {
+      "id": "run-private-sdk-loading",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "SDK 和 pi-memory 从 <stateDir>/runtime/current 指向的私有发布目录动态加载，加载器校验包入口的真实路径并把 Pi agent 目录设为 <stateDir>/.pi。当前发布按进程和状态目录固定，PID 使用记录协助保留仍在使用的发布。只有 Node 测试上下文且 MINIPIBOT_TEST_SDK=1 时才允许回退至应用依赖。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/infra/sdk.ts:15",
+          "symbol": "currentRuntime"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/sdk.ts:66",
+          "symbol": "pruneOldRuntimes"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/sdk.ts:85",
+          "symbol": "activeRelease"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/sdk.ts:112",
+          "symbol": "loadPackage"
+        }
+      ]
+    },
+    {
+      "id": "run-private-sdk-management",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "pi install/update/uninstall 通过状态目录级运行时锁串行。安装基于私有清单并可合入显式 npm 扩展，将候选依赖装入发布目录，验证后用 rename 切换 current；失败清理未激活候选。卸载删除 runtime 与本地 extensions 目录，保留会话、记忆和凭据。正在运行的服务重启后采用新发布。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/pi-runtime.ts:32",
+          "symbol": "parseSources"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/pi-runtime.ts:45",
+          "symbol": "withRuntimeLock"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/pi-runtime.ts:114",
+          "symbol": "installRuntime"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/pi-runtime.ts:160",
+          "symbol": "uninstallRuntime"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/pi-runtime.ts:166",
+          "symbol": "runPiCommand"
+        }
+      ]
+    },
+    {
+      "id": "run-jobs",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "setup job 管理 jobs.json，运行端在服务启动时读入，JSON 缺失时兼容 jobs.yaml，读取或解析异常回退为空列表。调度器用定时器按任务名防重入并隔离异常。每次任务开内存会话，有企微客户端与通知目标时推送结果，其余情况输出到终端。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/setup-cli.ts:120",
+          "symbol": "setupJob"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:633",
+          "symbol": "addJob"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/scheduler.ts:11",
+          "symbol": "loadJobs"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/scheduler.ts:51",
+          "symbol": "Scheduler.start"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/scheduler.ts:62",
+          "symbol": "Scheduler.tick"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:152",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:161",
+          "symbol": "serveMain"
+        }
+      ]
+    },
+    {
+      "id": "run-update",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "/update 走宿主固定运维入口。更新要求 Git 仓库和干净工作树，以进程内标记及有状态目录时的运行时锁串行；fetch origin 后检测目标版本变化，再重置源码并安装生产依赖。编译部署在源码变更时构建候选并执行 help 冒烟，随私有运行时激活切换二进制。失败时按已完成的步骤尝试恢复二进制、HEAD 和 node_modules，成功才触发重启。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:62",
+          "symbol": "systemCommandReply"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:89",
+          "symbol": "runUpdate"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:105",
+          "symbol": "doRunUpdate"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:155",
+          "symbol": "compiled executable activation"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:182",
+          "symbol": "update rollback"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:208",
+          "symbol": "restart"
+        }
+      ]
+    },
+    {
+      "id": "run-restart",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "/update 与 /restart 的聊天入口仅授权单聊管理员，群聊交回后续路由。常驻服务的重启回调延迟 2 秒进入关停并依赖 systemd Restart=always 拉起；终端聊天用服务管理后端请求重启。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:62",
+          "symbol": "systemCommandReply"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:79",
+          "symbol": "runRestart"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:111",
+          "symbol": "restart callback"
+        },
+        {
+          "type": "source",
+          "location": "src/cli.ts:226",
+          "symbol": "terminal restart"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/service.ts:146",
+          "symbol": "restartService"
+        },
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:16",
+          "symbol": "Restart"
+        }
+      ]
+    },
+    {
+      "id": "run-recovery",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "运行记录位于 <stateDir>/run-state.json，记录启动 PID、时间及关停结果，最多保留 50 条，以权限 0600 的临时文件替换。恢复检查依据末次记录及 PID 存活判定上次运行状态；未留下退出记录且进程已消失时可判为非正常退出，原因须从其他证据确认。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/recovery.ts:16",
+          "symbol": "RECOVERY_FILE"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/recovery.ts:63",
+          "symbol": "recoveryFilePath"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/recovery.ts:91",
+          "symbol": "writeRecoveryFile"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/recovery.ts:114",
+          "symbol": "assessPriorRun"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/recovery.ts:156",
+          "symbol": "beginRun"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/recovery.ts:177",
+          "symbol": "markEnd"
+        }
+      ]
+    },
+    {
+      "id": "run-doctor",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "doctor 汇报状态目录及权限、模型凭据与环境引用、企微配置、服务后端和恢复信息等检查结果。--fix 执行检查项提供的修复，例如创建缺失目录与收紧权限；报告含 error 时退出码为 1。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/doctor.ts:107",
+          "symbol": "permissionChecks"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/doctor.ts:148",
+          "symbol": "runDoctor"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/doctor.ts:197",
+          "symbol": "mkdirSync"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/doctor.ts:274",
+          "symbol": "systemd status"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/doctor.ts:430",
+          "symbol": "doctorExitCode"
+        }
+      ]
+    },
+    {
+      "id": "run-other-state-writers",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "聊天会话存入状态目录下的 sessions，按会话键派生路径，重开时将超限 transcript 轮转为 chat.old。永久审批通过 JSON 原子写入器保存，日志写入状态目录 logs 并按 50 MiB 和最多 3 个文件轮转。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:66",
+          "symbol": "openChatSessionManager"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:82",
+          "symbol": "persistNewChatSession"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:80",
+          "symbol": "writeJsonAtomic"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:9",
+          "symbol": "MAX_LOG_BYTES"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:277",
+          "symbol": "RotatingLogger.write"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:41",
+          "symbol": "serveMain"
+        }
+      ]
+    },
+    {
+      "id": "shared-pi-measurements",
+      "state": "unknown",
+      "confidence": "low",
+      "summary": "树莓派 4 的导入 RSS、十轮后 RSS 和峰值 RSS 缺少仓库内设备实测。MemoryHigh 和 MemoryMax 是服务配置值，AGENTS 中的 Pi 内存区间是估算。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:17",
+          "symbol": "systemd 配置"
+        }
+      ],
+      "basis": [
+        "AGENTS.md"
+      ],
+      "written_basis": [
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:73",
+          "symbol": "资源预算"
+        },
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:137",
+          "symbol": "验证状态"
+        }
+      ]
+    }
+  ],
+  "inventory": [
+    {
+      "asset": "bin/minipibot.js",
+      "source": "bin/minipibot.js:1"
+    },
+    {
+      "asset": "scripts/bin-launcher.mjs",
+      "source": "scripts/bin-launcher.mjs:1"
+    },
+    {
+      "asset": "scripts/build-bin.sh",
+      "source": "scripts/build-bin.sh:1"
+    },
+    {
+      "asset": "scripts/install-pi.sh",
+      "source": "scripts/install-pi.sh:1"
+    },
+    {
+      "asset": "scripts/restart.sh",
+      "source": "scripts/restart.sh:1"
+    },
+    {
+      "asset": "scripts/start.sh",
+      "source": "scripts/start.sh:1"
+    },
+    {
+      "asset": "scripts/stop.sh",
+      "source": "scripts/stop.sh:1"
+    },
+    {
+      "asset": "deploy/minipibot.service",
+      "source": "deploy/minipibot.service:1"
+    },
+    {
+      "asset": "deploy/models.example.json",
+      "source": "deploy/models.example.json:1"
+    },
+    {
+      "asset": "deploy/pi-runtime.json",
+      "source": "deploy/pi-runtime.json:1"
+    }
+  ]
+}

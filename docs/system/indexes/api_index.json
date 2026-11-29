@@ -1,0 +1,274 @@
+{
+  "records": [
+    {
+      "id": "chat-ws-stream",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "企微文本进度使用 finish=false 的 replyStream，最终首片复用 streamId 并以 finish=true 覆写进度。最终答复按 UTF-8 码点切成至多 20,480 字节的片段，后续片各用新流。主动推送以同样的分片上限逐次发送 Markdown。回复失败只记日志。分片和进度协议由 fake transport 测试覆盖。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:22",
+          "symbol": "STREAM_CHUNK_BYTES"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:141",
+          "symbol": "start"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:195",
+          "symbol": "replyText"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:204",
+          "symbol": "streamHint"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:211",
+          "symbol": "pushMarkdown"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:287",
+          "symbol": "chunkUtf8"
+        },
+        {
+          "type": "source",
+          "location": "test/channel/wecom.test.ts:77",
+          "symbol": "reply and proactive messages respect byte limit and preserve Unicode"
+        },
+        {
+          "type": "source",
+          "location": "test/channel/wecom.test.ts:103",
+          "symbol": "进度提示与最终答复共用一条流式气泡"
+        }
+      ]
+    },
+    {
+      "id": "chat-command-registry",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "默认 ChatRouter 注册表包括 /models、/model、/status、/new、/work、/code、/fetch、/doc、/pack。网页命令还匹配 /skill:fetch-url 及指定句式的公开 URL 请求。这些处理器都是队列屏障，路由在会话资源准备完成后执行首个匹配项。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:112",
+          "symbol": "constructor"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:174",
+          "symbol": "findCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:283",
+          "symbol": "runOnce"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:182",
+          "symbol": "FETCH_COMMAND"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:185",
+          "symbol": "fetchCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:237",
+          "symbol": "defaultCommands"
+        }
+      ]
+    },
+    {
+      "id": "chat-model-status-new",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "单聊可用 /models 与 /model 查看或切换模型，群聊拒绝。服务将生效列表限定为配置目录中已启用的条目加配置默认模型，启用名单缺失或为空时使用整个配置目录加默认模型，实际切换还要求运行时能解析该模型。选择按 chatKey 存于进程内，可在槽重建时恢复。/status 单聊和群聊均可读，统计中的排队数取各槽 pending 之和，包含在途轮次。/new 仅限单聊，创建新的持久会话。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/assembly.ts:56",
+          "symbol": "configuredModelList"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:125",
+          "symbol": "handle"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:283",
+          "symbol": "runOnce"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:92",
+          "symbol": "statusCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:139",
+          "symbol": "newSessionCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:242",
+          "symbol": "modelCommands"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:219",
+          "symbol": "群聊 /models、/model 被门禁拒绝"
+        },
+        {
+          "type": "source",
+          "location": "test/e2e.test.ts:183",
+          "symbol": "e2e: /new opens a fresh persistent session and keeps pi-memory out of the reply"
+        }
+      ]
+    },
+    {
+      "id": "chat-privileged-commands",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "/work 查询或选择工作区，/code 默认将任务提交给 Pi，也允许显式选 claude 或 agy，经宿主调用外部引擎。/fetch 可读取网页或调用独立的摘要会话，/doc 和 /pack 经工作区能力读文档与打包。命令处理器要求对应能力已装配且处于单聊。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:151",
+          "symbol": "workCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:162",
+          "symbol": "codeCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:185",
+          "symbol": "fetchCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:207",
+          "symbol": "docCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:222",
+          "symbol": "packCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:102",
+          "symbol": "summarizePage"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:162",
+          "symbol": "createChatResource"
+        }
+      ]
+    },
+    {
+      "id": "chat-approval-scopes",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "有效待批项会先被消费。`/approve` 随后启动本次执行。`/approve session` 先按 chatKey 和规范化命令保存默认 30 分钟的内存授权，清理时钟独立于 ChatRouter 会话回收。`/approve always` 在永久列表尚无该命令时，先同步写入进程共享的 `approvals.json`，默认上限 100 项。已有该命令时跳过写入，随后仍启动本次执行。需要写入时若持久化抛错，本次待批已消费，尚未进入执行。`/approvals` 默认列出永久记录，`/approvals clear` 清空它们。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:120",
+          "symbol": "ApprovalGate.handleText"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:134",
+          "symbol": "ApprovalGate.handleText"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:136",
+          "symbol": "ApprovalGate.handleText"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:145",
+          "symbol": "handleApprovalsList"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:27",
+          "symbol": "审批默认值"
+        }
+      ]
+    },
+    {
+      "id": "chat-ws-welcome",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "收到 `event.enter_chat` 后，通道通过 `replyWelcome` 发送文本欢迎语。发送 promise 被拒绝时记录 `[wecom] welcome failed`，该分支未进入 ChatRouter。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:168",
+          "symbol": "event.enter_chat"
+        }
+      ]
+    }
+  ],
+  "inventory": [
+    {
+      "kind": "on",
+      "operation": "connected",
+      "source": "src/channel/wecom.ts:107"
+    },
+    {
+      "kind": "on",
+      "operation": "authenticated",
+      "source": "src/channel/wecom.ts:108"
+    },
+    {
+      "kind": "on",
+      "operation": "reconnecting",
+      "source": "src/channel/wecom.ts:109"
+    },
+    {
+      "kind": "on",
+      "operation": "error",
+      "source": "src/channel/wecom.ts:113"
+    },
+    {
+      "kind": "on",
+      "operation": "disconnected",
+      "source": "src/channel/wecom.ts:119"
+    },
+    {
+      "kind": "on",
+      "operation": "event.disconnected_event",
+      "source": "src/channel/wecom.ts:123"
+    },
+    {
+      "kind": "on",
+      "operation": "message.text",
+      "source": "src/channel/wecom.ts:128"
+    },
+    {
+      "kind": "on",
+      "operation": "message.file",
+      "source": "src/channel/wecom.ts:156"
+    },
+    {
+      "kind": "on",
+      "operation": "event.enter_chat",
+      "source": "src/channel/wecom.ts:167"
+    }
+  ]
+}

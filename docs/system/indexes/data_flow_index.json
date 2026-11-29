@@ -1,0 +1,210 @@
+{
+  "records": [
+    {
+      "id": "data-turn-settlement",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "runTurn 在 prompt 前订阅事件，流式增量来自 text_delta，最终文本来自本次订阅期间最后一个 assistant message_end。超时和外部停止调用 SDK abort，返回前还等待 waitForIdle 并清理监听和定时器。超时是发出中止请求的时点，可能返回本轮已经得到的部分文本。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:207",
+          "symbol": "assistantText"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:241",
+          "symbol": "runTurn"
+        }
+      ]
+    },
+    {
+      "id": "data-memory-snapshot",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "宿主在会话装配时把 MemoryStore 格式化快照追加到系统提示。memory_add、memory_replace、memory_remove 的 execute 正常返回后重读磁盘刷新 store，刷新失败仅记录日志并保留工具返回结果。读取源码可确认装配时注入和 store 刷新，已创建会话的系统提示没有由该包装器重新设置。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/memory.ts:35",
+          "symbol": "WRITE_TOOLS"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/memory.ts:37",
+          "symbol": "createMemoryScope"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:183",
+          "symbol": "createBotSession"
+        }
+      ]
+    },
+    {
+      "id": "data-attachment-stage",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "服务下载附件时允许 8 MiB 加 32 字节的传输量，按需解密后交给收件箱，收件箱只保存非空且不超过 8 MiB 的内容。文件名净化后写入配置 tmpDir 下的 wecom-attachments/attachment-* 独立目录，文件以 0600 和独占创建。接收门限为暂存数加在途任务数达到 8，或同时下载达到 2。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:64",
+          "symbol": "download"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:6",
+          "symbol": "MAX_ATTACHMENT_BYTES"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:40",
+          "symbol": "safeName"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:107",
+          "symbol": "receive"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:116",
+          "symbol": "save"
+        }
+      ]
+    },
+    {
+      "id": "data-attachment-cache",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "审批处理之后、普通聊天路由之前，收件箱接收该会话的非空非斜杠文本。首次需要正文时调用 documentMarkdown，解析成功后缓存结果并刷新 15 分钟有效期。转 Markdown 直接返回，提问或总结每次使用新的内存模型会话，并禁用扩展和技能且不注入工具或记忆，完成后释放会话。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:69",
+          "symbol": "parse"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:70",
+          "symbol": "analyse"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:165",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:154",
+          "symbol": "handleText"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:173",
+          "symbol": "ensureMarkdown"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:179",
+          "symbol": "process"
+        }
+      ]
+    },
+    {
+      "id": "data-document-preview",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "ZIP、7z、TAR 可列表并按指定成员预览，成员名先过敏感检查。TAR 预览及 gzip 解包使用 stateDir/tmp/archive-* 临时目录并在 finally 删除。gzip 解包后视为 TAR 列表或文本。附件 Markdown 复用文档提取，给正文加净化标题，XLSX 的制表符分节转换成 Markdown 表格。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:116",
+          "symbol": "withScratch"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:133",
+          "symbol": "readDocumentPath"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:177",
+          "symbol": "readArchiveMember"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:230",
+          "symbol": "tsvSectionsToMarkdown"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:247",
+          "symbol": "documentMarkdown"
+        }
+      ]
+    },
+    {
+      "id": "data-archive-publish",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "打包支持 ZIP、7z 和单文件 gzip，缺省目录输出 .zip、文件输出 .gz。目录打包的目标必须在源目录之外，收集源条目并检查敏感路径后在输出父目录暂存。暂存文件 chmod 0600 后用硬链接发布，目标已存在时保持原文件，随后清理暂存目录。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:197",
+          "symbol": "packArchivePath"
+        },
+        {
+          "type": "source",
+          "location": "tools/archives.ts:287",
+          "symbol": "collectArchiveSources"
+        }
+      ]
+    },
+    {
+      "id": "data-attachment-inflight",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "取消、新附件替换与过期清扫删除的是收件箱条目及原件目录。已经拿到正文、进入独立模型会话的分析仍可结束并尝试回复。关闭收件箱先触发下载和解析阶段检查的中止信号，再等待所跟踪工作。模型分析调用使用自己的轮次预算。企微 `/stop` 转交 ChatRouter，清空未取出的缓冲消息，并在存在可中止轮时发出 abort。附件分析在 Router 外运行，会继续使用自己的轮次预算。终端 REPL 直接走路由，没有企微的 `/stop` 分发分支。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:99",
+          "symbol": "AttachmentInbox.close"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:154",
+          "symbol": "AttachmentInbox.handleText"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:179",
+          "symbol": "AttachmentInbox.process"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:70",
+          "symbol": "analyse"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:169",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:330",
+          "symbol": "ChatRouter.stop"
+        },
+        {
+          "type": "source",
+          "location": "src/cli.ts:106",
+          "symbol": "terminal chat"
+        }
+      ]
+    }
+  ]
+}

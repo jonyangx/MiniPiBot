@@ -1,0 +1,75 @@
+{
+  "records": [
+    {
+      "id": "shared-wecom-intent",
+      "state": "approved_intent",
+      "confidence": "high",
+      "summary": "项目记录的已确认接入约束是使用企业微信 AI Bot 长连接支持双向聊天，无需公网回调；当前实际接入见接口篇。项目记录提供意图来源，仓库没有结构化 Accepted ADR 可用于逐项落实判定。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:2",
+          "symbol": "SDK import"
+        }
+      ],
+      "basis": [
+        "AGENTS.md"
+      ],
+      "written_basis": [
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:15",
+          "symbol": "项目定位"
+        }
+      ]
+    },
+    {
+      "id": "shared-approval-record-conflict",
+      "state": "unknown",
+      "confidence": "medium",
+      "summary": "项目记录一处以用户定则要求白名单外自由 shell 一律拒绝，复用清单也记载曾否决交互审批。相邻章节描述管理员三级审批。当前代码有审批入口，显式批准调用 shell，且保存会话或永久授权后，Bash 工具再次命中该授权仍会拒绝执行。历史记录与实现存在差异。审批例外的批准范围、认可的执行器以及持久授权的预期语义在冻结记录中缺少可核对的正式决策，按待确认处理。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:83",
+          "symbol": "审批装配"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:89",
+          "symbol": "审批执行器"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:126",
+          "symbol": "审批写路径"
+        },
+        {
+          "type": "source",
+          "location": "tools/bash.ts:159",
+          "symbol": "工具执行路径"
+        }
+      ],
+      "basis": [
+        "AGENTS.md"
+      ],
+      "written_basis": [
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:102",
+          "symbol": "shell 安全原则"
+        },
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:103",
+          "symbol": "命令审批"
+        },
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:128",
+          "symbol": "复用清单"
+        }
+      ]
+    }
+  ]
+}
