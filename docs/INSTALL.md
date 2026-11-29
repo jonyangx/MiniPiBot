@@ -91,6 +91,12 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 
 若本机代理启用了 Fake-IP，网页工具可能收到 `198.18.0.0/15` 内的保留地址。可在 `<stateDir>/.env` 设置 `MINIPIBOT_FETCH_DNS_SERVERS`，填可达且信任的 DNS 地址（逗号分隔），再重启。只有系统 DNS 返回的地址全部属于该代理网段时，网页工具才使用备用 DNS，随后仍校验解析结果和每次重定向。
 
+## 命令审批与停止
+
+管理员单聊开启命令审批（默认开启，`MINIPIBOT_APPROVAL_MODE=admin`）：模型请求的白名单外命令不会执行，而是回复审批卡——回复 `/approve` 仅本次执行、`/approve session` 本会话内同命令免批、`/approve always` 永久放行（写入 `<stateDir>/approvals.json`）、`/deny` 取消；60 秒未回复自动取消。`/approvals list` 与 `/approvals clear` 管理永久放行列表。敏感目标与硬拒清单命令先于审批直接拒绝，不可经审批放行；shell 元字符命令（管线/重定向）维持拒绝。
+
+处理过程中发送 `/stop` 可中止当前任务：在途轮以「已停止本轮处理」结束，排队消息回执未处理。编码任务（编码工作区与外部 CLI）的超时预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。
+
 ## 接收文档附件（企业微信）
 
 管理员在企业微信单聊发送文件附件后，MiniPiBot 会下载到 `<stateDir>/tmp/wecom-attachments/` 下的专用临时目录（600 权限），并提示直接用自然语言描述处理需求——例如回复「总结」或直接提问；也可以回复「取消」放弃并删除临时文件。确认前不会解析内容；解析出的 Markdown 会缓存，同一附件可多轮追问，直至取消、15 分钟超时或发送新附件替换。临时文件到期自动清理。支持格式与 `/doc` 一致（txt/md、docx、xlsx、pptx、pdf，压缩包 zip/tar/gz/7z 先列出成员）；大小上限 8 MiB，下载经 SSRF 校验（HTTPS、公网地址、逐跳重定向校验）；解析失败会提示并可重试或取消。

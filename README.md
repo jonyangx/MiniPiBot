@@ -53,6 +53,8 @@ tail -f "$HOME/.minipibot/logs/launcher.log"  # Ctrl+C 退出日志查看
 | `~/.minipibot/jobs.json` | 定时任务的运行间隔和提示词 |
 | `~/.minipibot/hooks.json` | 消息、轮次结束和命令事件的 hooks |
 | `MINIPIBOT_ADMIN_USERIDS` | 逗号分隔的企微管理员 ID，可在单聊使用运维工具 |
+| `MINIPIBOT_APPROVAL_MODE` | `admin`（默认）：管理员单聊白名单外命令转三级审批卡；`off` = 纯白名单拒绝 |
+| `MINIPIBOT_CODING_TIMEOUT_MS` | `600000`：编码任务超时（模型编码轮与外部 CLI 共用） |
 | `WECOM_NOTIFY_CHATID` | 任务推送目标，单聊填 userid，群聊填 chatid |
 | `MINIPIBOT_STATE_DIR` | 覆盖状态目录，默认 `~/.minipibot` |
 
