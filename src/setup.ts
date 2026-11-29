@@ -338,6 +338,26 @@ export function addModel(modelsPath: string, providerName: string, modelId: stri
 	};
 }
 
+/**
+ * --add-model 的生效语义（copy-global 用户主路径）：确保目录中有该条目（已有不算错，
+ * 否则 copy-global 复制的条目永远无法经 --add-model 启用）并启用进 /models 生效列表
+ * （cli 侧紧随 enableModel）。目录没有则新增。
+ */
+export function ensureModel(modelsPath: string, providerName: string, modelId: string): SetupResult {
+	try {
+		return addModel(modelsPath, providerName, modelId);
+	} catch (err) {
+		if (!/已存在于 provider/.test((err as Error).message)) throw err;
+		return {
+			action: "set",
+			targetPath: modelsPath,
+			provider: providerName,
+			modelId,
+			summary: `模型 ${providerName}/${modelId} 已在目录中（已启用进生效列表）`,
+		};
+	}
+}
+
 /** 从源 models.json 复制到目标路径（原样复制，保留未知字段；覆盖需显式 overwrite）。 */
 export function copyModelsJson(sourcePath: string, targetPath: string, opts?: { overwrite?: boolean }): SetupResult {
 	if (!fs.existsSync(sourcePath)) throw new Error(`源文件不存在: ${sourcePath}`);

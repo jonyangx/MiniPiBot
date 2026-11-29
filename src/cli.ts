@@ -27,6 +27,7 @@ import {
 	copyModelsJson,
 	enableModel,
 	enabledModelsPath,
+	ensureModel,
 	globalPiAgentDir,
 	listJobs,
 	listModels,
@@ -229,7 +230,7 @@ function runSetupCommand(config: AppConfig, argv: string[]): number {
 		} else if (flag === "--add-model") {
 			const [provider, modelId] = rest.filter((s) => !s.startsWith("--"));
 			if (!provider || !modelId) throw new Error("用法: minipibot setup --add-model <provider> <modelId>");
-			result = addModel(target, provider, modelId);
+			result = ensureModel(target, provider, modelId);
 			// 显式添加 = 生效；copy-global 复制的目录条目不自动生效（运营者按需 --add-model）。
 			enableModel(enabledModelsPath(config.stateDir), provider, modelId);
 		} else if (flag === "--copy-global") {

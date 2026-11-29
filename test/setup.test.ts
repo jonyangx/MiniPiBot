@@ -9,6 +9,7 @@ import {
 	copyModelsJson,
 	enableModel,
 	enabledModelsPath,
+	ensureModel,
 	expandEnvRef,
 	listJobs,
 	listModels,
@@ -471,4 +472,27 @@ test("enabled 模型列表：enableModel 去重原子写、readEnabledModels 跳
 	// 非法条目读取时跳过（不抛错）
 	fs.writeFileSync(p, JSON.stringify({ models: ["ok/a", "no-slash", 42, null, "x/y/z"] }));
 	assert.deepEqual(readEnabledModels(p), ["ok/a", "x/y/z"]);
+});
+
+test("ensureModel: 目录已有条目不报错（--add-model = 确保存在 + 启用），无条目则新增", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-en2-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const modelsPath = path.join(dir, "models.json");
+	fs.writeFileSync(modelsPath, GLOBAL_SAMPLE);
+	const enabled = enabledModelsPath(dir);
+
+	// copy-global 后的主路径：目录已有该模型 → 不报错，cli 侧紧随 enableModel
+	const r1 = ensureModel(modelsPath, "magpie", "zhipu/glm-5.3-flash");
+	assert.match(r1.summary, /已在目录中/);
+	assert.deepEqual(providerModelIds(readModelsJson(modelsPath)!.providers.magpie), ["group/free", "zhipu/glm-5.3-flash"], "目录不被破坏");
+	enableModel(enabled, "magpie", "zhipu/glm-5.3-flash");
+	assert.deepEqual(readEnabledModels(enabled), ["magpie/zhipu/glm-5.3-flash"]);
+
+	// 目录没有 → 正常新增
+	const r2 = ensureModel(modelsPath, "magpie", "minimax-cn/MiniMax-M3.1-Flash");
+	assert.match(r2.summary, /已加入/);
+	assert.ok(providerModelIds(readModelsJson(modelsPath)!.providers.magpie).includes("minimax-cn/MiniMax-M3.1-Flash"));
+
+	// 其他错误（provider 缺失等）照常抛出
+	assert.throws(() => ensureModel(modelsPath, "ghost", "x"), /不存在或类型异常/);
 });
