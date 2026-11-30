@@ -13,12 +13,12 @@
 <a id="chat-role-matrix"></a>
 **`observed`** 群聊固定无装配工具和私有记忆。每个单聊按会话 key 装配私有记忆，普通单聊仅在全用户工具开关开启时额外得到白名单 Bash。管理员单聊和本机 operator 额外得到白名单 Bash、公开网页工具、配置后才注入的 A2A、文档与打包工具及 Pi 工作区编码工具，并允许加载扩展。外部编码引擎通过宿主 /code 选择。
 
-来源: src/assembly.ts:32 (buildChatToolset) [查看源码](../../src/assembly.ts#L32)；来源: src/assembly.ts:85 (trustFor) [查看源码](../../src/assembly.ts#L85)
+来源: src/chat/assembly.ts:32 (buildChatToolset) [查看源码](../../src/chat/assembly.ts#L32)；来源: src/chat/assembly.ts:85 (trustFor) [查看源码](../../src/chat/assembly.ts#L85)
 
 <a id="chat-scheduler-turns"></a>
 **`observed`** 调度任务为每次执行创建独立会话，关闭扩展并只注入共享白名单 Bash 工具。轮次使用普通超时，服务持有企微客户端且配置了通知目标时尝试推送 Markdown，未检查当前连接状态。缺少客户端或通知目标时把结果写入日志。推送失败进入调度器错误日志。会话在 finally 中释放，在途任务由服务跟踪以供关停等待。
 
-来源: src/serve.ts:150 (scheduler report) [查看源码](../../src/serve.ts#L150)；来源: src/serve.ts:144 (serveMain) [查看源码](../../src/serve.ts#L144)
+来源: src/ops/serve.ts:150 (scheduler report) [查看源码](../../src/ops/serve.ts#L150)；来源: src/ops/serve.ts:144 (serveMain) [查看源码](../../src/ops/serve.ts#L144)
 
 ## 模块职责说明
 
@@ -30,7 +30,7 @@
 <a id="data-session-assembly"></a>
 **`observed`** 会话使用内存设置，关闭缓存保温和 thinking，启用压缩及最多三次重试。资源加载器关闭默认自动发现，显式传入的受管理扩展和 stateDir/skills 挂载受调用选项控制。SDK 内建工具关闭，宿主注入自定义工具和可选记忆工具。未传 SessionManager 时使用内存会话，定时任务每次创建并在结束时释放。
 
-来源: src/agent/session.ts:148 (createBotSession) [查看源码](../../src/agent/session.ts#L148)；来源: src/serve.ts:146 (serveMain) [查看源码](../../src/serve.ts#L146)
+来源: src/agent/session.ts:148 (createBotSession) [查看源码](../../src/agent/session.ts#L148)；来源: src/ops/serve.ts:146 (serveMain) [查看源码](../../src/ops/serve.ts#L146)
 
 <a id="run-jobs"></a>
 **`observed`** setup job 管理 jobs.json，运行端在服务启动时读入，JSON 缺失时兼容 jobs.yaml，读取或解析异常回退为空列表。调度器用定时器按任务名防重入并隔离异常。每次任务开内存会话，有企微客户端与通知目标时推送结果，其余情况输出到终端。
@@ -77,7 +77,7 @@ flowchart LR
 <a id="invariant-chat-trust"></a>
 **`inferred`** 群聊与单聊的信任差异在装配时决定，并由审批及附件各自的宿主入口补充。定时任务另用运营者配置的工具集。
 
-来源: src/assembly.ts:32 (buildChatToolset) [查看源码](../../src/assembly.ts#L32)；来源: src/channel/attachments.ts:107 (receive) [查看源码](../../src/channel/attachments.ts#L107)；[关联条目](01_SYSTEM_OVERVIEW.md#invariant-chat-trust)
+来源: src/chat/assembly.ts:32 (buildChatToolset) [查看源码](../../src/chat/assembly.ts#L32)；来源: src/channel/attachments.ts:107 (receive) [查看源码](../../src/channel/attachments.ts#L107)；[关联条目](01_SYSTEM_OVERVIEW.md#invariant-chat-trust)
 
 <a id="invariant-session-key"></a>
 **`inferred`** 同一 chatKey 的队列和持久会话目录以各自稳定的键关联。等待轮次稳定结算才可提交下一批，空闲回收后重开仍使用同一目录。
@@ -94,17 +94,17 @@ flowchart LR
 <a id="path-text"></a>
 **`inferred`** 企微文本经归一化和进程内去重进入服务分发。未被宿主处理消费的消息进入 ChatRouter。同 key 队列以轮次结算为推进点，答复回到通道进行分帧。模型超时会请求中止，已有本轮文本可作为回复。
 
-来源: src/channel/wecom.ts:23 (DEDUP_CAP) [查看源码](../../src/channel/wecom.ts#L23)；来源: src/serve.ts:162 (serveMain) [查看源码](../../src/serve.ts#L162)；[关联条目](01_SYSTEM_OVERVIEW.md#path-text)
+来源: src/channel/wecom.ts:23 (DEDUP_CAP) [查看源码](../../src/channel/wecom.ts#L23)；来源: src/ops/serve.ts:162 (serveMain) [查看源码](../../src/ops/serve.ts#L162)；[关联条目](01_SYSTEM_OVERVIEW.md#path-text)
 
 <a id="path-attachment"></a>
 **`inferred`** 文件事件在管理员门禁后下载和暂存。后续附件意图使用内存正文缓存，提问或总结进入临时模型会话；原件按收件箱生命周期处理。
 
-来源: src/channel/attachments.ts:107 (receive) [查看源码](../../src/channel/attachments.ts#L107)；来源: src/serve.ts:64 (download) [查看源码](../../src/serve.ts#L64)
+来源: src/channel/attachments.ts:107 (receive) [查看源码](../../src/channel/attachments.ts#L107)；来源: src/ops/serve.ts:64 (download) [查看源码](../../src/ops/serve.ts#L64)
 
 <a id="path-approval"></a>
 **`inferred`** 待批命令跨聊天轮次保存，管理员明确批准后启动单次执行。授权记忆与工具执行的接缝存在落差，当前实现的授权写入不能作为后续执行成功的证据。
 
-来源: tools/bash.ts:93 (classifyCommand) [查看源码](../../tools/bash.ts#L93)；来源: src/serve.ts:83 (serveMain) [查看源码](../../src/serve.ts#L83)
+来源: tools/bash.ts:93 (classifyCommand) [查看源码](../../tools/bash.ts#L93)；来源: src/ops/serve.ts:83 (serveMain) [查看源码](../../src/ops/serve.ts#L83)
 
 <a id="path-ops-update"></a>
 **`inferred`** 更新的影响跨源码、依赖、运行时和可选二进制。干净树与锁限定可进入条件，失败后的恢复由已完成步骤决定。
@@ -114,19 +114,19 @@ flowchart LR
 <a id="path-job"></a>
 **`inferred`** 调度任务由运营者配置，按任务名防重入。每次运行创建独立内存会话，结束时释放，结果经可用通道推送或记录日志。
 
-来源: src/config/setup-cli.ts:120 (setupJob) [查看源码](../../src/config/setup-cli.ts#L120)；来源: src/serve.ts:150 (scheduler report) [查看源码](../../src/serve.ts#L150)；[关联条目](01_SYSTEM_OVERVIEW.md#path-job)
+来源: src/config/setup-cli.ts:120 (setupJob) [查看源码](../../src/config/setup-cli.ts#L120)；来源: src/ops/serve.ts:150 (scheduler report) [查看源码](../../src/ops/serve.ts#L150)；[关联条目](01_SYSTEM_OVERVIEW.md#path-job)
 
 ## 耦合与演进热点
 
 <a id="hotspot-router"></a>
 **`inferred`** 路由器、命令注册表和服务拦截链共同定义可达路径。新增命令、变更 barrier 或接入新的终止动作可能改变钩子、排队与回执的时序。
 
-来源: src/serve.ts:162 (serveMain) [查看源码](../../src/serve.ts#L162)；来源: src/chat/router.ts:125 (handle) [查看源码](../../src/chat/router.ts#L125)
+来源: src/ops/serve.ts:162 (serveMain) [查看源码](../../src/ops/serve.ts#L162)；来源: src/chat/router.ts:125 (handle) [查看源码](../../src/chat/router.ts#L125)
 
 <a id="hotspot-runtime"></a>
 **`inferred`** Pi 工作区 Bash 与外部引擎共用创建进程和超时终止实现。网络命名空间、HOME 或二进制装载方式的改动影响两种调用方和不同平台。
 
-来源: tools/coding-sandbox.ts:24 (hasCodingSandbox) [查看源码](../../tools/coding-sandbox.ts#L24)；来源: src/assembly.ts:174 (executeExternal) [查看源码](../../src/assembly.ts#L174)
+来源: tools/coding-sandbox.ts:24 (hasCodingSandbox) [查看源码](../../tools/coding-sandbox.ts#L24)；来源: src/chat/assembly.ts:174 (executeExternal) [查看源码](../../src/chat/assembly.ts#L174)
 
 ## 数据所有权与变更影响
 
@@ -147,12 +147,12 @@ flowchart LR
 <a id="chat-approval-executor-discrepancy"></a>
 **`observed`** 显式批准调用服务注入的 node:child_process.exec，以 shell 执行待批项中折叠空白并截为 2,048 字符的命令，工作目录为状态目录，使用普通轮超时和 SIGKILL。这条执行路径与工具的 execFile argv 路径不同，批准时直接交给注入执行器。后续会话或永久授权命中时，审批请求返回 null，但 Bash 工具仍持有 needs-approval 判定，落入非 run 的拒绝分支。现有工具单测的 null 回调样例已命中白名单，SDK 集成测试使用替身执行器，后续调用只断言无审批卡及替身调用次数未增加，因此两者均未验证授权后的免批执行成功。
 
-来源: src/serve.ts:1 (exec import) [查看源码](../../src/serve.ts#L1)；来源: src/serve.ts:83 (serveMain) [查看源码](../../src/serve.ts#L83)
+来源: src/ops/serve.ts:1 (exec import) [查看源码](../../src/ops/serve.ts#L1)；来源: src/ops/serve.ts:83 (serveMain) [查看源码](../../src/ops/serve.ts#L83)
 
 <a id="shared-approval-record-conflict"></a>
 **`unknown`** 项目记录一处以用户定则要求白名单外自由 shell 一律拒绝，复用清单也记载曾否决交互审批。相邻章节描述管理员三级审批。当前代码有审批入口，显式批准调用 shell，且保存会话或永久授权后，Bash 工具再次命中该授权仍会拒绝执行。历史记录与实现存在差异。审批例外的批准范围、认可的执行器以及持久授权的预期语义在冻结记录中缺少可核对的正式决策，按待确认处理。
 
-来源: src/serve.ts:83 (审批装配) [查看源码](../../src/serve.ts#L83)；来源: src/serve.ts:89 (审批执行器) [查看源码](../../src/serve.ts#L89)；来源: AGENTS.md:102 (shell 安全原则) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:103 (命令审批) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:128 (复用清单) [查看项目记录](../../AGENTS.md)；[关联条目](01_SYSTEM_OVERVIEW.md#shared-approval-record-conflict)
+来源: src/ops/serve.ts:83 (审批装配) [查看源码](../../src/ops/serve.ts#L83)；来源: src/ops/serve.ts:89 (审批执行器) [查看源码](../../src/ops/serve.ts#L89)；来源: AGENTS.md:102 (shell 安全原则) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:103 (命令审批) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:128 (复用清单) [查看项目记录](../../AGENTS.md)；[关联条目](01_SYSTEM_OVERVIEW.md#shared-approval-record-conflict)
 
 ## 关联文档
 

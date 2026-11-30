@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import type { AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runTurn, type BotModel, type TurnSession } from "../agent/session.ts";
-import { sanitizeId } from "../config/config.ts";
+import { sanitizeId, type ThinkingLevelValue } from "../config/config.ts";
 import { defaultCommands, type BotCommand } from "./commands.ts";
 import { log } from "../infra/logger.ts";
 import type { ProgressSink } from "./progress.ts";
@@ -101,6 +101,7 @@ const ERROR_PREFIX = `${ICON.error} 出错了`;
 /** 每 key 队列；创建也占用容量，忙碌会话不被回收或驱逐。 */
 export class ChatRouter {
 	private readonly selectedModels = new Map<string, BotModel>();
+	private readonly selectedThinking = new Map<string, ThinkingLevelValue>();
 	private readonly slots = new Map<string, Slot>();
 	private readonly retiring = new Map<string, Promise<void>>();
 	private readonly opts: RouterOptions;
@@ -144,6 +145,12 @@ export class ChatRouter {
 						throw err;
 					}
 				}
+				// 思考档位恢复失败降级到配置默认（不像模型切换失败那样需要销毁会话）。
+				const thinking = this.selectedThinking.get(key);
+				if (thinking) {
+					try { this.switchThinking(resource.session, thinking); }
+					catch (err) { log.warn("[router] could not restore thinking level:", err); }
+				}
 				return resource;
 			});
 			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false };
@@ -184,6 +191,20 @@ export class ChatRouter {
 		const mutable = session as TurnSession & Partial<Pick<AgentSession, "setModel">>;
 		if (!mutable.setModel) throw new Error("当前会话不支持切换模型。");
 		await mutable.setModel(model, { persist: false });
+	}
+
+	/** 会话当前思考档位（getter 缺失的 fake 会话返回「未知」）。 */
+	private currentThinking(session: TurnSession): string {
+		const mutable = session as TurnSession & Partial<Pick<AgentSession, "thinkingLevel">>;
+		return mutable.thinkingLevel ?? "未知";
+	}
+
+	/** 会话切换思考档位（SDK 按模型能力钳制）；返回实际生效档位。 */
+	private switchThinking(session: TurnSession, level: ThinkingLevelValue): string {
+		const mutable = session as TurnSession & Partial<Pick<AgentSession, "setThinkingLevel" | "thinkingLevel">>;
+		if (!mutable.setThinkingLevel) throw new Error("当前会话不支持调整思考档位。");
+		mutable.setThinkingLevel(level);
+		return mutable.thinkingLevel ?? level;
 	}
 
 	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。 */
@@ -271,6 +292,12 @@ export class ChatRouter {
 			const next = await previous.startNewSession(this.selectedModels.get(key));
 			slot.ready = Promise.resolve(next);
 			slot.transcriptFile = next.transcriptFile;
+			// /new 后同样恢复已选思考档位（与模型选择同构）。 
+			const thinking = this.selectedThinking.get(key);
+			if (thinking) {
+				try { this.switchThinking(next.session, thinking); }
+				catch (err) { log.warn("[router] could not restore thinking level:", err); }
+			}
 		} catch (error) {
 			log.warn("[router] could not start a new session:", error);
 			return false;
@@ -301,6 +328,11 @@ export class ChatRouter {
 				setSelectedModel: (model) => { this.selectedModels.set(key, model); },
 				currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
 				switchModel: (model) => this.switchModel(session, model),
+				fromUserid: slot.meta.fromUserid,
+				currentThinking: () => this.currentThinking(session),
+				switchThinking: (level) => this.switchThinking(session, level),
+				getSelectedThinking: () => this.selectedThinking.get(key),
+				setSelectedThinking: (level) => { this.selectedThinking.set(key, level); },
 				// /status 用的进程级只读状态：活跃会话数 + 排队消息总数。
 				stats: () => ({
 					sessions: this.slots.size,
@@ -390,5 +422,6 @@ export class ChatRouter {
 		for (const [key, slot] of this.slots) this.retire(key, slot);
 		await Promise.all(this.retiring.values());
 		this.selectedModels.clear();
+		this.selectedThinking.clear();
 	}
 }

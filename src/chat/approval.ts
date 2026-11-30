@@ -1,5 +1,6 @@
 import path from "node:path";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
+import { MAX_SCRIPT_CHARS } from "../../tools/script-shell.ts";
 import { ICON } from "./ui.ts";
 
 export interface ApprovalMessage {
@@ -13,6 +14,8 @@ export interface ApprovalGateOptions {
 	isAllowed: (meta: ApprovalMessage) => boolean;
 	/** 执行已批准的命令并返回格式化回执（运行方注入：超时/截断/退出码语义由运行方定义）。 */
 	execute: (command: string) => Promise<string>;
+	/** 执行已批准的 shell 脚本（run_shell_script 路径：宿主创建临时脚本文件并执行）；未注入时脚本审批回退 execute。 */
+	executeScript?: (script: string) => Promise<string>;
 	now?: () => number;
 	pendingTtlMs?: number;
 	sessionTtlMs?: number;
@@ -21,6 +24,7 @@ export interface ApprovalGateOptions {
 
 interface PendingCommand {
 	command: string;
+	kind: "command" | "script";
 	expires: number;
 }
 
@@ -33,11 +37,29 @@ function normalizeCommand(command: string): string {
 	return command.trim().replace(/\s+/g, " ").slice(0, 2048);
 }
 
+/** 脚本保持换行/缩进（shell 语义），仅去首尾空白并截断到工具同款上限。 */
+function normalizeScript(script: string): string {
+	return script.trim().slice(0, MAX_SCRIPT_CHARS);
+}
+
 function approvalCard(command: string): string {
 	const display = command.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
 	return `${ICON.warn} 需要批准才能执行以下命令：\n\n💻 ${display}\n原因：不在白名单（命令审批模式已开启）\n\n`
 		+ `1️⃣ ✅ 仅本次执行：/approve\n`
 		+ `2️⃣ 🔁 本会话放行该命令：/approve session\n`
+		+ `3️⃣ ♾️ 永久放行：/approve always\n`
+		+ `0️⃣ 🚫 取消：/deny\n\n`
+		+ `⏱ 60 秒内未回复将自动取消。`;
+}
+
+/** 脚本审批卡：显示脚本主体（截断）+ 用途说明；审批后由宿主创建脚本文件执行。 */
+const MAX_SCRIPT_DISPLAY = 600;
+function scriptApprovalCard(script: string): string {
+	const display = script.replaceAll("`", "'").slice(0, MAX_SCRIPT_DISPLAY);
+	const truncated = script.length > MAX_SCRIPT_DISPLAY ? `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : "";
+	return `${ICON.warn} 需要批准才能执行以下脚本：\n\n💻 ${display}${truncated}\n原因：shell 脚本审批（批准后自动创建并执行）\n\n`
+		+ `1️⃣ ✅ 仅本次执行：/approve\n`
+		+ `2️⃣ 🔁 本会话放行该脚本：/approve session\n`
 		+ `3️⃣ ♾️ 永久放行：/approve always\n`
 		+ `0️⃣ 🚫 取消：/deny\n\n`
 		+ `⏱ 60 秒内未回复将自动取消。`;
@@ -90,19 +112,20 @@ export class ApprovalGate {
 	 * bash 白名单未命中时调用：返回审批卡文本（本轮不执行），或 null 表示
 	 * 该命令已在会话/永久作用域放行、可直接执行。
 	 */
-	async request(meta: ApprovalMessage, command: string): Promise<string | null> {
+	async request(meta: ApprovalMessage, command: string, opts?: { kind?: "command" | "script" }): Promise<string | null> {
 		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
-		const normalized = normalizeCommand(command);
+		const kind = opts?.kind ?? "command";
+		const normalized = kind === "script" ? normalizeScript(command) : normalizeCommand(command);
 		if (!normalized) return null;
 		if (this.loadAlways().includes(normalized)) return null;
 		const sessionExpiry = this.sessionOk.get(meta.chatKey)?.get(normalized);
 		if (sessionExpiry !== undefined && sessionExpiry > this.now()) return null;
 		await this.sweep();
 		if (this.pending.has(meta.chatKey)) {
-			return `${ICON.queue} 已有待批准的命令，请先回复 /approve、/deny，或等待超时。`;
+			return `${ICON.queue} 已有${kind === "script" ? "脚本" : "命令"}待批准，请先回复 /approve、/deny，或等待超时。`;
 		}
-		this.pending.set(meta.chatKey, { command: normalized, expires: this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) });
-		return approvalCard(normalized);
+		this.pending.set(meta.chatKey, { command: normalized, kind, expires: this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) });
+		return kind === "script" ? scriptApprovalCard(normalized) : approvalCard(normalized);
 	}
 
 	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。 */
@@ -138,7 +161,7 @@ export class ApprovalGate {
 				this.saveAlways();
 			}
 		}
-		return this.track(this.run(pending.command));
+		return this.track(this.run(pending.command, pending.kind));
 	}
 
 	private handleApprovalsList(sub: string): string {
@@ -150,14 +173,19 @@ export class ApprovalGate {
 		}
 		const list = this.loadAlways();
 		if (!list.length) return `${ICON.info} 永久放行列表为空。`;
-		return `${ICON.note} 永久放行 ${list.length} 条：\n${list.map((command) => `- ${command}`).join("\n")}`;
+		// 条目可能是命令或脚本（脚本可能很长），列表展示截断。
+		const render = (entry: string): string =>
+			entry.length > 120 ? `${entry.slice(0, 120)}…` : entry;
+		return `${ICON.note} 永久放行 ${list.length} 条：\n${list.map((entry) => `- ${render(entry)}`).join("\n")}`;
 	}
 
-	private async run(command: string): Promise<string> {
+	private async run(command: string, kind: "command" | "script" = "command"): Promise<string> {
 		try {
-			return await this.options.execute(command);
+			return await (kind === "script" && this.options.executeScript
+				? this.options.executeScript(command)
+				: this.options.execute(command));
 		} catch (error) {
-			return `${ICON.error} 命令执行失败：${(error as Error).message.slice(0, 240)}`;
+			return `${ICON.error} ${kind === "script" ? "脚本" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
 		}
 	}
 

@@ -1,18 +1,20 @@
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "./agent/session.ts";
-import type { AppConfig } from "./config/config.ts";
-import type { ApprovalGate } from "./chat/approval.ts";
-import { createMemoryScope } from "./chat/memory.ts";
-import type { ChatMeta, ChatResource } from "./chat/router.ts";
-import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "./config/setup.ts";
-import { createA2ATool } from "../tools/agent-calls.ts";
-import { createBashTool } from "../tools/bash.ts";
-import { createPiCodingTools } from "../tools/pi-coding.ts";
-import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../tools/fetch-url.ts";
-import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../tools/doc-read.ts";
-import { runExternalCoding } from "../tools/external-coding.ts";
-import { CodingWorkspace } from "./infra/workspaces.ts";
-import { loadSdk } from "./infra/sdk.ts";
+import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "../agent/session.ts";
+import type { AppConfig } from "../config/config.ts";
+import type { ApprovalGate } from "./approval.ts";
+import { createMemoryScope } from "./memory.ts";
+import type { ChatMeta, ChatResource } from "./router.ts";
+import { pairedAdmins } from "../config/pairing.ts";
+import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
+import { createA2ATool } from "../../tools/agent-calls.ts";
+import { createBashTool } from "../../tools/bash.ts";
+import { createScriptShellTool } from "../../tools/script-shell.ts";
+import { createPiCodingTools } from "../../tools/pi-coding.ts";
+import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
+import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
+import { runExternalCoding } from "../../tools/external-coding.ts";
+import { CodingWorkspace } from "../infra/workspaces.ts";
+import { loadSdk } from "../infra/sdk.ts";
 
 /**
  * 共享装配（src/index.ts 服务形态与 src/cli.ts 终端形态的唯一来源）。
@@ -84,7 +86,9 @@ export type ChatTrust = "admin" | "operator" | "all-users" | "none";
 
 export function trustFor(meta: ChatMeta, config: AppConfig): ChatTrust {
 	if (meta.isGroup) return "none";
-	if (config.adminUserids.includes(meta.fromUserid)) return "admin";
+	// 管理员 = MINIPIBOT_ADMIN_USERIDS ∪ pairings.json 已配对 userid（配对动态读取：
+	// 后台执行 setup channel wecom pair 后即生效，无需重启；新会话生效，/new 立即切换）。
+	if (config.adminUserids.includes(meta.fromUserid) || pairedAdmins(config.stateDir).includes(meta.fromUserid)) return "admin";
 	return config.toolsForAllUsers ? "all-users" : "none";
 }
 
@@ -142,6 +146,20 @@ export async function createChatResource(
 					command,
 				),
 			});
+			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
+			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
+			tools.push(createScriptShellTool({
+				tmpDir: config.tmpDir,
+				cwd: config.stateDir,
+				timeoutMs: config.turnTimeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				onNeedsApproval: (script) => approvalGate.request(
+					{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup },
+					script,
+					{ kind: "script" },
+				),
+			}));
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));

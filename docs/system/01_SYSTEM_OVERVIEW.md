@@ -18,7 +18,7 @@
 <a id="chat-service-assembly"></a>
 **`observed`** serveMain 启动时校验企微启用所需的 botId 和 secret，创建共享模型运行时、工具集与 ChatRouter。停用企微时仍启动调度器，无企微客户端、附件入口或审批门。
 
-来源: src/serve.ts:41 (serveMain) [查看源码](../../src/serve.ts#L41)；来源: src/serve.ts:53 (serveMain) [查看源码](../../src/serve.ts#L53)
+来源: src/ops/serve.ts:41 (serveMain) [查看源码](../../src/ops/serve.ts#L41)；来源: src/ops/serve.ts:53 (serveMain) [查看源码](../../src/ops/serve.ts#L53)
 
 <a id="shared-wecom-intent"></a>
 **`approved_intent`** 项目记录的已确认接入约束是使用企业微信 AI Bot 长连接支持双向聊天，无需公网回调；当前实际接入见接口篇。项目记录提供意图来源，仓库没有结构化 Accepted ADR 可用于逐项落实判定。
@@ -40,7 +40,7 @@
 <a id="data-model-runtime"></a>
 **`observed`** 服务启动时创建一个供该进程各会话共享的 ModelRuntime。凭据路径为 agentDir/auth.json，服务可注入默认 provider 的环境变量 API key。外部模型目录使用配置的 modelsJsonPath，文件缺失时显式传 null 以禁用全局配置回退。目录初始化报错会终止创建，配置模型无法定位时退到首个可用模型，无可用模型则报错。
 
-来源: src/serve.ts:56 (serveMain) [查看源码](../../src/serve.ts#L56)；来源: src/agent/session.ts:33 (createBotRuntime) [查看源码](../../src/agent/session.ts#L33)
+来源: src/ops/serve.ts:56 (serveMain) [查看源码](../../src/ops/serve.ts#L56)；来源: src/agent/session.ts:33 (createBotRuntime) [查看源码](../../src/agent/session.ts#L33)
 
 ## 系统上下文
 
@@ -64,12 +64,12 @@ flowchart LR
 <a id="path-text"></a>
 **`inferred`** 企微文本经归一化和进程内去重进入服务分发。未被宿主处理消费的消息进入 ChatRouter。同 key 队列以轮次结算为推进点，答复回到通道进行分帧。模型超时会请求中止，已有本轮文本可作为回复。
 
-来源: src/channel/wecom.ts:23 (DEDUP_CAP) [查看源码](../../src/channel/wecom.ts#L23)；来源: src/serve.ts:162 (serveMain) [查看源码](../../src/serve.ts#L162)
+来源: src/channel/wecom.ts:23 (DEDUP_CAP) [查看源码](../../src/channel/wecom.ts#L23)；来源: src/ops/serve.ts:162 (serveMain) [查看源码](../../src/ops/serve.ts#L162)
 
 <a id="path-job"></a>
 **`inferred`** 调度任务由运营者配置，按任务名防重入。每次运行创建独立内存会话，结束时释放，结果经可用通道推送或记录日志。
 
-来源: src/config/setup-cli.ts:120 (setupJob) [查看源码](../../src/config/setup-cli.ts#L120)；来源: src/serve.ts:150 (scheduler report) [查看源码](../../src/serve.ts#L150)
+来源: src/config/setup-cli.ts:120 (setupJob) [查看源码](../../src/config/setup-cli.ts#L120)；来源: src/ops/serve.ts:150 (scheduler report) [查看源码](../../src/ops/serve.ts#L150)
 
 ```mermaid
 flowchart LR
@@ -89,7 +89,7 @@ flowchart LR
 <a id="invariant-chat-trust"></a>
 **`inferred`** 群聊与单聊的信任差异在装配时决定，并由审批及附件各自的宿主入口补充。定时任务另用运营者配置的工具集。
 
-来源: src/assembly.ts:32 (buildChatToolset) [查看源码](../../src/assembly.ts#L32)；来源: src/channel/attachments.ts:107 (receive) [查看源码](../../src/channel/attachments.ts#L107)
+来源: src/chat/assembly.ts:32 (buildChatToolset) [查看源码](../../src/chat/assembly.ts#L32)；来源: src/channel/attachments.ts:107 (receive) [查看源码](../../src/channel/attachments.ts#L107)
 
 <a id="invariant-session-key"></a>
 **`inferred`** 同一 chatKey 的队列和持久会话目录以各自稳定的键关联。等待轮次稳定结算才可提交下一批，空闲回收后重开仍使用同一目录。
@@ -99,7 +99,7 @@ flowchart LR
 <a id="quality-disk"></a>
 **`inferred`** 日志按文件大小与保留数轮转。会话的超限处理发生在可回收和重开节点，暂存文件按收件箱清理。三类数据约束分别观测。
 
-来源: src/serve.ts:41 (serveMain) [查看源码](../../src/serve.ts#L41)；来源: src/chat/router.ts:345 (sweep) [查看源码](../../src/chat/router.ts#L345)
+来源: src/ops/serve.ts:41 (serveMain) [查看源码](../../src/ops/serve.ts#L41)；来源: src/chat/router.ts:345 (sweep) [查看源码](../../src/chat/router.ts#L345)
 
 ## 部署与运行时
 
@@ -133,12 +133,12 @@ flowchart LR
 <a id="failure-channel"></a>
 **`inferred`** 普通断线由 SDK 负责重连。认证或重连耗尽、或被替换时，生产默认回调直接退出。交付的 systemd unit 负责重启，内置 daemon 与 nohup 启动方式需要人工再次启动或额外监督器。SIGTERM、SIGINT 和延迟重启走另一条关停路径。关停先关闭通道，再等待在途工作，因此临近退出的模型结果可能无法完成企微送达。
 
-来源: src/channel/wecom.ts:68 (constructor) [查看源码](../../src/channel/wecom.ts#L68)；来源: src/serve.ts:195 (serveMain) [查看源码](../../src/serve.ts#L195)
+来源: src/channel/wecom.ts:68 (constructor) [查看源码](../../src/channel/wecom.ts#L68)；来源: src/ops/serve.ts:195 (serveMain) [查看源码](../../src/ops/serve.ts#L195)
 
 <a id="failure-startup"></a>
 **`inferred`** 根配置、SDK 与模型目录属于启动路径；初始化异常可使聊天和调度同时不可用。启用企微时的凭据检查也位于同一入口，只有配置关闭企微的启动形态继续独立调度。
 
-来源: src/serve.ts:41 (serveMain) [查看源码](../../src/serve.ts#L41)；来源: src/serve.ts:56 (serveMain) [查看源码](../../src/serve.ts#L56)
+来源: src/ops/serve.ts:41 (serveMain) [查看源码](../../src/ops/serve.ts#L41)；来源: src/ops/serve.ts:56 (serveMain) [查看源码](../../src/ops/serve.ts#L56)
 
 ## 质量属性场景
 
@@ -166,7 +166,7 @@ flowchart LR
 <a id="shared-approval-record-conflict"></a>
 **`unknown`** 项目记录一处以用户定则要求白名单外自由 shell 一律拒绝，复用清单也记载曾否决交互审批。相邻章节描述管理员三级审批。当前代码有审批入口，显式批准调用 shell，且保存会话或永久授权后，Bash 工具再次命中该授权仍会拒绝执行。历史记录与实现存在差异。审批例外的批准范围、认可的执行器以及持久授权的预期语义在冻结记录中缺少可核对的正式决策，按待确认处理。
 
-来源: src/serve.ts:83 (审批装配) [查看源码](../../src/serve.ts#L83)；来源: src/serve.ts:89 (审批执行器) [查看源码](../../src/serve.ts#L89)；来源: AGENTS.md:102 (shell 安全原则) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:103 (命令审批) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:128 (复用清单) [查看项目记录](../../AGENTS.md)
+来源: src/ops/serve.ts:83 (审批装配) [查看源码](../../src/ops/serve.ts#L83)；来源: src/ops/serve.ts:89 (审批执行器) [查看源码](../../src/ops/serve.ts#L89)；来源: AGENTS.md:102 (shell 安全原则) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:103 (命令审批) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:128 (复用清单) [查看项目记录](../../AGENTS.md)
 
 真实通道交付和树莓派运行效果需要分别取证。源码版本、模拟测试和部署参数各自提供不同观察范围。 [仓库验证记录](../../AGENTS.md) · [冻结输入清单](metadata.json)
 

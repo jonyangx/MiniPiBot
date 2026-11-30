@@ -7,6 +7,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		modelProvider: "anthropic", modelId: "claude-haiku-4-5", sessionIdleTtlMs: 900000,
 		turnTimeoutMs: 120000, codingTimeoutMs: 600000, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		queueMax: 8,
+		thinkingLevel: "medium", toolCallLimit: 20,
 		approvalMode: "admin", memoryExtraction: false, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],
 		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main",
 		a2aAgents: [], claudeWorkdirs: [], claudeAllowedTools: ["Bash"],

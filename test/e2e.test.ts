@@ -9,9 +9,9 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { buildChatToolset, createChatResource, trustFor } from "../src/assembly.ts";
+import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate } from "../src/chat/approval.ts";
-import { installBundledSkills } from "../src/bundled-skills.ts";
+import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../tools/bash.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
@@ -308,4 +308,68 @@ test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊
 		assert.doesNotMatch(third.content[0].text, /\/approve/);
 		assert.deepEqual(executed, ["ls -la", "ls -la"]);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_script 仅审批模式管理员注入", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-pair-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = []; // 仅靠配对
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "paired-admin" };
+	const key = "bot:u:paired-admin";
+
+	// 1) 配对前：普通用户 → 无管理员工具
+	const before = await createChatResource(config, runtime, { key, meta, trust: trustFor(meta, config), toolset });
+	try {
+		const names = (before.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("fetch_url"), `未配对不应有管理员工具: ${names}`);
+	} finally { before.detach?.(); await before.session.dispose(); before.shutdown?.(); }
+
+	// 2) 后台完成配对（写 pairings.json）→ trustFor 动态识别为 admin
+	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["paired-admin"] }));
+	assert.equal(trustFor(meta, config), "admin");
+
+	// 3) 审批模式 + 管理员会话 → run_shell_script 注入（工具可见 + 系统提示引导）
+	config.adminUserids = ["paired-admin"];
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (c) => `ran:${c}` });
+	const admin = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = admin.session as AgentSession;
+		const names = session.getActiveToolNames();
+		assert.ok(names.includes("run_shell_script"), `审批模式管理员会话应有 run_shell_script: ${names}`);
+		assert.ok(names.includes("run_whitelisted_command"));
+		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
+	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
+
+	// 4) 无审批门禁 → 不注入 run_shell_script（白名单 bash 保持）
+	const noGate = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset });
+	try {
+		const names = (noGate.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("run_shell_script"), `无门禁不应注入脚本工具: ${names}`);
+	} finally { noGate.detach?.(); await noGate.session.dispose(); noGate.shutdown?.(); }
+});
+
+test("e2e: /thinking 在真实会话即时切换思考档位（命令直答不触网络）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-think-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["u"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const key = "bot:u:u";
+	const meta = { isGroup: false, fromUserid: "u" };
+	let resource: Awaited<ReturnType<typeof createChatResource>> | undefined;
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		configuredModels: () => [{ provider: runtime.model.provider, id: runtime.model.id }],
+		create: async (k, m) => { resource = await createChatResource(config, runtime, { key: k, meta: m, trust: "admin", toolset }); return resource; },
+	});
+	t.after(() => router.disposeAll());
+	assert.match(await router.handle(key, "/thinking off", meta), /已设置思考档位：off/);
+	assert.equal((resource!.session as AgentSession).thinkingLevel, "off", "/thinking 应在真实会话即时生效");
+	assert.match(await router.handle(key, "/thinking", meta), /当前思考档位：off/);
 });

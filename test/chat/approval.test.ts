@@ -94,3 +94,50 @@ test("执行失败回执且不再重试", async (t) => {
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /没有待批准/);
 	assert.deepEqual(calls, []);
 });
+
+test("脚本审批（kind=script）：走 executeScript、保留换行、会话作用域复用、deny/超时不执行", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-script-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const executed: string[] = [];
+	const scriptRuns: string[] = [];
+	let now = 0;
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
+		execute: async (command) => { executed.push(command); return `cmd:${command}`; },
+		executeScript: async (script) => { scriptRuns.push(script); return `script:${script.slice(0, 30)}`; },
+		now: () => now,
+	});
+	const script = "#!/bin/bash\necho hello\nfor i in 1 2 3; do echo $i; done";
+
+	// 审批卡：标注脚本、显示主体（保留换行）、说明批准后自动创建并执行
+	const card = await box.request(meta, script, { kind: "script" });
+	assert.match(card ?? "", /需要批准才能执行以下脚本/);
+	assert.match(card ?? "", /echo hello/);
+	assert.ok((card ?? "").split("\n").length >= 3, "脚本卡应保留换行");
+	assert.match(card ?? "", /批准后自动创建并执行/);
+	assert.deepEqual(scriptRuns, [], "未批准不执行");
+
+	// 会话作用域：/approve session 经 executeScript 执行一次；同脚本免批直行
+	assert.match((await box.handleText(meta, "/approve session")) ?? "", /script:#!\/bin\/bash/);
+	assert.deepEqual(scriptRuns, [script]);
+	assert.equal(await box.request(meta, script, { kind: "script" }), null, "会话内同脚本免批直行");
+
+	// 命令审批与脚本互不干扰（分类走 execute，作用域键 = 原文）
+	const cmdCard = await box.request(meta, "ls -la");
+	assert.match(cmdCard ?? "", /需要批准才能执行以下命令/);
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /cmd:ls -la/);
+	assert.deepEqual(executed, ["ls -la"]);
+
+	// /deny 取消脚本审批且不执行
+	const card2 = await box.request(meta, "echo denied-script", { kind: "script" });
+	assert.match(card2 ?? "", /以下脚本/);
+	assert.match((await box.handleText(meta, "/deny")) ?? "", /取消|未执行/);
+
+	// 超时 fail-closed：不执行
+	const card3 = await box.request(meta, "echo timeout-script", { kind: "script" });
+	assert.match(card3 ?? "", /以下脚本/);
+	now += 61_000;
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /超时/);
+	assert.deepEqual(scriptRuns, [script], "deny/超时路径都不应执行脚本");
+});

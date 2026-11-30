@@ -12,6 +12,7 @@ import { log } from "../infra/logger.ts";
 import { loadSdk, managedExtensionPaths } from "../infra/sdk.ts";
 import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
+import { TurnToolBreaker } from "./tool-breaker.ts";
 
 /**
  * pi SDK 经 loadSdk() 动态加载（<stateDir>/runtime，见 src/sdk.ts）。
@@ -106,7 +107,7 @@ export function persistNewChatSession(manager: SessionManager): void {
  *   allowlist 会连同 customTools 一起过滤。
  * - sessionManager 由调用方显式给出：聊天 = openChatSessionManager（持久），
  *   定时任务 = SessionManager.inMemory()（即用即弃）。
- * - compaction 内建开启兜底；cacheWarming off；thinkingLevel off。
+ * - compaction 内建开启兜底；cacheWarming off；thinkingLevel 默认 medium（MINIPIBOT_THINKING_LEVEL 可调）。
  * - memory scope：工具 + appendSystemPrompt 注入（该 scope 私有）。
  */
 const SESSION_RULES = [
@@ -143,6 +144,14 @@ function listExtensionFiles(extensionsDir: string): string[] {
 	} catch {
 		return [];
 	}
+}
+
+/** per-session 工具熔断器（runTurn 开始时重置；无 customTools 的会话无熔断器）。 */
+const toolBreakers = new WeakMap<object, TurnToolBreaker>();
+
+/** 取会话的工具熔断器（测试 / 诊断用；也可手动 reset 模拟新轮）。 */
+export function toolBreakerFor(session: TurnSession): TurnToolBreaker | undefined {
+	return toolBreakers.get(session);
 }
 
 export async function createBotSession(opts: {
@@ -189,18 +198,24 @@ export async function createBotSession(opts: {
 	});
 	await loader.reload();
 
+	// 工具统一收口：caller 工具 + memory 工具合并后包 host 层熔断（SDK 无内建工具循环
+	// 熔断：模型对同一工具反复调用时按单轮计数熔断，返回引导信息强制文字收尾）。
+	const customTools = [...(opts.customTools ?? []), ...(opts.memory ? opts.memory.tools : [])];
+	const breaker = customTools.length ? new TurnToolBreaker(config.toolCallLimit) : undefined;
 	const { session } = await createAgentSession({
 		cwd: opts.cwd ?? config.stateDir,
 		agentDir: config.agentDir,
 		model: opts.model,
-		thinkingLevel: "off",
+		thinkingLevel: config.thinkingLevel,
 		modelRuntime: opts.modelRuntime,
 		settingsManager: settings,
 		resourceLoader: loader,
 		sessionManager: opts.sessionManager ?? SessionManager.inMemory(),
 		noTools: "builtin",
-		customTools: [...(opts.customTools ?? []), ...(opts.memory ? opts.memory.tools : [])],
+		customTools: breaker ? breaker.wrap(customTools) : customTools,
 	});
+	// per-session 熔断器登记：runTurn 开始时重置计数（单轮语义）。
+	if (breaker) toolBreakers.set(session, breaker);
 	return session;
 }
 
@@ -243,6 +258,8 @@ export async function runTurn(
 	text: string,
 	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink; signal?: AbortSignal } = {},
 ): Promise<TurnResult> {
+	// 单轮语义：熔断计数每轮重置（上一轮的调用不带入本轮）。
+	toolBreakers.get(session)?.reset();
 	let last = "";
 	let stopped = false;
 	// 进度播报：等待期告诉用户在做什么（工具调用 / 思考 / 组织回答）。

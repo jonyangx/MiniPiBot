@@ -3,6 +3,8 @@ import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "../agent/session.ts";
 import { ICON } from "./ui.ts";
 import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
+import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
+import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -13,7 +15,7 @@ import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
  * 不进注册表的命令（各归其位，勿混）：
  * - `/update`、`/restart`：ops.ts 的 stage-0 门禁（连 SDK 会话都不建、不受轮超时约束），
  *   在 router.handle 之前由宿主拦截；
- * - `/exit`、`/quit`：终端 REPL 本地命令（src/cli.ts TerminalChat）。
+ * - `/exit`、`/quit`：终端 REPL 本地命令（src/cli/cli.ts TerminalChat）。
  */
 
 /** 命令执行上下文：router 提供会话与状态访问，命令实现保持无内部状态、可独立单测。 */
@@ -39,6 +41,15 @@ export interface CommandContext {
 	currentModel(): BotModel | undefined;
 	/** 会话切换模型（含能力探测与 persist:false）。 */
 	switchModel(model: BotModel): Promise<void>;
+	/** 发送者 userid（配对 / 门禁等按发送者判定时用）。 */
+	fromUserid?: string;
+	/** 会话当前思考档位（未选择时来自会话 / 配置默认）。 */
+	currentThinking?(): string;
+	/** 会话切换思考档位（SDK 按模型能力钳制）；返回实际生效档位。 */
+	switchThinking?(level: ThinkingLevelValue): string;
+	/** per-key 已选思考档位（TTL 重建后 router 据此恢复）。 */
+	getSelectedThinking?(): ThinkingLevelValue | undefined;
+	setSelectedThinking?(level: ThinkingLevelValue): void;
 	/** 进程级会话统计（活跃会话数 / 排队消息总数）；注入后 /status 显示对应行。 */
 	stats?: () => { sessions: number; pending: number };
 	/** 通道连接状态文案；注入后 /status 显示 Connected Platforms。 */
@@ -233,9 +244,72 @@ const packCommand: BotCommand = {
 	},
 };
 
+/**
+ * /thinking：查看 / 切换思考档位（off/minimal/low/medium/high/xhigh/max），即时生效。
+ * 与 /model 同构：选择按 chatKey 记忆（TTL 重建 / /new 后 router 在新会话上恢复），
+ * 进程重启回到配置默认（MINIPIBOT_THINKING_LEVEL）。群聊共享会话，切换影响全群——拒绝。
+ */
+const thinkingCommand: BotCommand = {
+	matches: (text) => /^\/thinking(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (ctx.isGroup) return `${ICON.deny} 群聊不支持思考档位命令；请在与 bot 的单聊中使用 /thinking。`;
+		const arg = text.trim().slice("/thinking".length).trim().toLowerCase();
+		const selected = ctx.getSelectedThinking?.();
+		if (!arg) {
+			const current = selected ?? ctx.currentThinking?.() ?? "未知";
+			return `${ICON.deepThinking} 当前思考档位：${current}\n可选：${THINKING_LEVELS.join(" / ")}\n用法：/thinking <档位>（off = 关闭；即时生效，会话重建后保持）`;
+		}
+		const level = arg as ThinkingLevelValue;
+		if (!THINKING_LEVELS.includes(level)) {
+			return `${ICON.info} 未知档位：${arg}。可选：${THINKING_LEVELS.join(" / ")}`;
+		}
+		if (!ctx.switchThinking) return `${ICON.warn} 当前会话不支持调整思考档位。`;
+		try {
+			const effective = ctx.switchThinking(level);
+			ctx.setSelectedThinking?.(level);
+			return effective === level
+				? `${ICON.ok} 已设置思考档位：${level}（即时生效）`
+				: `${ICON.ok} 已设置思考档位：${level}，受模型能力限制实际生效：${effective}`;
+		} catch (err) {
+			return `${ICON.error} 思考档位设置失败：${(err as Error).message}`;
+		}
+	},
+};
+
+/**
+ * WeCom 新 bot 配对指令（管理员 bootstrap）。仅注入 wecom 服务形态（serve.ts），终端不需要。
+ * 单聊用户发「配对」/「/pair」→ 生成 6 位配对码并回复后台执行指令；
+ * 后台执行 minipibot setup channel wecom pair <code> 后该 userid 成为管理员（与 env 并集）。
+ */
+export function pairingCommand(config: AppConfig): BotCommand {
+	return {
+		matches: (text) => /^(?:\/pair|配对)$/.test(text.trim()),
+		barrier: true,
+		execute: async (ctx) => {
+			if (ctx.isGroup) return `${ICON.deny} 群聊不支持配对；请在与 bot 的单聊中发送「配对」。`;
+			const userid = ctx.fromUserid;
+			if (!userid) return `${ICON.warn} 无法识别发送者，请稍后重试。`;
+			// 已是管理员（env ∪ 已配对）直接告知，不生成新码。
+			if (config.adminUserids.includes(userid) || pairedAdmins(config.stateDir).includes(userid)) {
+				return `${ICON.ok} 你已是管理员，无需配对。`;
+			}
+			const { code, expiresAt } = createPendingPairing(config.stateDir, userid);
+			const minutes = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
+			return [
+				`${ICON.status} 配对请求已受理。请在树莓派后台执行以下指令完成配对：`,
+				"",
+				`minipibot setup channel wecom pair ${code}`,
+				"",
+				`指令 ${minutes} 分钟内有效。完成后本账号（userid：${userid}）将成为管理员；发送 /new 开启新会话即可使用管理员工具。`,
+			].join("\n");
+		},
+	};
+}
+
 /** 默认命令注册表。 */
 export function defaultCommands(): BotCommand[] {
-	return [...modelCommands(), statusCommand, newSessionCommand, workCommand, codeCommand, fetchCommand, docCommand, packCommand];
+	return [...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, workCommand, codeCommand, fetchCommand, docCommand, packCommand];
 }
 
 /** /models、/model：查看/切换 minipibot 自己配置的模型。 */

@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import versions from "../../deploy/pi-runtime.json" with { type: "json" };
-import { installBundledSkills } from "../bundled-skills.ts";
+import { installBundledSkills } from "../infra/bundled-skills.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { currentRuntime, MEMORY_PACKAGE, piRuntimeDir, runtimePackageDir, SDK_PACKAGE } from "../infra/sdk.ts";
 

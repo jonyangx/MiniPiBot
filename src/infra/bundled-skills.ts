@@ -8,7 +8,7 @@ export function installBundledSkills(stateDir: string): void {
 	const file = path.join(dir, "SKILL.md");
 	const template = typeof MINIPIBOT_FETCH_URL_SKILL === "string"
 		? MINIPIBOT_FETCH_URL_SKILL
-		: fs.readFileSync(new URL("../skills/fetch-url/SKILL.md", import.meta.url), "utf8");
+		: fs.readFileSync(new URL("../../skills/fetch-url/SKILL.md", import.meta.url), "utf8");
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	try {
 		fs.writeFileSync(file, template, { flag: "wx", mode: 0o600 });

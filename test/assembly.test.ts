@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { chatToolsFor, configuredModelList, trustFor } from "../src/assembly.ts";
+import { chatToolsFor, configuredModelList, trustFor } from "../src/chat/assembly.ts";
 import { fakeConfig } from "./helpers.ts";
 
 const toolset = {
@@ -115,4 +115,22 @@ test("configuredModelList：enabled 文件限定生效子集，默认模型永�
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("trustFor：配对管理员（pairings.json）与 env 管理员并集，群聊恒无工具", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-trust-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const meta = { isGroup: false, fromUserid: "paired" };
+
+	// 配对前：普通用户（无 toolsForAllUsers）
+	assert.equal(trustFor(meta, config), "none");
+	// 后台完成配对（pairings.json 写入 admins）→ 动态识别为 admin（无需重启）
+	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["paired"] }));
+	assert.equal(trustFor(meta, config), "admin");
+	// env 管理员依旧有效（并集）
+	config.adminUserids = ["env-admin"];
+	assert.equal(trustFor({ isGroup: false, fromUserid: "env-admin" }, config), "admin");
+	// 群聊不受任何管理员身份影响
+	assert.equal(trustFor({ isGroup: true, fromUserid: "paired" }, config), "none");
 });

@@ -12,6 +12,10 @@ export interface WecomConfig {
 	notifyChatid: string;
 }
 
+/** pi 思考档位（与 SDK ThinkingLevel 一致；off = 关闭思考）。 */
+export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const THINKING_LEVELS: readonly ThinkingLevelValue[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 export interface AppConfig {
 	stateDir: string;
 	agentDir: string;
@@ -35,6 +39,10 @@ export interface AppConfig {
 	sessionMaxBytes: number;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
+	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
+	thinkingLevel: ThinkingLevelValue;
+	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
+	toolCallLimit: number;
 	adminUserids: string[];
 	fetchDnsServers?: string[];
 	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1 给普通单聊开放白名单运维命令。 */
@@ -215,6 +223,13 @@ export function loadConfig(): AppConfig {
 		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
+		thinkingLevel: (() => {
+			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");
+			const level = THINKING_LEVELS.find((l) => l === raw.toLowerCase());
+			if (!level) throw new Error(`MINIPIBOT_THINKING_LEVEL must be one of ${THINKING_LEVELS.join(", ")}: ${raw}`);
+			return level;
+		})(),
+		toolCallLimit: positiveInt("MINIPIBOT_TOOL_CALL_LIMIT", 20, envf),
 		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
 		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
 		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持

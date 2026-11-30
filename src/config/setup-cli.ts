@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { AppConfig } from "./config.ts";
 import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../ops/hooks.ts";
+import { completePairing, pairedAdmins } from "./pairing.ts";
 import {
 	addJob,
 	addProvider,
@@ -174,12 +175,24 @@ function setupHook(config: AppConfig, rest: string[]): SetupOutcome {
 
 /* ---------------- 通道 ---------------- */
 
-/** 通道子命令：setup channel <wecom> [字段参数]（无参数则查看当前配置）。 */
+/** 通道子命令：setup channel <wecom> [pair <配对码>] [字段参数]（无参数则查看当前配置）。 */
 function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 	const [channel, ...args] = rest;
-	if (!channel) throw new Error("用法: minipibot setup channel <wecom> [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]");
+	if (!channel) throw new Error("用法: minipibot setup channel <wecom> [pair <配对码> | --bot-id ID | --secret SECRET | --notify-chatid ID | --enable | --disable]");
 	const envFile = path.join(config.stateDir, "env");
 	const channelsPath = path.join(config.stateDir, "channels.json");
+	// 配对子命令：setup channel wecom pair <code> —— 配对码命中后绑定发起配对请求的
+	// WeCom userid 为管理员（pairings.json，与 MINIPIBOT_ADMIN_USERIDS 取并集，动态生效）。
+	if (args[0] === "pair") {
+		const code = args[1]?.trim() ?? "";
+		if (!code) throw new Error("用法: minipibot setup channel wecom pair <配对码>（配对码来自用户单聊发送「配对」后 bot 回复的指令）");
+		const result = completePairing(config.stateDir, code);
+		if (!result) throw new Error("配对码无效或已过期；请让用户在与 bot 的单聊中重新发送「配对」获取新指令。");
+		const admins = pairedAdmins(config.stateDir);
+		return {
+			summary: `✅ 配对成功：userid ${result.userid} 已成为管理员（无需重启；下次会话按管理员处理，发送 /new 立即切换）。\n已配对管理员：${admins.join(", ") || "（无）"}（与 MINIPIBOT_ADMIN_USERIDS 取并集）`,
+		};
+	}
 	const fieldFlags = ["--bot-id", "--secret", "--notify-chatid", "--enable", "--disable"];
 	const unknown = args.find((a) => a.startsWith("--") && !fieldFlags.includes(a));
 	if (unknown) throw new Error(`未知 channel 参数: ${unknown}`);

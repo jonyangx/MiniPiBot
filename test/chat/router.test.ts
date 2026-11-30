@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
 import type { TurnSession } from "../../src/agent/session.ts";
 import { ChatRouter } from "../../src/chat/router.ts";
+import { defaultCommands, pairingCommand } from "../../src/chat/commands.ts";
+import { completePairing } from "../../src/config/pairing.ts";
+import { fakeConfig } from "../helpers.ts";
 
 class FakeSession {
 	listeners = new Set<Parameters<TurnSession["subscribe"]>[0]>();
@@ -29,6 +35,9 @@ class FakeSession {
 	dispose() { this.disposed = true; }
 	// biome-ignore lint: 测试桩，签名宽松即可
 	async setModel(model: unknown, _opts?: unknown) { this.setModelCalls.push(model); }
+	thinkingLevel = "medium";
+	thinkingCalls: string[] = [];
+	setThinkingLevel(level: string) { this.thinkingCalls.push(level); this.thinkingLevel = level; }
 }
 const meta = { isGroup: false, fromUserid: "u1" };
 
@@ -297,4 +306,78 @@ test("/stop 中止在途轮并以停止文案结算排队消息", async () => {
 	assert.equal(await after, "answer:after");
 	assert.equal(router.stop("missing"), false);
 	await router.disposeAll();
+});
+
+test("/thinking 切换即时生效；查询显示已选；非法档位拒绝；群聊门禁", async () => {
+	const session = new FakeSession();
+	// maxActiveSessions=2：单聊 "a" 与群聊 "g" 是两个 key，各占一个 slot。
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		// 无参查询：未选择时显示会话当前档位（fake 默认 medium）
+		assert.match(await router.handle("a", "/thinking", meta), /当前思考档位：medium/);
+		// 切换即时生效
+		assert.match(await router.handle("a", "/thinking off", meta), /已设置思考档位：off/);
+		assert.deepEqual(session.thinkingCalls, ["off"]);
+		assert.equal(session.thinkingLevel, "off");
+		// 查询显示已选
+		assert.match(await router.handle("a", "/thinking", meta), /当前思考档位：off/);
+		// 非法档位拒绝（不触发切换）
+		assert.match(await router.handle("a", "/thinking turbo", meta), /未知档位：turbo/);
+		assert.deepEqual(session.thinkingCalls, ["off"]);
+		// 群聊门禁
+		const group = { isGroup: true, fromUserid: "u1" };
+		assert.match(await router.handle("g", "/thinking", group), /群聊不支持思考档位命令/);
+		assert.match(await router.handle("g", "/thinking off", group), /群聊不支持思考档位命令/);
+		assert.deepEqual(session.thinkingCalls, ["off"], "群聊不应触发切换");
+	} finally { await router.disposeAll(); }
+});
+
+test("/thinking 选择在会话 TTL 重建后恢复（与 /model 同构）", async () => {
+	let now = 0;
+	const sessions: FakeSession[] = [];
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000, now: () => now,
+		create: async () => { const s = new FakeSession(); sessions.push(s); return { session: s }; } });
+	try {
+	assert.match(await router.handle("a", "/thinking high", meta), /已设置思考档位：high/);
+	assert.equal(sessions.length, 1);
+	// 先 flush 让命令轮的 queue 链（finally 内 lastUsed=now）以 now=0 结算，
+	// 再推进时间越过 TTL——顺序错了会把 lastUsed 刷新成过期后的值导致 sweep 不 retire。
+	await flush();
+	now += 200;
+	router.sweep();
+	await flush();
+		const p = router.handle("a", "hi", meta);
+		await flush();
+		assert.equal(sessions.length, 2, "TTL 后应重建会话");
+		assert.deepEqual(sessions[1]!.thinkingCalls, ["high"], "重建会话应恢复已选思考档位");
+		sessions[1]!.finish();
+		assert.match(await p, /answer:hi/);
+	} finally { await router.disposeAll(); }
+});
+
+test("配对指令：单聊「配对」生成 6 位配对码指令；群聊门禁；配对完成后免配", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-pair-route-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const session = new FakeSession();
+	// maxActiveSessions=2：单聊 "a" 与群聊 "g" 是两个 key，各占一个 slot。
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
+		commands: [...defaultCommands(), pairingCommand(config)],
+		create: async () => ({ session }) });
+	try {
+		const metaU1 = { isGroup: false, fromUserid: "u1" };
+		const reply = await router.handle("a", "配对", metaU1);
+		assert.match(reply, /配对请求已受理/);
+		assert.match(reply, /minipibot setup channel wecom pair [A-HJ-NP-Z2-9]{6}/);
+		assert.match(reply, /userid：u1/);
+		// /pair 别名同路径
+		assert.match(await router.handle("a", "/pair", metaU1), /配对请求已受理/);
+		// 群聊门禁
+		assert.match(await router.handle("g", "配对", { isGroup: true, fromUserid: "u1" }), /群聊不支持配对/);
+		// 后台执行配对指令 → 完成绑定 → 再次「配对」提示已是管理员
+		const code = /minipibot setup channel wecom pair ([A-HJ-NP-Z2-9]{6})/.exec(reply)![1]!;
+		assert.deepEqual(completePairing(dir, code), { userid: "u1" });
+		assert.match(await router.handle("a", "配对", metaU1), /你已是管理员，无需配对/);
+	} finally { await router.disposeAll(); }
 });

@@ -2,23 +2,26 @@ import { exec } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { decryptFile } from "@wecom/aibot-node-sdk";
-import { AttachmentInbox, MAX_ATTACHMENT_BYTES } from "./channel/attachments.ts";
-import { ApprovalGate } from "./chat/approval.ts";
-import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "./assembly.ts";
-import { createBotRuntime, createBotSession, runTurn } from "./agent/session.ts";
-import { WeComBotClient } from "./channel/wecom.ts";
-import { loadConfig, type AppConfig } from "./config/config.ts";
-import { beginRun, markCleanShutdown, markUncleanShutdown } from "./ops/recovery.ts";
-import { log, type LogLevel } from "./infra/logger.ts";
-import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./ops/hooks.ts";
-import { sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops/ops.ts";
-import { withRuntimeLock } from "./ops/pi-runtime.ts";
-import { ChatRouter } from "./chat/router.ts";
-import { loadJobs, Scheduler } from "./ops/scheduler.ts";
-import { pruneOldRuntimes } from "./infra/sdk.ts";
-import { ICON } from "./chat/ui.ts";
-import { documentMarkdown } from "../tools/doc-read.ts";
-import { createFallbackDnsResolver, downloadPublicAttachment } from "../tools/fetch-url.ts";
+import { AttachmentInbox, MAX_ATTACHMENT_BYTES } from "../channel/attachments.ts";
+import { ApprovalGate } from "../chat/approval.ts";
+import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
+import { createBotRuntime, createBotSession, runTurn } from "../agent/session.ts";
+import { WeComBotClient } from "../channel/wecom.ts";
+import { loadConfig, type AppConfig } from "../config/config.ts";
+import { pairedAdmins } from "../config/pairing.ts";
+import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
+import { log, type LogLevel } from "../infra/logger.ts";
+import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
+import { parseSystemCommand, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
+import { withRuntimeLock } from "./pi-runtime.ts";
+import { ChatRouter } from "../chat/router.ts";
+import { defaultCommands, pairingCommand } from "../chat/commands.ts";
+import { loadJobs, Scheduler } from "./scheduler.ts";
+import { pruneOldRuntimes } from "../infra/sdk.ts";
+import { ICON } from "../chat/ui.ts";
+import { documentMarkdown } from "../../tools/doc-read.ts";
+import { createFallbackDnsResolver, downloadPublicAttachment } from "../../tools/fetch-url.ts";
+import { runShellScript } from "../../tools/script-shell.ts";
 
 const execP = promisify(exec);
 
@@ -84,6 +87,15 @@ export async function serveMain(): Promise<void> {
 		? new ApprovalGate({
 			stateDir: config.stateDir,
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
+			// 审批通过的 shell 脚本（run_shell_script 路径）：宿主创建临时脚本文件并以 bash 执行
+			// （工具层请求审批前已扫描，执行前 runShellScript 再查一次——纵深防御）。
+			executeScript: (script) => runShellScript({
+				tmpDir: config.tmpDir,
+				cwd: config.stateDir,
+				timeoutMs: config.turnTimeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+			}, script),
 			execute: async (command) => {
 				try {
 					const { stdout, stderr } = await execP(command, {
@@ -125,6 +137,8 @@ export async function serveMain(): Promise<void> {
 		codingTimeoutMs: config.codingTimeoutMs,
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
+		// 命令注册表：默认命令 + WeCom 配对指令（仅通道形态注入；终端 operator 无需配对）。
+		commands: [...defaultCommands(), pairingCommand(config)],
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
@@ -175,10 +189,13 @@ export async function serveMain(): Promise<void> {
 			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由；
 			// 未命中/群聊返回 null 穿透。审计在 ops 内记录。
+			// 管理员 = env ∪ pairings.json（配对完成后即时生效；仅命中系统命令才读文件，避免每消息一次读盘）。
 			const sysReply = await systemCommandReply(
 				m.text,
 				{ userid: m.fromUserid, isGroup: m.isGroup },
-				config.adminUserids,
+				parseSystemCommand(m.text)
+					? [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])]
+					: config.adminUserids,
 				opsDeps,
 			);
 			if (sysReply !== null) {
