@@ -11,7 +11,7 @@ import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
-import { createPiCodingTools } from "../../tools/pi-coding.ts";
+import { createPiCodingTools, type CodingBashGate } from "../../tools/pi-coding.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
 import { runExternalCoding } from "../../tools/external-coding.ts";
@@ -146,10 +146,10 @@ export async function createChatResource(
 		const tools = chatToolsFor(opts.meta, opts.toolset, opts.trust);
 		// 审批模式：管理员单聊将共享 bash 工具替换为带审批钩子的按会话实例（bash 无共享可变状态，安全）。
 		const approvalGate = opts.approvalGate;
+		const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
 		if (privileged && approvalGate && config.approvalMode === "admin") {
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
-			const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
 			if (index >= 0) tools[index] = createBashTool({
 				allowlist: config.bashAllowlist,
 				cwd: config.stateDir,
@@ -188,7 +188,17 @@ export async function createChatResource(
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
-		if (workspace) tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs));
+		if (workspace) {
+			// 编码 bash 门禁（去沙箱后的统一信任模型）：privileged 会话接 auto-reviewer + 审批；
+			// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
+			const codingBashGate: CodingBashGate | undefined = privileged ? {
+				review: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
+				requestApproval: approvalGate && config.approvalMode === "admin"
+					? (command: string) => approvalGate.request(gateMeta, command)
+					: undefined,
+			} : undefined;
+			tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs, codingBashGate));
+		}
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,

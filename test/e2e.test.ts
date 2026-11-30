@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
+import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../tools/bash.ts";
 import { runShellScript } from "../tools/script-shell.ts";
@@ -20,7 +21,6 @@ import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
 import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
 import { fakeConfig } from "./helpers.ts";
-import { hasCodingSandbox } from "../tools/coding-sandbox.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -143,7 +143,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 	try {
 		const session = resource.session as AgentSession;
 		const tools = session.getActiveToolNames();
-		for (const name of ["read", "write", "edit", "grep", "find", "ls"]) assert.ok(tools.includes(name), name);
+		for (const name of ["read", "write", "edit", "grep", "find", "ls", "bash"]) assert.ok(tools.includes(name), name);
 		assert.ok(!tools.includes("claude_code"));
 		assert.match(await router.handle(key, "/work", meta), /scratch/);
 		assert.match(await router.handle(key, "/work project", meta), /project/);
@@ -173,7 +173,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.equal(readFileSync(path.join(project, "index.txt"), "utf8"), "hello MiniPiBot");
 		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
 		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
-		if (hasCodingSandbox()) {
+		{
 			assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
 			assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
@@ -517,4 +517,53 @@ test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→
 		assert.match(result.content[0].text, /未找到可执行的已采纳脚本.*内容已被修改/);
 		assert.doesNotMatch(result.content[0].text, /tampered/, "漂移脚本不执行");
 	} finally { drifted.detach?.(); await drifted.session.dispose(); drifted.shutdown?.(); }
+});
+
+test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审批模式出卡、/approve 放行执行", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-gate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const project = path.join(dir, "project");
+	const state = path.join(dir, "state");
+	mkdirSync(project);
+	mkdirSync(state);
+	writeFileSync(path.join(state, "workspaces.json"), JSON.stringify({ workspaces: { project } }));
+	const config = fakeConfig(state);
+	config.adminUserids = ["admin"];
+	config.execReviewer = false; // 无 reviewer：审批链直接出卡（fail-closed 可预测）
+	config.sensitivePatterns = [".env"];
+	config.shellHardDeny = ["mkfs*"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-coding";
+	const workspace = new CodingWorkspace(config, "e2e-coding");
+	workspace.select("project");
+	const gate = new ApprovalGate({
+		stateDir: state,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const names = session.getActiveToolNames();
+		assert.ok(names.includes("bash"), "编码 bash 应注入（去沙箱后全平台）");
+		const invoke = async (name: string, params: unknown) => {
+			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
+			return tool.execute("test", params);
+		};
+		// 1) 敏感命令：文本扫描拒绝（输出含 DENIED，不执行）
+		const sensitive = await invoke("bash", { command: "cat .env" });
+		assert.match(JSON.stringify(sensitive), /DENIED/, "敏感命令拒绝文本进 bash 工具结果");
+		// 2) 硬拒命令：文本扫描拒绝
+		const hard = await invoke("bash", { command: "mkfs.ext4 /dev/sda" });
+		assert.match(JSON.stringify(hard), /FORBIDDEN/);
+		// 3) 普通命令（无 reviewer）：审批卡文本（本轮不执行）
+		const card = await invoke("bash", { command: "echo coding-e2e-gated" });
+		assert.match(JSON.stringify(card), /需要批准/);
+		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
+		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
+		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(reply ?? "", /ran:echo coding-e2e-gated/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });

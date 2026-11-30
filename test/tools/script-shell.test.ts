@@ -43,7 +43,12 @@ test("runShellScript: 创建脚本执行、输出回执、临时文件清理", a
 
 test("runShellScript: 超时 SIGKILL 必杀", async (t) => {
 	const dir = tmp();
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// Windows 环境竞态：SIGKILL 后句柄释放延迟，rmSync 可能 EPERM——延迟重试（环境性，非产品缺陷）。
+	t.after(async () => {
+		for (let i = 0; i < 10; i++) {
+			try { rmSync(dir, { recursive: true, force: true }); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
+		}
+	});
 	const result = await runShellScript({ ...shellOpts(dir), timeoutMs: 150 }, "sleep 5");
 	assert.match(result, /超时/);
 	assert.match(result, /强制终止/);

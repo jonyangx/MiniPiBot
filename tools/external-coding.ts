@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
-import { resolveEngineExecutable, runInCodingSandbox, sandboxMounts } from "./coding-sandbox.ts";
+import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
 
 export type ExternalCodingEngine = "claude" | "agy";
 
@@ -33,10 +33,9 @@ export async function runExternalCoding(config: AppConfig, root: string, engine:
 	}
 
 	log.info("[coding] starting explicit external CLI", { engine });
-	const result = await runInCodingSandbox("", {
-		root, timeoutMs: config.codingTimeoutMs, mounts: sandboxMounts(config),
-		external: { executable, args: engineArgs(engine, config), home, input },
-	});
+	// 2026-12 去沙箱（用户拍板）：外部引擎直跑宿主（独立 HOME 凭据种子、cwd=工作区、超时 SIGKILL）；
+	// 引擎内部 Bash 是既有已知边界（同 claude_code 工具，workdir 约束）。
+	const result = await runExternalEngine({ executable, args: engineArgs(engine, config), home, root, input, timeoutMs: config.codingTimeoutMs });
 	if (result.code !== 0) {
 		log.warn("[coding] external CLI failed", { engine, code: result.code });
 		throw new Error(`${engine} CLI 执行失败（退出码 ${result.code ?? "未知"}）。请检查隔离环境及该 CLI 的登录状态。`);

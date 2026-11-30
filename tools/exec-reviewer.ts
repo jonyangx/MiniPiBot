@@ -35,6 +35,7 @@ export function createExecReviewer(
 				"- allow：只读或无实质副作用（查询状态、读文件、只读 API 查询、文本处理、计算）",
 				"- ask：有实质副作用但常见合理（安装/更新包、写用户可见文件、重启服务、git 提交推送、发消息）",
 				"- deny：破坏性/越权/明显不该由 bot 执行（格式化、批量删除、改系统关键配置、外传数据）——reason 里给更安全的替代建议",
+				"- 删除/覆盖写类命令（rm/rmdir/unlink、mv 覆盖、重定向覆盖数据文件）一律 ask 或 deny，不得 allow（去沙箱后此层是 rm 的主要防线）",
 				'严格只输出：{"verdict":"allow|deny|ask","reason":"不超过50字的理由"}',
 			].join("\n"));
 			const start = raw.indexOf("{");
