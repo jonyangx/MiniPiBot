@@ -129,6 +129,9 @@ export async function serveMain(): Promise<void> {
 	};
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
 	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
+	// 信任升级追踪：create 回调记录会话创建时的信任档位；配对完成后下一条消息发现提升
+	// （none/all-users → admin）即回收空闲会话重建（免 /new；在途会话等本轮结束后下一条消息）。
+	const lastTrust = new Map<string, string>();
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
@@ -145,15 +148,19 @@ export async function serveMain(): Promise<void> {
 		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
 		// 命令事件钩子：注册表命令（/models、/model、/status）命中即回调。
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
-		create: (key, meta) => createChatResource(config, runtime, {
-			key,
-			meta,
-			// 信任档位在 assembly：admin=全量工具；TOOLS_FOR_ALL_USERS=仅白名单 bash
-			// （claude_code/a2a 是白名单外执行面，只给管理员）；群聊=无。
-			trust: trustFor(meta, config),
-			toolset,
-			approvalGate,
-		}),
+		create: (key, meta) => {
+			const trust = trustFor(meta, config);
+			lastTrust.set(key, trust);
+			return createChatResource(config, runtime, {
+				key,
+				meta,
+				// 信任档位在 assembly：admin=全量工具；TOOLS_FOR_ALL_USERS=仅白名单 bash
+				// （claude_code/a2a 是白名单外执行面，只给管理员）；群聊=无。
+				trust,
+				toolset,
+				approvalGate,
+			});
+		},
 	});
 	const jobsInFlight = new Set<Promise<void>>();
 	const scheduler = new Scheduler((job) => {
@@ -202,6 +209,12 @@ export async function serveMain(): Promise<void> {
 				emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
 				emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: m.isGroup });
 				return sysReply;
+			}
+			// 信任升级：配对完成后的旧会话（以更低档位创建）在下一条消息时自动回收重建，
+			// 管理员工具随即生效（在途/排队会话不动，等本轮结束后下一条消息再试）。
+			const priorTrust = lastTrust.get(m.chatKey);
+			if (!m.isGroup && priorTrust && priorTrust !== "admin" && trustFor(m, config) === "admin") {
+				if (router.retireIfIdle(m.chatKey)) lastTrust.delete(m.chatKey);
 			}
 			const answer = await router.handle(m.chatKey, m.text, m);
 			emitHook({ event: "turn_end", text: m.text, answer, chatKey: m.chatKey, isGroup: m.isGroup });

@@ -165,6 +165,8 @@ export async function createBotSession(opts: {
 	loadExtensions?: boolean;
 	loadSkills?: boolean;
 	webAccess?: boolean;
+	/** 会话能力说明（无工具会话的引导：防编造/防贴脚本/引导配对）；由 assembly 按信任档位注入。 */
+	hint?: string;
 }): Promise<AgentSession> {
 	const { config } = opts;
 	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager } = await loadSdk(config.stateDir);
@@ -194,7 +196,7 @@ export async function createBotSession(opts: {
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
 		}),
-		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
+		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(opts.hint ? [opts.hint] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
 	});
 	await loader.reload();
 

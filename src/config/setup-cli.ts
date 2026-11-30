@@ -190,7 +190,7 @@ function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 		if (!result) throw new Error("配对码无效或已过期；请让用户在与 bot 的单聊中重新发送「配对」获取新指令。");
 		const admins = pairedAdmins(config.stateDir);
 		return {
-			summary: `✅ 配对成功：userid ${result.userid} 已成为管理员（无需重启；下次会话按管理员处理，发送 /new 立即切换）。\n已配对管理员：${admins.join(", ") || "（无）"}（与 MINIPIBOT_ADMIN_USERIDS 取并集）`,
+			summary: `✅ 配对成功：userid ${result.userid} 已成为管理员（无需重启；用户下一条消息自动按管理员处理，发送 /new 立即切换）。\n已配对管理员：${admins.join(", ") || "（无）"}（与 MINIPIBOT_ADMIN_USERIDS 取并集）`,
 		};
 	}
 	const fieldFlags = ["--bot-id", "--secret", "--notify-chatid", "--enable", "--disable"];

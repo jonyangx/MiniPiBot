@@ -50,6 +50,8 @@ export interface CommandContext {
 	/** per-key 已选思考档位（TTL 重建后 router 据此恢复）。 */
 	getSelectedThinking?(): ThinkingLevelValue | undefined;
 	setSelectedThinking?(level: ThinkingLevelValue): void;
+	/** 会话信任档位（admin/operator/all-users/none；/status 展示，供「为什么我没有工具」自查）。 */
+	trust?: string;
 	/** 进程级会话统计（活跃会话数 / 排队消息总数）；注入后 /status 显示对应行。 */
 	stats?: () => { sessions: number; pending: number };
 	/** 通道连接状态文案；注入后 /status 显示 Connected Platforms。 */
@@ -128,6 +130,9 @@ const statusCommand: BotCommand = {
 			`Last Activity: ${lastActivity}`,
 			`Model:       ${model ? `${model.provider}/${model.id}` : "未选择"}`,
 		];
+		if (ctx.trust) {
+			lines.push(`Trust:       ${ctx.trust === "none" ? "none（仅对话与记忆；发送「配对」可申请管理员）" : ctx.trust}`);
+		}
 		const usage = session.getContextUsage?.();
 		lines.push(usage && usage.tokens !== null && usage.tokens !== undefined
 			? `Context:     ${fmtInt(usage.tokens)} / ${fmtInt(usage.contextWindow)} (${Math.round(usage.percent ?? 0)}%)`
@@ -301,7 +306,7 @@ export function pairingCommand(config: AppConfig): BotCommand {
 				"",
 				`minipibot setup channel wecom pair ${code}`,
 				"",
-				`指令 ${minutes} 分钟内有效。完成后本账号（userid：${userid}）将成为管理员；发送 /new 开启新会话即可使用管理员工具。`,
+				`指令 ${minutes} 分钟内有效。完成后本账号（userid：${userid}）将成为管理员；下一条消息自动启用管理员工具（发送 /new 可立即切换）。`,
 			].join("\n");
 		},
 	};

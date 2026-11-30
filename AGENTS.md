@@ -91,7 +91,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 - 主动推送（定时任务）：`sendMessage(chatid, markdown)`，目标 `WECOM_NOTIFY_CHATID`（单聊填 userid，群聊填 chatid）。
 - SDK 内置认证 / 心跳 / 指数退避重连；其 debug 日志会打印完整消息帧，故注入静音 logger，业务日志统一走本模块。
 - msgid 去重：进程内有界 LRU（512 条），防断线重连后的重复投递。
-- **新 bot 配对（bootstrap 管理员，`src/config/pairing.ts`）**：单聊发送「配对」/「/pair」→ 生成 6 位配对码（安全字母表去 I/O/0/1，10 分钟有效；同 userid 复用、pending 上限 16 防刷）并回复配对指令 `minipibot setup channel wecom pair <code>`；用户到后台执行该指令（`setup channel wecom pair`）即把发起配对的 userid 写入 `<stateDir>/pairings.json` 的 admins（与 `MINIPIBOT_ADMIN_USERIDS` 取并集；trustFor/系统命令门禁动态读取，服务无需重启，新会话生效、发送 /new 立即切换）。
+- **新 bot 配对（bootstrap 管理员，`src/config/pairing.ts`）**：单聊发送「配对」/「/pair」→ 生成 6 位配对码（安全字母表去 I/O/0/1，10 分钟有效；同 userid 复用、pending 上限 16 防刷）并回复配对指令 `minipibot setup channel wecom pair <code>`；用户到后台执行该指令（`setup channel wecom pair`）即把发起配对的 userid 写入 `<stateDir>/pairings.json` 的 admins（与 `MINIPIBOT_ADMIN_USERIDS` 取并集；trustFor/系统命令门禁动态读取，服务无需重启）。**配对完成后下一条消息自动升级**：serve 记录会话创建时的信任档位，发现提升（none/all-users → admin）即回收空闲会话重建（`router.retireIfIdle`，在途/排队不动），管理员工具随即生效——免 /new（/new 仍是立即手段）；配对前创建的旧会话不再需要用户记着发 /new。
 - 生命周期：`disconnected` 在**每次瞬断都会触发**——只记日志，重连交给 SDK（指数退避）；仅**终态**才退出进程交 systemd Restart 拉起：`error` 事件带错误码 `WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED`（认证/重连耗尽，SDK 不再自动重连），或 `event.disconnected_event`（被新连接踢下线）。
 - 前置条件：企业微信管理台开通**智能机器人**，取得 botId + secret；凭据放环境变量 / EnvironmentFile，勿入库。
 - 实现：`src/channel/wecom.ts`（`WeComBotClient` + 归一化/分帧工具函数，测试可注入 fake transport）。
@@ -104,6 +104,8 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 - **shell 安全原则（用户定则）与系统 slash 命令**：自由 shell 必须零风险——白名单之外一律拒绝，且**敏感目标**（`MINIPIBOT_SENSITIVE_PATTERNS` 子串命中，如 .env/auth.json）与**硬拒清单**（`MINIPIBOT_SHELL_HARD_DENY`，argv 首词+basename、busybox 子命令、`*` 后缀通配）即使在白名单内也拒绝（`classifyCommand`，`tools/bash.ts`）。高危运维只以**宿主实现的固定 slash 命令**提供（`src/ops/ops.ts`，内容不经模型生成）：`/update`（守卫：git 仓库 + 干净工作树；**进行中互斥**——并发 git reset + npm ci 会损坏 node_modules；fetch → reset --hard origin/<MINIPIBOT_UPDATE_REF> → npm ci --omit=dev → 自动重启；任一步失败不重启，stderr 以代码围栏回显防伪"✅"）与 `/restart`（先回 ack，延迟 2s 走优雅关停 exit(0)，systemd Restart=always 拉起；终端形态走 `minipibot restart` 语义）。仅**单聊管理员**可用，命中即宿主直答——不经 LLM、不建 SDK 会话、不受轮超时约束；单聊非管理员回权限文案，群聊穿透。审计：每次触发/拒绝/步骤结果均 log.info/error。已知边界：`claude_code` 子 claude 的 Bash 不经此门禁（workdir 白名单约束，可用 `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` 置空收紧）。
 - **命令审批（Hermes 式三级，`src/chat/approval.ts`）**：审批模式下管理员单聊白名单外命令不执行，回复 emoji 编号审批卡（仅本次 `/approve`、会话内同命令 `/approve session`、永久 `/approve always`、`/deny` 取消），60 秒未批 fail-closed 自动取消；会话作用域随会话淘汰，永久作用域持久化 `<stateDir>/approvals.json` 并可 `/approvals list|clear`；敏感目标与硬拒清单先于审批拒绝、不可经审批放行；shell 元字符命令维持直接拒绝（argv 直跑无 shell 的不变量不变）。
 - **脚本审批执行（`tools/script-shell.ts` 的 `run_shell_script` 工具，approvalMode=admin 时管理员单聊注入）**：模型提交完整 bash 脚本（≤16KB）替代把脚本源码贴进回复让用户手动执行——审批卡（kind=script，同 /approve /deny /session /always 三级作用域）后宿主创建 0600 临时脚本文件（专用 tmp/scripts/ 目录）以 bash 执行：超时 SIGKILL 必杀、输出截断 2 万字符、执行完删除脚本文件；敏感目标/硬拒对脚本文本尽力扫描，命中即拒、不可经审批放行（任意 shell 理论可混淆——真实门禁是管理员会话 + 逐脚本显式审批，与单命令审批同一信任模型）；promptGuidelines 引导模型优先用工具提交。
+- **无工具会话能力说明（`src/chat/assembly.ts` 的 `CAPABILITY_HINT`）**：非管理员单聊/群聊（trust=none）会话的系统提示注入能力边界——没有联网/执行工具、**不得编造外部实时信息（天气/行情等）**、**不得把可执行脚本或命令交给用户手动执行**（安全原则：bot 无法核验脚本安全性）、引导用户发送「配对」申请管理员。根治「会话没工具 → 模型把脚本贴给用户跑」的反模式。
+- **/status 信任自查**：`/status` 增加 `Trust` 行（会话创建时的信任档位；none 提示「发送「配对」可申请管理员」），聊天内即可定位「为什么我没有工具」。
 - **memory 初始化失败会使该单聊本轮失败**（当前实现：`createMemoryScope` 抛错 → 该轮以通用错误回复；无"无记忆降级"路径）；scope 目录按需惰性创建（无聊天前不建 `memories/`）。
 
 ### 日志（已实现，src/infra/logger.ts）

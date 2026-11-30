@@ -29,6 +29,8 @@ export interface DocsAccess {
 }
 export interface ChatResource {
 	session: TurnSession;
+	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
+	trust?: string;
 	web?: WebAccess;
 	coding?: CodingAccess;
 	docs?: DocsAccess;
@@ -322,6 +324,7 @@ export class ChatRouter {
 				docs: resource.docs,
 				promptPi: (task) => this.prompt(resource, task, callbacks),
 				isGroup: slot.meta.isGroup,
+				trust: resource.trust,
 				runtime: this.opts.modelRuntime,
 				configuredModels: this.opts.configuredModels,
 				getSelectedModel: () => this.selectedModels.get(key),
@@ -372,6 +375,14 @@ export class ChatRouter {
 		for (const message of queued) message.resolve(`${ICON.stop} 已停止，该消息未处理。`);
 		slot.lastUsed = this.now();
 		return stopped;
+	}
+
+	/** 立即回收空闲会话（信任升级等场景）：在途/排队会话不动；回收后下一条消息按新状态重建。 */
+	retireIfIdle(chatKey: string): boolean {
+		const slot = this.slots.get(chatKey);
+		if (!slot || slot.pending > 0 || slot.running) return false;
+		this.retire(chatKey, slot);
+		return true;
 	}
 
 	sweep(): void {

@@ -14,6 +14,7 @@ import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../tools/bash.ts";
+import { runShellScript } from "../tools/script-shell.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { fakeConfig } from "./helpers.ts";
@@ -325,6 +326,9 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 	try {
 		const names = (before.session as AgentSession).getActiveToolNames();
 		assert.ok(!names.includes("fetch_url"), `未配对不应有管理员工具: ${names}`);
+		// 无工具会话能力说明：防贴脚本反模式 + 引导配对（治「只有 memory 工具→贴脚本给用户跑」）
+		assert.ok((before.session as AgentSession).systemPrompt.includes("不要把可执行脚本"), "系统提示应禁止把脚本交给用户手动执行");
+		assert.ok((before.session as AgentSession).systemPrompt.includes("配对"), "系统提示应引导配对申请管理员");
 	} finally { before.detach?.(); await before.session.dispose(); before.shutdown?.(); }
 
 	// 2) 后台完成配对（写 pairings.json）→ trustFor 动态识别为 admin
@@ -372,4 +376,38 @@ test("e2e: /thinking 在真实会话即时切换思考档位（命令直答不�
 	assert.match(await router.handle(key, "/thinking off", meta), /已设置思考档位：off/);
 	assert.equal((resource!.session as AgentSession).thinkingLevel, "off", "/thinking 应在真实会话即时生效");
 	assert.match(await router.handle(key, "/thinking", meta), /当前思考档位：off/);
+});
+
+test("e2e: run_shell_script 审批流全链路：审批卡 → /approve → 宿主创建脚本执行返回结果", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-script-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		// 与 serve.ts 同款注入：真实创建脚本文件并以 bash 执行
+		executeScript: (script) => runShellScript({ tmpDir: config.tmpDir, cwd: dir, timeoutMs: 5_000 }, script),
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		assert.equal(resource.trust, "admin", "资源应携带信任档位（/status 展示用）");
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { script: string }) => Promise<{ content: { text: string }[] }>;
+		// 1) 模型提交脚本 → 审批卡（脚本内容可见，未执行）
+		const card = await execute("id", { script: "echo approval-flow-ok" });
+		assert.match(card.content[0].text, /需要批准才能执行以下脚本/);
+		assert.match(card.content[0].text, /approval-flow-ok/);
+		// 2) 用户同意 /approve → executeScript 真实创建并执行 → 结果回执
+		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(reply ?? "", /脚本已执行完成/);
+		assert.match(reply ?? "", /approval-flow-ok/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });

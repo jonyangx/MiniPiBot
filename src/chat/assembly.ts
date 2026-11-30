@@ -103,6 +103,18 @@ export function chatToolsFor(meta: ChatMeta, toolset: ChatToolset, trust: ChatTr
  * 错误路径逐字保留：memory 创建成功但会话创建失败时必须回收 memory 资源再抛出。
  * transcriptFile 供 ChatRouter sweep 检查活跃会话的 JSONL 增长（超限 retire → 重开轮转）。
  */
+/**
+ * 无工具会话（非管理员单聊/群聊）的能力说明：防编造、防把脚本交给用户手动执行、引导「配对」。
+ * 根治「会话里没有工具 → 模型把脚本贴给用户跑」的反模式（安全原则：bot 无法核验脚本安全性）。
+ */
+const CAPABILITY_HINT = [
+	"## 能力说明（本会话）",
+	"- 本会话没有联网与执行工具（无 bash、无网页读取、无脚本执行）。",
+	"- 不要编造外部实时信息（天气、行情、新闻等一律不得虚构）。",
+	"- 不要把可执行脚本或命令交给用户手动执行（bot 无法核验脚本安全性；这是安全原则）。",
+	"- 用户需要运维/联网能力时，请提示其在与 bot 的单聊中发送「配对」，按回复在后台执行配对指令即可成为管理员。",
+].join("\n");
+
 async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, model: BotModel, page: string): Promise<string> {
 	const session = await createBotSession({ config, modelRuntime, model, loadExtensions: false, loadSkills: false });
 	try {
@@ -171,6 +183,7 @@ export async function createChatResource(
 			sessionManager,
 			loadExtensions: privileged,
 			webAccess: privileged,
+			hint: opts.trust === "none" ? CAPABILITY_HINT : undefined,
 			customTools: tools,
 			memory,
 		});
@@ -179,6 +192,7 @@ export async function createChatResource(
 			if (opts.fresh) persistNewChatSession(sessionManager);
 			return {
 				session,
+				trust: opts.trust,
 				web: privileged && opts.toolset.readPublicPage ? {
 					read: opts.toolset.readPublicPage,
 					summarize: (page) => summarizePage(config, runtime.modelRuntime, session.model ?? runtime.model, page),
