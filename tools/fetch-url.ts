@@ -129,7 +129,7 @@ interface PageResponse {
 	ok: boolean;
 }
 
-function requestPage(url: URL, address: string, signal: AbortSignal, accept = "text/html,application/json,text/*;q=0.8"): Promise<PageResponse> {
+function requestPage(url: URL, address: string, signal: AbortSignal, accept = "text/html,application/json,application/rss+xml,application/atom+xml,application/xml,text/*;q=0.8"): Promise<PageResponse> {
 	const request = url.protocol === "https:" ? httpsRequest : httpRequest;
 	const family = address.includes(":") ? 6 : 4;
 	return new Promise((resolve, reject) => {
@@ -226,8 +226,8 @@ async function withPublicResponse<T>(raw: string, opts: FetchUrlOptions, signal:
 function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: AbortSignal): Promise<string> {
 	return withPublicResponse(raw, opts, signal, async (response, url) => {
 		const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
-		if (!type.startsWith("text/") && type !== "application/json" && type !== "application/xhtml+xml" && !type.endsWith("+json")) {
-			throw new Error("链接返回的内容类型暂不支持。请提供网页、文本或 JSON 链接。");
+		if (!type.startsWith("text/") && !["application/json", "application/xhtml+xml", "application/rss+xml", "application/atom+xml", "application/xml"].includes(type) && !type.endsWith("+json")) {
+			throw new Error("链接返回的内容类型暂不支持。请提供网页、文本、新闻订阅源或 JSON 链接。");
 		}
 		return formatPage(url, await readCapped(response, signal), type, limit);
 	});

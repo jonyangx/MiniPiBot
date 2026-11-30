@@ -18,6 +18,8 @@ import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
+import { createWorkflowRunner } from "./workflow-runner.ts";
+import { WorkflowScheduler } from "./workflow-scheduler.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript } from "../../tools/script-shell.ts";
@@ -168,6 +170,12 @@ export async function serveMain(): Promise<void> {
 	}, (job, err) => log.error(`[scheduler] ${job.name} failed:`, err));
 
 	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.json")));
+	const workflows = client ? new WorkflowScheduler({
+		stateDir: config.stateDir, botId, timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		isAllowed: (message) => trustFor(message, config) === "admin",
+		run: createWorkflowRunner(config, runtime),
+		notify: (owner, text) => client.pushMarkdown(owner, text),
+	}) : undefined;
 	let stopping = false;
 	client?.start(async (m) => {
 		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
@@ -175,6 +183,8 @@ export async function serveMain(): Promise<void> {
 		try {
 			const approvalReply = await approvalGate?.handleText(m, m.text);
 			if (approvalReply != null) return approvalReply;
+			const scheduledReply = await workflows?.handleText(m, m.text);
+			if (scheduledReply != null) return scheduledReply;
 			const attachmentReply = await inbox?.handleText(m, m.text);
 			if (attachmentReply != null) return attachmentReply;
 			if (m.text.trim().toLowerCase() === "/stop") {
@@ -214,7 +224,14 @@ export async function serveMain(): Promise<void> {
 		? `${ICON.warn} 服务正在关闭，请稍后重试。`
 		: inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
-	const sweeper = setInterval(() => { router.sweep(); void inbox?.sweep(); void approvalGate?.sweep(); void createTempCleaner(config).maybeRun(); }, 60_000);
+	const tempCleaner = createTempCleaner(config);
+	const sweeper = setInterval(() => {
+		router.sweep();
+		void inbox?.sweep();
+		void approvalGate?.sweep();
+		void tempCleaner.maybeRun();
+		void workflows?.tick();
+	}, 60_000);
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
 		stopping = true;
@@ -229,6 +246,7 @@ export async function serveMain(): Promise<void> {
 			chatShutdown,
 			inbox?.close(),
 			approvalGate?.close(),
+			workflows?.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
 		]).then(() => {

@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { createBotRuntime } from "../../src/agent/session.ts";
 import { createAttachmentInbox, markAnthropicAttachmentPrefix } from "../../src/channel/attachment-service.ts";
+import { createWorkflowRunner } from "../../src/ops/workflow-runner.ts";
+import { WorkflowScheduler } from "../../src/ops/workflow-scheduler.ts";
 import { fakeConfig } from "../helpers.ts";
 import { chunkUtf8, extractTextMessage, STREAM_CHUNK_BYTES, WeComBotClient, type IncomingTextMessage } from "../../src/channel/wecom.ts";
 
@@ -152,6 +154,92 @@ test("real Pi SDK sends the reusable attachment prefix before the changing quest
 	assert.match(first[0].text, /FOOBAR 42/);
 	assert.notEqual(first[1].text, second[1].text);
 	assert.equal(first[1].cache_control, undefined);
+});
+
+test("企微定时工作的试跑和正式推送共用只读 Pi SDK 任务", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-wecom-schedule-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const payloads: Array<{ messages: unknown; tools: Array<{ name: string }> }> = [];
+	const server = createServer(async (request, response) => {
+		const pieces: Buffer[] = [];
+		for await (const piece of request) pieces.push(piece);
+		const payload = JSON.parse(Buffer.concat(pieces).toString());
+		payloads.push(payload);
+		const news = JSON.stringify(payload.messages).includes("BBC新闻");
+		const text = news ? "三段中英对照精读：词汇、短语和句子联想" : "深圳晴，气温 26°C";
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		for (const event of [
+			{ type: "message_start", message: { id: "msg_test", type: "message", role: "assistant", model: "claude-haiku-4-5", content: [], usage: { input_tokens: 123, output_tokens: 0 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } },
+			{ type: "message_stop" },
+		]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+		response.end();
+	});
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	const config = fakeConfig(dir);
+	config.thinkingLevel = "off";
+	await writeFile(config.modelsJsonPath, JSON.stringify({ providers: { anthropic: {
+		baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "workflow-test",
+	} } }));
+	const runtime = await createBotRuntime(config, "workflow-test");
+	assert.match(runtime.model.baseUrl, /127\.0\.0\.1/);
+	const { client, transport } = setup();
+	const urls: string[] = [];
+	let now = Date.parse("2026-06-10T05:00:00+08:00");
+	const workflows = new WorkflowScheduler({
+		stateDir: dir, botId: "bot1", timezone: "Asia/Shanghai", now: () => now,
+		isAllowed: (meta) => !meta.isGroup && meta.fromUserid === "u1",
+		notify: (owner, output) => client.pushMarkdown(owner, output),
+		run: createWorkflowRunner(config, runtime, {
+			resolveHost: async () => [{ address: "93.184.216.34" }],
+			fetchImpl: async (url) => {
+				urls.push(String(url));
+				return String(url).includes("bbci.co.uk")
+					? new Response("<rss><channel><item><title>LOCAL_NEWS</title></item></channel></rss>", { headers: { "content-type": "application/rss+xml" } })
+					: Response.json({ current: { temperature_2m: 26, weather_code: 0 } });
+			},
+		}),
+	});
+	t.after(async () => { await workflows.close(); client.stop(); });
+	client.start(async (message) => (await workflows.handleText(message, message.text)) ?? "普通会话");
+	let seq = 0;
+	const say = async (content: string) => {
+		const count = transport.replies.length;
+		transport.emit("message.text", { body: { ...frame(`workflow-${++seq}`).body, text: { content } } });
+		await waitForWecom(() => transport.replies.length > count);
+		return transport.replies.at(-1)?.content ?? "";
+	};
+	for (const [task, hour] of [
+		["定时每天7点，查询深圳天气情况", "07:00"],
+		["定时每天6点，查询BBC新闻，整理3段中英对照学习资料，包括词汇和短语，句子联想。", "06:00"],
+	]) {
+		assert.ok((await say(task)).includes(hour));
+		assert.match(await say("/schedule test"), /试跑中/);
+		await workflows.waitForIdle();
+		assert.match(await say("/schedule enable"), /已启用/);
+	}
+	for (const hour of ["06", "07"]) {
+		now = Date.parse(`2026-06-10T${hour}:00:00+08:00`);
+		await workflows.tick();
+	}
+	assert.equal(urls.length, 4);
+	assert.match(urls[2], /^https:\/\/feeds\.bbci\.co\.uk/);
+	assert.match(urls[3], /^https:\/\/api\.open-meteo\.com/);
+	assert.equal(payloads.length, 4);
+	assert.ok(payloads.every(({ tools }) => tools.length === 1 && tools[0].name === "fetch_url"));
+	assert.match(JSON.stringify(payloads[2].messages), /中英对照.*词汇和短语.*句子联想.*LOCAL_NEWS/);
+	assert.match(JSON.stringify(payloads[3].messages), /temperature_2m/);
+	assert.deepEqual(transport.pushes.map(({ chatid }) => chatid), ["u1", "u1", "u1", "u1"]);
+	const outputs = transport.pushes.map(({ body }) => (body.markdown as { content: string }).content);
+	assert.match(outputs[2], /三段中英对照精读/);
+	assert.match(outputs[3], /深圳晴，气温 26°C/);
+	assert.doesNotMatch(outputs[2] + outputs[3], /\/approve|\/schedule enable/);
 });
 
 test("企微大附件通过事件进站，原会话收到就绪、带证据问答和全文总结", async (t) => {

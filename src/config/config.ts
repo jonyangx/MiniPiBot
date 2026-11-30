@@ -50,6 +50,8 @@ export interface AppConfig {
 	attachmentMaxMiB?: number;
 	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
 	attachmentMaxChars: number;
+	/** IANA timezone used for newly configured chat workflows. */
+	workflowTimezone?: string;
 	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
 	logMaxBytes: number;
 	/** 每种日志保留文件数（含当前，1..10）；轮转最旧的被覆盖，默认 3 */
@@ -231,6 +233,9 @@ export function loadConfig(): AppConfig {
 	};
 	mergeEnvFile(path.join(stateDir, ".env"));
 	const envf = makeEnvLookup(stateDir);
+	const workflowTimezone = envf("MINIPIBOT_WORKFLOW_TIMEZONE", "Asia/Shanghai");
+	try { new Intl.DateTimeFormat("en", { timeZone: workflowTimezone }); }
+	catch { throw new Error("MINIPIBOT_WORKFLOW_TIMEZONE must be a valid time zone (e.g. Asia/Shanghai)"); }
 	const agentDir = path.join(stateDir, ".pi");
 	fs.mkdirSync(agentDir, { recursive: true });
 	return {
@@ -253,6 +258,7 @@ export function loadConfig(): AppConfig {
 		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
+		workflowTimezone,
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
 		tmpCleanup: {

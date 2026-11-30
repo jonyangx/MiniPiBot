@@ -56,7 +56,8 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 | 形态 | 会话与持久化 | 工具 / 记忆 |
 |---|---|---|
 | 双向对话（单聊/群聊） | 每 chatKey 一个会话，JSONL 持久化到 `<stateDir>/sessions/<净化 chatKey>/`（`SessionManager.continueRecent`，目录名经 `sanitizeId` 生成：可读前缀（非法字符替换 `_`、截断 40）+ 原始 key 的 SHA256 摘要，防替换/截断导致的跨用户目录碰撞）；闲置 TTL dispose **只释放内存资源**，下次消息重开 JSONL 恢复完整上下文；`MINIPIBOT_SESSION_MAX_BYTES`（默认 2MB）两道护栏：**重开时**对实际 transcript 文件（`getSessionFile()`——SDK 用时间戳/UUID 文件名）检查轮转 `chat.old`（仅保留一份）开新会话；**运行中** ChatRouter sweep（60s）发现活跃会话（永不闲置的群聊赶不上 TTL）transcript 超限即 retire → 下次重开轮转；进行中的一轮不受实时硬限 | 单聊：`memory_*`（该 chatKey 私有 scope）；**admin/终端操作员单聊** = bash+a2a+claude_code（审批模式 admin 另有 `run_shell_script` 脚本审批执行），**TOOLS_FOR_ALL_USERS 单聊 = 仅白名单 bash**；**群聊：无 memory、无 bash** |
-| 定时任务/推送 | 每 job 每次运行新建 `SessionManager.inMemory()` 会话，`runTurn` 结束立即 dispose，不落盘 | 白名单 bash（job prompt 由运营者配置，非聊天用户输入）；结果经通道推送到 `WECOM_NOTIFY_CHATID`（markdown），通道关闭时打 stdout |
+| 本机定时任务/推送 | 每 job 每次运行新建 `SessionManager.inMemory()` 会话，`runTurn` 结束立即 dispose，不落盘 | 白名单 bash（job prompt 由运营者配置）；结果经通道推送到 `WECOM_NOTIFY_CHATID`，离线时输出到日志 |
+| 企微定时工作流 | 管理员单聊以自然语言创建草稿，成功试跑后启用。`scheduled-workflows.json` 保存任务所有者、Bot、时区及下次运行时间 | 独立无记忆会话，只注入 `fetch_url`。到期无需重复审批，试跑与正式结果推送原单聊 |
 
 同一 chatKey 的消息严格串行（上一轮经 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 才算完成——`prompt()` 单独返回不足以判定，SDK 自动重试/队列都在其后）；**忙时新消息进入宿主层缓冲队列**（`ChatRouter`，非 SDK steer/followUp）：当前轮 settle 后把缓冲消息合并为一条 `[第 n 条] …` 输入提交下一轮；首批消息返回完整答案，其余返合并提示避免重复回复；排队上限 `MINIPIBOT_QUEUE_MAX`（默认 8），超限直接回繁忙提示，会话关闭时挂起队列一律 settle；终端 chat 入队即回显提示，并在退出时等在途答复收尾。单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（默认 120s）到点 abort；超时轮已产生的部分输出可能仍会返回（非整轮作废）。会话内发送 `/stop`（`ChatRouter.stop`）可中止在途轮（abort 信号，回复「已停止本轮处理」），排队消息以未处理回执结算；编码会话轮预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600s）。
 
@@ -134,7 +135,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 | 压缩 compaction | **SDK 内建（已启用兜底）** | `SettingsManager.inMemory({compaction:{enabled:true}})`；短会话主要靠 dispose，compaction 仅兜底 |
 | Session 管理 | **SDK 内建 + 宿主路由（已实现）** | 聊天 = `SessionManager.continueRecent` 持久 JSONL（`stateDir/sessions/<净化 chatKey>/`）+ TTL dispose 释放资源、重开恢复上下文；定时任务 = `SessionManager.inMemory()` 即用即弃；重开时超 `MINIPIBOT_SESSION_MAX_BYTES` 轮转 `chat.old`（非实时硬限） |
 | 权限 | **自研白名单（已实现，e2e 验证；pi-permission-system 评估后未引入）** | **SDK 无内建 per-call 审批**（headless 无审批 UI）。pi-permission-system@0.8.0 评估结论：其 `ask` 政策在无 UI 时降级为 block（headless 下等于全拒，Bot 场景不可用）；`allow/deny` 政策能用但与自研白名单等价且更重（660KB、含 TUI dialog/设置面板）。自研：内建工具全关（`noTools:"builtin"`）；bash：管理员单聊（或 TOOLS_FOR_ALL_USERS）+ 运营者定时任务注入 `run_whitelisted_command`（模式白名单 + 直接 argv 无 shell（元字符拒绝）+ 超时 + 截断，`tools/bash.ts`）；群聊无 bash。交互式审批已评估（2026-11）并按用户 shell 安全原则**否决**：自由 shell 必须零风险、不设审批层——白名单之上再叠敏感目标硬拒与硬拒清单（`classifyCommand`），高危运维以宿主实现的固定 slash 命令提供（`/update`、`/restart`，`src/ops/ops.ts`，仅单聊管理员、宿主直答不经 LLM） |
-| 定时调度 | **自研 `src/ops/scheduler.ts`（已实现）** | pi-schedule/pi-cron 均假设"单一活跃会话"，与 per-chat 会话模型不匹配；自研零依赖 interval 调度，`jobs.json` 配置（迁移期兼容读旧 jobs.yaml），per-job 防重入 + 错误隔离 |
+| 定时调度 | `src/ops/scheduler.ts` 与 `src/ops/workflow-scheduler.ts` | 应用进程内调度。本机 `jobs.json` 保留原间隔任务及旧 jobs.yaml 兼容。企微工作流支持每天、每周、间隔三种频率，启用后串行运行，启动前持久化下一次触发时间 |
 | 企微通道 | **官方 `@wecom/aibot-node-sdk@^1.0.7`（已集成）** | AI Bot WebSocket 长连接，纯出站（NAT 友好）；SDK 承担认证/心跳/退避重连；上层 `WeComBotClient`（`src/channel/wecom.ts`）做 msgid 去重、Markdown 分帧（≤20480B）、瞬断交 SDK 重连、终态（重连/认证耗尽或被踢下线）退出交 systemd。弃用早期自研 KF sync_msg 轮询方案 |
 
 ## 验证状态（重要：勿把估算当实测）
@@ -179,6 +180,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | env 变量 | 默认 | 说明 |
 |---|---|---|
 | `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories**/tmp 与 `.env` 模板（600，权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.json/channels.json/models.json/hooks.json/.pi/run-state.json 均在此；本地扩展目录为 `<stateDir>/extensions/`；`<stateDir>/skills/` 是 skill 的唯一挂载点（additionalSkillPaths 显式挂载），全局/项目 skill 自动发现保持关闭 |
+| `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 新建企微定时工作流使用的 IANA 时区 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.json` 持久化，真实环境变量优先） |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
