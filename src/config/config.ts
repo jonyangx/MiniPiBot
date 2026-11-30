@@ -45,7 +45,9 @@ export interface AppConfig {
 	skillReflectionTurns: number;
 	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
 	execReviewer: boolean;
-	/** 附件解析交付字符上限（突破 /doc 工具的 20k 默认；模型上下文约束下默认 200k） */
+	/** 单个附件下载大小（MiB），默认 100，最高 100。 */
+	attachmentMaxMiB?: number;
+	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
 	attachmentMaxChars: number;
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
@@ -234,6 +236,7 @@ export function loadConfig(): AppConfig {
 		skillReflection: envf("MINIPIBOT_SKILL_REFLECTION", "1") === "1",
 		skillReflectionTurns: positiveInt("MINIPIBOT_SKILL_REFLECTION_TURNS", 10, envf),
 		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
+		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");

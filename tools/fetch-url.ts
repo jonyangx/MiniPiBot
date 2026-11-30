@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
 import { lookup, Resolver } from "node:dns/promises";
+import { open, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { ReadableStream } from "node:stream/web";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createWeComAttachmentDecipher, WECOM_ATTACHMENT_MAX_PADDING } from "./wecom-attachment-crypto.ts";
 
 const MAX_CHARS = 20_000;
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -75,7 +78,10 @@ async function resolveTarget(raw: string, resolver: HostResolver, signal: AbortS
 	if (!literal && addresses.length && addresses.every(({ address }) => isProxyDnsAddress(address))) {
 		if (!fallback) throw new Error("系统 DNS 返回了代理保留地址。请为网页抓取配置 MINIPIBOT_FETCH_DNS_SERVERS，或将该域名加入代理的真实 IP 解析规则。");
 		try { addresses = await abortable(fallback(host), signal); }
-		catch { throw new Error("备用 DNS 解析失败，请检查 MINIPIBOT_FETCH_DNS_SERVERS。"); }
+		catch {
+			signal.throwIfAborted();
+			throw new Error("备用 DNS 解析失败，请检查 MINIPIBOT_FETCH_DNS_SERVERS。");
+		}
 	}
 	if (!addresses.length) throw new Error("无法解析网页主机。");
 	if (addresses.some(({ address }) => !isPublicIp(address))) throw new Error("不允许访问内网或保留地址。");
@@ -227,27 +233,92 @@ function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: Ab
 	});
 }
 
+function attachmentBody(response: PageResponse, maxBytes: number) {
+	const encoding = response.headers.get("content-encoding")?.toLowerCase();
+	if (encoding && encoding !== "identity") throw new Error("不支持的附件传输编码。");
+	if (Number(response.headers.get("content-length")) > maxBytes) throw new Error("附件超过大小上限。");
+	if (!response.body) throw new Error("附件响应没有内容。");
+	return response.body;
+}
+
+async function* attachmentChunks(body: NonNullable<PageResponse["body"]>, maxBytes: number, signal: AbortSignal) {
+	const reader = body.getReader();
+	let bytes = 0;
+	try {
+		for (;;) {
+			signal.throwIfAborted();
+			const { value, done } = await abortable(reader.read(), signal);
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > maxBytes) throw new Error("附件超过大小上限。");
+			yield value;
+		}
+	} finally {
+		void reader.cancel().catch(() => {});
+		reader.releaseLock();
+	}
+}
+
 /** Download an attachment over validated public HTTPS with a cap on bytes received. */
 export async function downloadPublicAttachment(raw: string, maxBytes: number, opts: FetchUrlOptions, signal: AbortSignal) {
 	const abort = AbortSignal.any([signal, AbortSignal.timeout(opts.timeoutMs ?? 30_000)]);
-	return withPublicResponse(raw, opts, abort, async (response) => {
-		const encoding = response.headers.get("content-encoding")?.toLowerCase();
-		if (encoding && encoding !== "identity") throw new Error("不支持的附件传输编码。");
-		if (Number(response.headers.get("content-length")) > maxBytes) throw new Error("附件超过大小上限。");
-		const reader = response.body?.getReader();
-		if (!reader) throw new Error("附件响应没有内容。");
+	return await withPublicResponse(raw, opts, abort, async (response) => {
 		const chunks: Uint8Array[] = [];
+		for await (const chunk of attachmentChunks(attachmentBody(response, maxBytes), maxBytes, abort)) chunks.push(chunk);
+		return { buffer: Buffer.concat(chunks), disposition: response.headers.get("content-disposition") };
+	}, true);
+}
+
+/** Download to a new file, optionally decrypting WeCom ciphertext while streaming. */
+export async function downloadAttachmentToFile(
+	raw: string,
+	destination: string,
+	options: FetchUrlOptions & { maxBytes: number; aesKey?: string },
+	signal: AbortSignal,
+): Promise<{ bytes: number; disposition: string | null; sha256: string }> {
+	const abort = AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 30_000)]);
+	abort.throwIfAborted();
+	const { maxBytes, aesKey } = options;
+	const wireLimit = maxBytes + (aesKey === undefined ? 0 : WECOM_ATTACHMENT_MAX_PADDING);
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || !Number.isSafeInteger(wireLimit)) {
+		throw new Error("附件大小上限无效。");
+	}
+	const decipher = aesKey === undefined ? undefined : createWeComAttachmentDecipher(aesKey);
+	return withPublicResponse(raw, options, abort, async (response) => {
+		const body = attachmentBody(response, wireLimit);
+		const hash = createHash("sha256");
 		let bytes = 0;
-		try {
-			for (;;) {
-				const { value, done } = await abortable(reader.read(), abort);
-				if (done) break;
-				bytes += value.byteLength;
-				if (bytes > maxBytes) throw new Error("附件超过大小上限。");
-				chunks.push(value);
+		abort.throwIfAborted();
+		const file = await open(destination, "wx", 0o600);
+
+		async function writePlain(chunk: Uint8Array) {
+			abort.throwIfAborted();
+			bytes += chunk.byteLength;
+			if (bytes > maxBytes) throw new Error("附件超过大小上限。");
+			for (let offset = 0; offset < chunk.byteLength;) {
+				abort.throwIfAborted();
+				const { bytesWritten } = await file.write(chunk, offset, chunk.byteLength - offset, null);
+				if (!bytesWritten) throw new Error("附件写入未完成。");
+				offset += bytesWritten;
 			}
-		} finally { void reader.cancel().catch(() => {}); }
-		return { buffer: Buffer.concat(chunks, bytes), disposition: response.headers.get("content-disposition") };
+			hash.update(chunk);
+		}
+
+		try {
+			try {
+				for await (const chunk of attachmentChunks(body, wireLimit, abort)) {
+					await writePlain(decipher ? decipher.update(chunk) : chunk);
+				}
+				if (decipher) await writePlain(decipher.finish());
+			} finally {
+				await file.close();
+			}
+			abort.throwIfAborted();
+			return { bytes, disposition: response.headers.get("content-disposition"), sha256: hash.digest("hex") };
+		} catch (error) {
+			await rm(destination, { force: true });
+			throw error;
+		}
 	}, true);
 }
 

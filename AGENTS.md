@@ -86,7 +86,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 
 - **已确认弃用**微信客服 KF sync_msg 游标轮询，改为**智能机器人（AI Bot API）+ 官方 `@wecom/aibot-node-sdk`** WebSocket 长连接（用户拍板）。长连接是纯出站连接，NAT 友好，无需公网 IP / 回调 URL。
 - 收信：`message.text` 事件 → 归一化（单聊 key=`from.userid`，群聊 key=`chatid`）；会话 key 统一加 botId 前缀（`<botId>:u:<userid>` / `<botId>:g:<chatid>`），多 bot 互不串。
-- 收信（附件）：`message.file` 事件（单文件附件，仅直发文件；引用文本走 text 路径）→ `AttachmentInbox`（`src/channel/attachments.ts`）：仅管理员单聊，下载经 SSRF 校验（HTTPS/公网地址/逐跳重定向，复用 fetch-url 校验链）到 `<stateDir>/tmp/wecom-attachments/` 专用临时目录（600 权限，**≤20 MiB**，2026-12 从 8MiB 上调）；暂存后用户直接用自然语言描述处理意图（Markdown 转换为内部固定流程，总结/提问交无工具无记忆的独立会话，同一附件多轮延续；**「保存」落盘知识库 = 宿主固定动作**：整理会话（无工具，剥 code_artifact 标记/围栏包装，保留正文/表格/Mermaid/代码块）+ `saveToKnowledge` 落盘 `<stateDir>/obsidian/[<净化目录>/]<附件名>.md`（目录名净化拒分隔符/../冲突加序号、0700/0600、敏感目标检查；**模型不可自由指定写路径**——防注入边界不变，附件正文始终是引用材料）；「保存到 架构」目录名后可跟附加整理要求；保存后附件保留可继续总结/提问直至 TTL 过期）；「取消」/TTL 过期/新附件替换即恢复普通会话并清理临时文件；解析复用 `/doc` 同源提取器但**附件字符上限独立**（`hostMaxChars` 突破工具默认 20k——`MINIPIBOT_ATTACHMENT_MAX_CHARS` 默认 200k 字符，2026-12 修复 50k HTML 被截到 20k 且被模型误报为「平台截断」的问题；模型经工具 max_chars 参数仍顶 20k 不可突破）。msgid 去重与 text 共用同一 LRU。
+- **收信（附件）**。仅管理员单聊可直接发文件或发送 `/attachment <HTTPS 下载链接>`。`AttachmentInbox` 先回任务号，再由 `downloadAttachmentToFile` 经 HTTPS 和逐跳 SSRF 校验流式接收、解密及落盘，默认上限 100 MiB，可用 `MINIPIBOT_ATTACHMENT_MAX_MIB` 调低。每进程最多两个下载、八个保留附件和一个全文总结。临时附件、索引和检查点在 `<stateDir>/tmp/wecom-attachments/` 下，普通附件 15 分钟过期，总结任务保留 24 小时。取消、新附件替换、过期会清理文件。启动恢复已落盘的任务，完整下载的源文件可复用。Markdown、TXT 和文本层 PDF 支持分块问答和后台全文总结。分块保留章节、行号或页码，使用关键词选取证据，PDF 使用 `pdftotext`。问答按模型窗口估算输入预算，并在摘要或问答中报告覆盖范围。兼容解析器仍处理其他格式，其字符上限由 `MINIPIBOT_ATTACHMENT_MAX_CHARS` 控制。分块问答将证据放在问题之前，支持的 Anthropic 接口在证据后标记缓存断点。模型调用无工具，附件文字作为引用资料。知识库写入由宿主决定路径，大附件可流式归档。
 - 回信：`replyStream` Markdown，单帧 ≤20480 字节，超限按 UTF-8 码点边界切分多条流式消息。
 - 主动推送（定时任务）：`sendMessage(chatid, markdown)`，目标 `WECOM_NOTIFY_CHATID`（单聊填 userid，群聊填 chatid）。
 - SDK 内置认证 / 心跳 / 指数退避重连；其 debug 日志会打印完整消息帧，故注入静音 logger，业务日志统一走本模块。
@@ -206,7 +206,8 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename，`*` 后缀通配；任何配置不可越过）；**union 语义**（默认 ∪ env，只增不减；空值回落默认） |
 | `MINIPIBOT_APPROVAL_MODE` | `admin` | 命令审批（Hermes 式三级）：管理员单聊白名单外命令转审批卡（仅本次/会话内同命令/永久，60s 未批自动取消）；`off` = 维持纯白名单拒绝。敏感目标与硬拒清单不可经审批放行 |
 | `MINIPIBOT_EXEC_REVIEWER` | `1` | 命令自动审查员：审批模式下白名单未命中命令先经 LLM 风险判决（allow 一次放行/deny 带理由/ask 转人工），`0` = 全部转人工审批卡 |
-| `MINIPIBOT_ATTACHMENT_MAX_CHARS` | `200000` | 附件解析交付字符上限（突破 /doc 工具的 20k 默认；受模型上下文物理约束，20M 是附件**文件字节**上限而非字符数） |
+| `MINIPIBOT_ATTACHMENT_MAX_MIB` | `100` | MiniPiBot 单附件接收大小上限，可设为 1–100 MiB |
+| `MINIPIBOT_ATTACHMENT_MAX_CHARS` | `200000` | 兼容解析器和 Markdown 预览的字符上限，分块问答与总结另按模型输入预算 |
 | `MINIPIBOT_REPO_DIR` | 进程 cwd | `/update` 的 git 仓库目录 |
 | `MINIPIBOT_UPDATE_REF` | `main` | `/update` 拉取的远端 ref（origin/<ref>） |
 | `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error（大小/数量固定不可配） |

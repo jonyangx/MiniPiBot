@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
+import { createCipheriv } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { setImmediate as flush } from "node:timers/promises";
+import path from "node:path";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { test } from "node:test";
+import { createBotRuntime } from "../../src/agent/session.ts";
+import { createAttachmentInbox, markAnthropicAttachmentPrefix } from "../../src/channel/attachment-service.ts";
+import { fakeConfig } from "../helpers.ts";
 import { chunkUtf8, extractTextMessage, STREAM_CHUNK_BYTES, WeComBotClient, type IncomingTextMessage } from "../../src/channel/wecom.ts";
 
 class FakeTransport extends EventEmitter {
@@ -73,6 +81,137 @@ test("direct file events preserve URL and key, share deduplication and return a 
 	assert.deepEqual(transport.replies.map(({ content }) => content), ["请确认附件操作"]);
 	client.stop();
 });
+
+test("Anthropic attachment requests mark the evidence as the reusable user-message prefix", () => {
+	const cacheControl = { type: "ephemeral", ttl: "5m" };
+	const prefix = "相同的摘录 [片段 1]\n\n";
+	const prompt = "变化的问题";
+	const input = prefix + prompt;
+	const payload = { model: "model", messages: [
+		{ role: "user", content: [{ type: "text", text: input, cache_control: cacheControl }] },
+		{ role: "system", content: [] },
+	] };
+	assert.deepEqual(markAnthropicAttachmentPrefix(payload, input, prefix), { ...payload, messages: [
+		{ role: "user", content: [{ type: "text", text: prefix, cache_control: cacheControl }, { type: "text", text: prompt }] },
+		payload.messages[1],
+	] });
+	assert.deepEqual(payload.messages[0].content, [{ type: "text", text: input, cache_control: cacheControl }]);
+	assert.equal(markAnthropicAttachmentPrefix({ messages: [{ role: "user", content: input }] }, input, prefix), undefined);
+});
+
+test("real Pi SDK sends the reusable attachment prefix before the changing question", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-wecom-cache-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const payloads: Array<{ messages: Array<{ role: string; content: Array<{ type: string; text: string; cache_control?: unknown }> }> }> = [];
+	const server = createServer(async (request, response) => {
+		const pieces: Buffer[] = [];
+		for await (const piece of request) pieces.push(piece);
+		payloads.push(JSON.parse(Buffer.concat(pieces).toString()));
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		for (const event of [
+			{ type: "message_start", message: { id: "msg_test", type: "message", role: "assistant", model: "claude-haiku-4-5", content: [], usage: { input_tokens: 123, output_tokens: 0 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "42 [片段 1]" } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
+			{ type: "message_stop" },
+		]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+		response.end();
+	});
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	const config = fakeConfig(dir);
+	config.thinkingLevel = "off";
+	config.adminUserids = ["u1"];
+	await writeFile(config.modelsJsonPath, JSON.stringify({ providers: { anthropic: {
+		baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "local-test-credential",
+	} } }));
+	const runtime = await createBotRuntime(config, "local-test-credential");
+	assert.match(runtime.model.baseUrl, /127\.0\.0\.1/);
+	const inbox = createAttachmentInbox(config, runtime, {
+		notify: async () => {},
+		fetchOptions: {
+			resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+			fetchImpl: async () => new Response("# 报告\nFOOBAR 42", { headers: { "content-disposition": 'attachment; filename="report.md"' } }),
+		},
+	});
+	t.after(() => inbox.close());
+	const meta = { chatKey: "test:u:u1", fromUserid: "u1", isGroup: false };
+	await inbox.receive(meta, { url: "https://example.com/report.md" });
+	await inbox.waitForIdle();
+	for (const question of ["FOOBAR 是多少？", "请给出 FOOBAR 的值。"]) {
+		assert.match(await inbox.handleText(meta, question) ?? "", /42 \[片段 1\]/);
+	}
+	assert.equal(payloads.length, 2);
+	const [first, second] = payloads.map(({ messages }) => messages.find(({ role }) => role === "user")?.content);
+	assert.ok(first && second);
+	assert.ok(first[0].cache_control);
+	assert.deepEqual(first[0], second[0]);
+	assert.match(first[0].text, /FOOBAR 42/);
+	assert.notEqual(first[1].text, second[1].text);
+	assert.equal(first[1].cache_control, undefined);
+});
+
+test("企微大附件通过事件进站，原会话收到就绪、带证据问答和全文总结", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-wecom-doc-e2e-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["u1"];
+	const runtime = await createBotRuntime(config, "no-network-test");
+	const { client, transport } = setup();
+	const source = `# 开头\n${"其他背景信息。\n".repeat(4_000)}# 末章\n验收代码 TAILMARKER，金额 188 元。\n`;
+	const prompts: Array<{ prompt: string; stablePrefix?: string }> = [];
+	const aesKey = Buffer.alloc(32, 3);
+	const input = Buffer.from(source);
+	const padding = 32 - input.length % 32;
+	const cipher = createCipheriv("aes-256-cbc", aesKey, aesKey.subarray(0, 16)).setAutoPadding(false);
+	const encrypted = Buffer.concat([cipher.update(input), cipher.update(Buffer.alloc(padding, padding)), cipher.final()]);
+	const inbox = createAttachmentInbox(config, runtime, {
+		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
+		fetchOptions: {
+			resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+			fetchImpl: async () => new Response(encrypted, { headers: { "content-disposition": 'attachment; filename="report.md"' } }),
+		},
+		ask: async (prompt, { stablePrefix }) => {
+			prompts.push({ prompt, stablePrefix });
+			if (stablePrefix) return "188 元 [末章]";
+			return prompt.includes("TAILMARKER") ? "TAILMARKER 188 元" : "提取背景信息";
+		},
+	});
+	client.start(async (message) => (await inbox.handleText(message, message.text)) ?? "普通会话",
+		(message, attachment) => inbox.receive(message, attachment));
+	t.after(async () => { client.stop(); await inbox.close(); });
+	const pushText = () => transport.pushes.map(({ body }) => (body.markdown as { content: string }).content).join("\n");
+	const say = (msgid: string, content: string) => transport.emit("message.text", { body: { ...frame(msgid).body, text: { content } } });
+	transport.emit("message.file", { body: { ...frame("doc-e2e").body, msgtype: "file", file: {
+		url: "https://example.com/download", aeskey: aesKey.toString("base64"),
+	} } });
+	await waitForWecom(() => transport.replies.some(({ content }) => content.includes("正在后台下载")));
+	await waitForWecom(() => pushText().includes("已收到附件"));
+	assert.match(pushText(), /report\.md/);
+	assert.doesNotMatch(pushText(), /转为 Markdown/);
+	assert.ok(transport.pushes.every(({ chatid }) => chatid === "u1"));
+	say("doc-question", "验收代码 TAILMARKER 的金额是多少？");
+	await waitForWecom(() => transport.replies.some(({ content }) => content.includes("188 元")));
+	assert.match(prompts[0]?.stablePrefix ?? "", /开头.*末章.*TAILMARKER/s);
+	assert.match(prompts[0]?.prompt ?? "", /用户问题.*金额是多少/s);
+	assert.ok(Buffer.byteLength(prompts[0]?.stablePrefix ?? "") + Buffer.byteLength(prompts[0]?.prompt ?? "") <= 8_000);
+	say("doc-summary", "2");
+	await waitForWecom(() => transport.replies.some(({ content }) => content.includes("正在后台总结")));
+	await waitForWecom(() => pushText().includes("总结覆盖"));
+	assert.match(pushText(), /TAILMARKER 188 元.*总结覆盖：已提取 ([1-9]\d*)\/\1 个片段/s);
+	say("doc-archive", "4");
+	await waitForWecom(() => transport.replies.some(({ content }) => content.includes("已保存到知识库")));
+	assert.equal(await readFile(path.join(dir, "obsidian", "report.md"), "utf8"), source);
+});
+
+async function waitForWecom(done: () => boolean): Promise<void> {
+	const deadline = Date.now() + 5_000;
+	while (!done() && Date.now() < deadline) await flush();
+	assert.ok(done(), "企微回复或通知未在预期时间内到达");
+}
 
 test("reply and proactive messages respect byte limit and preserve Unicode", async () => {
 	const { transport, client } = setup();
