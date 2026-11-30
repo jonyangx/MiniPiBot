@@ -8,6 +8,7 @@ import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from ".
 import { WeComBotClient } from "../channel/wecom.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
+import { createTempCleaner } from "./tmp-cleanup.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
@@ -34,7 +35,7 @@ export async function serveMain(): Promise<void> {
 	const appVersion = readAppVersion(config.repoDir);
 	const level = process.env.MINIPIBOT_LOG_LEVEL ?? "info";
 	if (!["debug", "info", "warn", "error"].includes(level)) throw new Error("invalid MINIPIBOT_LOG_LEVEL");
-	log.init({ dir: path.join(config.stateDir, "logs"), level: level as LogLevel });
+	log.init({ dir: path.join(config.stateDir, "logs"), level: level as LogLevel, maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
 	const run = beginRun(config, { refuseLive: () => 3 });
 	if (run.prior?.kind === "live") throw new Error("另一个服务进程仍存活，请先检查 minipibot status");
 	activeConfig = config;
@@ -213,7 +214,7 @@ export async function serveMain(): Promise<void> {
 		? `${ICON.warn} 服务正在关闭，请稍后重试。`
 		: inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
-	const sweeper = setInterval(() => { router.sweep(); void inbox?.sweep(); void approvalGate?.sweep(); }, 60_000);
+	const sweeper = setInterval(() => { router.sweep(); void inbox?.sweep(); void approvalGate?.sweep(); void createTempCleaner(config).maybeRun(); }, 60_000);
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
 		stopping = true;

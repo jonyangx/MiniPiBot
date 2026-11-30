@@ -111,18 +111,18 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 - **/status 信任自查**：`/status` 增加 `Trust` 行（会话创建时的信任档位；none 提示「发送「配对」可申请管理员」），聊天内即可定位「为什么我没有工具」。
 - **memory 初始化失败会使该单聊本轮失败**（当前实现：`createMemoryScope` 抛错 → 该轮以通用错误回复；无"无记忆降级"路径）；scope 目录按需惰性创建（无聊天前不建 `memories/`）。
 
-### 日志（已实现，src/infra/logger.ts）
+### 日志与临时目录维护（已实现，src/infra/logger.ts + src/ops/tmp-cleanup.ts）
 
-- 零依赖轮转文件日志：`<stateDir>/logs/minipibot.log`（当前）+ `.1` + `.2`；单文件上限 50MiB、最多 3 个文件，轮转整体位移、**最旧的被删除覆盖**。
-- 大小/数量为**固定默认值，无环境变量可调**；级别默认 `info`，env `MINIPIBOT_LOG_LEVEL`（debug/info/warn/error）控制；默认镜像 stdout（systemd 下 journald 可见）。
-- `log.init()` 之前的调用只输出 stdout，不落盘。
+- 零依赖轮转文件日志：`<stateDir>/logs/minipibot.log`（当前）+ `.1`…`.N-1`；单文件默认上限 100 MiB、每种日志默认保留 3 个文件，轮转整体位移、**最旧的被删除覆盖**。`MINIPIBOT_LOG_MAX_BYTES`（≤ 100 MiB 硬顶）与 `MINIPIBOT_LOG_FILES`（1..10）可调。
+- 级别默认 `info`，env `MINIPIBOT_LOG_LEVEL`（debug/info/warn/error）控制；默认镜像 stdout（systemd 下 journald 可见）。`log.init()` 之前的调用只输出 stdout，不落盘。
+- **临时目录定时清理**：每天到达 `MINIPIBOT_TMP_CLEANUP_HOUR`（默认 4，本地时区）后随 60s sweeper 执行一次，递归删除 `<stateDir>/tmp` 下 mtime 早于 `MINIPIBOT_TMP_CLEANUP_DAYS`（默认 3 天）的文件/目录树；年轻目录只清老条目、清空后移除；symlink 按自身 mtime 判定、绝不跟随；`MINIPIBOT_TMP_CLEANUP=0` 关闭。进行中的附件与编码工作区文件 mtime 较新，不受影响。
 
 ### 部署要点（建议值，实施时细化）
 
 - Node 24 LTS 经 NodeSource apt（pi 要求 engines >=22.19；Pi OS 自带 apt Node 太旧；nvm 不适合系统服务；OS 大版本升级后需重装）。
 - 依赖安装：源码部署执行 `npm ci --omit=dev`，再由服务用户执行 `minipibot pi install`。SDK 与 pi-memory 位于 `<stateDir>/runtime`。
 - systemd：**先 Type=simple 起步**（pi 不带 sd_notify，看门狗心跳需应用层自实现，实现后再升级 Type=notify + WatchdogSec=30s）；Restart=always / RestartSec=5（通道终态退出——重连/认证耗尽或被踢下线——依赖它拉起）；内存护栏 MemoryHigh=350M / MemoryMax=450M（见 unit）；硬件看门狗 `dtparam=watchdog=on` + `RuntimeWatchdogSec=10s`。
-- SD 保护：保持 Pi OS 默认 journald volatile + fstab `noatime` + 禁用 dphys-swapfile；进程写盘点均有界——会话 JSONL（重开时检查轮转）、memory 快照、日志（轮转）。
+- SD 保护：保持 Pi OS 默认 journald volatile + fstab `noatime` + 禁用 dphys-swapfile；进程写盘点均有界——会话 JSONL（重开时检查轮转）、memory 快照、日志（轮转）、tmp 临时文件（每日清理）。
 - 更新流：管理员 `/update` 更新应用、私有 Pi 运行时及 npm 扩展，成功后重启。手工部署见 `docs/INSTALL.md`。
 - 主要风险：断电坏 SD（第一故障源）、OOM 杀进行中会话（聊天会话可从 JSONL 恢复，进行中的一轮会丢）、NodeSource 随 OS 升级损坏。
 
@@ -210,7 +210,12 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_ATTACHMENT_MAX_CHARS` | `200000` | 兼容解析器和 Markdown 预览的字符上限，分块问答与总结另按模型输入预算 |
 | `MINIPIBOT_REPO_DIR` | 进程 cwd | `/update` 的 git 仓库目录 |
 | `MINIPIBOT_UPDATE_REF` | `main` | `/update` 拉取的远端 ref（origin/<ref>） |
-| `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error（大小/数量固定不可配） |
+| `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error |
+| `MINIPIBOT_LOG_MAX_BYTES` | `104857600` | 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转 |
+| `MINIPIBOT_LOG_FILES` | `3` | 每种日志保留文件数（含当前，1..10），轮转最旧的被覆盖 |
+| `MINIPIBOT_TMP_CLEANUP` | `1` | 每日临时目录清理开关（`0` 关闭），作用 `<stateDir>/tmp` |
+| `MINIPIBOT_TMP_CLEANUP_DAYS` | `3` | 清理 mtime 早于 N 天的临时文件/目录 |
+| `MINIPIBOT_TMP_CLEANUP_HOUR` | `4` | 每日清理时刻（本地时区 0..23，到点后随 sweeper 执行一次） |
 
 - 部署单元：`deploy/minipibot.service`（Type=simple 起步，实现 sd_notify 心跳后升级 Type=notify）。
 - 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn，customTools 统一收口包单轮熔断，`createOneShotAsk` 一次性 LLM 调用助手——skill 反思/exec-reviewer 等宿主后台分析共享）、`src/agent/tool-breaker.ts`（工具循环熔断：单轮同工具超阈值返回引导信息强制止损）、`src/chat/assembly.ts`（共享装配：`buildChatToolset` 工具集（进程级单例）、`configuredModelList`（/models、/model 只看生效列表：models.enabled.json ∪ 默认模型，缺失回退整个目录）、`chatToolsFor`（信任矩阵单点：群聊永远无工具；单聊管理员/operator = bash+扩展工具，all-users = 仅 bash）、`createChatResource`（memory + 持久 JSONL 会话 + 工具注入，serve 服务形态与 cli 终端形态唯一来源））、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/chat/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收 + 忙时消息合并队列；纯生命周期，命令经 `RouterOptions.commands` 注册表注入，默认 `defaultCommands()`，并向命令上下文注入进程级只读 stats 与 platformStatus）、`src/chat/commands.ts`（宿主直答命令注册表：`BotCommand {matches, barrier, execute}` + `CommandContext`——新命令实现接口注入即可，不改 router；/models、/model、/thinking、/status 是默认命令（/status 直答 Session ID/模型/上下文用量/累计计费 tokens/活跃会话与排队/通道连接，只读、群聊可用）；/update、/restart 留在 ops.ts 的 stage-0 门禁（连 SDK 会话都不建）、/exit 留在终端 REPL，均不进注册表）、`src/chat/ui.ts`（消息图标目录 `ICON` + `icon()`/`iconForTool()`——全系统 emoji 唯一来源）、`src/chat/progress.ts`（进度提示：SDK 事件 → 「思考中/检索中/执行命令中…」文案 + `TurnProgress` 去重与首条延迟）、`src/ops/hooks.ts`（hooks：hooks.json 配置 + 事件触发（命令/webhook）+ setup hook 子命令）、`src/config/setup-cli.ts`（`minipibot setup` 子命令分发：模型/任务/钩子/通道各一函数）、`tools/bash.ts`（白名单 bash：三级分类 run/reject-sensitive/reject-harddeny + auto-reviewer 钩子）、`tools/exec-reviewer.ts`（命令风险自动审查员：allow/deny/ask 判决，fail-closed）、`tools/script-shell.ts`（`run_shell_script` 脚本审批执行 + `run_adopted_skill` 已采纳脚本免审批执行（哈希绑定），审批后创建 0600 临时脚本以 bash 执行，敏感/硬拒扫描 + 超时 SIGKILL + 输出截断 + 执行后清理）、`tools/fetch-url.ts`（公开网页抓取 + `downloadPublicAttachment` 附件下载，DNS 固定/SSRF 校验单点）、`tools/archives.ts`（zip 原生读写/解压 + gzip/tar + 7z 复用 p7zip，zip-slip 与解压炸弹防护）、`tools/ooxml.ts`（docx/xlsx 零依赖提取）、`tools/pdf-text.ts`（PDF 文本层：原生解析 + pdftotext 回退）、`tools/doc-read.ts`（`read_document`/`pack_archive` 工具与 `/doc`、`/pack` 命令，工作区边界 + 敏感路径检查）、`src/channel/attachments.ts`（企微附件接收/暂存/确认流程）、`src/ops/ops.ts`（系统 slash 命令 /update、/restart：解析 + 门禁 + 宿主直答）、`src/ops/scheduler.ts`（jobs.json 调度）、`src/infra/logger.ts`（轮转日志）、`src/chat/memory.ts`（pi-memory 集成）、`src/config/config.ts`（全部配置默认值 + `~/.minipibot` 全局目录与 `.env` 加载）、`src/config/config-files.ts`（JSON 配置原子读写 + 旧 yaml 迁移读取）、`src/config/pairing.ts`（WeCom 新 bot 配对：pairings.json（pending+admins）、6 位安全配对码、配对完成绑定）、`src/ops/serve.ts`（服务主循环 `serveMain`/`serveFatal`：通道→ChatRouter、scheduler、系统命令门禁（含配对管理员并集）、hooks 触发、退出处理；工具/会话装配经 chat/assembly.ts——常驻命令的退出所有权单点）、`src/index.ts`（服务入口薄壳：`serveMain().catch(serveFatal)`，systemd ExecStart 直跑；模块归位后根部仅保留此入口）、`src/cli/cli.ts` + `bin/minipibot.js`（CLI：run/start/stop/restart/status/chat/setup/doctor，npm link 全局安装；终端 chat 复用 chat/assembly.ts，operator 形态；`serveForever` 保证常驻命令 main() 永不 resolve）、`src/cli/bin-entry.ts`（编译二进制 bundle 入口，scripts/build-bin.sh 指向）、`src/ops/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/config/setup.ts`（模型/通道/任务配置：models.json + models.enabled.json + channels.json/jobs.json 读写与校验）、`src/ops/doctor.ts`（doctor 体检项与 --fix）。

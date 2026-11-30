@@ -198,7 +198,7 @@ async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number
 }
 
 async function runChat(config: AppConfig): Promise<number> {
-	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel() });
+	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
 	// /status 的 Version 行：repoDir 是 git 检出时读短哈希。
 	const appVersion = readAppVersion(config.repoDir);
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];

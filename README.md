@@ -60,6 +60,8 @@ Bot 默认每 10 轮单聊检查近期请求和记忆。发现有复用价值的
 | `~/.minipibot/hooks.json` | 消息、轮次结束和命令事件的 hooks |
 | `MINIPIBOT_ADMIN_USERIDS` | 逗号分隔的企微管理员 ID，可在单聊使用运维工具 |
 | `MINIPIBOT_APPROVAL_MODE` | `admin`（默认）：管理员单聊白名单外命令转三级审批卡；`off` = 纯白名单拒绝 |
+| `MINIPIBOT_LOG_MAX_BYTES` / `MINIPIBOT_LOG_FILES` | 日志轮转：默认单文件 100 MiB、保留 3 个，最旧覆盖 |
+| `MINIPIBOT_TMP_CLEANUP` / `_DAYS` / `_HOUR` | 每天默认 4 点清理 3 天前的 `tmp` 临时文件；`MINIPIBOT_TMP_CLEANUP=0` 关闭 |
 | `MINIPIBOT_CODING_TIMEOUT_MS` | `600000`：编码任务超时（模型编码轮与外部 CLI 共用） |
 | `WECOM_NOTIFY_CHATID` | 任务推送目标，单聊填 userid，群聊填 chatid |
 | `MINIPIBOT_STATE_DIR` | 覆盖状态目录，默认 `~/.minipibot` |

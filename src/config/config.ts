@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { resolveChannelEnv } from "./setup.ts";
 
 export interface WecomConfig {
@@ -49,6 +50,12 @@ export interface AppConfig {
 	attachmentMaxMiB?: number;
 	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
 	attachmentMaxChars: number;
+	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
+	logMaxBytes: number;
+	/** 每种日志保留文件数（含当前，1..10）；轮转最旧的被覆盖，默认 3 */
+	logFiles: number;
+	/** 临时目录定时清理：每天到达 hour（本地时区）后执行一次，删除 mtime 早于 olderThanDays 的条目 */
+	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number };
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
@@ -174,6 +181,14 @@ function positiveInt(name: string, fallback: number, lookup: (n: string, fb?: st
 	return value;
 }
 
+function intInRange(name: string, fallback: number, min: number, max: number, lookup: (n: string, fb?: string) => string): number {
+	const value = Number(lookup(name, String(fallback)));
+	if (!Number.isInteger(value) || value < min || value > max) {
+		throw new Error(`${name} must be an integer in [${min}, ${max}]`);
+	}
+	return value;
+}
+
 /**
  * 解析 MINIPIBOT_A2A_AGENTS：逗号分隔的 name=url 条目，url 可后缀 "@TOKEN"。
  * 例: coder=http://10.0.0.5:41241,reviewer=https://a2a.example.com@sk-xxx
@@ -238,6 +253,13 @@ export function loadConfig(): AppConfig {
 		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
+		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
+		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
+		tmpCleanup: {
+			enabled: envf("MINIPIBOT_TMP_CLEANUP", "1") === "1",
+			olderThanDays: positiveInt("MINIPIBOT_TMP_CLEANUP_DAYS", 3, envf),
+			hour: intInRange("MINIPIBOT_TMP_CLEANUP_HOUR", 4, 0, 23, envf),
+		},
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");
 			const level = THINKING_LEVELS.find((l) => l === raw.toLowerCase());
