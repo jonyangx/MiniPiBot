@@ -3,7 +3,7 @@ import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type PiSdk } from "../src/infra/sdk.ts";
 import { containsPath, type CodingWorkspace } from "../src/infra/workspaces.ts";
-import { hasCodingSandbox, runInCodingSandbox } from "./coding-sandbox.ts";
+import { hasCodingSandbox, runInCodingSandbox, sandboxMounts } from "./coding-sandbox.ts";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
@@ -71,13 +71,14 @@ function fileTools(sdk: PiSdk, root: string): NativeTool[] {
 	];
 }
 
-function definitions(sdk: PiSdk, root: string, timeoutMs: number): NativeTool[] {
+function definitions(sdk: PiSdk, root: string, config: import("../src/config/config.ts").AppConfig, timeoutMs: number): NativeTool[] {
 	const tools = fileTools(sdk, root);
 	if (hasCodingSandbox()) tools.push(sdk.createBashTool(root, {
 		exposeSessionEnvironment: false,
 		operations: { async exec(command, _cwd, { signal, timeout, onData }) {
 			const result = await runInCodingSandbox(command, {
-				root, signal, onData, timeoutMs: timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs,
+				root, signal, onData, mounts: sandboxMounts(config),
+				timeoutMs: timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs,
 			});
 			return { exitCode: result.code };
 		} },
@@ -85,13 +86,13 @@ function definitions(sdk: PiSdk, root: string, timeoutMs: number): NativeTool[] 
 	return tools;
 }
 
-export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, timeoutMs: number): ToolDefinition[] {
-	return definitions(sdk, process.cwd(), timeoutMs).map(({ name, label, description, parameters }, index) => ({
+export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, config: import("../src/config/config.ts").AppConfig, timeoutMs: number): ToolDefinition[] {
+	return definitions(sdk, process.cwd(), config, timeoutMs).map(({ name, label, description, parameters }, index) => ({
 		name, label, description: `${description} Paths are relative to the selected MiniPiBot workspace.`, parameters,
 		executionMode: "sequential",
 		async execute(id, input, signal, onUpdate) {
 			const root = workspace.root();
-			const tool = definitions(sdk, root, timeoutMs)[index];
+			const tool = definitions(sdk, root, config, timeoutMs)[index];
 			if (!tool) throw new Error("编码执行环境不可用。");
 			if (name === "bash") return tool.execute(id, input, signal, onUpdate);
 			const params = input && typeof input === "object" ? input : {};

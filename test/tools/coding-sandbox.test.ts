@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { hasCodingSandbox, runInCodingSandbox } from "../../tools/coding-sandbox.ts";
+import { hasCodingSandbox, linuxInvocation, runInCodingSandbox, sandboxMounts } from "../../tools/coding-sandbox.ts";
 import { CodingWorkspace } from "../../src/infra/workspaces.ts";
 import { fakeConfig } from "../helpers.ts";
 
@@ -52,4 +52,27 @@ test("isolated Bash runs build commands, clears env, and times out（Linux 另�
 	assert.equal(output.stdout, "passed");
 	assert.equal(readFileSync(path.join(root, "result.txt"), "utf8"), "passed");
 	await assert.rejects(runInCodingSandbox("sleep 20 & wait", { root: realpathSync(root), timeoutMs: 150 }), /超时/);
+});
+
+test("附加挂载形态：obsidian 只读 + /scratch 可写；bwrap 参数序列含对应 bind（Windows 上仅验证构造）", (t) => {
+	const dir = fixture(t);
+	const config = fakeConfig(path.join(dir, "state"));
+	const mounts = sandboxMounts(config);
+	assert.equal(mounts.length, 2);
+	assert.deepEqual(mounts[0], { host: path.join(config.stateDir, "obsidian"), sandboxPath: "/obsidian", readOnly: true });
+	assert.deepEqual(mounts[1], { host: path.join(config.stateDir, "tmp", "shared"), sandboxPath: "/scratch" });
+	assert.ok(fs.existsSync(path.join(config.stateDir, "obsidian")), "obsidian 目录已创建");
+	assert.ok(fs.existsSync(path.join(config.stateDir, "tmp", "shared")), "shared 目录已创建");
+	// linuxInvocation 参数序列（export 供测试：在非 Linux 平台也验证构造逻辑）
+	const args = linuxInvocation("true", { root: dir, timeoutMs: 1000, mounts });
+	const obsidianIdx = args.indexOf("/obsidian");
+	assert.ok(obsidianIdx > 0, "挂载点出现在 bwrap 参数中");
+	assert.equal(args[obsidianIdx - 2], "--ro-bind", "obsidian 只读挂载（--ro-bind host /obsidian）");
+	const scratchIdx = args.indexOf("/scratch");
+	assert.ok(scratchIdx > 0);
+	assert.equal(args[scratchIdx - 2], "--bind", "scratch 可写挂载（--bind host /scratch）");
+	// 挂载点必须在 workspace bind 之后、外部引擎 bind 之前（顺序无关正确性，但保证 workspace 优先存在）
+	// 非法挂载点被拒（防路径穿越/相对路径）
+	assert.throws(() => linuxInvocation("true", { root: dir, timeoutMs: 1000, mounts: [{ host: dir, sandboxPath: "relative" }] }), /不合法/);
+	assert.throws(() => linuxInvocation("true", { root: dir, timeoutMs: 1000, mounts: [{ host: dir, sandboxPath: "/a/../b" }] }), /不合法/);
 });

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifyScript, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
+import { classifyScript, createRunAdoptedSkillTool, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
 
 /** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
 type LooseResult = { content: Array<{ type: string; text: string }> };
@@ -92,3 +92,50 @@ test("createScriptShellTool: 空脚本与敏感/硬拒在审批前拒绝（不�
 	assert.match(text(await call(tool, { script: "dd if=/dev/zero of=/tmp/x" })), /硬拒绝清单/);
 	assert.equal(asked, 0, "空/敏感/硬拒不应触发审批");
 });
+
+test("run_adopted_skill: 已采纳脚本免审批直接执行（复用 runShellScript 护栏）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: (name) => (name === "weather-report" ? "echo skill-script-ok" : null),
+	});
+	const result = await callSkill(tool, { skillName: "weather-report" });
+	assert.match(result, /skill-script-ok/);
+});
+
+test("run_adopted_skill: 未采纳/无脚本/名字错误返回引导文案（不执行任何东西）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => null,
+	});
+	const result = await callSkill(tool, { skillName: "nope" });
+	assert.match(result, /未找到可执行的已采纳脚本/);
+	assert.match(await callSkill(tool, { skillName: "nope" }), /\/skill/);
+});
+
+test("run_adopted_skill: 敏感/硬拒扫描仍生效（采纳不免除此二层）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => "cat .env",
+	});
+	assert.match(await callSkill(tool, { skillName: "x" }), /DENIED/);
+	const mkfsTool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		hardDeny: ["mkfs*"],
+		resolveScript: () => "mkfs.ext4 /dev/sda",
+	});
+	assert.match(await callSkill(mkfsTool, { skillName: "x" }), /FORBIDDEN/);
+});
+
+/** skill 工具调用 helper（run_adopted_skill 参数是 skillName）。 */
+type SkillLoose = { content: Array<{ type: string; text: string }> };
+function callSkill(tool: ToolDefinition, params: { skillName: string }): Promise<string> {
+	return (tool.execute as unknown as (id: string, p: unknown) => Promise<SkillLoose>)("id", params)
+		.then((r) => r.content[0]?.text ?? "");
+}

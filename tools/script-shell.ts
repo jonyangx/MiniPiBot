@@ -153,3 +153,57 @@ export function createScriptShellTool(opts: {
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
 	} satisfies ToolDefinition;
 }
+
+/**
+ * 已采纳 skill 固定脚本执行（run_adopted_skill）。
+ *
+ * 需求（用户 2026-12 拍板）：skill 反思沉淀的固定脚本，**采纳即审批**——用户在聊天里
+ * 看过完整草稿并 `/skill adopt`，等同逐脚本审批的「永久」作用域，此后执行不再打扰。
+ *
+ * 信任模型（与 run_shell_script 同向，但审批前置到采纳时刻）：
+ * - resolveScript 由 assembly 注入：读 `<stateDir>/skills/<name>/script.sh` 并校验采纳时
+ *   记录的 sha256（内容漂移即拒，OpenClaw 式绑定防 TOCTOU/事后改脚本）；
+ * - 执行复用 runShellScript 全部护栏：敏感/硬拒扫描（命中即拒——采纳也不免除此二层）、
+ *   超时 SIGKILL、输出截断、临时文件即用即删；
+ * - 注入范围与 run_shell_script 相同（管理员单聊 + 审批模式）；群聊/普通用户不注入。
+ */
+export function createRunAdoptedSkillTool(opts: {
+	tmpDir: string;
+	cwd: string;
+	timeoutMs?: number;
+	maxOutputChars?: number;
+	sensitivePatterns?: string[];
+	hardDeny?: string[];
+	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
+	resolveScript: (name: string) => string | null;
+}): ToolDefinition {
+	const parameters = {
+		type: "object",
+		properties: {
+			skillName: { type: "string", description: "The name of an adopted skill (see /skill). Its fixed script runs without re-approval because the user reviewed and adopted it." },
+		},
+		required: ["skillName"],
+		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
+	} as never;
+	return {
+		name: "run_adopted_skill",
+		label: "Run adopted skill script (pre-approved)",
+		description: "Execute the fixed script of an adopted skill. The user already reviewed and adopted the skill, so this runs without a new approval; the stored script is hash-checked and passes the same safety scan (sensitive/hard-deny) as scripts. Use this for recurring tasks that have been distilled into a skill.",
+		promptGuidelines: [
+			"用户已采纳的 skill 固定脚本用 run_adopted_skill 执行（免审批、哈希校验）；不要把脚本源码粘贴到回复里让用户手动执行。",
+		],
+		parameters,
+		execute: async (_toolCallId: string, params: unknown) => {
+			const name = String((params as { skillName?: unknown }).skillName ?? "").trim();
+			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳 skill 名字，/skill 可查看）。");
+			const script = opts.resolveScript(name);
+			if (script === null) {
+				return textResult(
+					`未找到可执行的已采纳脚本「${name}」（未采纳 / 无固定脚本 / 内容已被修改）。请用 /skill 查看已采纳列表，或让反思重新生成。`,
+				);
+			}
+			return textResult(await runShellScript(opts, script));
+		},
+		// SAFETY: 工具对象为字面量，结构与 SDK ToolDefinition 契约一致。
+	} satisfies ToolDefinition;
+}

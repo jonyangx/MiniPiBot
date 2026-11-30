@@ -4,7 +4,7 @@
  * 工具确实注入会话、系统提示确实带记忆快照、白名单在真会话工具上生效。
  */
 import assert from "node:assert/strict";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,6 +17,8 @@ import { createBashTool } from "../tools/bash.ts";
 import { runShellScript } from "../tools/script-shell.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
+import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
+import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
 import { fakeConfig } from "./helpers.ts";
 import { hasCodingSandbox } from "../tools/coding-sandbox.ts";
 
@@ -345,6 +347,7 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 		const names = session.getActiveToolNames();
 		assert.ok(names.includes("run_shell_script"), `审批模式管理员会话应有 run_shell_script: ${names}`);
 		assert.ok(names.includes("run_whitelisted_command"));
+		assert.ok(names.includes("run_adopted_skill"), "审批模式管理员会话应有 run_adopted_skill（采纳即审批，免重批）");
 		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
 	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
 
@@ -410,4 +413,108 @@ test("e2e: run_shell_script 审批流全链路：审批卡 → /approve → 宿�
 		assert.match(reply ?? "", /脚本已执行完成/);
 		assert.match(reply ?? "", /approval-flow-ok/);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: skill 反思闭环——提案推送 → /skill adopt 创建 → 新会话自动加载复用", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-skill-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:u1";
+	const notified: Array<{ chatKey: string; text: string }> = [];
+	const reflection = new SkillReflection({
+		config,
+		ask: async () => JSON.stringify({ proposals: [{
+			skillName: "weather-report",
+			title: "天气查询",
+			evidence: "记忆中 3 次天气查询记录",
+			summary: "用 open-meteo 固定 API 查询天气并翻译成人话的流程",
+			draft: "## 何时使用\n用户问天气时。\n## 步骤\n1. fetch_url 调 open-meteo\n2. 解析 current 字段并总结\n```bash\necho weather-skill-ok\n```",
+		}] }),
+		notify: async (chatKey, text) => { notified.push({ chatKey, text }); },
+	});
+	// 1) 装配：真实资源 + skillReflection 挂接（单聊有 memory 才反思）
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, skillReflection: reflection });
+	try {
+		// 2) 反思（真实记忆快照通道）：提案经 notify 送达用户
+		await reflection.reflect(key, { appendSystemPrompt: ["用户多次要求查询深圳天气（3 次记录）"] });
+		assert.equal(notified.length, 1);
+		assert.match(notified[0]!.text, /weather-report/);
+		assert.match(notified[0]!.text, /\/skill adopt/);
+		// 3) 用户同意：/skill adopt（真实注册表命令 + 真实 router 路径）
+		const router = new ChatRouter({
+			ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+			modelRuntime: runtime.modelRuntime,
+			commands: [...defaultCommands(), skillCommand(reflection)],
+			create: async () => resource,
+		});
+		const reply = await router.handle(key, "/skill adopt", meta);
+		assert.match(reply, /已创建 skill「weather-report」/);
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), "宿主应构建 SKILL.md");
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "script.sh")), "带 bash 围栏的草稿应落 script.sh");
+		assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-skill-ok", "脚本哈希绑定可读回");
+		// 4) 复用闭环：新会话自动加载该 skill（进入系统提示，后续对话可直接照做）
+		const fresh = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, fresh: true });
+		try {
+			assert.ok((fresh.session as AgentSession).systemPrompt.includes("weather-report"), "新会话应加载新 skill");
+		} finally { fresh.detach?.(); await fresh.session.dispose(); fresh.shutdown?.(); }
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→ 哈希绑定 → 管理员会话直接执行", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-adopt-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+
+	// 1) 反思产出带 bash 围栏的提案 → 用户采纳（采纳即审批，脚本哈希绑定）
+	const reflection = new SkillReflection({
+		config,
+		ask: async () => JSON.stringify({ proposals: [{
+			skillName: "disk-report",
+			title: "磁盘报告",
+			evidence: "记忆中多次磁盘使用查询",
+			summary: "固定脚本汇总磁盘并输出",
+			draft: "## 步骤\n查询磁盘。\n```bash\necho adopted-skill-ok\n```",
+		}] }),
+		notify: async () => {},
+	});
+	await reflection.reflect(key, { appendSystemPrompt: ["用户每周问磁盘使用"] });
+	assert.match(await reflection.adopt(key), /固定脚本/);
+	assert.equal(readAdoptedScript(config, "disk-report"), "echo adopted-skill-ok");
+
+	// 2) 审批模式管理员会话：run_adopted_skill 直接执行（无审批卡环节）
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		const result = await execute("id", { skillName: "disk-report" });
+		assert.match(result.content[0].text, /adopted-skill-ok/, "采纳脚本免审批直接执行");
+		// 3) 未采纳名字 → 引导文案（不执行）
+		const miss = await execute("id", { skillName: "not-adopted" });
+		assert.match(miss.content[0].text, /未找到可执行的已采纳脚本/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+
+	// 4) 篡改脚本（内容漂移）→ 哈希不匹配 → 拒绝执行（防 TOCTOU）
+	const script = path.join(dir, "skills", "disk-report", "script.sh");
+	writeFileSync(script, "echo tampered");
+	const gate2 = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const drifted = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate2 });
+	try {
+		const tool = (drifted.session as AgentSession).agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		const result = await execute("id", { skillName: "disk-report" });
+		assert.match(result.content[0].text, /未找到可执行的已采纳脚本.*内容已被修改/);
+		assert.doesNotMatch(result.content[0].text, /tampered/, "漂移脚本不执行");
+	} finally { drifted.detach?.(); await drifted.session.dispose(); drifted.shutdown?.(); }
 });

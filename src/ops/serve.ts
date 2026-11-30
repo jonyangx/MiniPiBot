@@ -15,7 +15,8 @@ import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
 import { parseSystemCommand, readAppVersion, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
 import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "../chat/router.ts";
-import { defaultCommands, pairingCommand } from "../chat/commands.ts";
+import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
+import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON } from "../chat/ui.ts";
@@ -131,6 +132,19 @@ export async function serveMain(): Promise<void> {
 	};
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
 	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
+	// skill 反思（记忆驱动）：反思周期分析记忆快照，发现可复用任务模式即经企微主动推送提案；
+	// 用户 /skill adopt 后宿主构建 skills/<name>/SKILL.md（新会话生效）。离线模式提案仅落日志。
+	const skillReflection = new SkillReflection({
+		config,
+		ask: reflectionAsk(config, runtime),
+		notify: async (chatKey, text) => {
+			if (client && chatKey.includes(":u:")) {
+				await client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+			} else {
+				log.info("[skill-reflection] proposal", { chatKey, text: text.slice(0, 200) });
+			}
+		},
+	});
 	// 信任升级追踪：create 回调记录会话创建时的信任档位；配对完成后下一条消息发现提升
 	// （none/all-users → admin）即回收空闲会话重建（免 /new；在途会话等本轮结束后下一条消息）。
 	const lastTrust = new Map<string, string>();
@@ -142,8 +156,8 @@ export async function serveMain(): Promise<void> {
 		codingTimeoutMs: config.codingTimeoutMs,
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
-		// 命令注册表：默认命令 + WeCom 配对指令（仅通道形态注入；终端 operator 无需配对）。
-		commands: [...defaultCommands(), pairingCommand(config)],
+		// 命令注册表：默认命令 + WeCom 配对指令 + skill 反思处理（配对仅通道形态注入）。
+		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection)],
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
@@ -163,6 +177,7 @@ export async function serveMain(): Promise<void> {
 				trust,
 				toolset,
 				approvalGate,
+				skillReflection,
 			});
 		},
 	});

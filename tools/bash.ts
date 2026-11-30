@@ -124,6 +124,9 @@ export function createBashTool(opts: {
 	needsApprovalVerdict?: boolean;
 	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行） */
 	onNeedsApproval?: (command: string) => Promise<string | null>;
+	/** 自动审查钩子（auto-reviewer）：白名单未命中且进入审批前先经 LLM 判决；
+	 * allow=本次放行 / deny=拒并给理由 / ask=转人工审批卡。审查失败时钩子自身应回 ask。 */
+	onMissReview?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
 }): ToolDefinition {
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
@@ -161,14 +164,32 @@ export function createBashTool(opts: {
 				return textResult("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
 			}
 			if (verdict === "needs-approval") {
-				if (!opts.onNeedsApproval) {
-					return textResult("REJECTED: command not in allowlist. Allowed patterns: " + opts.allowlist.join("; "));
+				let allowed = false;
+				if (opts.onMissReview) {
+					// auto-reviewer：机器审查先于人工（allow 本次放行 / deny 拒并给理由 / ask 转人工）。
+					// 只是降噪层：元字符/硬拒/敏感在更早的分类器已拒，不经此层。
+					const review = await opts.onMissReview(command);
+					if (review.verdict === "allow") allowed = true;
+					else if (review.verdict === "deny") {
+						return textResult(
+							`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或让用户确认后重试。`,
+						);
+					}
 				}
-				const prompt = await opts.onNeedsApproval(command);
-				if (prompt !== null) return textResult(prompt);
-				// 会话/永久已放行 → 继续按 argv 直跑
-			}
-			if (verdict !== "run") {
+				if (!allowed) {
+					if (!opts.onNeedsApproval) {
+						return textResult("REJECTED: command not in allowlist. Allowed patterns: " + opts.allowlist.join("; "));
+					}
+					const prompt = await opts.onNeedsApproval(command);
+					if (prompt !== null) return textResult(prompt);
+					allowed = true; // 会话/永久已放行 → 继续按 argv 直跑
+				}
+				if (!allowed) {
+					return textResult(
+						`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
+					);
+				}
+			} else if (verdict !== "run") {
 				return textResult(
 					`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
 				);

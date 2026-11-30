@@ -3,12 +3,14 @@ import { createBotSession, openChatSessionManager, persistNewChatSession, runTur
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
+import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./skill-reflection.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
-import { createScriptShellTool } from "../../tools/script-shell.ts";
+import { createExecReviewer } from "../../tools/exec-reviewer.ts";
+import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
 import { createPiCodingTools } from "../../tools/pi-coding.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
@@ -131,7 +133,7 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -147,16 +149,17 @@ export async function createChatResource(
 		if (privileged && approvalGate && config.approvalMode === "admin") {
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
+			const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
 			if (index >= 0) tools[index] = createBashTool({
 				allowlist: config.bashAllowlist,
 				cwd: config.stateDir,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
 				needsApprovalVerdict: true,
-				onNeedsApproval: (command) => approvalGate.request(
-					{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup },
-					command,
-				),
+				onNeedsApproval: (command) => approvalGate.request(gateMeta, command),
+				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
+				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
+				onMissReview: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
 			});
 			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
 			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
@@ -167,15 +170,25 @@ export async function createChatResource(
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
 				onNeedsApproval: (script) => approvalGate.request(
-					{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup },
+					gateMeta,
 					script,
 					{ kind: "script" },
 				),
 			}));
+			// 已采纳 skill 固定脚本：采纳即审批（哈希绑定防内容漂移），执行免审批；
+			// 敏感/硬拒扫描仍生效（采纳不免除），注入范围与 run_shell_script 相同。
+			tools.push(createRunAdoptedSkillTool({
+				tmpDir: config.tmpDir,
+				cwd: config.stateDir,
+				timeoutMs: config.turnTimeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				resolveScript: (name) => readAdoptedScript(config, name),
+			}));
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
-		if (workspace) tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config.turnTimeoutMs));
+		if (workspace) tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs));
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,
@@ -184,11 +197,19 @@ export async function createChatResource(
 			loadExtensions: privileged,
 			webAccess: privileged,
 			hint: opts.trust === "none" ? CAPABILITY_HINT : undefined,
+			// 无 read/bash 工具的会话：已采纳 skills 正文由宿主注入（SDK 只在有 read/bash 时才列 skills）；
+			// admin/operator 有 pi coding 工具，走 SDK 原生 skills 机制，不重复注入。
+			extraPrompt: privileged ? undefined : adoptedSkillsPrompt(config),
 			customTools: tools,
 			memory,
 		});
 		try {
-			const detach = memory?.attachExtraction(session);
+			// 生命周期退订：memory 抽取 + skill 反思（两者都订阅 session 的 turn_end）。
+			const detaches = [
+				memory?.attachExtraction(session),
+				opts.skillReflection && memory ? opts.skillReflection.attach(session, opts.key, memory) : undefined,
+			];
+			const detach = () => { for (const d of detaches) d?.(); };
 			if (opts.fresh) persistNewChatSession(sessionManager);
 			return {
 				session,

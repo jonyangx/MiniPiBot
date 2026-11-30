@@ -6,11 +6,20 @@ const LIMIT = 128 * 1024;
 const MAC_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
 const LINUX_PATH = "/usr/bin:/bin:/usr/local/bin";
 
+export interface SandboxMount {
+	host: string;
+	/** 沙箱内绝对路径（如 /obsidian、/scratch）。 */
+	sandboxPath: string;
+	readOnly?: boolean;
+}
+
 export interface SandboxRequest {
 	root: string;
 	timeoutMs: number;
 	signal?: AbortSignal;
 	onData?: (data: Buffer) => void;
+	/** 附加挂载（obsidian 知识库只读 / shared 临时区可写），在 workspace bind 之后追加。 */
+	mounts?: SandboxMount[];
 	// External engines get a separate home and network access for their own provider.
 	external?: { executable: string; args: string[]; home: string; input: string };
 }
@@ -34,7 +43,24 @@ function bashArgs(command: string): string[] {
 	return ["/bin/bash", "--noprofile", "--norc", "-c", command];
 }
 
-function linuxInvocation(command: string, request: SandboxRequest): string[] {
+/**
+ * 确认过的附加挂载形态（2026-12 用户拍板）：
+ * - /obsidian ← `<stateDir>/obsidian` 知识库，**只读**（agent 写需求走宿主命令/工具，沙箱不污染知识库）；
+ * - /scratch ← `<stateDir>/tmp/shared` 共享临时区，**可写**（宿主投递下载/中转文件，沙箱内可读写）；
+ * - /tmp 保持 tmpfs 不变；下载一律走宿主通道（沙箱 unshare-net 无法联网）。
+ */
+export function sandboxMounts(config: import("../src/config/config.ts").AppConfig): SandboxMount[] {
+	const obsidian = path.join(config.stateDir, "obsidian");
+	const scratch = path.join(config.stateDir, "tmp", "shared");
+	fs.mkdirSync(obsidian, { recursive: true, mode: 0o700 });
+	fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
+	return [
+		{ host: obsidian, sandboxPath: "/obsidian", readOnly: true },
+		{ host: scratch, sandboxPath: "/scratch" },
+	];
+}
+
+export function linuxInvocation(command: string, request: SandboxRequest): string[] {
 	const external = request.external;
 	const args = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"];
 	if (!external) args.push("--unshare-net");
@@ -42,6 +68,14 @@ function linuxInvocation(command: string, request: SandboxRequest): string[] {
 		if (fs.existsSync(dir)) args.push("--ro-bind", dir, dir);
 	}
 	args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", request.root, "/workspace", "--chdir", "/workspace");
+	for (const mount of request.mounts ?? []) {
+		if (!mount.sandboxPath.startsWith("/") || mount.sandboxPath.includes("..")) {
+			throw new Error(`沙箱挂载点不合法：${mount.sandboxPath}`);
+		}
+		// 不存在即抛（调用方经 sandboxMounts() 保证已建）；realpath 防符号链接逃逸。
+		const hostPath = fs.realpathSync(mount.host);
+		args.push(mount.readOnly ? "--ro-bind" : "--bind", hostPath, mount.sandboxPath);
+	}
 	if (external) args.push("--bind", external.home, "/engine-home", "--ro-bind", external.executable, "/engine");
 	return [...args, "--", ...(external ? ["/engine", ...external.args] : bashArgs(command))];
 }

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
-import { resolveEngineExecutable, runInCodingSandbox } from "./coding-sandbox.ts";
+import { resolveEngineExecutable, runInCodingSandbox, sandboxMounts } from "./coding-sandbox.ts";
 
 export type ExternalCodingEngine = "claude" | "agy";
 
@@ -34,7 +34,7 @@ export async function runExternalCoding(config: AppConfig, root: string, engine:
 
 	log.info("[coding] starting explicit external CLI", { engine });
 	const result = await runInCodingSandbox("", {
-		root, timeoutMs: config.codingTimeoutMs,
+		root, timeoutMs: config.codingTimeoutMs, mounts: sandboxMounts(config),
 		external: { executable, args: engineArgs(engine, config), home, input },
 	});
 	if (result.code !== 0) {

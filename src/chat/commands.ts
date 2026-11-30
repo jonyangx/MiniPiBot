@@ -5,6 +5,7 @@ import { ICON } from "./ui.ts";
 import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
+import type { SkillReflection } from "./skill-reflection.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -312,6 +313,25 @@ export function pairingCommand(config: AppConfig): BotCommand {
 				"",
 				`指令 ${minutes} 分钟内有效。完成后本账号（userid：${userid}）将成为管理员；下一条消息自动启用管理员工具（发送 /new 可立即切换）。`,
 			].join("\n");
+		},
+	};
+}
+
+/**
+ * /skill：skill 反思提案的处理（adopt/skip/never/list）。
+ * 提案由 SkillReflection 反思记忆后主动推送给用户；本命令是「用户明示同意」的入口。
+ */
+export function skillCommand(reflection: SkillReflection): BotCommand {
+	return {
+		matches: (text) => /^\/skill(?:\s|$)/.test(text.trim()),
+		barrier: true,
+		execute: async (ctx, text) => {
+			const arg = text.trim().slice("/skill".length).trim().toLowerCase();
+			if (arg === "adopt") return reflection.adopt(ctx.key);
+			if (arg === "skip") return reflection.skip(ctx.key);
+			if (arg === "never") return reflection.never(ctx.key);
+			if (arg === "list") return `${ICON.info} 已加载 skills：${reflection.listSkills().join("、") || "（无）"}`;
+			return reflection.showPending(ctx.key);
 		},
 	};
 }

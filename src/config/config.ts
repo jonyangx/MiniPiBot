@@ -39,6 +39,12 @@ export interface AppConfig {
 	sessionMaxBytes: number;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
+	/** skill 反思：记忆中反复出现的任务触发反思并向用户提议沉淀为 skill，默认开启 */
+	skillReflection: boolean;
+	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆） */
+	skillReflectionTurns: number;
+	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
+	execReviewer: boolean;
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
@@ -223,6 +229,9 @@ export function loadConfig(): AppConfig {
 		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
+		skillReflection: envf("MINIPIBOT_SKILL_REFLECTION", "1") === "1",
+		skillReflectionTurns: positiveInt("MINIPIBOT_SKILL_REFLECTION_TURNS", 10, envf),
+		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");
 			const level = THINKING_LEVELS.find((l) => l === raw.toLowerCase());
