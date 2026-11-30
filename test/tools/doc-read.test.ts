@@ -296,3 +296,23 @@ test("documentMarkdown：txt/docx/xlsx/pptx/pdf 转 Markdown 结构", async (t) 
 	const truncated = await documentMarkdown(txt, "报告.txt", { ...DOC_OPTS, maxChars: 4 });
 	assert.match(truncated, /已截断：显示前 4 \/ 共 5 字符/);
 });
+
+test("hostMaxChars：宿主调用方可突破 MAX_DOC_CHARS（附件全量交付）；工具默认顶 20k", async (t) => {
+	const dir = fixture(t);
+	const big = path.join(dir, "大文档.txt");
+	const text = "长".repeat(30_000);
+	fs.writeFileSync(big, text, "utf8");
+	// 工具默认（无 hostMaxChars）：20k 截断
+	const capped = await readDocumentPath(big, { ...DOC_OPTS, hostMaxChars: undefined });
+	assert.match(capped, /已截断：显示前 20000 \/ 共 30000 字符/);
+	// 工具调用方传 max_chars 也被 20k 顶（模型不可突破）
+	const toolParam = await readDocumentPath(big, { ...DOC_OPTS, maxChars: 25_000 });
+	assert.match(toolParam, /已截断：显示前 20000 \/ 共 30000 字符/);
+	// 宿主 hostMaxChars：全量交付
+	const full = await readDocumentPath(big, { ...DOC_OPTS, hostMaxChars: 200_000 });
+	assert.doesNotMatch(full, /已截断/);
+	// documentMarkdown 同款：hostMaxChars 突破默认
+	const md = await documentMarkdown(big, "大文档.txt", { ...DOC_OPTS, hostMaxChars: 200_000 });
+	assert.doesNotMatch(md, /已截断/);
+	assert.match(md, /# 大文档/);
+});

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { AttachmentInbox, type AttachmentMessage, type WeComAttachment } from "../../src/channel/attachments.ts";
+import { AttachmentInbox, parseSaveRequest, saveToKnowledge, type AttachmentMessage, type WeComAttachment } from "../../src/channel/attachments.ts";
 
 const message: AttachmentMessage = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 const file: WeComAttachment = { url: "https://example.com/file", aesKey: "example" };
@@ -17,6 +17,7 @@ function inbox(t: TestContext, over: Partial<ConstructorParameters<typeof Attach
 		download: async () => ({ filename: "报告.txt", buffer: Buffer.from("文档正文") }),
 		parse: async (_file: string, filename: string) => `# ${filename.replace(/\.txt$/, "")}\n\n文档正文`,
 		analyse: async (markdown: string, request: string) => `${request}: ${markdown}`,
+		save: async (markdown: string, name: string, request: string) => `saved:${name}:${request}:${markdown}`,
 		...over,
 	};
 	return { host: host as ConstructorParameters<typeof AttachmentInbox>[0], box: new AttachmentInbox(host as ConstructorParameters<typeof AttachmentInbox>[0]) };
@@ -82,4 +83,51 @@ test("新附件替换当前上下文；过期后清理并放行普通聊天", as
 	now += 15 * 60_000;
 	assert.equal(await box.handleText(message, "总结"), null, "过期后不再拦截");
 	assert.equal((await readdir(root)).length, 0, "过期附件已清理");
+});
+
+test("保存意图：触发 save 回调（含目录名/附加要求）；保存后附件保留可继续交互", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-"));
+	const saved: Array<{ name: string; request: string }> = [];
+	const { box } = inbox(t, {
+		tmpDir: dir,
+		save: async (markdown, name, request) => { saved.push({ name, request }); return `已保存（${markdown.length} 字符）`; },
+	});
+	await box.receive(message, file);
+	// 保存到目录（带附加整理要求）
+	assert.equal(await box.handleText(message, "保存到 架构 去掉标记"), "已保存（10 字符）");
+	assert.deepEqual(saved, [{ name: "报告.txt", request: "保存到 架构 去掉标记" }]);
+	// 保存后 pending 保留：还能继续总结
+	assert.equal(await box.handleText(message, "总结全文"), "总结全文: # 报告\n\n文档正文");
+	// 纯「保存」也命中
+	assert.equal(await box.handleText(message, "保存"), "已保存（10 字符）");
+	assert.equal(saved.length, 2);
+	assert.deepEqual(parseSaveRequest("保存到 架构 去掉标记"), { dir: "架构", extra: "去掉标记" });
+	assert.deepEqual(parseSaveRequest("保存"), { dir: null, extra: "" });
+	assert.equal(parseSaveRequest("总结一下").dir, null, "非保存请求不误判目录");
+});
+
+test("saveToKnowledge：目录净化/冲突序号/权限/敏感拒；parseSaveRequest 边界", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	// 1) 基本落盘 + 目录创建
+	const relative = await saveToKnowledge({ stateDir: dir, markdown: "# 笔记", name: "架构最佳实践.md", dir: "架构" });
+	assert.equal(relative, path.join("obsidian", "架构", "架构最佳实践.md"));
+	assert.equal((await readFile(path.join(dir, relative), "utf8")), "# 笔记");
+	// 2) 同名冲突 → 序号
+	const second = await saveToKnowledge({ stateDir: dir, markdown: "# 笔记", name: "架构最佳实践.md", dir: "架构" });
+	assert.match(second, /架构最佳实践-2\.md$/);
+	// 3) 目录名穿越/分隔符拒绝
+	await assert.rejects(saveToKnowledge({ stateDir: dir, markdown: "x", name: "a.md", dir: "../evil" }), /分隔符|不合法/);
+	await assert.rejects(saveToKnowledge({ stateDir: dir, markdown: "x", name: "a.md", dir: "a/b" }), /分隔符/);
+	// 空目录名 falsy → 与 parseSaveRequest 一致落 obsidian 根
+	const emptyDir = await saveToKnowledge({ stateDir: dir, markdown: "x", name: "空目录.md", dir: "" as unknown as string });
+	assert.equal(emptyDir, path.join("obsidian", "空目录.md"));
+	// 4) 敏感路径拒绝（不命中才可保存——obsidian 树默认不敏感）
+	await assert.rejects(saveToKnowledge({ stateDir: dir, sensitivePatterns: ["架构"], markdown: "x", name: "a.md", dir: "架构" }), /敏感目标/);
+	// 5) 空 dir = obsidian 根
+	const rootSave = await saveToKnowledge({ stateDir: dir, markdown: "x", name: "根笔记.md", dir: null });
+	assert.equal(rootSave, path.join("obsidian", "根笔记.md"));
+	// 6) 目录名不合法字符净化为 _
+	const cleaned = await saveToKnowledge({ stateDir: dir, markdown: "x", name: "a.md", dir: "架构?目录" });
+	assert.ok(cleaned === path.join("obsidian", "架构_目录", "a.md"), `实际: ${cleaned}`);
 });
