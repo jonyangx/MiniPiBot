@@ -102,9 +102,9 @@
 来源: src/assembly.ts:115 (createChatResource) [查看源码](../../src/assembly.ts#L115)；来源: src/assembly.ts:146 (createChatResource) [查看源码](../../src/assembly.ts#L146)；[关联条目](04_DATA_MODEL.md#data-document-access)
 
 <a id="run-platform-sandbox"></a>
-**`observed`** Linux 编码执行需 `/usr/bin/bwrap` 可执行。工作区绑定为可写，系统目录按实现只读挂载，使用用户、进程、IPC 与 UTS 命名空间。内部编码 Bash 再启用独立网络命名空间；外部引擎保留网络并绑定独立 HOME 与引擎二进制。macOS 直接以宿主用户运行，子进程可使用该用户的文件权限与宿主网络，cwd、HOME 和裁剪环境仅设置运行上下文。两平台共用进程组超时终止机制。
+**`observed`**（2026-12 更新：沙箱已移除）编码执行不再使用 bubblewrap。pi 编码 Bash 经 `tools/coding-exec.ts` 的门禁链执行：敏感/硬拒命令文本扫描 → auto-reviewer 风险判决（allow 放行 / deny 拒 / ask 转审批卡）→ 用户 /approve 放行后 bash -c 直跑宿主（cwd=工作区）；无审批通道时 ask fail-closed 拒。外部引擎（claude/agy）直跑宿主（独立 HOME 凭据种子、cwd=工作区）。所有平台共用 detached 进程组、超时 SIGKILL、输出截断、onData 流式输出机制；Windows 开发形态经 PATH 解析 bash。
 
-来源: tools/coding-sandbox.ts:24 (hasCodingSandbox) [查看源码](../../tools/coding-sandbox.ts#L24)；来源: tools/coding-sandbox.ts:39 (linuxInvocation) [查看源码](../../tools/coding-sandbox.ts#L39)；[关联条目](05_CONFIG_MANAGEMENT.md#run-platform-sandbox)
+来源: tools/coding-exec.ts (runCodingCommand) [查看源码](../../tools/coding-exec.ts)；来源: tools/exec-reviewer.ts [查看源码](../../tools/exec-reviewer.ts)；[关联条目](05_CONFIG_MANAGEMENT.md#run-platform-sandbox)
 
 ## 依赖中心性与演进约束
 

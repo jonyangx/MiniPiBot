@@ -105,7 +105,7 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 echo 'MINIPIBOT_CODING_CLAUDE_BIN=/Users/jon/.local/bin/claude' >> ~/.minipibot/.env
 ```
 
-引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。Linux 上引擎运行于 bubblewrap 隔离（无网络）；macOS 上直接运行（进程级隔离：cwd 与独立 HOME）。
+引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。引擎直接运行于宿主（进程组超时 SIGKILL、输出截断；2026-12 起编码执行不再使用 bubblewrap 沙箱——pi 编码 Bash 走「敏感/硬拒扫描 → 自动审查 → 审批卡」门禁链，外部引擎内部 Bash 与 claude_code 一致按 workdir 约束为已知边界）。
 
 ## 接收文档附件（企业微信）
 

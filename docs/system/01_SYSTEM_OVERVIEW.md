@@ -119,7 +119,7 @@ flowchart LR
 来源: src/ops/service.ts:13 (resolveBackend) [查看源码](../../src/ops/service.ts#L13)；来源: src/ops/service.ts:34 (pidFilePath) [查看源码](../../src/ops/service.ts#L34)
 
 <a id="run-systemd-boundary"></a>
-**`observed`** 交付的 unit 以 `minipibot` 用户运行，设 `NoNewPrivileges=true`、`ProtectSystem=strict` 和 `ProtectHome=tmpfs`，绑定 `/home/minipibot/.minipibot`，显式允许写 `/opt/minipibot`，并启用 `PrivateTmp`。这组限制作用于 systemd 服务及其子进程。安装脚本的依赖安装列表未包含 bubblewrap，部署后在该 unit 下的编码执行仍需设备验证。
+**`observed`** 交付的 unit 以 `minipibot` 用户运行，设 `NoNewPrivileges=true`、`ProtectSystem=strict` 和 `ProtectHome=tmpfs`，绑定 `/home/minipibot/.minipibot`，显式允许写 `/opt/minipibot`，并启用 `PrivateTmp`。这组限制作用于 systemd 服务及其子进程。编码执行已于 2026-12 移除 bubblewrap 依赖（门禁链模型，详见 05_CONFIG_MANAGEMENT.md#run-platform-sandbox）。
 
 来源: deploy/minipibot.service:7 (服务用户) [查看源码](../../deploy/minipibot.service#L7)；来源: deploy/minipibot.service:20 (unit hardening) [查看源码](../../deploy/minipibot.service#L20)
 
