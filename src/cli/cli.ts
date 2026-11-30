@@ -8,7 +8,7 @@ import { createBotRuntime } from "../agent/session.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
-import { systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
+import { readAppVersion, systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
 import type { ProgressSink } from "../chat/progress.ts";
 import type { ChatMeta } from "../chat/router.ts";
 import { ChatRouter } from "../chat/router.ts";
@@ -197,6 +197,8 @@ async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number
 
 async function runChat(config: AppConfig): Promise<number> {
 	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel() });
+	// /status 的 Version 行：repoDir 是 git 检出时读短哈希。
+	const appVersion = readAppVersion(config.repoDir);
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
 	const username = os.userInfo().username || "operator";
@@ -213,6 +215,7 @@ async function runChat(config: AppConfig): Promise<number> {
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
 		platformStatus: () => "终端（本机 REPL）",
+		appVersion: () => appVersion,
 		create: (key) => createChatResource(config, { modelRuntime, model }, {
 			key,
 			// 终端 = 本机操作员运维形态（operator）：全量工具 + 私有 memory。

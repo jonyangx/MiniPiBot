@@ -81,6 +81,8 @@ export interface RouterOptions {
 	commands?: BotCommand[];
 	/** 通道连接状态文案（/status 的 Connected Platforms 行）；未注入则该行省略。 */
 	platformStatus?: () => string;
+	/** 应用版本文案（/status 的 Version 行，如 git 短哈希）；未注入则该行省略。 */
+	appVersion?: () => string;
 	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
 	sessionMaxBytes?: number;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
@@ -342,6 +344,7 @@ export class ChatRouter {
 					pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
 				}),
 				platformStatus: this.opts.platformStatus,
+				appVersion: this.opts.appVersion,
 			}, input);
 		}
 		const abort = new AbortController();

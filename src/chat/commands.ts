@@ -56,6 +56,8 @@ export interface CommandContext {
 	stats?: () => { sessions: number; pending: number };
 	/** 通道连接状态文案；注入后 /status 显示 Connected Platforms。 */
 	platformStatus?: () => string;
+	/** 应用版本文案（git 短哈希等）；注入后 /status 显示 Version 行。 */
+	appVersion?: () => string;
 }
 
 export interface BotCommand {
@@ -133,6 +135,8 @@ const statusCommand: BotCommand = {
 		if (ctx.trust) {
 			lines.push(`Trust:       ${ctx.trust === "none" ? "none（仅对话与记忆；发送「配对」可申请管理员）" : ctx.trust}`);
 		}
+		const version = ctx.appVersion?.();
+		if (version) lines.push(`Version:     ${version}`);
 		const usage = session.getContextUsage?.();
 		lines.push(usage && usage.tokens !== null && usage.tokens !== undefined
 			? `Context:     ${fmtInt(usage.tokens)} / ${fmtInt(usage.contextWindow)} (${Math.round(usage.percent ?? 0)}%)`

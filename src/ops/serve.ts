@@ -12,7 +12,7 @@ import { pairedAdmins } from "../config/pairing.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
-import { parseSystemCommand, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
+import { parseSystemCommand, readAppVersion, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
 import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand } from "../chat/commands.ts";
@@ -43,6 +43,8 @@ let activeConfig: AppConfig | undefined;
  */
 export async function serveMain(): Promise<void> {
 	const config = loadConfig();
+	// /status 的 Version 行：repoDir 是 git 检出时读短哈希（非 git 部署回落「未知」）。
+	const appVersion = readAppVersion(config.repoDir);
 	const level = process.env.MINIPIBOT_LOG_LEVEL ?? "info";
 	if (!["debug", "info", "warn", "error"].includes(level)) throw new Error("invalid MINIPIBOT_LOG_LEVEL");
 	log.init({ dir: path.join(config.stateDir, "logs"), level: level as LogLevel });
@@ -146,6 +148,8 @@ export async function serveMain(): Promise<void> {
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
 		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
+		// /status 的 Version 行：启动时读一次 git 短哈希（非 git 部署为「未知」）。
+		appVersion: () => appVersion,
 		// 命令事件钩子：注册表命令（/models、/model、/status）命中即回调。
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		create: (key, meta) => {

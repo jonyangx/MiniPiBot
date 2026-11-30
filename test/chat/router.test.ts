@@ -415,3 +415,14 @@ test("retireIfIdle：空闲会话回收后下一条消息重建（信任升级�
 		assert.match(await busy, /answer:busy/);
 	} finally { await router.disposeAll(); }
 });
+
+test("/status 显示应用版本（appVersion 注入）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }),
+		appVersion: () => "6580929" });
+	try {
+		const status = await router.handle("a", "/status", meta);
+		assert.match(status, /Version:\s+6580929/);
+	} finally { await router.disposeAll(); }
+});

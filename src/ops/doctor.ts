@@ -4,6 +4,8 @@ import { parseLegacyYamlObject } from "../config/config-files.ts";
 import { readRecoveryStatus } from "./recovery.ts";
 import { createBotRuntime } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
+import { pairedAdmins } from "../config/pairing.ts";
+import { readAppVersion } from "./ops.ts";
 import { MAX_LOG_BYTES } from "../infra/logger.ts";
 import {
 	clearPidFile,
@@ -413,6 +415,28 @@ export async function runDoctor(
 			: "暂无服务运行记录",
 	});
 	checks.push(permissionChecks(config));
+
+	// ---- 应用版本（尽力而为：repoDir 是 git 检出时取短哈希） ----
+	checks.push({ id: "app-version", label: "应用版本", status: "info", detail: readAppVersion(config.repoDir) });
+
+	// ---- 管理员/配对 bootstrap（会话能否获得运维工具的根因体检） ----
+	const envAdmins = config.adminUserids.length;
+	const paired = pairedAdmins(config.stateDir).length;
+	const hasAdmin = envAdmins + paired > 0;
+	checks.push(hasAdmin
+		? {
+			id: "admin", label: "管理员", status: "ok",
+			detail: `env ${envAdmins} 个 + 配对 ${paired} 个（会话工具/审批/系统命令均需要管理员）`,
+		}
+		: {
+			id: "admin", label: "管理员", status: "warn",
+			detail: "尚未配置任何管理员（MINIPIBOT_ADMIN_USERIDS 为空、无配对记录）——单聊会话只有 memory 工具，天气/脚本/系统命令都不可用",
+			suggestion: "在单聊发送「配对」→ 按回复在后台执行 minipibot setup channel wecom pair <码>；或 .env 配 MINIPIBOT_ADMIN_USERIDS=<企微userid> 后重启",
+		});
+	checks.push({
+		id: "approval", label: "命令审批", status: config.approvalMode === "admin" ? "ok" : "info",
+		detail: `approvalMode=${config.approvalMode}${config.approvalMode === "off" ? "（白名单外命令直接拒绝；run_shell_script 不注入）" : "（run_shell_script 脚本审批执行可用）"}`,
+	});
 
 	// ---- 其余 fix（state-dirs 之外的，检查后执行） ----
 	if (opts.fix) {
