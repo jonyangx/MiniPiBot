@@ -1,0 +1,88 @@
+#!/bin/sh
+set -eu
+umask 077
+
+bin="$HOME/.minipibot/bin/minipibot"
+state_dir="${MINIPIBOT_STATE_DIR:-$HOME/.minipibot}"
+mkdir -p "$state_dir/logs"
+pid_file="$state_dir/launcher.pid"
+log_file="$state_dir/logs/launcher.log"
+lock_dir="$state_dir/.launcher.lock"
+
+# 串行化三种操作，避免并发启动或在重启时覆盖 PID。
+if ! mkdir "$lock_dir" 2>/dev/null; then
+    printf '无法锁定 %s，请检查是否已有启动或停止操作。\n' "$lock_dir" >&2
+    exit 1
+fi
+trap 'rm -f "$lock_dir/pid"; rmdir "$lock_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+process_identity() {
+    entry=$(LC_ALL=C ps -p "$1" -o stat= -o lstart= -o comm=) || return 1
+    read -r status identity <<EOF
+$entry
+EOF
+    case "$status" in ''|Z*) return 1 ;; esac
+    printf '%s\n' "$identity"
+}
+
+read_running_pid() {
+    [ -f "$pid_file" ] || return 1
+    read -r pid recorded < "$pid_file" || return 1
+    case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    current=$(process_identity "$pid") || return 1
+    [ "$current" = "$recorded" ]
+}
+
+start() {
+    if read_running_pid; then
+        printf 'MiniPiBot 已在运行（PID %s）。\n' "$pid"
+        return
+    fi
+    rm -f "$pid_file"
+    if [ ! -x "$bin" ]; then
+        printf '找不到可执行文件 %s。\n' "$bin" >&2
+        return 1
+    fi
+    nohup "$bin" run >> "$log_file" 2>&1 </dev/null &
+    pid=$!
+    sleep 1
+    if ! identity=$(process_identity "$pid"); then
+        printf 'MiniPiBot 启动失败，请查看 %s。\n' "$log_file" >&2
+        return 1
+    fi
+    printf '%s %s\n' "$pid" "$identity" > "$lock_dir/pid"
+    mv -f "$lock_dir/pid" "$pid_file"
+    printf 'MiniPiBot 已在后台启动（PID %s），日志写入 %s。\n' "$pid" "$log_file"
+}
+
+stop() {
+    if ! read_running_pid; then
+        rm -f "$pid_file"
+        printf '没有通过脚本运行的 MiniPiBot 进程。\n'
+        return
+    fi
+    if ! kill -TERM "$pid" 2>/dev/null && read_running_pid; then
+        printf '无法向 MiniPiBot（PID %s）发送停止信号。\n' "$pid" >&2
+        return 1
+    fi
+    remaining=130
+    while read_running_pid; do
+        if [ "$remaining" -eq 0 ]; then
+            printf 'MiniPiBot（PID %s）仍在退出，请查看 %s。\n' "$pid" "$log_file" >&2
+            return 1
+        fi
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+    rm -f "$pid_file"
+    printf 'MiniPiBot 已停止（PID %s）。\n' "$pid"
+}
+
+case "${1:-start}" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop && start ;;
+    *) printf '用法：%s [start|stop|restart]\n' "$0" >&2; exit 2 ;;
+esac

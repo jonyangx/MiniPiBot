@@ -158,3 +158,6 @@ vite.config.ts.timestamp-*
 
 # MiniPiBot runtime state (cursor, agent dir, jobs.json, models.json)
 state/
+
+# Built standalone binary (npm run build:bin)
+dist/minipibot

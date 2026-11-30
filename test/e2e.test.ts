@@ -1,0 +1,375 @@
+/**
+ * e2e 装配验证：真实 createBotRuntime/createBotSession（真 SDK 装配），不调用真实模型。
+ * 与 memory.test.ts（库接缝）、bash.test.ts（工具单测）互补：这里验证**装配产物**——
+ * 工具确实注入会话、系统提示确实带记忆快照、白名单在真会话工具上生效。
+ */
+import assert from "node:assert/strict";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
+import { ApprovalGate } from "../src/chat/approval.ts";
+import { installBundledSkills } from "../src/infra/bundled-skills.ts";
+import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
+import { createBashTool } from "../tools/bash.ts";
+import { createMemoryScope } from "../src/chat/memory.ts";
+import { ChatRouter } from "../src/chat/router.ts";
+import { fakeConfig } from "./helpers.ts";
+import { hasCodingSandbox } from "../tools/coding-sandbox.ts";
+
+test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+
+	const memory = await createMemoryScope(config, runtime.modelRuntime, "bot:u:e2e");
+	t.after(() => memory.shutdown());
+	const bash = createBashTool({ allowlist: config.bashAllowlist, cwd: dir });
+
+	const single = await createBotSession({ config, ...runtime, customTools: [bash], memory });
+	try {
+		const names = single.getActiveToolNames();
+		assert.ok(names.some((n) => n.startsWith("memory_")), `单聊应有 memory_*: ${names}`);
+		assert.ok(names.includes("run_whitelisted_command"), `单聊应有白名单 bash: ${names}`);
+		for (const builtin of ["read", "bash", "edit", "write"]) {
+			assert.ok(!names.includes(builtin), `内建 ${builtin} 不应暴露: ${names}`);
+		}
+	} finally {
+		await single.dispose();
+	}
+
+	const group = await createBotSession({ config, ...runtime }); // 群聊：无 memory、无 bash
+	try {
+		assert.deepEqual(group.getActiveToolNames(), [], "群聊应无任何工具");
+	} finally {
+		await group.dispose();
+	}
+});
+
+test("e2e: 系统提示含记忆快照（写后刷新）；无 memory 时不注入", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const memory = await createMemoryScope(config, runtime.modelRuntime, "bot:u:e2e2");
+	t.after(() => memory.shutdown());
+	const add = memory.tools.find((tool) => tool.name === "memory_add")!;
+	await (add.execute as unknown as (id: string, params: unknown) => Promise<unknown>)("id", {
+		target: "memory",
+		content: "e2e-memory-marker",
+	});
+
+	const withMemory = await createBotSession({ config, ...runtime, memory });
+	try {
+		assert.match(
+			withMemory.systemPrompt ?? "",
+			/e2e-memory-marker/,
+			"系统提示应含记忆快照",
+		);
+	} finally {
+		await withMemory.dispose();
+	}
+
+	const noMemory = await createBotSession({ config, ...runtime });
+	try {
+		assert.ok(!(noMemory.systemPrompt ?? "").includes("e2e-memory-marker"));
+	} finally {
+		await noMemory.dispose();
+	}
+});
+
+test("e2e: installed fetch skill is available with the real SDK only in trusted chats", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-fetch-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	installBundledSkills(dir);
+	const file = path.join(dir, "skills", "fetch-url", "SKILL.md");
+	assert.equal(readFileSync(file, "utf8"), readFileSync(new URL("../skills/fetch-url/SKILL.md", import.meta.url), "utf8"));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	for (const trust of ["admin", "operator", "all-users", "none", "group"] as const) {
+		const canFetch = trust === "admin" || trust === "operator";
+		const resource = await createChatResource(config, runtime, {
+			key: `fetch:${trust}`,
+			meta: { fromUserid: trust, isGroup: trust === "group" },
+			trust: trust === "group" ? "admin" : trust, toolset,
+		});
+		try {
+			const session = resource.session as AgentSession;
+			assert.equal(session.getActiveToolNames().includes("fetch_url"), canFetch);
+			assert.equal(session.systemPrompt.includes("fetch-url"), canFetch);
+			assert.equal(Boolean(resource.web), canFetch);
+			assert.equal(Boolean(resource.docs), canFetch);
+			assert.equal(session.getActiveToolNames().includes("read_document"), canFetch);
+			assert.equal(session.getActiveToolNames().includes("pack_archive"), canFetch);
+		} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+	}
+	writeFileSync(file, "locally edited skill");
+	installBundledSkills(dir);
+	assert.equal(readFileSync(file, "utf8"), "locally edited skill");
+});
+
+test("e2e: trusted chats get Pi coding tools and external engines require a host command", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const project = path.join(dir, "project");
+	const state = path.join(dir, "state");
+	mkdirSync(project);
+	mkdirSync(state);
+	writeFileSync(path.join(state, "workspaces.json"), JSON.stringify({ workspaces: { project } }));
+	const privateFile = path.join(state, "private.txt");
+	writeFileSync(privateFile, "private");
+	symlinkSync(privateFile, path.join(project, "linked.txt"));
+	linkSync(privateFile, path.join(project, "hardlinked.txt"));
+	const config = fakeConfig(state);
+	const fakeBin = (engine: string) => {
+		const bin = path.join(dir, engine);
+		writeFileSync(bin, `#!/bin/sh\ninput=$(cat)\nprintf '%s' "$input" > ${engine}.txt\nprintf '{"result":"${engine} result"}\\n'\n`, { mode: 0o700 });
+		return bin;
+	};
+	config.codingCli = { claude: fakeBin("claude"), agy: fakeBin("agy") };
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const meta = { isGroup: false, fromUserid: "operator" };
+	const key = "local:u:coding";
+	const toolset = buildChatToolset(config);
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset });
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	try {
+		const session = resource.session as AgentSession;
+		const tools = session.getActiveToolNames();
+		for (const name of ["read", "write", "edit", "grep", "find", "ls"]) assert.ok(tools.includes(name), name);
+		assert.ok(!tools.includes("claude_code"));
+		assert.match(await router.handle(key, "/work", meta), /scratch/);
+		assert.match(await router.handle(key, "/work project", meta), /project/);
+		writeFileSync(path.join(project, "报告.txt"), "文档正文");
+		assert.match(await router.handle(key, "/doc 报告.txt", meta), /文档正文/);
+		assert.match(await router.handle(key, "/doc linked.txt", meta), /当前工作区/);
+		assert.match(await router.handle(key, "/pack 报告.txt packed.zip", meta), /已创建 zip/);
+		assert.match(await router.handle(key, "/doc packed.zip --member 报告.txt", meta), /文档正文/);
+		assert.match(await router.handle(key, "/code --engine unknown do work", meta), /可用引擎/);
+
+		const invoke = async (name: string, params: unknown) => {
+			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
+			return tool.execute("test", params);
+		};
+		const prompt = t.mock.method(session, "prompt", async (text: string) => {
+			assert.equal(text, "Compare Claude and Agy, then write a local file");
+			await invoke("write", { path: "index.txt", content: "hello Pi" });
+			await invoke("edit", { path: "index.txt", edits: [{ oldText: "hello Pi", newText: "hello MiniPiBot" }] });
+			const value = await invoke("read", { path: "index.txt" });
+			assert.match(JSON.stringify(value.content), /hello MiniPiBot/);
+			for (const file of ["linked.txt", "hardlinked.txt", "../state/private.txt", privateFile]) {
+				await assert.rejects(invoke("read", { path: file }), /工作区/);
+			}
+		});
+		await router.handle(key, "/code Compare Claude and Agy, then write a local file", meta);
+		assert.equal(prompt.mock.callCount(), 1);
+		assert.equal(readFileSync(path.join(project, "index.txt"), "utf8"), "hello MiniPiBot");
+		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
+		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
+		if (hasCodingSandbox()) {
+			assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
+			assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
+			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
+			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "agy result");
+			assert.equal(prompt.mock.callCount(), 1);
+		}
+	} finally { await router.disposeAll(); }
+});
+
+test("e2e: /new opens a fresh persistent session and keeps pi-memory out of the reply", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-new-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "bot:u:new-session";
+	const meta = { isGroup: false, fromUserid: "user" };
+	const memory = await createMemoryScope(config, runtime.modelRuntime, key);
+	try {
+		const tool = memory.tools.find(({ name }) => name === "memory_add")!;
+		const save = tool.execute as unknown as (id: string, params: unknown) => Promise<unknown>;
+		await save("id", { target: "memory", content: "private-memory-marker" });
+	} finally { memory.shutdown(); }
+
+	const toolset = buildChatToolset(config);
+	const create = () => createChatResource(config, runtime, { key, meta, trust: "none", toolset });
+	const original = await create();
+	original.session.sessionManager.appendMessage({ role: "user", content: "old-chat-marker", timestamp: Date.now() });
+	const oldTranscript = original.transcriptFile!();
+	assert.ok(oldTranscript);
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 50, create: async () => original });
+	t.mock.method(original.session, "prompt", async () => { assert.fail("/new must not prompt the model"); });
+	const fetch = t.mock.method(globalThis, "fetch", async () => { assert.fail("/new must not fetch"); });
+	try {
+		assert.equal(await router.handle(key, "/new", meta), "新会话已开始。");
+		assert.equal(fetch.mock.callCount(), 0);
+		assert.match(await router.handle(key, "/status", meta), /Session ID:/);
+		assert.match(readFileSync(oldTranscript, "utf8"), /old-chat-marker/);
+	} finally { await router.disposeAll(); }
+
+	const reopened = await create();
+	try {
+		assert.notEqual(reopened.session.sessionManager.getSessionId(), original.session.sessionManager.getSessionId());
+		assert.deepEqual(reopened.session.messages, []);
+		assert.match(Reflect.get(reopened.session, "systemPrompt"), /private-memory-marker/);
+	} finally { await reopened.session.dispose(); reopened.shutdown?.(); }
+});
+
+test("e2e: 白名单 bash 在真会话工具上生效（放行 echo、拒绝任意命令）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const session = await createBotSession({
+		config, ...runtime,
+		customTools: [createBashTool({ allowlist: config.bashAllowlist, cwd: dir })],
+	});
+	try {
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+		const execute = tool.execute as unknown as (
+			id: string,
+			params: { command: string },
+		) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>;
+
+		const ok = await execute("id", { command: "echo hello-e2e" });
+		assert.match(JSON.stringify(ok), /hello-e2e/);
+
+		const denied = await execute("id", { command: "rm -rf /tmp/x" });
+		assert.match(
+			JSON.stringify(denied),
+			/allowlist|白名单/i,
+			`任意命令应被拒: ${JSON.stringify(denied)}`,
+		);
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("e2e: 命令注册表在真实装配上直答 /models（真实会话、不经 LLM）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const session = await createBotSession({ config, ...runtime });
+	t.after(() => session.dispose());
+	// 默认注册表（modelCommands）+ 真实 SDK 会话走完整 router 路径；
+	// 若误走 LLM 轮，test-key 无网络只会得到错误文案而非模型列表——本断言因此同时验证"直答"。
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		configuredModels: () => [{ provider: runtime.model.provider, id: runtime.model.id }],
+		create: async () => ({ session }),
+	});
+	t.after(() => router.disposeAll());
+	const list = await router.handle("bot:u:e2e", "/models", { isGroup: false, fromUserid: "e2e" });
+	assert.match(list, /已配置模型/, `/models 应由注册表直答: ${list}`);
+	assert.match(list, new RegExp(`${runtime.model.provider}/${runtime.model.id}`));
+	assert.match(await router.handle("bot:u:e2e", "/model no-such/xx", { isGroup: false, fromUserid: "e2e" }), /不在 minipibot 配置列表/);
+});
+
+test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-approval-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const executed: string[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => { executed.push(command); return `ran:${command}`; },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+		const prompt = await execute("id", { command: "ls -la" });
+		assert.match(prompt.content[0].text, /\/approve/);
+		assert.deepEqual(executed, []);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /ran:ls -la/);
+		assert.deepEqual(executed, ["ls -la"]);
+		// 一次性作用域：同命令再次执行需重新批准
+		assert.match((await execute("id", { command: "ls -la" })).content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["ls -la"]);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session")) ?? "", /ran:ls -la/);
+		assert.deepEqual(executed, ["ls -la", "ls -la"]);
+		// 会话作用域：同命令免批，由 bash 工具直行（不经 Gate 执行器）
+		const third = await execute("id", { command: "ls -la" });
+		assert.doesNotMatch(third.content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["ls -la", "ls -la"]);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_script 仅审批模式管理员注入", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-pair-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = []; // 仅靠配对
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "paired-admin" };
+	const key = "bot:u:paired-admin";
+
+	// 1) 配对前：普通用户 → 无管理员工具
+	const before = await createChatResource(config, runtime, { key, meta, trust: trustFor(meta, config), toolset });
+	try {
+		const names = (before.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("fetch_url"), `未配对不应有管理员工具: ${names}`);
+	} finally { before.detach?.(); await before.session.dispose(); before.shutdown?.(); }
+
+	// 2) 后台完成配对（写 pairings.json）→ trustFor 动态识别为 admin
+	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["paired-admin"] }));
+	assert.equal(trustFor(meta, config), "admin");
+
+	// 3) 审批模式 + 管理员会话 → run_shell_script 注入（工具可见 + 系统提示引导）
+	config.adminUserids = ["paired-admin"];
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (c) => `ran:${c}` });
+	const admin = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = admin.session as AgentSession;
+		const names = session.getActiveToolNames();
+		assert.ok(names.includes("run_shell_script"), `审批模式管理员会话应有 run_shell_script: ${names}`);
+		assert.ok(names.includes("run_whitelisted_command"));
+		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
+	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
+
+	// 4) 无审批门禁 → 不注入 run_shell_script（白名单 bash 保持）
+	const noGate = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset });
+	try {
+		const names = (noGate.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("run_shell_script"), `无门禁不应注入脚本工具: ${names}`);
+	} finally { noGate.detach?.(); await noGate.session.dispose(); noGate.shutdown?.(); }
+});
+
+test("e2e: /thinking 在真实会话即时切换思考档位（命令直答不触网络）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-think-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["u"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const key = "bot:u:u";
+	const meta = { isGroup: false, fromUserid: "u" };
+	let resource: Awaited<ReturnType<typeof createChatResource>> | undefined;
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		configuredModels: () => [{ provider: runtime.model.provider, id: runtime.model.id }],
+		create: async (k, m) => { resource = await createChatResource(config, runtime, { key: k, meta: m, trust: "admin", toolset }); return resource; },
+	});
+	t.after(() => router.disposeAll());
+	assert.match(await router.handle(key, "/thinking off", meta), /已设置思考档位：off/);
+	assert.equal((resource!.session as AgentSession).thinkingLevel, "off", "/thinking 应在真实会话即时生效");
+	assert.match(await router.handle(key, "/thinking", meta), /当前思考档位：off/);
+});

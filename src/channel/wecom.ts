@@ -1,5 +1,7 @@
 import AiBot, { generateReqId as sdkGenerateReqId } from "@wecom/aibot-node-sdk";
-import { log } from "../logger.ts";
+import type { AttachmentMessage, WeComAttachment } from "./attachments.ts";
+import { log } from "../infra/logger.ts";
+import { ICON } from "../chat/ui.ts";
 
 /**
  * 企业微信智能机器人通道 —— 复用腾讯官方 SDK @wecom/aibot-node-sdk
@@ -28,12 +30,17 @@ export interface IncomingTextMessage {
 	isGroup: boolean;
 	fromUserid: string;
 	text: string;
+	/**
+	 * 轮次进度提示回调（思考中 / 检索中…）。
+	 * 宿主（router）调用它 → 本模块以同一条流式消息覆写内容（用户只看到一条气泡）。
+	 */
+	onProgress?: (hint: string) => void;
 }
 
 /** SDK WSClient 的最小结构（测试可注入 fake） */
 export interface TransportLike {
-	on(event: string, handler: (...args: unknown[]) => void): unknown;
-	connect(): unknown;
+	on(event: string, handler: (...args: unknown[]) => void): void;
+	connect(): void;
 	disconnect(): void;
 	replyStream(
 		frame: unknown,
@@ -52,7 +59,9 @@ export class WeComBotClient {
 	private readonly onFatal: () => void;
 	private running = false;
 	private registered = false;
+	private connectedState: "connecting" | "connected" | "reconnecting" = "connecting";
 	private onMessage?: (m: IncomingTextMessage, frame: unknown) => Promise<string>;
+	private onFile?: (meta: AttachmentMessage, file: WeComAttachment) => Promise<string>;
 	private readonly seenMsgIds = new Set<string>();
 	private readonly msgIdOrder: string[] = [];
 
@@ -80,30 +89,37 @@ export class WeComBotClient {
 					error: (...args: unknown[]) => log.error("[wecom-sdk]", ...args),
 				},
 			});
+			// SAFETY: WSClient 与 TransportLike 的方法面一致（on/connect/disconnect/回复与推送），仅收窄类型供测试注入 fake。
 			this.transport = wsClient as unknown as TransportLike;
 		}
 	}
 
 	/** 连接并注册消息处理；幂等（运行中重复调用不重复注册）。 */
-	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>): void {
+	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>,
+		onFile?: (meta: AttachmentMessage, file: WeComAttachment) => Promise<string>): void {
 		if (this.running) return;
 		this.running = true;
 		this.onMessage = onMessage;
+		this.onFile = onFile;
 		if (this.registered) { this.transport.connect(); return; }
 		this.registered = true;
 
-		this.transport.on("connected", () => log.info("[wecom] connected"));
+		this.transport.on("connected", () => { this.connectedState = "connected"; log.info("[wecom] connected"); });
 		this.transport.on("authenticated", () => log.info("[wecom] authenticated"));
-		this.transport.on("reconnecting", (attempt: unknown) =>
-			log.warn("[wecom] reconnecting, attempt:", String(attempt)),
-		);
+		this.transport.on("reconnecting", (attempt: unknown) => {
+			this.connectedState = "reconnecting";
+			log.warn("[wecom] reconnecting, attempt:", String(attempt));
+		});
 		this.transport.on("error", (err: unknown) => {
 			log.error("[wecom] transport error:", err);
 			const code = (err as { code?: string } | null)?.code;
 			if (this.running && (code === "WS_AUTH_FAILURE_EXHAUSTED" || code === "WS_RECONNECT_EXHAUSTED")) this.onFatal();
 		});
 		// 普通 close 也会发 disconnected，重连交 SDK；只有踢下线/重试耗尽退出。
-		this.transport.on("disconnected", (reason: unknown) => log.warn("[wecom] disconnected:", String(reason)));
+		this.transport.on("disconnected", (reason: unknown) => {
+			this.connectedState = "reconnecting";
+			log.warn("[wecom] disconnected:", String(reason));
+		});
 		this.transport.on("event.disconnected_event", () => {
 			log.error("[wecom] replaced by another connection");
 			if (this.running) this.onFatal();
@@ -119,25 +135,40 @@ export class WeComBotClient {
 					return;
 				}
 				const chatKey = this.fullKey(msg);
+				// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
+				log.info("[wecom] message", { chatKey, msgid: msg.msgid });
+				// 一条消息一条流式气泡：进度提示与最终答复共用 streamId（内容覆写）。
+				const streamId = this.newReqId("stream");
 				let answer: string;
 				try {
-					answer = await this.onMessage!({ ...msg, chatKey }, frame);
+					answer = await this.onMessage!({ ...msg, chatKey, onProgress: (hint) => this.streamHint(frame, streamId, hint) }, frame);
 				} catch (err) {
 					log.error("[wecom] onMessage failed:", err);
-					answer = "处理消息时出错，请稍后重试。";
+					answer = `${ICON.error} 处理消息时出错，请稍后重试。`;
 				}
 				try {
-					await this.replyText(frame, answer);
+					await this.replyText(frame, answer, streamId);
 				} catch (err) {
 					log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
 				}
 			})();
 		});
+		this.transport.on("message.file", (frame: unknown) => {
+			const handle = this.onFile;
+			if (!this.running || !handle) return;
+			const message = extractFileMessage(frame);
+			if (!message || this.isDuplicate(message.msgid)) return;
+			const { attachment, ...meta } = message;
+			void handle({ ...meta, chatKey: this.fullKey(meta) }, attachment)
+				.catch(() => `${ICON.warn} 附件处理失败，请重新发送。`)
+				.then((answer) => this.replyText(frame, answer))
+				.catch(() => log.warn("[wecom] attachment reply failed"));
+		});
 		this.transport.on("event.enter_chat", (frame: unknown) => {
 			void this.transport
 				.replyWelcome(frame, {
 					msgtype: "text",
-					text: { content: "MiniPiBot 已上线，直接输入即可对话。" },
+					text: { content: `${ICON.hello} MiniPiBot 已上线，直接输入即可对话。` },
 				})
 				.catch((err: unknown) => log.error("[wecom] welcome failed:", err));
 		});
@@ -147,15 +178,33 @@ export class WeComBotClient {
 	stop(): void {
 		if (!this.running) return;
 		this.running = false;
+		this.connectedState = "reconnecting";
 		this.transport.disconnect();
 	}
 
-	/** 被动回复（Markdown）。超过单帧上限时分多条流式消息。 */
-	async replyText(frame: unknown, text: string): Promise<void> {
+	/** 连接状态文案（/status 的 Connected Platforms 行）。 */
+	statusLabel(): string {
+		const label = { connecting: "连接中", connected: "已连接", reconnecting: "重连中" }[this.connectedState];
+		return `企业微信智能机器人（WebSocket，${label}）`;
+	}
+
+	/**
+	 * 被动回复（Markdown）。超过单帧上限时分多条流式消息。
+	 * streamId 传入时复用该流（进度提示已用过），首帧覆写提示内容；超限的后续分片另起新流。
+	 */
+	async replyText(frame: unknown, text: string, streamId?: string): Promise<void> {
 		const chunks = chunkUtf8(text, STREAM_CHUNK_BYTES);
-		for (const chunk of chunks) {
-			await this.transport.replyStream(frame, this.newReqId("stream"), chunk, true);
+		for (const [i, chunk] of chunks.entries()) {
+			const id = i === 0 && streamId ? streamId : this.newReqId("stream");
+			await this.transport.replyStream(frame, id, chunk, true);
 		}
+	}
+
+	/** 进度提示：同一流式气泡内覆写内容（finish=false，答复到达时再收尾）。 */
+	private streamHint(frame: unknown, streamId: string, hint: string): void {
+		void this.transport
+			.replyStream(frame, streamId, hint, false)
+			.catch((err: unknown) => log.warn("[wecom] progress hint failed:", err));
 	}
 
 	/** 主动推送（定时任务报告）。 */
@@ -169,7 +218,7 @@ export class WeComBotClient {
 	}
 
 	/** `<botId>:u:<userid>` / `<botId>:g:<chatid>` */
-	private fullKey(msg: IncomingTextMessage): string {
+	private fullKey(msg: Pick<IncomingTextMessage, "isGroup" | "chatKey">): string {
 		return msg.isGroup ? `${this.botId}:g:${msg.chatKey}` : `${this.botId}:u:${msg.chatKey}`;
 	}
 
@@ -215,6 +264,23 @@ export function extractTextMessage(frame: unknown): Omit<IncomingTextMessage, "c
 		fromUserid,
 		text: body.text.content,
 	};
+}
+
+/** Only direct file events supply attachment URLs. Quoted text stays in the text path. */
+function extractFileMessage(frame: unknown): (AttachmentMessage & { msgid: string; attachment: WeComAttachment }) | null {
+	const body = (frame as { body?: {
+		msgtype?: string; msgid?: string; chattype?: string; chatid?: string;
+		from?: { userid?: string }; file?: { url?: string; aeskey?: string };
+	} } | null)?.body;
+	if (body?.msgtype !== "file" || typeof body.file?.url !== "string" || !body.file.url) return null;
+	if (body.chattype !== "single" && body.chattype !== "group") return null;
+	if (body.file.aeskey !== undefined && typeof body.file.aeskey !== "string") return null;
+	const isGroup = body.chattype === "group";
+	const fromUserid = body.from?.userid;
+	const chatKey = isGroup ? body.chatid : fromUserid;
+	if (typeof fromUserid !== "string" || !fromUserid || typeof chatKey !== "string" || !chatKey) return null;
+	return { msgid: typeof body.msgid === "string" ? body.msgid : "", chatKey, fromUserid, isGroup,
+		attachment: { url: body.file.url, aesKey: body.file.aeskey } };
 }
 
 /** 按 UTF-8 code point 边界切分，保证不劈开多字节字符。 */

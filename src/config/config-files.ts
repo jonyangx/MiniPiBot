@@ -1,0 +1,151 @@
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+/**
+ * 配置文件统一读写：JSON 为唯一权威格式（与 pi agent 配置一致）。
+ * 迁移期：JSON 缺失时读同名旧 .yaml（parseLegacyYamlObject，极简解析），
+ * 写入一律回 JSON；写回后可用 removeLegacyYaml 清理旧文件。
+ */
+
+/** 原子写私有 JSON 文件（600）；写入失败保留原文件。 */
+export function writeJsonAtomic(file: string, value: unknown): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const temporary = `${file}.${randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+		fs.renameSync(temporary, file);
+	} finally {
+		if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+	}
+}
+
+/** 同名旧 yaml 路径（迁移期）；非 .json 文件返回 null。 */
+export function legacyYamlPath(file: string): string | null {
+	return file.endsWith(".json") ? `${file.slice(0, -".json".length)}.yaml` : null;
+}
+
+/** 旧同名 yaml 存在则删除（JSON 写回后调用）；错误忽略。 */
+export function removeLegacyYaml(file: string): void {
+	const legacy = legacyYamlPath(file);
+	if (!legacy) return;
+	try {
+		if (fs.existsSync(legacy)) fs.unlinkSync(legacy);
+	} catch {
+		/* 旧文件删除失败不致命 */
+	}
+}
+
+/**
+ * 读配置对象：JSON 权威；缺失时回退同名旧 .yaml。
+ * 文件缺失（含 yaml 也缺失）返回 null；JSON 非法（非对象）抛错。
+ */
+export function readConfigObject(file: string): Record<string, unknown> | null {
+	if (fs.existsSync(file)) {
+		const value = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+		if (!value || typeof value !== "object" || Array.isArray(value)) {
+			throw new Error(`配置必须是 JSON 对象: ${file}`);
+		}
+		return value as Record<string, unknown>;
+	}
+	const legacy = legacyYamlPath(file);
+	if (!legacy || !fs.existsSync(legacy)) return null;
+	const value = parseLegacyYamlObject(fs.readFileSync(legacy, "utf8"));
+	if (!value) return null;
+	return value;
+}
+
+/** 读配置对象；缺失或非法一律按空对象处理（用于损坏文件重建）。 */
+export function readConfigObjectSafe(file: string): Record<string, unknown> {
+	try {
+		return readConfigObject(file) ?? {};
+	} catch {
+		return {};
+	}
+}
+
+/* ---------------- 迁移期极简 YAML 解析 ---------------- */
+
+/** 迁移期解析值（旧 YAML 仅出现 bool/number/string、两层映射与对象列表）。 */
+export type LegacyYamlValue =
+	| LegacyYamlScalar
+	| Record<string, LegacyYamlScalar>
+	| Array<Record<string, LegacyYamlScalar>>;
+type LegacyYamlScalar = boolean | number | string;
+
+function parseLegacyScalar(v: string): LegacyYamlScalar {
+	if (v === "true") return true;
+	if (v === "false") return false;
+	if (/^-?\d+$/.test(v)) return Number(v);
+	return v;
+}
+
+/**
+ * 极简 YAML 解析（仅限旧 minipibot 配置的两/三层结构：顶层 key、嵌套映射、对象列表）。
+ * 不支持的语法（锚点/多行字符串/流式集合/深层嵌套）返回 null 按不可用处理。
+ * 导出供 scheduler/doctor 的迁移期读取复用。
+ */
+export function parseLegacyYamlObject(raw: string): Record<string, LegacyYamlValue> | null {
+	try {
+		const lines = raw.split("\n").filter((l) => l.trim() && !l.trim().startsWith("#"));
+		if (!lines.some((l) => !l.startsWith(" ") && l.includes(":"))) return null;
+		const result: Record<string, LegacyYamlValue> = {};
+		/** 当前顶层 key（缩进 0 的最近一行）；其值按后续行形态在映射/列表间确定 */
+		let topKey: string | null = null;
+		/** 当前二级嵌套映射（如 channels: 下的 wecom:） */
+		let current: Record<string, LegacyYamlScalar> | null = null;
+		/** 当前二级对象列表（jobs: 下的 - name: ...） */
+		let list: Array<Record<string, LegacyYamlScalar>> | null = null;
+		let listEntry: Record<string, LegacyYamlScalar> | null = null;
+		for (const line of lines) {
+			const text = line.trim();
+			// 列表项（- key: value）：新条目
+			if (text.startsWith("- ")) {
+				if (!topKey || current) return null;
+				const rest = text.slice(2);
+				const eq = rest.indexOf(":");
+				if (eq <= 0) return null;
+				if (!list) {
+					list = [];
+					result[topKey] = list;
+				}
+				listEntry = {};
+				list.push(listEntry);
+				listEntry[rest.slice(0, eq).trim()] = parseLegacyScalar(rest.slice(eq + 1).trim());
+				continue;
+			}
+			const indent = line.length - text.length;
+			const eq = text.indexOf(":");
+			if (eq <= 0) return null; // 不认识的行放弃解析
+			const key = text.slice(0, eq).trim();
+			const value = text.slice(eq + 1).trim();
+			if (indent === 0) {
+				topKey = key;
+				current = null;
+				listEntry = null;
+				list = null;
+				if (value === "") {
+					// 值形态（映射/列表）由后续行决定；先置空映射占位
+					if (!(key in result)) result[key] = {};
+				} else {
+					result[key] = parseLegacyScalar(value);
+				}
+			} else if (indent >= 2 && value === "" && !listEntry) {
+				// 二级嵌套映射头（如 channels: 下的 wecom:）
+				if (list) return null;
+				if (!topKey || !(result[topKey] instanceof Object) || Array.isArray(result[topKey])) return null;
+				current = {};
+				(result[topKey] as Record<string, LegacyYamlValue>)[key] = current;
+			} else if (listEntry && indent >= 4) {
+				listEntry[key] = parseLegacyScalar(value);
+			} else if (indent >= 2 && current) {
+				current[key] = parseLegacyScalar(value);
+			} else {
+				return null;
+			}
+		}
+		return result;
+	} catch {
+		return null;
+	}
+}

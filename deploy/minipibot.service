@@ -7,20 +7,36 @@ Wants=network-online.target
 User=minipibot
 WorkingDirectory=/opt/minipibot
 # Type=simple 起步：pi 不带 sd_notify，应用实现心跳后升级 Type=notify + WatchdogSec=30s
+# 源码方式（需 Node >=22.19）：
 ExecStart=/usr/bin/node --experimental-strip-types --max-old-space-size=256 src/index.ts
+# 二进制方式（scripts/build-bin.sh 产物，运行仍需 Node >=22.19 与私有 Pi 运行时）：
+#   将启动器安装到 minipibot 用户可写的 /opt/minipibot/dist/，便于 /update 替换。
+# ExecStart=/opt/minipibot/dist/minipibot run
+#   注意：用 run（前台常驻）；二进制内 start 回退为前台 serve，但语义以 run 为准。
 Restart=always
 RestartSec=5
 MemoryHigh=350M
 MemoryMax=450M
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/opt/minipibot/state
+# 全局目录 ~/.minipibot（MINIPIBOT_STATE_DIR 默认即 $HOME/.minipibot，显式设置以便路径清晰）
+ProtectHome=tmpfs
+BindPaths=/home/minipibot/.minipibot
+ReadWritePaths=/opt/minipibot
 PrivateTmp=true
-Environment=MINIPIBOT_STATE_DIR=/opt/minipibot/state
+Environment=MINIPIBOT_STATE_DIR=/home/minipibot/.minipibot
 # 离线模式（不连企业微信、仅定时任务）：Environment=MINIPIBOT_WECOM_ENABLED=0
-# 凭据放 state/env（勿入库）：WECOM_BOT_ID / WECOM_BOT_SECRET / WECOM_NOTIFY_CHATID / ANTHROPIC_API_KEY 等；建议 chmod 600
-# EnvironmentFile=/opt/minipibot/state/env
+#
+# 配置布局（启动时自动创建目录与模板）：
+#   ~/.minipibot/.env            全局密钥（KEY=VALUE；勿入库，chmod 600）
+#                                例: WECOM_BOT_ID / WECOM_BOT_SECRET / WECOM_NOTIFY_CHATID / ANTHROPIC_API_KEY
+#                                （.env 会被并入进程环境，模型凭据写这里即生效，不覆盖真实环境变量）
+#   ~/.minipibot/channels.json   通道配置（600；secret 支持 "$ENV" 引用 .env 变量）
+#   ~/.minipibot/jobs.json       定时任务
+#   ~/.minipibot/models.json     pi 原生模型配置（必须 JSON，pi SDK 约定）
+# 配置优先级：真实环境变量 > .env > channels.json > state/env > 默认值
+# 兼容：systemd EnvironmentFile 仍可用（KEY=VALUE 格式与 .env 相同）
+# EnvironmentFile=/home/minipibot/.minipibot/.env
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,70 @@
+{
+  "records": [
+    {
+      "id": "data-log-retention",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "服务初始化进程级日志到 stateDir/logs/minipibot.log，默认级别 info，默认同时输出到控制台。单文件默认上限 50 MiB，保留当前文件及 .1、.2 两个轮转文件。同步追加前按字节计量，超大的单条记录按 UTF-8 边界截断。轮转失败时尝试截断当前文件，轮转仍不可用时跳过该条文件写入。初始化前或文件句柄不可用时仍输出到控制台。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:41",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:9",
+          "symbol": "MAX_LOG_BYTES"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:61",
+          "symbol": "encodeRecord"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:99",
+          "symbol": "init"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:219",
+          "symbol": "rotate"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:277",
+          "symbol": "write"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:338",
+          "symbol": "log"
+        }
+      ]
+    },
+    {
+      "id": "run-launcher-log",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "发布启动脚本用 `nohup` 拉起二进制，把 stdout 与 stderr 追加到状态目录的 `logs/launcher.log`。应用日志器轮转自己的 `logs/minipibot.log`；`launcher.log` 的保留需由外部运维安排。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "scripts/start.sh:9",
+          "symbol": "log_file"
+        },
+        {
+          "type": "source",
+          "location": "scripts/start.sh:48",
+          "symbol": "nohup"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/logger.ts:94",
+          "symbol": "RotatingLogger"
+        }
+      ]
+    }
+  ]
+}

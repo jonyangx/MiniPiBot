@@ -1,0 +1,113 @@
+import { randomInt } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { writeJsonAtomic } from "./config-files.ts";
+
+/**
+ * WeCom 新 bot 配对（管理员 bootstrap）。
+ *
+ * 新 bot 的 WeCom userid 是黑盒字符串，运营者无法预先填写 MINIPIBOT_ADMIN_USERIDS——
+ * 配对流程把「后台命令执行权限」当作真实门禁：
+ *
+ * 1. 单聊用户向 bot 发送「配对」（或 /pair）→ 宿主生成 6 位配对码并回复配对指令
+ *    （minipibot setup channel wecom pair <code>，10 分钟有效）；
+ * 2. 用户在树莓派后台执行该指令 → 配对码命中即把发起配对的 userid 写入
+ *    `<stateDir>/pairings.json` 的 admins 列表（与 MINIPIBOT_ADMIN_USERIDS 取并集，
+ *    trustFor 动态读取，服务无需重启）；
+ * 3. 该账号后续消息即按管理员信任档位处理（新会话生效；发送 /new 立即切换）。
+ *
+ * 状态文件 pairings.json（600）：{ pending: [{code, userid, expiresAt}], admins: [userid] }。
+ * pending 上限 MAX_PENDING 防陌生人刷状态文件；同 userid 未过期请求复用同一配对码。
+ */
+
+/** 配对码字符集：大写字母 + 数字，剔除易混淆的 I/O/0/1（32 字符，6 位 ≈ 2^30）。 */
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+export const PAIRING_CODE_LENGTH = 6;
+/** 配对指令有效期（默认 10 分钟）。 */
+export const PAIRING_TTL_MS = 10 * 60 * 1000;
+/** 未完成配对请求上限（超出丢最旧的）。 */
+export const MAX_PENDING = 16;
+
+export interface PendingPairing {
+	code: string;
+	userid: string;
+	/** 过期时间（epoch ms）。 */
+	expiresAt: number;
+}
+
+export interface Pairings {
+	/** 进行中的配对请求（读取时过滤过期项）。 */
+	pending: PendingPairing[];
+	/** 已完成配对的管理员 userid（与 env 管理员取并集）。 */
+	admins: string[];
+}
+
+export function pairingsPath(stateDir: string): string {
+	return path.join(stateDir, "pairings.json");
+}
+
+/** 读取配对状态：解析失败 / 文件缺失按空处理；过期 pending 在读取时过滤（不落盘）。 */
+export function readPairings(stateDir: string, now = Date.now()): Pairings {
+	try {
+		const raw = JSON.parse(fs.readFileSync(pairingsPath(stateDir), "utf8")) as Partial<Pairings>;
+		const admins = Array.isArray(raw.admins) ? raw.admins.filter((u): u is string => typeof u === "string") : [];
+		const pending = Array.isArray(raw.pending)
+			? raw.pending.filter((p): p is PendingPairing =>
+				typeof p?.code === "string" && typeof p?.userid === "string"
+				&& Number.isFinite(p?.expiresAt) && p.expiresAt > now)
+			: [];
+		return { pending, admins };
+	} catch {
+		return { pending: [], admins: [] };
+	}
+}
+
+/** 已配对管理员 userid（trustFor 取并集用；每次读取文件，配对完成即时生效）。 */
+export function pairedAdmins(stateDir: string): string[] {
+	return readPairings(stateDir).admins;
+}
+
+/** 为指定 userid 生成/复用配对请求；返回配对码与过期时间。 */
+export function createPendingPairing(
+	stateDir: string,
+	userid: string,
+	opts?: { ttlMs?: number; now?: number },
+): { code: string; expiresAt: number } {
+	const now = opts?.now ?? Date.now();
+	const ttlMs = opts?.ttlMs ?? PAIRING_TTL_MS;
+	const data = readPairings(stateDir, now);
+	// 同 userid 未过期请求复用同一配对码（重复发「配对」不换码，指令在有效期内可重复执行）。
+	const existing = data.pending.find((p) => p.userid === userid);
+	if (existing) return { code: existing.code, expiresAt: existing.expiresAt };
+	const code = generatePairingCode();
+	data.pending.push({ code, userid, expiresAt: now + ttlMs });
+	while (data.pending.length > MAX_PENDING) data.pending.shift();
+	writePairings(stateDir, data);
+	return { code, expiresAt: now + ttlMs };
+}
+
+/**
+ * 用配对码完成配对：命中未过期 pending → 绑定发起该配对请求的 userid 为管理员。
+ * 返回 { userid }；码无效/过期返回 null（setup channel wecom pair 据此报错）。
+ */
+export function completePairing(stateDir: string, code: string, opts?: { now?: number }): { userid: string } | null {
+	const now = opts?.now ?? Date.now();
+	const data = readPairings(stateDir, now);
+	const normalized = code.trim().toUpperCase();
+	const hit = data.pending.find((p) => p.code === normalized);
+	if (!hit) return null;
+	data.pending = data.pending.filter((p) => p !== hit);
+	if (!data.admins.includes(hit.userid)) data.admins.push(hit.userid);
+	writePairings(stateDir, data);
+	return { userid: hit.userid };
+}
+
+function writePairings(stateDir: string, data: Pairings): void {
+	writeJsonAtomic(pairingsPath(stateDir), data);
+}
+
+function generatePairingCode(): string {
+	let code = "";
+	for (let i = 0; i < PAIRING_CODE_LENGTH; i++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+	return code;
+}

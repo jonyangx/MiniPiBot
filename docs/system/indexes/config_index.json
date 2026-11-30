@@ -1,0 +1,366 @@
+{
+  "records": [
+    {
+      "id": "run-env-priority",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "状态目录先由入口环境中的 MINIPIBOT_STATE_DIR 决定，缺省为 HOME 下的 .minipibot（HOME 缺失时基于当前目录）。常规配置按非空进程环境、状态目录 .env、状态目录 env、代码默认值取值。启动将 .env 填入未设置或为空的进程环境键，env 文件只由配置查找器读取，systemd 显式注入的键则属于进程环境。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/config.ts:63",
+          "symbol": "env"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:121",
+          "symbol": "makeEnvLookup"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:186",
+          "symbol": "loadConfig"
+        },
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:38",
+          "symbol": "EnvironmentFile"
+        }
+      ]
+    },
+    {
+      "id": "run-wecom-priority",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "企微开关、机器人 ID、密钥和通知目标按字段解析。优先级为非空进程环境、已并入环境的 .env、channels.json、状态目录 env、默认值；channels.json 缺失时兼容旧 channels.yaml。通道密钥以 $ 开头时按整个后缀查询进程环境，解析为空时继续尝试较低优先级。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/config.ts:194",
+          "symbol": "mergeEnvFile"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:255",
+          "symbol": "loadConfig"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:425",
+          "symbol": "readChannelsJson"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:444",
+          "symbol": "expandEnvRef"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:451",
+          "symbol": "resolveChannelEnv"
+        }
+      ]
+    },
+    {
+      "id": "run-model-config-auth",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "模型目录路径与默认 provider/id 走常规配置优先级。创建模型运行时时读取所选目录，仅在文件存在时传入 modelsPath，否则显式传 null；凭据由隔离的 .pi/auth.json 与启动时读取的默认 provider 环境密钥接入，.env 通过进程环境参与读取。配置文件变更需重建运行时。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/config.ts:186",
+          "symbol": "loadConfig"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:208",
+          "symbol": "loadConfig"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:33",
+          "symbol": "createBotRuntime"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:55",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/cli.ts:200",
+          "symbol": "terminal model runtime"
+        }
+      ]
+    },
+    {
+      "id": "run-model-state-writers",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "模型 setup 命令维护模型目录，--set 把默认 provider/id 写入状态目录 env，--set 与 --add-model 同时写入 models.enabled.json。应用装配从有效启用项和默认模型生成会话可选列表，启用列表缺失或为空时使用模型目录中的条目。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/setup-cli.ts:79",
+          "symbol": "setupModel"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:150",
+          "symbol": "setModel"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:226",
+          "symbol": "enableModel"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:56",
+          "symbol": "configuredModelList"
+        }
+      ]
+    },
+    {
+      "id": "run-channel-state-writers",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "setup channel wecom 更新 channels.json 指定字段并同步状态目录 env，密钥引用原样保存。共用 JSON 写入器以权限 0600 创建同目录临时文件后 rename；兼容读取器仅在 JSON 文件缺失时读取同名旧 YAML。两份配置按顺序分别写入。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/setup-cli.ts:178",
+          "symbol": "setupChannel"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:438",
+          "symbol": "writeChannelsJson"
+        },
+        {
+          "type": "source",
+          "location": "src/config/setup.ts:470",
+          "symbol": "setChannel"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config-files.ts:12",
+          "symbol": "writeJsonAtomic"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config-files.ts:43",
+          "symbol": "readConfigObject"
+        }
+      ]
+    },
+    {
+      "id": "run-policy-config",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "敏感目标模式与 shell 硬拒列表为代码默认项和配置项的并集。bash 白名单采用配置替换默认值，管理员审批模式接受 admin 或 off。会话时限、并发与队列等经正安全整数校验，无效值可使配置加载失败。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/config.ts:141",
+          "symbol": "unionEnvList"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:153",
+          "symbol": "positiveInt"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:211",
+          "symbol": "loadConfig"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:222",
+          "symbol": "loadConfig"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:232",
+          "symbol": "loadConfig"
+        }
+      ]
+    }
+  ],
+  "inventory": [
+    {
+      "key": "ANTHROPIC_API_KEY",
+      "source": "src/config/config.ts:112"
+    },
+    {
+      "key": "MINIPIBOT_A2A_AGENTS",
+      "source": "src/config/config.ts:170"
+    },
+    {
+      "key": "MINIPIBOT_ADMIN_USERIDS",
+      "source": "src/config/config.ts:228"
+    },
+    {
+      "key": "MINIPIBOT_APPROVAL_MODE",
+      "source": "src/config/config.ts:233"
+    },
+    {
+      "key": "MINIPIBOT_BASH_ALLOWLIST",
+      "source": "src/config/config.ts:237"
+    },
+    {
+      "key": "MINIPIBOT_CLAUDE_ALLOWED_TOOLS",
+      "source": "src/config/config.ts:246"
+    },
+    {
+      "key": "MINIPIBOT_CLAUDE_WORKDIRS",
+      "source": "src/config/config.ts:242"
+    },
+    {
+      "key": "MINIPIBOT_CODING_AGY_BIN",
+      "source": "src/config/config.ts:253"
+    },
+    {
+      "key": "MINIPIBOT_CODING_CLAUDE_BIN",
+      "source": "src/config/config.ts:252"
+    },
+    {
+      "key": "MINIPIBOT_CODING_TIMEOUT_MS",
+      "source": "src/config/config.ts:213"
+    },
+    {
+      "key": "MINIPIBOT_FETCH_DNS_SERVERS",
+      "source": "src/config/config.ts:250"
+    },
+    {
+      "key": "MINIPIBOT_MAX_ACTIVE_SESSIONS",
+      "source": "src/config/config.ts:214"
+    },
+    {
+      "key": "MINIPIBOT_MEMORY_EXTRACTION",
+      "source": "src/config/config.ts:217"
+    },
+    {
+      "key": "MINIPIBOT_MODELS_JSON",
+      "source": "src/config/config.ts:208"
+    },
+    {
+      "key": "MINIPIBOT_MODEL_ID",
+      "source": "src/config/config.ts:210"
+    },
+    {
+      "key": "MINIPIBOT_MODEL_PROVIDER",
+      "source": "src/config/config.ts:209"
+    },
+    {
+      "key": "MINIPIBOT_QUEUE_MAX",
+      "source": "src/config/config.ts:215"
+    },
+    {
+      "key": "MINIPIBOT_REPO_DIR",
+      "source": "src/config/config.ts:226"
+    },
+    {
+      "key": "MINIPIBOT_SENSITIVE_PATTERNS",
+      "source": "src/config/config.ts:222"
+    },
+    {
+      "key": "MINIPIBOT_SESSION_IDLE_TTL_MS",
+      "source": "src/config/config.ts:211"
+    },
+    {
+      "key": "MINIPIBOT_SESSION_MAX_BYTES",
+      "source": "src/config/config.ts:216"
+    },
+    {
+      "key": "MINIPIBOT_SHELL_HARD_DENY",
+      "source": "src/config/config.ts:224"
+    },
+    {
+      "key": "MINIPIBOT_STATE_DIR",
+      "source": "src/config/config.ts:187"
+    },
+    {
+      "key": "MINIPIBOT_TOOLS_FOR_ALL_USERS",
+      "source": "src/config/config.ts:40"
+    },
+    {
+      "key": "MINIPIBOT_TURN_TIMEOUT_MS",
+      "source": "src/config/config.ts:212"
+    },
+    {
+      "key": "MINIPIBOT_UPDATE_REF",
+      "source": "src/config/config.ts:227"
+    },
+    {
+      "key": "MINIPIBOT_WECOM_ENABLED",
+      "source": "src/config/config.ts:264"
+    },
+    {
+      "key": "WECOM_BOT_ID",
+      "source": "src/config/config.ts:113"
+    },
+    {
+      "key": "WECOM_BOT_SECRET",
+      "source": "src/config/config.ts:266"
+    },
+    {
+      "key": "WECOM_NOTIFY_CHATID",
+      "source": "src/config/config.ts:267"
+    },
+    {
+      "key": "MINIPIBOT_MODEL_ID",
+      "source": "src/config/setup.ts:178"
+    },
+    {
+      "key": "MINIPIBOT_MODEL_PROVIDER",
+      "source": "src/config/setup.ts:177"
+    },
+    {
+      "key": "MINIPIBOT_WECOM_ENABLED",
+      "source": "src/config/setup.ts:456"
+    },
+    {
+      "key": "WECOM_BOT_ID",
+      "source": "src/config/setup.ts:457"
+    },
+    {
+      "key": "WECOM_BOT_SECRET",
+      "source": "src/config/setup.ts:460"
+    },
+    {
+      "key": "WECOM_NOTIFY_CHATID",
+      "source": "src/config/setup.ts:462"
+    },
+    {
+      "key": "MINIPIBOT_TEST_SDK",
+      "source": "src/infra/sdk.ts:121"
+    },
+    {
+      "key": "MINIPIBOT_COMPILED_EXECUTABLE",
+      "source": "src/ops/service.ts:82"
+    },
+    {
+      "key": "MINIPIBOT_COMPILED_EXECUTABLE",
+      "source": "src/serve.ts:115"
+    },
+    {
+      "key": "MINIPIBOT_LOG_LEVEL",
+      "source": "src/serve.ts:43"
+    },
+    {
+      "key": "MINIPIBOT_WECOM_ENABLED",
+      "source": "src/serve.ts:131"
+    },
+    {
+      "key": "WECOM_BOT_ID",
+      "source": "src/serve.ts:54"
+    },
+    {
+      "key": "WECOM_BOT_SECRET",
+      "source": "src/serve.ts:54"
+    }
+  ]
+}

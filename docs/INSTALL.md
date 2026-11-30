@@ -1,0 +1,191 @@
+# MiniPiBot 安装与使用
+
+## 选择部署方式
+
+| 方式 | 适用场景 | 如何管理服务 |
+| --- | --- | --- |
+| 二进制和运维脚本 | macOS 或 Linux 用户目录，可脱离源码运行 | `start.sh`、`stop.sh`、`restart.sh` |
+| 树莓派 systemd | 开机自启和退出后自动拉起 | `systemctl` |
+| 源码运行 | 开发和调试 | `npm start` 或 `bin/minipibot.js` |
+
+运行机器需要 Node.js 22.19+ 和 npm，推荐 Node.js 24 LTS。构建机另外需要 Bun。MiniPiBot 将 Pi SDK 和扩展安装到自己的状态目录。
+
+## 安装到 `~/.minipibot/bin`
+
+在构建机的仓库根目录执行。macOS 构建脚本会自动进行 ad-hoc 签名。
+
+```bash
+npm ci
+npm run build:bin
+install -d -m 755 "$HOME/.minipibot/bin"
+install -m 755 dist/minipibot scripts/start.sh scripts/stop.sh scripts/restart.sh "$HOME/.minipibot/bin/"
+```
+
+跨机器部署时，复制目标平台对应的 `dist/minipibot` 和三个脚本到目标用户的 `~/.minipibot/bin/`。从 macOS 为 64 位树莓派构建时，使用 `npm run build:bin -- --target=bun-linux-arm64`。
+
+以下命令可从任意工作目录执行。`pi install` 安装当前应用版本兼容的 Pi SDK 和 `pi-memory`，并初始化状态目录与 `.env` 模板。
+
+```bash
+"$HOME/.minipibot/bin/minipibot" pi install
+"$HOME/.minipibot/bin/minipibot" pi list
+```
+
+## 配置模型和企业微信
+
+MiniPiBot 默认读取 `~/.minipibot/.env`。根据所用模型填写密钥。使用企业微信时，在管理台开通智能机器人并填写 Bot ID 和 Secret。定时任务需要主动推送时，再填写 `WECOM_NOTIFY_CHATID`。
+
+```dotenv
+ANTHROPIC_API_KEY=你的模型密钥
+WECOM_BOT_ID=你的BotID
+WECOM_BOT_SECRET=你的BotSecret
+WECOM_NOTIFY_CHATID=接收定时报告的userid或chatid
+MINIPIBOT_ADMIN_USERIDS=你的企微userid
+```
+
+使用 Ollama、vLLM 或 OpenAI 兼容端点时，可从仓库的 `deploy/models.example.json` 创建 `~/.minipibot/models.json`，也可导入已有的模型文件。`--set` 选择启动默认模型，`--add-model` 将模型加入会话内 `/models` 的生效列表。
+
+```bash
+"$HOME/.minipibot/bin/minipibot" setup --import-models ./models.json
+"$HOME/.minipibot/bin/minipibot" setup --set '<provider>' '<model-id>'
+"$HOME/.minipibot/bin/minipibot" doctor
+```
+
+在命令中将 `<provider>` 和 `<model-id>` 换为实际值。凭据文件权限保持 `600`。修改 `.env`、模型目录、通道配置或定时任务后重启服务。
+
+## 后台启动、停止和重启
+
+第一次可以先用离线模式启动，确认应用和定时任务调度器能运行。离线模式跳过企业微信连接，定时任务仍需要可用的模型。
+
+```bash
+MINIPIBOT_WECOM_ENABLED=0 "$HOME/.minipibot/bin/start.sh"
+tail -f "$HOME/.minipibot/logs/launcher.log"
+```
+
+按 `Ctrl+C` 退出日志查看，后台服务继续运行。填好企微凭据后，运行 `restart.sh` 启用正式配置。上述命令中的离线环境变量仅作用于那次启动。
+
+| 命令 | 行为 |
+| --- | --- |
+| `~/.minipibot/bin/start.sh` | 用 `nohup` 在后台运行，打印 PID 和日志路径。重复执行会报告已有进程 |
+| `~/.minipibot/bin/stop.sh` | 发出 `SIGTERM` 并等待优雅退出。若超时会保留 PID 以便再次检查 |
+| `~/.minipibot/bin/restart.sh` | 等旧进程停止后启动新进程 |
+| `~/.minipibot/bin/minipibot run` | 前台运行，按 `Ctrl+C` 退出 |
+| `~/.minipibot/bin/minipibot chat` | 仅在终端对话，输入 `/exit` 退出，需要模型凭据 |
+
+在企微单聊或终端对话发送 `/new` 可开始新会话。MiniPiBot 会回复「新会话已开始。」，长期记忆仍可在新会话中使用。群聊的会话由成员共享，`/new` 仅在单聊和终端可用。
+
+脚本把启动器进程记录在 `<stateDir>/launcher.pid`，将输出追加到 `<stateDir>/logs/launcher.log`。程序自己的 `minipibot.log` 会自动轮转。查看进程是否启动可重复运行 `start.sh`，检查企业微信是否连通请查看日志中的连接和认证记录。
+
+脚本和内置守护进程各自管理 PID。从脚本启动的实例统一用这三个脚本管理。如果通过 `MINIPIBOT_STATE_DIR` 指定了自定义状态目录，启动、停止和重启都应传入相同的目录。脚本依赖 `nohup` 让进程在退出终端后继续运行。需要开机自启或异常退出后自动拉起时，使用系统服务管理器。
+
+## 读取公开网页
+
+管理员在企业微信单聊和本机终端可以使用以下命令。先用新版 `minipibot pi install` 将仓库的 `skills/fetch-url/SKILL.md` 安装到 `<stateDir>/skills/fetch-url/`。已有的本地 `SKILL.md` 会保留。
+
+```text
+/fetch https://example.com/article
+/skill:fetch-url https://example.com/article
+/fetch --summary https://example.com/article
+```
+
+前两条直接返回提取的正文，不调用模型。第三条先获取正文，成功后才开一个不带工具和长期记忆的模型轮生成摘要。也可发送「访问 https://example.com/article，阅读文字，总结」。取网页不需要浏览器或搜索 API。该工具读取公开 HTML、文本和 JSON，页面依赖登录或 JavaScript 时可能无法提取正文。
+
+若本机代理启用了 Fake-IP，网页工具可能收到 `198.18.0.0/15` 内的保留地址。可在 `<stateDir>/.env` 设置 `MINIPIBOT_FETCH_DNS_SERVERS`，填可达且信任的 DNS 地址（逗号分隔），再重启。只有系统 DNS 返回的地址全部属于该代理网段时，网页工具才使用备用 DNS，随后仍校验解析结果和每次重定向。
+
+## 命令审批与停止
+
+管理员单聊开启命令审批（默认开启，`MINIPIBOT_APPROVAL_MODE=admin`）：模型请求的白名单外命令不会执行，而是回复审批卡——回复 `/approve` 仅本次执行、`/approve session` 本会话内同命令免批、`/approve always` 永久放行（写入 `<stateDir>/approvals.json`）、`/deny` 取消；60 秒未回复自动取消。`/approvals list` 与 `/approvals clear` 管理永久放行列表。敏感目标与硬拒清单命令先于审批直接拒绝，不可经审批放行；shell 元字符命令（管线/重定向）维持拒绝。
+
+处理过程中发送 `/stop` 可中止当前任务：在途轮以「已停止本轮处理」结束，排队消息回执未处理。编码任务（编码工作区与外部 CLI）的超时预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。
+
+## 外部编码引擎（claude / agy）
+
+管理员单聊与终端可用 `/code <任务>`（默认引擎）或 `/code --engine claude <任务>` 把编码任务委派给外部 AI CLI。首次使用前需配置 CLI 绝对路径（写入 `<stateDir>/.env` 后重启）：
+
+```bash
+echo 'MINIPIBOT_CODING_CLAUDE_BIN=/Users/jon/.local/bin/claude' >> ~/.minipibot/.env
+```
+
+引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。Linux 上引擎运行于 bubblewrap 隔离（无网络）；macOS 上直接运行（进程级隔离：cwd 与独立 HOME）。
+
+## 接收文档附件（企业微信）
+
+管理员在企业微信单聊发送文件附件后，MiniPiBot 会下载到 `<stateDir>/tmp/wecom-attachments/` 下的专用临时目录（600 权限），并提示直接用自然语言描述处理需求——例如回复「总结」或直接提问；也可以回复「取消」放弃并删除临时文件。确认前不会解析内容；解析出的 Markdown 会缓存，同一附件可多轮追问，直至取消、15 分钟超时或发送新附件替换。临时文件到期自动清理。支持格式与 `/doc` 一致（txt/md、docx、xlsx、pptx、pdf，压缩包 zip/tar/gz/7z 先列出成员）；大小上限 8 MiB，下载经 SSRF 校验（HTTPS、公网地址、逐跳重定向校验）；解析失败会提示并可重试或取消。
+
+## 更新和卸载
+
+### 更新私有 Pi 和扩展
+
+```bash
+"$HOME/.minipibot/bin/minipibot" pi update --extensions
+"$HOME/.minipibot/bin/restart.sh"
+"$HOME/.minipibot/bin/minipibot" pi list
+```
+
+SDK 和 `pi-memory` 的目标版本由当前应用的兼容清单指定（仓库中的 `deploy/pi-runtime.json`）。如需安装其他扩展，可以运行 `minipibot pi install 'npm:包名@版本'`。固定版本会按原版本安装，标签或范围会在更新时重新解析。运营者也可把本地扩展放在 `<stateDir>/extensions/`。这些附加扩展用于管理员单聊和终端对话。
+
+服务成功启动后会清理闲置的旧运行时。仍被其他进程占用的版本会保留，进程退出后可在下次启动清理。
+
+### 更新应用
+
+**脱离源码部署**时，先用 `stop.sh` 停止服务，复制新编译的 `minipibot` 和脚本到安装目录，执行新二进制的 `pi update --extensions`，再用 `start.sh` 启动。
+
+**保留 Git 工作树并由服务管理器托管**时，管理员可在企业微信单聊发送 `/update`，统一更新应用和私有依赖。它需要服务用户可写的 Git 工作树，路径由 `MINIPIBOT_REPO_DIR` 指定，默认使用工作目录。编译版还需要 Bun 和可替换的启动器路径。采用 `nohup` 脚本时，服务退出后需手动执行 `start.sh`。
+
+### 卸载私有 Pi
+
+```bash
+"$HOME/.minipibot/bin/stop.sh"
+"$HOME/.minipibot/bin/minipibot" pi uninstall
+```
+
+先关闭所有终端对话和服务进程。卸载会移除私有运行时及扩展，保留应用二进制、运维脚本、会话、记忆、凭据和配置。
+
+## 树莓派 systemd 部署
+
+在 64 位树莓派上推荐使用 Node.js 24 LTS。仓库内的一键脚本用源码部署到 `/opt/minipibot` 并创建专用服务用户。
+
+```bash
+bash scripts/install-pi.sh --ref main
+```
+
+安装后编辑 `/home/minipibot/.minipibot/.env`，配置模型和企微凭据。该脚本会启用并尝试启动服务，完成配置后执行 `sudo systemctl restart minipibot`。
+
+如果已有 `/opt/minipibot` 部署目录并希望使用编译产物，把 Linux ARM64 版本放在 `/opt/minipibot/dist/minipibot`，以服务用户运行其 `pi install`。再按 `deploy/minipibot.service` 注释把 `ExecStart` 切换为 `/opt/minipibot/dist/minipibot run`，执行 `sudo systemctl daemon-reload` 后重启。源码部署也可按单元中已有的 `ExecStart` 继续运行。
+
+```bash
+sudo systemctl start minipibot
+sudo systemctl stop minipibot
+sudo systemctl restart minipibot
+systemctl status minipibot
+sudo journalctl -u minipibot -f
+```
+
+服务默认在退出后自动拉起，`systemctl stop` 会停止托管的实例。状态目录属于 `minipibot` 用户，安装私有依赖与修改配置时使用同一服务账号。
+
+## 状态目录速查
+
+| 位置 | 内容 |
+| --- | --- |
+| `bin/` | 编译后的 MiniPiBot 和运维脚本 |
+| `runtime/current` | 当前私有 Pi SDK 与扩展版本的指针 |
+| `.env`、`.pi/auth.json` | 服务环境变量和模型认证 |
+| `models.json`、`models.enabled.json` | 模型目录和已启用列表 |
+| `channels.json` | 企微通道配置，可用 `setup channel wecom` 管理 |
+| `jobs.json`、`hooks.json` | 定时任务和事件钩子 |
+| `sessions/`、`memories/` | 持久会话和按会话隔离的记忆 |
+| `skills/`、`extensions/` | 运营者安装的本地技能和扩展 |
+| `launcher.pid`、`logs/` | 后台脚本的进程记录和日志 |
+
+`MINIPIBOT_STATE_DIR` 默认是 `~/.minipibot`。详细环境变量、装配和权限说明见 [AGENTS.md](../AGENTS.md)。
+
+## 从源码开发
+
+```bash
+npm ci
+npm run build
+npm test
+bin/minipibot.js pi install
+MINIPIBOT_WECOM_ENABLED=0 npm start
+```
+
+源码入口 `bin/minipibot.js` 与 `src/` 一起使用。要单独分发应用，使用 `npm run build:bin` 生成的 `dist/minipibot`。

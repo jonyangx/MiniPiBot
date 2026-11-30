@@ -1,0 +1,455 @@
+{
+  "records": [
+    {
+      "id": "chat-attachment-gate",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "附件接收由 AttachmentInbox 在下载前检查权限，企微装配要求 trustFor 返回 admin。服务通过公开附件下载助手取数据，存在 AES key 时解密，文档解析交给 documentMarkdown。模型分析使用独立会话，关闭扩展和技能，分析结束即释放。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/attachments.ts:107",
+          "symbol": "receive"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:61",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:70",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:85",
+          "symbol": "trustFor"
+        }
+      ]
+    },
+    {
+      "id": "chat-system-commands",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "企微 /update 与 /restart 由 ChatRouter 之前的宿主门处理。管理员单聊可执行，非管理员单聊收到权限回执，群聊透传后续路由。/update 由进程内互斥保护，并检查工作树是否干净。/restart 返回回执后延迟约两秒启动服务关停。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:62",
+          "symbol": "systemCommandReply"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:79",
+          "symbol": "runRestart"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:89",
+          "symbol": "runUpdate"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/ops.ts:126",
+          "symbol": "runUpdate"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:114",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:178",
+          "symbol": "serveMain"
+        }
+      ]
+    },
+    {
+      "id": "chat-role-matrix",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "群聊固定无装配工具和私有记忆。每个单聊按会话 key 装配私有记忆，普通单聊仅在全用户工具开关开启时额外得到白名单 Bash。管理员单聊和本机 operator 额外得到白名单 Bash、公开网页工具、配置后才注入的 A2A、文档与打包工具及 Pi 工作区编码工具，并允许加载扩展。外部编码引擎通过宿主 /code 选择。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/assembly.ts:32",
+          "symbol": "buildChatToolset"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:85",
+          "symbol": "trustFor"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:91",
+          "symbol": "chatToolsFor"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:115",
+          "symbol": "createChatResource"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:146",
+          "symbol": "createChatResource"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/commands.ts:162",
+          "symbol": "codeCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/cli.ts:220",
+          "symbol": "trust: operator"
+        },
+        {
+          "type": "source",
+          "location": "test/e2e.test.ts:115",
+          "symbol": "e2e: trusted chats get Pi coding tools and external engines require a host command"
+        }
+      ]
+    },
+    {
+      "id": "chat-bash-classification",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "run_whitelisted_command 在审批之前依次拒绝空命令或 shell 元字符、超长输入、硬拒命令、敏感目标及含 .. 的独立路径段，再判断白名单。只有通过前置检查但未命中白名单的命令可进入审批。工具正常放行时经 execFile 传递 argv，默认超时 120 秒并用 SIGKILL，接收轮次取消信号并截断输出。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/bash.ts:93",
+          "symbol": "classifyCommand"
+        },
+        {
+          "type": "source",
+          "location": "tools/bash.ts:114",
+          "symbol": "createBashTool"
+        },
+        {
+          "type": "source",
+          "location": "tools/bash.ts:149",
+          "symbol": "execute"
+        },
+        {
+          "type": "source",
+          "location": "tools/bash.ts:176",
+          "symbol": "execute"
+        },
+        {
+          "type": "source",
+          "location": "test/tools/bash.test.ts:203",
+          "symbol": "needs-approval verdict 与放行钩子"
+        }
+      ]
+    },
+    {
+      "id": "chat-approval-gate",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "服务仅在启用企微且审批模式为 admin 时装配审批门，权限回调仅允许管理员单聊。该单聊的 Bash 工具替换为带请求钩子的实例。每个 chatKey 至多一个待批命令，默认 60 秒到期。/deny 删除待批项，无权用户发来的审批文本透传后续分发。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:83",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:129",
+          "symbol": "createChatResource"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:27",
+          "symbol": "DEFAULT_PENDING_TTL_MS"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:93",
+          "symbol": "request"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:109",
+          "symbol": "handleText"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/approval.test.ts:41",
+          "symbol": "/deny 与超时都不执行"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/approval.test.ts:79",
+          "symbol": "透传与权限"
+        }
+      ]
+    },
+    {
+      "id": "chat-approval-executor-discrepancy",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "显式批准调用服务注入的 node:child_process.exec，以 shell 执行待批项中折叠空白并截为 2,048 字符的命令，工作目录为状态目录，使用普通轮超时和 SIGKILL。这条执行路径与工具的 execFile argv 路径不同，批准时直接交给注入执行器。后续会话或永久授权命中时，审批请求返回 null，但 Bash 工具仍持有 needs-approval 判定，落入非 run 的拒绝分支。现有工具单测的 null 回调样例已命中白名单，SDK 集成测试使用替身执行器，后续调用只断言无审批卡及替身调用次数未增加，因此两者均未验证授权后的免批执行成功。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:1",
+          "symbol": "exec import"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:83",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:32",
+          "symbol": "normalizeCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:93",
+          "symbol": "request"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:109",
+          "symbol": "handleText"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:156",
+          "symbol": "run"
+        },
+        {
+          "type": "source",
+          "location": "tools/bash.ts:163",
+          "symbol": "execute"
+        },
+        {
+          "type": "source",
+          "location": "test/tools/bash.test.ts:218",
+          "symbol": "needs-approval verdict 与放行钩子"
+        },
+        {
+          "type": "source",
+          "location": "test/e2e.test.ts:285",
+          "symbol": "e2e approval injected executor"
+        },
+        {
+          "type": "source",
+          "location": "test/e2e.test.ts:307",
+          "symbol": "e2e approval follow-up assertion"
+        }
+      ]
+    },
+    {
+      "id": "chat-approval-display",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "审批卡截取规范化命令的前 400 字符。待批项与执行器使用最多 2,048 字符的规范化命令。人看到的预览长度短于执行输入上限。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:37",
+          "symbol": "approvalCard"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:32",
+          "symbol": "normalizeCommand"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:104",
+          "symbol": "ApprovalGate.request"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:141",
+          "symbol": "ApprovalGate.handleText"
+        }
+      ]
+    },
+    {
+      "id": "run-hook-url-boundary",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "Webhook 的目标和头部来自运营者配置。发送前验证初始 URL 的 HTTP(S) 协议、无嵌入式凭据，并拒绝源码列出的两个元数据主机名。请求使用 fetch 的默认重定向策略，该检查的适用范围为初始 URL。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:125",
+          "symbol": "runHook"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:138",
+          "symbol": "postJson"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:156",
+          "symbol": "assertAllowedUrl"
+        }
+      ]
+    },
+    {
+      "id": "run-pi-coding-tools",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "管理员单聊及终端操作员的装配可加入原生 Pi 编码工具；群聊、普通单聊与全员白名单 bash 档无此工作区能力。文件工具通过限制在工作区的真实路径检查接入 Pi 原生操作，编码 bash 走独立的编码运行器。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/assembly.ts:85",
+          "symbol": "trustFor"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:91",
+          "symbol": "chatToolsFor"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:115",
+          "symbol": "createChatResource"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:148",
+          "symbol": "createPiCodingTools call"
+        },
+        {
+          "type": "source",
+          "location": "tools/pi-coding.ts:11",
+          "symbol": "checkedPath"
+        },
+        {
+          "type": "source",
+          "location": "tools/pi-coding.ts:48",
+          "symbol": "fileTools"
+        },
+        {
+          "type": "source",
+          "location": "tools/pi-coding.ts:74",
+          "symbol": "definitions"
+        }
+      ]
+    },
+    {
+      "id": "run-platform-sandbox",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "Linux 编码执行需 `/usr/bin/bwrap` 可执行。工作区绑定为可写，系统目录按实现只读挂载，使用用户、进程、IPC 与 UTS 命名空间。内部编码 Bash 再启用独立网络命名空间；外部引擎保留网络并绑定独立 HOME 与引擎二进制。macOS 直接以宿主用户运行，子进程可使用该用户的文件权限与宿主网络，cwd、HOME 和裁剪环境仅设置运行上下文。两平台共用进程组超时终止机制。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/coding-sandbox.ts:24",
+          "symbol": "hasCodingSandbox"
+        },
+        {
+          "type": "source",
+          "location": "tools/coding-sandbox.ts:39",
+          "symbol": "linuxInvocation"
+        },
+        {
+          "type": "source",
+          "location": "tools/coding-sandbox.ts:63",
+          "symbol": "runInCodingSandbox"
+        },
+        {
+          "type": "source",
+          "location": "tools/coding-sandbox.ts:73",
+          "symbol": "spawn"
+        },
+        {
+          "type": "source",
+          "location": "test/tools/coding-sandbox.test.ts:36",
+          "symbol": "平台条件"
+        }
+      ]
+    },
+    {
+      "id": "run-claude-tool",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "源码保留 claude_code 工厂，但当前聊天装配未注册该工具。工厂检查工作目录白名单与真实路径，单个工具实例同一时刻执行一项。它通过 execFile 直接启动 Claude CLI，以 stdin 传任务，权限模式和 allowedTools 由宿主提供；该入口的约束为目录检查、CLI 权限配置及超时取消。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/assembly.ts:32",
+          "symbol": "buildChatToolset"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:91",
+          "symbol": "chatToolsFor"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:79",
+          "symbol": "createClaudeCodeTool"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:113",
+          "symbol": "workdir realpath"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:124",
+          "symbol": "busy guard"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:140",
+          "symbol": "Claude arguments"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:159",
+          "symbol": "stdin"
+        }
+      ]
+    },
+    {
+      "id": "run-systemd-boundary",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "交付的 unit 以 `minipibot` 用户运行，设 `NoNewPrivileges=true`、`ProtectSystem=strict` 和 `ProtectHome=tmpfs`，绑定 `/home/minipibot/.minipibot`，显式允许写 `/opt/minipibot`，并启用 `PrivateTmp`。这组限制作用于 systemd 服务及其子进程。安装脚本的依赖安装列表未包含 bubblewrap，部署后在该 unit 下的编码执行仍需设备验证。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:7",
+          "symbol": "服务用户"
+        },
+        {
+          "type": "source",
+          "location": "deploy/minipibot.service:20",
+          "symbol": "unit hardening"
+        },
+        {
+          "type": "source",
+          "location": "scripts/install-pi.sh:33",
+          "symbol": "apt 依赖"
+        },
+        {
+          "type": "source",
+          "location": "scripts/install-pi.sh:80",
+          "symbol": "服务安装"
+        },
+        {
+          "type": "source",
+          "location": "tools/coding-sandbox.ts:24",
+          "symbol": "hasCodingSandbox"
+        }
+      ]
+    }
+  ]
+}

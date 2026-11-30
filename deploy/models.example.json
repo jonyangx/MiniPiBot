@@ -1,6 +1,6 @@
 {
   "$schema": "https://pi.dev/schemas/models.schema.json",
-  "_comment": "外部模型配置示例。复制到 <stateDir>/models.json（默认 ./state/models.json，可用 MINIPIBOT_MODELS_JSON 改路径），启动时自动加载；修改后重启服务，无需改代码。apiKey 支持 $ENV 环境变量插值。",
+  "_comment": "外部模型配置示例。复制到 <stateDir>/models.json（默认 ~/.minipibot/models.json，可用 MINIPIBOT_MODELS_JSON 改路径），启动时自动加载；修改后重启服务，无需改代码。apiKey 支持 $ENV 环境变量插值。注意：此文件必须保持 JSON 格式（pi SDK 原生约定，不支持 YAML）；其余 MiniPiBot 配置（channels.yaml / jobs.yaml / .env）均为 YAML 或 dotenv。",
   "providers": {
     "ollama": {
       "baseUrl": "http://localhost:11434/v1",

@@ -1,0 +1,403 @@
+{
+  "records": [
+    {
+      "id": "data-model-runtime",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "服务启动时创建一个供该进程各会话共享的 ModelRuntime。凭据路径为 agentDir/auth.json，服务可注入默认 provider 的环境变量 API key。外部模型目录使用配置的 modelsJsonPath，文件缺失时显式传 null 以禁用全局配置回退。目录初始化报错会终止创建，配置模型无法定位时退到首个可用模型，无可用模型则报错。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:56",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:33",
+          "symbol": "createBotRuntime"
+        }
+      ]
+    },
+    {
+      "id": "data-session-transcript",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "聊天记录由 SDK SessionManager 管理，存入 stateDir/sessions/<sanitizeId(chatKey)>/ 下的 JSONL。默认继续最近会话并检查 SDK 返回的实际文件名。显式新会话建立后，宿主用权限 0600 的独占临时文件写入头和现有条目，再重命名，以便尚无首条消息时也能恢复。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:66",
+          "symbol": "openChatSessionManager"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:82",
+          "symbol": "persistNewChatSession"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:160",
+          "symbol": "createChatResource"
+        }
+      ]
+    }
+  ],
+  "inventory": [
+    {
+      "type": "BotModel",
+      "source": "src/agent/session.ts:21"
+    },
+    {
+      "type": "BotRuntime",
+      "source": "src/agent/session.ts:23"
+    },
+    {
+      "type": "TurnResult",
+      "source": "src/agent/session.ts:219"
+    },
+    {
+      "type": "TurnSession",
+      "source": "src/agent/session.ts:237"
+    },
+    {
+      "type": "ChatToolset",
+      "source": "src/assembly.ts:26"
+    },
+    {
+      "type": "ChatTrust",
+      "source": "src/assembly.ts:83"
+    },
+    {
+      "type": "AttachmentMessage",
+      "source": "src/channel/attachments.ts:11"
+    },
+    {
+      "type": "WeComAttachment",
+      "source": "src/channel/attachments.ts:17"
+    },
+    {
+      "type": "InboxOptions",
+      "source": "src/channel/attachments.ts:22"
+    },
+    {
+      "type": "PendingAttachment",
+      "source": "src/channel/attachments.ts:31"
+    },
+    {
+      "type": "IncomingTextMessage",
+      "source": "src/channel/wecom.ts:25"
+    },
+    {
+      "type": "TransportLike",
+      "source": "src/channel/wecom.ts:41"
+    },
+    {
+      "type": "ApprovalMessage",
+      "source": "src/chat/approval.ts:5"
+    },
+    {
+      "type": "ApprovalGateOptions",
+      "source": "src/chat/approval.ts:11"
+    },
+    {
+      "type": "PendingCommand",
+      "source": "src/chat/approval.ts:22"
+    },
+    {
+      "type": "CommandContext",
+      "source": "src/chat/commands.ts:20"
+    },
+    {
+      "type": "BotCommand",
+      "source": "src/chat/commands.ts:48"
+    },
+    {
+      "type": "UsageLike",
+      "source": "src/chat/commands.ts:74"
+    },
+    {
+      "type": "MemoryScope",
+      "source": "src/chat/memory.ts:27"
+    },
+    {
+      "type": "ProgressSink",
+      "source": "src/chat/progress.ts:11"
+    },
+    {
+      "type": "ChatMeta",
+      "source": "src/chat/router.ts:12"
+    },
+    {
+      "type": "CodingAccess",
+      "source": "src/chat/router.ts:18"
+    },
+    {
+      "type": "WebAccess",
+      "source": "src/chat/router.ts:22"
+    },
+    {
+      "type": "DocsAccess",
+      "source": "src/chat/router.ts:26"
+    },
+    {
+      "type": "ChatResource",
+      "source": "src/chat/router.ts:30"
+    },
+    {
+      "type": "TurnCallbacks",
+      "source": "src/chat/router.ts:41"
+    },
+    {
+      "type": "BufferedMessage",
+      "source": "src/chat/router.ts:45"
+    },
+    {
+      "type": "Slot",
+      "source": "src/chat/router.ts:50"
+    },
+    {
+      "type": "RouterOptions",
+      "source": "src/chat/router.ts:66"
+    },
+    {
+      "type": "IconName",
+      "source": "src/chat/ui.ts:34"
+    },
+    {
+      "type": "Command",
+      "source": "src/cli.ts:29"
+    },
+    {
+      "type": "RouterLike",
+      "source": "src/cli.ts:67"
+    },
+    {
+      "type": "ChatIo",
+      "source": "src/cli.ts:72"
+    },
+    {
+      "type": "LegacyYamlValue",
+      "source": "src/config/config-files.ts:70"
+    },
+    {
+      "type": "LegacyYamlScalar",
+      "source": "src/config/config-files.ts:74"
+    },
+    {
+      "type": "WecomConfig",
+      "source": "src/config/config.ts:6"
+    },
+    {
+      "type": "AppConfig",
+      "source": "src/config/config.ts:15"
+    },
+    {
+      "type": "SetupOutcome",
+      "source": "src/config/setup-cli.ts:27"
+    },
+    {
+      "type": "ProviderEntry",
+      "source": "src/config/setup.ts:12"
+    },
+    {
+      "type": "ModelsJson",
+      "source": "src/config/setup.ts:21"
+    },
+    {
+      "type": "SetupResult",
+      "source": "src/config/setup.ts:26"
+    },
+    {
+      "type": "ChannelName",
+      "source": "src/config/setup.ts:395"
+    },
+    {
+      "type": "ChannelEntry",
+      "source": "src/config/setup.ts:398"
+    },
+    {
+      "type": "ChannelsJson",
+      "source": "src/config/setup.ts:407"
+    },
+    {
+      "type": "JobFile",
+      "source": "src/config/setup.ts:571"
+    },
+    {
+      "type": "LogLevel",
+      "source": "src/infra/logger.ts:4"
+    },
+    {
+      "type": "LoggerOptions",
+      "source": "src/infra/logger.ts:15"
+    },
+    {
+      "type": "ResolvedOptions",
+      "source": "src/infra/logger.ts:27"
+    },
+    {
+      "type": "PiSdk",
+      "source": "src/infra/sdk.ts:125"
+    },
+    {
+      "type": "PiMemory",
+      "source": "src/infra/sdk.ts:126"
+    },
+    {
+      "type": "CheckStatus",
+      "source": "src/ops/doctor.ts:23"
+    },
+    {
+      "type": "DoctorCheck",
+      "source": "src/ops/doctor.ts:25"
+    },
+    {
+      "type": "DoctorContext",
+      "source": "src/ops/doctor.ts:37"
+    },
+    {
+      "type": "HookEvent",
+      "source": "src/ops/hooks.ts:22"
+    },
+    {
+      "type": "CommandHook",
+      "source": "src/ops/hooks.ts:27"
+    },
+    {
+      "type": "WebhookHook",
+      "source": "src/ops/hooks.ts:36"
+    },
+    {
+      "type": "Hook",
+      "source": "src/ops/hooks.ts:46"
+    },
+    {
+      "type": "HookPayload",
+      "source": "src/ops/hooks.ts:49"
+    },
+    {
+      "type": "HookSetupResult",
+      "source": "src/ops/hooks.ts:193"
+    },
+    {
+      "type": "SystemCommandName",
+      "source": "src/ops/ops.ts:19"
+    },
+    {
+      "type": "OpsDeps",
+      "source": "src/ops/ops.ts:29"
+    },
+    {
+      "type": "Dependencies",
+      "source": "src/ops/pi-runtime.ts:14"
+    },
+    {
+      "type": "RecoveryEndKind",
+      "source": "src/ops/recovery.ts:20"
+    },
+    {
+      "type": "RecoveryRecord",
+      "source": "src/ops/recovery.ts:23"
+    },
+    {
+      "type": "RunStateFile",
+      "source": "src/ops/recovery.ts:30"
+    },
+    {
+      "type": "PriorRunAssessment",
+      "source": "src/ops/recovery.ts:35"
+    },
+    {
+      "type": "BeginRunResult",
+      "source": "src/ops/recovery.ts:46"
+    },
+    {
+      "type": "RecoveryStatus",
+      "source": "src/ops/recovery.ts:54"
+    },
+    {
+      "type": "JobDef",
+      "source": "src/ops/scheduler.ts:4"
+    },
+    {
+      "type": "Backend",
+      "source": "src/ops/service.ts:10"
+    },
+    {
+      "type": "A2AAgentConfig",
+      "source": "tools/agent-calls.ts:12"
+    },
+    {
+      "type": "ClaudeCodeToolOptions",
+      "source": "tools/agent-calls.ts:66"
+    },
+    {
+      "type": "ArchiveLimits",
+      "source": "tools/archives.ts:14"
+    },
+    {
+      "type": "ZipEntry",
+      "source": "tools/archives.ts:63"
+    },
+    {
+      "type": "ZipIndexEntry",
+      "source": "tools/archives.ts:70"
+    },
+    {
+      "type": "TarEntry",
+      "source": "tools/archives.ts:357"
+    },
+    {
+      "type": "SevenEntry",
+      "source": "tools/archives.ts:472"
+    },
+    {
+      "type": "CommandVerdict",
+      "source": "tools/bash.ts:86"
+    },
+    {
+      "type": "SandboxRequest",
+      "source": "tools/coding-sandbox.ts:9"
+    },
+    {
+      "type": "SandboxResult",
+      "source": "tools/coding-sandbox.ts:49"
+    },
+    {
+      "type": "DocToolOptions",
+      "source": "tools/doc-read.ts:41"
+    },
+    {
+      "type": "ExternalCodingEngine",
+      "source": "tools/external-coding.ts:8"
+    },
+    {
+      "type": "HostResolver",
+      "source": "tools/fetch-url.ts:14"
+    },
+    {
+      "type": "PageResponse",
+      "source": "tools/fetch-url.ts:119"
+    },
+    {
+      "type": "FetchUrlOptions",
+      "source": "tools/fetch-url.ts:190"
+    },
+    {
+      "type": "XmlHandlers",
+      "source": "tools/ooxml.ts:23"
+    },
+    {
+      "type": "ReadMember",
+      "source": "tools/ooxml.ts:71"
+    },
+    {
+      "type": "CodeMap",
+      "source": "tools/pdf-text.ts:20"
+    },
+    {
+      "type": "NativeTool",
+      "source": "tools/pi-coding.ts:9"
+    }
+  ]
+}

@@ -1,0 +1,306 @@
+{
+  "records": [
+    {
+      "id": "chat-ws-lifecycle",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "生产通道使用官方 AiBot.WSClient。连接事件即可把状态设为已连接，认证事件另行记录。普通断线更新状态并由 SDK 重连，运行中的认证耗尽、重连耗尽或被替换下线会触发默认 exit(1)，直接退出。相关事件分流由 fake transport 测试覆盖。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:68",
+          "symbol": "constructor"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:98",
+          "symbol": "start"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:107",
+          "symbol": "start"
+        },
+        {
+          "type": "source",
+          "location": "test/channel/wecom.test.ts:120",
+          "symbol": "transient close allows SDK reconnection; only terminal errors or kick exit"
+        }
+      ]
+    },
+    {
+      "id": "chat-ws-ingress",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "企微文本按单聊 userid 或群聊 chatid 归一化为 botId:u:userid 或 botId:g:chatid。文本与直接文件事件共享同一客户端的 512 项 msgid 去重表，按插入先后淘汰，空 msgid 跳过去重。文件入口读取直接文件事件的 URL 和可选 AES key，引用文本沿文本路径处理。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:23",
+          "symbol": "DEDUP_CAP"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:128",
+          "symbol": "start"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:156",
+          "symbol": "start"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:221",
+          "symbol": "fullKey"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:225",
+          "symbol": "isDuplicate"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:239",
+          "symbol": "extractTextMessage"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:270",
+          "symbol": "extractFileMessage"
+        },
+        {
+          "type": "source",
+          "location": "test/channel/wecom.test.ts:59",
+          "symbol": "direct file events preserve URL and key, share deduplication and return a reply"
+        }
+      ]
+    },
+    {
+      "id": "chat-ingress-dispatch",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "企微文本依次尝试审批、附件会话、/stop，再触发 message 钩子并尝试系统命令，最后进入 ChatRouter。前三类一旦返回回执即结束分发，跳过后续钩子。系统命令回执触发 command 与 turn_end，路由答复触发 turn_end，路由内命中注册表时另触发 command。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:162",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:133",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:283",
+          "symbol": "runOnce"
+        }
+      ]
+    },
+    {
+      "id": "chat-router-capacity",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "ChatRouter 用 chatKey 管理会话槽。同一 key 的创建和轮次串行，不同 key 可并行。活跃槽到上限时先回收最近最少使用且无挂起轮次的槽，找不到候选即回繁忙。会话创建失败会移除失败槽，后续消息可重建。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:125",
+          "symbol": "handle"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:190",
+          "symbol": "startRun"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:226",
+          "symbol": "startRun"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:35",
+          "symbol": "same-key creation and turns serialize while other keys run concurrently"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:70",
+          "symbol": "LRU evicts idle session; factory failure does not poison next turn"
+        }
+      ]
+    },
+    {
+      "id": "chat-router-queue",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "在途轮次期间的新消息进入宿主有界缓冲，超限即回繁忙。当前轮结束后，相邻普通消息合并为带序号的一条输入，首条收到完整答复，其余收到合并提示。标为 barrier 的命令保持入队顺序、单独执行。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:125",
+          "symbol": "handle"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:190",
+          "symbol": "startRun"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:234",
+          "symbol": "settleBatch"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:245",
+          "symbol": "nextBatch"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:255",
+          "symbol": "combinedText"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:94",
+          "symbol": "busy messages queue and are merged into one next turn"
+        }
+      ]
+    },
+    {
+      "id": "chat-router-stop",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "企微 /stop 对当前 chatKey 发出停止请求。ChatRouter 仅在有 AbortController 的普通模型轮中发送 abort，并清空尚未取出的缓冲消息、逐条回复未处理。若只清空缓冲而未发送 abort，返回值仍为 false。注册表命令，包括 /code 的 Pi 分支，以及路由前的审批执行均不受此 abort 控制。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:165",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:169",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:283",
+          "symbol": "runOnce"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:321",
+          "symbol": "prompt"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:330",
+          "symbol": "stop"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:281",
+          "symbol": "/stop 中止在途轮并以停止文案结算排队消息"
+        }
+      ]
+    },
+    {
+      "id": "chat-prompt-settlement",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "普通输入交给 runTurn，轮次等待 prompt 和 waitForIdle 收尾。具备编码工作区的会话经 workspace.run 执行，使用编码轮超时（缺省回退普通轮超时）。停止优先回停止文案，超时且本轮没有文本时回超时提示，有本轮文本则可返回该文本。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:312",
+          "symbol": "runOnce"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:321",
+          "symbol": "prompt"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:241",
+          "symbol": "runTurn"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:280",
+          "symbol": "runTurn"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:84",
+          "symbol": "timeout aborts current turn without reusing previous answer"
+        }
+      ]
+    },
+    {
+      "id": "chat-scheduler-turns",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "调度任务为每次执行创建独立会话，关闭扩展并只注入共享白名单 Bash 工具。轮次使用普通超时，服务持有企微客户端且配置了通知目标时尝试推送 Markdown，未检查当前连接状态。缺少客户端或通知目标时把结果写入日志。推送失败进入调度器错误日志。会话在 finally 中释放，在途任务由服务跟踪以供关停等待。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:150",
+          "symbol": "scheduler report"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:144",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/channel/wecom.ts:211",
+          "symbol": "pushMarkdown"
+        }
+      ]
+    },
+    {
+      "id": "chat-service-shutdown",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "SIGTERM、SIGINT 或延迟重启进入同一幂等关停函数，先断开企微、停调度和定期清扫，再关闭路由、附件与审批门并等待已启动的任务。路由拒收新请求、结算缓冲并等待在途轮次释放，审批门等待已启动执行并清理待批项。在途调度任务的失败被消化，其他聚合关闭操作拒绝时记非正常退出并 exit(1)，成功时记正常退出并 exit(0)。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:195",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:125",
+          "symbol": "handle"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:376",
+          "symbol": "retire"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:388",
+          "symbol": "disposeAll"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/approval.ts:176",
+          "symbol": "close"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:121",
+          "symbol": "queue cap rejects excess messages; disposeAll settles queued promises"
+        }
+      ]
+    }
+  ]
+}

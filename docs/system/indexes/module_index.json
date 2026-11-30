@@ -1,0 +1,1503 @@
+{
+  "records": [
+    {
+      "id": "chat-service-assembly",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "serveMain 启动时校验企微启用所需的 botId 和 secret，创建共享模型运行时、工具集与 ChatRouter。停用企微时仍启动调度器，无企微客户端、附件入口或审批门。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:41",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:53",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:83",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:161",
+          "symbol": "serveMain"
+        }
+      ]
+    },
+    {
+      "id": "chat-transcript-lifecycle",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "聊天按 key 使用持久 JSONL。服务每 60 秒检查可回收会话，跳过运行中或有挂起消息的槽，空闲达到 TTL 或实际 transcript 文件超限时释放会话资源。超限文件由下次普通重开时改名为 chat.old，再新建会话，运行中的单轮没有实时文件大小硬限。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/serve.ts:195",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:127",
+          "symbol": "createChatResource"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:345",
+          "symbol": "sweep"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/router.ts:376",
+          "symbol": "retire"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:66",
+          "symbol": "openChatSessionManager"
+        },
+        {
+          "type": "source",
+          "location": "test/chat/router.test.ts:255",
+          "symbol": "sweep 对活跃但 JSONL 超限的会话 retire"
+        }
+      ]
+    },
+    {
+      "id": "shared-layout",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "本仓库只有一个根 npm 包。源码服务入口和 CLI 入口对应同一产品；`src/` 的 agent、channel、chat、config、infra、ops 是进程内模块，根 `tools/` 是宿主能力代码。开发验证通过根包脚本执行。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "package.json:2",
+          "symbol": "npm package"
+        },
+        {
+          "type": "source",
+          "location": "src/index.ts:1",
+          "symbol": "service entry"
+        },
+        {
+          "type": "source",
+          "location": "bin/minipibot.js:1",
+          "symbol": "CLI entry"
+        }
+      ],
+      "basis": [
+        "AGENTS.md"
+      ],
+      "written_basis": [
+        {
+          "path": "AGENTS.md",
+          "location": "AGENTS.md:204",
+          "symbol": "结构"
+        }
+      ]
+    }
+  ],
+  "inventory": [
+    {
+      "module": "src/agent/session.ts",
+      "local_imports": [
+        "../config/config.ts",
+        "../chat/memory.ts",
+        "../infra/logger.ts",
+        "../infra/sdk.ts",
+        "../chat/progress.ts",
+        "../chat/ui.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "BotModel",
+          "source": "src/agent/session.ts:21"
+        },
+        {
+          "symbol": "BotRuntime",
+          "source": "src/agent/session.ts:23"
+        },
+        {
+          "symbol": "createBotRuntime",
+          "source": "src/agent/session.ts:33"
+        },
+        {
+          "symbol": "openChatSessionManager",
+          "source": "src/agent/session.ts:66"
+        },
+        {
+          "symbol": "persistNewChatSession",
+          "source": "src/agent/session.ts:82"
+        },
+        {
+          "symbol": "createBotSession",
+          "source": "src/agent/session.ts:148"
+        },
+        {
+          "symbol": "TurnResult",
+          "source": "src/agent/session.ts:219"
+        },
+        {
+          "symbol": "TurnSession",
+          "source": "src/agent/session.ts:237"
+        },
+        {
+          "symbol": "runTurn",
+          "source": "src/agent/session.ts:241"
+        },
+        {
+          "symbol": "memoryModelRegistry",
+          "source": "src/agent/session.ts:292"
+        }
+      ],
+      "source": "src/agent/session.ts:1"
+    },
+    {
+      "module": "src/assembly.ts",
+      "local_imports": [
+        "./agent/session.ts",
+        "./config/config.ts",
+        "./chat/approval.ts",
+        "./chat/memory.ts",
+        "./chat/router.ts",
+        "./config/setup.ts",
+        "../tools/agent-calls.ts",
+        "../tools/bash.ts",
+        "../tools/pi-coding.ts",
+        "../tools/fetch-url.ts",
+        "../tools/doc-read.ts",
+        "../tools/external-coding.ts",
+        "./infra/workspaces.ts",
+        "./infra/sdk.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ChatToolset",
+          "source": "src/assembly.ts:26"
+        },
+        {
+          "symbol": "buildChatToolset",
+          "source": "src/assembly.ts:32"
+        },
+        {
+          "symbol": "configuredModelList",
+          "source": "src/assembly.ts:56"
+        },
+        {
+          "symbol": "ChatTrust",
+          "source": "src/assembly.ts:83"
+        },
+        {
+          "symbol": "trustFor",
+          "source": "src/assembly.ts:85"
+        },
+        {
+          "symbol": "chatToolsFor",
+          "source": "src/assembly.ts:91"
+        },
+        {
+          "symbol": "createChatResource",
+          "source": "src/assembly.ts:115"
+        }
+      ],
+      "source": "src/assembly.ts:1"
+    },
+    {
+      "module": "src/bin-entry.ts",
+      "local_imports": [
+        "./cli.ts"
+      ],
+      "exports": [],
+      "source": "src/bin-entry.ts:1"
+    },
+    {
+      "module": "src/bundled-skills.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "installBundledSkills",
+          "source": "src/bundled-skills.ts:6"
+        }
+      ],
+      "source": "src/bundled-skills.ts:1"
+    },
+    {
+      "module": "src/channel/attachments.ts",
+      "local_imports": [
+        "../infra/logger.ts",
+        "../chat/ui.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "MAX_ATTACHMENT_BYTES",
+          "source": "src/channel/attachments.ts:6"
+        },
+        {
+          "symbol": "AttachmentMessage",
+          "source": "src/channel/attachments.ts:11"
+        },
+        {
+          "symbol": "WeComAttachment",
+          "source": "src/channel/attachments.ts:17"
+        },
+        {
+          "symbol": "AttachmentInbox",
+          "source": "src/channel/attachments.ts:68"
+        }
+      ],
+      "source": "src/channel/attachments.ts:1"
+    },
+    {
+      "module": "src/channel/wecom.ts",
+      "local_imports": [
+        "./attachments.ts",
+        "../infra/logger.ts",
+        "../chat/ui.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "STREAM_CHUNK_BYTES",
+          "source": "src/channel/wecom.ts:22"
+        },
+        {
+          "symbol": "IncomingTextMessage",
+          "source": "src/channel/wecom.ts:25"
+        },
+        {
+          "symbol": "TransportLike",
+          "source": "src/channel/wecom.ts:41"
+        },
+        {
+          "symbol": "WeComBotClient",
+          "source": "src/channel/wecom.ts:55"
+        },
+        {
+          "symbol": "extractTextMessage",
+          "source": "src/channel/wecom.ts:239"
+        },
+        {
+          "symbol": "chunkUtf8",
+          "source": "src/channel/wecom.ts:287"
+        }
+      ],
+      "source": "src/channel/wecom.ts:1"
+    },
+    {
+      "module": "src/chat/approval.ts",
+      "local_imports": [
+        "../config/config-files.ts",
+        "./ui.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ApprovalMessage",
+          "source": "src/chat/approval.ts:5"
+        },
+        {
+          "symbol": "ApprovalGateOptions",
+          "source": "src/chat/approval.ts:11"
+        },
+        {
+          "symbol": "ApprovalGate",
+          "source": "src/chat/approval.ts:52"
+        }
+      ],
+      "source": "src/chat/approval.ts:1"
+    },
+    {
+      "module": "src/chat/commands.ts",
+      "local_imports": [
+        "../agent/session.ts",
+        "./ui.ts",
+        "./router.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "CommandContext",
+          "source": "src/chat/commands.ts:20"
+        },
+        {
+          "symbol": "BotCommand",
+          "source": "src/chat/commands.ts:48"
+        },
+        {
+          "symbol": "lifetimeUsage",
+          "source": "src/chat/commands.ts:77"
+        },
+        {
+          "symbol": "defaultCommands",
+          "source": "src/chat/commands.ts:237"
+        },
+        {
+          "symbol": "modelCommands",
+          "source": "src/chat/commands.ts:242"
+        }
+      ],
+      "source": "src/chat/commands.ts:1"
+    },
+    {
+      "module": "src/chat/memory.ts",
+      "local_imports": [
+        "../infra/sdk.ts",
+        "../config/config.ts",
+        "../agent/session.ts",
+        "../infra/logger.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "MemoryScope",
+          "source": "src/chat/memory.ts:27"
+        },
+        {
+          "symbol": "createMemoryScope",
+          "source": "src/chat/memory.ts:37"
+        }
+      ],
+      "source": "src/chat/memory.ts:1"
+    },
+    {
+      "module": "src/chat/progress.ts",
+      "local_imports": [
+        "./ui.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ProgressSink",
+          "source": "src/chat/progress.ts:11"
+        },
+        {
+          "symbol": "toolHint",
+          "source": "src/chat/progress.ts:14"
+        },
+        {
+          "symbol": "hintForEvent",
+          "source": "src/chat/progress.ts:27"
+        },
+        {
+          "symbol": "TurnProgress",
+          "source": "src/chat/progress.ts:48"
+        }
+      ],
+      "source": "src/chat/progress.ts:1"
+    },
+    {
+      "module": "src/chat/router.ts",
+      "local_imports": [
+        "../agent/session.ts",
+        "../config/config.ts",
+        "./commands.ts",
+        "../infra/logger.ts",
+        "./progress.ts",
+        "./ui.ts",
+        "../infra/workspaces.ts",
+        "../../tools/external-coding.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ChatMeta",
+          "source": "src/chat/router.ts:12"
+        },
+        {
+          "symbol": "CodingAccess",
+          "source": "src/chat/router.ts:18"
+        },
+        {
+          "symbol": "WebAccess",
+          "source": "src/chat/router.ts:22"
+        },
+        {
+          "symbol": "DocsAccess",
+          "source": "src/chat/router.ts:26"
+        },
+        {
+          "symbol": "ChatResource",
+          "source": "src/chat/router.ts:30"
+        },
+        {
+          "symbol": "RouterOptions",
+          "source": "src/chat/router.ts:66"
+        },
+        {
+          "symbol": "ChatRouter",
+          "source": "src/chat/router.ts:102"
+        }
+      ],
+      "source": "src/chat/router.ts:1"
+    },
+    {
+      "module": "src/chat/ui.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "ICON",
+          "source": "src/chat/ui.ts:9"
+        },
+        {
+          "symbol": "IconName",
+          "source": "src/chat/ui.ts:34"
+        },
+        {
+          "symbol": "icon",
+          "source": "src/chat/ui.ts:37"
+        },
+        {
+          "symbol": "iconForTool",
+          "source": "src/chat/ui.ts:46"
+        }
+      ],
+      "source": "src/chat/ui.ts:1"
+    },
+    {
+      "module": "src/cli.ts",
+      "local_imports": [
+        "./assembly.ts",
+        "./agent/session.ts",
+        "./config/config.ts",
+        "./ops/doctor.ts",
+        "./infra/logger.ts",
+        "./ops/ops.ts",
+        "./chat/progress.ts",
+        "./chat/router.ts",
+        "./serve.ts",
+        "./chat/ui.ts",
+        "./ops/service.ts",
+        "./ops/pi-runtime.ts",
+        "./config/setup-cli.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "parseCommand",
+          "source": "src/cli.ts:57"
+        },
+        {
+          "symbol": "RouterLike",
+          "source": "src/cli.ts:67"
+        },
+        {
+          "symbol": "ChatIo",
+          "source": "src/cli.ts:72"
+        },
+        {
+          "symbol": "TerminalChat",
+          "source": "src/cli.ts:77"
+        },
+        {
+          "symbol": "main",
+          "source": "src/cli.ts:269"
+        }
+      ],
+      "source": "src/cli.ts:1"
+    },
+    {
+      "module": "src/config/config-files.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "writeJsonAtomic",
+          "source": "src/config/config-files.ts:12"
+        },
+        {
+          "symbol": "legacyYamlPath",
+          "source": "src/config/config-files.ts:24"
+        },
+        {
+          "symbol": "removeLegacyYaml",
+          "source": "src/config/config-files.ts:29"
+        },
+        {
+          "symbol": "readConfigObject",
+          "source": "src/config/config-files.ts:43"
+        },
+        {
+          "symbol": "readConfigObjectSafe",
+          "source": "src/config/config-files.ts:59"
+        },
+        {
+          "symbol": "LegacyYamlValue",
+          "source": "src/config/config-files.ts:70"
+        },
+        {
+          "symbol": "parseLegacyYamlObject",
+          "source": "src/config/config-files.ts:88"
+        }
+      ],
+      "source": "src/config/config-files.ts:1"
+    },
+    {
+      "module": "src/config/config.ts",
+      "local_imports": [
+        "./setup.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "WecomConfig",
+          "source": "src/config/config.ts:6"
+        },
+        {
+          "symbol": "AppConfig",
+          "source": "src/config/config.ts:15"
+        },
+        {
+          "symbol": "ensureGlobalHome",
+          "source": "src/config/config.ts:98"
+        },
+        {
+          "symbol": "sanitizeId",
+          "source": "src/config/config.ts:148"
+        },
+        {
+          "symbol": "loadConfig",
+          "source": "src/config/config.ts:186"
+        }
+      ],
+      "source": "src/config/config.ts:1"
+    },
+    {
+      "module": "src/config/setup-cli.ts",
+      "local_imports": [
+        "./config.ts",
+        "../ops/hooks.ts",
+        "./setup.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "runSetupCommand",
+          "source": "src/config/setup-cli.ts:32"
+        }
+      ],
+      "source": "src/config/setup-cli.ts:1"
+    },
+    {
+      "module": "src/config/setup.ts",
+      "local_imports": [
+        "./config-files.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ProviderEntry",
+          "source": "src/config/setup.ts:12"
+        },
+        {
+          "symbol": "ModelsJson",
+          "source": "src/config/setup.ts:21"
+        },
+        {
+          "symbol": "SetupResult",
+          "source": "src/config/setup.ts:26"
+        },
+        {
+          "symbol": "parseModelsJson",
+          "source": "src/config/setup.ts:39"
+        },
+        {
+          "symbol": "readModelsJson",
+          "source": "src/config/setup.ts:52"
+        },
+        {
+          "symbol": "providerModelIds",
+          "source": "src/config/setup.ts:62"
+        },
+        {
+          "symbol": "validateSelection",
+          "source": "src/config/setup.ts:74"
+        },
+        {
+          "symbol": "setModel",
+          "source": "src/config/setup.ts:150"
+        },
+        {
+          "symbol": "enabledModelsPath",
+          "source": "src/config/setup.ts:213"
+        },
+        {
+          "symbol": "readEnabledModels",
+          "source": "src/config/setup.ts:218"
+        },
+        {
+          "symbol": "enableModel",
+          "source": "src/config/setup.ts:226"
+        },
+        {
+          "symbol": "addProvider",
+          "source": "src/config/setup.ts:255"
+        },
+        {
+          "symbol": "addModel",
+          "source": "src/config/setup.ts:310"
+        },
+        {
+          "symbol": "ensureModel",
+          "source": "src/config/setup.ts:346"
+        },
+        {
+          "symbol": "copyModelsJson",
+          "source": "src/config/setup.ts:362"
+        },
+        {
+          "symbol": "removeProvider",
+          "source": "src/config/setup.ts:384"
+        },
+        {
+          "symbol": "SUPPORTED_CHANNELS",
+          "source": "src/config/setup.ts:394"
+        },
+        {
+          "symbol": "ChannelName",
+          "source": "src/config/setup.ts:395"
+        },
+        {
+          "symbol": "ChannelEntry",
+          "source": "src/config/setup.ts:398"
+        },
+        {
+          "symbol": "ChannelsJson",
+          "source": "src/config/setup.ts:407"
+        },
+        {
+          "symbol": "parseChannelsJson",
+          "source": "src/config/setup.ts:412"
+        },
+        {
+          "symbol": "readChannelsJson",
+          "source": "src/config/setup.ts:425"
+        },
+        {
+          "symbol": "expandEnvRef",
+          "source": "src/config/setup.ts:444"
+        },
+        {
+          "symbol": "resolveChannelEnv",
+          "source": "src/config/setup.ts:451"
+        },
+        {
+          "symbol": "setChannel",
+          "source": "src/config/setup.ts:470"
+        },
+        {
+          "symbol": "showChannel",
+          "source": "src/config/setup.ts:511"
+        },
+        {
+          "symbol": "parseInterval",
+          "source": "src/config/setup.ts:555"
+        },
+        {
+          "symbol": "listJobs",
+          "source": "src/config/setup.ts:614"
+        },
+        {
+          "symbol": "addJob",
+          "source": "src/config/setup.ts:633"
+        },
+        {
+          "symbol": "removeJob",
+          "source": "src/config/setup.ts:658"
+        },
+        {
+          "symbol": "listModels",
+          "source": "src/config/setup.ts:669"
+        }
+      ],
+      "source": "src/config/setup.ts:1"
+    },
+    {
+      "module": "src/index.ts",
+      "local_imports": [
+        "./serve.ts"
+      ],
+      "exports": [],
+      "source": "src/index.ts:1"
+    },
+    {
+      "module": "src/infra/logger.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "LogLevel",
+          "source": "src/infra/logger.ts:4"
+        },
+        {
+          "symbol": "MAX_LOG_BYTES",
+          "source": "src/infra/logger.ts:9"
+        },
+        {
+          "symbol": "MAX_LOG_FILES",
+          "source": "src/infra/logger.ts:10"
+        },
+        {
+          "symbol": "LoggerOptions",
+          "source": "src/infra/logger.ts:15"
+        },
+        {
+          "symbol": "RotatingLogger",
+          "source": "src/infra/logger.ts:94"
+        },
+        {
+          "symbol": "log",
+          "source": "src/infra/logger.ts:338"
+        }
+      ],
+      "source": "src/infra/logger.ts:1"
+    },
+    {
+      "module": "src/infra/sdk.ts",
+      "local_imports": [
+        "./logger.ts",
+        "../ops/service.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "SDK_PACKAGE",
+          "source": "src/infra/sdk.ts:8"
+        },
+        {
+          "symbol": "MEMORY_PACKAGE",
+          "source": "src/infra/sdk.ts:9"
+        },
+        {
+          "symbol": "piRuntimeDir",
+          "source": "src/infra/sdk.ts:11"
+        },
+        {
+          "symbol": "currentRuntime",
+          "source": "src/infra/sdk.ts:15"
+        },
+        {
+          "symbol": "runtimePackageDir",
+          "source": "src/infra/sdk.ts:25"
+        },
+        {
+          "symbol": "pruneOldRuntimes",
+          "source": "src/infra/sdk.ts:66"
+        },
+        {
+          "symbol": "PiSdk",
+          "source": "src/infra/sdk.ts:125"
+        },
+        {
+          "symbol": "PiMemory",
+          "source": "src/infra/sdk.ts:126"
+        },
+        {
+          "symbol": "loadSdk",
+          "source": "src/infra/sdk.ts:128"
+        },
+        {
+          "symbol": "loadPiMemory",
+          "source": "src/infra/sdk.ts:132"
+        },
+        {
+          "symbol": "managedExtensionPaths",
+          "source": "src/infra/sdk.ts:136"
+        }
+      ],
+      "source": "src/infra/sdk.ts:1"
+    },
+    {
+      "module": "src/infra/workspaces.ts",
+      "local_imports": [
+        "../config/config.ts",
+        "./logger.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "containsPath",
+          "source": "src/infra/workspaces.ts:8"
+        },
+        {
+          "symbol": "CodingWorkspace",
+          "source": "src/infra/workspaces.ts:31"
+        }
+      ],
+      "source": "src/infra/workspaces.ts:1"
+    },
+    {
+      "module": "src/ops/doctor.ts",
+      "local_imports": [
+        "../config/config-files.ts",
+        "./recovery.ts",
+        "../agent/session.ts",
+        "../config/config.ts",
+        "../infra/logger.ts",
+        "./service.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "CheckStatus",
+          "source": "src/ops/doctor.ts:23"
+        },
+        {
+          "symbol": "DoctorCheck",
+          "source": "src/ops/doctor.ts:25"
+        },
+        {
+          "symbol": "DoctorContext",
+          "source": "src/ops/doctor.ts:37"
+        },
+        {
+          "symbol": "runDoctor",
+          "source": "src/ops/doctor.ts:148"
+        },
+        {
+          "symbol": "doctorExitCode",
+          "source": "src/ops/doctor.ts:430"
+        }
+      ],
+      "source": "src/ops/doctor.ts:1"
+    },
+    {
+      "module": "src/ops/hooks.ts",
+      "local_imports": [
+        "../config/config-files.ts",
+        "../infra/logger.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "HookEvent",
+          "source": "src/ops/hooks.ts:22"
+        },
+        {
+          "symbol": "HOOK_EVENTS",
+          "source": "src/ops/hooks.ts:24"
+        },
+        {
+          "symbol": "CommandHook",
+          "source": "src/ops/hooks.ts:27"
+        },
+        {
+          "symbol": "WebhookHook",
+          "source": "src/ops/hooks.ts:36"
+        },
+        {
+          "symbol": "Hook",
+          "source": "src/ops/hooks.ts:46"
+        },
+        {
+          "symbol": "HookPayload",
+          "source": "src/ops/hooks.ts:49"
+        },
+        {
+          "symbol": "hooksPath",
+          "source": "src/ops/hooks.ts:66"
+        },
+        {
+          "symbol": "loadHooks",
+          "source": "src/ops/hooks.ts:71"
+        },
+        {
+          "symbol": "saveHooks",
+          "source": "src/ops/hooks.ts:96"
+        },
+        {
+          "symbol": "fireHooks",
+          "source": "src/ops/hooks.ts:104"
+        },
+        {
+          "symbol": "HookSetupResult",
+          "source": "src/ops/hooks.ts:193"
+        },
+        {
+          "symbol": "listHooks",
+          "source": "src/ops/hooks.ts:198"
+        },
+        {
+          "symbol": "addHook",
+          "source": "src/ops/hooks.ts:213"
+        },
+        {
+          "symbol": "removeHook",
+          "source": "src/ops/hooks.ts:230"
+        }
+      ],
+      "source": "src/ops/hooks.ts:1"
+    },
+    {
+      "module": "src/ops/ops.ts",
+      "local_imports": [
+        "../infra/logger.ts",
+        "../config/config.ts",
+        "./pi-runtime.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "SystemCommandName",
+          "source": "src/ops/ops.ts:19"
+        },
+        {
+          "symbol": "parseSystemCommand",
+          "source": "src/ops/ops.ts:22"
+        },
+        {
+          "symbol": "OpsDeps",
+          "source": "src/ops/ops.ts:29"
+        },
+        {
+          "symbol": "sourceUpdateDeps",
+          "source": "src/ops/ops.ts:44"
+        },
+        {
+          "symbol": "systemCommandReply",
+          "source": "src/ops/ops.ts:62"
+        },
+        {
+          "symbol": "runRestart",
+          "source": "src/ops/ops.ts:79"
+        },
+        {
+          "symbol": "runUpdate",
+          "source": "src/ops/ops.ts:89"
+        }
+      ],
+      "source": "src/ops/ops.ts:1"
+    },
+    {
+      "module": "src/ops/pi-runtime.ts",
+      "local_imports": [
+        "../../deploy/pi-runtime.json",
+        "../bundled-skills.ts",
+        "../config/config-files.ts",
+        "../infra/sdk.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "withRuntimeLock",
+          "source": "src/ops/pi-runtime.ts:45"
+        },
+        {
+          "symbol": "listRuntime",
+          "source": "src/ops/pi-runtime.ts:71"
+        },
+        {
+          "symbol": "installRuntime",
+          "source": "src/ops/pi-runtime.ts:114"
+        },
+        {
+          "symbol": "uninstallRuntime",
+          "source": "src/ops/pi-runtime.ts:160"
+        },
+        {
+          "symbol": "runPiCommand",
+          "source": "src/ops/pi-runtime.ts:166"
+        }
+      ],
+      "source": "src/ops/pi-runtime.ts:1"
+    },
+    {
+      "module": "src/ops/recovery.ts",
+      "local_imports": [
+        "../config/config.ts",
+        "./service.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "RECOVERY_FILE",
+          "source": "src/ops/recovery.ts:16"
+        },
+        {
+          "symbol": "MAX_RECOVERY_RECORDS",
+          "source": "src/ops/recovery.ts:18"
+        },
+        {
+          "symbol": "RecoveryEndKind",
+          "source": "src/ops/recovery.ts:20"
+        },
+        {
+          "symbol": "RecoveryRecord",
+          "source": "src/ops/recovery.ts:23"
+        },
+        {
+          "symbol": "RunStateFile",
+          "source": "src/ops/recovery.ts:30"
+        },
+        {
+          "symbol": "PriorRunAssessment",
+          "source": "src/ops/recovery.ts:35"
+        },
+        {
+          "symbol": "BeginRunResult",
+          "source": "src/ops/recovery.ts:46"
+        },
+        {
+          "symbol": "RecoveryStatus",
+          "source": "src/ops/recovery.ts:54"
+        },
+        {
+          "symbol": "recoveryFilePath",
+          "source": "src/ops/recovery.ts:63"
+        },
+        {
+          "symbol": "readRecoveryStatus",
+          "source": "src/ops/recovery.ts:131"
+        },
+        {
+          "symbol": "beginRun",
+          "source": "src/ops/recovery.ts:156"
+        },
+        {
+          "symbol": "markCleanShutdown",
+          "source": "src/ops/recovery.ts:187"
+        },
+        {
+          "symbol": "markUncleanShutdown",
+          "source": "src/ops/recovery.ts:192"
+        }
+      ],
+      "source": "src/ops/recovery.ts:1"
+    },
+    {
+      "module": "src/ops/scheduler.ts",
+      "local_imports": [
+        "../config/config-files.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "JobDef",
+          "source": "src/ops/scheduler.ts:4"
+        },
+        {
+          "symbol": "loadJobs",
+          "source": "src/ops/scheduler.ts:11"
+        },
+        {
+          "symbol": "Scheduler",
+          "source": "src/ops/scheduler.ts:37"
+        }
+      ],
+      "source": "src/ops/scheduler.ts:1"
+    },
+    {
+      "module": "src/ops/service.ts",
+      "local_imports": [
+        "../config/config.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "SERVICE_NAME",
+          "source": "src/ops/service.ts:9"
+        },
+        {
+          "symbol": "Backend",
+          "source": "src/ops/service.ts:10"
+        },
+        {
+          "symbol": "resolveBackend",
+          "source": "src/ops/service.ts:13"
+        },
+        {
+          "symbol": "isPidAlive",
+          "source": "src/ops/service.ts:25"
+        },
+        {
+          "symbol": "pidFilePath",
+          "source": "src/ops/service.ts:34"
+        },
+        {
+          "symbol": "readPidFile",
+          "source": "src/ops/service.ts:38"
+        },
+        {
+          "symbol": "clearPidFile",
+          "source": "src/ops/service.ts:47"
+        },
+        {
+          "symbol": "runSystemctl",
+          "source": "src/ops/service.ts:52"
+        },
+        {
+          "symbol": "systemctlCapture",
+          "source": "src/ops/service.ts:62"
+        },
+        {
+          "symbol": "daemonStart",
+          "source": "src/ops/service.ts:74"
+        },
+        {
+          "symbol": "daemonStop",
+          "source": "src/ops/service.ts:102"
+        },
+        {
+          "symbol": "daemonStatus",
+          "source": "src/ops/service.ts:136"
+        },
+        {
+          "symbol": "restartService",
+          "source": "src/ops/service.ts:146"
+        }
+      ],
+      "source": "src/ops/service.ts:1"
+    },
+    {
+      "module": "src/serve.ts",
+      "local_imports": [
+        "./channel/attachments.ts",
+        "./chat/approval.ts",
+        "./assembly.ts",
+        "./agent/session.ts",
+        "./channel/wecom.ts",
+        "./config/config.ts",
+        "./ops/recovery.ts",
+        "./infra/logger.ts",
+        "./ops/hooks.ts",
+        "./ops/ops.ts",
+        "./ops/pi-runtime.ts",
+        "./chat/router.ts",
+        "./ops/scheduler.ts",
+        "./infra/sdk.ts",
+        "./chat/ui.ts",
+        "../tools/doc-read.ts",
+        "../tools/fetch-url.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "serveMain",
+          "source": "src/serve.ts:41"
+        },
+        {
+          "symbol": "serveFatal",
+          "source": "src/serve.ts:231"
+        }
+      ],
+      "source": "src/serve.ts:1"
+    },
+    {
+      "module": "tools/agent-calls.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "A2AAgentConfig",
+          "source": "tools/agent-calls.ts:12"
+        },
+        {
+          "symbol": "createA2ATool",
+          "source": "tools/agent-calls.ts:15"
+        },
+        {
+          "symbol": "ClaudeCodeToolOptions",
+          "source": "tools/agent-calls.ts:66"
+        },
+        {
+          "symbol": "createClaudeCodeTool",
+          "source": "tools/agent-calls.ts:79"
+        }
+      ],
+      "source": "tools/agent-calls.ts:1"
+    },
+    {
+      "module": "tools/archives.ts",
+      "local_imports": [
+        "../src/infra/workspaces.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ArchiveLimits",
+          "source": "tools/archives.ts:14"
+        },
+        {
+          "symbol": "DEFAULT_LIMITS",
+          "source": "tools/archives.ts:22"
+        },
+        {
+          "symbol": "safeMemberPath",
+          "source": "tools/archives.ts:51"
+        },
+        {
+          "symbol": "ZipEntry",
+          "source": "tools/archives.ts:63"
+        },
+        {
+          "symbol": "listZip",
+          "source": "tools/archives.ts:124"
+        },
+        {
+          "symbol": "readZipEntry",
+          "source": "tools/archives.ts:131"
+        },
+        {
+          "symbol": "extractZip",
+          "source": "tools/archives.ts:170"
+        },
+        {
+          "symbol": "writeZipFromEntries",
+          "source": "tools/archives.ts:220"
+        },
+        {
+          "symbol": "collectArchiveSources",
+          "source": "tools/archives.ts:287"
+        },
+        {
+          "symbol": "writeZip",
+          "source": "tools/archives.ts:320"
+        },
+        {
+          "symbol": "gunzipFile",
+          "source": "tools/archives.ts:333"
+        },
+        {
+          "symbol": "gzipFile",
+          "source": "tools/archives.ts:348"
+        },
+        {
+          "symbol": "TarEntry",
+          "source": "tools/archives.ts:357"
+        },
+        {
+          "symbol": "listTar",
+          "source": "tools/archives.ts:409"
+        },
+        {
+          "symbol": "extractTar",
+          "source": "tools/archives.ts:416"
+        },
+        {
+          "symbol": "has7z",
+          "source": "tools/archives.ts:468"
+        },
+        {
+          "symbol": "list7z",
+          "source": "tools/archives.ts:499"
+        },
+        {
+          "symbol": "read7zMember",
+          "source": "tools/archives.ts:512"
+        },
+        {
+          "symbol": "extract7z",
+          "source": "tools/archives.ts:519"
+        },
+        {
+          "symbol": "pack7z",
+          "source": "tools/archives.ts:544"
+        },
+        {
+          "symbol": "extract7zMember",
+          "source": "tools/archives.ts:553"
+        }
+      ],
+      "source": "tools/archives.ts:1"
+    },
+    {
+      "module": "tools/bash.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "globMatch",
+          "source": "tools/bash.ts:12"
+        },
+        {
+          "symbol": "matchesAllowlist",
+          "source": "tools/bash.ts:39"
+        },
+        {
+          "symbol": "matchesSensitive",
+          "source": "tools/bash.ts:47"
+        },
+        {
+          "symbol": "matchesHardDeny",
+          "source": "tools/bash.ts:59"
+        },
+        {
+          "symbol": "containsParentDir",
+          "source": "tools/bash.ts:79"
+        },
+        {
+          "symbol": "MAX_COMMAND_CHARS",
+          "source": "tools/bash.ts:84"
+        },
+        {
+          "symbol": "CommandVerdict",
+          "source": "tools/bash.ts:86"
+        },
+        {
+          "symbol": "classifyCommand",
+          "source": "tools/bash.ts:93"
+        },
+        {
+          "symbol": "createBashTool",
+          "source": "tools/bash.ts:114"
+        }
+      ],
+      "source": "tools/bash.ts:1"
+    },
+    {
+      "module": "tools/coding-sandbox.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "SandboxRequest",
+          "source": "tools/coding-sandbox.ts:9"
+        },
+        {
+          "symbol": "hasCodingSandbox",
+          "source": "tools/coding-sandbox.ts:24"
+        },
+        {
+          "symbol": "SandboxResult",
+          "source": "tools/coding-sandbox.ts:49"
+        },
+        {
+          "symbol": "runInCodingSandbox",
+          "source": "tools/coding-sandbox.ts:55"
+        },
+        {
+          "symbol": "resolveEngineExecutable",
+          "source": "tools/coding-sandbox.ts:119"
+        }
+      ],
+      "source": "tools/coding-sandbox.ts:1"
+    },
+    {
+      "module": "tools/doc-read.ts",
+      "local_imports": [
+        "../src/infra/workspaces.ts",
+        "./archives.ts",
+        "./ooxml.ts",
+        "./pdf-text.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "MAX_DOC_CHARS",
+          "source": "tools/doc-read.ts:30"
+        },
+        {
+          "symbol": "DocToolOptions",
+          "source": "tools/doc-read.ts:41"
+        },
+        {
+          "symbol": "readDocumentPath",
+          "source": "tools/doc-read.ts:133"
+        },
+        {
+          "symbol": "packArchivePath",
+          "source": "tools/doc-read.ts:197"
+        },
+        {
+          "symbol": "documentMarkdown",
+          "source": "tools/doc-read.ts:247"
+        },
+        {
+          "symbol": "createReadDocumentTool",
+          "source": "tools/doc-read.ts:265"
+        },
+        {
+          "symbol": "createPackArchiveTool",
+          "source": "tools/doc-read.ts:297"
+        }
+      ],
+      "source": "tools/doc-read.ts:1"
+    },
+    {
+      "module": "tools/external-coding.ts",
+      "local_imports": [
+        "../src/config/config.ts",
+        "../src/infra/logger.ts",
+        "./coding-sandbox.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ExternalCodingEngine",
+          "source": "tools/external-coding.ts:8"
+        },
+        {
+          "symbol": "runExternalCoding",
+          "source": "tools/external-coding.ts:16"
+        }
+      ],
+      "source": "tools/external-coding.ts:1"
+    },
+    {
+      "module": "tools/fetch-url.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "HostResolver",
+          "source": "tools/fetch-url.ts:14"
+        },
+        {
+          "symbol": "createFallbackDnsResolver",
+          "source": "tools/fetch-url.ts:24"
+        },
+        {
+          "symbol": "isPublicIp",
+          "source": "tools/fetch-url.ts:39"
+        },
+        {
+          "symbol": "validateUrlTarget",
+          "source": "tools/fetch-url.ts:85"
+        },
+        {
+          "symbol": "extractReadableText",
+          "source": "tools/fetch-url.ts:99"
+        },
+        {
+          "symbol": "FetchUrlOptions",
+          "source": "tools/fetch-url.ts:190"
+        },
+        {
+          "symbol": "downloadPublicAttachment",
+          "source": "tools/fetch-url.ts:231"
+        },
+        {
+          "symbol": "readPublicPage",
+          "source": "tools/fetch-url.ts:254"
+        },
+        {
+          "symbol": "createFetchUrlTool",
+          "source": "tools/fetch-url.ts:268"
+        }
+      ],
+      "source": "tools/fetch-url.ts:1"
+    },
+    {
+      "module": "tools/ooxml.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "ReadMember",
+          "source": "tools/ooxml.ts:71"
+        },
+        {
+          "symbol": "extractDocx",
+          "source": "tools/ooxml.ts:75"
+        },
+        {
+          "symbol": "extractPptx",
+          "source": "tools/ooxml.ts:287"
+        },
+        {
+          "symbol": "extractXlsx",
+          "source": "tools/ooxml.ts:309"
+        }
+      ],
+      "source": "tools/ooxml.ts:1"
+    },
+    {
+      "module": "tools/pdf-text.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "extractPdfText",
+          "source": "tools/pdf-text.ts:144"
+        }
+      ],
+      "source": "tools/pdf-text.ts:1"
+    },
+    {
+      "module": "tools/pi-coding.ts",
+      "local_imports": [
+        "../src/infra/sdk.ts",
+        "../src/infra/workspaces.ts",
+        "./coding-sandbox.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "createPiCodingTools",
+          "source": "tools/pi-coding.ts:88"
+        }
+      ],
+      "source": "tools/pi-coding.ts:1"
+    }
+  ]
+}

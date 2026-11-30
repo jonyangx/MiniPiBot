@@ -1,0 +1,564 @@
+{
+  "records": [
+    {
+      "id": "data-public-text",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "网页读取接受文本、JSON 和 XHTML 等指定内容类型，按实际流量限制正文 2 MiB 并拒绝非 identity 编码。HTML 用静态提取器去掉脚本及若干非正文标签，返回最终 URL、可选标题和最多 20,000 字符的正文。默认超时 30 秒，可与调用方取消信号合并。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:8",
+          "symbol": "MAX_CHARS"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:99",
+          "symbol": "extractReadableText"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:157",
+          "symbol": "readCapped"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:180",
+          "symbol": "formatPage"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:220",
+          "symbol": "fetchText"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:254",
+          "symbol": "readPublicPage"
+        }
+      ]
+    },
+    {
+      "id": "data-document-dispatch",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "文档读取按扩展名分派 Office、PDF、压缩包或文本处理，未知扩展尝试文本读取。普通文档输入上限 50 MiB，直接文本读取上限 20 MiB，支持带 BOM 的 UTF-16，否则按 UTF-8 读取并以开头的空字节作二进制判断。正文默认最多 20,000 字符，列表界面最多显示 200 个返回条目。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:30",
+          "symbol": "MAX_DOC_CHARS"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:85",
+          "symbol": "readTextLike"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:103",
+          "symbol": "listResult"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:124",
+          "symbol": "statFile"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:133",
+          "symbol": "readDocumentPath"
+        }
+      ]
+    },
+    {
+      "id": "data-archive-limits",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "归档层定义输入体积、成员数、解压总量、单成员大小及列表数量限制。文档路径对成员预览、Office ZIP 读取及打包使用更紧的参数，其中总量 24 MiB、单成员 8 MiB。ZIP 成员读取支持存储和 Deflate，gzip 解包使用流式计量，7z 成员通过外部程序读取并校验长度。落盘解包路径由 safeMemberPath 检查。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/archives.ts:14",
+          "symbol": "ArchiveLimits"
+        },
+        {
+          "type": "source",
+          "location": "tools/archives.ts:51",
+          "symbol": "safeMemberPath"
+        },
+        {
+          "type": "source",
+          "location": "tools/archives.ts:131",
+          "symbol": "readZipEntry"
+        },
+        {
+          "type": "source",
+          "location": "tools/archives.ts:333",
+          "symbol": "gunzipFile"
+        },
+        {
+          "type": "source",
+          "location": "tools/archives.ts:503",
+          "symbol": "readSevenEntry"
+        },
+        {
+          "type": "source",
+          "location": "tools/doc-read.ts:34",
+          "symbol": "DOC_ARCHIVE_LIMITS"
+        }
+      ]
+    },
+    {
+      "id": "data-office-parsers",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "OOXML 解析器经调用方提供的 ZIP 成员读取接口扫描 XML。DOCX 从 word/document.xml 提取段落，XLSX 根据工作簿关系读取工作表和可选共享字符串并输出分节 TSV，PPTX 依据演示文稿关系按页输出文本。坏的单页或单表可跳过，表数、行列和幻灯片数受各自解析上限控制。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/ooxml.ts:8",
+          "symbol": "MAX_SHEETS"
+        },
+        {
+          "type": "source",
+          "location": "tools/ooxml.ts:75",
+          "symbol": "extractDocx"
+        },
+        {
+          "type": "source",
+          "location": "tools/ooxml.ts:176",
+          "symbol": "sheetRows"
+        },
+        {
+          "type": "source",
+          "location": "tools/ooxml.ts:237",
+          "symbol": "MAX_SLIDES"
+        },
+        {
+          "type": "source",
+          "location": "tools/ooxml.ts:287",
+          "symbol": "extractPptx"
+        },
+        {
+          "type": "source",
+          "location": "tools/ooxml.ts:309",
+          "symbol": "extractXlsx"
+        }
+      ]
+    },
+    {
+      "id": "data-pdf-parser",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "PDF 文本提取先检查常规文件、20 MiB 大小和文件头，再调用 pdftotext。仅程序不存在或退出码为 1 时进入内置流解析。内置路径限制已接受的流数和解压字节预算，尝试从文本操作符及字符映射恢复文本。扫描图片没有可用文本层时返回错误。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/pdf-text.ts:14",
+          "symbol": "MAX_PDF_BYTES"
+        },
+        {
+          "type": "source",
+          "location": "tools/pdf-text.ts:118",
+          "symbol": "extractContent"
+        },
+        {
+          "type": "source",
+          "location": "tools/pdf-text.ts:144",
+          "symbol": "extractPdfText"
+        }
+      ]
+    },
+    {
+      "id": "run-workspace-selection",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "编码工作区支持运营者在 <stateDir>/workspaces.json 配置的绝对路径别名，选择结果保存在 CodingWorkspace 实例。选址使用真实路径，拒绝覆盖用户主目录、与状态目录重叠以及不同项目路径相互嵌套。默认 scratch 位于 <stateDir>/tmp/coding/<会话派生键>，创建后验证各级路径未被符号链接改写。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/infra/workspaces.ts:13",
+          "symbol": "aliases"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/workspaces.ts:41",
+          "symbol": "CodingWorkspace.select"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/workspaces.ts:69",
+          "symbol": "CodingWorkspace.root"
+        },
+        {
+          "type": "source",
+          "location": "src/config/config.ts:148",
+          "symbol": "sanitizeId"
+        }
+      ]
+    },
+    {
+      "id": "run-workspace-lock",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "工作区执行包装器用根目录真实路径的 SHA-256 派生 coding-locks 锁名，以独占创建写入 PID，遇到现有锁直接拒绝，操作结束后尝试删除锁。锁的作用域为共享同一状态目录且经此包装器进入的工作区操作。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/infra/workspaces.ts:69",
+          "symbol": "CodingWorkspace.root"
+        },
+        {
+          "type": "source",
+          "location": "src/infra/workspaces.ts:84",
+          "symbol": "CodingWorkspace.run"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:174",
+          "symbol": "executeExternal"
+        }
+      ]
+    }
+  ],
+  "inventory": [
+    {
+      "module": "tools/agent-calls.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "A2AAgentConfig",
+          "source": "tools/agent-calls.ts:12"
+        },
+        {
+          "symbol": "createA2ATool",
+          "source": "tools/agent-calls.ts:15"
+        },
+        {
+          "symbol": "ClaudeCodeToolOptions",
+          "source": "tools/agent-calls.ts:66"
+        },
+        {
+          "symbol": "createClaudeCodeTool",
+          "source": "tools/agent-calls.ts:79"
+        }
+      ],
+      "source": "tools/agent-calls.ts:1"
+    },
+    {
+      "module": "tools/archives.ts",
+      "local_imports": [
+        "../src/infra/workspaces.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ArchiveLimits",
+          "source": "tools/archives.ts:14"
+        },
+        {
+          "symbol": "DEFAULT_LIMITS",
+          "source": "tools/archives.ts:22"
+        },
+        {
+          "symbol": "safeMemberPath",
+          "source": "tools/archives.ts:51"
+        },
+        {
+          "symbol": "ZipEntry",
+          "source": "tools/archives.ts:63"
+        },
+        {
+          "symbol": "listZip",
+          "source": "tools/archives.ts:124"
+        },
+        {
+          "symbol": "readZipEntry",
+          "source": "tools/archives.ts:131"
+        },
+        {
+          "symbol": "extractZip",
+          "source": "tools/archives.ts:170"
+        },
+        {
+          "symbol": "writeZipFromEntries",
+          "source": "tools/archives.ts:220"
+        },
+        {
+          "symbol": "collectArchiveSources",
+          "source": "tools/archives.ts:287"
+        },
+        {
+          "symbol": "writeZip",
+          "source": "tools/archives.ts:320"
+        },
+        {
+          "symbol": "gunzipFile",
+          "source": "tools/archives.ts:333"
+        },
+        {
+          "symbol": "gzipFile",
+          "source": "tools/archives.ts:348"
+        },
+        {
+          "symbol": "TarEntry",
+          "source": "tools/archives.ts:357"
+        },
+        {
+          "symbol": "listTar",
+          "source": "tools/archives.ts:409"
+        },
+        {
+          "symbol": "extractTar",
+          "source": "tools/archives.ts:416"
+        },
+        {
+          "symbol": "has7z",
+          "source": "tools/archives.ts:468"
+        },
+        {
+          "symbol": "list7z",
+          "source": "tools/archives.ts:499"
+        },
+        {
+          "symbol": "read7zMember",
+          "source": "tools/archives.ts:512"
+        },
+        {
+          "symbol": "extract7z",
+          "source": "tools/archives.ts:519"
+        },
+        {
+          "symbol": "pack7z",
+          "source": "tools/archives.ts:544"
+        },
+        {
+          "symbol": "extract7zMember",
+          "source": "tools/archives.ts:553"
+        }
+      ],
+      "source": "tools/archives.ts:1"
+    },
+    {
+      "module": "tools/bash.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "globMatch",
+          "source": "tools/bash.ts:12"
+        },
+        {
+          "symbol": "matchesAllowlist",
+          "source": "tools/bash.ts:39"
+        },
+        {
+          "symbol": "matchesSensitive",
+          "source": "tools/bash.ts:47"
+        },
+        {
+          "symbol": "matchesHardDeny",
+          "source": "tools/bash.ts:59"
+        },
+        {
+          "symbol": "containsParentDir",
+          "source": "tools/bash.ts:79"
+        },
+        {
+          "symbol": "MAX_COMMAND_CHARS",
+          "source": "tools/bash.ts:84"
+        },
+        {
+          "symbol": "CommandVerdict",
+          "source": "tools/bash.ts:86"
+        },
+        {
+          "symbol": "classifyCommand",
+          "source": "tools/bash.ts:93"
+        },
+        {
+          "symbol": "createBashTool",
+          "source": "tools/bash.ts:114"
+        }
+      ],
+      "source": "tools/bash.ts:1"
+    },
+    {
+      "module": "tools/coding-sandbox.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "SandboxRequest",
+          "source": "tools/coding-sandbox.ts:9"
+        },
+        {
+          "symbol": "hasCodingSandbox",
+          "source": "tools/coding-sandbox.ts:24"
+        },
+        {
+          "symbol": "SandboxResult",
+          "source": "tools/coding-sandbox.ts:49"
+        },
+        {
+          "symbol": "runInCodingSandbox",
+          "source": "tools/coding-sandbox.ts:55"
+        },
+        {
+          "symbol": "resolveEngineExecutable",
+          "source": "tools/coding-sandbox.ts:119"
+        }
+      ],
+      "source": "tools/coding-sandbox.ts:1"
+    },
+    {
+      "module": "tools/doc-read.ts",
+      "local_imports": [
+        "../src/infra/workspaces.ts",
+        "./archives.ts",
+        "./ooxml.ts",
+        "./pdf-text.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "MAX_DOC_CHARS",
+          "source": "tools/doc-read.ts:30"
+        },
+        {
+          "symbol": "DocToolOptions",
+          "source": "tools/doc-read.ts:41"
+        },
+        {
+          "symbol": "readDocumentPath",
+          "source": "tools/doc-read.ts:133"
+        },
+        {
+          "symbol": "packArchivePath",
+          "source": "tools/doc-read.ts:197"
+        },
+        {
+          "symbol": "documentMarkdown",
+          "source": "tools/doc-read.ts:247"
+        },
+        {
+          "symbol": "createReadDocumentTool",
+          "source": "tools/doc-read.ts:265"
+        },
+        {
+          "symbol": "createPackArchiveTool",
+          "source": "tools/doc-read.ts:297"
+        }
+      ],
+      "source": "tools/doc-read.ts:1"
+    },
+    {
+      "module": "tools/external-coding.ts",
+      "local_imports": [
+        "../src/config/config.ts",
+        "../src/infra/logger.ts",
+        "./coding-sandbox.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "ExternalCodingEngine",
+          "source": "tools/external-coding.ts:8"
+        },
+        {
+          "symbol": "runExternalCoding",
+          "source": "tools/external-coding.ts:16"
+        }
+      ],
+      "source": "tools/external-coding.ts:1"
+    },
+    {
+      "module": "tools/fetch-url.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "HostResolver",
+          "source": "tools/fetch-url.ts:14"
+        },
+        {
+          "symbol": "createFallbackDnsResolver",
+          "source": "tools/fetch-url.ts:24"
+        },
+        {
+          "symbol": "isPublicIp",
+          "source": "tools/fetch-url.ts:39"
+        },
+        {
+          "symbol": "validateUrlTarget",
+          "source": "tools/fetch-url.ts:85"
+        },
+        {
+          "symbol": "extractReadableText",
+          "source": "tools/fetch-url.ts:99"
+        },
+        {
+          "symbol": "FetchUrlOptions",
+          "source": "tools/fetch-url.ts:190"
+        },
+        {
+          "symbol": "downloadPublicAttachment",
+          "source": "tools/fetch-url.ts:231"
+        },
+        {
+          "symbol": "readPublicPage",
+          "source": "tools/fetch-url.ts:254"
+        },
+        {
+          "symbol": "createFetchUrlTool",
+          "source": "tools/fetch-url.ts:268"
+        }
+      ],
+      "source": "tools/fetch-url.ts:1"
+    },
+    {
+      "module": "tools/ooxml.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "ReadMember",
+          "source": "tools/ooxml.ts:71"
+        },
+        {
+          "symbol": "extractDocx",
+          "source": "tools/ooxml.ts:75"
+        },
+        {
+          "symbol": "extractPptx",
+          "source": "tools/ooxml.ts:287"
+        },
+        {
+          "symbol": "extractXlsx",
+          "source": "tools/ooxml.ts:309"
+        }
+      ],
+      "source": "tools/ooxml.ts:1"
+    },
+    {
+      "module": "tools/pdf-text.ts",
+      "local_imports": [],
+      "exports": [
+        {
+          "symbol": "extractPdfText",
+          "source": "tools/pdf-text.ts:144"
+        }
+      ],
+      "source": "tools/pdf-text.ts:1"
+    },
+    {
+      "module": "tools/pi-coding.ts",
+      "local_imports": [
+        "../src/infra/sdk.ts",
+        "../src/infra/workspaces.ts",
+        "./coding-sandbox.ts"
+      ],
+      "exports": [
+        {
+          "symbol": "createPiCodingTools",
+          "source": "tools/pi-coding.ts:88"
+        }
+      ],
+      "source": "tools/pi-coding.ts:1"
+    }
+  ]
+}

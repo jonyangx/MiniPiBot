@@ -1,0 +1,258 @@
+{
+  "records": [
+    {
+      "id": "data-session-assembly",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "会话使用内存设置，关闭缓存保温和 thinking，启用压缩及最多三次重试。资源加载器关闭默认自动发现，显式传入的受管理扩展和 stateDir/skills 挂载受调用选项控制。SDK 内建工具关闭，宿主注入自定义工具和可选记忆工具。未传 SessionManager 时使用内存会话，定时任务每次创建并在结束时释放。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:148",
+          "symbol": "createBotSession"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:146",
+          "symbol": "serveMain"
+        }
+      ]
+    },
+    {
+      "id": "data-memory-extraction",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "后台记忆抽取由 memoryExtraction 开关启用，缺省关闭。宿主按会话 turn_end 计数，把消息及工具结果交给 interval 为 5 的抽取器，使用配置中的默认 provider 和模型及基于当前进程 ModelRuntime 的注册表。会话资源提供事件退订和 runner shutdown 两个收尾入口。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/chat/memory.ts:23",
+          "symbol": "MINIPIBOT_MEMORY_EXTRACTION"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/memory.ts:80",
+          "symbol": "createMemoryScope"
+        },
+        {
+          "type": "source",
+          "location": "src/chat/memory.ts:95",
+          "symbol": "attachExtraction"
+        },
+        {
+          "type": "source",
+          "location": "src/agent/session.ts:292",
+          "symbol": "memoryModelRegistry"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:160",
+          "symbol": "createChatResource"
+        }
+      ]
+    },
+    {
+      "id": "data-public-target",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "公开抓取只接受无内嵌凭据的 HTTP(S) URL，逐跳解析地址并要求所有解析结果通过公网地址判断，最多跟随 5 次重定向。系统 DNS 仅返回识别出的代理保留地址时可使用配置的备用 DNS。默认请求固定到已校验地址，同时保留原主机名给 Host 和 TLS。注入 fetchImpl 时连接建立由注入实现负责。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:24",
+          "symbol": "createFallbackDnsResolver"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:39",
+          "symbol": "isPublicIp"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:65",
+          "symbol": "resolveTarget"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:126",
+          "symbol": "requestPage"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:198",
+          "symbol": "withPublicResponse"
+        }
+      ]
+    },
+    {
+      "id": "data-public-attachment-download",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "附件下载复用公开抓取的逐跳校验，附加每一跳必须是 HTTPS。下载将调用方信号和默认 30 秒超时合并，按响应声明和实际读取字节双重检查调用方设定的大小上限，仅接受 identity 编码，返回 Buffer 和 Content-Disposition。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:198",
+          "symbol": "withPublicResponse"
+        },
+        {
+          "type": "source",
+          "location": "tools/fetch-url.ts:231",
+          "symbol": "downloadPublicAttachment"
+        }
+      ]
+    },
+    {
+      "id": "run-npm-versions",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "应用唯一声明的生产 npm 依赖是 @wecom/aibot-node-sdk ^1.0.7，锁文件解析为 1.0.7。开发依赖中的 Pi SDK 和 pi-memory 固定为 1.7.0 和 0.1.42，私有运行时清单使用同样的版本。@types/node ^24 与 TypeScript ^5.8 分别锁定到 24.19.4 与 5.9.3。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "package.json:19",
+          "symbol": "dependencies"
+        },
+        {
+          "type": "source",
+          "location": "package.json:22",
+          "symbol": "devDependencies"
+        },
+        {
+          "type": "source",
+          "location": "package-lock.json:863",
+          "symbol": "@wecom/aibot-node-sdk"
+        },
+        {
+          "type": "source",
+          "location": "package-lock.json:846",
+          "symbol": "@types/node"
+        },
+        {
+          "type": "source",
+          "location": "package-lock.json:1966",
+          "symbol": "typescript"
+        },
+        {
+          "type": "source",
+          "location": "deploy/pi-runtime.json:2",
+          "symbol": "runtime dependencies"
+        }
+      ]
+    },
+    {
+      "id": "run-hooks-events",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "setup hook 维护 hooks.json。服务触发 message、turn_end、command 时重新读取配置，匹配项并发运行。命令钩子以固定 argv 调用 execFile，并在继承的环境中设置聊天文本、答复及 JSON 事件数据；webhook 将事件作为 JSON 发送。每项执行受超时约束，错误写日志。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/setup-cli.ts:149",
+          "symbol": "setupHook"
+        },
+        {
+          "type": "source",
+          "location": "src/serve.ts:108",
+          "symbol": "serveMain"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:24",
+          "symbol": "HOOK_EVENTS"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:96",
+          "symbol": "saveHooks"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:104",
+          "symbol": "fireHooks"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:111",
+          "symbol": "runHook"
+        },
+        {
+          "type": "source",
+          "location": "src/ops/hooks.ts:174",
+          "symbol": "hookEnv"
+        }
+      ]
+    },
+    {
+      "id": "run-external-coding",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "显式外部编码支持 claude 与 agy，要求运营者配置可执行的绝对路径。引擎以工作区运行，经 stdin 得到任务，使用按引擎持久化的 coding-homes 目录；Claude 在源文件存在时复制当前用户的 .claude/settings.json。宿主按编码超时执行，并提取受长度限制的 JSON 文本结果。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/assembly.ts:174",
+          "symbol": "executeExternal"
+        },
+        {
+          "type": "source",
+          "location": "tools/coding-sandbox.ts:119",
+          "symbol": "resolveEngineExecutable"
+        },
+        {
+          "type": "source",
+          "location": "tools/external-coding.ts:10",
+          "symbol": "engineArgs"
+        },
+        {
+          "type": "source",
+          "location": "tools/external-coding.ts:16",
+          "symbol": "runExternalCoding"
+        },
+        {
+          "type": "source",
+          "location": "tools/external-coding.ts:44",
+          "symbol": "JSON response"
+        }
+      ]
+    },
+    {
+      "id": "run-a2a",
+      "state": "observed",
+      "confidence": "high",
+      "summary": "a2a_call 仅向运营者预配并按名称选中的 HTTP(S) agent 发起 A2A JSON-RPC 请求，可附 Bearer 凭据。先探测 agent card，要求 RPC endpoint 与配置地址同源，两阶段均拒绝重定向且共享 60 秒超时。工具调用 message/send，校验响应 ID 后返回结果，远端结果可仍处于进行中或需输入状态。",
+      "evidence": [
+        {
+          "type": "source",
+          "location": "src/config/config.ts:163",
+          "symbol": "parseA2aAgents"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:32",
+          "symbol": "buildChatToolset"
+        },
+        {
+          "type": "source",
+          "location": "src/assembly.ts:91",
+          "symbol": "chatToolsFor"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:15",
+          "symbol": "createA2ATool"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:30",
+          "symbol": "agent card"
+        },
+        {
+          "type": "source",
+          "location": "tools/agent-calls.ts:46",
+          "symbol": "message/send"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,286 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { resolveChannelEnv } from "./setup.ts";
+
+export interface WecomConfig {
+	enabled: boolean;
+	/** 企业微信智能机器人凭证（AI Bot API，WebSocket 长连接） */
+	botId: string;
+	secret: string;
+	/** 主动推送目标：单聊填 userid，群聊填 chatid */
+	notifyChatid: string;
+}
+
+/** pi 思考档位（与 SDK ThinkingLevel 一致；off = 关闭思考）。 */
+export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const THINKING_LEVELS: readonly ThinkingLevelValue[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+export interface AppConfig {
+	stateDir: string;
+	agentDir: string;
+	/** 用户临时文件目录（stateDir/tmp）；用于生成文件和传输中转 */
+	tmpDir: string;
+	/** 运营者放入的本地扩展目录。 */
+	extensionsDir: string;
+	/** pi-native models.json (外部模型配置); loaded only when the file exists */
+	modelsJsonPath: string;
+	modelProvider: string;
+	modelId: string;
+	sessionIdleTtlMs: number;
+	/** 单轮对话超时：超时 abort，队列等 prompt 真正结束后才放行下一条 */
+	turnTimeoutMs: number;
+	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
+	codingTimeoutMs: number;
+	maxActiveSessions: number;
+	/** 单会话忙时排队上限；排队消息在下一轮合并提交 */
+	queueMax: number;
+	/** JSONL 重开时的轮转阈值（保留一个 .old），不是运行中的硬上限 */
+	sessionMaxBytes: number;
+	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
+	memoryExtraction: boolean;
+	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
+	thinkingLevel: ThinkingLevelValue;
+	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
+	toolCallLimit: number;
+	adminUserids: string[];
+	fetchDnsServers?: string[];
+	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1 给普通单聊开放白名单运维命令。 */
+	toolsForAllUsers: boolean;
+	/** 敏感目标子串（大小写不敏感，命中即拒；白名单也不可越过） */
+	sensitivePatterns: string[];
+	/** 系统级破坏命令硬拒清单（argv 首词，支持 * 后缀通配；任何配置不可越过） */
+	shellHardDeny: string[];
+	/** /update 的 git 仓库目录（默认进程工作目录） */
+	repoDir: string;
+	/** /update 拉取的远端 ref（origin/<updateRef>） */
+	updateRef: string;
+	/** 命令审批模式：admin = 管理员单聊白名单外命令转三级审批；off = 维持纯白名单拒绝 */
+	approvalMode: "off" | "admin";
+	bashAllowlist: string[];
+	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
+	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
+	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
+	claudeWorkdirs: string[];
+	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
+	claudeAllowedTools: string[];
+	codingCli?: { claude: string; agy: string };
+	wecom: WecomConfig;
+}
+
+function env(name: string, fallback = ""): string {
+	const v = process.env[name];
+	return v === undefined || v === "" ? fallback : v;
+}
+
+/**
+ * 读取 dotenv 文件（KEY=VALUE，支持引号与行内注释）。
+ * 用于 <stateDir>/.env（用户全局密钥）与 <stateDir>/env（systemd EnvironmentFile 兼容）。
+ */
+function readEnvFileAt(p: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	try {
+		if (!fs.existsSync(p)) return out;
+		for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed || trimmed.startsWith("#")) continue;
+			const eq = trimmed.indexOf("=");
+			if (eq <= 0) continue;
+			const key = trimmed.slice(0, eq).trim();
+			let value = trimmed.slice(eq + 1).trim();
+			if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+				value = value.slice(1, -1);
+			}
+			out[key] = value;
+		}
+	} catch {
+		/* 读取失败按空处理 */
+	}
+	return out;
+}
+
+/**
+ * 全局 HOME 目录：默认 ~/.minipibot（可用 MINIPIBOT_STATE_DIR 显式覆盖）。
+ * 启动时创建 skills/commands/logs/memories/tmp 子目录并初始化 .env 模板（已存在不覆盖）。
+ */
+export function ensureGlobalHome(stateDir: string): void {
+	fs.mkdirSync(stateDir, { recursive: true });
+	for (const dir of ["skills", "commands", "logs", "memories", "tmp"]) {
+		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
+	}
+	try {
+		fs.chmodSync(stateDir, 0o700);
+	} catch {
+		/* chmod 失败不致命 */
+	}
+	const dotenv = path.join(stateDir, ".env");
+	if (!fs.existsSync(dotenv)) {
+		fs.writeFileSync(dotenv, [
+			"# MiniPiBot 全局配置（密钥/凭据等；不提交 git，权限建议 600）",
+			"# 例: ANTHROPIC_API_KEY=sk-...",
+			"# 例: WECOM_BOT_ID=...",
+			"",
+		].join("\n"), { mode: 0o600 });
+	}
+	fs.chmodSync(path.join(stateDir, "tmp"), 0o700);
+}
+
+/** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */
+function makeEnvLookup(stateDir: string) {
+	const dotenv = readEnvFileAt(path.join(stateDir, ".env"));
+	const fileEnv = readEnvFileAt(path.join(stateDir, "env"));
+	return (name: string, fallback = ""): string => {
+		const v = process.env[name];
+		if (v !== undefined && v !== "") return v;
+		const dv = dotenv[name];
+		if (dv !== undefined && dv !== "") return dv;
+		const fv = fileEnv[name];
+		if (fv !== undefined && fv !== "") return fv;
+		return fallback;
+	};
+}
+
+/** 逗号分隔列表解析（trim + 去空）。 */
+function splitList(raw: string): string[] {
+	return raw.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/** DENY 类配置 union 语义：默认值 ∪ env（env 只增不减，空值回落默认）。 */
+function unionEnvList(envf: (name: string, fallback?: string) => string, name: string, defaults: string): string[] {
+	const seen = new Set(splitList(defaults));
+	for (const item of splitList(envf(name, ""))) seen.add(item);
+	return [...seen];
+}
+
+/** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。 */
+export function sanitizeId(raw: string): string {
+	const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
+	return `${prefix}-${createHash("sha256").update(raw).digest("hex")}`;
+}
+
+function positiveInt(name: string, fallback: number, lookup: (n: string, fb?: string) => string): number {
+	const value = Number(lookup(name, String(fallback)));
+	if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
+	return value;
+}
+
+/**
+ * 解析 MINIPIBOT_A2A_AGENTS：逗号分隔的 name=url 条目，url 可后缀 "@TOKEN"。
+ * 例: coder=http://10.0.0.5:41241,reviewer=https://a2a.example.com@sk-xxx
+ */
+function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; token?: string }> {
+	return raw
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.map((entry) => {
+			const eq = entry.indexOf("=");
+			if (eq <= 0) throw new Error(`MINIPIBOT_A2A_AGENTS 条目格式错误（应为 name=url[@token]）: ${entry}`);
+			const name = entry.slice(0, eq).trim();
+			let target = entry.slice(eq + 1).trim();
+			let token: string | undefined;
+			const at = target.lastIndexOf("@");
+			if (at > 0 && target.startsWith("http")) {
+				token = target.slice(at + 1);
+				target = target.slice(0, at);
+			}
+			if (!name || !/^https?:\/\//.test(target)) {
+				throw new Error(`MINIPIBOT_A2A_AGENTS 条目 url 必须为 http(s): ${entry}`);
+			}
+			return { name, baseUrl: target.replace(/\/$/, ""), token };
+		});
+}
+
+export function loadConfig(): AppConfig {
+	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(process.env.HOME || ".", ".minipibot")));
+	ensureGlobalHome(stateDir);
+	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
+	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则
+	// 按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
+	// 注意只并 .env：其文档优先级（真实环境变量 > .env > channels.json > state/env）中位于
+	// channels.json 之上；state/env 在其下，并入会破坏 wecom 配置优先级，仍走 envf/systemd。
+	const mergeEnvFile = (p: string): void => {
+		for (const [k, v] of Object.entries(readEnvFileAt(p))) {
+			if (process.env[k] === undefined || process.env[k] === "") process.env[k] = v;
+		}
+	};
+	mergeEnvFile(path.join(stateDir, ".env"));
+	const envf = makeEnvLookup(stateDir);
+	const agentDir = path.join(stateDir, ".pi");
+	fs.mkdirSync(agentDir, { recursive: true });
+	return {
+		stateDir,
+		agentDir,
+		tmpDir: path.join(stateDir, "tmp"),
+		extensionsDir: path.join(stateDir, "extensions"),
+		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
+		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
+		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
+		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000, envf),
+		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000, envf),
+		codingTimeoutMs: positiveInt("MINIPIBOT_CODING_TIMEOUT_MS", 600000, envf),
+		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
+		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
+		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
+		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
+		thinkingLevel: (() => {
+			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");
+			const level = THINKING_LEVELS.find((l) => l === raw.toLowerCase());
+			if (!level) throw new Error(`MINIPIBOT_THINKING_LEVEL must be one of ${THINKING_LEVELS.join(", ")}: ${raw}`);
+			return level;
+		})(),
+		toolCallLimit: positiveInt("MINIPIBOT_TOOL_CALL_LIMIT", 20, envf),
+		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
+		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
+		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
+		// replace——白名单本就是运营者自定义集。
+		sensitivePatterns: unionEnvList(envf, "MINIPIBOT_SENSITIVE_PATTERNS",
+			".env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential"),
+		shellHardDeny: unionEnvList(envf, "MINIPIBOT_SHELL_HARD_DENY",
+			"mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard"),
+		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", process.cwd())),
+		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
+		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		approvalMode: (() => {
+			const raw = envf("MINIPIBOT_APPROVAL_MODE", "admin");
+			if (raw === "admin" || raw === "off") return raw;
+			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
+		})(),
+		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
+		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		claudeAllowedTools: envf("MINIPIBOT_CLAUDE_ALLOWED_TOOLS", "Bash")
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean),
+		fetchDnsServers: envf("MINIPIBOT_FETCH_DNS_SERVERS", "").split(",").map((server) => server.trim()).filter(Boolean),
+		codingCli: {
+			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),
+			agy: envf("MINIPIBOT_CODING_AGY_BIN", ""),
+		},
+		wecom: (() => {
+			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
+			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
+			const pick = (k: string, fallback = ""): string => {
+				if (process.env[k]) return process.env[k];
+				if (fromJson[k]) return fromJson[k];
+				return envf(k, fallback);
+			};
+			return {
+				enabled: pick("MINIPIBOT_WECOM_ENABLED", "1") === "1",
+				botId: pick("WECOM_BOT_ID"),
+				secret: pick("WECOM_BOT_SECRET"),
+				notifyChatid: pick("WECOM_NOTIFY_CHATID"),
+			};
+		})(),
+	};
+}

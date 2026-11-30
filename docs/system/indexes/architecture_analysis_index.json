@@ -1,0 +1,440 @@
+{
+  "critical_paths": [
+    {
+      "id": "path-text",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "企微文本经归一化和进程内去重进入服务分发。未被宿主处理消费的消息进入 ChatRouter。同 key 队列以轮次结算为推进点，答复回到通道进行分帧。模型超时会请求中止，已有本轮文本可作为回复。",
+      "derived_from": [
+        "chat-ws-ingress",
+        "chat-ingress-dispatch",
+        "chat-router-queue",
+        "chat-prompt-settlement",
+        "chat-ws-stream"
+      ],
+      "trigger": "message.text",
+      "steps": [
+        "归一化与去重",
+        "宿主分发",
+        "会话命令或模型轮",
+        "企微流式回复"
+      ],
+      "sync_boundaries": [
+        "WebSocket",
+        "模型 API"
+      ],
+      "state_writes": [
+        "路由队列",
+        "持久 JSONL"
+      ],
+      "timeout": "普通与编码轮的各自配置",
+      "observable_signal": "会话答复、进度与通道错误日志",
+      "failure_propagation": [
+        "failure-channel",
+        "failure-model"
+      ],
+      "recovery": [
+        "/stop 对可中止模型轮",
+        "后续消息进入路由"
+      ]
+    },
+    {
+      "id": "path-attachment",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "文件事件在管理员门禁后下载和暂存。后续附件意图使用内存正文缓存，提问或总结进入临时模型会话；原件按收件箱生命周期处理。",
+      "derived_from": [
+        "chat-attachment-gate",
+        "data-attachment-stage",
+        "data-attachment-cache",
+        "data-attachment-cleanup",
+        "data-public-attachment-download",
+        "data-attachment-inflight"
+      ],
+      "trigger": "message.file 与下一条文本",
+      "steps": [
+        "门禁与 HTTPS 下载",
+        "解密或暂存",
+        "解析缓存",
+        "直答或分析"
+      ],
+      "sync_boundaries": [
+        "HTTPS",
+        "模型 API"
+      ],
+      "state_writes": [
+        "临时原件",
+        "内存缓存"
+      ],
+      "timeout": "下载 30 秒；暂存 TTL 15 分钟",
+      "observable_signal": "附件回执",
+      "failure_propagation": [
+        "下载或解析错误由附件路径回执并记录"
+      ],
+      "recovery": [
+        "替换、取消或过期清理暂存；已有独立模型轮继续按自己的预算运行"
+      ]
+    },
+    {
+      "id": "path-approval",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "待批命令跨聊天轮次保存，管理员明确批准后启动单次执行。授权记忆与工具执行的接缝存在落差，当前实现的授权写入不能作为后续执行成功的证据。",
+      "derived_from": [
+        "chat-bash-classification",
+        "chat-approval-gate",
+        "chat-approval-scopes",
+        "chat-approval-executor-discrepancy",
+        "chat-approval-display",
+        "shared-approval-record-conflict"
+      ],
+      "trigger": "配置允许审批时的白名单未命中",
+      "steps": [
+        "宿主分类",
+        "待批项",
+        "管理员动作",
+        "执行回执"
+      ],
+      "sync_boundaries": [
+        "管理员后续消息",
+        "子进程"
+      ],
+      "state_writes": [
+        "待批内存槽",
+        "授权缓存或审批文件"
+      ],
+      "timeout": "待批 60 秒；执行器另设超时",
+      "observable_signal": "审批卡或命令回执",
+      "failure_propagation": [
+        "到期或 /deny 取消；执行异常变为文本回执",
+        "永久授权写入抛错时，待批项已消费且尚未执行"
+      ],
+      "recovery": [
+        "重新发起待批请求；管理员可清空永久记录"
+      ]
+    },
+    {
+      "id": "path-ops-update",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "更新的影响跨源码、依赖、运行时和可选二进制。干净树与锁限定可进入条件，失败后的恢复由已完成步骤决定。",
+      "derived_from": [
+        "chat-system-commands",
+        "run-update",
+        "run-private-sdk-management",
+        "run-restart"
+      ],
+      "trigger": "管理员单聊 /update",
+      "steps": [
+        "外层门禁与守卫",
+        "获取版本和更新源码",
+        "安装候选和激活",
+        "成功后重启"
+      ],
+      "sync_boundaries": [
+        "Git 远端",
+        "npm",
+        "系统服务管理"
+      ],
+      "state_writes": [
+        "工作树",
+        "node_modules",
+        "runtime/current",
+        "可选二进制"
+      ],
+      "timeout": "各子命令边界见运维实现",
+      "observable_signal": "更新步骤日志与命令回执",
+      "failure_propagation": [
+        "failure-startup"
+      ],
+      "recovery": [
+        "按已完成步骤尝试回退"
+      ]
+    },
+    {
+      "id": "path-job",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "调度任务由运营者配置，按任务名防重入。每次运行创建独立内存会话，结束时释放，结果经可用通道推送或记录日志。",
+      "derived_from": [
+        "run-jobs",
+        "chat-scheduler-turns",
+        "data-session-assembly"
+      ],
+      "trigger": "jobs.json 定时器到期",
+      "steps": [
+        "按任务名进入",
+        "运行一次独立模型轮",
+        "推送或记日志"
+      ],
+      "sync_boundaries": [
+        "模型 API",
+        "企微主动推送"
+      ],
+      "state_writes": [
+        "任务在途状态",
+        "日志"
+      ],
+      "timeout": "普通轮超时；job interval 另设",
+      "observable_signal": "任务日志、通知",
+      "failure_propagation": [
+        "任务之间错误隔离"
+      ],
+      "recovery": [
+        "后续间隔重新调度"
+      ]
+    }
+  ],
+  "invariants": [
+    {
+      "id": "invariant-chat-trust",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "群聊与单聊的信任差异在装配时决定，并由审批及附件各自的宿主入口补充。定时任务另用运营者配置的工具集。",
+      "derived_from": [
+        "chat-role-matrix",
+        "chat-attachment-gate",
+        "chat-approval-gate",
+        "chat-scheduler-turns"
+      ],
+      "constraint": "群聊无聊天工具与私有记忆，附件与审批限企微管理员单聊",
+      "enforcement_point": [
+        "src/assembly.ts",
+        "src/serve.ts",
+        "src/channel/attachments.ts"
+      ],
+      "verification": "会话装配测试与入口源码"
+    },
+    {
+      "id": "invariant-session-key",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "同一 chatKey 的队列和持久会话目录以各自稳定的键关联。等待轮次稳定结算才可提交下一批，空闲回收后重开仍使用同一目录。",
+      "derived_from": [
+        "chat-router-capacity",
+        "chat-router-queue",
+        "data-session-transcript",
+        "data-turn-settlement"
+      ],
+      "constraint": "同一会话键的聊天轮次保持串行",
+      "enforcement_point": [
+        "ChatRouter",
+        "runTurn",
+        "openChatSessionManager"
+      ],
+      "verification": "路由串行用例与 SDK 会话测试"
+    },
+    {
+      "id": "invariant-public-network",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "网页读取与附件下载共享公网目标判断和逐跳校验，附件另要求 HTTPS。运营者配置的 A2A 和 webhook 有独立的网络契约。",
+      "derived_from": [
+        "data-public-target",
+        "data-public-attachment-download",
+        "run-a2a",
+        "run-hook-url-boundary"
+      ],
+      "constraint": "用户提供的公开读取目标必须通过逐跳地址检查",
+      "enforcement_point": [
+        "tools/fetch-url.ts"
+      ],
+      "verification": "抓取工具测试与 HTTP 实现"
+    },
+    {
+      "id": "invariant-state-update",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "JSON 文件替换提供单文件提交点。频道和默认模型配置跨文件写入，故障恢复时应分别核对各自文件的有效配置。",
+      "derived_from": [
+        "run-channel-state-writers",
+        "run-model-state-writers",
+        "chat-approval-scopes"
+      ],
+      "constraint": "核心 JSON 写入通过原子替换发布",
+      "enforcement_point": [
+        "src/config/config-files.ts"
+      ],
+      "verification": "配置写入器与 setup 调用点"
+    }
+  ],
+  "quality_scenarios": [
+    {
+      "id": "quality-buffer",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "当同一会话的模型轮进行中而下一批消息到达，路由先缓冲，再合并可合并的消息；满队列立即返回繁忙。理解用户收到的回复需要同时看消息分组和轮次结算。",
+      "derived_from": [
+        "chat-router-capacity",
+        "chat-router-queue",
+        "chat-router-stop"
+      ],
+      "stimulus_source": "同会话发送者",
+      "stimulus": "在途模型轮期间继续发送",
+      "environment": "会话有在途工作",
+      "artifact": "路由槽与缓冲",
+      "response": "限量缓冲、合并提交、超限回执",
+      "response_measure": "队列默认 8；没有实测延迟分位数"
+    },
+    {
+      "id": "quality-dedup",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "重连场景下，通道对仍存在于去重缓存的 msgid 抑制重复处理；覆盖范围是当前进程内的有界记录。",
+      "derived_from": [
+        "chat-ws-lifecycle",
+        "chat-ws-ingress"
+      ],
+      "stimulus_source": "企微 SDK",
+      "stimulus": "重复交付 msgid",
+      "environment": "同一通道客户端且缓存仍含该 ID",
+      "artifact": "文本与文件共用的去重记录",
+      "response": "舍弃重复事件",
+      "response_measure": "LRU 上限 512 条"
+    },
+    {
+      "id": "quality-disk",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "日志按文件大小与保留数轮转。会话的超限处理发生在可回收和重开节点，暂存文件按收件箱清理。三类数据约束分别观测。",
+      "derived_from": [
+        "data-log-retention",
+        "data-session-retention",
+        "data-attachment-cleanup"
+      ],
+      "stimulus_source": "长期运行的 Bot",
+      "stimulus": "日志、会话或附件增长",
+      "environment": "状态目录可写",
+      "artifact": "日志、JSONL、临时附件",
+      "response": "各所有者执行相应轮转、淘汰或清理",
+      "response_measure": "日志默认 50 MiB × 3；会话门槛可配；附件 TTL 默认 15 分钟"
+    }
+  ],
+  "failure_propagations": [
+    {
+      "id": "failure-channel",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "普通断线由 SDK 负责重连。认证或重连耗尽、或被替换时，生产默认回调直接退出。交付的 systemd unit 负责重启，内置 daemon 与 nohup 启动方式需要人工再次启动或额外监督器。SIGTERM、SIGINT 和延迟重启走另一条关停路径。关停先关闭通道，再等待在途工作，因此临近退出的模型结果可能无法完成企微送达。",
+      "derived_from": [
+        "chat-ws-lifecycle",
+        "chat-service-shutdown",
+        "chat-ws-stream",
+        "run-systemd-deploy",
+        "run-service-backends"
+      ],
+      "failure_source": "企微连接终态，或服务收到关停请求",
+      "propagation_edges": [
+        "终态直接退出，systemd 按策略重启",
+        "优雅关停中通道先断开，随后等待在途工作"
+      ],
+      "impact": "该服务的新交互中断，在途回复可能丢失",
+      "detection": "通道日志和进程退出",
+      "recovery": "交付的 systemd unit 自动拉起；内置 daemon 或 nohup 需要重新启动或额外监督"
+    },
+    {
+      "id": "failure-model",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "模型请求异常或挂起会延长同 key 的串行等待。SDK 重试与 abort 语义由 SDK 和宿主共同生效；错误、超时或本轮部分文本通过路由返回。",
+      "derived_from": [
+        "data-turn-settlement",
+        "data-session-assembly",
+        "chat-prompt-settlement",
+        "chat-router-queue"
+      ],
+      "failure_source": "模型 API 失败或超时",
+      "propagation_edges": [
+        "SDK 轮次",
+        "同 key 缓冲",
+        "用户回复"
+      ],
+      "impact": "该会话等待加长并可能拿到错误或不完整文本",
+      "detection": "轮次回执和日志",
+      "recovery": "settle 后推进；可中止模型轮支持 /stop"
+    },
+    {
+      "id": "failure-startup",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "根配置、SDK 与模型目录属于启动路径；初始化异常可使聊天和调度同时不可用。启用企微时的凭据检查也位于同一入口，只有配置关闭企微的启动形态继续独立调度。",
+      "derived_from": [
+        "chat-service-assembly",
+        "data-model-runtime",
+        "run-private-sdk-loading",
+        "run-systemd-deploy"
+      ],
+      "failure_source": "启动配置、SDK 或模型初始化异常",
+      "propagation_edges": [
+        "serveMain",
+        "进程退出",
+        "托管后端"
+      ],
+      "impact": "同一服务的聊天和调度均可能受影响",
+      "detection": "fatal 启动日志与体检",
+      "recovery": "修复配置或运行时后按部署方式重启"
+    }
+  ],
+  "evolution_hotspots": [
+    {
+      "id": "hotspot-router",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "路由器、命令注册表和服务拦截链共同定义可达路径。新增命令、变更 barrier 或接入新的终止动作可能改变钩子、排队与回执的时序。",
+      "derived_from": [
+        "chat-ingress-dispatch",
+        "chat-router-queue",
+        "chat-command-registry",
+        "chat-router-stop"
+      ],
+      "coupling_type": "时间与控制流",
+      "affected_objects": [
+        "serve",
+        "ChatRouter",
+        "BotCommand",
+        "hooks"
+      ]
+    },
+    {
+      "id": "hotspot-runtime",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "Pi 工作区 Bash 与外部引擎共用创建进程和超时终止实现。网络命名空间、HOME 或二进制装载方式的改动影响两种调用方和不同平台。",
+      "derived_from": [
+        "run-platform-sandbox",
+        "run-external-coding",
+        "run-pi-coding-tools",
+        "run-private-sdk-loading"
+      ],
+      "coupling_type": "平台与运行时依赖",
+      "affected_objects": [
+        "coding-sandbox",
+        "pi-coding",
+        "external-coding",
+        "私有 SDK"
+      ]
+    },
+    {
+      "id": "hotspot-docs",
+      "state": "inferred",
+      "confidence": "medium",
+      "summary": "公开网页、附件下载、归档和 Office 解析通过少量共享入口复用检查。更改地址规则、归档成员语义或大小限制时，应同时核对网页和附件消费者以及本地文档读写。",
+      "derived_from": [
+        "data-public-target",
+        "data-public-attachment-download",
+        "data-document-dispatch",
+        "data-archive-limits",
+        "data-office-parsers"
+      ],
+      "coupling_type": "共享输入处理",
+      "affected_objects": [
+        "fetch-url",
+        "AttachmentInbox",
+        "doc-read",
+        "archives",
+        "ooxml"
+      ]
+    }
+  ],
+  "decision_realization": []
+}

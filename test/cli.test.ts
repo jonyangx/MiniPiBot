@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import type { ChatMeta } from "../src/router.ts";
-import { parseCommand, TerminalChat } from "../src/cli.ts";
-import { isPidAlive, resolveBackend } from "../src/service.ts";
+import type { ChatMeta } from "../src/chat/router.ts";
+import { parseCommand, TerminalChat } from "../src/cli/cli.ts";
+import { isPidAlive, resolveBackend } from "../src/ops/service.ts";
 
 const meta: ChatMeta = { isGroup: false, fromUserid: "tester" };
 

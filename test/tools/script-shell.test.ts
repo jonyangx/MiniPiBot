@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { classifyScript, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
+
+/** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
+type LooseResult = { content: Array<{ type: string; text: string }> };
+const call = (tool: ToolDefinition, params: { script: string }): Promise<LooseResult> =>
+	(tool.execute as unknown as (id: string, p: unknown) => Promise<LooseResult>)("id", params);
+const text = (r: LooseResult): string => r.content[0]?.text ?? "";
+
+function tmp(): string {
+	return mkdtempSync(path.join(tmpdir(), "mpb-script-"));
+}
+const shellOpts = (dir: string) => ({ tmpDir: path.join(dir, "tmp"), cwd: dir });
+/** 脚本目录应为空（未执行时目录可能尚未创建）。 */
+const assertScriptsEmpty = (dir: string): void => {
+	const d = path.join(dir, "tmp", "scripts");
+	assert.deepEqual(existsSync(d) ? readdirSync(d) : [], [], "临时脚本目录应为空");
+};
+
+test("classifyScript: 空/超长/硬拒/敏感各自拒绝；正常放行", () => {
+	assert.equal(classifyScript("", {}), "reject");
+	assert.equal(classifyScript(" ".repeat(10), {}), "reject");
+	assert.equal(classifyScript("x".repeat(MAX_SCRIPT_CHARS + 1), {}), "reject");
+	assert.equal(classifyScript("dd if=/dev/zero of=/dev/sda", { hardDeny: ["dd"] }), "reject-harddeny");
+	assert.equal(classifyScript("cat ~/.env", { sensitivePatterns: [".env"] }), "reject-sensitive");
+	assert.equal(classifyScript("echo hi", {}), "run");
+});
+
+test("runShellScript: 创建脚本执行、输出回执、临时文件清理", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = await runShellScript(shellOpts(dir), "echo hello-script");
+	assert.match(result, /脚本已执行完成/);
+	assert.match(result, /hello-script/);
+	// 执行后临时脚本目录清空（不留 0600 脚本残骸）
+	assertScriptsEmpty(dir);
+});
+
+test("runShellScript: 超时 SIGKILL 必杀", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = await runShellScript({ ...shellOpts(dir), timeoutMs: 150 }, "sleep 5");
+	assert.match(result, /超时/);
+	assert.match(result, /强制终止/);
+	assert.deepEqual(readdirSync(path.join(dir, "tmp", "scripts")), [], "超时路径同样清理脚本文件");
+});
+
+test("runShellScript: 非零退出码回报；敏感/硬拒执行前再拒（纵深防御）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const guarded = { ...shellOpts(dir), hardDeny: ["dd"], sensitivePatterns: [".env"] };
+	assert.match(await runShellScript(shellOpts(dir), "exit 3"), /退出码 3/);
+	assert.match(await runShellScript(guarded, "dd if=/dev/zero of=x"), /硬拒绝/);
+	assert.match(await runShellScript(guarded, "cat ~/.env"), /敏感目标/);
+});
+
+test("createScriptShellTool: 审批卡路径不执行；放行后创建执行", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	let approved = false;
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		onNeedsApproval: async () => (approved ? null : "APPROVAL_CARD"),
+	});
+	const card = await call(tool, { script: "echo one" });
+	assert.match(text(card), /APPROVAL_CARD/);
+	assertScriptsEmpty(dir);
+	approved = true;
+	const out = await call(tool, { script: "echo one" });
+	assert.match(text(out), /脚本已执行完成/);
+	assert.match(text(out), /\bone\b/, "放行后应真实执行并返回输出");
+	assertScriptsEmpty(dir);
+});
+
+test("createScriptShellTool: 空脚本与敏感/硬拒在审批前拒绝（不触发审批）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	let asked = 0;
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		hardDeny: ["dd"],
+		onNeedsApproval: async () => { asked++; return null; },
+	});
+	assert.match(text(await call(tool, { script: "" })), /脚本为空/);
+	assert.match(text(await call(tool, { script: "cat ~/.env\nrm -rf x" })), /敏感目标/);
+	assert.match(text(await call(tool, { script: "dd if=/dev/zero of=/tmp/x" })), /硬拒绝清单/);
+	assert.equal(asked, 0, "空/敏感/硬拒不应触发审批");
+});
