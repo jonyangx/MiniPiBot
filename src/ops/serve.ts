@@ -5,7 +5,7 @@ import { decryptFile } from "@wecom/aibot-node-sdk";
 import { AttachmentInbox, MAX_ATTACHMENT_BYTES } from "../channel/attachments.ts";
 import { ApprovalGate } from "../chat/approval.ts";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
-import { createBotRuntime, createBotSession, runTurn } from "../agent/session.ts";
+import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
@@ -23,7 +23,7 @@ import { ICON } from "../chat/ui.ts";
 import { documentMarkdown } from "../../tools/doc-read.ts";
 import { parseSaveRequest, saveToKnowledge } from "../channel/attachments.ts";
 import { createFallbackDnsResolver, downloadPublicAttachment } from "../../tools/fetch-url.ts";
-import { runShellScript } from "../../tools/script-shell.ts";
+import { createScriptRepair, executeShellScript } from "../../tools/script-shell.ts";
 
 const execP = promisify(exec);
 
@@ -116,6 +116,7 @@ export async function serveMain(): Promise<void> {
 			}
 		},
 	}) : undefined;
+	const scriptGuards = { sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny };
 	// 命令审批（Hermes 式三级）：管理员单聊白名单外命令转审批卡，跨轮 /approve 执行。
 	const approvalGate = client && config.approvalMode === "admin"
 		? new ApprovalGate({
@@ -123,13 +124,13 @@ export async function serveMain(): Promise<void> {
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
 			// 审批通过的 shell 脚本（run_shell_script 路径）：宿主创建临时脚本文件并以 bash 执行
 			// （工具层请求审批前已扫描，执行前 runShellScript 再查一次——纵深防御）。
-			executeScript: (script) => runShellScript({
+			executeScript: (script) => executeShellScript({
 				tmpDir: config.tmpDir,
 				cwd: config.stateDir,
 				timeoutMs: config.turnTimeoutMs,
-				sensitivePatterns: config.sensitivePatterns,
-				hardDeny: config.shellHardDeny,
+				...scriptGuards,
 			}, script),
+			repairScript: createScriptRepair(createOneShotAsk(config, runtime), scriptGuards),
 			execute: async (command) => {
 				try {
 					const { stdout, stderr } = await execP(command, {
@@ -163,8 +164,7 @@ export async function serveMain(): Promise<void> {
 	};
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
 	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
-	// skill 反思（记忆驱动）：反思周期分析记忆快照，发现可复用任务模式即经企微主动推送提案；
-	// 用户 /skill adopt 后宿主构建 skills/<name>/SKILL.md（新会话生效）。离线模式提案仅落日志。
+	// 检查近期请求和记忆，向用户推送提案与后台构建结果。
 	const skillReflection = new SkillReflection({
 		config,
 		ask: reflectionAsk(config, runtime),
@@ -172,7 +172,7 @@ export async function serveMain(): Promise<void> {
 			if (client && chatKey.includes(":u:")) {
 				await client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
 			} else {
-				log.info("[skill-reflection] proposal", { chatKey, text: text.slice(0, 200) });
+				log.info("[skill-reflection] notification", { chatKey, text: text.slice(0, 200) });
 			}
 		},
 	});
@@ -230,7 +230,9 @@ export async function serveMain(): Promise<void> {
 	}, (job, err) => log.error(`[scheduler] ${job.name} failed:`, err));
 
 	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.json")));
+	let stopping = false;
 	client?.start(async (m) => {
+		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		const started = Date.now();
 		try {
 			const approvalReply = await approvalGate?.handleText(m, m.text);
@@ -270,19 +272,23 @@ export async function serveMain(): Promise<void> {
 			emitHook({ event: "turn_end", text: m.text, answer, chatKey: m.chatKey, isGroup: m.isGroup });
 			return answer;
 		} finally { log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss }); }
-	}, inbox ? (meta, file) => inbox.receive(meta, file) : undefined);
+	}, inbox ? async (meta, file) => stopping
+		? `${ICON.warn} 服务正在关闭，请稍后重试。`
+		: inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 	const sweeper = setInterval(() => { router.sweep(); void inbox?.sweep(); void approvalGate?.sweep(); }, 60_000);
-	let stopping = false;
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
 		stopping = true;
 		log.info(`[minipibot] ${signal}, shutting down`);
-		client?.stop();
 		scheduler.stop();
 		clearInterval(sweeper);
+		const chatShutdown = router.disposeAll().finally(async () => {
+			try { await skillReflection.waitForBuilds(); }
+			finally { client?.stop(); }
+		});
 		void Promise.all([
-			router.disposeAll(),
+			chatShutdown,
 			inbox?.close(),
 			approvalGate?.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。

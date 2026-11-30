@@ -148,6 +148,7 @@ export function createBashTool(opts: {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
 		description: `Run a shell command on this machine. Only commands matching the operator allowlist (${opts.allowlist.join(", ")}) are accepted; anything else is rejected without running. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
+		promptGuidelines: ["命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。"],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();
@@ -178,7 +179,7 @@ export function createBashTool(opts: {
 				}
 				if (!allowed) {
 					if (!opts.onNeedsApproval) {
-						return textResult("REJECTED: command not in allowlist. Allowed patterns: " + opts.allowlist.join("; "));
+						return textResult(`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`);
 					}
 					const prompt = await opts.onNeedsApproval(command);
 					if (prompt !== null) return textResult(prompt);
@@ -208,10 +209,11 @@ export function createBashTool(opts: {
 				});
 				return textResult(truncate([stdout, stderr].filter(Boolean).join("\n") || "(no output)"));
 			} catch (err) {
-				const e = err as { stdout?: string; stderr?: string; killed?: boolean; message?: string };
-				if (e.killed) return textResult(`TIMEOUT after ${timeoutMs}ms or aborted`);
-				const output = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n");
-				return textResult(truncate(output || "(unknown error)"));
+				const e = err as { stdout?: string; stderr?: string; killed?: boolean; code?: string | number; message?: string };
+				const output = [e.stderr, e.stdout, e.message].filter(Boolean).join("\n");
+				if (signal?.aborted) return textResult(`ABORTED\n${truncate(output)}`);
+				if (e.killed) return textResult(`TIMEOUT after ${timeoutMs}ms\n${truncate(output)}`);
+				return textResult(`命令执行失败${e.code === undefined ? "" : `（退出码 ${e.code}）`}：\n${truncate(output || "(unknown error)")}`);
 			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。

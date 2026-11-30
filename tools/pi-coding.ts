@@ -102,6 +102,7 @@ function definitions(sdk: PiSdk, root: string, config: import("../src/config/con
 export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): ToolDefinition[] {
 	return definitions(sdk, process.cwd(), config, timeoutMs, bashGate).map(({ name, label, description, parameters }, index) => ({
 		name, label, description: `${description} Paths are relative to the selected MiniPiBot workspace.`, parameters,
+		promptGuidelines: name === "bash" ? ["Bash 执行异常时，结合退出码与输出定位原因，确认已产生的副作用，修正命令或脚本后验证重跑结果。需要审批时等待用户确认。"] : undefined,
 		executionMode: "sequential",
 		async execute(id, input, signal, onUpdate) {
 			const root = workspace.root();

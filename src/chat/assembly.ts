@@ -169,10 +169,10 @@ export async function createChatResource(
 				timeoutMs: config.turnTimeoutMs,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
-				onNeedsApproval: (script) => approvalGate.request(
+				onNeedsApproval: (script, goal) => approvalGate.request(
 					gateMeta,
 					script,
-					{ kind: "script" },
+					{ kind: "script", goal },
 				),
 			}));
 			// 已采纳 skill 固定脚本：采纳即审批（哈希绑定防内容漂移），执行免审批；
@@ -214,7 +214,7 @@ export async function createChatResource(
 			memory,
 		});
 		try {
-			// 生命周期退订：memory 抽取 + skill 反思（两者都订阅 session 的 turn_end）。
+			// 生命周期退订：memory 抽取和完整对话结束时触发的 skill 反思。
 			const detaches = [
 				memory?.attachExtraction(session),
 				opts.skillReflection && memory ? opts.skillReflection.attach(session, opts.key, memory) : undefined,

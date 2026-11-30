@@ -319,7 +319,7 @@ export function pairingCommand(config: AppConfig): BotCommand {
 
 /**
  * /skill：skill 反思提案的处理（adopt/skip/never/list）。
- * 提案由 SkillReflection 反思记忆后主动推送给用户；本命令是「用户明示同意」的入口。
+ * 提案由 SkillReflection 主动推送给用户；adopt 批准草稿并启动后台构建。
  */
 export function skillCommand(reflection: SkillReflection): BotCommand {
 	return {

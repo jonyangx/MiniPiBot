@@ -207,7 +207,7 @@ async function runChat(config: AppConfig): Promise<number> {
 	const chatKey = `local:u:${username}`;
 	// 聊天工具集与 index.ts 服务形态共享同一装配（claude_code busy 锁进程级单例语义）。
 	const toolset = buildChatToolset(config);
-	// skill 反思（终端形态）：提案直接打印到 stdout（无企微推送通道）。
+	// skill 提案和后台构建结果直接打印到终端。
 	const skillReflection = new SkillReflection({
 		config,
 		ask: reflectionAsk(config, { modelRuntime, model }),
@@ -259,6 +259,7 @@ async function runChat(config: AppConfig): Promise<number> {
 		`MiniPiBot 终端对话 — ${model.provider}/${model.id}；会话: ${path.join(config.stateDir, "sessions")}\n`
 		+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
 	);
+	await skillReflection.waitForBuilds();
 	log.info("[cli] terminal chat ended");
 	return 0;
 }

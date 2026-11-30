@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifyScript, createRunAdoptedSkillTool, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
+import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
 
 /** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
 type LooseResult = { content: Array<{ type: string; text: string }> };
@@ -62,6 +62,17 @@ test("runShellScript: 非零退出码回报；敏感/硬拒执行前再拒（纵
 	assert.match(await runShellScript(shellOpts(dir), "exit 3"), /退出码 3/);
 	assert.match(await runShellScript(guarded, "dd if=/dev/zero of=x"), /硬拒绝/);
 	assert.match(await runShellScript(guarded, "cat ~/.env"), /敏感目标/);
+});
+
+test("脚本诊断保留原因并拦截命中硬拒或敏感规则的修订稿", async () => {
+	for (const script of ["dd if=/dev/zero of=x", "cat ~/.env"]) {
+		const repair = createScriptRepair(async () => JSON.stringify({ diagnosis: "原始命令没有产生预期结果", script }), {
+			hardDeny: ["dd"], sensitivePatterns: [".env"],
+		});
+		const result = await repair("exit 1", { status: "failed", text: "退出码 1" });
+		assert.match(result.diagnosis, /原始命令没有产生预期结果.*未通过执行检查/s);
+		assert.equal(result.script, undefined);
+	}
 });
 
 test("createScriptShellTool: 审批卡路径不执行；放行后创建执行", async (t) => {

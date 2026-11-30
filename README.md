@@ -38,6 +38,12 @@ tail -f "$HOME/.minipibot/logs/launcher.log"  # Ctrl+C 退出日志查看
 "$HOME/.minipibot/bin/minipibot" pi list    # 查看私有 SDK 和扩展版本
 ```
 
+## 重复任务与脚本执行
+
+Bot 默认每 10 轮单聊检查近期请求和记忆。发现有复用价值的重复任务时，会发送依据和 Skill 草稿。回复 `/skill adopt` 后，Bot 在后台构建并通知结果。构建成功后，新会话会加载这个 Skill，发送 `/new` 可以立即开启新会话。用 `/skill` 查看提案或构建进度。
+
+管理员单聊中，通过 `/approve` 执行的 Bash 脚本出错时，Bot 会结合预期结果、退出状态和输出诊断。如果能安全重跑，Bot 会提交含验证步骤的修订稿，等待再次批准后执行。
+
 ## 更新
 
 - **私有 Pi SDK 和扩展**用 `~/.minipibot/bin/minipibot pi update --extensions` 更新，再运行 `restart.sh` 或用 systemd 重启。服务启动后会清理闲置的旧运行时。

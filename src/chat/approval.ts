@@ -1,6 +1,7 @@
 import path from "node:path";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
-import { MAX_SCRIPT_CHARS } from "../../tools/script-shell.ts";
+import { MAX_SCRIPT_CHARS, type ScriptRepair, type ShellScriptResult } from "../../tools/script-shell.ts";
+import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
 
 export interface ApprovalMessage {
@@ -15,7 +16,8 @@ export interface ApprovalGateOptions {
 	/** 执行已批准的命令并返回格式化回执（运行方注入：超时/截断/退出码语义由运行方定义）。 */
 	execute: (command: string) => Promise<string>;
 	/** 执行已批准的 shell 脚本（run_shell_script 路径：宿主创建临时脚本文件并执行）；未注入时脚本审批回退 execute。 */
-	executeScript?: (script: string) => Promise<string>;
+	executeScript?: (script: string) => Promise<ShellScriptResult | string>;
+	repairScript?: ScriptRepair;
 	now?: () => number;
 	pendingTtlMs?: number;
 	sessionTtlMs?: number;
@@ -26,12 +28,15 @@ interface PendingCommand {
 	command: string;
 	kind: "command" | "script";
 	expires: number;
+	goal?: string;
+	repairs?: number;
 }
 
 const DEFAULT_PENDING_TTL_MS = 60_000;
 const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_ALWAYS = 100;
 const MAX_COMMAND_DISPLAY = 400;
+const MAX_SCRIPT_REPAIRS = 2;
 
 function normalizeCommand(command: string): string {
 	return command.trim().replace(/\s+/g, " ").slice(0, 2048);
@@ -54,7 +59,13 @@ function approvalCard(command: string): string {
 
 /** 脚本审批卡：显示脚本主体（截断）+ 用途说明；审批后由宿主创建脚本文件执行。 */
 const MAX_SCRIPT_DISPLAY = 600;
-function scriptApprovalCard(script: string): string {
+function scriptApprovalCard(script: string, isRepair = false): string {
+	if (isRepair) {
+		const longestRun = (script.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);
+		const fence = "`".repeat(longestRun + 1);
+		return `${ICON.warn} 请审核修订后的脚本：\n\n${fence}bash\n${script}\n${fence}\n\n`
+			+ "批准并重跑：/approve\n取消：/deny\n\n⏱ 60 秒内未回复将自动取消。";
+	}
 	const display = script.replaceAll("`", "'").slice(0, MAX_SCRIPT_DISPLAY);
 	const truncated = script.length > MAX_SCRIPT_DISPLAY ? `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : "";
 	return `${ICON.warn} 需要批准才能执行以下脚本：\n\n💻 ${display}${truncated}\n原因：shell 脚本审批（批准后自动创建并执行）\n\n`
@@ -112,7 +123,7 @@ export class ApprovalGate {
 	 * bash 白名单未命中时调用：返回审批卡文本（本轮不执行），或 null 表示
 	 * 该命令已在会话/永久作用域放行、可直接执行。
 	 */
-	async request(meta: ApprovalMessage, command: string, opts?: { kind?: "command" | "script" }): Promise<string | null> {
+	async request(meta: ApprovalMessage, command: string, opts?: { kind?: "command" | "script"; goal?: string }): Promise<string | null> {
 		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
 		const kind = opts?.kind ?? "command";
 		const normalized = kind === "script" ? normalizeScript(command) : normalizeCommand(command);
@@ -124,7 +135,8 @@ export class ApprovalGate {
 		if (this.pending.has(meta.chatKey)) {
 			return `${ICON.queue} 已有${kind === "script" ? "脚本" : "命令"}待批准，请先回复 /approve、/deny，或等待超时。`;
 		}
-		this.pending.set(meta.chatKey, { command: normalized, kind, expires: this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) });
+		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
+		this.pending.set(meta.chatKey, { command: normalized, kind, expires, goal: opts?.goal });
 		return kind === "script" ? scriptApprovalCard(normalized) : approvalCard(normalized);
 	}
 
@@ -161,7 +173,7 @@ export class ApprovalGate {
 				this.saveAlways();
 			}
 		}
-		return this.track(this.run(pending.command, pending.kind));
+		return this.track(this.run(meta, pending));
 	}
 
 	private handleApprovalsList(sub: string): string {
@@ -179,13 +191,39 @@ export class ApprovalGate {
 		return `${ICON.note} 永久放行 ${list.length} 条：\n${list.map((entry) => `- ${render(entry)}`).join("\n")}`;
 	}
 
-	private async run(command: string, kind: "command" | "script" = "command"): Promise<string> {
+	private async run(meta: ApprovalMessage, pending: PendingCommand): Promise<string> {
+		const { command, kind } = pending;
 		try {
-			return await (kind === "script" && this.options.executeScript
-				? this.options.executeScript(command)
-				: this.options.execute(command));
+			if (kind !== "script" || !this.options.executeScript) return await this.options.execute(command);
+			const result = await this.options.executeScript(command);
+			if (typeof result === "string") return result;
+			if (result.status !== "failed" && result.status !== "timeout") return result.text;
+			return await this.repairAfterFailure(meta, pending, result);
 		} catch (error) {
 			return `${ICON.error} ${kind === "script" ? "脚本" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
+		}
+	}
+
+	private async repairAfterFailure(meta: ApprovalMessage, pending: PendingCommand, failure: ShellScriptResult): Promise<string> {
+		const repair = this.options.repairScript;
+		if (!repair) return failure.text;
+		const attempts = pending.repairs ?? 0;
+		if (attempts >= MAX_SCRIPT_REPAIRS) return `${failure.text}\n\n已达到本次脚本修订上限，请根据错误确认仍需处理的问题。`;
+		try {
+			const { diagnosis, script } = await repair(pending.command, failure, pending.goal);
+			const diagnostic = `${failure.text}\n\n${ICON.info} 诊断：${diagnosis}`;
+			const revised = script?.trim();
+			if (!revised || revised === pending.command || revised.length > MAX_SCRIPT_CHARS) return diagnostic;
+			await this.sweep();
+			if (!this.options.isAllowed(meta) || this.pending.has(meta.chatKey)) {
+				return `${diagnostic}\n暂时无法提交修订脚本，请先处理待批事项或确认当前权限。`;
+			}
+			const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
+			this.pending.set(meta.chatKey, { ...pending, command: revised, expires, repairs: attempts + 1 });
+			return `${diagnostic}\n\n${scriptApprovalCard(revised, true)}`;
+		} catch (error) {
+			log.warn("[approval] 脚本诊断失败:", error);
+			return `${failure.text}\n\n${ICON.warn} 自动诊断暂不可用，请根据错误信息确认执行环境。`;
 		}
 	}
 

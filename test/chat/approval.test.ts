@@ -95,6 +95,41 @@ test("执行失败回执且不再重试", async (t) => {
 	assert.deepEqual(calls, []);
 });
 
+test("失败脚本会主动诊断，修订版再次审批后才重跑", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-repair-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const original = "exit 3";
+	const revised = "printf 'expected\\n'";
+	const calls: string[] = [];
+	const digested: string[] = [];
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
+		execute: async () => { throw new Error("unexpected command"); },
+		executeScript: async (script) => {
+			calls.push(script);
+			return script === original ? { status: "failed", text: "脚本执行失败（退出码 3）" } : { status: "ok", text: "expected" };
+		},
+		repairScript: async (script: string, failure: { text: string }, goal?: string) => {
+			digested.push(script, failure.text, goal ?? "");
+			return { diagnosis: "显式退出导致目标输出未生成", script: revised };
+		},
+	});
+	// 已经在会话放行过相同内容的修订版，也要再次确认这次异常后的重跑。
+	await box.request(meta, revised, { kind: "script" });
+	await box.handleText(meta, "/approve session");
+	calls.length = 0;
+	await box.request(meta, original, { kind: "script", goal: "输出 expected" });
+	const failedReply = await box.handleText(meta, "/approve");
+	assert.deepEqual(digested, [original, "脚本执行失败（退出码 3）", "输出 expected"]);
+	assert.match(failedReply ?? "", /显式退出导致目标输出未生成/);
+	assert.ok(failedReply?.includes(revised));
+	assert.match(failedReply ?? "", /\/approve/);
+	assert.deepEqual(calls, [original]);
+	assert.equal(await box.handleText(meta, "/approve"), "expected");
+	assert.deepEqual(calls, [original, revised]);
+});
+
 test("脚本审批（kind=script）：走 executeScript、保留换行、会话作用域复用、deny/超时不执行", async (t) => {
 	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-script-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));

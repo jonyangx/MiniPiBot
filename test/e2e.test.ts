@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -15,7 +16,7 @@ import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../tools/bash.ts";
-import { runShellScript } from "../tools/script-shell.ts";
+import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
@@ -381,7 +382,7 @@ test("e2e: /thinking 在真实会话即时切换思考档位（命令直答不�
 	assert.match(await router.handle(key, "/thinking", meta), /当前思考档位：off/);
 });
 
-test("e2e: run_shell_script 审批流全链路：审批卡 → /approve → 宿主创建脚本执行返回结果", async (t) => {
+test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提交修订稿 → 重新审批 → 核验产物", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-script-e2e-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
@@ -390,12 +391,18 @@ test("e2e: run_shell_script 审批流全链路：审批卡 → /approve → 宿�
 	const toolset = buildChatToolset(config);
 	const meta = { isGroup: false, fromUserid: "admin" };
 	const key = "bot:u:admin";
+	const outputFile = path.join(dir, "report.txt");
+	const revised = "printf 'approval-flow-ok\\n' > report.txt\ngrep -Fx approval-flow-ok report.txt";
+	const repairPrompts: string[] = [];
 	const gate = new ApprovalGate({
 		stateDir: dir,
 		isAllowed: (m) => trustFor(m, config) === "admin",
 		execute: async (command) => `ran:${command}`,
-		// 与 serve.ts 同款注入：真实创建脚本文件并以 bash 执行
-		executeScript: (script) => runShellScript({ tmpDir: config.tmpDir, cwd: dir, timeoutMs: 5_000 }, script),
+		executeScript: (script) => executeShellScript({ tmpDir: config.tmpDir, cwd: dir, timeoutMs: 5_000 }, script),
+		repairScript: createScriptRepair(async (prompt) => {
+			repairPrompts.push(prompt);
+			return JSON.stringify({ diagnosis: "输入文件不存在，直接生成并检查报告", script: revised });
+		}, {}),
 	});
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
 	try {
@@ -403,22 +410,31 @@ test("e2e: run_shell_script 审批流全链路：审批卡 → /approve → 宿�
 		assert.equal(resource.trust, "admin", "资源应携带信任档位（/status 展示用）");
 		const tool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
 		const execute = tool.execute as unknown as
-			(id: string, params: { script: string }) => Promise<{ content: { text: string }[] }>;
-		// 1) 模型提交脚本 → 审批卡（脚本内容可见，未执行）
-		const card = await execute("id", { script: "echo approval-flow-ok" });
+			(id: string, params: { script: string; goal: string }) => Promise<{ content: { text: string }[] }>;
+		assert.match(session.systemPrompt, /脚本执行异常时/);
+		const card = await execute("id", { script: "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
 		assert.match(card.content[0].text, /需要批准才能执行以下脚本/);
-		assert.match(card.content[0].text, /approval-flow-ok/);
-		// 2) 用户同意 /approve → executeScript 真实创建并执行 → 结果回执
+		assert.equal(existsSync(outputFile), false, "审批前没有产物");
+		const failed = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(failed ?? "", /退出码 1/);
+		assert.match(failed ?? "", /输入文件不存在，直接生成并检查报告/);
+		assert.ok(failed?.includes(revised));
+		assert.match(repairPrompts[0]!, /报告包含 approval-flow-ok/);
+		assert.match(repairPrompts[0]!, /missing-input.*No such file/);
+		assert.equal(readFileSync(outputFile, "utf8"), "", "修订稿在再次批准前尚未执行");
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(reply ?? "", /脚本已执行完成/);
 		assert.match(reply ?? "", /approval-flow-ok/);
+		assert.equal(readFileSync(outputFile, "utf8"), "approval-flow-ok\n");
+		assert.equal(repairPrompts.length, 1);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
-test("e2e: skill 反思闭环——提案推送 → /skill adopt 创建 → 新会话自动加载复用", async (t) => {
+test("e2e: skill 反思闭环——提案推送 → /skill adopt → 后台构建推送 → 新会话复用", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-skill-e2e-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
+	config.skillReflectionTurns = 2;
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const toolset = buildChatToolset(config);
 	const meta = { isGroup: false, fromUserid: "u1" };
@@ -426,32 +442,49 @@ test("e2e: skill 反思闭环——提案推送 → /skill adopt 创建 → 新�
 	const notified: Array<{ chatKey: string; text: string }> = [];
 	const reflection = new SkillReflection({
 		config,
-		ask: async () => JSON.stringify({ proposals: [{
-			skillName: "weather-report",
-			title: "天气查询",
-			evidence: "记忆中 3 次天气查询记录",
-			summary: "用 open-meteo 固定 API 查询天气并翻译成人话的流程",
-			draft: "## 何时使用\n用户问天气时。\n## 步骤\n1. fetch_url 调 open-meteo\n2. 解析 current 字段并总结\n```bash\necho weather-skill-ok\n```",
-		}] }),
+		ask: async (prompt) => {
+			assert.match(prompt, /查一下深圳天气/);
+			assert.match(prompt, /再查一次深圳天气/);
+			return JSON.stringify({ proposals: [{
+				skillName: "weather-report",
+				title: "天气查询",
+				evidence: "两次用户请求查询深圳天气",
+				summary: "用 open-meteo 固定 API 查询天气并翻译成人话的流程",
+				draft: "## 何时使用\n用户问天气时。\n## 步骤\n1. fetch_url 调 open-meteo\n2. 解析 current 字段并总结\n```bash\necho weather-skill-ok\n```",
+			}] });
+		},
 		notify: async (chatKey, text) => { notified.push({ chatKey, text }); },
 	});
-	// 1) 装配：真实资源 + skillReflection 挂接（单聊有 memory 才反思）
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, skillReflection: reflection });
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		commands: [...defaultCommands(), skillCommand(reflection)],
+		create: async () => resource,
+	});
+	(resource.session as AgentSession).agent.streamFunction = (model) => {
+		const output = createAssistantMessageEventStream();
+		output.end({
+			role: "assistant", content: [{ type: "text", text: "天气查询结果" }],
+			api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		});
+		return output;
+	};
 	try {
-		// 2) 反思（真实记忆快照通道）：提案经 notify 送达用户
-		await reflection.reflect(key, { appendSystemPrompt: ["用户多次要求查询深圳天气（3 次记录）"] });
+		assert.equal(await router.handle(key, "查一下深圳天气", meta), "天气查询结果");
+		assert.equal(notified.length, 0);
+		assert.equal(await router.handle(key, "再查一次深圳天气", meta), "天气查询结果");
 		assert.equal(notified.length, 1);
 		assert.match(notified[0]!.text, /weather-report/);
 		assert.match(notified[0]!.text, /\/skill adopt/);
-		// 3) 用户同意：/skill adopt（真实注册表命令 + 真实 router 路径）
-		const router = new ChatRouter({
-			ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
-			modelRuntime: runtime.modelRuntime,
-			commands: [...defaultCommands(), skillCommand(reflection)],
-			create: async () => resource,
-		});
 		const reply = await router.handle(key, "/skill adopt", meta);
-		assert.match(reply, /已创建 skill「weather-report」/);
+		assert.match(reply, /将在后台构建/);
+		assert.equal(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), false);
+		await reflection.waitForBuilds();
+		assert.equal(notified[1]?.chatKey, key);
+		assert.match(notified[1]?.text ?? "", /已创建 skill「weather-report」/);
 		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), "宿主应构建 SKILL.md");
 		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "script.sh")), "带 bash 围栏的草稿应落 script.sh");
 		assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-skill-ok", "脚本哈希绑定可读回");
@@ -460,7 +493,7 @@ test("e2e: skill 反思闭环——提案推送 → /skill adopt 创建 → 新�
 		try {
 			assert.ok((fresh.session as AgentSession).systemPrompt.includes("weather-report"), "新会话应加载新 skill");
 		} finally { fresh.detach?.(); await fresh.session.dispose(); fresh.shutdown?.(); }
-	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+	} finally { await router.disposeAll(); }
 });
 
 test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→ 哈希绑定 → 管理员会话直接执行", async (t) => {
@@ -486,7 +519,8 @@ test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→
 		notify: async () => {},
 	});
 	await reflection.reflect(key, { appendSystemPrompt: ["用户每周问磁盘使用"] });
-	assert.match(await reflection.adopt(key), /固定脚本/);
+	assert.match(reflection.adopt(key), /将在后台构建/);
+	await reflection.waitForBuilds();
 	assert.equal(readAdoptedScript(config, "disk-report"), "echo adopted-skill-ok");
 
 	// 2) 审批模式管理员会话：run_adopted_skill 直接执行（无审批卡环节）
