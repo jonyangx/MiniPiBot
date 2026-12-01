@@ -15,9 +15,16 @@ export interface ChatMeta {
 	/** 轮次进度提示回调（思考中 / 检索中…）；由通道注入，router 只负责转发。 */
 	onProgress?: ProgressSink;
 }
+/** /code pi 宿主直委派的进度/流式回调（透传 runTurn）。 */
+export interface CodingPiHooks {
+	onDelta?: (delta: string) => void;
+	onProgress?: ProgressSink;
+}
 export interface CodingAccess {
 	workspace: CodingWorkspace;
 	executeExternal: (engine: ExternalCodingEngine, task: string) => Promise<string>;
+	/** BRD-003 R2 方案 A：/code pi 不经主会话 LLM，宿主直接委派 pi_code_agent 子会话。 */
+	runPi?: (task: string, hooks?: CodingPiHooks) => Promise<string>;
 }
 export interface WebAccess {
 	read: (url: string) => Promise<string>;
@@ -330,7 +337,6 @@ export class ChatRouter {
 				coding: resource.coding,
 				web: resource.web,
 				docs: resource.docs,
-				promptPi: (task) => this.prompt(resource, task, callbacks),
 				isGroup: slot.meta.isGroup,
 				trust: resource.trust,
 				runtime: this.opts.modelRuntime,

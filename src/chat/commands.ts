@@ -33,7 +33,6 @@ export interface CommandContext {
 	coding?: CodingAccess;
 	web?: WebAccess;
 	docs?: DocsAccess;
-	promptPi?: (task: string) => Promise<string>;
 	/** 会话形态：群聊共享会话，/model 切换影响全群——命令须自行门禁。 */
 	isGroup: boolean;
 	/** 共享模型目录（进程级 ModelRuntime；命令不另建 SDK runtime）。 */
@@ -200,7 +199,8 @@ const codeCommand: BotCommand = {
 		if (!task) return "请在引擎名称后写明编码任务。";
 		try {
 			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task);
-			return ctx.promptPi ? await ctx.promptPi(task) : "Pi 编码会话未启用。";
+			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
+			return ctx.coding.runPi ? await ctx.coding.runPi(task) : "Pi 编码会话未启用。";
 		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
 	},
 };

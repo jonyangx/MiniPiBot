@@ -171,7 +171,21 @@ export async function createBotSession(opts: {
 	extraPrompt?: string;
 }): Promise<AgentSession> {
 	const { config } = opts;
-	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager } = await loadSdk(config.stateDir);
+	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager, loadSkillsFromDir, formatSkillsForPrompt } = await loadSdk(config.stateDir);
+	// BRD-003 R2 方案 A：privileged 主会话不再持有 read/bash（编码收敛为 pi_code_agent 委派），
+	// 而 SDK 仅在有 read/bash 工具时渲染 skill 段——宿主按同款格式自行渲染，保住技能感知
+	// （fetch-url 等）；编码子会话（有 read/bash）仍走 SDK 原生渲染，不重复注入。
+	let hostSkills: string | undefined;
+	if (opts.webAccess && !(opts.customTools ?? []).some((t) => t.name === "read" || t.name === "bash")) {
+		try {
+			const { skills } = loadSkillsFromDir({ dir: path.join(config.stateDir, "skills"), source: "minipibot:host" });
+			if (skills.length) {
+				hostSkills = `${formatSkillsForPrompt(skills, "indirect")}\n本会话没有文件工具：技能正文可经 pi_code_agent 编码委派读取（其子会话持有 read/bash），或使用对应的宿主命令。`;
+			}
+		} catch (error) {
+			log.warn("[session] 宿主渲染技能段失败（忽略）:", error);
+		}
+	}
 	const settings = SettingsManager.inMemory({
 		cacheWarming: "off",
 		compaction: { enabled: true },
@@ -198,7 +212,7 @@ export async function createBotSession(opts: {
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
 		}),
-		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(opts.hint ? [opts.hint] : []), ...(opts.extraPrompt ? [opts.extraPrompt] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
+		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(hostSkills ? [hostSkills] : []), ...(opts.hint ? [opts.hint] : []), ...(opts.extraPrompt ? [opts.extraPrompt] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
 	});
 	await loader.reload();
 

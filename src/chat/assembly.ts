@@ -14,7 +14,8 @@ import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
-import { createPiCodingTools, type CodingBashGate } from "../../tools/pi-coding.ts";
+import { type CodingBashGate } from "../../tools/pi-coding.ts";
+import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
 import { runExternalCoding } from "../../tools/external-coding.ts";
@@ -146,7 +147,7 @@ function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: 
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -201,16 +202,23 @@ export async function createChatResource(
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
+		// 编码 bash 门禁（去沙箱后的统一信任模型）：privileged 会话接 auto-reviewer + 审批；
+		// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
+		// 供 pi_code_agent 子会话与 /code pi 直委派（resource.coding.runPi）共用。
+		const codingBashGate: CodingBashGate | undefined = privileged ? {
+			review: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
+			requestApproval: approvalGate && config.approvalMode === "admin"
+				? (command: string, why?: string) => approvalGate.request(gateMeta, command, { why })
+				: undefined,
+		} : undefined;
 		if (workspace) {
-			// 编码 bash 门禁（去沙箱后的统一信任模型）：privileged 会话接 auto-reviewer + 审批；
-			// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
-			const codingBashGate: CodingBashGate | undefined = privileged ? {
-				review: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
-				requestApproval: approvalGate && config.approvalMode === "admin"
-					? (command: string, why?: string) => approvalGate.request(gateMeta, command, { why })
-					: undefined,
-			} : undefined;
-			tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs, codingBashGate));
+			// BRD-003 R2 方案A（2026-12）：主会话不再直接持有编码工具，收敛为 pi_code_agent
+			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。
+			tools.push(createPiCodeAgentTool((task, signal) => runPiCodingAgent(
+				{ config, runtime, workspace, bashGate: codingBashGate },
+				task,
+				{ signal, createSession: opts.codingSessionFactory },
+			)));
 		}
 		const session = await createBotSession({
 			config,
@@ -223,7 +231,9 @@ export async function createChatResource(
 			// 无 read/bash 工具的会话：已采纳 skills 正文由宿主注入（SDK 只在有 read/bash 时才列 skills）；
 			// admin/operator 有 pi coding 工具，走 SDK 原生 skills 机制，不重复注入。
 			// 自我进化注入（全会话）：SOUL 人格 + 当前时间 + 纠错规则 + 能力自述（实际注入工具×技能，认知与能力一致）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), !privileged ? adoptedSkillsPrompt(config) : ""].filter(Boolean).join("\n\n") || undefined,
+			// 编码路由（BRD-003 R1/R3，宿主单点）：有 workspace = 路由规则（编码任务 → pi_code_agent）；
+			// 无 workspace（群聊/普通单聊）= 边界应答（不贴脚本、给思路、引导配对）。
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged ? adoptedSkillsPrompt(config) : ""].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
 			memory,
 		});
@@ -253,6 +263,12 @@ export async function createChatResource(
 				coding: workspace && {
 					workspace,
 					executeExternal: (engine, task) => workspace.run((root) => runExternalCoding(config, root, engine, task)),
+					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
+					runPi: (task, hooks) => runPiCodingAgent(
+						{ config, runtime, workspace, bashGate: codingBashGate },
+						task,
+						{ onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory },
+					),
 				},
 				detach,
 				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时

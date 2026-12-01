@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,7 +14,8 @@ import { buildChatToolset, createChatResource, trustFor } from "../src/chat/asse
 import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
-import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
+import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
+import type { CodingSessionFactory } from "../src/chat/coding-agent.ts";
 import { createBashTool } from "../tools/bash.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
@@ -25,6 +26,33 @@ import { CorrectionLearning, correctionsPrompt } from "../src/chat/correction-le
 import { listEvolution } from "../src/chat/evolution.ts";
 import { ensureSoul } from "../src/chat/soul.ts";
 import { fakeConfig } from "./helpers.ts";
+
+/**
+ * R2 子会话注入（fake TurnSession）：prompt 内用真实编码工具（customTools，工厂侧由
+ * createSession 注入）执行断言脚本，不触 LLM；结束后发一条合成 message_end 供 runTurn
+ * 取回 assistant 文本。
+ */
+/** SDK ToolDefinition.execute 为 5 参（signal/onUpdate/ctx），测试直调按惯例收窄为 2 参。 */
+type StubTool = { name: string; execute: (id: string, params: unknown) => Promise<unknown> };
+function stubTools(customTools: ToolDefinition[]): StubTool[] {
+	return customTools.map((t) => ({ name: t.name, execute: t.execute.bind(t) as unknown as StubTool["execute"] }));
+}
+function codingSessionStub(customTools: StubTool[], script: (tool: (name: string) => StubTool) => Promise<void>, reply: string): TurnSession {
+	const map = new Map(customTools.map((t) => [t.name, t]));
+	const tool = (name: string) => map.get(name)!;
+	let handler: ((event: unknown) => void) | undefined;
+	return {
+		subscribe: (fn: (event: unknown) => void) => { handler = fn; return () => { handler = undefined; }; },
+		prompt: async () => {
+			await script(tool);
+			handler?.({ type: "message_end", message: { role: "assistant", content: reply } });
+		},
+		abort: async () => {},
+		waitForIdle: async () => {},
+		dispose: async () => {},
+		messages: () => [],
+	} as unknown as TurnSession;
+}
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -142,13 +170,29 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 	const meta = { isGroup: false, fromUserid: "operator" };
 	const key = "local:u:coding";
 	const toolset = buildChatToolset(config);
-	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset });
+	// R2：/code pi = runPi 宿主直委派（真装配闭包）。子会话经注入工厂承载（不触 LLM），
+	// 工具集仍是真装配产物：write→edit→read 全链路 + 工作区边界拒绝（符号链接/硬链接/越界）。
+	const script = async (tool: (name: string) => StubTool) => {
+		await tool("write").execute("test", { path: "index.txt", content: "hello Pi" });
+		await tool("edit").execute("test", { path: "index.txt", edits: [{ oldText: "hello Pi", newText: "hello MiniPiBot" }] });
+		const value = await tool("read").execute("test", { path: "index.txt" });
+		assert.match(JSON.stringify(value), /hello MiniPiBot/);
+		for (const file of ["linked.txt", "hardlinked.txt", "../state/private.txt", privateFile]) {
+			await assert.rejects(tool("read").execute("test", { path: file }), /工作区/);
+		}
+	};
+	const factory: CodingSessionFactory = async (opts) => codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset, codingSessionFactory: factory });
 	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
 	try {
 		const session = resource.session as AgentSession;
 		const tools = session.getActiveToolNames();
-		for (const name of ["read", "write", "edit", "grep", "find", "ls", "bash"]) assert.ok(tools.includes(name), name);
+		// BRD-003 R2 方案 A：主会话唯一编码工具 = pi_code_agent 委派；7 件 workspace 工具进子会话。
+		assert.ok(tools.includes("pi_code_agent"), "pi_code_agent 注入");
+		for (const name of ["read", "write", "edit", "grep", "find", "ls", "bash"]) assert.ok(!tools.includes(name), `主会话不直接持有 ${name}`);
 		assert.ok(!tools.includes("claude_code"));
+		assert.ok(typeof resource.coding?.runPi === "function", "/code pi 宿主直委派入口");
+		assert.match(session.systemPrompt, /pi_code_agent/, "R1 路由规则注入系统提示");
 		assert.match(await router.handle(key, "/work", meta), /scratch/);
 		assert.match(await router.handle(key, "/work project", meta), /project/);
 		writeFileSync(path.join(project, "报告.txt"), "文档正文");
@@ -158,22 +202,11 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.match(await router.handle(key, "/doc packed.zip --member 报告.txt", meta), /文档正文/);
 		assert.match(await router.handle(key, "/code --engine unknown do work", meta), /可用引擎/);
 
-		const invoke = async (name: string, params: unknown) => {
-			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
-			return tool.execute("test", params);
-		};
-		const prompt = t.mock.method(session, "prompt", async (text: string) => {
-			assert.equal(text, "Compare Claude and Agy, then write a local file");
-			await invoke("write", { path: "index.txt", content: "hello Pi" });
-			await invoke("edit", { path: "index.txt", edits: [{ oldText: "hello Pi", newText: "hello MiniPiBot" }] });
-			const value = await invoke("read", { path: "index.txt" });
-			assert.match(JSON.stringify(value.content), /hello MiniPiBot/);
-			for (const file of ["linked.txt", "hardlinked.txt", "../state/private.txt", privateFile]) {
-				await assert.rejects(invoke("read", { path: file }), /工作区/);
-			}
-		});
-		await router.handle(key, "/code Compare Claude and Agy, then write a local file", meta);
-		assert.equal(prompt.mock.callCount(), 1);
+		// /code（pi 引擎）→ runPi 直委派：编码过程不进主会话 transcript。
+		const reply = await router.handle(key, "/code Compare Claude and Agy, then write a local file", meta);
+		assert.match(reply, /工作区/, "R4：结果宿主标注工作区路径");
+		assert.match(reply, /index\.txt ready/);
+		assert.equal((resource.session as AgentSession).messages.length, 0, "R2：编码过程不进主会话 transcript");
 		assert.equal(readFileSync(path.join(project, "index.txt"), "utf8"), "hello MiniPiBot");
 		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
 		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
@@ -182,7 +215,6 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 			assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
 			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "agy result");
-			assert.equal(prompt.mock.callCount(), 1);
 		}
 	} finally { await router.disposeAll(); }
 });
@@ -581,26 +613,38 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		isAllowed: (m) => trustFor(m, config) === "admin",
 		execute: async (command) => `ran:${command}`,
 	});
-	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, approvalGate: gate });
-	try {
-		const session = resource.session as AgentSession;
-		const names = session.getActiveToolNames();
-		assert.ok(names.includes("bash"), "编码 bash 应注入（去沙箱后全平台）");
-		const invoke = async (name: string, params: unknown) => {
-			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
-			return tool.execute("test", params);
-		};
+	// 子会话工厂注入（不触 LLM）：脚本在真装配编码 bash（门禁链）上驱动三类判决。
+	const script = async (tool: (name: string) => StubTool) => {
 		// 1) 敏感命令：文本扫描拒绝（输出含 DENIED，不执行）
-		const sensitive = await invoke("bash", { command: "cat .env" });
+		const sensitive = await tool("bash").execute("test", { command: "cat .env" });
 		assert.match(JSON.stringify(sensitive), /DENIED/, "敏感命令拒绝文本进 bash 工具结果");
 		// 2) 硬拒命令：文本扫描拒绝
-		const hard = await invoke("bash", { command: "mkfs.ext4 /dev/sda" });
+		const hard = await tool("bash").execute("test", { command: "mkfs.ext4 /dev/sda" });
 		assert.match(JSON.stringify(hard), /FORBIDDEN/);
 		// 3) 普通命令（无 reviewer）：审批卡文本（本轮不执行）
-		const card = await invoke("bash", { command: "echo coding-e2e-gated" });
+		const card = await tool("bash").execute("test", { command: "echo coding-e2e-gated" });
 		assert.match(JSON.stringify(card), /想执行以下命令，需要你的确认/);
 		assert.match(JSON.stringify(card), /标记原因：/);
 		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
+	};
+	const factory: CodingSessionFactory = async (opts) => {
+		assert.ok(opts.customTools?.some((t) => t.name === "bash"), "子会话编码 bash（门禁链）应注入");
+		return codingSessionStub(stubTools(opts.customTools ?? []), script, "done");
+	};
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, approvalGate: gate, codingSessionFactory: factory });
+	try {
+		const session = resource.session as AgentSession;
+		const names = session.getActiveToolNames();
+		// R2 方案 A：主会话只有 pi_code_agent；编码 bash（门禁链）在委派子会话工具集。
+		assert.ok(names.includes("pi_code_agent"), "pi_code_agent 注入");
+		assert.ok(!names.includes("bash"), "主会话不再直接持有编码 bash");
+		// pi_code_agent 工具 = 真装配闭包（assembly 注入门禁链）：委派 → 子会话脚本断言。
+		const invoke = async (name: string, params: unknown) => {
+			const tool = session.agent.state.tools.find((tool: { name: string }) => tool.name === name)!;
+			return tool.execute("test", params);
+		};
+		const delegated = await invoke("pi_code_agent", { task: "gated coding task" });
+		assert.match(JSON.stringify(delegated), /工作区/, "委派结果宿主标注工作区路径");
 		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(reply ?? "", /ran:echo coding-e2e-gated/);
