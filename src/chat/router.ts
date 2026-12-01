@@ -60,6 +60,13 @@ interface BufferedMessage {
 	callbacks: TurnCallbacks;
 	resolve: (answer: string) => void;
 }
+/** 宿主通知（审批结局等）：下一轮 LLM 输入前注入的上限。 */
+const MAX_NOTES_PER_KEY = 4;
+/** 单条通知长度上限（截断防滥用）。 */
+const MAX_NOTE_CHARS = 1500;
+/** 全局通知键数上限（不再发言的 chatKey 不永久占用）。 */
+const MAX_NOTE_KEYS = 512;
+
 interface Slot {
 	ready: Promise<ChatResource>;
 	queue: Promise<void>;
@@ -98,6 +105,11 @@ export interface RouterOptions {
 	sessionMaxBytes?: number;
 	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
 	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error") => void;
+	/**
+	 * pending 感知（R3，BRD-001）：每轮 LLM 输入前调用，返回当前待批事项说明（无则 undefined）。
+	 * 注入文本随输入进入模型上下文，使模型在有 pending 时不再盲提交新请求。
+	 */
+	pendingNotice?: (key: string) => string | undefined;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
 	maxActiveSessions: number;
@@ -121,6 +133,8 @@ export class ChatRouter {
 	private readonly selectedThinking = new Map<string, ThinkingLevelValue>();
 	private readonly slots = new Map<string, Slot>();
 	private readonly retiring = new Map<string, Promise<void>>();
+	/** 宿主通知队列（R1，BRD-001：审批结局等）：下一轮普通 LLM 输入前注入并清空；命令轮不消耗。 */
+	private readonly notes = new Map<string, string[]>();
 	private readonly opts: RouterOptions;
 	private readonly commands: readonly BotCommand[];
 	private closed = false;
@@ -138,6 +152,37 @@ export class ChatRouter {
 	/** 该 key 是否有 turn 在途（含缓冲合并轮）。供调用方在提交前展示排队反馈。 */
 	isBusy(key: string): boolean {
 		return this.slots.get(key)?.running ?? false;
+	}
+
+	/**
+	 * 宿主通知（R1，BRD-001：审批结局等）：入队后随下一轮普通 LLM 消息注入模型上下文
+	 * （命令轮不消耗，留待下一普通轮）。每 key 最多保留 4 条、单条截断 1500 字符，
+	 * 超限丢弃最旧；会话淘汰不影响（通知比会话生命周期更短，跨 TTL 仍送达下一轮）。
+	 */
+	note(key: string, text: string): void {
+		if (!text) return;
+		let queue = this.notes.get(key);
+		if (queue) {
+			this.notes.delete(key); // 刷新插入序（LRU 式驱逐最旧 key）
+		} else {
+			queue = [];
+		}
+		this.notes.set(key, queue);
+		queue.push(text.slice(0, MAX_NOTE_CHARS));
+		while (queue.length > MAX_NOTES_PER_KEY) queue.shift();
+		while (this.notes.size > MAX_NOTE_KEYS) this.notes.delete(this.notes.keys().next().value!);
+	}
+
+	/** /clear 联动：会话上下文已清空，未送达的通知一并丢弃。 */
+	clearNotes(): void {
+		this.notes.clear();
+	}
+
+	/** 取走该 key 的待注入通知（一次消耗）。 */
+	private drainNotes(key: string): string[] {
+		const queue = this.notes.get(key);
+		this.notes.delete(key);
+		return queue ?? [];
 	}
 
 	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string> {
@@ -362,10 +407,22 @@ export class ChatRouter {
 		const abort = new AbortController();
 		slot.abort = abort;
 		try {
-			return await this.prompt(resource, input, callbacks, abort);
+			return await this.prompt(resource, this.withNotices(key, input), callbacks, abort);
 		} finally {
 			if (slot.abort === abort) slot.abort = undefined;
 		}
+	}
+
+	/**
+	 * 通知与 pending 感知注入（R1/R3）：普通 LLM 轮输入前拼入宿主系统通知段；
+	 * 命令轮不注入（宿主直答不经模型，注入无意义，通知留待下一普通轮）。
+	 */
+	private withNotices(key: string, input: string): string {
+		const notices = this.drainNotes(key);
+		const pending = this.opts.pendingNotice?.(key);
+		if (!notices.length && !pending) return input;
+		const lines = [...notices, ...(pending ? [pending] : [])].join("\n");
+		return `【系统通知 · 宿主注入，非用户发言】\n${lines}\n（请将以上通知纳入你的上下文认知；不要复述本段，不要重复提交已完结的请求。）\n\n【用户消息】\n${input}`;
 	}
 
 	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController): Promise<string> {

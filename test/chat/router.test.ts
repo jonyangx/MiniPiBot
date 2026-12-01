@@ -460,3 +460,95 @@ test("refreshExternalMemory：poll 报变更且空闲即 retire；在途不动�
 		assert.ok(router.retireAllIdle() >= 1, "全局变更回收全部空闲");
 	} finally { await router.disposeAll(); }
 });
+
+test("note()：宿主通知注入下一轮普通 LLM 输入（一次消耗；命令轮不消耗）", async (t) => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		commands: [...defaultCommands(), { matches: (text) => text === "/barrier", barrier: true, execute: async () => "direct" }],
+		create: async () => ({ session }) });
+	try {
+		router.note("a", "审批已执行：uptime");
+		router.note("a", "第二条通知");
+		const first = router.handle("a", "现在怎么样了？", meta);
+		await flush();
+		session.finish();
+		await first;
+		assert.match(session.calls[0]!, /【系统通知 · 宿主注入，非用户发言】/);
+		assert.match(session.calls[0]!, /审批已执行：uptime/);
+		assert.match(session.calls[0]!, /第二条通知/);
+		assert.match(session.calls[0]!, /【用户消息】\s*现在怎么样了？/);
+		// 一次消耗：下一条消息不再携带
+		const second = router.handle("a", "继续", meta);
+		await flush();
+		session.finish();
+		await second;
+		assert.doesNotMatch(session.calls[1]!, /系统通知/);
+		assert.equal(session.calls[1]!, "继续");
+		// 命令轮不消耗：通知保留到下一普通轮
+		router.note("a", "命令轮前的通知");
+		const cmd = router.handle("a", "/barrier", meta);
+		await flush();
+		assert.equal(await cmd, "direct");
+		const after = router.handle("a", "普通消息", meta);
+		await flush();
+		session.finish();
+		await after;
+		assert.match(session.calls[2]!, /命令轮前的通知/, "命令直答轮不消耗通知");
+	} finally { await router.disposeAll(); }
+});
+
+test("note() 边界：超 4 条丢最旧、单条截断、clearNotes 清空、他 key 不串", async (t) => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		router.note("a", "n1");
+		router.note("a", "n2");
+		router.note("a", "n3");
+		router.note("a", "n4");
+		router.note("a", "n5");
+		router.note("a", "长".repeat(1600));
+		router.note("b", "他 key 不串");
+		router.clearNotes();
+		router.note("a", "清空后新通知");
+		const turn = router.handle("a", "hi", meta);
+		await flush();
+		session.finish();
+		await turn;
+		assert.equal(session.calls.length, 1);
+		const injected = session.calls[0]!;
+		assert.match(injected, /清空后新通知/);
+		assert.doesNotMatch(injected, /n1|n2|n3/);
+		assert.doesNotMatch(injected, /他 key 不串/);
+		assert.ok(injected.length < 1800, "单条通知截断到 1500 字符内");
+	} finally { await router.disposeAll(); }
+});
+
+test("pendingNotice：每轮 LLM 输入前注入当前待批感知；未提供时不注入", async (t) => {
+	const session = new FakeSession();
+	let pending: string | undefined = "当前有一条待批审批：cat x";
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		pendingNotice: (key) => (key === "a" ? pending : undefined),
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "帮我看看", meta);
+		await flush();
+		session.finish();
+		await first;
+		assert.match(session.calls[0]!, /待批审批/);
+		assert.match(session.calls[0]!, /帮我看看/);
+		// pending 消除后不再注入
+		pending = undefined;
+		const second = router.handle("a", "再看看", meta);
+		await flush();
+		session.finish();
+		await second;
+		assert.equal(session.calls[1]!, "再看看");
+		// 其他 key 不注入
+		const other = router.handle("b", "别的会话", meta);
+		await flush();
+		session.finish();
+		await other;
+		assert.match(session.calls[2]!, /^别的会话$/);
+	} finally { await router.disposeAll(); }
+});

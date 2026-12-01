@@ -80,6 +80,127 @@ export function containsParentDir(command: string): boolean {
 	return command.trim().split(/\s+/).some((tok) => tok.split("/").includes(".."));
 }
 
+/**
+ * R5 内置只读放行清单（BRD-001）：宿主维护的无副作用诊断/读取命令，在白名单与
+ * auto-reviewer 之前直接放行——管理员聊天会话没有只读文件工具，ls/cat/grep 走 bash
+ * 是唯一途径，不应每次都付一次 reviewer LLM 调用或审批卡。
+ *
+ * 分层：
+ * - 简单只读：任意参数都无副作用（敏感/硬拒/元字符/父目录穿越已在更早层拦截）；
+ * - 子命令白名单：`git status`/`systemctl status` 只读，`git push`/`systemctl restart` 不在名单；
+ * - token 守卫：journalctl/dmesg 默认只读，但 --rotate/--vacuum/-c 等变异 token 命中即不算只读。
+ * 刻意不收录：find（-delete）、sort（-o 写文件）、date（-s 改时钟）、env/nohup/xargs（可拉起任意进程）、
+ * ip/ifconfig（可改网络）、ping（网络出口）——凡有任一参数形态可产生副作用的命令一律不进清单。
+ */
+const READ_ONLY_SIMPLE = new Set([
+	"ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "free", "ps", "uptime",
+	"who", "w", "whoami", "id", "groups", "uname", "arch", "nproc", "lscpu", "lsblk",
+	"pidof", "pgrep", "vmstat", "iostat", "lsof", "ss", "netstat",
+	"printenv", "which", "whereis", "locale",
+	"echo", "printf", "seq", "sleep", "true", "false",
+	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
+	"md5sum", "sha1sum", "sha256sum", "cksum", "basename", "dirname", "readlink", "realpath",
+	"cut", "tr", "uniq", "comm", "column", "tac", "rev", "join", "paste",
+]);
+
+/** 子命令级只读：仅当第一个参数（子命令）在名单内才视为只读。 */
+const READ_ONLY_SUBCOMMANDS = new Map<string, Set<string>>([
+	["git", new Set(["status", "log", "diff", "show"])],
+	["systemctl", new Set(["status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files", "list-timers", "list-dependencies", "show", "cat"])],
+]);
+
+/** token 守卫：返回 true 表示本次调用的参数全部只读。 */
+const READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
+	// journalctl 清理/信号类变异：--rotate/--flush/--vacuum-*/--relinquish-var/--sync/--signal
+	["journalctl", (tokens) => !tokens.some((tok) =>
+		["--rotate", "--flush", "--sync", "--signal", "--relinquish-var"].includes(tok) || tok.startsWith("--vacuum"))],
+	// dmesg 清内核环缓冲/改控制台日志级：-c/--read-clear/--console-level
+	["dmesg", (tokens) => !tokens.some((tok) => tok === "-c" || tok === "--read-clear" || tok.startsWith("--console-level"))],
+]);
+
+/** 内置只读判定：head 取 basename（/bin/ls ≡ ls）；大小写不敏感。 */
+export function matchesReadOnly(command: string): boolean {
+	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+	const head = (argv[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
+	if (!head) return false;
+	if (READ_ONLY_SIMPLE.has(head)) return true;
+	const guard = READ_ONLY_TOKEN_GUARDS.get(head);
+	if (guard) return guard(argv.slice(1));
+	const subs = READ_ONLY_SUBCOMMANDS.get(head);
+	return subs !== undefined && subs.has((argv[1] ?? "").toLowerCase());
+}
+
+/** 位置参数路径形态归一：./ 前缀与尾部 / 不改变语义（/tmp/ ≡ /tmp ≡ ./tmp）。 */
+function normalizeArgToken(tok: string): string {
+	let t = tok;
+	while (t.startsWith("./")) t = t.slice(2);
+	if (t.length > 1) t = t.replace(/\/+$/, "");
+	return t;
+}
+
+export interface CommandParts {
+	exec: string;
+	flags: string[];
+	positional: string[];
+}
+
+/**
+ * R4 作用域匹配的规范化（BRD-001）：可执行文件取 basename、flag 集排序、位置参数保序
+ * + 路径形态归一。仅用于「用户已明示放行」的命令匹配（/approve session|always），
+ * 不参与放行判定本身——分类器（元字符/硬拒/敏感/穿越）永远先于作用域匹配运行。
+ */
+export function canonicalCommandParts(command: string): CommandParts {
+	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+	const exec = (argv.shift() ?? "").split("/").pop()?.toLowerCase() ?? "";
+	const flags: string[] = [];
+	const positional: string[] = [];
+	for (const tok of argv) (tok.length > 1 && tok.startsWith("-") ? flags : positional).push(normalizeArgToken(tok));
+	flags.sort();
+	return { exec, flags, positional };
+}
+
+/** 纯信息类 flag（输出措辞/帮助/版本），不改变命令语义：追加它们不算新命令。 */
+function isHarmlessFlag(flag: string): boolean {
+	if (flag.startsWith("--")) {
+		const long = flag.toLowerCase();
+		return long === "--help" || long === "--version" || long === "--verbose" || long === "--quiet";
+	}
+	// 已分解的短 flag（单字母）
+	return flag.length === 2 && "hvqV".includes(flag[1]!);
+}
+
+/**
+ * flag 集合展开比较：组合短 flag 分解为单字母（-la → {l,a}），长 flag 保留整体。
+ * 使 `ls -la` ≡ `ls -l -a` ≡ `ls -al`，且 `-la` → `-lav` 的增量可逐字母判定是否纯信息类。
+ */
+function expandFlags(flags: string[]): Set<string> {
+	const out = new Set<string>();
+	for (const flag of flags) {
+		if (flag.startsWith("--") || flag.length <= 2) out.add(flag);
+		else for (const ch of flag.slice(1)) out.add(`-${ch}`);
+	}
+	return out;
+}
+
+/**
+ * 作用域匹配（R4）：同可执行文件 + 同位置参数（保序归一）即同一命令；flag 集相同，
+ * 或候选仅多出纯信息类 flag（-v/-h/--help/--version/-q 等）也算同一命令。
+ * 刻意 fail-closed：任何位置参数变化（换文件 mv a b → mv a b c）或语义性 flag
+ * （find -delete、-f、-y）都不匹配——作用域放行绝不因文本方差扩大执行面。
+ */
+export function commandScopeMatches(approved: string, candidate: string): boolean {
+	const a = canonicalCommandParts(approved);
+	const b = canonicalCommandParts(candidate);
+	if (a.exec !== b.exec) return false;
+	if (a.positional.join(" ") !== b.positional.join(" ")) return false;
+	const fa = expandFlags(a.flags);
+	const fb = expandFlags(b.flags);
+	if (fa.size === fb.size && [...fa].every((f) => fb.has(f))) return true;
+	if (fb.size <= fa.size) return false;
+	return [...fa].every((f) => fb.has(f))
+		&& [...fb].filter((f) => !fa.has(f)).every(isHarmlessFlag);
+}
+
 /** 超长命令直接拒绝：多通配白名单 + 无上限输入存在多项式回溯（ReDoS），也压滥用面。 */
 export const MAX_COMMAND_CHARS = 4096;
 
@@ -101,6 +222,9 @@ export function classifyCommand(
 	if (matchesSensitive(cmd, opts.sensitivePatterns ?? [])) return "reject-sensitive";
 	if (containsParentDir(cmd)) return "reject";
 	if (matchesAllowlist(command, opts.allowlist)) return "run";
+	// R5 内置只读放行（BRD-001）：ls/cat/grep 等无副作用诊断命令免审免卡，
+	// 在白名单与 reviewer/审批之前直接放行；敏感/硬拒/穿越已在上方先行拦截。
+	if (matchesReadOnly(cmd)) return "run";
 	// 审批模式：白名单外命令不直接拒绝，转交审批层（敏感/硬拒/元字符已在上方先行拦截，不可批）。
 	return opts.needsApproval ? "needs-approval" : "reject";
 }
@@ -147,8 +271,8 @@ export function createBashTool(opts: {
 	return {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
-		description: `Run a shell command on this machine. Only commands matching the operator allowlist (${opts.allowlist.join(", ")}) are accepted; anything else is rejected without running. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
-		promptGuidelines: ["本工具仅用于系统状态与诊断命令（uptime/df/free 等）；读取文件内容用 read_document 等文档工具，不要用 cat/grep 走本工具——那会白耗用户一次审批或直接被拒。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。"],
+		description: `Run a shell command on this machine. Operator-allowlisted commands run directly; common read-only diagnostic commands (ls/cat/grep/ps/systemctl status/...) are always allowed without approval; anything else is rejected or requires the user's approval. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
+		promptGuidelines: ["只读诊断命令（ls/cat/grep/ps/systemctl status/git log 等）直接可用、无需审批；修改状态的命令需要用户审批——先想清楚最小必要命令再提交。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。"],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();

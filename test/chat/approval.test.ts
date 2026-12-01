@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { ApprovalGate } from "../../src/chat/approval.ts";
+import { ApprovalGate, type ApprovalOutcomeEvent } from "../../src/chat/approval.ts";
 
 const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 
@@ -13,18 +13,23 @@ function gate(t: TestContext, over: {
 	pendingTtlMs?: number;
 	execute?: (command: string) => Promise<string>;
 	stateDir?: string;
+	/** 传入则启用 R2 直推模式（request 返回简短回执，卡片经 push 送达）；不传 = 模型转述回退。 */
+	push?: (chatKey: string, text: string) => Promise<void> | void;
 } = {}) {
 	const stateDir = over.stateDir ?? mkdtempSync(path.join(tmpdir(), "mpb-approve-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 	const calls: string[] = [];
+	const outcomes: ApprovalOutcomeEvent[] = [];
 	const box = new ApprovalGate({
 		stateDir,
 		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
 		execute: over.execute ?? (async (command) => { calls.push(command); return `out:${command}`; }),
 		now: over.now,
 		pendingTtlMs: over.pendingTtlMs,
+		push: over.push,
+		onOutcome: (event) => outcomes.push(event),
 	});
-	return { stateDir, calls, box };
+	return { stateDir, calls, box, outcomes };
 }
 
 test("审批卡与一次性执行：/approve 仅批当前命令", async (t) => {
@@ -183,7 +188,7 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 	assert.deepEqual(scriptRuns, [script], "deny/超时路径都不应执行脚本");
 });
 
-test("sweep 清除过期 pending 后 /approve 给解释性文案（2026-12 修复）", async (t) => {
+test("sweep 清除过期 pending 后 /approve 给解释性文案（R6：取消 10 分钟窗口，任何时刻都带原因）", async (t) => {
 	let now = 0;
 	const { box, calls } = gate(t, { now: () => now, pendingTtlMs: 60_000 });
 	await box.request(meta, "ls -la");
@@ -191,11 +196,13 @@ test("sweep 清除过期 pending 后 /approve 给解释性文案（2026-12 修�
 	await box.sweep(); // sweeper 清掉过期 pending（serve 60s sweeper 同款路径）
 	const reply = await box.handleText(meta, "/approve");
 	assert.match(reply ?? "", /已超时自动取消/);
-	assert.match(reply ?? "", /命令未执行/);
+	assert.match(reply ?? "", /ls -la/, "落空文案带最近一次请求摘要");
 	assert.deepEqual(calls, []);
-	// 10 分钟窗口过后回落普通文案
+	// R6：10 分钟窗口取消后仍解释（不再回落裸文案）
 	now += 10 * 60_000 + 1;
-	assert.match((await box.handleText(meta, "/approve")) ?? "", /当前没有待批准/);
+	const late = await box.handleText(meta, "/approve");
+	assert.match(late ?? "", /已超时自动取消/);
+	assert.match(late ?? "", /当前没有待批准/);
 });
 
 test("覆盖语义：新请求替换旧 pending（/approve 批到的是最新命令）", async (t) => {
@@ -218,4 +225,157 @@ test("clear()：丢弃全部 pending（/clear 联动），approvals always 保�
 	// clear 后新审批恢复正常
 	await box.request(meta, "cat /var/log/next.log");
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:cat/);
+});
+
+test("R1 结局回注：approve/deny/超时/被替换四类结局都发 onOutcome", async (t) => {
+	let now = 0;
+	const { box, calls, outcomes } = gate(t, { now: () => now });
+	// executed（含回执摘要）
+	await box.request(meta, "systemctl restart nginx");
+	await box.handleText(meta, "/approve");
+	assert.deepEqual(calls, ["systemctl restart nginx"]);
+	const executed = outcomes.find((e) => e.kind === "executed");
+	assert.ok(executed, "executed 结局应回调");
+	assert.equal(executed.chatKey, meta.chatKey);
+	assert.equal(executed.pendingKind, "command");
+	assert.match(executed.command ?? "", /systemctl/);
+	assert.match(executed.result ?? "", /out:systemctl/, "回执摘要随事件携带");
+	// denied
+	await box.request(meta, "rm /tmp/a");
+	await box.handleText(meta, "/deny");
+	assert.ok(outcomes.some((e) => e.kind === "denied" && e.command === "rm /tmp/a"), "denied 结局应回调");
+	assert.deepEqual(calls, ["systemctl restart nginx"], "denied 不执行");
+	// expired（sweep 路径）
+	await box.request(meta, "df -h");
+	now += 300_001;
+	await box.sweep();
+	assert.ok(outcomes.some((e) => e.kind === "expired" && e.command === "df -h"), "expired 结局应回调");
+	// superseded（覆盖路径）
+	await box.request(meta, "cat a.log");
+	await box.request(meta, "cat b.log");
+	const superseded = outcomes.filter((e) => e.kind === "superseded");
+	assert.equal(superseded.length, 1);
+	assert.equal(superseded[0].command, "cat a.log");
+	// 脚本结局 pendingKind=script
+	const scriptDir = mkdtempSync(path.join(tmpdir(), "mpb-script-out-"));
+	t.after(() => rmSync(scriptDir, { recursive: true, force: true }));
+	const scriptOutcomes: ApprovalOutcomeEvent[] = [];
+	const scriptBox = new ApprovalGate({
+		stateDir: scriptDir,
+		isAllowed: () => true,
+		execute: async () => "x",
+		executeScript: async () => ({ status: "ok", text: "done" }),
+		onOutcome: (e) => scriptOutcomes.push(e),
+	});
+	await scriptBox.request(meta, "echo hi\nexit 0", { kind: "script" });
+	await scriptBox.handleText(meta, "/approve");
+	assert.ok(scriptOutcomes.some((e) => e.kind === "executed" && e.pendingKind === "script"));
+});
+
+test("R2 宿主直推：卡片经 push 送达、工具结果改回执；覆盖时推送替换说明", async (t) => {
+	const pushes: { chatKey: string; text: string }[] = [];
+	const { box } = gate(t, { push: async (chatKey, text) => { pushes.push({ chatKey, text }); } });
+	const ack = await box.request(meta, "cat /var/log/app.log");
+	assert.ok(ack, "push 模式下 request 返回简短回执");
+	assert.match(ack, /审批卡已直接发送给用户/);
+	assert.match(ack, /cat \/var\/log\/app\.log/, "回执含待批内容（模型知情）");
+	assert.doesNotMatch(ack, /仅本次执行/, "回执不含完整卡体（模型不转述）");
+	assert.equal(pushes.length, 1);
+	assert.equal(pushes[0].chatKey, meta.chatKey);
+	assert.match(pushes[0].text, /想执行以下命令，需要你的确认/, "卡片直推通道");
+	assert.match(pushes[0].text, /\/approve session/);
+	// 覆盖：先推「替换」说明，再推新卡（同一条推送内）
+	await box.request(meta, "cat /var/log/second.log");
+	assert.equal(pushes.length, 2);
+	assert.match(pushes[1].text, /已替换你之前的待批请求/, "覆盖说明随新卡推送");
+	assert.match(pushes[1].text, /second\.log/, "最后一张卡 == pending 内容");
+	// push 失败不影响审批流（pending 仍建立，卡丢失降级为模型转述）
+	const failing = gate(t, { push: async () => { throw new Error("channel down"); } });
+	const ack2 = await failing.box.request(meta, "echo ok");
+	assert.match(ack2 ?? "", /审批卡已直接发送给用户/);
+	assert.match((await failing.box.handleText(meta, "/approve")) ?? "", /out:echo ok/, "push 失败不阻塞批准执行");
+});
+
+test("R3 pending 感知：describePending 返回摘要+剩余时间，无 pending 为 undefined", async (t) => {
+	let now = 0;
+	const { box } = gate(t, { now: () => now, pendingTtlMs: 60_000 });
+	assert.equal(box.describePending(meta.chatKey), undefined);
+	await box.request(meta, "cat /var/log/app.log");
+	const notice = box.describePending(meta.chatKey);
+	assert.ok(notice);
+	assert.match(notice, /待批审批/);
+	assert.match(notice, /cat \/var\/log\/app\.log/);
+	assert.match(notice, /60 秒后自动取消/);
+	now += 30_000;
+	assert.match(box.describePending(meta.chatKey) ?? "", /30 秒后自动取消/, "剩余时间随时间递减");
+	await box.handleText(meta, "/deny");
+	assert.equal(box.describePending(meta.chatKey), undefined, "处理完不再提示");
+	// 脚本 pending 标注为脚本
+	await box.request(meta, "echo hi\nexit 0", { kind: "script" });
+	assert.match(box.describePending(meta.chatKey) ?? "", /脚本 `echo hi/);
+});
+
+test("R4 规范化作用域匹配：同图变体免批，语义性变化必出卡", async (t) => {
+	const { box } = gate(t);
+	// 会话作用域：flag 换序、可执行文件路径写法、位置参数路径尾斜杠 —— 同一命令
+	assert.ok((await box.request(meta, "ls -la /tmp"))!.includes("/approve"));
+	assert.match((await box.handleText(meta, "/approve session")) ?? "", /out:ls/);
+	assert.equal(await box.request(meta, "ls /tmp -la"), null, "flag 换序同命令免批");
+	assert.equal(await box.request(meta, "/bin/ls -la /tmp"), null, "可执行文件 basename 归一");
+	assert.equal(await box.request(meta, "ls -la /tmp/"), null, "位置参数路径尾斜杠归一");
+	assert.equal(await box.request(meta, "ls -lav /tmp"), null, "纯信息类 flag 追加（-v）不重复出卡");
+	// 语义性变化：换文件、危险 flag —— 必出卡
+	assert.ok((await box.request(meta, "ls -la /etc"))!.includes("/approve"), "换目标目录必出卡");
+	assert.ok((await box.request(meta, "ls -la /tmp /etc"))!.includes("/approve"), "加位置参数必出卡");
+	// 危险 flag 变体（对抗）：追加非信息类 flag 不放行
+	assert.ok((await box.request(meta, "grep -r foo /etc/nginx"))!.includes("/approve"));
+	assert.match((await box.handleText(meta, "/approve session")) ?? "", /out:grep/);
+	assert.equal(await box.request(meta, "grep foo -r /etc/nginx"), null, "换序仍放行");
+	assert.ok((await box.request(meta, "grep -ri foo /etc/nginx"))!.includes("/approve"), "追加语义性 flag（-i）必出卡");
+	// always 作用域规范化匹配（跨实例）
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-canonical-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const first = gate(t, { stateDir });
+	assert.ok((await first.box.request(meta, "systemctl status nginx"))!.includes("/approve"));
+	assert.match((await first.box.handleText(meta, "/approve always")) ?? "", /out:systemctl/);
+	const second = gate(t, { stateDir });
+	assert.equal(await second.box.request(meta, "/usr/bin/systemctl status nginx"), null, "always 作用域同样抗文本方差");
+	assert.ok((await second.box.request(meta, "systemctl restart nginx"))!.includes("/approve"), "不同子命令必出卡");
+	// 脚本作用域仍精确匹配（不做规范化）
+	const third = gate(t);
+	const script = "echo one\necho two";
+	assert.ok((await third.box.request(meta, script, { kind: "script" }))!.includes("/approve"));
+	assert.match((await third.box.handleText(meta, "/approve session")) ?? "", /脚本已执行|echo one/);
+	assert.equal(await third.box.request(meta, script, { kind: "script" }), null);
+	assert.ok((await third.box.request(meta, `${script}\necho three`, { kind: "script" }))!.includes("/approve"), "脚本变化必出卡");
+});
+
+test("R6 落空文案永有解释：executed/denied/superseded/无历史 各有对应文案", async (t) => {
+	let now = 0;
+	const { box, calls } = gate(t, { now: () => now });
+	// 无任何历史：引导文案（不再是裸「没有待批准」）
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /bot 发出审批卡后/);
+	// executed 之后再次 /approve：解释「已批准并执行」
+	await box.request(meta, "uptime");
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:uptime/);
+	const afterExec = await box.handleText(meta, "/approve");
+	assert.match(afterExec ?? "", /已被你批准并执行完成/);
+	assert.match(afterExec ?? "", /uptime/);
+	assert.deepEqual(calls, ["uptime"], "重复 /approve 不重复执行");
+	// denied 之后 /deny 落空：解释「已取消」
+	await box.request(meta, "cat b.log");
+	assert.match((await box.handleText(meta, "/deny")) ?? "", /已取消/);
+	assert.match((await box.handleText(meta, "/deny")) ?? "", /已被你取消/);
+	// superseded：旧请求被替换后，若再落空（新请求已处理），解释替换
+	await box.request(meta, "cat c.log");
+	await box.request(meta, "cat d.log");
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:cat d\.log/);
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /已被你批准并执行完成/);
+	// 相对时间出现在文案中（history 记录的是结局时刻：先推进到超时，再推进 5 分钟）
+	now += 120_000;
+	await box.request(meta, "cat e.log");
+	now += 300_001;
+	await box.sweep();
+	now += 5 * 60_000;
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /5 分钟前/, "带相对时间");
 });

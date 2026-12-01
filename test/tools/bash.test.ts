@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { classifyCommand, createBashTool, globMatch, matchesAllowlist, matchesHardDeny, matchesSensitive } from "../../tools/bash.ts";
+import { classifyCommand, canonicalCommandParts, commandScopeMatches, createBashTool, globMatch, matchesAllowlist, matchesHardDeny, matchesReadOnly, matchesSensitive } from "../../tools/bash.ts";
 
 test("matchesAllowlist prefix and wildcard patterns", () => {
 	const patterns = ["uptime", "free -m", "systemctl status *", "df -h"];
@@ -204,7 +204,7 @@ test("needs-approval verdict 与放行钩子", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-bash-approve-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const base = { allowlist: ["echo *"], sensitivePatterns: [".env"], hardDeny: ["dd"], needsApproval: true };
-	assert.equal(classifyCommand("ls -la", base), "needs-approval");
+	assert.equal(classifyCommand("curl example.com", base), "needs-approval", "非只读白名单外命令转审批（R5 后 ls/cat 等只读命令已免审，用非只读命令验收）");
 	assert.equal(classifyCommand("cat .env", base), "reject-sensitive");
 	assert.equal(classifyCommand("dd if=x", base), "reject-harddeny");
 	assert.equal(classifyCommand("echo hi", base), "run");
@@ -214,7 +214,7 @@ test("needs-approval verdict 与放行钩子", async (t) => {
 		allowlist: ["echo *"], cwd: dir, needsApprovalVerdict: true,
 		onNeedsApproval: async () => "APPROVAL_CARD",
 	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
-	assert.match((await gated.execute("id", { command: "ls -la" })).content[0].text, /^APPROVAL_CARD$/);
+	assert.match((await gated.execute("id", { command: "curl example.com" })).content[0].text, /^APPROVAL_CARD$/, "R5 后 ls/cat 等只读命令已免审，用非只读命令验收审批卡");
 	const passthrough = createBashTool({
 		allowlist: ["ls*"], cwd: dir, needsApprovalVerdict: true, onNeedsApproval: async () => null,
 	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
@@ -271,4 +271,111 @@ test("auto-reviewer 只是降噪层：元字符/敏感/硬拒不进入审查，�
 	const hard = await tool.execute("id", { command: "mkfs.ext4" });
 	assert.match(hard.content[0].text, /FORBIDDEN/);
 	assert.equal(reviewed, 0, "三层硬拒先于审查，审查不可放行");
+});
+
+// ---- R4（BRD-001）：作用域匹配的 argv 规范化 ----
+
+test("canonicalCommandParts：exec basename、flag 排序稳定、位置参数保序、路径形态归一", () => {
+	const a = canonicalCommandParts("ls -la /tmp");
+	const b = canonicalCommandParts("/bin/ls /tmp -la");
+	assert.equal(a.exec, "ls");
+	assert.equal(b.exec, "ls");
+	assert.deepEqual(a.flags, b.flags, "同命令 flag 排序后一致");
+	assert.deepEqual(canonicalCommandParts("ls /tmp -la").flags, ["-la"], "flag 排序稳定（等价性由 expandFlags/comdScopeMatches 判定）");
+	assert.deepEqual(a.positional, ["/tmp"]);
+	assert.deepEqual(b.positional, ["/tmp"]);
+	assert.deepEqual(canonicalCommandParts("cat ./x/").positional, ["x"], "./ 前缀与尾斜杠归一");
+	assert.deepEqual(canonicalCommandParts("grep --color=auto -r foo dir").flags, ["--color=auto", "-r"], "长 flag 保整体");
+});
+
+test("commandScopeMatches：同图变体匹配，语义性变化不匹配", () => {
+	// 同意图变体（用户已放行的命令不因文本方差重复出卡）
+	assert.equal(commandScopeMatches("ls -la /tmp", "ls /tmp -la"), true, "flag 换序");
+	assert.equal(commandScopeMatches("ls -la /tmp", "/bin/ls -la /tmp"), true, "可执行文件 basename");
+	assert.equal(commandScopeMatches("ls -la /tmp", "ls -la /tmp/"), true, "尾斜杠");
+	assert.equal(commandScopeMatches("ls -la /tmp", "ls -al /tmp"), true, "组合短 flag 分解等价");
+	assert.equal(commandScopeMatches("ls /tmp", "ls -v /tmp"), true, "纯信息类 flag 追加");
+	assert.equal(commandScopeMatches("systemctl status nginx", "/usr/bin/systemctl status nginx"), true);
+	assert.equal(commandScopeMatches("grep -r foo /etc", "grep foo -r /etc"), true);
+	// 语义性变化（对抗：作用域放行绝不扩大执行面）
+	assert.equal(commandScopeMatches("ls -la /tmp", "ls -la /etc"), false, "换目标");
+	assert.equal(commandScopeMatches("ls -la /tmp", "ls -la /tmp /etc"), false, "加位置参数");
+	assert.equal(commandScopeMatches("ls /tmp", "ls -la /tmp"), false, "追加语义性 flag（-l/-a）");
+	assert.equal(commandScopeMatches("ls -la /tmp", "ls /tmp"), false, "减 flag 不匹配（fail-closed）");
+	assert.equal(commandScopeMatches("find /tmp", "find /tmp -delete"), false, "危险 flag 必不匹配");
+	assert.equal(commandScopeMatches("mv a b", "mv a b c"), false, "位置参数扩展改语义");
+	assert.equal(commandScopeMatches("cat a.log", "cat b.log"), false, "换文件");
+	assert.equal(commandScopeMatches("uptime", "uptime -p"), false, "-p 非信息类");
+	assert.equal(commandScopeMatches("ls /tmp", "ls -vq /tmp"), true, "多信息类 flag 一次性追加");
+	assert.equal(commandScopeMatches("ls /tmp", "ls -vd /tmp"), false, "信息类混入危险字母必拒");
+});
+
+// ---- R5（BRD-001）：内置只读放行清单 ----
+
+test("matchesReadOnly：简单只读/子命令白名单/token 守卫 三层", () => {
+	for (const cmd of ["ls /", "pwd", "cat /var/log/syslog", "head -n 5 x", "df -h", "free -m", "ps aux", "grep -r foo /etc", "echo hi", "wc -l f", "uname -a", "sha256sum f"]) {
+		assert.equal(matchesReadOnly(cmd), true, cmd);
+	}
+	// 子命令白名单：只读子命令放行，变更子命令不在名单
+	assert.equal(matchesReadOnly("git status"), true);
+	assert.equal(matchesReadOnly("git log --oneline"), true);
+	assert.equal(matchesReadOnly("git diff HEAD~1"), true);
+	assert.equal(matchesReadOnly("git push"), false);
+	assert.equal(matchesReadOnly("git commit -m x"), false);
+	assert.equal(matchesReadOnly("git"), false);
+	assert.equal(matchesReadOnly("systemctl status nginx"), true);
+	assert.equal(matchesReadOnly("systemctl is-active ssh"), true);
+	assert.equal(matchesReadOnly("systemctl restart nginx"), false);
+	assert.equal(matchesReadOnly("systemctl stop nginx"), false);
+	// token 守卫：journalctl/dmesg 默认只读，变异 token 命中即不算
+	assert.equal(matchesReadOnly("journalctl -u nginx"), true);
+	assert.equal(matchesReadOnly("journalctl --vacuum-size=1M"), false);
+	assert.equal(matchesReadOnly("journalctl --rotate"), false);
+	assert.equal(matchesReadOnly("dmesg"), true);
+	assert.equal(matchesReadOnly("dmesg -c"), false);
+	assert.equal(matchesReadOnly("dmesg --read-clear"), false);
+	// 刻意不收录：有任一参数形态可产生副作用的命令
+	for (const cmd of ["find /tmp -delete", "find /tmp", "date", "date -s x", "env", "env ls", "sort x -o /tmp/f", "xargs ls", "nohup ls", "ping localhost", "ip a", "ifconfig", "top", "curl http://x", "rm x", "sh", "bash"]) {
+		assert.equal(matchesReadOnly(cmd), false, cmd);
+	}
+});
+
+test("classifyCommand：只读命令免审免卡（R5），敏感/硬拒/穿越仍先行拒绝", () => {
+	// 空白名单 + 审批模式：只读命令直接 run，不出 needs-approval
+	const approval = { allowlist: [], sensitivePatterns: [".env"], hardDeny: ["shutdown"], needsApproval: true };
+	assert.equal(classifyCommand("ls /", approval), "run");
+	assert.equal(classifyCommand("cat /var/log/app.log", approval), "run");
+	assert.equal(classifyCommand("systemctl status nginx", approval), "run");
+	assert.equal(classifyCommand("cat /opt/app/.env", approval), "reject-sensitive", "敏感目标优先于只读层");
+	assert.equal(classifyCommand("cat /etc/shadow", { ...approval, sensitivePatterns: [".env", "shadow"] }), "reject-sensitive", "硬拒/敏感随配置生效");
+	assert.equal(classifyCommand("shutdown -h now", approval), "reject-harddeny", "硬拒优先于只读层");
+	assert.equal(classifyCommand("cat ../secrets", approval), "reject", "父目录穿越优先于只读层");
+	assert.equal(classifyCommand("curl evil.example.com", approval), "needs-approval", "非只读仍走审批");
+	assert.equal(classifyCommand("ls /", { allowlist: [] }), "run", "无审批模式（普通白名单 bash）同样享受只读放行");
+	assert.equal(classifyCommand("curl x", { allowlist: [] }), "reject");
+});
+
+test("bash tool：只读命令不经 reviewer/审批直接执行（R5 验收）", async () => {
+	const reviewerCalls: string[] = [];
+	const cardCalls: string[] = [];
+	const tool = createBashTool({
+		allowlist: ["echo *"],
+		cwd: process.cwd(),
+		needsApprovalVerdict: true,
+		onNeedsApproval: async (command) => { cardCalls.push(command); return "APPROVAL_CARD"; },
+		onMissReview: async (command) => { reviewerCalls.push(command); return { verdict: "ask" as const, reason: "测试转人工" }; },
+	}) as unknown as {
+		execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+	};
+	// 白名单外的只读命令（cat 读仓库既有 package.json，非临时文件——部分 Windows 机器对
+	// 新建临时文件的非 Node 读取有环境性干扰，断言只看路由不看输出内容）：
+	// 直接执行，不经 reviewer、不出审批卡。
+	const ok = await tool.execute("id", { command: "cat package.json" });
+	assert.doesNotMatch(ok.content[0].text, /REJECTED|APPROVAL_CARD|DENIED/);
+	assert.equal(reviewerCalls.length, 0, "不经 reviewer");
+	assert.equal(cardCalls.length, 0, "不出审批卡");
+	// 非只读仍走 reviewer+审批卡
+	const gated = await tool.execute("id", { command: "curl evil.example.com" });
+	assert.match(gated.content[0].text, /APPROVAL_CARD/);
+	assert.ok(reviewerCalls.includes("curl evil.example.com"));
 });

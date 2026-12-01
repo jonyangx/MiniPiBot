@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
-import { ApprovalGate } from "../src/chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
@@ -321,10 +321,12 @@ test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊
 	const meta = { isGroup: false, fromUserid: "admin" };
 	const key = "bot:u:admin";
 	const executed: string[] = [];
+	const pushed: { chatKey: string; text: string }[] = [];
 	const gate = new ApprovalGate({
 		stateDir: dir,
 		isAllowed: (m) => trustFor(m, config) === "admin",
 		execute: async (command) => { executed.push(command); return `ran:${command}`; },
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
 	});
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
 	try {
@@ -332,20 +334,27 @@ test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊
 		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
 		const execute = tool.execute as unknown as
 			(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
-		const prompt = await execute("id", { command: "ls -la" });
+		const prompt = await execute("id", { command: "node -v" });
+		// R2：卡片由宿主直推通道；工具结果改简短回执（模型知情但不转述卡体）
+		assert.match(prompt.content[0].text, /审批卡已直接发送给用户/);
 		assert.match(prompt.content[0].text, /\/approve/);
+		assert.doesNotMatch(prompt.content[0].text, /仅本次执行/, "工具结果不含完整卡体");
+		assert.equal(pushed.length, 1, "审批卡直推通道");
+		assert.equal(pushed[0].chatKey, key);
+		assert.match(pushed[0].text, /想执行以下命令，需要你的确认/);
+		assert.match(pushed[0].text, /node -v/);
 		assert.deepEqual(executed, []);
-		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /ran:ls -la/);
-		assert.deepEqual(executed, ["ls -la"]);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /ran:node -v/);
+		assert.deepEqual(executed, ["node -v"]);
 		// 一次性作用域：同命令再次执行需重新批准
-		assert.match((await execute("id", { command: "ls -la" })).content[0].text, /\/approve/);
-		assert.deepEqual(executed, ["ls -la"]);
-		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session")) ?? "", /ran:ls -la/);
-		assert.deepEqual(executed, ["ls -la", "ls -la"]);
+		assert.match((await execute("id", { command: "node -v" })).content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["node -v"]);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session")) ?? "", /ran:node -v/);
+		assert.deepEqual(executed, ["node -v", "node -v"]);
 		// 会话作用域：同命令免批，由 bash 工具直行（不经 Gate 执行器）
-		const third = await execute("id", { command: "ls -la" });
+		const third = await execute("id", { command: "node -v" });
 		assert.doesNotMatch(third.content[0].text, /\/approve/);
-		assert.deepEqual(executed, ["ls -la", "ls -la"]);
+		assert.deepEqual(executed, ["node -v", "node -v"]);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
@@ -702,4 +711,87 @@ test("e2e: 自我进化注入——SOUL+时间+纠错规则+能力自述进系�
 	assert.ok(correctionsPrompt(config, key).includes("先给结论再给细节"));
 	// 6) 进化账本有记录
 	assert.ok(listEvolution(config).length >= 2, "账本留痕（显式+自动学习）");
+});
+
+/**
+ * BRD-001 审批闭环（装配级，serve.ts 同款接线形状）：
+ * R2 卡片宿主直推（轮超时/轮内覆盖场景用户仍可见）→ R3 pending 感知注入下一轮输入
+ * → /approve 执行 → R1 结局回注会话（下一轮模型上下文含回执，不再重提/声称等待批准）。
+ */
+test("e2e: BRD-001 审批闭环——直推卡、pending 感知、结局回注会话", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-brd001-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-brd001";
+	const pushed: { chatKey: string; text: string }[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+		// serve.ts 同款接线（router 在下方声明，回调仅在运行时触发）：R1 结局 → router.note
+		onOutcome: (event) => router.note(event.chatKey, approvalOutcomeNote(event)),
+	});
+	// prompt 输入捕获会话（验证注入文本进入模型上下文 = 会被持久化到 JSONL）
+	const prompts: string[] = [];
+	const listeners = new Set<Parameters<TurnSession["subscribe"]>[0]>();
+	const capture: TurnSession = {
+		sessionManager: { getSessionId: () => "capture", getSessionFile: () => undefined } as never,
+		getContextUsage: () => undefined,
+		messages: [],
+		subscribe: ((h: Parameters<TurnSession["subscribe"]>[0]) => { listeners.add(h); return () => { listeners.delete(h); }; }) as TurnSession["subscribe"],
+		prompt: (async (text: string) => {
+			prompts.push(text);
+			for (const h of listeners) h({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `ack#${prompts.length}` }] } } as Parameters<typeof h>[0]);
+		}) as TurnSession["prompt"],
+		abort: (async () => {}) as TurnSession["abort"],
+		waitForIdle: (async () => {}) as TurnSession["waitForIdle"],
+		dispose: (async () => {}) as TurnSession["dispose"],
+	};
+	// serve.ts 同款接线：pendingNotice → gate.describePending
+	const router = new ChatRouter({
+		ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		pendingNotice: (k) => gate.describePending(k),
+		create: async () => ({ session: capture }),
+	});
+	t.after(() => router.disposeAll());
+
+	// 1) 真实会话的 bash 工具实例发起审批（卡片直推，pending 建立）
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+		const ack = await execute("id", { command: "node -v" });
+		assert.match(ack.content[0].text, /审批卡已直接发送给用户/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+	assert.equal(pushed.length, 1);
+	assert.match(pushed[0].text, /node -v/, "用户直接收到卡片（不依赖模型转述）");
+
+	// 2) R3：pending 存在时，下一条消息的模型输入带待批感知（摘要+剩余时间）
+	await router.handle(key, "今天天气如何？", meta);
+	assert.equal(prompts.length, 1);
+	assert.match(prompts[0]!, /待批审批等待用户处理/, "pending 感知注入");
+	assert.match(prompts[0]!, /node -v/);
+	assert.match(prompts[0]!, /秒后自动取消/);
+	assert.match(prompts[0]!, /今天天气如何？/);
+
+	// 3) 用户 /approve（serve 形态：门拦截、不经 router）→ 执行 + R1 结局回调 → router.note
+	const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+	assert.match(reply ?? "", /ran:node -v/);
+
+	// 4) R1：下一轮模型上下文包含结局（已批准执行+回执摘要+不重提约束）
+	await router.handle(key, "结果怎么样了？", meta);
+	assert.equal(prompts.length, 2);
+	assert.match(prompts[1]!, /审批动态|已被用户批准并已执行/, "结局摘要注入（approvalOutcomeNote）");
+	assert.match(prompts[1]!, /ran:node -v/, "回执随通知进模型上下文");
+	assert.match(prompts[1]!, /不要重复提交或重新执行该请求/, "明确不重提约束");
+	assert.doesNotMatch(prompts[1]!, /待批审批等待用户处理/, "pending 已处理，不再提示");
+	assert.match(prompts[1]!, /结果怎么样了？/);
 });

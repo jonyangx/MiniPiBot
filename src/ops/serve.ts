@@ -3,7 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { promisify } from "node:util";
 import { createAttachmentInbox } from "../channel/attachment-service.ts";
-import { ApprovalGate } from "../chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote } from "../chat/approval.ts";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
@@ -66,12 +66,24 @@ export async function serveMain(): Promise<void> {
 	}) : undefined;
 	await inbox?.restore();
 	const scriptGuards = { sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny };
+	// 审批卡直推（R2）通道回调：chatKey → 单聊 userid（群聊无审批）。
+	const pushApprovalCard = client
+		? (chatKey: string, text: string) => {
+			if (!chatKey.includes(":u:")) return;
+			void client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text)
+				.catch((err: unknown) => log.warn("[approval] push failed:", (err as Error).message));
+		}
+		: undefined;
 	// 命令审批（Hermes 式三级）：管理员单聊白名单外命令转审批卡，跨轮 /approve 执行。
+	// R2：审批卡由宿主直推通道（绕过模型转述，覆盖时附替换说明）。
+	// R1：四类结局（执行/拒绝/超时/被替换）经 onOutcome → router.note 回注模型会话。
 	const approvalGate = client && config.approvalMode === "admin"
 		? new ApprovalGate({
 			stateDir: config.stateDir,
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
 			pendingTtlMs: config.approvalTtlMs,
+			push: pushApprovalCard,
+			onOutcome: (event) => router.note(event.chatKey, approvalOutcomeNote(event)),
 			// 审批通过的 shell 脚本（run_shell_script 路径）：宿主创建临时脚本文件并以 bash 执行
 			// （工具层请求审批前已扫描，执行前 runShellScript 再查一次——纵深防御）。
 			executeScript: (script) => executeShellScript({
@@ -173,6 +185,8 @@ export async function serveMain(): Promise<void> {
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		// 失败采集（复盘输入）：超时/空回复记入样本队列。
 		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
+		// pending 感知（R3）：每轮 LLM 输入前注入当前待批事项摘要+剩余时间。
+		pendingNotice: (key) => approvalGate?.describePending(key),
 		create: (key, meta) => {
 			const trust = trustFor(meta, config);
 			lastTrust.set(key, trust);
@@ -270,6 +284,7 @@ ${instruction}`),
 				try {
 					await router.clearAll();
 					approvalGate?.clear();
+					router.clearNotes();
 					const sessionsDir = path.join(config.stateDir, "sessions");
 					try {
 						fs.rmSync(sessionsDir, { recursive: true, force: true });
