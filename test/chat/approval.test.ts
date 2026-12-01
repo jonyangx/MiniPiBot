@@ -4,7 +4,9 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { ApprovalGate, type ApprovalOutcomeEvent } from "../../src/chat/approval.ts";
+import fs from "node:fs";
+import { MountAuthority } from "../../tools/coding-sandbox.ts";
+import { ApprovalGate, approvalOutcomeNote, type ApprovalOutcomeEvent } from "../../src/chat/approval.ts";
 
 const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 
@@ -378,4 +380,68 @@ test("R6 落空文案永有解释：executed/denied/superseded/无历史 各有�
 	await box.sweep();
 	now += 5 * 60_000;
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /5 分钟前/, "带相对时间");
+});
+
+// ---- BRD-004 R3：挂载授权卡复用三级作用域（gate × MountAuthority 接线） ----
+
+test("BRD-004 R3：挂载授权——卡直推、always 进 sandbox-grants.json 而非 approvals.json、session 免卡、deny/结局回注", async (t) => {
+	const ext = mkdtempSync(path.join(tmpdir(), "mpb-mount-ext-"));
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-mount-state-"));
+	t.after(() => { rmSync(ext, { recursive: true, force: true }); rmSync(state, { recursive: true, force: true }); });
+	const authority = new MountAuthority({ stateDir: state, config: { ro: [], rw: [], mask: [] } });
+	const pushes: string[] = [];
+	const outcomes: ApprovalOutcomeEvent[] = [];
+	const box = new ApprovalGate({
+		stateDir: state,
+		isAllowed: () => true,
+		execute: async () => "x",
+		push: async (_chatKey, text) => { pushes.push(text); },
+		onOutcome: (e) => outcomes.push(e),
+		mountGranted: (host) => authority.isGranted(host),
+		executeMount: async (mount) => {
+			const rule = authority.grant(mount.command, mount.mode, { scope: mount.scope });
+			return `已授权挂载：${mount.command} → ${rule.sandbox}（${mount.mode}）`;
+		},
+	});
+	const target = path.join(ext, "collab");
+	fs.mkdirSync(target, { recursive: true });
+	// 1) 出卡 + 宿主直推（卡含目录/模式/why）
+	const ack = await box.request(meta, target, { kind: "mount", mode: "rw", why: "修改外部配置" });
+	assert.match(ack ?? "", /目录挂载授权/);
+	assert.doesNotMatch(ack ?? "", /请求为编码沙箱/, "push 模式下工具结果为回执");
+	assert.equal(pushes.length, 1);
+	assert.match(pushes[0]!, /请求为编码沙箱挂载外部目录/);
+	assert.match(pushes[0]!, /读写/);
+	assert.match(pushes[0]!, /修改外部配置/, "why 上卡（Hermes 式 Why it was flagged）");
+	assert.match(pushes[0]!, /sandbox-grants\.json/);
+	// 2) /approve always → executeMount(scope=always) → sandbox-grants.json；approvals.json 不受污染
+	const reply = await box.handleText(meta, "/approve always");
+	assert.match(reply ?? "", /已授权挂载/);
+	assert.match(fs.readFileSync(path.join(state, "sandbox-grants.json"), "utf8"), /collab/);
+	assert.ok(!fs.existsSync(path.join(state, "approvals.json")), "挂载授权不进命令 approvals.json");
+	assert.ok(authority.isGranted(target));
+	// 3) 再请求同目录 → mountGranted 短路，无卡无新推送
+	assert.equal(await box.request(meta, target, { kind: "mount", mode: "rw" }), null);
+	assert.equal(pushes.length, 1);
+	// 4) R1 结局回注：模型下轮知情（pendingKind=mount）
+	const granted = outcomes.find((e) => e.kind === "executed" && e.pendingKind === "mount");
+	assert.ok(granted, "挂载授权结局回调");
+	assert.match(granted!.result ?? "", /已授权挂载/);
+	// 5) session 作用域：/approve session 后同目录免卡
+	const target2 = path.join(ext, "collab2");
+	fs.mkdirSync(target2, { recursive: true });
+	await box.request(meta, target2, { kind: "mount", mode: "ro" });
+	assert.match((await box.handleText(meta, "/approve session")) ?? "", /已授权挂载/);
+	assert.equal(await box.request(meta, target2, { kind: "mount", mode: "ro" }), null, "session 作用域免卡");
+	// 6) /deny：不授权
+	const target3 = path.join(ext, "collab3");
+	fs.mkdirSync(target3, { recursive: true });
+	await box.request(meta, target3, { kind: "mount", mode: "ro" });
+	assert.match((await box.handleText(meta, "/deny")) ?? "", /已取消/);
+	assert.equal(authority.isGranted(target3), false, "deny 后无授权");
+	// 7) approvalOutcomeNote mount 措辞
+	assert.match(
+		approvalOutcomeNote({ chatKey: meta.chatKey, kind: "executed", pendingKind: "mount", command: target, result: "已授权" }),
+		/目录挂载授权/,
+	);
 });

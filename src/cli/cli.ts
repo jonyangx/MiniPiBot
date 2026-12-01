@@ -50,7 +50,7 @@ const USAGE = `MiniPiBot CLI
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
-  pi               私有 Pi 管理：install [npm:<包>...] / update [--extensions] / uninstall / list
+  pi               私有 Pi 管理：install [npm:<包>[@<版本>] | <本地.tgz> | <本地目录>]... / remove <包名> / update [--extensions] / uninstall / list
   setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --add-provider <name> / --add-model <provider> <modelId> / --import-models <文件> / --remove <provider>
                     注：/models、/model 只显示生效列表（models.enabled.json）∪ 默认模型
                     setup channel wecom [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]

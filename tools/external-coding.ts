@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
+import { mountsForRoot, resolveCodingSandbox } from "./coding-sandbox.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
 
 export type ExternalCodingEngine = "claude" | "agy";

@@ -33,6 +33,14 @@ export interface AppConfig {
 	turnTimeoutMs: number;
 	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
 	codingTimeoutMs: number;
+	/** 编码命令执行后端（BRD-003 R6）：local = bash -c 直跑宿主（门禁链不变）；docker = 每工作区持久容器 */
+	codingBackend: "local" | "docker";
+	/** docker 后端基础镜像（arm64，用户自备）；docker 后端必配，缺失启动失败 */
+	codingDockerImage: string;
+	/** 编码沙箱（BRD-004）：auto = Linux+bwrap 可用即开；on = 强制（不可用降级并记 error）；off = 门禁直跑（与历史行为逐字节一致） */
+	sandboxMode: "auto" | "on" | "off";
+	/** 沙箱网络：true = share-net（默认，编码需包安装）；false = --unshare-net */
+	sandboxNet: boolean;
 	maxActiveSessions: number;
 	/** 单会话忙时排队上限；排队消息在下一轮合并提交 */
 	queueMax: number;
@@ -256,7 +264,7 @@ export function loadConfig(): AppConfig {
 	catch { throw new Error("MINIPIBOT_WORKFLOW_TIMEZONE must be a valid time zone (e.g. Asia/Shanghai)"); }
 	const agentDir = path.join(stateDir, ".pi");
 	fs.mkdirSync(agentDir, { recursive: true });
-	return {
+	const config: AppConfig = {
 		stateDir,
 		agentDir,
 		tmpDir: path.join(stateDir, "tmp"),
@@ -267,6 +275,18 @@ export function loadConfig(): AppConfig {
 		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000, envf),
 		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000, envf),
 		codingTimeoutMs: positiveInt("MINIPIBOT_CODING_TIMEOUT_MS", 600000, envf),
+		codingBackend: (() => {
+			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
+			if (raw === "local" || raw === "docker") return raw;
+			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local" or "docker": ${raw}`);
+		})(),
+		codingDockerImage: envf("MINIPIBOT_CODING_DOCKER_IMAGE", "").trim(),
+		sandboxMode: (() => {
+			const raw = envf("MINIPIBOT_SANDBOX", "auto");
+			if (raw === "auto" || raw === "on" || raw === "off") return raw;
+			throw new Error(`MINIPIBOT_SANDBOX must be "auto", "on" or "off": ${raw}`);
+		})(),
+		sandboxNet: envf("MINIPIBOT_SANDBOX_NET", "1") !== "0",
 		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
 		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
@@ -356,4 +376,9 @@ export function loadConfig(): AppConfig {
 			};
 		})(),
 	};
+	// R6 fail-fast：docker 后端必配镜像（运行期缺失会让首次编码命令才报错，启动即发现）。
+	if (config.codingBackend === "docker" && !config.codingDockerImage) {
+		throw new Error("MINIPIBOT_CODING_BACKEND=docker 需要 MINIPIBOT_CODING_DOCKER_IMAGE（arm64 基础镜像）");
+	}
+	return config;
 }

@@ -63,6 +63,8 @@ export interface CommandContext {
 	platformStatus?: () => string;
 	/** 应用版本文案（git 短哈希等）；注入后 /status 显示 Version 行。 */
 	appVersion?: () => string;
+	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见）。 */
+	sandboxStatus?: () => string;
 }
 
 export interface BotCommand {
@@ -156,6 +158,9 @@ const statusCommand: BotCommand = {
 		if (stats) lines.push(`会话: ${fmtInt(stats.sessions)} 个活跃 / ${fmtInt(stats.pending)} 条排队`);
 		if (ctx.platformStatus) {
 			lines.push("Connected Platforms:", `  ${ctx.platformStatus()}`);
+		}
+		if (ctx.sandboxStatus) {
+			lines.push(`Sandbox:     ${ctx.sandboxStatus()}`);
 		}
 		return lines.join("\n");
 	},

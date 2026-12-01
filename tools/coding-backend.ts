@@ -1,0 +1,239 @@
+import fs from "node:fs";
+import { createHash } from "node:crypto";
+import type { AppConfig } from "../src/config/config.ts";
+import { log } from "../src/infra/logger.ts";
+import { codingEnv, runProcess } from "./coding-exec.ts";
+
+/**
+ * BRD-003 R6 编码执行后端抽象（参照 Hermes terminal.backend）：
+ *
+ * 门禁链判定（敏感/硬拒 → auto-reviewer → 审批，tools/coding-exec.ts 步骤 1–3）在
+ * 后端选择之前、对全部后端一致——「命令被谁批准」与「命令在哪里执行」正交，后端不改变
+ * 任何批准语义。后端只接管执行段：拿到已批准的命令，决定它在哪个隔离边界里跑。
+ *
+ * - local：bash -c 直跑宿主（现状行为，默认）；Pi 2GB 档默认。
+ * - docker：每 workspace root 一个持久容器（Hermes 式：首次 run -d 创建长驻容器
+ *   `sleep infinity`，后续命令经 docker exec 路由进同一容器——依赖安装、目录切换、
+ *   编译产物跨委派保留，环境即状态）。opt-in（dockerd 常驻开销，2GB 档不推荐）。
+ *
+ * 不进后端抽象：pi-coding 文件工具（工作区目录即挂载卷，宿主侧视角一致）；外部引擎
+ * claude/agy 与 claude_code 子 claude 内部 Bash（既有已知边界，接口预留）。
+ */
+
+export interface CodingExecutionRunOptions {
+	/** 命令工作目录 = workspace root（容器内同路径挂载，路径视图一致）。 */
+	cwd: string;
+	timeoutMs: number;
+	signal?: AbortSignal;
+	onData?: (data: Buffer) => void;
+}
+
+export interface CodingExecutionBackend {
+	/** 后端名（local/docker/sandbox）：pi-coding 选路据 local 判断是否套 bwrap 沙箱。 */
+	name?: string;
+	/** 执行已批准的命令；实现方决定执行位置与隔离边界。超时/取消按既有语义 reject。 */
+	run(command: string, opts: CodingExecutionRunOptions): Promise<{ exitCode: number | null }>;
+	/** 闲置容器停机（docker 后端；60s sweeper 调用，local 后端无）。 */
+	sweep?(now?: number): Promise<void>;
+}
+
+/** local 后端：bash -c 直跑宿主（超时 SIGKILL 进程组、输出截断、流式 onData）。 */
+export function localCodingBackend(): CodingExecutionBackend & { name: "local" } {
+	return {
+		name: "local",
+		async run(command, opts) {
+			// Windows（开发机/git-bash）经 PATH 解析 bash；POSIX 平台为系统 bash。
+			const bash = process.platform === "win32" ? "bash" : "/bin/bash";
+			const result = await runProcess(bash, ["--noprofile", "--norc", "-c", command], {
+				cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData,
+				env: codingEnv(opts.cwd),
+			});
+			return { exitCode: result.code };
+		},
+	};
+}
+
+export interface DockerCliRunOptions {
+	timeoutMs: number;
+	signal?: AbortSignal;
+	onData?: (data: Buffer) => void;
+}
+
+export type DockerCliRunner = (args: string[], opts: DockerCliRunOptions) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+
+/** 容器名：workspace root 哈希（同 root 跨委派/跨进程重启复用同一容器）。 */
+export function codingContainerName(root: string): string {
+	return `minipibot-coding-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`;
+}
+
+const CONTAINER_LABEL = "minipibot.root";
+
+/** docker run 加固 flags（Hermes 式默认加固，验收逐项 pin）：只读根 fs + tmpfs /tmp、drop all caps、禁提权、PID 上限、仅工作区卷可写、不挂 docker socket、HOME 钉在工作区卷。 */
+export function dockerRunArgs(name: string, root: string, image: string): string[] {
+	return [
+		"run", "-d", "--name", name,
+		"--read-only",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+		"--cap-drop=ALL",
+		"--security-opt", "no-new-privileges",
+		"--pids-limit", "256",
+		"--label", `${CONTAINER_LABEL}=${root}`,
+		"--volume", `${root}:${root}:rw`,
+		"--workdir", root,
+		"--env", `HOME=${root}`,
+		"--env", "LANG=C.UTF-8",
+		"--env", "TERM=dumb",
+		image,
+		"sleep", "infinity",
+	];
+}
+
+export interface DockerBackendOptions {
+	image: string;
+	/** docker CLI（默认 PATH 上的 docker）；测试注入 fake runner 时无关。 */
+	dockerCli?: string;
+	/** 容器闲置停机阈值（默认 = 会话闲置 TTL 15min）；stop 不 rm，环境状态保留。 */
+	idleTtlMs?: number;
+	/** 默认 runProcess 包装（docker CLI 子进程）；测试注入 fake。 */
+	runner?: DockerCliRunner;
+	now?: () => number;
+}
+
+/**
+ * docker 持久会话容器后端。生命周期：
+ * - 首次命令 inspect 无容器 → `docker run -d`（加固 flags + 工作区卷）长驻；
+ * - 容器存在但 stopped → `docker start`（环境状态保留）；
+ * - 后续全部命令 `docker exec` 路由进同一容器；
+ * - 进程重启后容器仍在：inspect 复检 Running 即收养（重置闲置计时）；
+ * - 闲置超 TTL → `docker stop`（不 rm）；workspace 目录消失 → 每日 prune `docker rm -f`
+ *   （workspace 在宿主卷，容器删除不丢文件）。
+ * fail-closed：docker CLI/daemon 不可用 → 明确报错不执行，绝不静默回退 local
+ * （静默降级会让「以为有沙箱」的会话直跑宿主，方向性错误）。
+ */
+export function createDockerCodingBackend(opts: DockerBackendOptions): CodingExecutionBackend & { name: "docker" } {
+	if (!opts.image) throw new Error("docker 编码后端需要 MINIPIBOT_CODING_DOCKER_IMAGE（arm64 基础镜像）");
+	const docker = opts.dockerCli ?? "docker";
+	// Windows 部署 fail-closed：真实 docker 调用在 Windows 开发形态不可用（容器内路径视图与宿主不一致）；
+	// 注入 runner 的单测路由逻辑与平台无关，不受此限制。
+	const windowsGuard = process.platform === "win32" && !opts.runner;
+	// docker exec 的容器内进程不受宿主进程组 SIGKILL 波及；宿主侧只杀 docker CLI 客户端，
+	// 容器内命令可能继续运行（已知边界，与外部引擎同档声明）。
+	const runner: DockerCliRunner = opts.runner ?? ((args, runOpts) => runProcess(docker, args, {
+		cwd: "/", timeoutMs: runOpts.timeoutMs, signal: runOpts.signal, onData: runOpts.onData, env: { ...process.env },
+	}));
+	const idleTtlMs = opts.idleTtlMs ?? 15 * 60_000;
+	const now = opts.now ?? Date.now;
+	/** 已知容器 → 最近使用时刻（用于闲置 stop；进程重启后 inspect 复检时收养）。 */
+	const lastUsed = new Map<string, number>();
+
+	async function inspectRunning(name: string, timeoutMs: number): Promise<"running" | "stopped" | "missing" | "unavailable"> {
+		try {
+			const state = await runner(["inspect", "-f", "{{.State.Running}}", name], { timeoutMs: Math.min(timeoutMs, 10_000) });
+			if (state.code !== 0) return "missing";
+			return state.stdout.trim() === "true" ? "running" : "stopped";
+		} catch (error) {
+			// daemon 未起 / docker CLI 不存在：明确报错方向（不区分细节），绝不回退 local。
+			throw new Error(`docker 编码后端不可用（无法检查容器）：${(error as Error).message}`);
+		}
+	}
+
+	return {
+		name: "docker",
+		async run(command, runOpts) {
+			if (windowsGuard) {
+				throw new Error("docker 编码后端仅支持 POSIX 部署（Windows 开发形态请用 MINIPIBOT_CODING_BACKEND=local）");
+			}
+			const name = codingContainerName(runOpts.cwd);
+			const state = await inspectRunning(name, runOpts.timeoutMs);
+			if (state === "missing") {
+				log.info("[coding-docker] creating persistent container", { name, root: runOpts.cwd });
+				const created = await runner(dockerRunArgs(name, runOpts.cwd, opts.image), { timeoutMs: runOpts.timeoutMs, signal: runOpts.signal });
+				if (created.code !== 0) throw new Error(`docker 编码容器创建失败：${(created.stderr || created.stdout || `exit ${created.code}`).slice(0, 400)}`);
+			} else if (state === "stopped") {
+				const started = await runner(["start", name], { timeoutMs: runOpts.timeoutMs, signal: runOpts.signal });
+				if (started.code !== 0) throw new Error(`docker 编码容器启动失败：${(started.stderr || `exit ${started.code}`).slice(0, 400)}`);
+			}
+			lastUsed.set(name, now());
+			// 命令经 exec 路由进同一容器（环境即状态）；HOME 钉在工作区卷（可写）。
+			const result = await runner([
+				"exec", "--workdir", runOpts.cwd,
+				"--env", `HOME=${runOpts.cwd}`, "--env", "LANG=C.UTF-8", "--env", "TERM=dumb",
+				name, "/bin/bash", "--noprofile", "--norc", "-c", command,
+			], { timeoutMs: runOpts.timeoutMs, signal: runOpts.signal, onData: runOpts.onData });
+			return { exitCode: result.code };
+		},
+		async sweep(sweepNow = Date.now()) {
+			for (const [name, used] of [...lastUsed]) {
+				if (sweepNow - used < idleTtlMs) continue;
+				lastUsed.delete(name);
+				try {
+					const stopped = await runner(["stop", name], { timeoutMs: 30_000 });
+					if (stopped.code === 0) log.info("[coding-docker] idle container stopped", { name });
+				} catch (error) {
+					log.warn("[coding-docker] idle stop failed:", { name, message: (error as Error).message });
+				}
+			}
+		},
+	};
+}
+
+/**
+ * 每日容器清理：label 记录 workspace root，root 已消失（scratch 被 tmp 清理、项目下线）
+ * 的容器 `docker rm -f`——容器删除不丢文件（workspace 在宿主卷）。挂 60s sweeper 的
+ * 每日节流（同 tempCleaner 模式）。返回本次 prune 数（诊断/测试用）。
+ */
+export function createCodingContainerPruner(opts: { dockerCli?: string; runner?: DockerCliRunner; hour?: number; now?: () => number }): { maybeRun(): Promise<{ ran: boolean; pruned: number }> } {
+	const runner: DockerCliRunner = opts.runner ?? ((args, runOpts) => runProcess(opts.dockerCli ?? "docker", args, { cwd: "/", timeoutMs: runOpts.timeoutMs, env: { ...process.env } }));
+	const hour = opts.hour ?? 4;
+	const now = opts.now ?? Date.now;
+	let lastRunDate = "";
+	return {
+		async maybeRun(): Promise<{ ran: boolean; pruned: number }> {
+			const date = new Date(now());
+			const key = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+			if (date.getHours() < hour || key === lastRunDate) return { ran: false, pruned: 0 };
+			lastRunDate = key;
+			let pruned = 0;
+			try {
+				const listed = await runner(["ps", "-a", "--filter", "name=minipibot-coding-", "--format", "{{.Names}}"], { timeoutMs: 30_000 });
+				if (listed.code !== 0) return { ran: true, pruned: 0 };
+				for (const name of listed.stdout.split("\n").map((line) => line.trim()).filter(Boolean)) {
+					const meta = await runner(["inspect", "-f", `{{index .Config.Labels "${CONTAINER_LABEL}"}}`, name], { timeoutMs: 10_000 });
+					const root = meta.stdout.trim();
+					// root 仍在宿主 → 保留（容器环境状态还有用）；root 消失 → 容器无主，rm -f。
+					if (root && !fs.existsSync(root)) {
+						const removed = await runner(["rm", "-f", name], { timeoutMs: 30_000 });
+						if (removed.code === 0) {
+							pruned += 1;
+							log.info("[coding-docker] pruned container of missing workspace", { name, root });
+						}
+					}
+				}
+			} catch (error) {
+				// docker 不可用（含 local 后端部署）：静默跳过——prune 是维护任务，不是故障。
+				log.info("[coding-docker] prune skipped:", (error as Error).message);
+			}
+			return { ran: true, pruned };
+		},
+	};
+}
+
+/** 后端单例（每进程每配置一份；docker 容器名/闲置状态是进程级语义）。 */
+let cachedBackend: { key: string; backend: CodingExecutionBackend } | undefined;
+
+/** 按配置解析编码执行后端（local 默认 / docker opt-in）；pi-coding bash 工具与 sweeper 共用。 */
+export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">): CodingExecutionBackend {
+	const key = `${config.codingBackend}:${config.codingDockerImage}`;
+	if (cachedBackend?.key === key) return cachedBackend.backend;
+	const backend = config.codingBackend === "docker"
+		? createDockerCodingBackend({ image: config.codingDockerImage })
+		: localCodingBackend();
+	cachedBackend = { key, backend };
+	log.info("[coding] execution backend:", config.codingBackend);
+	return backend;
+}
+
+/** 测试隔离：重置后端单例缓存（配置变更/用例间）。 */
+export function resetCodingBackendCache(): void {
+	cachedBackend = undefined;
+}

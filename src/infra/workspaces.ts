@@ -10,6 +10,15 @@ export function containsPath(root: string, file: string): boolean {
 	return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
 }
 
+/** 全部已配置工作区 root（realpath 解析后；BRD-004 沙箱挂载嵌套校验用）。 */
+export function workspaceRoots(stateDir: string): string[] {
+	const roots: string[] = [];
+	for (const location of Object.values(aliases(stateDir))) {
+		try { roots.push(fs.realpathSync(location)); } catch { /* 消失的工作区不参与校验 */ }
+	}
+	return roots;
+}
+
 function aliases(stateDir: string): Record<string, string> {
 	const file = path.join(stateDir, "workspaces.json");
 	let data: unknown;

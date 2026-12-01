@@ -32,6 +32,8 @@ import { WorkflowScheduler } from "./workflow-scheduler.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
+import { createCodingContainerPruner, resolveCodingBackend } from "../../tools/coding-backend.ts";
+import { resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
 const execP = promisify(exec);
 
 let activeConfig: AppConfig | undefined;
@@ -84,6 +86,14 @@ export async function serveMain(): Promise<void> {
 			pendingTtlMs: config.approvalTtlMs,
 			push: pushApprovalCard,
 			onOutcome: (event) => router.note(event.chatKey, approvalOutcomeNote(event)),
+			// BRD-004 R3：挂载授权卡复用三级作用域——always 持久化 sandbox-grants.json、
+			// session/once 记动态 TTL；黑名单在 authority.grant 内再校验一次（纵深）。
+			mountGranted: (host) => sandbox.authority.isGranted(host),
+			executeMount: async (mount) => {
+				const rule = sandbox.authority.grant(mount.command, mount.mode, { scope: mount.scope });
+				const scopeLabel = mount.scope === "always" ? "永久" : mount.scope === "session" ? "本会话" : "本次";
+				return `${ICON.ok} 已授权挂载：${mount.command} → ${rule.sandbox}（${mount.mode === "rw" ? "读写" : "只读"}，${scopeLabel}）。沙箱内以 ${rule.sandbox} 访问；目录内敏感文件仍被遮蔽。`;
+			},
 			// 审批通过的 shell 脚本（run_shell_script 路径）：宿主创建临时脚本文件并以 bash 执行
 			// （工具层请求审批前已扫描，执行前 runShellScript 再查一次——纵深防御）。
 			executeScript: (script) => executeShellScript({
@@ -111,6 +121,8 @@ export async function serveMain(): Promise<void> {
 			},
 		})
 		: undefined;
+	// BRD-004：编码沙箱（静态 sandbox.json 加载 + 授权表；invalid 配置此处抛错拒启——fail-closed）。
+	const sandbox = resolveCodingSandbox(config);
 	// Hooks：运营者配置的外部动作（命令 / webhook），每次触发重新读配置——改完即生效。
 	const hookFile = hooksPath(config.stateDir);
 	const emitHook = (payload: HookPayload): void => {
@@ -187,6 +199,8 @@ export async function serveMain(): Promise<void> {
 		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
 		// pending 感知（R3）：每轮 LLM 输入前注入当前待批事项摘要+剩余时间。
 		pendingNotice: (key) => approvalGate?.describePending(key),
+		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
+		sandboxStatus: () => sandboxStatusLine(config),
 		create: (key, meta) => {
 			const trust = trustFor(meta, config);
 			lastTrust.set(key, trust);
@@ -331,6 +345,10 @@ ${instruction}`),
 		: inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 	const tempCleaner = createTempCleaner(config);
+	// R6 docker 后端维护：容器闲置停机（60s 检查）+ 每日清理 workspace 已消失的容器
+	// （label 记 root；容器删除不丢文件——workspace 在宿主卷）。local 后端两者皆空操作。
+	const codingBackend = resolveCodingBackend(config);
+	const containerPruner = createCodingContainerPruner({});
 	// 记忆文件定时刷新（2026-12）：SOUL/corrections 全局变更 → retire 全部空闲会话；
 	// per-scope MEMORY/USER.md → resource.pollExternalMemory 自检（变更且空闲 retire）。
 	// 下一条消息重建会话，系统提示重新读盘（SDK 无运行时 updateSystemPrompt——retire 重建即刷新）。
@@ -344,6 +362,8 @@ ${instruction}`),
 		void inbox?.sweep();
 		void approvalGate?.sweep();
 		void tempCleaner.maybeRun();
+		void codingBackend.sweep?.();
+		void containerPruner.maybeRun();
 		void workflows?.tick();
 	}, 60_000);
 	const shutdown = (signal: string): void => {

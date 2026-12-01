@@ -5,7 +5,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 	return {
 		stateDir, agentDir: path.join(stateDir, ".pi"), tmpDir: path.join(stateDir, "tmp"), extensionsDir: path.join(stateDir, "test-pi-agent", "extensions"), modelsJsonPath: path.join(stateDir, "models.json"),
 		modelProvider: "anthropic", modelId: "claude-haiku-4-5", sessionIdleTtlMs: 900000,
-		turnTimeoutMs: 120000, codingTimeoutMs: 600000, maxActiveSessions: 16, sessionMaxBytes: 2000000,
+		turnTimeoutMs: 120000, codingTimeoutMs: 600000, codingBackend: "local", codingDockerImage: "", sandboxMode: "off", sandboxNet: true, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		queueMax: 8,
 		thinkingLevel: "medium", toolCallLimit: 20,
 		approvalMode: "admin", memoryExtraction: false, skillReflection: true, skillReflectionTurns: 10, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],

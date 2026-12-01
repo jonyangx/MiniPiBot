@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { classifyScript } from "./script-shell.ts";
+import { localCodingBackend, type CodingExecutionBackend } from "./coding-backend.ts";
 
 const LIMIT = 128 * 1024;
 const MAC_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
@@ -21,6 +22,11 @@ export interface CodingCommandOptions {
 	review?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
 	/** 审批钩子：返回审批卡文本（等待用户 /approve，本轮不执行）或 null（已放行直接执行）；why = 审查理由（Hermes 式 Why it was flagged）。 */
 	requestApproval?: (command: string, why?: string) => Promise<string | null>;
+	/**
+	 * R6 执行后端（门禁链判定通过后接管执行段）：local（默认，bash -c 直跑宿主）/
+	 * docker 持久容器。后端不改变任何批准语义；docker 不可用时明确报错、不静默回退 local。
+	 */
+	backend?: CodingExecutionBackend;
 }
 
 /**
@@ -77,17 +83,13 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 			return { exitCode: 1 };
 		}
 	}
-	// 4. 执行：bash -c 直跑宿主（超时 SIGKILL 进程组、输出截断、流式 onData）
-	// Windows（开发机/git-bash）经 PATH 解析 bash；POSIX 平台为系统 bash。
-	const bash = process.platform === "win32" ? "bash" : "/bin/bash";
-	const result = await runProcess(bash, ["--noprofile", "--norc", "-c", command], {
-		cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData,
-		env: codingEnv(opts.cwd),
-	});
-	return { exitCode: result.code };
+	// 4. 执行：门禁判定已完成，后端只接管执行段（local = bash -c 直跑宿主：超时 SIGKILL 进程组、
+	// 输出截断、流式 onData；docker = exec 进工作区持久容器，环境即状态）。
+	const backend = opts.backend ?? localCodingBackend();
+	return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
 }
 
-/** 外部引擎直跑（原沙箱 external 路径平移：独立 HOME + 凭据种子 + 超时 SIGKILL，无 bwrap）。 */
+/** 外部引擎直跑（独立 HOME 凭据种子 + 超时 SIGKILL）；传入 sandbox 时收进 bwrap 挂载视图（BRD-004 R5）。 */
 export async function runExternalEngine(opts: {
 	executable: string;
 	args: string[];
@@ -96,7 +98,23 @@ export async function runExternalEngine(opts: {
 	input: string;
 	timeoutMs: number;
 	signal?: AbortSignal;
+	/** BRD-004 R5：沙箱参数（Linux + bwrap 可用时由调用方传入）——引擎及其内部 Bash 同样只见基础层+workspace+授权目录。 */
+	sandbox?: { mounts: import("./coding-sandbox.ts").SandboxMountRule[]; maskPatterns: string[]; net: boolean };
 }): Promise<{ code: number | null; stdout: string; stderr: string }> {
+	if (opts.sandbox && process.platform === "linux") {
+		// 沙箱模式：引擎二进制 ro-bind 为 /engine，凭据种子 HOME bind 为 /engine-home，网络策略与 bash 同轨。
+		const { bwrapInvocation } = await import("./coding-sandbox.ts");
+		const invocation = bwrapInvocation({
+			root: fs.realpathSync(opts.root),
+			mounts: opts.sandbox.mounts,
+			maskPatterns: opts.sandbox.maskPatterns,
+			net: opts.sandbox.net,
+			external: { executable: opts.executable, args: opts.args, home: opts.home, input: opts.input },
+		});
+		return await runProcess(invocation.program, invocation.args, {
+			cwd: fs.realpathSync(opts.root), env: invocation.env, timeoutMs: opts.timeoutMs, signal: opts.signal, stdin: opts.input,
+		});
+	}
 	const env = codingEnv(opts.root);
 	env.HOME = opts.home;
 	return await runProcess(opts.executable, opts.args, {
@@ -104,7 +122,8 @@ export async function runExternalEngine(opts: {
 	});
 }
 
-function codingEnv(home: string): NodeJS.ProcessEnv {
+/** 编码命令环境：POSIX 固定白名单 PATH（不含 "."）+ HOME 钉工作区；Windows 继承宿主 env（PATH 上解析 git-bash）。 */
+export function codingEnv(home: string): NodeJS.ProcessEnv {
 	// Windows（开发形态）继承宿主 env（PATH 上解析 git-bash）；POSIX 平台用固定白名单 PATH（不含 "."）。
 	if (process.platform === "win32") {
 		return { ...process.env, HOME: home, TMPDIR: home, LANG: "C.UTF-8", TERM: "dumb" };
@@ -114,7 +133,7 @@ function codingEnv(home: string): NodeJS.ProcessEnv {
 }
 
 /** 进程管理内核（原沙箱层保留部分）：detached 进程组、超时 SIGKILL 必杀、输出捕获 + onData 流式、128KB 截断。 */
-async function runProcess(program: string, args: string[], opts: {
+export async function runProcess(program: string, args: string[], opts: {
 	cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal;
 	onData?: (data: Buffer) => void; stdin?: string;
 }): Promise<{ code: number | null; stdout: string; stderr: string }> {

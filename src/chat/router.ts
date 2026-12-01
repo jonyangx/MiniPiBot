@@ -109,6 +109,8 @@ export interface RouterOptions {
 	 * pending 感知（R3，BRD-001）：每轮 LLM 输入前调用，返回当前待批事项说明（无则 undefined）。
 	 * 注入文本随输入进入模型上下文，使模型在有 pending 时不再盲提交新请求。
 	 */
+	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见，不静默）。 */
+	sandboxStatus?: () => string;
 	pendingNotice?: (key: string) => string | undefined;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
@@ -402,6 +404,7 @@ export class ChatRouter {
 				}),
 				platformStatus: this.opts.platformStatus,
 				appVersion: this.opts.appVersion,
+				sandboxStatus: this.opts.sandboxStatus,
 			}, input);
 		}
 		const abort = new AbortController();

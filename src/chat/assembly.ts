@@ -12,9 +12,10 @@ import { pairedAdmins } from "../config/pairing.ts";
 import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
-import { createExecReviewer } from "../../tools/exec-reviewer.ts";
+import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
 import { type CodingBashGate } from "../../tools/pi-coding.ts";
+import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
@@ -173,7 +174,7 @@ export async function createChatResource(
 				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
 				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
 				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
-				onMissReview: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
+				onMissReview: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
 			});
 			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
 			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
@@ -206,11 +207,22 @@ export async function createChatResource(
 		// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
 		// 供 pi_code_agent 子会话与 /code pi 直委派（resource.coding.runPi）共用。
 		const codingBashGate: CodingBashGate | undefined = privileged ? {
-			review: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
+			review: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
 			requestApproval: approvalGate && config.approvalMode === "admin"
 				? (command: string, why?: string) => approvalGate.request(gateMeta, command, { why })
 				: undefined,
 		} : undefined;
+		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
+		// （黑名单/嵌套校验在宿主，授权卡复用 approvalGate 三级作用域；敏感遮蔽不因授权失效）。
+		const codingSandbox = resolveCodingSandbox(config);
+		if (workspace && codingSandbox.active && approvalGate && config.approvalMode === "admin") {
+			tools.push(createRequestWorkspaceMountTool({
+				authority: codingSandbox.authority,
+				stateDir: config.stateDir,
+				repoDir: config.repoDir,
+				requestApproval: (host, mode, why) => approvalGate.request(gateMeta, host, { kind: "mount", mode, why }),
+			}));
+		}
 		if (workspace) {
 			// BRD-003 R2 方案A（2026-12）：主会话不再直接持有编码工具，收敛为 pi_code_agent
 			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。

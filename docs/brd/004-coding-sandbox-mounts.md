@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | 草案（待评审） |
+| 状态 | 已实现（R1–R6 全部落地；D1 share-net 默认开、D2 fail-open 降级 + /status 明示、D3 sandbox.json 配置载体；审批架构反思同步落地：reviewer 判决缓存 + 审计日志，见 AGENTS.md「编码 bash 门禁」段） |
 | 日期 | 2026-12-01 |
 | 范围 | `tools/coding-exec.ts`（执行后端单点）、`tools/pi-coding.ts`、`tools/external-coding.ts`、`src/chat/approval.ts`（授权卡复用）、`src/config/config.ts`、`src/infra/workspaces.ts`、`src/ops/serve.ts`（/status 后端形态） |
 | 需求一句话 | 编码执行（pi_code_agent 的 bash 与外部引擎）重新收进 bwrap 挂载沙箱，外部目录按「基础只读层 → 只读授权 → 读写授权 → 敏感遮蔽」四层显式授权，动态授权走既有审批卡三级作用域——门禁链保持第一道不变，沙箱补上「审批放行之后」的文件系统视图围栏 |

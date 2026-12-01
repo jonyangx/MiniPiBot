@@ -1,5 +1,6 @@
 import { createOneShotAsk, type BotModel } from "../src/agent/session.ts";
 import type { AppConfig } from "../src/config/config.ts";
+import { canonicalCommandParts } from "./bash.ts";
 import { log } from "../src/infra/logger.ts";
 
 /** 自动审查判决（OpenClaw auto 模式的借鉴移植）：allow=本次放行 / deny=拒并给理由 / ask=交人工审批。 */
@@ -43,12 +44,41 @@ export function createExecReviewer(
 			if (start < 0 || end <= start) return ASK_VERDICT;
 			const doc = JSON.parse(raw.slice(start, end + 1)) as Partial<ExecReviewVerdict>;
 			if (doc.verdict === "allow" || doc.verdict === "deny" || doc.verdict === "ask") {
-				return { verdict: doc.verdict, reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "" };
+				const verdict = { verdict: doc.verdict, reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "" };
+				// 审批架构 O3（审计）：每次判决留痕——可观测、可复盘（reviewer 误判可回溯）。
+				log.info("[exec-reviewer] verdict", { verdict: verdict.verdict, command: command.slice(0, 120), reason: verdict.reason.slice(0, 80) });
+				return verdict;
 			}
 			return ASK_VERDICT;
 		} catch (err) {
 			log.warn("[exec-reviewer] 审查失败，转人工审批:", (err as Error).message);
 			return ASK_VERDICT; // fail-closed：审查不可用不等于放行
 		}
+	};
+}
+
+/**
+ * 审批架构 O2（降噪缓存）：同命令（规范化键）短 TTL 内复用 reviewer 判决——
+ * 白名单 miss 的高频只读试探不再每次付一次 LLM 调用。缓存只影响「问不问 reviewer」，
+ * 不影响任何门禁语义（命中敏感/硬拒的命令根本到不了 reviewer）；TTL 过期即失效 fail-closed。
+ */
+export function createCachedExecReviewer(
+	inner: (command: string) => Promise<ExecReviewVerdict>,
+	opts: { ttlMs?: number; now?: () => number; max?: number } = {},
+): (command: string) => Promise<ExecReviewVerdict> {
+	const ttl = opts.ttlMs ?? 10 * 60_000;
+	const now = opts.now ?? Date.now;
+	const max = opts.max ?? 64;
+	const cache = new Map<string, { verdict: ExecReviewVerdict; expires: number }>();
+	return async (command: string) => {
+		const parts = canonicalCommandParts(command);
+		const key = [parts.exec, ...parts.flags, ...parts.positional].join(" ");
+		const hit = cache.get(key);
+		if (hit && hit.expires > now()) return hit.verdict;
+		const verdict = await inner(command);
+		cache.delete(key);
+		cache.set(key, { verdict, expires: now() + ttl });
+		while (cache.size > max) cache.delete(cache.keys().next().value!);
+		return verdict;
 	};
 }

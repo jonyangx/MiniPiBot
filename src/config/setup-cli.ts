@@ -127,7 +127,7 @@ function setupJob(config: AppConfig, rest: string[]): SetupOutcome {
 		const rawInterval = flagValue(args, "--every");
 		const prompt = flagValue(args, "--prompt");
 		if (!name || !rawInterval || !prompt) {
-			throw new Error("用法: minipibot setup job add <name> --every <1h|30m|90s|ms> --prompt <文本>");
+			throw new Error("用法: minipibot setup job add <name> --every <1h|30m|90s|ms> --prompt <文本>（注意：定时任务会话无编码工具，不支持编码任务；prompt 应为查询/汇总/推送类提示词，需编码产出请维护脚本走 run_adopted_skill）");
 		}
 		const intervalMs = parseInterval(rawInterval);
 		if (intervalMs === null) throw new Error(`无效的时间间隔: "${rawInterval}"（示例: 30s / 15m / 1h / 60000ms）`);

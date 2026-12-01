@@ -376,6 +376,9 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 		// 无工具会话能力说明：防贴脚本反模式 + 引导配对（治「只有 memory 工具→贴脚本给用户跑」）
 		assert.ok((before.session as AgentSession).systemPrompt.includes("不要把可执行脚本"), "系统提示应禁止把脚本交给用户手动执行");
 		assert.ok((before.session as AgentSession).systemPrompt.includes("配对"), "系统提示应引导配对申请管理员");
+		// BRD-003 R3：无编码工具会话的标准边界（普通单聊）
+		assert.ok((before.session as AgentSession).systemPrompt.includes("没有编码执行面"), "系统提示应含编码任务边界规则（CODING_BOUNDARY_RULES）");
+		assert.ok(!(before.session as AgentSession).getActiveToolNames().includes("pi_code_agent"), "无 workspace 会话不注入 pi_code_agent");
 	} finally { before.detach?.(); await before.session.dispose(); before.shutdown?.(); }
 
 	// 2) 后台完成配对（写 pairings.json）→ trustFor 动态识别为 admin
@@ -811,4 +814,82 @@ test("e2e: BRD-001 审批闭环——直推卡、pending 感知、结局回注�
 	assert.match(prompts[1]!, /不要重复提交或重新执行该请求/, "明确不重提约束");
 	assert.doesNotMatch(prompts[1]!, /待批审批等待用户处理/, "pending 已处理，不再提示");
 	assert.match(prompts[1]!, /结果怎么样了？/);
+});
+
+// BRD-003 R3：群聊同样注入编码任务边界规则（无编码工具、不贴脚本、引导配对）
+test("e2e: 群聊系统提示含编码边界规则且无 pi_code_agent（BRD-003 R3）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-boundary-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const resource = await createChatResource(config, runtime, {
+		key: "bot:g:group1", meta: { isGroup: true, fromUserid: "someone" }, trust: "none", toolset,
+	});
+	try {
+		const session = resource.session as AgentSession;
+		assert.ok(session.systemPrompt.includes("没有编码执行面"), "群聊系统提示应含编码任务边界规则");
+		assert.ok(session.systemPrompt.includes("思路"), "边界规则应说明可给思路/伪代码");
+		assert.ok(!session.getActiveToolNames().includes("pi_code_agent"), "群聊不注入 pi_code_agent");
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+// BRD-003 R2 待补用例：子会话超时返回失败摘要（宿主标注工作区路径，非整轮作废语义下的空文本轮）
+test("e2e: 编码委派超时返回失败摘要（BRD-003 R2）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-timeout-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.codingTimeoutMs = 300; // 缩短编码预算，加速用例
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-timeout";
+	const workspace = new CodingWorkspace(config, key);
+	// 挂起式子会话：prompt 永不完成（abort 仅解除挂起、不产文本）——超时后 last=""，走失败摘要路径
+	let releasePrompt: (() => void) | undefined;
+	const factory: CodingSessionFactory = async () => ({
+		sessionManager: { getSessionId: () => "hang", getSessionFile: () => undefined } as never,
+		getContextUsage: () => undefined,
+		messages: [],
+		subscribe: (() => () => {}) as TurnSession["subscribe"],
+		prompt: (async () => { await new Promise<void>((resolve) => { releasePrompt = resolve; }); }) as TurnSession["prompt"],
+		abort: (async () => { releasePrompt?.(); }) as TurnSession["abort"],
+		waitForIdle: (async () => {}) as TurnSession["waitForIdle"],
+		dispose: (async () => {}) as TurnSession["dispose"],
+	} as unknown as TurnSession);
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, codingSessionFactory: factory });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "pi_code_agent")!;
+		const result = await tool.execute("id", { task: "写一个 hello 模块并验证" }) as { content: { text: string }[] };
+		const text = result.content[0].text;
+		assert.match(text, /工作区 /, "宿主标注工作区路径头部");
+		assert.match(text, /编码任务超时/, "超时失败摘要");
+		assert.match(text, /未完成的改动/, "提示工作区可能有未完成改动");
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+// BRD-003 R2 待补用例：同 workspace 第二笔委派报忙（锁互斥），工具结果友好文本而非异常
+test("e2e: 同 workspace 第二笔委派报忙（BRD-003 R2 锁互斥）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-busy-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-busy";
+	const workspace = new CodingWorkspace(config, key);
+	let releaseLock: (() => void) | undefined;
+	const held = workspace.run(async () => { await new Promise<void>((resolve) => { releaseLock = resolve; }); });
+	t.after(() => releaseLock?.());
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "pi_code_agent")!;
+		const result = await tool.execute("id", { task: "第二个任务" }) as { content: { text: string }[] };
+		assert.match(result.content[0].text, /工作区已有任务运行/, "锁互斥报忙（工具结果文本，不抛异常）");
+	} finally {
+		resource.detach?.(); await resource.session.dispose(); resource.shutdown?.();
+		releaseLock?.(); await held.catch(() => {});
+	}
 });

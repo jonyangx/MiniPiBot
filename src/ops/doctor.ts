@@ -7,6 +7,7 @@ import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { readAppVersion } from "./ops.ts";
 import { MAX_LOG_BYTES } from "../infra/logger.ts";
+import { probeBwrap } from "../../tools/coding-sandbox.ts";
 import {
 	clearPidFile,
 	isPidAlive,
@@ -269,6 +270,26 @@ export async function runDoctor(
 		});
 	} else {
 		checks.push({ id: "wecom", label: "企业微信通道", status: "ok", detail: `已启用（botId=${botId}）` });
+	}
+
+	// ---- 编码沙箱（BRD-004 R6）----
+	// 探测 bwrap 可用性 + 内核非特权 userns（老系统需 kernel.unprivileged_userns_clone=1）。
+	if (ctx.platform === "linux") {
+		const probe = probeBwrap();
+		let userns = "（内核默认）";
+		try {
+			const clone = ctx.readText("/proc/sys/kernel/unprivileged_userns_clone").trim();
+			if (clone === "0") userns = "已禁用（sysctl kernel.unprivileged_userns_clone=0）";
+		} catch { /* 新内核无该开关即默认可用 */ }
+		const disabled = userns.includes("已禁用");
+		checks.push({
+			id: "coding-sandbox", label: "编码沙箱",
+			status: probe.available && !disabled ? "ok" : "info",
+			detail: probe.available ? `bubblewrap 可用，${userns}` : probe.reason,
+			suggestion: probe.available && !disabled ? undefined : "Pi 上建议 apt install bubblewrap 启用编码沙箱（MINIPIBOT_SANDBOX=auto；降级时 /status 显示 gate-only）",
+		});
+	} else {
+		checks.push({ id: "coding-sandbox", label: "编码沙箱", status: "info", detail: `平台 ${ctx.platform} 降级 gate-only（macOS sandbox-exec 已弃用，实测不可用；门禁链直跑为开发形态默认）` });
 	}
 
 	// ---- 服务运行状态 ----

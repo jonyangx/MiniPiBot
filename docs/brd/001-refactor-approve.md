@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | 草案（待评审） |
+| 状态 | 已实现（2026-12-01，R1–R6 全部落地；实现笔记见 AGENTS.md「命令审批」段与 git 历史） |
 | 日期 | 2026-12-01 |
 | 范围 | 命令/脚本审批链路（`src/chat/approval.ts`、`tools/bash.ts`、`tools/script-shell.ts`、`src/ops/serve.ts`、`src/chat/router.ts`） |
 | 触发 | 用户实际遭遇：bot 反复要求审批，用户执行 `/approve` 后却收到「当前没有待批准的命令」；同一任务被模型重提 3 次以上 |

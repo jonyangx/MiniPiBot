@@ -136,6 +136,17 @@ SDK 和 `pi-memory` 的目标版本由当前应用的兼容清单指定（仓库
 
 服务成功启动后会清理闲置的旧运行时。仍被其他进程占用的版本会保留，进程退出后可在下次启动清理。
 
+### 编码沙箱（可选，推荐 Pi 部署安装）
+
+编码 bash 与外部引擎可收进 bubblewrap 挂载沙箱：默认只见基础只读系统层 + 工作区 + 显式授权的外部目录（`<stateDir>/sandbox.json` 静态声明 / 聊天内授权卡动态授予），目录内敏感文件始终遮蔽。部署前置：
+
+```bash
+sudo apt install bubblewrap   # Pi OS Bookworm 非特权 userns 默认可用；老系统需 sysctl kernel.unprivileged_userns_clone=1
+minipibot doctor              # 「编码沙箱」项报告 bwrap 可用性
+```
+
+未安装 bwrap 时自动降级为门禁直跑（`/status` Sandbox 行显示 `gate-only（degraded:…）`，不静默）。`MINIPIBOT_SANDBOX=off` 可显式关闭。
+
 ### 更新应用
 
 **脱离源码部署**时，先用 `stop.sh` 停止服务，复制新编译的 `minipibot` 和脚本到安装目录，执行新二进制的 `pi update --extensions`，再用 `start.sh` 启动。
@@ -149,7 +160,7 @@ SDK 和 `pi-memory` 的目标版本由当前应用的兼容清单指定（仓库
 "$HOME/.minipibot/bin/minipibot" pi uninstall
 ```
 
-先关闭所有终端对话和服务进程。卸载会移除私有运行时及扩展，保留应用二进制、运维脚本、会话、记忆、凭据和配置。
+先关闭所有终端对话和服务进程。卸载会移除私有运行时及其托管扩展，保留 `<stateDir>/extensions/` 手工扩展、应用二进制、运维脚本、会话、记忆、凭据和配置。
 
 ## 树莓派 systemd 部署
 

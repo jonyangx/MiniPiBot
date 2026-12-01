@@ -138,7 +138,13 @@ export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) 
 		async execute(_toolCallId: string, params: unknown, signal: AbortSignal | undefined) {
 			const task = String((params as { task?: unknown }).task ?? "").trim();
 			if (!task) return textResult("REJECTED: 请在 task 中写明编码任务与验证方式。");
-			return textResult(await run(task, signal));
+			try {
+				return textResult(await run(task, signal));
+			} catch (error) {
+				// 工作区锁互斥（同 workspace 第二笔委派）、docker 后端不可用等：友好文本进工具结果，
+				// 模型可向用户转述并稍后重试，不让整轮以异常收场。
+				return textResult(`${ICON.warn} ${(error as Error).message}`);
+			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
 	} satisfies ToolDefinition;

@@ -3,7 +3,21 @@ import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type PiSdk } from "../src/infra/sdk.ts";
 import { containsPath, type CodingWorkspace } from "../src/infra/workspaces.ts";
+import { resolveCodingBackend } from "./coding-backend.ts";
+import { createSandboxCodingBackend, resolveCodingSandbox, type CodingExecutionBackendLike } from "./coding-sandbox.ts";
 import { runCodingCommand } from "./coding-exec.ts";
+
+/**
+ * 编码执行后端选路（BRD-003 R6 + BRD-004 R2）：
+ * docker 后端自带隔离边界（容器即围栏），不套 bwrap；local 后端在沙箱可用时收进
+ * bwrap 挂载视图（门禁链照旧在前），否则维持宿主直跑。
+ */
+function resolveEffectiveBackend(config: import("../src/config/config.ts").AppConfig): CodingExecutionBackendLike {
+	const resolved = resolveCodingBackend(config);
+	if (resolved.name !== "local") return resolved;
+	const sandbox = resolveCodingSandbox(config);
+	return sandbox.active ? createSandboxCodingBackend(sandbox.authority, { net: sandbox.net }) : resolved;
+}
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
@@ -98,6 +112,8 @@ function definitions(sdk: PiSdk, root: string, config: import("../src/config/con
 				hardDeny: config.shellHardDeny,
 				review: bashGate?.review,
 				requestApproval: bashGate?.requestApproval,
+				// R6：门禁链之后的执行段（local 直跑宿主 / bwrap 沙箱视图 / docker 工作区持久容器）；进程级单例。
+				backend: resolveEffectiveBackend(config),
 			});
 			return { exitCode: result.exitCode };
 		} },
