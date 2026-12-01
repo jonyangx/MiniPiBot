@@ -114,6 +114,7 @@ pi 官方文档定义：**扩展运行在 Pi 进程内、与服务同操作系�
 - **/update 与终端 `pi install` 并发**：锁是进程内的（已知边界，评审在案）——两者同时进行理论可双装；单 Pi 单运营者场景风险可接受，不本期解决；
 - **R1 的目录安装不复制源码进 stateDir**：以 npm `file:` + `--install-links` 语义装进 release（npm 把目录打包**解出真实副本**进 stage 的 node_modules——不加该开关 npm 对 file: 目录依赖默认建符号链接，realpath 越出 node_modules 会触发 `runtimePackageDir` 防逃逸拒绝；实现时实测修正），`<stateDir>/extensions/` 保持「运营者手工单文件」定位不变——两条本地通道并存、语义不同（extensions/ = 无依赖解析的原始文件；pi install = 完整 npm 包生命周期）；
 - 优先级依据：R1 是需求主诉；R2 防「装完挂全场」（Pi 上服务级故障恢复成本高）；R3/R4 是管理闭环；R5/R6 是 Pi 长期运行打磨。
+- **与官方 pi 的模型差异（2026-12-01 实证 + 用户拍板）**：官方 `pi install ./pkg` 是**声明式**——只在 settings.json 写路径声明，代码留在源目录、会话启动直接从源路径加载（Node 类型剥离只禁 node_modules 之下，源目录不受限），天然支持裸 TS 包；本 BRD 的 managed 通道是**快照式**（复制进 release node_modules → 冒烟 → 原子切换），Node 无条件拒绝对 node_modules 下 `.ts` 做类型剥离（无 flag 可解）→ 裸 TS 包（如 pi-ease-harness，入口 `main` 直指 .ts、无 JS 构建）在快照通道装了也无法加载，R2 冒烟拦截是按设计工作。**决策：不立项声明式通道**——此类包走 `<stateDir>/extensions/` 手放通道（符号链接子目录，`statSync` 跟随链接、根级 index.ts 入场、realpath 留在源目录、真会话验证工具注册可见）；手放通道只加载扩展入口（工具/命令/钩子随代码生效），包级技能发现不在其装配内，需实际会话验证。
 
 ## 7. 术语
 
