@@ -132,7 +132,7 @@ echo 'MINIPIBOT_CODING_CLAUDE_BIN=/Users/jon/.local/bin/claude' >> ~/.minipibot/
 "$HOME/.minipibot/bin/minipibot" pi list
 ```
 
-SDK 和 `pi-memory` 的目标版本由当前应用的兼容清单指定（仓库中的 `deploy/pi-runtime.json`）。如需安装其他扩展，可以运行 `minipibot pi install 'npm:包名@版本'`。固定版本会按原版本安装，标签或范围会在更新时重新解析。运营者也可把本地扩展放在 `<stateDir>/extensions/`。这些附加扩展用于管理员单聊和终端对话。
+SDK 和 `pi-memory` 的目标版本由当前应用的兼容清单指定（仓库中的 `deploy/pi-runtime.json`）。如需安装其他扩展，可以运行 `minipibot pi install 'npm:包名@版本'`，也支持本地来源：`minipibot pi install /path/to/扩展目录`（含 package.json 的目录）或 `minipibot pi install /path/to/扩展.tgz`（npm tarball），本地依赖以副本装进运行时并按 `file:` 规格登记，`/update` 合并保留且不重新解析版本（源路径需持续存在）；同名覆盖已装 registry 包会被拒绝，先 `minipibot pi remove 包名` 再装。`pi remove <包名>...` 可单个移除扩展。固定版本会按原版本安装，标签或范围会在更新时重新解析。运营者也可把本地扩展放在 `<stateDir>/extensions/`。这些附加扩展用于管理员单聊和终端对话。
 
 服务成功启动后会清理闲置的旧运行时。仍被其他进程占用的版本会保留，进程退出后可在下次启动清理。
 

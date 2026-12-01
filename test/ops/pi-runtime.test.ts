@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import { classifySources, localConflicts, resolveDependencies, runtimeReport, uninstallRuntime, verifyExtensions, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
@@ -191,6 +191,30 @@ test("BRD-002 R2：扩展冒烟——健康包通过、坏包指名报错", asyn
 	}
 	await verifyExtensions(dir, ["good-ext"], { ...process.env });
 	await assert.rejects(verifyExtensions(dir, ["good-ext", "bad-ext"], { ...process.env }), /bad-ext.*boom at import/);
+});
+
+test("BRD-002 R1：--install-links 把 file: 目录依赖解出真实副本（防逃逸守卫可通过）", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-filedeps-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const app = path.join(dir, "app");
+	const pkg = path.join(dir, "src-pkg");
+	fs.mkdirSync(app);
+	fs.mkdirSync(pkg);
+	fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "demo-ext", version: "1.0.0", type: "module", main: "index.js" }));
+	fs.writeFileSync(path.join(pkg, "index.js"), "export const ok = 1;");
+	fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "app", version: "1.0.0", private: true }));
+	// 不加 --install-links 时 npm 对 file: 目录依赖建符号链接——realpath 越出 node_modules，
+	// 触发 runtimePackageDir 防逃逸拒绝（用户实测 "Pi 包超出私有运行时目录"）。
+	const run = spawnSync("npm", ["install", "--install-links", "--no-audit", "--no-fund", "--save", pkg], {
+		cwd: app, encoding: "utf8", shell: process.platform === "win32",
+	});
+	assert.equal(run.status, 0, run.stderr);
+	const installed = path.join(app, "node_modules", "demo-ext");
+	assert.equal(fs.lstatSync(installed).isSymbolicLink(), false, "必须是解出的真实目录而非符号链接");
+	assert.ok(fs.realpathSync(installed).startsWith(fs.realpathSync(app)), "realpath 留在 node_modules 内（防逃逸守卫可通过）");
+	const deps = JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8")).dependencies as Record<string, string>;
+	assert.match(deps["demo-ext"], /^file:/);
+	assert.match(deps["demo-ext"], /src-pkg/);
 });
 
 test("更新或安装期间同状态目录拒绝另一项修改，失败后释放锁", async (t) => {

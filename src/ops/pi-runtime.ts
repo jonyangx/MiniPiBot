@@ -236,8 +236,10 @@ export async function installRuntime(
 		// npm 从 cwd 推导本地项目路径，锁文件里的依赖路径保持相对路径。
 		// BRD-002 R1：本地来源（tarball/目录）经 npm install --save 装入，npm 以包内真实
 		// name 把 file: 规格写回 package.json（别名登记）；registry 依赖照旧由声明解析。
+		// --install-links 必须加：npm 对 file: 目录依赖默认建符号链接（realpath 越出
+		// node_modules，触发 runtimePackageDir 防逃逸拒绝），该开关改为打包解出真实副本。
 		const installArgs = ["install", "--global=false", "--cache", path.join(root, "cache"), "--no-audit", "--no-fund"];
-		if (localPaths.length) installArgs.push("--save", ...localPaths);
+		if (localPaths.length) installArgs.push("--install-links", "--save", ...localPaths);
 		await exec("npm", installArgs, {
 			cwd: stage, env, timeout: 600_000, killSignal: "SIGKILL",
 		});

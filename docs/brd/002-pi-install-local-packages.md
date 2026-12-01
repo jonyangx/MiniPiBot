@@ -112,7 +112,7 @@ pi 官方文档定义：**扩展运行在 Pi 进程内、与服务同操作系�
 
 - **release 磁盘占用**：每次安装整个 node_modules 树（release 隔离是原子切换的基础），prune 旧版已缓解；不追求硬链接/共享 node_modules（npm 布局复杂度不值）；
 - **/update 与终端 `pi install` 并发**：锁是进程内的（已知边界，评审在案）——两者同时进行理论可双装；单 Pi 单运营者场景风险可接受，不本期解决；
-- **R1 的目录安装不复制源码进 stateDir**：以 npm `file:` 语义装进 release（npm 自行解析复制），`<stateDir>/extensions/` 保持「运营者手工单文件」定位不变——两条本地通道并存、语义不同（extensions/ = 无依赖解析的原始文件；pi install = 完整 npm 包生命周期）；
+- **R1 的目录安装不复制源码进 stateDir**：以 npm `file:` + `--install-links` 语义装进 release（npm 把目录打包**解出真实副本**进 stage 的 node_modules——不加该开关 npm 对 file: 目录依赖默认建符号链接，realpath 越出 node_modules 会触发 `runtimePackageDir` 防逃逸拒绝；实现时实测修正），`<stateDir>/extensions/` 保持「运营者手工单文件」定位不变——两条本地通道并存、语义不同（extensions/ = 无依赖解析的原始文件；pi install = 完整 npm 包生命周期）；
 - 优先级依据：R1 是需求主诉；R2 防「装完挂全场」（Pi 上服务级故障恢复成本高）；R3/R4 是管理闭环；R5/R6 是 Pi 长期运行打磨。
 
 ## 7. 术语
