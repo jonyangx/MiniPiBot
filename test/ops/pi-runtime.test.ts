@@ -5,8 +5,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test, type TestContext } from "node:test";
-import { uninstallRuntime, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
-import { currentRuntime, loadSdk, managedExtensionPaths, pruneOldRuntimes, SDK_PACKAGE } from "../../src/infra/sdk.ts";
+import { classifySources, localConflicts, resolveDependencies, runtimeReport, uninstallRuntime, verifyExtensions, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
+import { currentRuntime, loadSdk, managedExtensionPaths, MEMORY_PACKAGE, pruneOldRuntimes, SDK_PACKAGE } from "../../src/infra/sdk.ts";
 
 function stateDir(t: TestContext): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-runtime-test-"));
@@ -105,15 +105,92 @@ test("外部运行时链接被拒绝", (t) => {
 	assert.throws(() => currentRuntime(dir), /必须指向/);
 });
 
-test("卸载只移除私有运行时和扩展，保留会话、记忆和凭据", (t) => {
+test("卸载移除私有运行时，保留 extensions/ 手放扩展与会话、记忆、凭据（BRD-002 R4）", (t) => {
 	const dir = stateDir(t);
 	for (const folder of ["runtime", "extensions", "sessions", "memories", ".pi"]) fs.mkdirSync(path.join(dir, folder));
-	for (const file of ["sessions/chat.jsonl", "memories/MEMORY.md", ".pi/auth.json", ".env"]) {
+	for (const file of ["sessions/chat.jsonl", "memories/MEMORY.md", ".pi/auth.json", ".env", "extensions/my-ext.ts"]) {
 		fs.writeFileSync(path.join(dir, file), "preserved");
 	}
 	uninstallRuntime(dir);
-	assert.deepEqual(fs.readdirSync(dir).sort(), [".env", ".pi", "memories", "sessions"]);
+	assert.deepEqual(fs.readdirSync(dir).sort(), [".env", ".pi", "extensions", "memories", "sessions"]);
 	assert.equal(fs.readFileSync(path.join(dir, ".pi", "auth.json"), "utf8"), "preserved");
+	assert.equal(fs.readFileSync(path.join(dir, "extensions", "my-ext.ts"), "utf8"), "preserved");
+});
+
+test("BRD-002 R1：来源分类——registry 与本地路径；URL/缺失路径/坏形态拒", (t) => {
+	const dir = stateDir(t);
+	const pkg = path.join(dir, "my-ext");
+	fs.mkdirSync(pkg);
+	fs.writeFileSync(path.join(pkg, "package.json"), '{"name":"my-ext"}');
+	const tgz = path.join(dir, "packed.tgz");
+	fs.writeFileSync(tgz, "");
+	const { registry, localPaths } = classifySources([
+		"npm:@scope/ext@^1.2",
+		"plain-pkg",
+		pkg,
+		`file:${tgz}`,
+	]);
+	assert.deepEqual(registry, { "@scope/ext": "^1.2", "plain-pkg": "latest" });
+	assert.deepEqual(localPaths, [pkg, tgz]);
+	assert.throws(() => classifySources(["https://example.com/x.tgz"]), /URL/);
+	assert.throws(() => classifySources(["git+ssh://example.com/a/b"]), /URL/);
+	assert.throws(() => classifySources([path.join(dir, "missing")]), /不存在/);
+	assert.throws(() => classifySources([dir]), /package\.json/);
+	const txt = path.join(dir, "readme.txt");
+	fs.writeFileSync(txt, "x");
+	assert.throws(() => classifySources([txt]), /tarball/);
+});
+
+test("BRD-002：依赖合成——合并剔除、SDK/memory 不可移除、未知移除列出可移除项", () => {
+	const baseline = { [SDK_PACKAGE]: "1.6.1", [MEMORY_PACKAGE]: "^0.1.42" };
+	const merged = resolveDependencies(
+		{ [SDK_PACKAGE]: "1.6.1", [MEMORY_PACKAGE]: "^0.1.42", "old-ext": "file:./old" },
+		baseline,
+		{ "new-ext": "^2.0" },
+		["old-ext"],
+	);
+	assert.deepEqual(merged, { [SDK_PACKAGE]: "1.6.1", [MEMORY_PACKAGE]: "^0.1.42", "new-ext": "^2.0" });
+	assert.throws(() => resolveDependencies(baseline, baseline, {}, [SDK_PACKAGE]), /清单管理/);
+	assert.throws(() => resolveDependencies({ "a": "1.0.0" }, baseline, {}, ["nope"]), /可移除/);
+	assert.throws(() => resolveDependencies({}, baseline, { [SDK_PACKAGE]: "9.9.9" }), /清单管理/);
+});
+
+test("BRD-002 R1：本地包覆盖 registry 包名即冲突；本地→本地为升级不拦", () => {
+	const declared = { "shared-name": "1.2.3", "prev-local": "file:./prev", "pure": "^1.0" };
+	const staged = { "shared-name": "file:/tmp/shared", "prev-local": "file:./next", "pure": "1.0.0" };
+	assert.deepEqual(localConflicts(declared, staged), ["shared-name"]);
+});
+
+test("BRD-002 R6：报告带来源与漂移标记；file: 规格进依赖清单合法", (t) => {
+	const dir = stateDir(t);
+	const root = path.join(dir, "runtime", "releases", "release-abc123");
+	fs.mkdirSync(root, { recursive: true });
+	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: {
+		[SDK_PACKAGE]: "1.6.1", "local-ext": "file:./my-ext", "range-ext": "^1.2", "latest-ext": "latest", "pin-ext": "2.3.3",
+	} }));
+	for (const [name, version] of [[SDK_PACKAGE, "1.6.1"], ["local-ext", "3.1.4"], ["range-ext", "1.4.1"], ["latest-ext", "5.5.0"], ["pin-ext", "2.3.3"]] as const) {
+		const pkg = path.join(root, "node_modules", name);
+		fs.mkdirSync(pkg, { recursive: true });
+		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name, version }));
+	}
+	const report = runtimeReport(root);
+	assert.match(report, /local-ext@3\.1\.4（本地）/);
+	assert.match(report, /range-ext@1\.4\.1（范围，更新时可能漂移）/);
+	assert.match(report, /latest-ext@5\.5\.0（范围，更新时可能漂移）/);
+	assert.match(report, /pin-ext@2\.3\.3/);
+	assert.doesNotMatch(report, /pin-ext@2\.3\.3（/);
+});
+
+test("BRD-002 R2：扩展冒烟——健康包通过、坏包指名报错", async (t) => {
+	const dir = stateDir(t);
+	for (const [name, body] of [["good-ext", "export const ok = 1;"], ["bad-ext", "throw new Error('boom at import');"]] as const) {
+		const pkg = path.join(dir, "node_modules", name);
+		fs.mkdirSync(pkg, { recursive: true });
+		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name, type: "module", main: "index.js" }));
+		fs.writeFileSync(path.join(pkg, "index.js"), body);
+	}
+	await verifyExtensions(dir, ["good-ext"], { ...process.env });
+	await assert.rejects(verifyExtensions(dir, ["good-ext", "bad-ext"], { ...process.env }), /bad-ext.*boom at import/);
 });
 
 test("更新或安装期间同状态目录拒绝另一项修改，失败后释放锁", async (t) => {

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | 草案（待评审） |
+| 状态 | 已实现（2026-12-01，R1–R6 全量落地） |
 | 日期 | 2026-12-01 |
 | 范围 | 私有 Pi 运行时与扩展安装链路（`src/ops/pi-runtime.ts`、`src/infra/sdk.ts`、`src/agent/session.ts` 扩展发现、`src/ops/ops.ts` /update 联动） |
 | 需求一句话 | `minipibot pi install` 支持从**本地**安装扩展包（npm tarball / 源码目录），不依赖 npm registry 可达 |
