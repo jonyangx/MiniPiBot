@@ -8,12 +8,15 @@ import { runCodingCommand } from "./coding-exec.ts";
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
 
-function checkedPath(root: string, name: string, allowMissing = false): string {
+function checkedPath(root: string, name: string, allowMissing = false, readRoots: string[] = []): string {
 	if (name.includes("\0") || name.startsWith("~")) throw new Error("请使用工作区内的路径。");
 	const destination = path.resolve(root, name);
-	if (!containsPath(root, destination)) throw new Error("路径不在当前工作区内。");
-	let current = root;
-	for (const part of path.relative(root, destination).split(path.sep).filter(Boolean)) {
+	// readRoots：额外语义根（只读放行 <stateDir>/skills 技能正文——loadSkills 子会话
+	// 按绝对路径 read SKILL.md）；写路径绝不传 readRoots，工作区边界不变。
+	const base = [root, ...readRoots].find((candidate) => containsPath(candidate, destination));
+	if (!base) throw new Error("路径不在当前工作区内。");
+	let current = base;
+	for (const part of path.relative(base, destination).split(path.sep).filter(Boolean)) {
 		current = path.join(current, part);
 		const stats = fs.lstatSync(current, { throwIfNoEntry: false });
 		if (!stats && allowMissing) break;
@@ -24,8 +27,8 @@ function checkedPath(root: string, name: string, allowMissing = false): string {
 	return destination;
 }
 
-async function readFile(root: string, name: string): Promise<Buffer> {
-	const file = await fs.promises.open(checkedPath(root, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+async function readFile(root: string, name: string, readRoots: string[] = []): Promise<Buffer> {
+	const file = await fs.promises.open(checkedPath(root, name, false, readRoots), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
 	try {
 		const stat = await file.stat();
 		if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_FILE_BYTES) throw new Error("只能读取工作区内最多 2 MiB 的普通文件。");
@@ -45,10 +48,10 @@ async function writeFile(root: string, name: string, content: string): Promise<v
 	} finally { await file.close(); }
 }
 
-function fileTools(sdk: PiSdk, root: string): NativeTool[] {
-	const read = (name: string) => readFile(root, name);
+function fileTools(sdk: PiSdk, root: string, readRoots: string[]): NativeTool[] {
+	const read = (name: string) => readFile(root, name, readRoots);
 	const write = (name: string, content: string) => writeFile(root, name, content);
-	const access = (name: string) => fs.promises.access(checkedPath(root, name), fs.constants.R_OK);
+	const access = (name: string) => fs.promises.access(checkedPath(root, name, false, readRoots), fs.constants.R_OK);
 	return [
 		sdk.createReadTool(root, { operations: { readFile: read, access } }),
 		sdk.createWriteTool(root, { operations: {
@@ -78,7 +81,10 @@ export interface CodingBashGate {
 }
 
 function definitions(sdk: PiSdk, root: string, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): NativeTool[] {
-	const tools = fileTools(sdk, root);
+	// 技能目录只读放行（与 coding-agent 的 loadSkills: true 配套：SDK 技能段指示模型
+	// 用 read 按绝对路径读 SKILL.md；write/edit/ls/find/grep/bash 仍限工作区）。
+	const readRoots = [path.join(config.stateDir, "skills")];
+	const tools = fileTools(sdk, root, readRoots);
 	// 2026-12 去沙箱（用户拍板）：编码 bash 不再 bwrap 隔离，改门禁链（同聊天信任模型）——
 	// 敏感/硬拒文本扫描 → auto-reviewer（allow 一次放行/deny 带理由/ask 转审批卡）；
 	// 编码命令是 shell 串（管道/重定向合法），不适用白名单 bash 的元字符拒绝。
@@ -112,7 +118,8 @@ export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, conf
 			const params = input && typeof input === "object" ? input : {};
 			const requested = "path" in params ? params.path : ".";
 			if (typeof requested !== "string") throw new Error("工作区路径必须是文本。");
-			const checked = checkedPath(root, requested, name === "write");
+			// 仅 read 放行 skills 目录（只读）；其余工具维持工作区边界。
+			const checked = checkedPath(root, requested, name === "write", name === "read" ? [path.join(config.stateDir, "skills")] : []);
 			return tool.execute(id, { ...params, path: checked }, signal, onUpdate);
 		},
 	}));

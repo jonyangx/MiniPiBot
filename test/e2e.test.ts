@@ -606,6 +606,9 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 	mkdirSync(project);
 	mkdirSync(state);
 	writeFileSync(path.join(state, "workspaces.json"), JSON.stringify({ workspaces: { project } }));
+	// 技能挂载进编码委派子会话（loadSkills: true，与安装方式无关）+ read 只读放行 skills 目录。
+	mkdirSync(path.join(state, "skills", "gate-skill"), { recursive: true });
+	writeFileSync(path.join(state, "skills", "gate-skill", "SKILL.md"), "---\nname: gate-skill\ndescription: e2e coding gate skill fixture.\n---\n\ngate-skill-body\n");
 	const config = fakeConfig(state);
 	config.adminUserids = ["admin"];
 	config.execReviewer = false; // 无 reviewer：审批链直接出卡（fail-closed 可预测）
@@ -635,9 +638,23 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		assert.match(JSON.stringify(card), /想执行以下命令，需要你的确认/);
 		assert.match(JSON.stringify(card), /标记原因：/);
 		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
+		// 4) 技能正文只读放行：read 可按绝对路径读 <stateDir>/skills（loadSkills 子会话要能加载 SKILL.md）；write 仍拒。
+		const skillBody = await tool("read").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md") });
+		assert.match(JSON.stringify(skillBody), /gate-skill-body/, "read 只读放行技能正文");
+		await assert.rejects(
+			tool("write").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md"), content: "evil" }),
+			/工作区/,
+			"技能目录只读——写入仍限工作区",
+		);
 	};
 	const factory: CodingSessionFactory = async (opts) => {
 		assert.ok(opts.customTools?.some((t) => t.name === "bash"), "子会话编码 bash（门禁链）应注入");
+		assert.equal(opts.loadSkills, true, "子会话应挂载 <stateDir>/skills（技能进真正干活的编码委派会话）");
+		// 装配级断言：真实子会话系统提示含技能清单（SDK 原生渲染——子会话持有 read/bash）。
+		const probe = await createBotSession(opts);
+		try {
+			assert.ok((probe.systemPrompt ?? "").includes("gate-skill"), "编码子会话系统提示应含技能清单");
+		} finally { await probe.dispose(); }
 		return codingSessionStub(stubTools(opts.customTools ?? []), script, "done");
 	};
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, approvalGate: gate, codingSessionFactory: factory });
