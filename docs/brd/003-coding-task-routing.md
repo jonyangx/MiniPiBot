@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | 部分落地（R1–R4 已实现、e2e 断言待补；R6 执行后端待评审） |
+| 状态 | 部分落地（R1–R4 已落地，含 e2e 装配级断言；R3 边界断言与超时/锁忙用例待补；R6 执行后端待评审） |
 | 日期 | 2026-12-01（重构：并入 Hermes Agent 参照方案） |
 | 范围 | 编码链路（`src/chat/coding-agent.ts`、`src/chat/assembly.ts`、`src/chat/commands.ts` /code、`src/chat/router.ts` CodingAccess、`tools/pi-coding.ts`、`tools/coding-exec.ts`、`src/infra/workspaces.ts`） |
 | 需求一句话 | 编码任务确定性走 pi_code_agent 委派（inMemory 子会话 + 工作区落盘验证 + 交代产物）；命令执行边界以「执行后端」抽象承载——默认 local（门禁链直跑宿主），可选 docker 持久容器（Hermes 式默认加固） |
@@ -59,7 +59,7 @@
 
 **落地**：`src/chat/coding-agent.ts:24-29`（规则）、`coding-agent.ts:126-128`（promptGuidelines）、`src/chat/assembly.ts:235`（注入点：有 workspace = 路由规则，无 workspace = 边界规则）。
 
-**验收（e2e 待补，按 AGENTS.md 装配级断言标准）**：privileged 会话系统提示含路由规则、工具面 = pi_code_agent（无直接 read/bash 7 件）；「写一个统计文件数的脚本并运行」在工作区产出文件且回复含路径；「解释这段代码」无文件写入。
+**验收（已落地，`test/e2e.test.ts`）**：privileged 会话系统提示含路由规则（含 pi_code_agent 字样）、工具面 = pi_code_agent（旧 7 件 read/write/edit/ls/find/grep/bash 全部撤除）；stub 工厂驱动真装配委派：write→edit→read 全链路落盘工作区、结果含宿主标注路径、「解释这段代码」类无副作用路径由 R1 规则约束（模型行为面，装配层已 pin 规则注入）。
 
 ### R2 编码委派会话形态（P1，方案 A 已拍板落地）
 
@@ -69,7 +69,7 @@
 
 **已确认取舍**：文件即状态——子会话不延续聊天上下文，每次委派由主会话模型把任务意图 + 工作区现状组进 task；编码中途追加指示需重新委派（换上下文隔离）。主会话轮预算仍按 resource.coding 存在与否取 600s，实际编码工作由子会话承担，主轮 abort 即子会话中止。
 
-**验收（e2e 待补）**：委派后主 transcript 不含子会话工具调用记录；子会话超时返回失败摘要且主会话仍可用；同 workspace 第二笔委派报忙（锁互斥）。
+**验收（已落地，`test/e2e.test.ts`）**：`/code pi` 经 runPi 直委派不触主会话 LLM、主 transcript 不含子会话编码过程；门禁链经真实 pi_code_agent 闭包全链路（敏感 DENIED / 硬拒 FORBIDDEN / 审批卡 → /approve 执行）。待补：子会话超时返回失败摘要、同 workspace 第二笔委派报忙（锁互斥）用例。
 
 ### R3 非 privileged 编码任务标准应答（P1，已落地）
 
@@ -77,7 +77,7 @@
 
 **落地**：`src/chat/coding-agent.ts:32-36`（CODING_BOUNDARY_RULES，替代原 CAPABILITY_HINT 编码散句）。
 
-**验收（e2e 待补）**：普通单聊/群聊系统提示含边界规则、工具面无 pi_code_agent。
+**验收（待补）**：e2e 断言普通单聊/群聊系统提示含 CODING_BOUNDARY_RULES、工具面无 pi_code_agent（注入逻辑已落地，断言用例待加）。
 
 ### R4 编码完成的现场交代（P2，已落地）
 
@@ -85,7 +85,7 @@
 
 **落地**：`src/chat/coding-agent.ts:94`（宿主头）、`coding-agent.ts:42`（子会话提示）。
 
-**验收（e2e 待补）**：委派结果头部含工作区路径；子会话系统提示含交代要求。
+**验收（已落地）**：e2e 断言委派结果头部含工作区路径（宿主标注）；子会话系统提示含交代要求（源码单点）。
 
 ### R5 定时任务编码边界（P2，文档）
 
