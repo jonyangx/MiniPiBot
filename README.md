@@ -38,6 +38,24 @@ tail -f "$HOME/.minipibot/logs/launcher.log"  # Ctrl+C 退出日志查看
 "$HOME/.minipibot/bin/minipibot" pi list    # 查看私有 SDK 和扩展版本
 ```
 
+## 重复任务与脚本执行
+
+Bot 默认每 10 轮单聊检查近期请求和记忆。发现有复用价值的重复任务时，会发送依据和 Skill 草稿。回复 `/skill adopt` 后，Bot 在后台构建并通知结果。构建成功后，新会话会加载这个 Skill，发送 `/new` 可以立即开启新会话。用 `/skill` 查看提案或构建进度。
+
+管理员单聊中，通过 `/approve` 执行的 Bash 脚本出错时，Bot 会结合预期结果、退出状态和输出诊断。如果能安全重跑，Bot 会提交含验证步骤的修订稿，等待再次批准后执行。
+
+## 企微定时任务
+
+在管理员单聊中直接描述频率、时间和任务，例如：
+
+- `定时每天7点，查询深圳天气情况`
+- `定时每天6点，查询BBC新闻，整理3段学习资料，有中英对照，精读学习，包括词汇和短语，句子联想。`
+- `每周一上午七点半查询深圳天气` 或 `每隔30分钟检查 https://example.com`。
+
+Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送结果。确认结果后发送 `/schedule enable`，任务立即生效。后续由 MiniPiBot 进程内调度，结果回到创建任务的单聊，无需逐次审批。发送 `/schedule list` 查看任务编号、`/schedule remove <编号>` 移除任务，或 `/schedule cancel` 放弃草稿。重新描述任务可替换待试跑的草稿。
+
+每天或每周的任务默认使用 `Asia/Shanghai`。可用 `MINIPIBOT_WORKFLOW_TIMEZONE` 指定新任务的 IANA 时区。Bot 每分钟检查一次，到期任务串行执行。重启后保留已启用任务，错过超过约 5 分钟的执行不会补发。工作流可以读取公开网页并整理结果，深圳天气默认使用 Open-Meteo，BBC 新闻默认使用其公开 RSS。
+
 ## 更新
 
 - **私有 Pi SDK 和扩展**用 `~/.minipibot/bin/minipibot pi update --extensions` 更新，再运行 `restart.sh` 或用 systemd 重启。服务启动后会清理闲置的旧运行时。
@@ -50,10 +68,13 @@ tail -f "$HOME/.minipibot/logs/launcher.log"  # Ctrl+C 退出日志查看
 |---|---|
 | `~/.minipibot/.env` | 模型密钥、企微凭据和环境变量 |
 | `~/.minipibot/models.json` | OpenAI 兼容端点、Ollama、vLLM 等模型目录 |
-| `~/.minipibot/jobs.json` | 定时任务的运行间隔和提示词 |
+| `~/.minipibot/jobs.json` | 通过本机 `setup job` 配置的间隔任务 |
+| `~/.minipibot/scheduled-workflows.json` | 已启用的企微定时工作流，由 Bot 管理 |
 | `~/.minipibot/hooks.json` | 消息、轮次结束和命令事件的 hooks |
 | `MINIPIBOT_ADMIN_USERIDS` | 逗号分隔的企微管理员 ID，可在单聊使用运维工具 |
 | `MINIPIBOT_APPROVAL_MODE` | `admin`（默认）：管理员单聊白名单外命令转三级审批卡；`off` = 纯白名单拒绝 |
+| `MINIPIBOT_LOG_MAX_BYTES` / `MINIPIBOT_LOG_FILES` | 日志轮转：默认单文件 100 MiB、保留 3 个，最旧覆盖 |
+| `MINIPIBOT_TMP_CLEANUP` / `_DAYS` / `_HOUR` | 每天默认 4 点清理 3 天前的 `tmp` 临时文件；`MINIPIBOT_TMP_CLEANUP=0` 关闭 |
 | `MINIPIBOT_CODING_TIMEOUT_MS` | `600000`：编码任务超时（模型编码轮与外部 CLI 共用） |
 | `WECOM_NOTIFY_CHATID` | 任务推送目标，单聊填 userid，群聊填 chatid |
 | `MINIPIBOT_STATE_DIR` | 覆盖状态目录，默认 `~/.minipibot` |

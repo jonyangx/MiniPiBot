@@ -126,7 +126,7 @@ flowchart LR
 <a id="hotspot-runtime"></a>
 **`inferred`** Pi 工作区 Bash 与外部引擎共用创建进程和超时终止实现。网络命名空间、HOME 或二进制装载方式的改动影响两种调用方和不同平台。
 
-来源: tools/coding-sandbox.ts:24 (hasCodingSandbox) [查看源码](../../tools/coding-sandbox.ts#L24)；来源: src/chat/assembly.ts:174 (executeExternal) [查看源码](../../src/chat/assembly.ts#L174)
+来源: tools/coding-exec.ts (runCodingCommand/runExternalEngine) [查看源码](../../tools/coding-exec.ts)；来源: src/chat/assembly.ts:174 (executeExternal) [查看源码](../../src/chat/assembly.ts#L174)
 
 ## 数据所有权与变更影响
 

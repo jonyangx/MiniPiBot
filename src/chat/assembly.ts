@@ -3,13 +3,15 @@ import { createBotSession, openChatSessionManager, persistNewChatSession, runTur
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
+import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./skill-reflection.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
-import { createScriptShellTool } from "../../tools/script-shell.ts";
-import { createPiCodingTools } from "../../tools/pi-coding.ts";
+import { createExecReviewer } from "../../tools/exec-reviewer.ts";
+import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
+import { createPiCodingTools, type CodingBashGate } from "../../tools/pi-coding.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
 import { runExternalCoding } from "../../tools/external-coding.ts";
@@ -103,6 +105,18 @@ export function chatToolsFor(meta: ChatMeta, toolset: ChatToolset, trust: ChatTr
  * 错误路径逐字保留：memory 创建成功但会话创建失败时必须回收 memory 资源再抛出。
  * transcriptFile 供 ChatRouter sweep 检查活跃会话的 JSONL 增长（超限 retire → 重开轮转）。
  */
+/**
+ * 无工具会话（非管理员单聊/群聊）的能力说明：防编造、防把脚本交给用户手动执行、引导「配对」。
+ * 根治「会话里没有工具 → 模型把脚本贴给用户跑」的反模式（安全原则：bot 无法核验脚本安全性）。
+ */
+const CAPABILITY_HINT = [
+	"## 能力说明（本会话）",
+	"- 本会话没有联网与执行工具（无 bash、无网页读取、无脚本执行）。",
+	"- 不要编造外部实时信息（天气、行情、新闻等一律不得虚构）。",
+	"- 不要把可执行脚本或命令交给用户手动执行（bot 无法核验脚本安全性；这是安全原则）。",
+	"- 用户需要运维/联网能力时，请提示其在与 bot 的单聊中发送「配对」，按回复在后台执行配对指令即可成为管理员。",
+].join("\n");
+
 async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, model: BotModel, page: string): Promise<string> {
 	const session = await createBotSession({ config, modelRuntime, model, loadExtensions: false, loadSkills: false });
 	try {
@@ -119,7 +133,7 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -132,6 +146,7 @@ export async function createChatResource(
 		const tools = chatToolsFor(opts.meta, opts.toolset, opts.trust);
 		// 审批模式：管理员单聊将共享 bash 工具替换为带审批钩子的按会话实例（bash 无共享可变状态，安全）。
 		const approvalGate = opts.approvalGate;
+		const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
 		if (privileged && approvalGate && config.approvalMode === "admin") {
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
@@ -141,10 +156,10 @@ export async function createChatResource(
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
 				needsApprovalVerdict: true,
-				onNeedsApproval: (command) => approvalGate.request(
-					{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup },
-					command,
-				),
+				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
+				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
+				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
+				onMissReview: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
 			});
 			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
 			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
@@ -154,16 +169,36 @@ export async function createChatResource(
 				timeoutMs: config.turnTimeoutMs,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
-				onNeedsApproval: (script) => approvalGate.request(
-					{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup },
+				onNeedsApproval: (script, goal) => approvalGate.request(
+					gateMeta,
 					script,
-					{ kind: "script" },
+					{ kind: "script", goal },
 				),
+			}));
+			// 已采纳 skill 固定脚本：采纳即审批（哈希绑定防内容漂移），执行免审批；
+			// 敏感/硬拒扫描仍生效（采纳不免除），注入范围与 run_shell_script 相同。
+			tools.push(createRunAdoptedSkillTool({
+				tmpDir: config.tmpDir,
+				cwd: config.stateDir,
+				timeoutMs: config.turnTimeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				resolveScript: (name) => readAdoptedScript(config, name),
 			}));
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
-		if (workspace) tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config.turnTimeoutMs));
+		if (workspace) {
+			// 编码 bash 门禁（去沙箱后的统一信任模型）：privileged 会话接 auto-reviewer + 审批；
+			// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
+			const codingBashGate: CodingBashGate | undefined = privileged ? {
+				review: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
+				requestApproval: approvalGate && config.approvalMode === "admin"
+					? (command: string, why?: string) => approvalGate.request(gateMeta, command, { why })
+					: undefined,
+			} : undefined;
+			tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs, codingBashGate));
+		}
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,
@@ -171,14 +206,24 @@ export async function createChatResource(
 			sessionManager,
 			loadExtensions: privileged,
 			webAccess: privileged,
+			hint: opts.trust === "none" ? CAPABILITY_HINT : undefined,
+			// 无 read/bash 工具的会话：已采纳 skills 正文由宿主注入（SDK 只在有 read/bash 时才列 skills）；
+			// admin/operator 有 pi coding 工具，走 SDK 原生 skills 机制，不重复注入。
+			extraPrompt: privileged ? undefined : adoptedSkillsPrompt(config),
 			customTools: tools,
 			memory,
 		});
 		try {
-			const detach = memory?.attachExtraction(session);
+			// 生命周期退订：memory 抽取和完整对话结束时触发的 skill 反思。
+			const detaches = [
+				memory?.attachExtraction(session),
+				opts.skillReflection && memory ? opts.skillReflection.attach(session, opts.key, memory) : undefined,
+			];
+			const detach = () => { for (const d of detaches) d?.(); };
 			if (opts.fresh) persistNewChatSession(sessionManager);
 			return {
 				session,
+				trust: opts.trust,
 				web: privileged && opts.toolset.readPublicPage ? {
 					read: opts.toolset.readPublicPage,
 					summarize: (page) => summarizePage(config, runtime.modelRuntime, session.model ?? runtime.model, page),

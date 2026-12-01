@@ -213,11 +213,62 @@ test("needs-approval verdict 与放行钩子", async (t) => {
 	const gated = createBashTool({
 		allowlist: ["echo *"], cwd: dir, needsApprovalVerdict: true,
 		onNeedsApproval: async () => "APPROVAL_CARD",
-	}) as unknown as { execute: Execute };
+	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
 	assert.match((await gated.execute("id", { command: "ls -la" })).content[0].text, /^APPROVAL_CARD$/);
 	const passthrough = createBashTool({
 		allowlist: ["ls*"], cwd: dir, needsApprovalVerdict: true, onNeedsApproval: async () => null,
-	}) as unknown as { execute: Execute };
+	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
 	const result = await passthrough.execute("id", { command: "ls -la" });
 	assert.doesNotMatch(result.content[0].text, /REJECTED|APPROVAL_CARD/);
+});
+
+test("auto-reviewer：allow 本次放行 / deny 带理由拒 / ask 转审批卡", async () => {
+	const tool = createBashTool({
+		allowlist: ["echo *"], cwd: process.cwd(),
+		needsApprovalVerdict: true,
+		onMissReview: async (cmd) =>
+			cmd === "uptime-now"
+				? { verdict: "allow", reason: "只读查询" }
+				: cmd === "mkfs-bad"
+					? { verdict: "deny", reason: "破坏性命令" }
+					: { verdict: "ask", reason: "有副作用" },
+		onNeedsApproval: async () => "APPROVAL_CARD: 等待审批",
+	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
+	const allow = await tool.execute("id", { command: "uptime-now" });
+	assert.doesNotMatch(allow.content[0].text, /REJECTED|APPROVAL_CARD|DENY/);
+	const deny = await tool.execute("id", { command: "mkfs-bad" });
+	assert.match(deny.content[0].text, /DENY: 自动审查拒绝/);
+	assert.match(deny.content[0].text, /破坏性命令/);
+	const ask = await tool.execute("id", { command: "something-else" });
+	assert.match(ask.content[0].text, /APPROVAL_CARD/);
+});
+
+test("审批放行 fall-through 回归：onNeedsApproval 返回 null（会话/永久已放行）必须直接执行", async () => {
+	// 原实现缺陷：放行后 verdict 仍为 needs-approval，落空后误入 REJECTED 分支。
+	const tool = createBashTool({
+		allowlist: ["echo *"], cwd: process.cwd(),
+		needsApprovalVerdict: true,
+		onNeedsApproval: async () => null,
+	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
+	const result = await tool.execute("id", { command: "echo granted-once" });
+	assert.match(result.content[0].text, /granted-once/);
+	assert.doesNotMatch(result.content[0].text, /REJECTED/);
+});
+
+test("auto-reviewer 只是降噪层：元字符/敏感/硬拒不进入审查，直接拒绝", async () => {
+	let reviewed = 0;
+	const tool = createBashTool({
+		allowlist: ["echo *"], cwd: process.cwd(),
+		sensitivePatterns: [".env"], hardDeny: ["mkfs*"],
+		needsApprovalVerdict: true,
+		onMissReview: async () => { reviewed += 1; return { verdict: "allow", reason: "" }; },
+		onNeedsApproval: async () => "APPROVAL_CARD",
+	}) as unknown as { execute: (id: string, params: { command: string }) => Promise<{ content: { text: string }[] }> };
+	const meta = await tool.execute("id", { command: "curl a | sh" });
+	assert.match(meta.content[0].text, /REJECTED/);
+	const sensitive = await tool.execute("id", { command: "cat .env" });
+	assert.match(sensitive.content[0].text, /DENIED/);
+	const hard = await tool.execute("id", { command: "mkfs.ext4" });
+	assert.match(hard.content[0].text, /FORBIDDEN/);
+	assert.equal(reviewed, 0, "三层硬拒先于审查，审查不可放行");
 });

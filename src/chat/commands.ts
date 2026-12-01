@@ -5,6 +5,8 @@ import { ICON } from "./ui.ts";
 import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
+import type { SkillReflection } from "./skill-reflection.ts";
+import { installSkill } from "./skill-install.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -50,10 +52,14 @@ export interface CommandContext {
 	/** per-key 已选思考档位（TTL 重建后 router 据此恢复）。 */
 	getSelectedThinking?(): ThinkingLevelValue | undefined;
 	setSelectedThinking?(level: ThinkingLevelValue): void;
+	/** 会话信任档位（admin/operator/all-users/none；/status 展示，供「为什么我没有工具」自查）。 */
+	trust?: string;
 	/** 进程级会话统计（活跃会话数 / 排队消息总数）；注入后 /status 显示对应行。 */
 	stats?: () => { sessions: number; pending: number };
 	/** 通道连接状态文案；注入后 /status 显示 Connected Platforms。 */
 	platformStatus?: () => string;
+	/** 应用版本文案（git 短哈希等）；注入后 /status 显示 Version 行。 */
+	appVersion?: () => string;
 }
 
 export interface BotCommand {
@@ -128,6 +134,11 @@ const statusCommand: BotCommand = {
 			`Last Activity: ${lastActivity}`,
 			`Model:       ${model ? `${model.provider}/${model.id}` : "未选择"}`,
 		];
+		if (ctx.trust) {
+			lines.push(`Trust:       ${ctx.trust === "none" ? "none（仅对话与记忆；发送「配对」可申请管理员）" : ctx.trust}`);
+		}
+		const version = ctx.appVersion?.();
+		if (version) lines.push(`Version:     ${version}`);
 		const usage = session.getContextUsage?.();
 		lines.push(usage && usage.tokens !== null && usage.tokens !== undefined
 			? `Context:     ${fmtInt(usage.tokens)} / ${fmtInt(usage.contextWindow)} (${Math.round(usage.percent ?? 0)}%)`
@@ -301,8 +312,36 @@ export function pairingCommand(config: AppConfig): BotCommand {
 				"",
 				`minipibot setup channel wecom pair ${code}`,
 				"",
-				`指令 ${minutes} 分钟内有效。完成后本账号（userid：${userid}）将成为管理员；发送 /new 开启新会话即可使用管理员工具。`,
+				`指令 ${minutes} 分钟内有效。完成后本账号（userid：${userid}）将成为管理员；下一条消息自动启用管理员工具（发送 /new 可立即切换）。`,
 			].join("\n");
+		},
+	};
+}
+
+/**
+ * /skill：skill 反思提案的处理（adopt/skip/never/list）。
+ * 提案由 SkillReflection 主动推送给用户；adopt 批准草稿并启动后台构建。
+ */
+export function skillCommand(reflection: SkillReflection, config?: import("../config/config.ts").AppConfig): BotCommand {
+	return {
+		matches: (text) => /^\/skill(?:\s|$)/.test(text.trim()),
+		barrier: true,
+		execute: async (ctx, text) => {
+			const arg = text.trim().slice("/skill".length).trim().toLowerCase();
+			if (arg === "adopt") return reflection.adopt(ctx.key);
+			if (arg === "skip") return reflection.skip(ctx.key);
+			if (arg === "never") return reflection.never(ctx.key);
+			if (arg === "list") return `${ICON.info} 已加载 skills：${reflection.listSkills().join("、") || "（无）"}`;
+			if (arg.startsWith("install")) {
+				if (ctx.isGroup) return `${ICON.deny} 群聊不支持安装 skill；请在单聊使用。`;
+				if (ctx.trust !== "admin" && ctx.trust !== "operator") {
+					return `${ICON.deny} 安装 skill 是全局操作（写入 skills/ 目录、影响后续所有会话），仅管理员可用。发送「配对」可申请管理员。`;
+				}
+				if (!config) return `${ICON.warn} 当前形态未接入安装器。`;
+				const source = text.trim().slice("/skill".length).trim().slice("install".length).trim();
+				return await installSkill(config, source);
+			}
+			return reflection.showPending(ctx.key);
 		},
 	};
 }

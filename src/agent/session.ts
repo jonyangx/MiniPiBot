@@ -165,6 +165,10 @@ export async function createBotSession(opts: {
 	loadExtensions?: boolean;
 	loadSkills?: boolean;
 	webAccess?: boolean;
+	/** 会话能力说明（无工具会话的引导：防编造/防贴脚本/引导配对）；由 assembly 按信任档位注入。 */
+	hint?: string;
+	/** 宿主额外系统提示段（如已采纳 skills 正文，供无 read/bash 的会话复用）；由 assembly 注入。 */
+	extraPrompt?: string;
 }): Promise<AgentSession> {
 	const { config } = opts;
 	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager } = await loadSdk(config.stateDir);
@@ -194,7 +198,7 @@ export async function createBotSession(opts: {
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
 		}),
-		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
+		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(opts.hint ? [opts.hint] : []), ...(opts.extraPrompt ? [opts.extraPrompt] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
 	});
 	await loader.reload();
 
@@ -309,4 +313,26 @@ export async function runTurn(
 export async function memoryModelRegistry(stateDir: string, modelRuntime: ModelRuntime) {
 	const { ModelRegistry } = await loadSdk(stateDir);
 	return new ModelRegistry(modelRuntime);
+}
+
+/**
+ * 一次性 LLM 调用（无工具无扩展的独立会话 + runTurn）：宿主侧后台分析用
+ * （skill 反思、命令风险审查等——镜像 summarizePage 模式，调用方自备角色前缀）。
+ */
+export function createOneShotAsk(
+	config: AppConfig,
+	runtime: { modelRuntime: ModelRuntime; model: BotModel },
+	opts?: { timeoutMs?: number },
+): (prompt: string) => Promise<string> {
+	return async (prompt) => {
+		const session = await createBotSession({
+			config, modelRuntime: runtime.modelRuntime, model: runtime.model,
+			loadExtensions: false, loadSkills: false,
+		});
+		try {
+			const answer = await runTurn(session, prompt, { timeoutMs: opts?.timeoutMs ?? config.turnTimeoutMs });
+			if (!answer.text) throw new Error(answer.timedOut ? "一次性调用超时。" : "未返回结果。");
+			return answer.text;
+		} finally { await session.dispose(); }
+	};
 }

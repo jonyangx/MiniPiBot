@@ -4,20 +4,24 @@
  * 工具确实注入会话、系统提示确实带记忆快照、白名单在真会话工具上生效。
  */
 import assert from "node:assert/strict";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
+import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
 import { createBashTool } from "../tools/bash.ts";
+import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
+import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
+import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
 import { fakeConfig } from "./helpers.ts";
-import { hasCodingSandbox } from "../tools/coding-sandbox.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -140,7 +144,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 	try {
 		const session = resource.session as AgentSession;
 		const tools = session.getActiveToolNames();
-		for (const name of ["read", "write", "edit", "grep", "find", "ls"]) assert.ok(tools.includes(name), name);
+		for (const name of ["read", "write", "edit", "grep", "find", "ls", "bash"]) assert.ok(tools.includes(name), name);
 		assert.ok(!tools.includes("claude_code"));
 		assert.match(await router.handle(key, "/work", meta), /scratch/);
 		assert.match(await router.handle(key, "/work project", meta), /project/);
@@ -170,7 +174,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.equal(readFileSync(path.join(project, "index.txt"), "utf8"), "hello MiniPiBot");
 		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
 		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
-		if (hasCodingSandbox()) {
+		{
 			assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
 			assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
@@ -325,6 +329,9 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 	try {
 		const names = (before.session as AgentSession).getActiveToolNames();
 		assert.ok(!names.includes("fetch_url"), `未配对不应有管理员工具: ${names}`);
+		// 无工具会话能力说明：防贴脚本反模式 + 引导配对（治「只有 memory 工具→贴脚本给用户跑」）
+		assert.ok((before.session as AgentSession).systemPrompt.includes("不要把可执行脚本"), "系统提示应禁止把脚本交给用户手动执行");
+		assert.ok((before.session as AgentSession).systemPrompt.includes("配对"), "系统提示应引导配对申请管理员");
 	} finally { before.detach?.(); await before.session.dispose(); before.shutdown?.(); }
 
 	// 2) 后台完成配对（写 pairings.json）→ trustFor 动态识别为 admin
@@ -341,6 +348,7 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 		const names = session.getActiveToolNames();
 		assert.ok(names.includes("run_shell_script"), `审批模式管理员会话应有 run_shell_script: ${names}`);
 		assert.ok(names.includes("run_whitelisted_command"));
+		assert.ok(names.includes("run_adopted_skill"), "审批模式管理员会话应有 run_adopted_skill（采纳即审批，免重批）");
 		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
 	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
 
@@ -372,4 +380,226 @@ test("e2e: /thinking 在真实会话即时切换思考档位（命令直答不�
 	assert.match(await router.handle(key, "/thinking off", meta), /已设置思考档位：off/);
 	assert.equal((resource!.session as AgentSession).thinkingLevel, "off", "/thinking 应在真实会话即时生效");
 	assert.match(await router.handle(key, "/thinking", meta), /当前思考档位：off/);
+});
+
+test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提交修订稿 → 重新审批 → 核验产物", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-script-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const outputFile = path.join(dir, "report.txt");
+	const revised = "printf 'approval-flow-ok\\n' > report.txt\ngrep -Fx approval-flow-ok report.txt";
+	const repairPrompts: string[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		executeScript: (script) => executeShellScript({ tmpDir: config.tmpDir, cwd: dir, timeoutMs: 5_000 }, script),
+		repairScript: createScriptRepair(async (prompt) => {
+			repairPrompts.push(prompt);
+			return JSON.stringify({ diagnosis: "输入文件不存在，直接生成并检查报告", script: revised });
+		}, {}),
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		assert.equal(resource.trust, "admin", "资源应携带信任档位（/status 展示用）");
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { script: string; goal: string }) => Promise<{ content: { text: string }[] }>;
+		assert.match(session.systemPrompt, /脚本执行异常时/);
+		const card = await execute("id", { script: "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
+		assert.match(card.content[0].text, /想执行以下脚本，需要你的确认/);
+		assert.match(card.content[0].text, /```bash/);
+		assert.equal(existsSync(outputFile), false, "审批前没有产物");
+		const failed = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(failed ?? "", /退出码 1/);
+		assert.match(failed ?? "", /输入文件不存在，直接生成并检查报告/);
+		assert.ok(failed?.includes(revised));
+		assert.match(repairPrompts[0]!, /报告包含 approval-flow-ok/);
+		assert.match(repairPrompts[0]!, /missing-input.*No such file/);
+		assert.equal(readFileSync(outputFile, "utf8"), "", "修订稿在再次批准前尚未执行");
+		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(reply ?? "", /脚本已执行完成/);
+		assert.match(reply ?? "", /approval-flow-ok/);
+		assert.equal(readFileSync(outputFile, "utf8"), "approval-flow-ok\n");
+		assert.equal(repairPrompts.length, 1);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: skill 反思闭环——提案推送 → /skill adopt → 后台构建推送 → 新会话复用", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-skill-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.skillReflectionTurns = 2;
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:u1";
+	const notified: Array<{ chatKey: string; text: string }> = [];
+	const reflection = new SkillReflection({
+		config,
+		ask: async (prompt) => {
+			assert.match(prompt, /查一下深圳天气/);
+			assert.match(prompt, /再查一次深圳天气/);
+			return JSON.stringify({ proposals: [{
+				skillName: "weather-report",
+				title: "天气查询",
+				evidence: "两次用户请求查询深圳天气",
+				summary: "用 open-meteo 固定 API 查询天气并翻译成人话的流程",
+				draft: "## 何时使用\n用户问天气时。\n## 步骤\n1. fetch_url 调 open-meteo\n2. 解析 current 字段并总结\n```bash\necho weather-skill-ok\n```",
+			}] });
+		},
+		notify: async (chatKey, text) => { notified.push({ chatKey, text }); },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, skillReflection: reflection });
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		commands: [...defaultCommands(), skillCommand(reflection)],
+		create: async () => resource,
+	});
+	(resource.session as AgentSession).agent.streamFunction = (model) => {
+		const output = createAssistantMessageEventStream();
+		output.end({
+			role: "assistant", content: [{ type: "text", text: "天气查询结果" }],
+			api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		});
+		return output;
+	};
+	try {
+		assert.equal(await router.handle(key, "查一下深圳天气", meta), "天气查询结果");
+		assert.equal(notified.length, 0);
+		assert.equal(await router.handle(key, "再查一次深圳天气", meta), "天气查询结果");
+		assert.equal(notified.length, 1);
+		assert.match(notified[0]!.text, /weather-report/);
+		assert.match(notified[0]!.text, /\/skill adopt/);
+		const reply = await router.handle(key, "/skill adopt", meta);
+		assert.match(reply, /将在后台构建/);
+		assert.equal(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), false);
+		await reflection.waitForBuilds();
+		assert.equal(notified[1]?.chatKey, key);
+		assert.match(notified[1]?.text ?? "", /已创建 skill「weather-report」/);
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), "宿主应构建 SKILL.md");
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "script.sh")), "带 bash 围栏的草稿应落 script.sh");
+		assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-skill-ok", "脚本哈希绑定可读回");
+		// 4) 复用闭环：新会话自动加载该 skill（进入系统提示，后续对话可直接照做）
+		const fresh = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, fresh: true });
+		try {
+			assert.ok((fresh.session as AgentSession).systemPrompt.includes("weather-report"), "新会话应加载新 skill");
+		} finally { fresh.detach?.(); await fresh.session.dispose(); fresh.shutdown?.(); }
+	} finally { await router.disposeAll(); }
+});
+
+test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→ 哈希绑定 → 管理员会话直接执行", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-adopt-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+
+	// 1) 反思产出带 bash 围栏的提案 → 用户采纳（采纳即审批，脚本哈希绑定）
+	const reflection = new SkillReflection({
+		config,
+		ask: async () => JSON.stringify({ proposals: [{
+			skillName: "disk-report",
+			title: "磁盘报告",
+			evidence: "记忆中多次磁盘使用查询",
+			summary: "固定脚本汇总磁盘并输出",
+			draft: "## 步骤\n查询磁盘。\n```bash\necho adopted-skill-ok\n```",
+		}] }),
+		notify: async () => {},
+	});
+	await reflection.reflect(key, { appendSystemPrompt: ["用户每周问磁盘使用"] });
+	assert.match(reflection.adopt(key), /将在后台构建/);
+	await reflection.waitForBuilds();
+	assert.equal(readAdoptedScript(config, "disk-report"), "echo adopted-skill-ok");
+
+	// 2) 审批模式管理员会话：run_adopted_skill 直接执行（无审批卡环节）
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		const result = await execute("id", { skillName: "disk-report" });
+		assert.match(result.content[0].text, /adopted-skill-ok/, "采纳脚本免审批直接执行");
+		// 3) 未采纳名字 → 引导文案（不执行）
+		const miss = await execute("id", { skillName: "not-adopted" });
+		assert.match(miss.content[0].text, /未找到可执行的已采纳脚本/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+
+	// 4) 篡改脚本（内容漂移）→ 哈希不匹配 → 拒绝执行（防 TOCTOU）
+	const script = path.join(dir, "skills", "disk-report", "script.sh");
+	writeFileSync(script, "echo tampered");
+	const gate2 = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const drifted = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate2 });
+	try {
+		const tool = (drifted.session as AgentSession).agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		const result = await execute("id", { skillName: "disk-report" });
+		assert.match(result.content[0].text, /未找到可执行的已采纳脚本.*内容已被修改/);
+		assert.doesNotMatch(result.content[0].text, /tampered/, "漂移脚本不执行");
+	} finally { drifted.detach?.(); await drifted.session.dispose(); drifted.shutdown?.(); }
+});
+
+test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审批模式出卡、/approve 放行执行", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-gate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const project = path.join(dir, "project");
+	const state = path.join(dir, "state");
+	mkdirSync(project);
+	mkdirSync(state);
+	writeFileSync(path.join(state, "workspaces.json"), JSON.stringify({ workspaces: { project } }));
+	const config = fakeConfig(state);
+	config.adminUserids = ["admin"];
+	config.execReviewer = false; // 无 reviewer：审批链直接出卡（fail-closed 可预测）
+	config.sensitivePatterns = [".env"];
+	config.shellHardDeny = ["mkfs*"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-coding";
+	const workspace = new CodingWorkspace(config, "e2e-coding");
+	workspace.select("project");
+	const gate = new ApprovalGate({
+		stateDir: state,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const names = session.getActiveToolNames();
+		assert.ok(names.includes("bash"), "编码 bash 应注入（去沙箱后全平台）");
+		const invoke = async (name: string, params: unknown) => {
+			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
+			return tool.execute("test", params);
+		};
+		// 1) 敏感命令：文本扫描拒绝（输出含 DENIED，不执行）
+		const sensitive = await invoke("bash", { command: "cat .env" });
+		assert.match(JSON.stringify(sensitive), /DENIED/, "敏感命令拒绝文本进 bash 工具结果");
+		// 2) 硬拒命令：文本扫描拒绝
+		const hard = await invoke("bash", { command: "mkfs.ext4 /dev/sda" });
+		assert.match(JSON.stringify(hard), /FORBIDDEN/);
+		// 3) 普通命令（无 reviewer）：审批卡文本（本轮不执行）
+		const card = await invoke("bash", { command: "echo coding-e2e-gated" });
+		assert.match(JSON.stringify(card), /想执行以下命令，需要你的确认/);
+		assert.match(JSON.stringify(card), /标记原因：/);
+		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
+		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
+		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(reply ?? "", /ran:echo coding-e2e-gated/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });

@@ -146,3 +146,27 @@ test("doctor: systemd active ok / failed error", async (t) => {
 	const bad = await runDoctor(config, { ctx: mk() });
 	assert.equal(byId(bad, "service").status, "error");
 });
+
+test("doctor: 管理员/配对 bootstrap 体检——未配置 warn（指引配对），配置后 ok；审批模式说明", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-admin-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	// 无管理员：warn + 配对指引（会话只有 memory 的根因直接可见）
+	let checks = await runDoctor(config, { ctx: ctx(dir) });
+	const admin = byId(checks, "admin");
+	assert.equal(admin.status, "warn");
+	assert.match(admin.detail, /尚未配置任何管理员/);
+	assert.match(admin.suggestion ?? "", /配对/);
+	assert.equal(byId(checks, "approval").status, "ok");
+	// 配对后有管理员：ok
+	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["jon"] }));
+	checks = await runDoctor(config, { ctx: ctx(dir) });
+	assert.equal(byId(checks, "admin").status, "ok");
+	assert.match(byId(checks, "admin").detail, /配对 1 个/);
+	// 审批模式 off：info（脚本工具不注入的说明）
+	checks = await runDoctor({ ...config, approvalMode: "off" }, { ctx: ctx(dir) });
+	assert.equal(byId(checks, "approval").status, "info");
+	assert.match(byId(checks, "approval").detail, /run_shell_script 不注入/);
+	// 应用版本检查存在（info；fakeConfig repoDir 非 git → 未知）
+	assert.match(byId(checks, "app-version").detail, /未知|^[0-9a-f]+$/);
+});

@@ -1322,31 +1322,29 @@
       "source": "tools/bash.ts:1"
     },
     {
-      "module": "tools/coding-sandbox.ts",
-      "local_imports": [],
+      "module": "tools/coding-exec.ts",
+      "local_imports": [
+        "./script-shell.ts"
+      ],
       "exports": [
         {
-          "symbol": "SandboxRequest",
-          "source": "tools/coding-sandbox.ts:9"
+          "symbol": "CodingCommandOptions",
+          "source": "tools/coding-exec.ts:5"
         },
         {
-          "symbol": "hasCodingSandbox",
-          "source": "tools/coding-sandbox.ts:24"
+          "symbol": "runCodingCommand",
+          "source": "tools/coding-exec.ts:38"
         },
         {
-          "symbol": "SandboxResult",
-          "source": "tools/coding-sandbox.ts:49"
-        },
-        {
-          "symbol": "runInCodingSandbox",
-          "source": "tools/coding-sandbox.ts:55"
+          "symbol": "runExternalEngine",
+          "source": "tools/coding-exec.ts:91"
         },
         {
           "symbol": "resolveEngineExecutable",
-          "source": "tools/coding-sandbox.ts:119"
+          "source": "tools/coding-exec.ts:127"
         }
       ],
-      "source": "tools/coding-sandbox.ts:1"
+      "source": "tools/coding-exec.ts:1"
     },
     {
       "module": "tools/doc-read.ts",
@@ -1393,7 +1391,7 @@
       "local_imports": [
         "../src/config/config.ts",
         "../src/infra/logger.ts",
-        "./coding-sandbox.ts"
+        "./coding-exec.ts"
       ],
       "exports": [
         {
@@ -1489,7 +1487,7 @@
       "local_imports": [
         "../src/infra/sdk.ts",
         "../src/infra/workspaces.ts",
-        "./coding-sandbox.ts"
+        "./coding-exec.ts"
       ],
       "exports": [
         {

@@ -356,14 +356,6 @@
       "source": "tools/bash.ts:86"
     },
     {
-      "type": "SandboxRequest",
-      "source": "tools/coding-sandbox.ts:9"
-    },
-    {
-      "type": "SandboxResult",
-      "source": "tools/coding-sandbox.ts:49"
-    },
-    {
       "type": "DocToolOptions",
       "source": "tools/doc-read.ts:41"
     },

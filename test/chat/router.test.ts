@@ -381,3 +381,48 @@ test("配对指令：单聊「配对」生成 6 位配对码指令；群聊门�
 		assert.match(await router.handle("a", "配对", metaU1), /你已是管理员，无需配对/);
 	} finally { await router.disposeAll(); }
 });
+
+test("/status 显示会话信任档位（none 提示配对路径）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session, trust: "none" }) });
+	try {
+		const status = await router.handle("a", "/status", meta);
+		assert.match(status, /Trust:\s+none/);
+		assert.match(status, /配对/);
+	} finally { await router.disposeAll(); }
+});
+
+test("retireIfIdle：空闲会话回收后下一条消息重建（信任升级）；在途会话不动", async () => {
+	const sessions: FakeSession[] = [];
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => { const s = new FakeSession(); sessions.push(s); return { session: s }; } });
+	try {
+		assert.match(await router.handle("a", "/thinking off", meta), /已设置思考档位：off/);
+		await flush(); // 命令轮 finally 链（清 running）走完才空闲
+		assert.equal(router.retireIfIdle("a"), true, "空闲会话应可回收");
+		const rebuilt = router.handle("a", "hi", meta);
+		await flush();
+		assert.equal(sessions.length, 2, "回收后下一条消息重建会话");
+		sessions[1]!.finish();
+		assert.match(await rebuilt, /answer:hi/);
+		await flush();
+		// 在途轮不回收（信任升级场景中排队/在途消息不受影响）
+		const busy = router.handle("a", "busy", meta);
+		await flush();
+		assert.equal(router.retireIfIdle("a"), false, "在途会话不应回收");
+		sessions[sessions.length - 1]!.finish();
+		assert.match(await busy, /answer:busy/);
+	} finally { await router.disposeAll(); }
+});
+
+test("/status 显示应用版本（appVersion 注入）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }),
+		appVersion: () => "6580929" });
+	try {
+		const status = await router.handle("a", "/status", meta);
+		assert.match(status, /Version:\s+6580929/);
+	} finally { await router.disposeAll(); }
+});

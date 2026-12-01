@@ -5,9 +5,11 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 
 const LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 
-/** 用户需求硬顶：单文件 ≤ 50 MiB，文件总数（含当前）≤ 3。 */
-export const MAX_LOG_BYTES = 50 * 1024 * 1024;
-export const MAX_LOG_FILES = 3;
+/** 默认与硬顶：单文件默认 100 MiB（可配 ≤ 此值）；文件总数（含当前）上限 10，默认 3。 */
+export const MAX_LOG_BYTES = 100 * 1024 * 1024;
+export const DEFAULT_LOG_BYTES = MAX_LOG_BYTES;
+export const MAX_LOG_FILES = 10;
+export const DEFAULT_LOG_FILES = 3;
 
 /** init 之前 / close 之后的兜底过滤级别（与默认装配一致）。 */
 const DEFAULT_LEVEL: LogLevel = "info";
@@ -16,9 +18,9 @@ export interface LoggerOptions {
 	/** 日志目录，如 <stateDir>/logs */
 	dir: string;
 	fileName?: string;
-	/** 单文件上限字节数：(0, 50 MiB]；超过即轮转。默认 50 MiB；可为极小值便于测试。 */
+	/** 单文件上限字节数：(0, 100 MiB]；超过即轮转。默认 100 MiB；可为极小值便于测试。 */
 	maxBytes?: number;
-	/** 最多保留文件数（含当前）：整数 1..3；轮转时最旧的被覆盖删除。默认 3。 */
+	/** 最多保留文件数（含当前）：整数 1..10；轮转时最旧的被覆盖删除。默认 3。 */
 	maxFiles?: number;
 	level?: LogLevel;
 	mirrorStdout?: boolean;
@@ -81,9 +83,9 @@ function encodeRecord(header: string, levelTag: string, message: string, maxByte
 
 /**
  * 零依赖轮转文件日志（硬化版）：
- * - 同步写（低量级、崩溃不丢序）；单文件 ≤ maxBytes（默认/硬顶 50 MiB），超过即轮转。
- * - 文件布局：minipibot.log（当前）、minipibot.log.1、minipibot.log.2；
- *   轮转整体位移，最旧者删除覆盖；文件总数（含当前）≤ maxFiles（整数 1..3，默认/硬顶 3）。
+ * - 同步写（低量级、崩溃不丢序）；单文件 ≤ maxBytes（默认 100 MiB），超过即轮转。
+ * - 文件布局：minipibot.log（当前）、minipibot.log.1 … minipibot.log.(N-1)；
+ *   轮转整体位移，最旧者删除覆盖；文件总数（含当前）≤ maxFiles（整数 1..10，默认 3）。
  *   maxFiles=1 时轮转直接清空重建，绝不产生 .1；init 时顺带清理超出 maxFiles 的历史遗留编号文件，
  *   并丢弃任何超限的受管文件（当前/编号），保证重启后所有文件 ≤ maxBytes。
  * - 单条记录超长时按 UTF-8 码点边界截断并带显式标记，文件绝不越过单文件上限。
@@ -101,11 +103,11 @@ export class RotatingLogger {
 		if (typeof dir !== "string" || dir.length === 0) {
 			throw new TypeError("[logger] dir must be a non-empty string");
 		}
-		const maxFiles = opts.maxFiles ?? MAX_LOG_FILES;
+		const maxFiles = opts.maxFiles ?? DEFAULT_LOG_FILES;
 		if (!Number.isInteger(maxFiles) || maxFiles < 1 || maxFiles > MAX_LOG_FILES) {
 			throw new RangeError(`[logger] maxFiles must be an integer in [1, ${MAX_LOG_FILES}], got ${opts.maxFiles}`);
 		}
-		const maxBytes = opts.maxBytes ?? MAX_LOG_BYTES;
+		const maxBytes = opts.maxBytes ?? DEFAULT_LOG_BYTES;
 		if (
 			typeof maxBytes !== "number" ||
 			!Number.isSafeInteger(maxBytes) ||

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { MAX_LOG_BYTES, RotatingLogger } from "../../src/infra/logger.ts";
+import { DEFAULT_LOG_BYTES, DEFAULT_LOG_FILES, MAX_LOG_BYTES, MAX_LOG_FILES, RotatingLogger } from "../../src/infra/logger.ts";
 
 /** 记录布局：24(ISO) + 1(空格) + 6("[INFO]") + 1(空格) + message + 1(\n)。 */
 const HEADER_LEN = 32;
@@ -51,12 +51,19 @@ function captureAll(): ConsoleCapture {
 	};
 }
 
-test("init validates maxFiles integer 1..3 and maxBytes (0, 50MiB]", () => {
+test("defaults: 100 MiB per file, 10 files max (3 by default)", () => {
+	assert.equal(MAX_LOG_BYTES, 100 * 1024 * 1024);
+	assert.equal(DEFAULT_LOG_BYTES, MAX_LOG_BYTES);
+	assert.equal(MAX_LOG_FILES, 10);
+	assert.equal(DEFAULT_LOG_FILES, 3);
+});
+
+test("init validates maxFiles integer 1..10 and maxBytes (0, 100MiB]", () => {
 	const dir = newDir();
 	const logger = new RotatingLogger();
 	const bad: Array<Parameters<RotatingLogger["init"]>[0]> = [
 		{ dir, maxFiles: 0 },
-		{ dir, maxFiles: 4 },
+		{ dir, maxFiles: 11 },
 		{ dir, maxFiles: 2.5 },
 		{ dir, maxBytes: 0 },
 		{ dir, maxBytes: -1 },
@@ -72,9 +79,9 @@ test("init validates maxFiles integer 1..3 and maxBytes (0, 50MiB]", () => {
 	// 校验失败发生在副作用（mkdir/落盘）之前
 	assert.ok(!existsSync(dir), "no directory created on validation failure");
 
-	// 边界值接受：50 MiB 顶格、极小值（供测试）、整数边界 1 与 3
+	// 边界值接受：100 MiB 顶格、极小值（供测试）、整数边界 1 与 10
 	const edge = new RotatingLogger();
-	edge.init({ dir, fileName: "bot.log", maxBytes: MAX_LOG_BYTES, maxFiles: 3, mirrorStdout: false });
+	edge.init({ dir, fileName: "bot.log", maxBytes: MAX_LOG_BYTES, maxFiles: MAX_LOG_FILES, mirrorStdout: false });
 	edge.close();
 	const tiny = new RotatingLogger();
 	tiny.init({ dir, fileName: "tiny.log", maxBytes: 64, maxFiles: 1, mirrorStdout: false });

@@ -95,6 +95,41 @@ test("执行失败回执且不再重试", async (t) => {
 	assert.deepEqual(calls, []);
 });
 
+test("失败脚本会主动诊断，修订版再次审批后才重跑", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-repair-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const original = "exit 3";
+	const revised = "printf 'expected\\n'";
+	const calls: string[] = [];
+	const digested: string[] = [];
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
+		execute: async () => { throw new Error("unexpected command"); },
+		executeScript: async (script) => {
+			calls.push(script);
+			return script === original ? { status: "failed", text: "脚本执行失败（退出码 3）" } : { status: "ok", text: "expected" };
+		},
+		repairScript: async (script: string, failure: { text: string }, goal?: string) => {
+			digested.push(script, failure.text, goal ?? "");
+			return { diagnosis: "显式退出导致目标输出未生成", script: revised };
+		},
+	});
+	// 已经在会话放行过相同内容的修订版，也要再次确认这次异常后的重跑。
+	await box.request(meta, revised, { kind: "script" });
+	await box.handleText(meta, "/approve session");
+	calls.length = 0;
+	await box.request(meta, original, { kind: "script", goal: "输出 expected" });
+	const failedReply = await box.handleText(meta, "/approve");
+	assert.deepEqual(digested, [original, "脚本执行失败（退出码 3）", "输出 expected"]);
+	assert.match(failedReply ?? "", /显式退出导致目标输出未生成/);
+	assert.ok(failedReply?.includes(revised));
+	assert.match(failedReply ?? "", /\/approve/);
+	assert.deepEqual(calls, [original]);
+	assert.equal(await box.handleText(meta, "/approve"), "expected");
+	assert.deepEqual(calls, [original, revised]);
+});
+
 test("脚本审批（kind=script）：走 executeScript、保留换行、会话作用域复用、deny/超时不执行", async (t) => {
 	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-script-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -112,10 +147,12 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 
 	// 审批卡：标注脚本、显示主体（保留换行）、说明批准后自动创建并执行
 	const card = await box.request(meta, script, { kind: "script" });
-	assert.match(card ?? "", /需要批准才能执行以下脚本/);
+	assert.match(card ?? "", /想执行以下脚本，需要你的确认/);
+	assert.match(card ?? "", /```bash/);
+	assert.match(card ?? "", /标记原因：.*任意执行面/);
 	assert.match(card ?? "", /echo hello/);
 	assert.ok((card ?? "").split("\n").length >= 3, "脚本卡应保留换行");
-	assert.match(card ?? "", /批准后自动创建并执行/);
+	assert.match(card ?? "", /可创建子进程、修改文件/);
 	assert.deepEqual(scriptRuns, [], "未批准不执行");
 
 	// 会话作用域：/approve session 经 executeScript 执行一次；同脚本免批直行
@@ -125,7 +162,8 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 
 	// 命令审批与脚本互不干扰（分类走 execute，作用域键 = 原文）
 	const cmdCard = await box.request(meta, "ls -la");
-	assert.match(cmdCard ?? "", /需要批准才能执行以下命令/);
+	assert.match(cmdCard ?? "", /想执行以下命令，需要你的确认/);
+	assert.match(cmdCard ?? "", /标记原因：/);
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /cmd:ls -la/);
 	assert.deepEqual(executed, ["ls -la"]);
 

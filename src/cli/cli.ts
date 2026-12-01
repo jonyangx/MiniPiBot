@@ -8,10 +8,12 @@ import { createBotRuntime } from "../agent/session.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
-import { systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
+import { readAppVersion, systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
 import type { ProgressSink } from "../chat/progress.ts";
 import type { ChatMeta } from "../chat/router.ts";
 import { ChatRouter } from "../chat/router.ts";
+import { defaultCommands, skillCommand } from "../chat/commands.ts";
+import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { serveFatal, serveMain } from "../ops/serve.ts";
 import { ICON } from "../chat/ui.ts";
 import {
@@ -196,13 +198,21 @@ async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number
 }
 
 async function runChat(config: AppConfig): Promise<number> {
-	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel() });
+	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
+	// /status 的 Version 行：repoDir 是 git 检出时读短哈希。
+	const appVersion = readAppVersion(config.repoDir);
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
 	const username = os.userInfo().username || "operator";
 	const chatKey = `local:u:${username}`;
 	// 聊天工具集与 index.ts 服务形态共享同一装配（claude_code busy 锁进程级单例语义）。
 	const toolset = buildChatToolset(config);
+	// skill 提案和后台构建结果直接打印到终端。
+	const skillReflection = new SkillReflection({
+		config,
+		ask: reflectionAsk(config, { modelRuntime, model }),
+		notify: async (_chatKey, text) => { process.stdout.write(`\n${text}\n`); },
+	});
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
@@ -211,14 +221,18 @@ async function runChat(config: AppConfig): Promise<number> {
 		modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		sessionMaxBytes: config.sessionMaxBytes,
+		// 命令注册表：默认命令 + skill 反思处理（终端无需配对指令）。
+		commands: [...defaultCommands(), skillCommand(skillReflection, config)],
 		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
 		platformStatus: () => "终端（本机 REPL）",
+		appVersion: () => appVersion,
 		create: (key) => createChatResource(config, { modelRuntime, model }, {
 			key,
 			// 终端 = 本机操作员运维形态（operator）：全量工具 + 私有 memory。
 			meta: { isGroup: false, fromUserid: username },
 			trust: "operator",
 			toolset,
+			skillReflection,
 		}),
 	});
 	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
@@ -245,6 +259,7 @@ async function runChat(config: AppConfig): Promise<number> {
 		`MiniPiBot 终端对话 — ${model.provider}/${model.id}；会话: ${path.join(config.stateDir, "sessions")}\n`
 		+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
 	);
+	await skillReflection.waitForBuilds();
 	log.info("[cli] terminal chat ended");
 	return 0;
 }

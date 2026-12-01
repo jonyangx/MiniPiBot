@@ -3,7 +3,7 @@ import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type PiSdk } from "../src/infra/sdk.ts";
 import { containsPath, type CodingWorkspace } from "../src/infra/workspaces.ts";
-import { hasCodingSandbox, runInCodingSandbox } from "./coding-sandbox.ts";
+import { runCodingCommand } from "./coding-exec.ts";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
@@ -71,27 +71,42 @@ function fileTools(sdk: PiSdk, root: string): NativeTool[] {
 	];
 }
 
-function definitions(sdk: PiSdk, root: string, timeoutMs: number): NativeTool[] {
+/** 编码 bash 门禁（admin 单聊 + 审批模式时由 assembly 注入；终端 operator 无——用户在场自己负责）。 */
+export interface CodingBashGate {
+	review?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
+	requestApproval?: (command: string) => Promise<string | null>;
+}
+
+function definitions(sdk: PiSdk, root: string, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): NativeTool[] {
 	const tools = fileTools(sdk, root);
-	if (hasCodingSandbox()) tools.push(sdk.createBashTool(root, {
+	// 2026-12 去沙箱（用户拍板）：编码 bash 不再 bwrap 隔离，改门禁链（同聊天信任模型）——
+	// 敏感/硬拒文本扫描 → auto-reviewer（allow 一次放行/deny 带理由/ask 转审批卡）；
+	// 编码命令是 shell 串（管道/重定向合法），不适用白名单 bash 的元字符拒绝。
+	tools.push(sdk.createBashTool(root, {
 		exposeSessionEnvironment: false,
 		operations: { async exec(command, _cwd, { signal, timeout, onData }) {
-			const result = await runInCodingSandbox(command, {
-				root, signal, onData, timeoutMs: timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs,
+			const result = await runCodingCommand(command, {
+				cwd: root, signal, onData,
+				timeoutMs: timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				review: bashGate?.review,
+				requestApproval: bashGate?.requestApproval,
 			});
-			return { exitCode: result.code };
+			return { exitCode: result.exitCode };
 		} },
 	}));
 	return tools;
 }
 
-export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, timeoutMs: number): ToolDefinition[] {
-	return definitions(sdk, process.cwd(), timeoutMs).map(({ name, label, description, parameters }, index) => ({
+export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): ToolDefinition[] {
+	return definitions(sdk, process.cwd(), config, timeoutMs, bashGate).map(({ name, label, description, parameters }, index) => ({
 		name, label, description: `${description} Paths are relative to the selected MiniPiBot workspace.`, parameters,
+		promptGuidelines: name === "bash" ? ["Bash 执行异常时，结合退出码与输出定位原因，确认已产生的副作用，修正命令或脚本后验证重跑结果。需要审批时等待用户确认。"] : undefined,
 		executionMode: "sequential",
 		async execute(id, input, signal, onUpdate) {
 			const root = workspace.root();
-			const tool = definitions(sdk, root, timeoutMs)[index];
+			const tool = definitions(sdk, root, config, timeoutMs, bashGate)[index];
 			if (!tool) throw new Error("编码执行环境不可用。");
 			if (name === "bash") return tool.execute(id, input, signal, onUpdate);
 			const params = input && typeof input === "object" ? input : {};

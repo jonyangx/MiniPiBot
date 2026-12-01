@@ -196,7 +196,7 @@
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:119",
+          "location": "tools/coding-exec.ts",
           "symbol": "resolveEngineExecutable"
         },
         {

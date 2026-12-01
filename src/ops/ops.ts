@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -39,6 +39,18 @@ export interface OpsDeps {
 	compiledExecutable?: string;
 	/** 外部命令执行（测试可注入 fake）；固定 argv，不经 shell。 */
 	run?: (cmd: string, args: string[], timeoutMs: number, cwd?: string) => Promise<{ stdout: string; stderr: string }>;
+}
+
+/** /status 的 Version 行：repoDir 是 git 检出时读短哈希；非 git 部署/无 git 回落「未知」（尽力而为，不抛）。 */
+export function readAppVersion(repoDir: string): string {
+	try {
+		const short = execFileSync("git", ["-C", repoDir, "rev-parse", "--short", "HEAD"], {
+			timeout: 3_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return short || "未知";
+	} catch {
+		return "未知（非 git 检出）";
+	}
 }
 
 export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string): Pick<OpsDeps, "repoDir" | "updateRef" | "stateDir" | "compiledExecutable"> {

@@ -42,6 +42,9 @@ export interface DocToolOptions {
 	stateDir: string;
 	sensitivePatterns?: string[];
 	maxChars?: number;
+	/** 宿主调用方专用上限（附件全量交付等）：突破 MAX_DOC_CHARS 的唯一途径；
+	 *  工具调用（模型 max_chars 参数）不传此字段，上限保持 MAX_DOC_CHARS。 */
+	hostMaxChars?: number;
 	workspaceRoot?: () => string;
 }
 
@@ -132,8 +135,9 @@ async function statFile(file: string): Promise<Stats> {
 /** 读取文档 / 压缩包：txt/md、docx、xlsx、pdf、zip/7z/tar/gz 列表与成员预览。 */
 export async function readDocumentPath(input: string, opts: DocToolOptions & { member?: string; maxCharsFallback?: number }): Promise<string> {
 	const resolved = await checkedPath(input, opts);
-	const requestedLimit = opts.maxCharsFallback ?? opts.maxChars ?? MAX_DOC_CHARS;
-	const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(MAX_DOC_CHARS, Math.floor(requestedLimit))) : MAX_DOC_CHARS;
+	const hostCap = opts.hostMaxChars ?? MAX_DOC_CHARS;
+	const requestedLimit = opts.maxCharsFallback ?? opts.maxChars ?? hostCap;
+	const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(hostCap, Math.floor(requestedLimit))) : hostCap;
 	await statFile(resolved);
 	const ext = path.extname(resolved).toLowerCase();
 	const readMember = (member: string) => readZipEntry(resolved, member, DOC_ARCHIVE_LIMITS);
@@ -258,7 +262,8 @@ export async function documentMarkdown(file: string, name: string, opts: DocTool
 		const payload = await readDocumentPath(resolved, { ...opts, maxChars: MAX_DOC_CHARS - 320 });
 		body = payload.startsWith("[") ? payload.slice(payload.indexOf("\n\n") + 2) : payload;
 	} else body = await readTextLike(resolved);
-	const cap = Math.max(1, Math.min(MAX_DOC_CHARS, Math.floor(opts.maxChars ?? MAX_DOC_CHARS)));
+	const hostCap = opts.hostMaxChars ?? MAX_DOC_CHARS;
+	const cap = Math.max(1, Math.min(hostCap, Math.floor(opts.maxChars ?? hostCap)));
 	return `# ${escapeMdTitle(path.basename(name, path.extname(name)))}\n\n${charCap(body, cap)}`;
 }
 

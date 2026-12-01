@@ -29,6 +29,8 @@ export interface DocsAccess {
 }
 export interface ChatResource {
 	session: TurnSession;
+	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
+	trust?: string;
 	web?: WebAccess;
 	coding?: CodingAccess;
 	docs?: DocsAccess;
@@ -79,6 +81,8 @@ export interface RouterOptions {
 	commands?: BotCommand[];
 	/** 通道连接状态文案（/status 的 Connected Platforms 行）；未注入则该行省略。 */
 	platformStatus?: () => string;
+	/** 应用版本文案（/status 的 Version 行，如 git 短哈希）；未注入则该行省略。 */
+	appVersion?: () => string;
 	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
 	sessionMaxBytes?: number;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
@@ -322,6 +326,7 @@ export class ChatRouter {
 				docs: resource.docs,
 				promptPi: (task) => this.prompt(resource, task, callbacks),
 				isGroup: slot.meta.isGroup,
+				trust: resource.trust,
 				runtime: this.opts.modelRuntime,
 				configuredModels: this.opts.configuredModels,
 				getSelectedModel: () => this.selectedModels.get(key),
@@ -339,6 +344,7 @@ export class ChatRouter {
 					pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
 				}),
 				platformStatus: this.opts.platformStatus,
+				appVersion: this.opts.appVersion,
 			}, input);
 		}
 		const abort = new AbortController();
@@ -372,6 +378,14 @@ export class ChatRouter {
 		for (const message of queued) message.resolve(`${ICON.stop} 已停止，该消息未处理。`);
 		slot.lastUsed = this.now();
 		return stopped;
+	}
+
+	/** 立即回收空闲会话（信任升级等场景）：在途/排队会话不动；回收后下一条消息按新状态重建。 */
+	retireIfIdle(chatKey: string): boolean {
+		const slot = this.slots.get(chatKey);
+		if (!slot || slot.pending > 0 || slot.running) return false;
+		this.retire(chatKey, slot);
+		return true;
 	}
 
 	sweep(): void {

@@ -408,7 +408,7 @@
       ],
       "coupling_type": "平台与运行时依赖",
       "affected_objects": [
-        "coding-sandbox",
+        "coding-exec",
         "pi-coding",
         "external-coding",
         "私有 SDK"

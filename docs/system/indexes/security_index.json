@@ -346,31 +346,31 @@
       "id": "run-platform-sandbox",
       "state": "observed",
       "confidence": "high",
-      "summary": "Linux 编码执行需 `/usr/bin/bwrap` 可执行。工作区绑定为可写，系统目录按实现只读挂载，使用用户、进程、IPC 与 UTS 命名空间。内部编码 Bash 再启用独立网络命名空间；外部引擎保留网络并绑定独立 HOME 与引擎二进制。macOS 直接以宿主用户运行，子进程可使用该用户的文件权限与宿主网络，cwd、HOME 和裁剪环境仅设置运行上下文。两平台共用进程组超时终止机制。",
+      "summary": "（2026-12 更新：沙箱已移除）编码执行不再使用 bubblewrap。pi 编码 Bash 经门禁链执行：敏感/硬拒命令文本扫描 → auto-reviewer 风险判决 → 用户审批卡放行后 bash -c 直跑宿主（cwd=工作区）；外部引擎直跑宿主（独立 HOME、cwd=工作区）。所有平台共用 detached 进程组、超时 SIGKILL、输出截断与 onData 流式输出；Windows 开发形态经 PATH 解析 bash。",
       "evidence": [
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:24",
-          "symbol": "hasCodingSandbox"
+          "location": "tools/coding-exec.ts",
+          "symbol": "runCodingCommand"
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:39",
+          "location": "tools/coding-exec.ts",
           "symbol": "linuxInvocation"
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:63",
-          "symbol": "runInCodingSandbox"
+          "location": "tools/coding-exec.ts",
+          "symbol": "runCodingCommand"
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:73",
+          "location": "tools/coding-exec.ts",
           "symbol": "spawn"
         },
         {
           "type": "source",
-          "location": "test/tools/coding-sandbox.test.ts:36",
+          "location": "test/tools/coding-exec.test.ts",
           "symbol": "平台条件"
         }
       ]
@@ -422,7 +422,7 @@
       "id": "run-systemd-boundary",
       "state": "observed",
       "confidence": "high",
-      "summary": "交付的 unit 以 `minipibot` 用户运行，设 `NoNewPrivileges=true`、`ProtectSystem=strict` 和 `ProtectHome=tmpfs`，绑定 `/home/minipibot/.minipibot`，显式允许写 `/opt/minipibot`，并启用 `PrivateTmp`。这组限制作用于 systemd 服务及其子进程。安装脚本的依赖安装列表未包含 bubblewrap，部署后在该 unit 下的编码执行仍需设备验证。",
+      "summary": "交付的 unit 以 `minipibot` 用户运行，设 `NoNewPrivileges=true`、`ProtectSystem=strict` 和 `ProtectHome=tmpfs`，绑定 `/home/minipibot/.minipibot`，显式允许写 `/opt/minipibot`，并启用 `PrivateTmp`。这组限制作用于 systemd 服务及其子进程。编码执行已于 2026-12 移除 bubblewrap 依赖（门禁链模型）。",
       "evidence": [
         {
           "type": "source",
@@ -446,8 +446,8 @@
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:24",
-          "symbol": "hasCodingSandbox"
+          "location": "tools/coding-exec.ts",
+          "symbol": "runCodingCommand"
         }
       ]
     }

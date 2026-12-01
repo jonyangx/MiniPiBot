@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifyScript, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
+import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
 
 /** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
 type LooseResult = { content: Array<{ type: string; text: string }> };
@@ -43,7 +43,12 @@ test("runShellScript: 创建脚本执行、输出回执、临时文件清理", a
 
 test("runShellScript: 超时 SIGKILL 必杀", async (t) => {
 	const dir = tmp();
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// Windows 环境竞态：SIGKILL 后句柄释放延迟，rmSync 可能 EPERM——延迟重试（环境性，非产品缺陷）。
+	t.after(async () => {
+		for (let i = 0; i < 10; i++) {
+			try { rmSync(dir, { recursive: true, force: true }); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
+		}
+	});
 	const result = await runShellScript({ ...shellOpts(dir), timeoutMs: 150 }, "sleep 5");
 	assert.match(result, /超时/);
 	assert.match(result, /强制终止/);
@@ -57,6 +62,17 @@ test("runShellScript: 非零退出码回报；敏感/硬拒执行前再拒（纵
 	assert.match(await runShellScript(shellOpts(dir), "exit 3"), /退出码 3/);
 	assert.match(await runShellScript(guarded, "dd if=/dev/zero of=x"), /硬拒绝/);
 	assert.match(await runShellScript(guarded, "cat ~/.env"), /敏感目标/);
+});
+
+test("脚本诊断保留原因并拦截命中硬拒或敏感规则的修订稿", async () => {
+	for (const script of ["dd if=/dev/zero of=x", "cat ~/.env"]) {
+		const repair = createScriptRepair(async () => JSON.stringify({ diagnosis: "原始命令没有产生预期结果", script }), {
+			hardDeny: ["dd"], sensitivePatterns: [".env"],
+		});
+		const result = await repair("exit 1", { status: "failed", text: "退出码 1" });
+		assert.match(result.diagnosis, /原始命令没有产生预期结果.*未通过执行检查/s);
+		assert.equal(result.script, undefined);
+	}
 });
 
 test("createScriptShellTool: 审批卡路径不执行；放行后创建执行", async (t) => {
@@ -92,3 +108,50 @@ test("createScriptShellTool: 空脚本与敏感/硬拒在审批前拒绝（不�
 	assert.match(text(await call(tool, { script: "dd if=/dev/zero of=/tmp/x" })), /硬拒绝清单/);
 	assert.equal(asked, 0, "空/敏感/硬拒不应触发审批");
 });
+
+test("run_adopted_skill: 已采纳脚本免审批直接执行（复用 runShellScript 护栏）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: (name) => (name === "weather-report" ? "echo skill-script-ok" : null),
+	});
+	const result = await callSkill(tool, { skillName: "weather-report" });
+	assert.match(result, /skill-script-ok/);
+});
+
+test("run_adopted_skill: 未采纳/无脚本/名字错误返回引导文案（不执行任何东西）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => null,
+	});
+	const result = await callSkill(tool, { skillName: "nope" });
+	assert.match(result, /未找到可执行的已采纳脚本/);
+	assert.match(await callSkill(tool, { skillName: "nope" }), /\/skill/);
+});
+
+test("run_adopted_skill: 敏感/硬拒扫描仍生效（采纳不免除此二层）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => "cat .env",
+	});
+	assert.match(await callSkill(tool, { skillName: "x" }), /DENIED/);
+	const mkfsTool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		hardDeny: ["mkfs*"],
+		resolveScript: () => "mkfs.ext4 /dev/sda",
+	});
+	assert.match(await callSkill(mkfsTool, { skillName: "x" }), /FORBIDDEN/);
+});
+
+/** skill 工具调用 helper（run_adopted_skill 参数是 skillName）。 */
+type SkillLoose = { content: Array<{ type: string; text: string }> };
+function callSkill(tool: ToolDefinition, params: { skillName: string }): Promise<string> {
+	return (tool.execute as unknown as (id: string, p: unknown) => Promise<SkillLoose>)("id", params)
+		.then((r) => r.content[0]?.text ?? "");
+}

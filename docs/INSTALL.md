@@ -105,11 +105,22 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 echo 'MINIPIBOT_CODING_CLAUDE_BIN=/Users/jon/.local/bin/claude' >> ~/.minipibot/.env
 ```
 
-引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。Linux 上引擎运行于 bubblewrap 隔离（无网络）；macOS 上直接运行（进程级隔离：cwd 与独立 HOME）。
+引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。引擎直接运行于宿主（进程组超时 SIGKILL、输出截断；2026-12 起编码执行不再使用 bubblewrap 沙箱——pi 编码 Bash 走「敏感/硬拒扫描 → 自动审查 → 审批卡」门禁链，外部引擎内部 Bash 与 claude_code 一致按 workdir 约束为已知边界）。
 
 ## 接收文档附件（企业微信）
 
-管理员在企业微信单聊发送文件附件后，MiniPiBot 会下载到 `<stateDir>/tmp/wecom-attachments/` 下的专用临时目录（600 权限），并提示直接用自然语言描述处理需求——例如回复「总结」或直接提问；也可以回复「取消」放弃并删除临时文件。确认前不会解析内容；解析出的 Markdown 会缓存，同一附件可多轮追问，直至取消、15 分钟超时或发送新附件替换。临时文件到期自动清理。支持格式与 `/doc` 一致（txt/md、docx、xlsx、pptx、pdf，压缩包 zip/tar/gz/7z 先列出成员）；大小上限 8 MiB，下载经 SSRF 校验（HTTPS、公网地址、逐跳重定向校验）；解析失败会提示并可重试或取消。
+管理员在企业微信单聊直接发送文件，或发送 `/attachment <HTTPS 下载链接>`。Bot 先回复任务编号，再流式下载、解密并校验文件大小，完成后向当前单聊发送处理选项。MiniPiBot 单文件默认上限为 **100 MiB**，可用 `MINIPIBOT_ATTACHMENT_MAX_MIB` 调低。企微客户端和 Bot 通道的发送上限由平台决定。链接须能通过 HTTPS 直接下载，Bot 会检查 DNS 和每次重定向，拒绝访问本机和内网地址。签名下载链接只在下载期间使用。
+
+- **Markdown、TXT 和有文本层的 PDF** 支持按章、行或页分块提问，回复可标注出处。企微的 PDF 分块阅读使用 Poppler 的 `pdftotext`，树莓派可通过系统的 `poppler-utils` 软件包安装。扫描版 PDF 需要先做 OCR。重复提问时，模型可以复用相同的证据前缀，缓存是否命中由模型服务决定。
+- **总结全文**时回复 `2` 或「总结全文」。Bot 后台逐块处理，完成后推送总结和覆盖范围。中断后可在 24 小时内再次发送 `2`，复用已完成的块。文档越长，需要的模型调用越多。当前仅处理一份后台全文总结。
+- **Markdown 附件**直接提供总结、提问、保存和取消选项。其他格式仍可预览转换结果。DOCX、XLSX、PPTX 和压缩包沿用现有解析方法，解析量受 `MINIPIBOT_ATTACHMENT_MAX_CHARS` 和格式专用限制约束。
+- 发送 `/attachment` 查看当前附件状态，回复「取消」可中止并清理临时文件。普通附件最后一次处理后保留 15 分钟。每个单聊保留一份附件，新文件替换旧文件。原文件和检查点位于 `<stateDir>/tmp/wecom-attachments/` 下的私有目录。
+
+### 树莓派验收
+
+在 Pi 4 源码目录运行 `node --experimental-strip-types scripts/bench-attachments.mjs`。脚本分别在独立进程中生成 20 MiB 和 100 MiB 的模拟企微加密响应，校验落盘大小和 SHA-256，检查最后一行能被索引和检索，并输出下载与全程峰值 RSS。每个样本使用系统临时目录，运行前确认有约 250 MiB 可用磁盘空间。
+
+用测试 Bot 在实际企微管理员单聊分别发送 20 MiB、100 MiB 样本，记录可直发的最大大小，以及任务回执和完成通知。若其中一份被企微拒收，用同样的文件和短期 HTTPS 下载链接验证替代入口。回复 `2` 验证覆盖范围，发送「取消」验证临时文件清理。对同一证据连续提问时，可在 debug 日志比较 `cacheRead`、首 token 延迟和调用成本。
 
 ## 更新和卸载
 

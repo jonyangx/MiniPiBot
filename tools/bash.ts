@@ -122,8 +122,11 @@ export function createBashTool(opts: {
 	hardDeny?: string[];
 	/** 审批模式：白名单外命令转 needs-approval 而非直接拒绝 */
 	needsApprovalVerdict?: boolean;
-	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行） */
-	onNeedsApproval?: (command: string) => Promise<string | null>;
+	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）；why = 审查理由（Hermes 式 Why it was flagged） */
+	onNeedsApproval?: (command: string, why?: string) => Promise<string | null>;
+	/** 自动审查钩子（auto-reviewer）：白名单未命中且进入审批前先经 LLM 判决；
+	 * allow=本次放行 / deny=拒并给理由 / ask=转人工审批卡。审查失败时钩子自身应回 ask。 */
+	onMissReview?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
 }): ToolDefinition {
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
@@ -145,6 +148,7 @@ export function createBashTool(opts: {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
 		description: `Run a shell command on this machine. Only commands matching the operator allowlist (${opts.allowlist.join(", ")}) are accepted; anything else is rejected without running. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
+		promptGuidelines: ["命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。"],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();
@@ -161,14 +165,35 @@ export function createBashTool(opts: {
 				return textResult("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
 			}
 			if (verdict === "needs-approval") {
-				if (!opts.onNeedsApproval) {
-					return textResult("REJECTED: command not in allowlist. Allowed patterns: " + opts.allowlist.join("; "));
+				let allowed = false;
+				let reviewReason: string | undefined;
+				if (opts.onMissReview) {
+					// auto-reviewer：机器审查先于人工（allow 本次放行 / deny 拒并给理由 / ask 转人工）。
+					// 只是降噪层：元字符/硬拒/敏感在更早的分类器已拒，不经此层。
+					const review = await opts.onMissReview(command);
+					if (review.verdict === "allow") allowed = true;
+					if (review.verdict === "ask") reviewReason = review.reason;
+					else if (review.verdict === "deny") {
+						return textResult(
+							`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或让用户确认后重试。`,
+						);
+					}
 				}
-				const prompt = await opts.onNeedsApproval(command);
-				if (prompt !== null) return textResult(prompt);
-				// 会话/永久已放行 → 继续按 argv 直跑
-			}
-			if (verdict !== "run") {
+				if (!allowed) {
+					if (!opts.onNeedsApproval) {
+						return textResult(`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`);
+					}
+					// ask 判决理由随命令进审批卡（Hermes 式 Why it was flagged）。
+					const prompt = await opts.onNeedsApproval(command, reviewReason);
+					if (prompt !== null) return textResult(prompt);
+					allowed = true; // 会话/永久已放行 → 继续按 argv 直跑
+				}
+				if (!allowed) {
+					return textResult(
+						`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
+					);
+				}
+			} else if (verdict !== "run") {
 				return textResult(
 					`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
 				);
@@ -187,10 +212,11 @@ export function createBashTool(opts: {
 				});
 				return textResult(truncate([stdout, stderr].filter(Boolean).join("\n") || "(no output)"));
 			} catch (err) {
-				const e = err as { stdout?: string; stderr?: string; killed?: boolean; message?: string };
-				if (e.killed) return textResult(`TIMEOUT after ${timeoutMs}ms or aborted`);
-				const output = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n");
-				return textResult(truncate(output || "(unknown error)"));
+				const e = err as { stdout?: string; stderr?: string; killed?: boolean; code?: string | number; message?: string };
+				const output = [e.stderr, e.stdout, e.message].filter(Boolean).join("\n");
+				if (signal?.aborted) return textResult(`ABORTED\n${truncate(output)}`);
+				if (e.killed) return textResult(`TIMEOUT after ${timeoutMs}ms\n${truncate(output)}`);
+				return textResult(`命令执行失败${e.code === undefined ? "" : `（退出码 ${e.code}）`}：\n${truncate(output || "(unknown error)")}`);
 			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
