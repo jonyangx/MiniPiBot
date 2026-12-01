@@ -191,7 +191,15 @@ export async function verifyExtensions(stage: string, names: string[], env: Node
 			cwd: stage, env, timeout: 30_000, killSignal: "SIGKILL",
 		});
 	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
+		const err = error as { stderr?: string; message?: string };
+		const raw = (err.stderr ?? err.message ?? String(error)).trim();
+		// 定向指引（用户实测）：入口是裸 TS 的包（无 JS 构建）装进 node_modules 后，
+		// Node 无条件拒绝类型剥离（无 flag 可解）——就算跳过冒烟，真实会话经 SDK 加载
+		// 扩展也会以同样方式失败。指名入口文件并给出两条可行路径。
+		const tsEntry = /Stripping types is currently unsupported for files under node_modules, for "([^"]+)"/.exec(raw)?.[1];
+		const detail = tsEntry
+			? `扩展入口是 TypeScript 源码且无 JS 构建产物（${tsEntry}）——Node 不对 node_modules 下的 .ts 做类型剥离（无开关可解），装进运行时也无法被会话加载。请改用提供 JS 构建产物的版本，或把扩展改放 <stateDir>/extensions/（不在 node_modules 下，可加载 .ts）。`
+			: raw;
 		throw new Error(`扩展冒烟验证失败，本次激活已回滚（旧运行时继续服务）：${detail}`);
 	}
 }

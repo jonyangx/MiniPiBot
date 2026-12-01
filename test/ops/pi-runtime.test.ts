@@ -193,6 +193,15 @@ test("BRD-002 R2：扩展冒烟——健康包通过、坏包指名报错", asyn
 	await assert.rejects(verifyExtensions(dir, ["good-ext", "bad-ext"], { ...process.env }), /bad-ext.*boom at import/);
 });
 
+test("BRD-002 R2：裸 TS 入口给定向指引（Node 拒绝 node_modules 下的类型剥离，无 flag 可解）", async (t) => {
+	const dir = stateDir(t);
+	const pkg = path.join(dir, "node_modules", "ts-ext");
+	fs.mkdirSync(pkg, { recursive: true });
+	fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "ts-ext", type: "module", main: "index.ts" }));
+	fs.writeFileSync(path.join(pkg, "index.ts"), "export const ok: number = 1;");
+	await assert.rejects(verifyExtensions(dir, ["ts-ext"], { ...process.env }), /TypeScript 源码.*index\.ts/s);
+});
+
 test("BRD-002 R1：--install-links 把 file: 目录依赖解出真实副本（防逃逸守卫可通过）", (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-filedeps-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
