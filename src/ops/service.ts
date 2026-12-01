@@ -71,6 +71,42 @@ export function systemctlCapture(args: string[], platform: string = process.plat
 const daemonEntry = (): string => fileURLToPath(new URL("../index.ts", import.meta.url));
 
 /** 后台启动主进程（detached + pid 文件）；1.2s 内即退视为失败并提示看日志。 */
+/** scripts/restart.sh 的路径（/update 同款 repoDir 定位；脚本由仓库部署提供）。 */
+export function restartScriptPath(config: AppConfig): string {
+	return path.join(config.repoDir, "scripts", "restart.sh");
+}
+
+/**
+ * 触发 scripts/restart.sh 重启服务（2026-12 /restart 修复：不依赖 systemd）。
+ * 脚本语义：stop（SIGTERM 本进程 → 等优雅退出，最多 130s）→ start（nohup 拉起新实例 + pid 文件）。
+ * 本函数只 spawn 脚本（detached、输出重定向 logs/restart.log、错误回执 false 供调用方回退旧语义）；
+ * 优雅关停由脚本 stop 段的 SIGTERM 触发（进程的 SIGTERM handler 即 shutdown）。
+ */
+export function triggerRestartScript(config: AppConfig): boolean {
+	const script = restartScriptPath(config);
+	try {
+		const stat = fs.statSync(script);
+		if (!stat.isFile()) return false;
+	} catch {
+		return false; // 仓库部署不含 scripts/（如 compiled 裸部署）→ 调用方回退 exit 语义
+	}
+	try {
+		fs.mkdirSync(path.join(config.stateDir, "logs"), { recursive: true });
+		const out = fs.openSync(path.join(config.stateDir, "logs", "restart.log"), "a");
+		const child = spawn("/bin/sh", [script], {
+			detached: true,
+			stdio: ["ignore", out, out],
+			cwd: config.repoDir,
+			env: process.env,
+		});
+		child.unref();
+		fs.closeSync(out);
+		return true;
+	} catch {
+		return false; // /bin/sh 不可用（如 win32 开发机）→ 回退
+	}
+}
+
 export async function daemonStart(config: AppConfig): Promise<number> {
 	const pid = readPidFile(config);
 	if (pid && isPidAlive(pid)) {

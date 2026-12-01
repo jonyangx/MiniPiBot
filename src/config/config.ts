@@ -84,6 +84,8 @@ export interface AppConfig {
 	updateRef: string;
 	/** 命令审批模式：admin = 管理员单聊白名单外命令转三级审批；off = 维持纯白名单拒绝 */
 	approvalMode: "off" | "admin";
+	/** 审批待批 TTL（毫秒）：企微对话节奏下 60s 过紧（60s sweeper 清除后 /approve 落入「没有待批准」），默认 5 分钟 */
+	approvalTtlMs?: number;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
@@ -304,6 +306,7 @@ export function loadConfig(): AppConfig {
 			if (raw === "admin" || raw === "off") return raw;
 			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
 		})(),
+		approvalTtlMs: positiveInt("MINIPIBOT_APPROVAL_TTL_MS", 300_000, envf),
 		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
 			.split(",")
 			.map((s) => s.trim())

@@ -7,6 +7,7 @@ import { buildChatToolset, configuredModelList, createChatResource, trustFor } f
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
+import { triggerRestartScript } from "./service.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
@@ -67,6 +68,7 @@ export async function serveMain(): Promise<void> {
 		? new ApprovalGate({
 			stateDir: config.stateDir,
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
+			pendingTtlMs: config.approvalTtlMs,
 			// 审批通过的 shell 脚本（run_shell_script 路径）：宿主创建临时脚本文件并以 bash 执行
 			// （工具层请求审批前已扫描，执行前 runShellScript 再查一次——纵深防御）。
 			executeScript: (script) => executeShellScript({
@@ -105,7 +107,18 @@ export async function serveMain(): Promise<void> {
 	// → exit(0) → systemd Restart=always 拉起（Pi）。shutdown 声明在下方，调用发生在消息期。
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
-		restart: () => setTimeout(() => shutdown("restart"), 2_000),
+		// /restart 修复（2026-12，用户拍板：依赖 scripts/restart.sh，不依赖 systemd）：脚本 stop 段
+		// SIGTERM 本进程 → 既有优雅关停；脚本等退出后 nohup 拉起新实例 + pid 文件。脚本不可用
+		//（无 scripts/ 或无 /bin/sh）回退 exit(0) 语义（systemd Restart=always 兜底）。
+		restart: () => setTimeout(() => {
+			if (triggerRestartScript(config)) {
+				log.info("[ops] restart via scripts/restart.sh（stop→SIGTERM 本进程→优雅退出→start 拉起）");
+				// 兜底：脚本异常未能在 8s 内发 SIGTERM 时自行退出，避免重启悬挂。
+				setTimeout(() => { if (!stopping) shutdown("restart"); }, 8_000);
+				return;
+			}
+			shutdown("restart");
+		}, 2_000),
 	};
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
 	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。

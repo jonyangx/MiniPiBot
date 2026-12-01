@@ -26,6 +26,7 @@ import {
 	daemonStatus,
 	daemonStop,
 	restartService,
+	triggerRestartScript,
 	resolveBackend,
 	runSystemctl,
 } from "../ops/service.ts";
@@ -260,7 +261,13 @@ ${text}
 	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, COMPILED_EXECUTABLE),
+		// /restart 修复（2026-12）：优先 scripts/restart.sh（不依赖 systemd）；脚本不可用回退
+		// restartService（systemctl / 内置守护进程 stop+start）。
 		restart: () => setTimeout(() => {
+			if (triggerRestartScript(config)) {
+				log.info("[ops] service restart via scripts/restart.sh");
+				return;
+			}
 			void restartService(config, backend())
 				.then((code) => log.info("[ops] service restart done", { exit: code }))
 				.catch((err: unknown) => log.error("[ops] service restart failed:", err));

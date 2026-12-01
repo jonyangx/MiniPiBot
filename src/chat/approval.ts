@@ -32,7 +32,9 @@ interface PendingCommand {
 	repairs?: number;
 }
 
-const DEFAULT_PENDING_TTL_MS = 60_000;
+/** 待批准 TTL：企微对话节奏（读卡→决策→输入）下 60s 太紧（用户在 60~120s 回复时 pending 已被 60s sweeper 清掉，
+ * 落入「当前没有待批准」无解释文案——2026-12 修复）；默认 5 分钟，fail-closed 方向不变（不批不执行）。 */
+const DEFAULT_PENDING_TTL_MS = 300_000;
 const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_ALWAYS = 100;
 const MAX_COMMAND_DISPLAY = 400;
@@ -47,7 +49,7 @@ function normalizeScript(script: string): string {
 	return script.trim().slice(0, MAX_SCRIPT_CHARS);
 }
 
-function approvalCard(command: string, why?: string): string {
+function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS): string {
 	const display = command.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
 	const reason = why ?? "白名单未命中（命令审批模式已开启）";
 	return `${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n💻 ${display}\n\n${ICON.warn} 标记原因：${reason}\n\n`
@@ -55,13 +57,13 @@ function approvalCard(command: string, why?: string): string {
 		+ `2️⃣ 🔁 本会话放行该命令：/approve session\n`
 		+ `3️⃣ ♾️ 永久放行：/approve always\n`
 		+ `0️⃣ 🚫 取消：/deny\n\n`
-		+ `⏱ 60 秒内未回复将自动取消，不会执行。`;
+		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
 /** 脚本审批卡：bash 围栏展示脚本主体（截断）+ Hermes 式风险理由；审批后由宿主创建脚本文件执行。 */
 const MAX_SCRIPT_DISPLAY = 600;
 const SCRIPT_WHY = "shell 脚本是任意执行面——可创建子进程、修改文件，不经命令级白名单审查；本次批准仅对这一份脚本一次性生效。";
-function scriptApprovalCard(script: string, isRepair = false, why?: string): string {
+function scriptApprovalCard(script: string, isRepair = false, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS): string {
 	const fence = (() => { const longestRun = (script.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2); return "`".repeat(longestRun + 1); })();
 	const body = script.length > MAX_SCRIPT_DISPLAY ? script.slice(0, MAX_SCRIPT_DISPLAY) + `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : script;
 	const reason = why ?? SCRIPT_WHY;
@@ -71,7 +73,7 @@ function scriptApprovalCard(script: string, isRepair = false, why?: string): str
 		+ `2️⃣ 🔁 本会话放行该脚本：/approve session\n`
 		+ `3️⃣ ♾️ 永久放行：/approve always\n`
 		+ `0️⃣ 🚫 取消：/deny\n\n`
-		+ `⏱ 60 秒内未回复将自动取消，不会执行。`;
+		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
 /**
@@ -83,6 +85,8 @@ function scriptApprovalCard(script: string, isRepair = false, why?: string): str
 export class ApprovalGate {
 	private readonly options: ApprovalGateOptions;
 	private readonly pending = new Map<string, PendingCommand>();
+	/** 最近一次被 sweep 超时清除的 pending 时间（chatKey → 清除时刻），供 /approve 落空时给解释性文案。 */
+	private readonly lastExpired = new Map<string, number>();
 	private readonly sessionOk = new Map<string, Map<string, number>>();
 	private readonly active = new Set<Promise<string>>();
 	private always: string[] | undefined;
@@ -135,7 +139,8 @@ export class ApprovalGate {
 		}
 		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
 		this.pending.set(meta.chatKey, { command: normalized, kind, expires, goal: opts?.goal });
-		return kind === "script" ? scriptApprovalCard(normalized, false, opts?.why) : approvalCard(normalized, opts?.why);
+		const ttl = this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
+		return kind === "script" ? scriptApprovalCard(normalized, false, opts?.why, ttl) : approvalCard(normalized, opts?.why, ttl);
 	}
 
 	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。 */
@@ -152,10 +157,17 @@ export class ApprovalGate {
 			this.pending.delete(meta.chatKey);
 			return `${ICON.ok} 已取消该命令，未执行。`;
 		}
-		if (!pending) return `${ICON.info} 当前没有待批准的命令。`;
+		if (!pending) {
+			// sweep（60s sweeper）已清过期 pending：用户晚于 TTL 回复时给解释性文案（2026-12 修复）。
+			const expiredAt = this.lastExpired.get(meta.chatKey);
+			if (expiredAt !== undefined && this.now() - expiredAt < 10 * 60_000) {
+				return `${ICON.warn} 该审批已超时自动取消（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒内未批准），命令未执行。请重新发起命令后再批准。`;
+			}
+			return `${ICON.info} 当前没有待批准的命令。`;
+		}
 		if (this.now() >= pending.expires) {
 			this.pending.delete(meta.chatKey);
-			return `${ICON.warn} 批准已超时（60 秒），命令未执行。请重新发起命令后再批准。`;
+			return `${ICON.warn} 批准已超时（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒），命令未执行。请重新发起命令后再批准。`;
 		}
 		this.pending.delete(meta.chatKey);
 		const scope = (match.groups?.scope ?? "").trim().toLowerCase();
@@ -227,7 +239,10 @@ export class ApprovalGate {
 
 	async sweep(): Promise<void> {
 		for (const [chatKey, pending] of this.pending) {
-			if (pending.expires <= this.now()) this.pending.delete(chatKey);
+			if (pending.expires <= this.now()) {
+				this.pending.delete(chatKey);
+				this.lastExpired.set(chatKey, this.now());
+			}
 		}
 		for (const [chatKey, map] of this.sessionOk) {
 			for (const [command, expires] of map) {

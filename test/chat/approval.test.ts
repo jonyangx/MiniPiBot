@@ -10,6 +10,7 @@ const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 
 function gate(t: TestContext, over: {
 	now?: () => number;
+	pendingTtlMs?: number;
 	execute?: (command: string) => Promise<string>;
 	stateDir?: string;
 } = {}) {
@@ -21,6 +22,7 @@ function gate(t: TestContext, over: {
 		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
 		execute: over.execute ?? (async (command) => { calls.push(command); return `out:${command}`; }),
 		now: over.now,
+		pendingTtlMs: over.pendingTtlMs,
 	});
 	return { stateDir, calls, box };
 }
@@ -30,7 +32,7 @@ test("审批卡与一次性执行：/approve 仅批当前命令", async (t) => {
 	const card = await box.request(meta, "cat /var/log/app.log");
 	assert.match(card ?? "", /cat \/var\/log\/app\.log/);
 	assert.match(card ?? "", /\/approve session/);
-	assert.match(card ?? "", /60 秒/);
+	assert.match(card ?? "", /300 秒/);
 	assert.deepEqual(calls, []);
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:cat/);
 	assert.deepEqual(calls, ["cat /var/log/app.log"]);
@@ -40,7 +42,7 @@ test("审批卡与一次性执行：/approve 仅批当前命令", async (t) => {
 
 test("/deny 与超时都不执行", async (t) => {
 	let now = 0;
-	const { box, calls } = gate(t, { now: () => now });
+	const { box, calls } = gate(t, { now: () => now, pendingTtlMs: 60_000 });
 	await box.request(meta, "ls -la");
 	assert.match((await box.handleText(meta, "/deny")) ?? "", /取消|未执行/);
 	assert.deepEqual(calls, []);
@@ -52,7 +54,7 @@ test("/deny 与超时都不执行", async (t) => {
 
 test("session 作用域：同命令会话内免批，异命令仍需审批，TTL 过期重批", async (t) => {
 	let now = 0;
-	const { box, calls } = gate(t, { now: () => now });
+	const { box, calls } = gate(t, { now: () => now, pendingTtlMs: 60_000 });
 	assert.ok((await box.request(meta, "uptime"))!.includes("/approve"));
 	assert.match((await box.handleText(meta, "/approve session")) ?? "", /out:uptime/);
 	assert.equal(await box.request(meta, "uptime"), null, "会话内同命令免批直行");
@@ -141,6 +143,7 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
 		execute: async (command) => { executed.push(command); return `cmd:${command}`; },
 		executeScript: async (script) => { scriptRuns.push(script); return `script:${script.slice(0, 30)}`; },
+		pendingTtlMs: 60_000,
 		now: () => now,
 	});
 	const script = "#!/bin/bash\necho hello\nfor i in 1 2 3; do echo $i; done";
@@ -178,4 +181,19 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 	now += 61_000;
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /超时/);
 	assert.deepEqual(scriptRuns, [script], "deny/超时路径都不应执行脚本");
+});
+
+test("sweep 清除过期 pending 后 /approve 给解释性文案（2026-12 修复）", async (t) => {
+	let now = 0;
+	const { box, calls } = gate(t, { now: () => now, pendingTtlMs: 60_000 });
+	await box.request(meta, "ls -la");
+	now += 61_000;
+	await box.sweep(); // sweeper 清掉过期 pending（serve 60s sweeper 同款路径）
+	const reply = await box.handleText(meta, "/approve");
+	assert.match(reply ?? "", /已超时自动取消/);
+	assert.match(reply ?? "", /命令未执行/);
+	assert.deepEqual(calls, []);
+	// 10 分钟窗口过后回落普通文案
+	now += 10 * 60_000 + 1;
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /当前没有待批准/);
 });
