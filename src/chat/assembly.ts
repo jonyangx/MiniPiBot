@@ -255,6 +255,9 @@ export async function createChatResource(
 					executeExternal: (engine, task) => workspace.run((root) => runExternalCoding(config, root, engine, task)),
 				},
 				detach,
+				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时
+				// serve sweeper retire 空闲会话，下一条消息重建注入新快照。
+				pollExternalMemory: memory ? () => memory.pollChanged() : undefined,
 				shutdown: () => memory?.shutdown(),
 				transcriptFile: () => sessionManager.getSessionFile(),
 				startNewSession: (selected) => createChatResource(config, {

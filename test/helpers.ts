@@ -11,7 +11,11 @@ export function fakeConfig(stateDir: string): AppConfig {
 		approvalMode: "admin", memoryExtraction: false, skillReflection: true, skillReflectionTurns: 10, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],
 		logMaxBytes: 100 * 1024 * 1024, logFiles: 3, tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
 		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main",
-		a2aAgents: [], claudeWorkdirs: [], claudeAllowedTools: ["Bash"],
+		a2aAgents: [],
+	a2aServerPort: 0,
+	a2aServerBind: "127.0.0.1",
+	a2aServerToken: "",
+	a2aSkills: [], claudeWorkdirs: [], claudeAllowedTools: ["Bash"],
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
 	};
 }

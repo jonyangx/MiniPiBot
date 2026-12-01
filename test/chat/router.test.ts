@@ -426,3 +426,37 @@ test("/status 显示应用版本（appVersion 注入）", async () => {
 		assert.match(status, /Version:\s+6580929/);
 	} finally { await router.disposeAll(); }
 });
+
+test("refreshExternalMemory：poll 报变更且空闲即 retire；在途不动；全局文件变更走 retireAllIdle", async () => {
+	const sessions: FakeSession[] = [];
+	let externalChanged = false;
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => { const s = new FakeSession(); sessions.push(s); return { session: s, pollExternalMemory: () => externalChanged }; } });
+	try {
+		const first = router.handle("a", "hi", meta);
+		await flush();
+		sessions[0]!.finish();
+		assert.match(await first, /answer:hi/);
+		await flush();
+		externalChanged = false;
+		assert.equal(await router.refreshExternalMemory(), 0, "无变更不 retire");
+		externalChanged = true;
+		assert.equal(await router.refreshExternalMemory(), 1, "变更且空闲 → retire");
+		const rebuilt = router.handle("a", "hi", meta);
+		await flush();
+		sessions[sessions.length - 1]!.finish();
+		assert.match(await rebuilt, /answer:hi/);
+		assert.equal(sessions.length, 2, "回收后下一条消息重建会话");
+		await flush();
+		// 在途轮 poll 变更也不 retire
+		const busy = router.handle("a", "busy", meta);
+		await flush();
+		externalChanged = true;
+		assert.equal(await router.refreshExternalMemory(), 0, "在途不动");
+		sessions[sessions.length - 1]!.finish();
+		assert.match(await busy, /answer:busy/);
+		await flush();
+		// 全局（SOUL 等）：retireAllIdle 回收全部空闲会话
+		assert.ok(router.retireAllIdle() >= 1, "全局变更回收全部空闲");
+	} finally { await router.disposeAll(); }
+});

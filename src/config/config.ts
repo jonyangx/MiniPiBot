@@ -89,6 +89,14 @@ export interface AppConfig {
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
+	/** A2A server 入站端口（0 = 关闭）；其他 agent 经 A2A 协议调用本 bot（范围限 a2aSkills） */
+	a2aServerPort: number;
+	/** A2A server 绑定地址（默认 127.0.0.1；非 loopback 绑定强制要求 a2aServerToken） */
+	a2aServerBind: string;
+	/** A2A server Bearer token（Authorization: Bearer <token>） */
+	a2aServerToken: string;
+	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝） */
+	a2aSkills: string[];
 	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
@@ -312,6 +320,13 @@ export function loadConfig(): AppConfig {
 			.map((s) => s.trim())
 			.filter(Boolean),
 		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
+		a2aServerPort: intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf),
+		a2aServerBind: envf("MINIPIBOT_A2A_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
+		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", ""),
+		a2aSkills: [...new Set(envf("MINIPIBOT_A2A_SKILLS", "")
+			.split(",")
+			.map((v) => v.trim().toLowerCase())
+			.filter((v) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(v)))],
 		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
 			.split(",")
 			.map((s) => s.trim())

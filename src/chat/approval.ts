@@ -134,8 +134,13 @@ export class ApprovalGate {
 		const sessionExpiry = this.sessionOk.get(meta.chatKey)?.get(normalized);
 		if (sessionExpiry !== undefined && sessionExpiry > this.now()) return null;
 		await this.sweep();
-		if (this.pending.has(meta.chatKey)) {
-			return `${ICON.queue} 已有${kind === "script" ? "脚本" : "命令"}待批准，请先回复 /approve、/deny，或等待超时。`;
+		// 覆盖语义（2026-12 修复）：模型总在最新意图上请求批准——新请求直接替换旧 pending。
+		// 旧行为（新请求被「已有待批准」拒）导致用户 /approve 批到旧命令、或旧超时清后落空
+		//「没有待批准」，且模型不知道 pending 里是什么而反复重提。
+		const superseded = this.pending.get(meta.chatKey);
+		if (superseded) {
+			log.info("[approval] superseded pending", { chatKey: meta.chatKey, old: superseded.command.slice(0, 120), kind: superseded.kind });
+			this.pending.delete(meta.chatKey);
 		}
 		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
 		this.pending.set(meta.chatKey, { command: normalized, kind, expires, goal: opts?.goal });
@@ -255,5 +260,13 @@ export class ApprovalGate {
 	async close(): Promise<void> {
 		await Promise.allSettled(this.active);
 		this.pending.clear();
+	}
+
+	/** /clear 联动：丢弃全部 pending（会话清空后模型上下文已失，残留审批卡必落空）。 */
+	clear(): void {
+		const dropped = this.pending.size;
+		this.pending.clear();
+		this.lastExpired.clear();
+		if (dropped) log.info("[approval] cleared with sessions", { dropped });
 	}
 }

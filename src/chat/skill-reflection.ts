@@ -474,7 +474,8 @@ function clampStr(v: unknown, max = MAX_FIELD_CHARS): string {
 }
 
 /** LLM 草稿若自带 frontmatter（虽已禁止），剥掉首块，避免与宿主构造的元数据叠加。 */
-function stripFrontmatter(draft: string): string {
+/** 剥离 SKILL.md/草稿的 YAML frontmatter，返回正文（a2a-server 复用）。 */
+export function stripFrontmatter(draft: string): string {
 	const text = draft.trim();
 	if (!text.startsWith("---")) return text;
 	const lines = text.split("\n");

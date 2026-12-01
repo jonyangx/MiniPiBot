@@ -1,3 +1,4 @@
+import { backupFileRotating } from "../infra/backup.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -47,6 +48,8 @@ function readRules(config: AppConfig, chatKey: string): string[] {
 
 function writeRules(config: AppConfig, chatKey: string, rules: string[]): void {
 	const file = rulesFile(config, chatKey);
+	// 2026-12 记忆备份：agent 修改 corrections 前先轮换备份（最多 5 份，直接操作原文件）。
+	backupFileRotating(file);
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 	fs.writeFileSync(file, rules.map((r) => `- ${r}`).join("\n") + "\n", { mode: 0o600 });
 }

@@ -1,11 +1,14 @@
 import { exec } from "node:child_process";
 import path from "node:path";
+import fs from "node:fs";
 import { promisify } from "node:util";
 import { createAttachmentInbox } from "../channel/attachment-service.ts";
 import { ApprovalGate } from "../chat/approval.ts";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
+import { createA2aServer, createFileSkillResolver, fileSkillDescription } from "../channel/a2a-server.ts";
+import { createGlobalMemoryWatch } from "../chat/refresh.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { triggerRestartScript } from "./service.ts";
 import { pairedAdmins } from "../config/pairing.ts";
@@ -28,7 +31,7 @@ import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler } from "./workflow-scheduler.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON } from "../chat/ui.ts";
-import { createScriptRepair, executeShellScript } from "../../tools/script-shell.ts";
+import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
 const execP = promisify(exec);
 
 let activeConfig: AppConfig | undefined;
@@ -209,7 +212,40 @@ export async function serveMain(): Promise<void> {
 		run: createWorkflowRunner(config, runtime),
 		notify: (owner, text) => client.pushMarkdown(owner, text),
 	}) : undefined;
+	// A2A 入站 server（其他 agent 经 A2A 协议调用本 bot，范围限 MINIPIBOT_A2A_SKILLS）：
+	// prompt skill = 一次性无工具 LLM 会话（与 exec-reviewer/skill 反思同信任模型——无 bash/memory）；
+	// script skill = 已采纳固定脚本（哈希校验 + runShellScript 全套护栏，无参执行）。
+	let a2aClose: (() => Promise<void>) | undefined;
 	let stopping = false;
+	if (config.a2aServerPort > 0) {
+		const oneShot = createOneShotAsk(config, runtime);
+		const scriptOpts = { tmpDir: config.tmpDir, cwd: config.stateDir, timeoutMs: config.turnTimeoutMs, ...scriptGuards };
+		const a2a = createA2aServer({
+			port: config.a2aServerPort,
+			bind: config.a2aServerBind,
+			token: config.a2aServerToken,
+			skills: config.a2aSkills,
+			skillDescriptions: Object.fromEntries(config.a2aSkills.map((n) => [n, fileSkillDescription(config, n)])),
+			resolveSkill: createFileSkillResolver(config),
+			executors: {
+				runScript: (skillName, script) => runShellScript(scriptOpts, script),
+				runPrompt: (skillName, body, instruction) => oneShot(
+					`你是 MiniPiBot 的 skill「${skillName}」执行器（A2A 远端调用，无工具、纯文本应答）。` +
+					`
+
+严格按以下 skill 指引处理用户指令，不得执行任何系统命令、不得编造能力：
+
+${body}
+
+用户指令：
+${instruction}`),
+			},
+			version: readAppVersion(config.repoDir),
+		});
+		const handle = await a2a.start(); // 非 loopback 绑定且无 token 时 start 内 fail-closed 拒绝
+		a2aClose = handle.close;
+		log.info("[a2a] inbound server on", `${config.a2aServerBind}:${handle.port}（skills: ${config.a2aSkills.join(",") || "无"}）`);
+	}
 	client?.start(async (m) => {
 		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		const started = Date.now();
@@ -224,6 +260,28 @@ export async function serveMain(): Promise<void> {
 				return router.stop(m.chatKey)
 					? `${ICON.stop} 已发送停止指令，正在结束当前处理。`
 					: `${ICON.info} 当前没有正在处理的任务。`;
+			}
+			// /clear：清空所有会话（内存 + <stateDir>/sessions/ JSONL；/model /thinking 选择记忆一并清）。
+			// 全局操作仅单聊管理员（与 /update /restart 同门禁——pairings 并集）；群聊/非管理员拒。
+			if (m.text.trim().toLowerCase() === "/clear") {
+				if (m.isGroup) return `${ICON.warn} /clear 仅单聊管理员可用。`;
+				const admins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+				if (!admins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可执行 /clear。`;
+				try {
+					await router.clearAll();
+					approvalGate?.clear();
+					const sessionsDir = path.join(config.stateDir, "sessions");
+					try {
+						fs.rmSync(sessionsDir, { recursive: true, force: true });
+						fs.mkdirSync(sessionsDir, { recursive: true });
+					} catch { /* 盘清理失败不影响内存已清 */ }
+					log.info("[ops] /clear executed", { by: m.fromUserid });
+					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
+					return `${ICON.ok} 已清空所有会话（在途轮已收尾、持久化记录已删除）。下一条消息将开启全新会话。`;
+				} catch (error) {
+					log.error("[ops] /clear failed:", error);
+					return `${ICON.error} 清理会话失败：${(error as Error).message.slice(0, 200)}`;
+				}
 			}
 			// Hooks：消息到达即广播（运营者可据此做审计 / 转发）。
 			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
@@ -258,8 +316,16 @@ export async function serveMain(): Promise<void> {
 		: inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 	const tempCleaner = createTempCleaner(config);
+	// 记忆文件定时刷新（2026-12）：SOUL/corrections 全局变更 → retire 全部空闲会话；
+	// per-scope MEMORY/USER.md → resource.pollExternalMemory 自检（变更且空闲 retire）。
+	// 下一条消息重建会话，系统提示重新读盘（SDK 无运行时 updateSystemPrompt——retire 重建即刷新）。
+	const globalMemoryChanged = createGlobalMemoryWatch(config);
 	const sweeper = setInterval(() => {
 		router.sweep();
+		try {
+			const changed = globalMemoryChanged() ? router.retireAllIdle() : 0;
+			void router.refreshExternalMemory().then((n) => { if (n + changed) log.info("[refresh] memory changed; retired idle sessions", { global: changed, perScope: n }); });
+		} catch (err) { log.error("[refresh] memory check failed:", err); }
 		void inbox?.sweep();
 		void approvalGate?.sweep();
 		void tempCleaner.maybeRun();
@@ -278,6 +344,7 @@ export async function serveMain(): Promise<void> {
 		void Promise.all([
 			chatShutdown,
 			inbox?.close(),
+			a2aClose?.(),
 			approvalGate?.close(),
 			workflows?.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。

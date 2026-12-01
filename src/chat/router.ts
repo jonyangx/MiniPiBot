@@ -39,6 +39,8 @@ export interface ChatResource {
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
+	/** 定时记忆刷新（serve 60s sweeper）：SOUL/MEMORY/USER 等外部变更检测钩子——返回 true 时宿主 retire 该会话（下一条消息重建注入新记忆）。 */
+	pollExternalMemory?: () => boolean | Promise<boolean>;
 	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
 	transcriptFile?: () => string | undefined;
 }
@@ -444,5 +446,38 @@ export class ChatRouter {
 		await Promise.all(this.retiring.values());
 		this.selectedModels.clear();
 		this.selectedThinking.clear();
+	}
+
+	/**
+	 * /clear：清空全部会话后 router 保持可用（区别于 disposeAll 的关停语义——
+	 * closed 复位，下一条消息重建会话）。在途轮等其自然结束（retire 语义），
+	 * 会话 JSONL 由调用方决定是否删除（serve /clear 同时清盘）。
+	 */
+	async clearAll(): Promise<void> {
+		await this.disposeAll();
+		this.closed = false;
+	}
+
+	/** 定时记忆刷新（serve 60s sweeper 调用）：遍历活跃会话调 resource.pollExternalMemory；变更且空闲即 retire（下一条消息重建、注入新记忆快照）。返回 retire 数。 */
+	async refreshExternalMemory(): Promise<number> {
+		let retired = 0;
+		for (const [key, slot] of [...this.slots]) {
+			try {
+				const resource = await slot.ready;
+				if (await resource.pollExternalMemory?.() && this.retireIfIdle(key)) retired += 1;
+			} catch (err: unknown) {
+				log.error("[router] memory poll failed:", { key, message: (err as Error).message });
+			}
+		}
+		return retired;
+	}
+
+	/** 全局记忆文件（SOUL 等）变更后：回收全部空闲会话（下一条消息重建）。返回回收数。 */
+	retireAllIdle(): number {
+		let retired = 0;
+		for (const key of [...this.slots.keys()]) {
+			if (this.retireIfIdle(key)) retired += 1;
+		}
+		return retired;
 	}
 }

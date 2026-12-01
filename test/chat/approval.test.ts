@@ -197,3 +197,25 @@ test("sweep 清除过期 pending 后 /approve 给解释性文案（2026-12 修�
 	now += 10 * 60_000 + 1;
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /当前没有待批准/);
 });
+
+test("覆盖语义：新请求替换旧 pending（/approve 批到的是最新命令）", async (t) => {
+	const { box, calls } = gate(t);
+	const first = await box.request(meta, "cat /var/log/first.log");
+	assert.match(first ?? "", /first/);
+	const second = await box.request(meta, "cat /var/log/second.log");
+	assert.match(second ?? "", /second/, "新请求返回自己的卡（不再被「已有待批准」拒）");
+	const reply = await box.handleText(meta, "/approve");
+	assert.match(reply ?? "", /out:cat/);
+	assert.deepEqual(calls, ["cat /var/log/second.log"], "批准执行的是最新命令，旧的被顶掉未执行");
+});
+
+test("clear()：丢弃全部 pending（/clear 联动），approvals always 保留", async (t) => {
+	const { box, calls } = gate(t);
+	await box.request(meta, "cat /var/log/keep.log");
+	box.clear();
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /当前没有待批准/);
+	assert.deepEqual(calls, []);
+	// clear 后新审批恢复正常
+	await box.request(meta, "cat /var/log/next.log");
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:cat/);
+});
