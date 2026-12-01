@@ -11,6 +11,8 @@ import { type CorrectionLearning } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { forgetEvolution, listEvolution } from "./evolution.ts";
 import { soulPath } from "./soul.ts";
+import type { SkillEvolution } from "./skill-evolution.ts";
+import type { ApprovalGate } from "./approval.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -333,15 +335,23 @@ export function pairingCommand(config: AppConfig): BotCommand {
 }
 
 /**
- * /skill：skill 反思提案的处理（adopt/skip/never/list）。
- * 提案由 SkillReflection 主动推送给用户；adopt 批准草稿并启动后台构建。
+ * /skill：skill 反思提案的处理（adopt/skip/never/list/install）+ skill 演化子命令（skill-evolution）。
+ * 提案由 SkillReflection 主动推送给用户；adopt 批准草稿并启动后台构建；
+ * 注入 evolution 时其子命令优先处理（返回 null 才回落 reflection 流程）。
  */
-export function skillCommand(reflection: SkillReflection, config?: import("../config/config.ts").AppConfig): BotCommand {
+export function skillCommand(reflection: SkillReflection, config?: AppConfig, evolution?: SkillEvolution, approval?: ApprovalGate): BotCommand {
 	return {
 		matches: (text) => /^\/skill(?:\s|$)/.test(text.trim()),
 		barrier: true,
 		execute: async (ctx, text) => {
-			const arg = text.trim().slice("/skill".length).trim().toLowerCase();
+			const input = text.trim().slice("/skill".length).trim();
+			if (evolution) {
+				if (ctx.isGroup) return GROUP_DENY;
+				const result = await evolution.handle({ chatKey: ctx.key, fromUserid: ctx.fromUserid ?? "",
+					isGroup: ctx.isGroup, canPublish: ctx.trust === "admin" || ctx.trust === "operator" }, input, approval);
+				if (result !== null) return result;
+			}
+			const arg = input.toLowerCase();
 			if (arg === "adopt") return reflection.adopt(ctx.key);
 			if (arg === "skip") return reflection.skip(ctx.key);
 			if (arg === "never") return reflection.never(ctx.key);

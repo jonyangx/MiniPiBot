@@ -63,6 +63,7 @@ interface PendingCommand {
 	expires: number;
 	goal?: string;
 	repairs?: number;
+	test?: (result: ShellScriptResult) => Promise<string>;
 }
 
 /** 审批历史（R6）：每 chatKey 最近一次结局，供 /approve//deny 落空时给带原因的解释文案。 */
@@ -306,6 +307,17 @@ export class ApprovalGate {
 		return card;
 	}
 
+	/** A version trial always requires fresh approval of its exact script. */
+	async requestScriptTrial(meta: ApprovalMessage, script: string, test: (result: ShellScriptResult) => Promise<string>): Promise<string> {
+		if (!this.options.isAllowed(meta) || !this.options.executeScript) return `${ICON.deny} 当前会话无法审批脚本试跑。`;
+		if (!script.trim() || script.length > MAX_SCRIPT_CHARS) return `${ICON.warn} 试跑脚本为空或超过长度上限。`;
+		await this.sweep();
+		if (this.pending.has(meta.chatKey)) return `${ICON.queue} 当前已有待审批事项。`;
+		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
+		this.pending.set(meta.chatKey, { command: script.trim(), kind: "script", expires, test });
+		return scriptApprovalCard(script.trim(), true);
+	}
+
 	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。 */
 	async handleText(meta: ApprovalMessage, text: string): Promise<string | null> {
 		const input = text.trim();
@@ -331,6 +343,7 @@ export class ApprovalGate {
 			return `${ICON.warn} 批准已超时（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒），命令未执行。请重新发起命令后再批准。`;
 		}
 		this.pending.delete(meta.chatKey);
+		if (pending.test) return this.track(this.run(meta, pending));
 		const scope = (match.groups?.scope ?? "").trim().toLowerCase();
 		// BRD-005：工作单是一次性计划批准——session/always 作用域无意义，解释后保留 pending（用户仍可 /approve）。
 		if (kindOfPendingIsTask(pending) && scope) {
@@ -403,9 +416,14 @@ export class ApprovalGate {
 			} else if (kind !== "script" || !this.options.executeScript) reply = await this.options.execute(command);
 			else {
 				const result = await this.options.executeScript(command);
-				reply = typeof result === "string" ? result
-					: result.status !== "failed" && result.status !== "timeout" ? result.text
-					: await this.repairAfterFailure(meta, pending, result);
+				if (pending.test) {
+					if (typeof result === "string") reply = `${ICON.warn} 脚本试跑执行器未返回可验证状态。`;
+					else reply = await pending.test(result);
+				} else {
+					reply = typeof result === "string" ? result
+						: result.status !== "failed" && result.status !== "timeout" ? result.text
+						: await this.repairAfterFailure(meta, pending, result);
+				}
 			}
 			// R1：结局回注——无论成败，让模型知道审批已处理完，不再重提/声称等待批准。
 			this.emit(meta.chatKey, "executed", pending, reply);

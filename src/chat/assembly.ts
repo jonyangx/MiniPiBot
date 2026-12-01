@@ -7,6 +7,7 @@ import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
+import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
@@ -166,7 +167,7 @@ export function createCodingBashGate(
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -217,6 +218,9 @@ export async function createChatResource(
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
 				resolveScript: (name) => readAdoptedScript(config, name),
+				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
+				onOutcome: opts.evolution ? (name, script, result, started, version) =>
+					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
 			}));
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
@@ -245,6 +249,7 @@ export async function createChatResource(
 				{ signal, createSession: opts.codingSessionFactory },
 			)));
 		}
+		const activeSkills = !opts.meta.isGroup ? await opts.evolution?.prompt(opts.key) : undefined;
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,
@@ -258,7 +263,9 @@ export async function createChatResource(
 			// 自我进化注入（全会话）：SOUL 人格 + 当前时间 + 纠错规则 + 能力自述（实际注入工具×技能，认知与能力一致）。
 			// 编码路由（BRD-003 R1/R3，宿主单点）：有 workspace = 路由规则（编码任务 → pi_code_agent）；
 			// 无 workspace（群聊/普通单聊）= 边界应答（不贴脚本、给思路、引导配对）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged ? adoptedSkillsPrompt(config) : ""].filter(Boolean).join("\n\n") || undefined,
+			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
+			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
 			memory,
 		});

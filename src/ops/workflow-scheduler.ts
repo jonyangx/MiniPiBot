@@ -4,14 +4,25 @@ import { readConfigObject, writeJsonAtomic } from "../config/config-files.ts";
 import type { ChatMeta } from "../chat/router.ts";
 import { ICON } from "../chat/ui.ts";
 import { log } from "../infra/logger.ts";
+import { TaskResultError, validateResultChecks, type ResultCheck } from "./task-acceptance.ts";
 
 type Schedule = { kind: "interval"; intervalMs: number }
 	| { kind: "daily"; hour: number; minute: number }
 	| { kind: "weekly"; weekday: number; hour: number; minute: number };
 type Request = Schedule & { prompt: string };
 type Message = Pick<ChatMeta, "isGroup" | "fromUserid"> & { chatKey: string };
-type Job = Request & { id: string; owner: string; botId: string; timezone: string; nextAt: number };
-type Draft = { request: Request; tested: boolean; expires: number };
+type SkillPin = { name: string; version: string };
+interface WorkflowInput { checks?: ResultCheck[]; skill?: SkillPin; revision?: string }
+type Job = Request & WorkflowInput & { id: string; owner: string; botId: string; timezone: string; nextAt: number; trialRunId?: string };
+type Draft = WorkflowInput & { id: string; request: Request; tested: boolean; expires: number; replacement?: string; trialRunId?: string };
+
+export interface WorkflowContext extends WorkflowInput {
+	id: string;
+	chatKey: string;
+	phase: "trial" | "scheduled";
+	trialRunId?: string;
+	setRunId?: (id: string) => void;
+}
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -112,7 +123,10 @@ interface Options {
 	botId: string;
 	now?: () => number;
 	isAllowed: (message: Message) => boolean;
-	run: (prompt: string, signal: AbortSignal) => Promise<string>;
+	run: (prompt: string, signal: AbortSignal, context: WorkflowContext) => Promise<string>;
+	getSkill?: (chatKey: string, name: string) => Promise<SkillPin | undefined>;
+	pinSkill?: (chatKey: string, pin: SkillPin, workflowId: string) => Promise<void>;
+	unpinSkill?: (chatKey: string, pin: SkillPin, workflowId: string) => Promise<void>;
 	notify: (owner: string, text: string) => Promise<void>;
 }
 
@@ -128,11 +142,22 @@ function isJob(value: unknown): value is Job {
 	if (typeof job.id !== "string" || !/^[a-f\d]{8}$/.test(job.id)) return false;
 	if (typeof job.prompt !== "string" || !job.prompt.trim() || job.prompt.length > MAX_TEXT) return false;
 	if (!integerBetween(job.nextAt, 1, 8.64e15)) return false;
-	try { new Intl.DateTimeFormat("en", { timeZone: job.timezone as string }); }
+	if (job.skill !== undefined && !isPin(job.skill)) return false;
+	if (job.revision !== undefined && (typeof job.revision !== "string" || !/^[a-f\d]{8}$/.test(job.revision))) return false;
+	try {
+		new Intl.DateTimeFormat("en", { timeZone: job.timezone as string });
+		validateResultChecks(job.checks);
+	}
 	catch { return false; }
 	if (job.kind === "interval") return integerBetween(job.intervalMs, MINUTE, 366 * DAY);
 	if (!integerBetween(job.hour, 0, 23) || !integerBetween(job.minute, 0, 59)) return false;
 	return job.kind === "daily" || (job.kind === "weekly" && integerBetween(job.weekday, 0, 6));
+}
+
+function isPin(value: unknown): value is SkillPin {
+	return !!value && typeof value === "object" && "name" in value && typeof value.name === "string"
+		&& /^[a-z0-9][a-z0-9-]{0,39}$/.test(value.name) && "version" in value && typeof value.version === "string"
+		&& /^[a-zA-Z0-9_.-]{1,64}$/.test(value.version);
 }
 
 function advanceJob(job: Job, now: number): { occurrence: number; nextAt: number } {
@@ -194,14 +219,15 @@ export class WorkflowScheduler {
 		if (!request) return `${ICON.warn} 请写明频率、时间和任务内容，例如「每天7点查询深圳天气」或「每隔30分钟检查公开页面」。`;
 		for (const [id, draft] of this.drafts) if (draft.expires <= this.now()) this.drafts.delete(id);
 		if (this.drafts.size >= MAX_TASKS && !this.drafts.has(owner)) return `${ICON.queue} 待试跑任务已满，请稍后重试。`;
-		this.drafts.set(owner, { request, tested: false, expires: this.now() + DRAFT_TTL });
+		this.drafts.set(owner, { id: randomUUID().slice(0, 8), revision: randomUUID().slice(0, 8), request, tested: false, expires: this.now() + DRAFT_TTL });
 		return `${ICON.job} 定时任务草稿\n频率：${scheduleLabel(request, this.options.timezone)}\n任务：${request.prompt}\n\n发送 /schedule test 试跑，或重新描述以修改草稿。`;
 	}
 
-	private command(owner: string, args: string, draft: Draft | undefined): string {
+	private async command(owner: string, args: string, draft: Draft | undefined): Promise<string> {
 		const { botId } = this.options;
 		const mine = this.jobs.filter((job) => job.owner === owner && job.botId === botId);
-		if (args === "list") return mine.length ? mine.map((job) => `- ${job.id} · ${scheduleLabel(job, job.timezone)} · ${job.prompt}`).join("\n") : `${ICON.info} 当前没有已启用的定时任务。`;
+		if (args === "list") return mine.length ? mine.map((job) => `- ${job.id} · ${scheduleLabel(job, job.timezone)} · ${job.prompt}${job.skill ? ` · Skill ${job.skill.name}@${job.skill.version}` : ""}`).join("\n") : `${ICON.info} 当前没有已启用的定时任务。`;
+		if (args.startsWith("checks ") || /^skill(?:\s|$)/.test(args)) return this.configureDraft(owner, args, draft);
 		if (args === "cancel") {
 			this.drafts.delete(owner);
 			return `${ICON.ok} 已取消定时任务草稿。`;
@@ -211,12 +237,31 @@ export class WorkflowScheduler {
 			const job = mine.find(({ id }) => id === remove[1]);
 			if (!job) return `${ICON.info} 未找到该定时任务。`;
 			this.persist(this.jobs.filter((other) => other !== job));
+			await this.unpin(job);
 			return `${ICON.ok} 已移除任务 ${job.id}。`;
 		}
 		if (args === "test") return draft ? this.test(owner, draft) : `${ICON.info} 请先用自然语言描述一个定时任务。`;
 		if (args === "enable") return this.enable(owner, draft);
-		return `${ICON.info} 直接发送「每天7点查询深圳天气」创建草稿。命令：/schedule test · enable · list · cancel · remove <任务编号>`;
+		return `${ICON.info} 直接发送「每天7点查询深圳天气」创建草稿。命令：/schedule test · enable · checks <JSON> · skill <名称> · list · cancel · remove <任务编号>`;
 	}
+
+	private async configureDraft(owner: string, args: string, draft?: Draft): Promise<string> {
+		if (!draft) return `${ICON.info} 请先描述一个定时任务。`;
+		try {
+			const update: WorkflowInput = {};
+			if (args.startsWith("checks ")) update.checks = validateResultChecks(JSON.parse(args.slice(7)));
+			else {
+				const name = args.slice(5).trim();
+				update.skill = await this.options.getSkill?.(this.chatKey(owner), name);
+				if (!update.skill) return `${ICON.warn} 找不到可绑定的已验收 Skill。`;
+			}
+			if (this.drafts.get(owner) !== draft) return `${ICON.warn} 草稿已经更换，请重新选择。`;
+			this.drafts.set(owner, { ...draft, ...update, tested: false, trialRunId: undefined });
+			return `${ICON.ok} 已更新草稿的${update.skill ? `绑定版本 ${update.skill.name}@${update.skill.version}` : "验收规则"}，请用 /schedule test 重新试跑。`;
+		} catch (error) { return `${ICON.warn} ${error instanceof Error ? error.message : "配置无效。"}`; }
+	}
+
+	private chatKey(owner: string): string { return `${this.options.botId}:u:${owner}`; }
 
 	private test(owner: string, draft: Draft): string {
 		if (this.work) return `${ICON.queue} 有工作流正在执行，请稍后试跑。`;
@@ -225,7 +270,10 @@ export class WorkflowScheduler {
 			const { signal } = this.controller;
 			try {
 				signal.throwIfAborted();
-				const result = await this.options.run(draft.request.prompt, signal);
+				const result = await this.options.run(draft.request.prompt, signal, {
+					id: draft.id, chatKey: this.chatKey(owner), phase: "trial", checks: draft.checks, skill: draft.skill, revision: draft.revision,
+					setRunId: (id) => { draft.trialRunId = id; },
+				});
 				if (this.drafts.get(owner) !== draft || signal.aborted || !this.allowed(owner)) return;
 				await this.options.notify(owner, `${ICON.job} 定时任务试跑结果\n\n${result}\n\n确认结果后发送 /schedule enable 启用。`);
 				if (this.drafts.get(owner) === draft) {
@@ -240,16 +288,47 @@ export class WorkflowScheduler {
 		return `${ICON.job} 定时任务试跑中，完成后会推送结果。`;
 	}
 
-	private enable(owner: string, draft?: Draft): string {
+	private async enable(owner: string, draft?: Draft): Promise<string> {
 		if (!draft?.tested) return `${ICON.info} 请先描述定时任务并发送 /schedule test 完成试跑。`;
-		if (this.jobs.length >= MAX_TASKS) return `${ICON.warn} 已达到 ${MAX_TASKS} 个定时任务上限。`;
-		const { timezone, botId } = this.options;
-		const job: Job = { ...draft.request, id: randomUUID().slice(0, 8), owner, botId, timezone,
-			nextAt: nextWorkflowRun(draft.request, this.now(), timezone) };
-		this.persist([...this.jobs, job]);
+		if (this.jobs.length >= MAX_TASKS && !draft.replacement) return `${ICON.warn} 已达到 ${MAX_TASKS} 个定时任务上限。`;
+		const { botId } = this.options;
+		const original = this.jobs.find((job) => job.id === draft.replacement && job.owner === owner && job.botId === botId);
+		if (draft.replacement && !original) return `${ICON.info} 原定时任务已经移除。`;
+		try { if (draft.skill) await this.options.pinSkill?.(this.chatKey(owner), draft.skill, draft.id); }
+		catch { return `${ICON.warn} 无法保留 Skill 版本，请重新绑定和试跑。`; }
+		if (this.drafts.get(owner) !== draft || (original && !this.jobs.includes(original))) return `${ICON.warn} 草稿或原任务发生变化，请重试。`;
+		if (this.jobs.length >= MAX_TASKS && !original) return `${ICON.warn} 已达到 ${MAX_TASKS} 个定时任务上限。`;
+		const timezone = original?.timezone ?? this.options.timezone;
+		const job: Job = { ...draft.request, id: draft.id, owner, botId, timezone, checks: draft.checks, skill: draft.skill,
+			revision: draft.revision, trialRunId: draft.trialRunId, nextAt: nextWorkflowRun(draft.request, this.now(), timezone) };
+		this.persist([...this.jobs.filter((entry) => entry !== original), job]);
 		this.drafts.delete(owner);
+		if (original && (original.skill?.name !== job.skill?.name || original.skill?.version !== job.skill?.version)) await this.unpin(original);
 		const next = new Intl.DateTimeFormat("zh-CN", { timeZone: timezone, dateStyle: "short", timeStyle: "short" }).format(job.nextAt);
 		return `${ICON.ok} 已启用任务 ${job.id}。下次运行 ${next}（${timezone}），结果会发送到当前单聊。`;
+	}
+
+	private async unpin(job: Job): Promise<void> {
+		try { if (job.skill) await this.options.unpinSkill?.(this.chatKey(job.owner), job.skill, job.id); }
+		catch (error) { log.warn("[workflow] could not release skill version", { id: job.id }, error); }
+	}
+
+	reviewable(chatKey: string, id: string, revision: string): Job | undefined {
+		return this.jobs.find((job) => job.botId === this.options.botId && this.chatKey(job.owner) === chatKey
+			&& job.id === id && (job.revision ?? "legacy") === revision && this.allowed(job.owner));
+	}
+
+	stageRevision(chatKey: string, id: string, revision: string, prompt: string): string | undefined {
+		const job = this.reviewable(chatKey, id, revision);
+		if (!job || !prompt.trim() || prompt.length > MAX_TEXT || prompt.trim() === job.prompt) return;
+		const draft = this.drafts.get(job.owner);
+		if (draft && draft.expires > this.now()) return;
+		const { id: _id, owner: _owner, botId: _bot, timezone: _tz, nextAt: _next, trialRunId: _trial, ...schedule } = job;
+		this.drafts.set(job.owner, {
+			id, revision: randomUUID().slice(0, 8), replacement: id, request: { ...schedule, prompt: prompt.trim() },
+			checks: job.checks, skill: job.skill, tested: false, expires: this.now() + DRAFT_TTL,
+		});
+		return `定时任务 ${id} 的修订草稿\n原任务：${job.prompt}\n候选任务：${prompt.trim()}\n验收规则：${JSON.stringify(job.checks ?? [])}\n发送 /schedule test 试跑，确认后再发送 /schedule enable。`;
 	}
 
 	private track(run: () => Promise<void>): Promise<void> {
@@ -273,11 +352,14 @@ export class WorkflowScheduler {
 				this.persist(this.jobs.map((entry) => entry === job ? updated : entry));
 				if (occurrence > now || now - occurrence >= GRACE || !this.allowed(job.owner)) continue;
 				let result: string;
-				try { result = await this.options.run(job.prompt, signal); }
+				try { result = await this.options.run(job.prompt, signal, {
+					id: job.id, chatKey: this.chatKey(job.owner), phase: "scheduled", checks: job.checks, skill: job.skill, revision: job.revision, trialRunId: job.trialRunId,
+				}); }
 				catch (error) {
 					if (signal.aborted) return;
 					log.warn("[workflow] scheduled run failed", { id: job.id }, error);
-					result = `${ICON.warn} 本次执行失败，请检查数据源或模型服务。`;
+					result = error instanceof TaskResultError ? `${ICON.warn} ${error.message}${error.partialOutput ? `\n\n${error.partialOutput}` : ""}`
+						: `${ICON.warn} 本次执行失败，请检查数据源或模型服务。`;
 				}
 				if (!signal.aborted && this.jobs.includes(updated) && this.allowed(job.owner)) {
 					try { await this.options.notify(job.owner, `${ICON.job} 定时任务 ${job.id} · ${job.prompt}\n\n${result}`); }

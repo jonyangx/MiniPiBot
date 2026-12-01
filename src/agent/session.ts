@@ -1,5 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
+import { findPackageJSON } from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Api, Context, Model, ModelsApiStreamOptions } from "@earendil-works/pi-ai";
 import type {
 	AgentSession,
 	ModelRuntime,
@@ -9,9 +13,10 @@ import type {
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "../chat/memory.ts";
 import { log } from "../infra/logger.ts";
-import { loadSdk, managedExtensionPaths } from "../infra/sdk.ts";
+import { loadSdk, managedExtensionPaths, type PiSdk } from "../infra/sdk.ts";
 import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
+import { ModelWorkBudget, type ModelWorkload } from "./model-work-budget.ts";
 import { TurnToolBreaker } from "./tool-breaker.ts";
 
 /**
@@ -20,6 +25,53 @@ import { TurnToolBreaker } from "./tool-breaker.ts";
  */
 
 export type BotModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
+
+const modelWorkBudget = new ModelWorkBudget(3, 32);
+const modelWorkContext = new AsyncLocalStorage<{ workload?: ModelWorkload; signal?: AbortSignal }>();
+const budgetedRuntimes = new WeakSet<ModelRuntime>();
+
+function requestSignal(sdkSignal?: AbortSignal): AbortSignal | undefined {
+	const turnSignal = modelWorkContext.getStore()?.signal;
+	return turnSignal && sdkSignal ? AbortSignal.any([turnSignal, sdkSignal]) : turnSignal ?? sdkSignal;
+}
+
+async function installModelWorkBudget(runtime: ModelRuntime, sdk: PiSdk): Promise<void> {
+	if (budgetedRuntimes.has(runtime)) return;
+	// Resolve pi-ai from the loaded SDK so source and single-binary installs use the same private release.
+	const sdkPackage = pathToFileURL(path.join(sdk.getPackageDir(), "package.json"));
+	const aiPackage = findPackageJSON("@earendil-works/pi-ai", sdkPackage);
+	if (!aiPackage) throw new Error("Pi runtime is missing @earendil-works/pi-ai");
+	const { lazyStream }: typeof import("@earendil-works/pi-ai") = await import(
+		pathToFileURL(path.join(path.dirname(aiPackage), "dist", "index.js")).href
+	);
+	if (budgetedRuntimes.has(runtime)) return;
+
+	function gateStream(model: BotModel, signal: AbortSignal | undefined, start: () => ReturnType<ModelRuntime["streamSimple"]>) {
+		const workload = modelWorkContext.getStore()?.workload ?? "interactive";
+		let release: (() => void) | undefined;
+		return lazyStream(model, async () => {
+			release = await modelWorkBudget.acquire(workload, signal);
+			signal?.throwIfAborted();
+			return start();
+		}, { onResult: () => release?.() }, signal);
+	}
+
+	// Preserve the SDK stream function and its authentication, retries and provider callbacks.
+	// The permit follows the response stream. Tools run after the stream has produced its result.
+	const streamSimple = runtime.streamSimple.bind(runtime);
+	runtime.streamSimple = (model, context, options) => {
+		const signal = requestSignal(options?.signal);
+		const start = () => streamSimple(model, context, { ...options, signal });
+		// The SDK calls streamSimple again with the physical model after resolving a virtual model.
+		return model.api === "pi-virtual" ? start() : gateStream(model, signal, start);
+	};
+	const stream = runtime.stream.bind(runtime);
+	runtime.stream = <TApi extends Api>(model: Model<TApi>, context: Context, options?: ModelsApiStreamOptions<TApi>) => {
+		const signal = requestSignal(options?.signal);
+		return gateStream(model, signal, () => stream<Api>(model, context, { ...options, signal }));
+	};
+	budgetedRuntimes.add(runtime);
+}
 
 export interface BotRuntime {
 	modelRuntime: ModelRuntime;
@@ -36,8 +88,8 @@ export async function createBotRuntime(
 	apiKey?: string,
 	opts?: { inMemoryModelStore?: boolean },
 ): Promise<BotRuntime> {
-	const { ModelRuntime } = await loadSdk(config.stateDir);
-	const modelRuntime = await ModelRuntime.create({
+	const sdk = await loadSdk(config.stateDir);
+	const modelRuntime = await sdk.ModelRuntime.create({
 		authPath: path.join(config.agentDir, "auth.json"),
 		// 省略会回退 ~/.pi/agent/models.json；null 显式禁用全局配置与磁盘模型缓存。
 		modelsPath: fs.existsSync(config.modelsJsonPath) ? config.modelsJsonPath : null,
@@ -57,6 +109,7 @@ export async function createBotRuntime(
 			`no model available (provider=${config.modelProvider} id=${config.modelId}); check credentials or models.json`,
 		);
 	}
+	await installModelWorkBudget(modelRuntime, sdk);
 	return { modelRuntime, model };
 }
 
@@ -165,13 +218,16 @@ export async function createBotSession(opts: {
 	loadExtensions?: boolean;
 	loadSkills?: boolean;
 	webAccess?: boolean;
+	/** Background sessions share the process model budget while leaving a slot for interactive requests. */
+	workload?: ModelWorkload;
 	/** 会话能力说明（无工具会话的引导：防编造/防贴脚本/引导配对）；由 assembly 按信任档位注入。 */
 	hint?: string;
 	/** 宿主额外系统提示段（如已采纳 skills 正文，供无 read/bash 的会话复用）；由 assembly 注入。 */
 	extraPrompt?: string;
 }): Promise<AgentSession> {
 	const { config } = opts;
-	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager, loadSkillsFromDir, formatSkillsForPrompt } = await loadSdk(config.stateDir);
+	const sdk = await loadSdk(config.stateDir);
+	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager, loadSkillsFromDir, formatSkillsForPrompt } = sdk;
 	// BRD-003 R2 方案 A：privileged 主会话不再持有 read/bash（编码收敛为 pi_code_agent 委派），
 	// 而 SDK 仅在有 read/bash 工具时渲染 skill 段——宿主按同款格式自行渲染，保住技能感知
 	// （fetch-url 等）；编码子会话（有 read/bash）仍走 SDK 原生渲染，不重复注入。
@@ -186,6 +242,7 @@ export async function createBotSession(opts: {
 			log.warn("[session] 宿主渲染技能段失败（忽略）:", error);
 		}
 	}
+	await installModelWorkBudget(opts.modelRuntime, sdk);
 	const settings = SettingsManager.inMemory({
 		cacheWarming: "off",
 		compaction: { enabled: true },
@@ -232,6 +289,9 @@ export async function createBotSession(opts: {
 		noTools: "builtin",
 		customTools: breaker ? breaker.wrap(customTools) : customTools,
 	});
+	const prompt = session.prompt.bind(session);
+	const workload = opts.workload ?? "interactive";
+	session.prompt = (...args) => modelWorkContext.run({ ...modelWorkContext.getStore(), workload }, prompt, ...args);
 	// per-session 熔断器登记：runTurn 开始时重置计数（单轮语义）。
 	if (breaker) toolBreakers.set(session, breaker);
 	return session;
@@ -276,6 +336,9 @@ export async function runTurn(
 	text: string,
 	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink; signal?: AbortSignal } = {},
 ): Promise<TurnResult> {
+	const signal = opts.signal ?? modelWorkContext.getStore()?.signal;
+	if (signal?.aborted) return { text: "", timedOut: false, stopped: true };
+	const requestAbort = new AbortController();
 	// 单轮语义：熔断计数每轮重置（上一轮的调用不带入本轮）。
 	toolBreakers.get(session)?.reset();
 	let last = "";
@@ -298,24 +361,26 @@ export async function runTurn(
 	let timedOut = false;
 	const onAbort = (): void => {
 		stopped = true;
+		requestAbort.abort(signal?.reason);
 		void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
 	};
-	opts.signal?.addEventListener("abort", onAbort, { once: true });
+	signal?.addEventListener("abort", onAbort, { once: true });
 	const timer =
 		opts.timeoutMs && opts.timeoutMs > 0
 			? setTimeout(() => {
 					timedOut = true;
+					requestAbort.abort();
 					void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
 				}, opts.timeoutMs)
 			: undefined;
 	try {
-		await session.prompt(text);
+		await modelWorkContext.run({ ...modelWorkContext.getStore(), signal: requestAbort.signal }, () => session.prompt(text));
 	} finally {
 		try {
 			await session.waitForIdle(); // 包括 SDK 自动重试/队列，agent_settled 才算本轮完成
 		} finally {
 			if (timer) clearTimeout(timer);
-			opts.signal?.removeEventListener("abort", onAbort);
+			signal?.removeEventListener("abort", onAbort);
 			progress.dispose(); // 丢弃未发出的延迟提示
 			unsubscribe();
 		}
@@ -325,8 +390,12 @@ export async function runTurn(
 
 /** 供 memory extraction 注入，避免子代理摸到用户全局凭据。 */
 export async function memoryModelRegistry(stateDir: string, modelRuntime: ModelRuntime) {
-	const { ModelRegistry } = await loadSdk(stateDir);
-	return new ModelRegistry(modelRuntime);
+	const sdk = await loadSdk(stateDir);
+	await installModelWorkBudget(modelRuntime, sdk);
+	const registry = new sdk.ModelRegistry(modelRuntime);
+	const streamSimple = registry.streamSimple.bind(registry);
+	registry.streamSimple = (...args) => modelWorkContext.run({ workload: "background" }, streamSimple, ...args);
+	return registry;
 }
 
 /**
@@ -336,12 +405,12 @@ export async function memoryModelRegistry(stateDir: string, modelRuntime: ModelR
 export function createOneShotAsk(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts?: { timeoutMs?: number },
+	opts?: { timeoutMs?: number; workload?: ModelWorkload },
 ): (prompt: string) => Promise<string> {
 	return async (prompt) => {
 		const session = await createBotSession({
 			config, modelRuntime: runtime.modelRuntime, model: runtime.model,
-			loadExtensions: false, loadSkills: false,
+			loadExtensions: false, loadSkills: false, workload: opts?.workload ?? "background",
 		});
 		try {
 			const answer = await runTurn(session, prompt, { timeoutMs: opts?.timeoutMs ?? config.turnTimeoutMs });

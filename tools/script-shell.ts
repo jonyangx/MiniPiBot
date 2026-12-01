@@ -198,9 +198,11 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
  *   超时 SIGKILL、输出截断、临时文件即用即删；
  * - 注入范围与 run_shell_script 相同（管理员单聊 + 审批模式）；群聊/普通用户不注入。
  */
-export function createRunAdoptedSkillTool(opts: ShellScriptOptions & {
+export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & {
 	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
 	resolveScript: (name: string) => string | null;
+	resolveVersion?: (name: string) => Promise<{ script: string | null; version?: T } | undefined>;
+	onOutcome?: (name: string, script: string, result: ShellScriptResult, started: number, version?: T) => Promise<ShellScriptResult>;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -222,13 +224,16 @@ export function createRunAdoptedSkillTool(opts: ShellScriptOptions & {
 		execute: async (_toolCallId: string, params: unknown) => {
 			const name = String((params as { skillName?: unknown }).skillName ?? "").trim();
 			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳 skill 名字，/skill 可查看）。");
-			const script = opts.resolveScript(name);
+			const resolved = await opts.resolveVersion?.(name);
+			const script = resolved ? resolved.script : opts.resolveScript(name);
 			if (script === null) {
 				return textResult(
 					`未找到可执行的已采纳脚本「${name}」（未采纳 / 无固定脚本 / 内容已被修改）。请用 /skill 查看已采纳列表，或让反思重新生成。`,
 				);
 			}
-			return textResult(await runShellScript(opts, script));
+			const started = performance.now();
+			const result = await executeShellScript(opts, script);
+			return textResult((await opts.onOutcome?.(name, script, result, started, resolved?.version) ?? result).text);
 		},
 		// SAFETY: 工具对象为字面量，结构与 SDK ToolDefinition 契约一致。
 	} satisfies ToolDefinition;

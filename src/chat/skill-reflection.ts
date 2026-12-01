@@ -130,6 +130,7 @@ export interface SkillProposal {
 	summary: string;
 	/** skill 正文草稿（Markdown，不含 frontmatter）。 */
 	draft: string;
+	checks?: unknown;
 }
 
 interface PendingEntry {
@@ -150,6 +151,7 @@ export interface SkillReflectionOptions {
 	ask: (prompt: string) => Promise<string>;
 	/** 提案和构建结果通知（企微 push / 终端 stdout / 测试记录）。 */
 	notify: (chatKey: string, text: string) => Promise<void>;
+	stage?: (chatKey: string, proposal: SkillProposal) => Promise<string>;
 	now?: () => number;
 }
 
@@ -219,10 +221,10 @@ export class SkillReflection {
 			return `${ICON.info} 当前没有待决的 skill 提案。`;
 		}
 		const name = entry.proposal.skillName;
-		if ([...this.builds.values()].some((build) => build.name === name)) {
+		if ([...this.builds.values()].some((build) => build.name === name) && !this.opts.stage) {
 			return `${ICON.warn} 同名 skill「${name}」正在构建。`;
 		}
-		if (fs.existsSync(this.skillsDirOf(name))) {
+		if (!this.opts.stage && fs.existsSync(this.skillsDirOf(name))) {
 			return `${ICON.warn} skill「${name}」已存在（提案与现有 skill 重名），请 /skill skip 或 /skill never。`;
 		}
 		const work = nextTurn()
@@ -248,6 +250,17 @@ export class SkillReflection {
 
 	private async build(chatKey: string, entry: PendingEntry): Promise<void> {
 		const { proposal } = entry;
+		if (this.opts.stage) {
+			try {
+				const reply = await this.opts.stage(chatKey, proposal);
+				this.pending.delete(chatKey);
+				await this.notify(chatKey, reply);
+			} catch (error) {
+				log.warn("[skill-reflection] 私有 Skill 构建失败:", error);
+				await this.notify(chatKey, `${ICON.warn} 构建失败，草稿已保留，可重试 /skill adopt。`);
+			}
+			return;
+		}
 		const name = proposal.skillName;
 		const dir = this.skillsDirOf(name);
 		const root = path.dirname(dir);
@@ -388,7 +401,7 @@ export class SkillReflection {
 			"3. 为最值得沉淀的一个草拟 skill 正文（Markdown，不要 YAML frontmatter）：写清「何时使用」「执行步骤」「注意事项」，供后续会话照做。",
 			"4. 若该任务的固定流程可用一段 shell 脚本表达（如查询/汇总/转换类），用单个 ```bash 围栏在 draft 末尾给出完整可执行脚本——采纳后用户可免审批直接运行该脚本；破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本（采纳后也过不了安全扫描，无法执行）；否则只写步骤说明，不写围栏。",
 			"5. skillName 用小写 kebab-case（仅 a-z0-9-，≤40 字符），不得与已有 skills / 已采纳重名。",
-			"6. 严格只输出 JSON：{\"proposals\":[{\"skillName\":\"...\",\"title\":\"...\",\"evidence\":\"...\",\"summary\":\"...\",\"draft\":\"...\"}]}",
+			"6. 严格只输出 JSON：{\"proposals\":[{\"skillName\":\"...\",\"title\":\"...\",\"evidence\":\"...\",\"summary\":\"...\",\"draft\":\"...\",\"checks\":[{\"kind\":\"contains\",\"text\":\"结果必须包含的文字\"}]}]}。无可靠的可检查条件时用空数组。",
 		].join("\n");
 	}
 
@@ -421,7 +434,7 @@ export class SkillReflection {
 			const summary = clampStr(p.summary);
 			const draft = clampStr(p.draft, MAX_DRAFT_CHARS);
 			if (!title || !evidence || !summary || !draft) continue;
-			return { skillName, title, evidence, summary, draft };
+			return { skillName, title, evidence, summary, draft, ...(Array.isArray(p.checks) ? { checks: p.checks.slice(0, 12) } : {}) };
 		}
 		return null;
 	}
