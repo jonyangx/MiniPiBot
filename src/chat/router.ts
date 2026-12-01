@@ -29,6 +29,8 @@ export interface DocsAccess {
 }
 export interface ChatResource {
 	session: TurnSession;
+	/** 会话 key（资源自描述：失败采集等按 key 归属）。 */
+	key?: string;
 	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
 	trust?: string;
 	web?: WebAccess;
@@ -37,6 +39,8 @@ export interface ChatResource {
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
+	/** 定时记忆刷新（serve 60s sweeper）：SOUL/MEMORY/USER 等外部变更检测钩子——返回 true 时宿主 retire 该会话（下一条消息重建注入新记忆）。 */
+	pollExternalMemory?: () => boolean | Promise<boolean>;
 	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
 	transcriptFile?: () => string | undefined;
 }
@@ -85,6 +89,8 @@ export interface RouterOptions {
 	appVersion?: () => string;
 	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
 	sessionMaxBytes?: number;
+	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
+	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error") => void;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
 	maxActiveSessions: number;
@@ -361,6 +367,9 @@ export class ChatRouter {
 		const run = () => runTurn(resource.session, input, { timeoutMs, signal: abort?.signal, ...callbacks });
 		const answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
+		// 失败采集（自我进化复盘的输入）：只报状态，不抛错、不阻塞回复。
+		const reason = answer.text ? "ok" : answer.timedOut ? "timeout" : "empty";
+		if (reason !== "ok") this.opts.onTurnResult?.(resource.key ?? "unknown", input, reason);
 		return answer.text || (answer.timedOut ? `${ICON.warn} 本次处理超时，请稍后重试。` : `${ICON.warn} 本轮未得到有效回复，请重试。`);
 	}
 
@@ -437,5 +446,38 @@ export class ChatRouter {
 		await Promise.all(this.retiring.values());
 		this.selectedModels.clear();
 		this.selectedThinking.clear();
+	}
+
+	/**
+	 * /clear：清空全部会话后 router 保持可用（区别于 disposeAll 的关停语义——
+	 * closed 复位，下一条消息重建会话）。在途轮等其自然结束（retire 语义），
+	 * 会话 JSONL 由调用方决定是否删除（serve /clear 同时清盘）。
+	 */
+	async clearAll(): Promise<void> {
+		await this.disposeAll();
+		this.closed = false;
+	}
+
+	/** 定时记忆刷新（serve 60s sweeper 调用）：遍历活跃会话调 resource.pollExternalMemory；变更且空闲即 retire（下一条消息重建、注入新记忆快照）。返回 retire 数。 */
+	async refreshExternalMemory(): Promise<number> {
+		let retired = 0;
+		for (const [key, slot] of [...this.slots]) {
+			try {
+				const resource = await slot.ready;
+				if (await resource.pollExternalMemory?.() && this.retireIfIdle(key)) retired += 1;
+			} catch (err: unknown) {
+				log.error("[router] memory poll failed:", { key, message: (err as Error).message });
+			}
+		}
+		return retired;
+	}
+
+	/** 全局记忆文件（SOUL 等）变更后：回收全部空闲会话（下一条消息重建）。返回回收数。 */
+	retireAllIdle(): number {
+		let retired = 0;
+		for (const key of [...this.slots.keys()]) {
+			if (this.retireIfIdle(key)) retired += 1;
+		}
+		return retired;
 	}
 }

@@ -1,0 +1,55 @@
+/**
+ * 全局记忆文件（SOUL.md + corrections/*.md）的定时变更检测（serve 60s sweeper 调用）。
+ * 变更 → 宿主 retire 全部空闲会话（下一条消息重建，extraPrompt 重新读盘拿到新 SOUL/纠错规则）。
+ * per-scope 的 MEMORY/USER.md 变更走 ChatResource.pollExternalMemory（memory scope 自检）。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { AppConfig } from "../config/config.ts";
+
+/** 全局记忆文件清单（SOUL 单文件 + corrections 目录下全部 .md）。 */
+function globalMemoryFiles(config: AppConfig): string[] {
+	const files = [path.join(config.stateDir, "SOUL.md")];
+	try {
+		const dir = path.join(config.stateDir, "corrections");
+		for (const entry of fs.readdirSync(dir)) {
+			if (entry.endsWith(".md")) files.push(path.join(dir, entry));
+		}
+	} catch { /* 目录不存在：仅 SOUL */ }
+	return files;
+}
+
+/** 当前快照（file → mtimeMs+size）；文件不存在记 "-"。 */
+function stampFiles(config: AppConfig): Map<string, string> {
+	const stamp = new Map<string, string>();
+	for (const file of globalMemoryFiles(config)) {
+		try {
+			const stat = fs.statSync(file);
+			stamp.set(file, `${stat.mtimeMs}:${stat.size}`);
+		} catch {
+			stamp.set(file, "-");
+		}
+	}
+	return stamp;
+}
+
+/**
+ * 变更检测（有状态）：首次调用建立基线返回 false；后续与基线比对，变更时更新基线并返回 true。
+ */
+export function createGlobalMemoryWatch(config: AppConfig): () => boolean {
+	let baseline: Map<string, string> | null = null;
+	return () => {
+		const now = stampFiles(config);
+		if (baseline === null) {
+			baseline = now;
+			return false;
+		}
+		let changed = false;
+		if (now.size !== baseline.size) changed = true;
+		for (const [file, sig] of now) {
+			if (baseline.get(file) !== sig) { changed = true; break; }
+		}
+		if (changed) baseline = now;
+		return changed;
+	};
+}

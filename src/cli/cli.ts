@@ -14,6 +14,11 @@ import type { ChatMeta } from "../chat/router.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, skillCommand } from "../chat/commands.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
+import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
+import { CommitmentTracker } from "../chat/commitments.ts";
+import { Postmortem, recordFailure } from "../chat/postmortem.ts";
+import { correctionCommand, commitmentCommand, evolutionCommand } from "../chat/commands.ts";
+import { ensureSoul } from "../chat/soul.ts";
 import { serveFatal, serveMain } from "../ops/serve.ts";
 import { ICON } from "../chat/ui.ts";
 import {
@@ -21,6 +26,7 @@ import {
 	daemonStatus,
 	daemonStop,
 	restartService,
+	triggerRestartScript,
 	resolveBackend,
 	runSystemctl,
 } from "../ops/service.ts";
@@ -207,22 +213,34 @@ async function runChat(config: AppConfig): Promise<number> {
 	const chatKey = `local:u:${username}`;
 	// 聊天工具集与 index.ts 服务形态共享同一装配（claude_code busy 锁进程级单例语义）。
 	const toolset = buildChatToolset(config);
+	// 自我进化（终端形态同样生效）：SOUL/纠错/承诺/复盘，通知打印终端。
+	ensureSoul(config);
+	const notifyTerminal = async (_chatKey: string, text: string) => { process.stdout.write(`
+${text}
+`); };
+	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
+	const commitments = new CommitmentTracker({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
+	const postmortem = new Postmortem({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
 	// skill 提案和后台构建结果直接打印到终端。
 	const skillReflection = new SkillReflection({
 		config,
 		ask: reflectionAsk(config, { modelRuntime, model }),
 		notify: async (_chatKey, text) => { process.stdout.write(`\n${text}\n`); },
 	});
+	// 失败采集 + 承诺到期提醒（终端 60s sweeper）。
+	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); }, 60_000);
+	sweeper.unref(); // 不阻塞 REPL 退出
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
+		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
 		timeoutMs: config.turnTimeoutMs,
 		modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		sessionMaxBytes: config.sessionMaxBytes,
 		// 命令注册表：默认命令 + skill 反思处理（终端无需配对指令）。
-		commands: [...defaultCommands(), skillCommand(skillReflection, config)],
+		commands: [...defaultCommands(), skillCommand(skillReflection, config), correctionCommand(corrections), commitmentCommand(commitments), evolutionCommand(config)],
 		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
 		platformStatus: () => "终端（本机 REPL）",
 		appVersion: () => appVersion,
@@ -232,7 +250,9 @@ async function runChat(config: AppConfig): Promise<number> {
 			meta: { isGroup: false, fromUserid: username },
 			trust: "operator",
 			toolset,
-			skillReflection,
+				skillReflection,
+				correctionLearning: corrections,
+				commitments,
 		}),
 	});
 	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
@@ -241,7 +261,13 @@ async function runChat(config: AppConfig): Promise<number> {
 	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, COMPILED_EXECUTABLE),
+		// /restart 修复（2026-12）：优先 scripts/restart.sh（不依赖 systemd）；脚本不可用回退
+		// restartService（systemctl / 内置守护进程 stop+start）。
 		restart: () => setTimeout(() => {
+			if (triggerRestartScript(config)) {
+				log.info("[ops] service restart via scripts/restart.sh");
+				return;
+			}
 			void restartService(config, backend())
 				.then((code) => log.info("[ops] service restart done", { exit: code }))
 				.catch((err: unknown) => log.error("[ops] service restart failed:", err));

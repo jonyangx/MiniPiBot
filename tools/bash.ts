@@ -148,7 +148,7 @@ export function createBashTool(opts: {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
 		description: `Run a shell command on this machine. Only commands matching the operator allowlist (${opts.allowlist.join(", ")}) are accepted; anything else is rejected without running. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
-		promptGuidelines: ["命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。"],
+		promptGuidelines: ["本工具仅用于系统状态与诊断命令（uptime/df/free 等）；读取文件内容用 read_document 等文档工具，不要用 cat/grep 走本工具——那会白耗用户一次审批或直接被拒。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。"],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();

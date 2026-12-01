@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type {
 	AgentSession,
@@ -9,6 +10,7 @@ import { loadPiMemory } from "../infra/sdk.ts";
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import { memoryModelRegistry } from "../agent/session.ts";
 import { log } from "../infra/logger.ts";
+import { backupFileRotating } from "../infra/backup.ts";
 
 /**
  * 跨会话 memory —— 复用 @amaster.ai/pi-memory（AGENTS.md 复用原则，用户指定
@@ -28,6 +30,8 @@ export interface MemoryScope {
 	tools: ToolDefinition[];
 	readonly appendSystemPrompt: string[];
 	/** 订阅会话 turn_end 驱动后台抽取；返回退订函数（会话释放时调用） */
+	/** 定时检查（serve 60s sweeper）：MEMORY/USER.md 外部变更 → 重建快照并返回 true（宿主据此 retire 会话，下轮注入新记忆）。 */
+	pollChanged(): Promise<boolean>;
 	attachExtraction(session: AgentSession): () => void;
 	shutdown(): void;
 }
@@ -40,7 +44,11 @@ export async function createMemoryScope(
 	scopeId: string,
 ): Promise<MemoryScope> {
 	const { MemoryStore, createMemoryTools, createExtractionRunner } = await loadPiMemory(config.stateDir);
-	const store = new MemoryStore({ dir: path.join(config.stateDir, "memories", sanitizeId(scopeId)) });
+	const scopeDir = path.join(config.stateDir, "memories", sanitizeId(scopeId));
+	// scope 目录随会话创建（「无用例前不建 memories/」语义保持：建 scope = 该 chat 已开聊）；
+	// 兼容空 scope 的 loadFromDisk/poll（避免父链缺失的内部 mkdir ENOENT）。
+	try { fs.mkdirSync(scopeDir, { recursive: true, mode: 0o700 }); } catch { /* 已存在/失败由后续读路径报 */ }
+	const store = new MemoryStore({ dir: scopeDir });
 	await store.loadFromDisk();
 
 	const tools = createMemoryTools(store).map((tool) => {
@@ -66,9 +74,15 @@ export async function createMemoryScope(
 				onUpdate: unknown,
 				ctx: unknown,
 			) => {
+				// 2026-12 记忆备份：agent 修改 MEMORY/USER.md 前先备份（最多 5 份覆盖最旧；
+				// 直接操作原文件，不区分工作区/宿主区）。备份失败不阻塞写入（主流程优先）。
+				for (const name of ["MEMORY.md", "USER.md"]) {
+					try { backupFileRotating(path.join(scopeDir, name)); } catch { /* 备份失败不阻塞 */ }
+				}
 				const result = await def.execute(id, params, signal, onUpdate, ctx);
 				try {
 					await store.loadFromDisk(); // 重建系统提示快照
+					fileStamp = memoryStamp(scopeDir); // 同步 poll 基线：memory_* 写入不误报外部变更
 				} catch (err) {
 					log.error("[memory] snapshot refresh failed:", err);
 				}
@@ -77,6 +91,21 @@ export async function createMemoryScope(
 		} as unknown as ToolDefinition;
 	});
 
+	// 外部变更检测基线（mtimeMs+size）：memory_* 工具写入会同步 loadFromDisk 刷新基线。
+	let fileStamp = memoryStamp(scopeDir);
+	const pollChanged = async (): Promise<boolean> => {
+		const now = memoryStamp(scopeDir);
+		if (now === fileStamp) return false;
+		fileStamp = now;
+		// await：快照刷新完成后才返回 true（router retire 决策与快照一致）。
+		try {
+			await store.loadFromDisk();
+		} catch (err) {
+			log.error("[memory] poll refresh failed:", err);
+		}
+		log.info("[memory] external change detected; snapshot refreshed", { scope: scopeId });
+		return true;
+	};
 	let runner: ExtractionRunner | null = null;
 	if (config.memoryExtraction) {
 		runner = createExtractionRunner({
@@ -92,6 +121,7 @@ export async function createMemoryScope(
 		get appendSystemPrompt() {
 			return [store.formatAllForSystemPrompt()];
 		},
+		pollChanged,
 		attachExtraction(session: AgentSession): () => void {
 			if (!runner) return () => {};
 			let turnIndex = 0; // pi 会话事件的 turn_end 不带 turnIndex，宿主自计
@@ -111,4 +141,16 @@ export async function createMemoryScope(
 			runner?.shutdown();
 		},
 	};
+}
+
+/** MEMORY/USER.md 的 (mtimeMs,size) 签名；目录缺失返回 ""。 */
+function memoryStamp(scopeDir: string): string {
+	try {
+		return (["MEMORY.md", "USER.md"] as const).map((name) => {
+			try {
+				const stat = fs.statSync(path.join(scopeDir, name));
+				return `${name}:${stat.mtimeMs}:${stat.size}`;
+			} catch { return `${name}:-`; }
+		}).join("|");
+	} catch { return ""; }
 }

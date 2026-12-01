@@ -7,6 +7,10 @@ import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../con
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
 import { installSkill } from "./skill-install.ts";
+import { type CorrectionLearning } from "./correction-learning.ts";
+import { type CommitmentTracker } from "./commitments.ts";
+import { forgetEvolution, listEvolution } from "./evolution.ts";
+import { soulPath } from "./soul.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -342,6 +346,75 @@ export function skillCommand(reflection: SkillReflection, config?: import("../co
 				return await installSkill(config, source);
 			}
 			return reflection.showPending(ctx.key);
+		},
+	};
+}
+
+/**
+ * /correct：纠错学习（自我进化）。
+ * 无参=列出已学规则；带文本=学习一条；forget <序号>=撤销。单聊 only（规则按会话隔离）。
+ */
+export function correctionCommand(corrections: CorrectionLearning): BotCommand {
+	return {
+		matches: (text) => /^\/correct(?:\s|$)/.test(text.trim()),
+		barrier: true,
+		execute: async (ctx, text) => {
+			if (ctx.isGroup) return `${ICON.deny} 群聊不支持纠错学习；请在单聊使用。`;
+			const arg = text.trim().slice("/correct".length).trim();
+			const forget = /^forget\s+(\d+)$/i.exec(arg);
+			if (forget) return corrections.forget(ctx.key, Number(forget[1]));
+			if (!arg) return corrections.list(ctx.key);
+			return await corrections.learn(ctx.key, arg);
+		},
+	};
+}
+
+/**
+ * /evolution：进化账本（自我进化的可解释性与回滚）。admin/operator only——账本含全局摘要。
+ */
+export function evolutionCommand(config: AppConfig): BotCommand {
+	return {
+		matches: (text) => /^\/evolution(?:\s|$)/.test(text.trim()),
+		barrier: true,
+		execute: async (ctx, text) => {
+			if (ctx.isGroup) return `${ICON.deny} 群聊不支持查询进化账本。`;
+			if (ctx.trust !== "admin" && ctx.trust !== "operator") {
+				return `${ICON.deny} 进化账本是全局记录，仅管理员可查。发送「配对」可申请管理员。`;
+			}
+			const arg = text.trim().slice("/evolution".length).trim();
+			const forget = /^forget\s+([0-9a-f]{8})$/i.exec(arg);
+			if (forget) {
+				const removed = forgetEvolution(config, forget[1]!.toLowerCase());
+				return removed ? `${ICON.ok} 已移除账本记录 ${removed.id}（${removed.kind}）：${removed.summary}` : `${ICON.warn} 没有这个账本 id：${forget[1]}`;
+			}
+			if (arg === "soul") {
+				try {
+					const soul = (await import("node:fs")).readFileSync(soulPath(config), "utf8");
+					return `${ICON.info} 当前 SOUL.md：
+
+${soul.slice(0, 4000)}`;
+				} catch { return `${ICON.warn} SOUL.md 尚不存在。`; }
+			}
+			const events = listEvolution(config, 20);
+			if (!events.length) return `${ICON.info} 进化账本还是空的。我会从这些途径学习：/correct 教我规则、对话中自动提取纠正、skill 采纳、/skill install。`;
+			return [`${ICON.info} 最近的进化（${events.length} 条，新→旧）：`, ...events.map((e) => `[${e.id}] ${e.kind}：${e.summary.slice(0, 80)}（${e.at.slice(0, 10)}）`), '', '撤销：/evolution forget <id>（账本层）；/correct forget <序号>（规则层）'].join("\n");
+		},
+	};
+}
+
+/**
+ * /commitments：托付清单（主动提醒）。无参=列出；cancel <序号>=撤销。单聊 only。
+ */
+export function commitmentCommand(commitments: CommitmentTracker): BotCommand {
+	return {
+		matches: (text) => /^\/commitments?(?:\s|$)/.test(text.trim()),
+		barrier: true,
+		execute: async (ctx, text) => {
+			if (ctx.isGroup) return `${ICON.deny} 群聊不支持托付跟踪；请在单聊使用。`;
+			const arg = text.trim().replace(/^\/commitments?/, "").trim();
+			const cancel = /^cancel\s+(\d+)$/i.exec(arg);
+			if (cancel) return commitments.cancel(ctx.key, Number(cancel[1]));
+			return commitments.list(ctx.key);
 		},
 	};
 }

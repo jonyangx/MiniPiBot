@@ -50,6 +50,14 @@ export interface AppConfig {
 	attachmentMaxMiB?: number;
 	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
 	attachmentMaxChars: number;
+	/** 纠错学习：对话中自动提取用户纠正并持久生效（自我进化体系），默认开 */
+	correctionLearning: boolean;
+	/** 纠错自动提取周期（每 N 轮对话分析一次） */
+	correctionTurns: number;
+	/** 承诺跟踪：对话托付（提醒/到期检查）到期主动推送，默认开 */
+	commitmentTracking: boolean;
+	/** 失败复盘：每日低峰分析失败会话并提出改进（本地小时 0..23） */
+	postmortemHour: number;
 	/** IANA timezone used for newly configured chat workflows. */
 	workflowTimezone?: string;
 	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
@@ -76,9 +84,19 @@ export interface AppConfig {
 	updateRef: string;
 	/** 命令审批模式：admin = 管理员单聊白名单外命令转三级审批；off = 维持纯白名单拒绝 */
 	approvalMode: "off" | "admin";
+	/** 审批待批 TTL（毫秒）：企微对话节奏下 60s 过紧（60s sweeper 清除后 /approve 落入「没有待批准」），默认 5 分钟 */
+	approvalTtlMs?: number;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
+	/** A2A server 入站端口（0 = 关闭）；其他 agent 经 A2A 协议调用本 bot（范围限 a2aSkills） */
+	a2aServerPort: number;
+	/** A2A server 绑定地址（默认 127.0.0.1；非 loopback 绑定强制要求 a2aServerToken） */
+	a2aServerBind: string;
+	/** A2A server Bearer token（Authorization: Bearer <token>） */
+	a2aServerToken: string;
+	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝） */
+	a2aSkills: string[];
 	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
@@ -258,6 +276,10 @@ export function loadConfig(): AppConfig {
 		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
+		correctionLearning: envf("MINIPIBOT_CORRECTION_LEARNING", "1") === "1",
+		correctionTurns: positiveInt("MINIPIBOT_CORRECTION_TURNS", 5, envf),
+		commitmentTracking: envf("MINIPIBOT_COMMITMENT_TRACKING", "1") === "1",
+		postmortemHour: positiveInt("MINIPIBOT_POSTMORTEM_HOUR", 4, envf),
 		workflowTimezone,
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
@@ -292,11 +314,19 @@ export function loadConfig(): AppConfig {
 			if (raw === "admin" || raw === "off") return raw;
 			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
 		})(),
+		approvalTtlMs: positiveInt("MINIPIBOT_APPROVAL_TTL_MS", 300_000, envf),
 		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
 		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
+		a2aServerPort: intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf),
+		a2aServerBind: envf("MINIPIBOT_A2A_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
+		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", ""),
+		a2aSkills: [...new Set(envf("MINIPIBOT_A2A_SKILLS", "")
+			.split(",")
+			.map((v) => v.trim().toLowerCase())
+			.filter((v) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(v)))],
 		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
 			.split(",")
 			.map((s) => s.trim())

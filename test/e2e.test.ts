@@ -21,6 +21,9 @@ import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
 import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
+import { CorrectionLearning, correctionsPrompt } from "../src/chat/correction-learning.ts";
+import { listEvolution } from "../src/chat/evolution.ts";
+import { ensureSoul } from "../src/chat/soul.ts";
 import { fakeConfig } from "./helpers.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
@@ -602,4 +605,57 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(reply ?? "", /ran:echo coding-e2e-gated/);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: 自我进化注入——SOUL+时间+纠错规则+能力自述进系统提示；attach 提取纠错", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-evo-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:u1";
+	// 1) SOUL 模板创建
+	ensureSoul(config);
+	// 2) 预置一条纠错规则（显式学习路径）
+	const notified: string[] = [];
+	const corrections = new CorrectionLearning({
+		config, ask: async () => '{"rules":[]}', notify: async (_k, text) => { notified.push(text); },
+	});
+	assert.match(await corrections.learn(key, "回复用中文"), /已记住/);
+	// 3) 装配：注入断言（非 privileged 会话）
+	const resource = await createChatResource(config, runtime, {
+		key, meta, trust: "none", toolset,
+		correctionLearning: corrections,
+	});
+	try {
+		const prompt = (resource.session as AgentSession).systemPrompt;
+		assert.ok(prompt.includes("MiniPiBot 之魂"), "SOUL.md 注入系统提示");
+		assert.ok(prompt.includes("当前时间"), "时间感知注入");
+		assert.ok(prompt.includes("回复用中文"), "纠错规则注入");
+		assert.ok(prompt.includes("能力自述"), "能力自述注入");
+		assert.ok(prompt.includes("memory_add"), "能力自述列出实际工具");
+		assert.ok(prompt.includes("没有执行/联网工具"), "能力自述含边界声明");
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+	// 4) attach 自动提取（fake session + cadence=1）
+	config.correctionTurns = 1;
+	const corrections2 = new CorrectionLearning({
+		config, ask: async () => '{"rules":["先给结论再给细节"]}', notify: async (_k, text) => { notified.push(text); },
+	});
+	const handlers: Array<(e: unknown) => void> = [];
+	const session = {
+		messages: [
+			{ role: "user", content: "不对，以后先给结论再给细节" },
+			{ role: "assistant", content: "好的。" },
+		],
+		subscribe: (h: (e: unknown) => void) => { handlers.push(h); return () => { handlers.splice(handlers.indexOf(h), 1); }; },
+	} as unknown as AgentSession;
+	corrections2.attach(session, key);
+	for (const h of handlers) h({ type: "agent_settled" });
+	await new Promise((r) => setTimeout(r, 50));
+	assert.ok(notified.some((n) => n.includes("先给结论再给细节")), "自动提取通知用户（透明性）");
+	// 5) 注入反映新规则（correctionsPrompt 直接验证）
+	assert.ok(correctionsPrompt(config, key).includes("先给结论再给细节"));
+	// 6) 进化账本有记录
+	assert.ok(listEvolution(config).length >= 2, "账本留痕（显式+自动学习）");
 });
