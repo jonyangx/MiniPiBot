@@ -65,6 +65,8 @@ export interface CommandContext {
 	appVersion?: () => string;
 	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见）。 */
 	sandboxStatus?: () => string;
+	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
+	tasks?: () => string;
 }
 
 export interface BotCommand {
@@ -161,6 +163,9 @@ const statusCommand: BotCommand = {
 		}
 		if (ctx.sandboxStatus) {
 			lines.push(`Sandbox:     ${ctx.sandboxStatus()}`);
+		}
+		if (ctx.tasks) {
+			lines.push(`Tasks:       ${ctx.tasks()}`);
 		}
 		return lines.join("\n");
 	},

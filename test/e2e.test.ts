@@ -20,7 +20,8 @@ import { createBashTool } from "../tools/bash.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
-import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
+import { defaultCommands, skillCommand, type CommandContext } from "../src/chat/commands.ts";
+import type { TaskWorkOrders } from "../src/chat/task-workorder.ts";
 import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
 import { CorrectionLearning, correctionsPrompt } from "../src/chat/correction-learning.ts";
 import { listEvolution } from "../src/chat/evolution.ts";
@@ -892,4 +893,162 @@ test("e2e: 同 workspace 第二笔委派报忙（BRD-003 R2 锁互斥）", async
 		resource.detach?.(); await resource.session.dispose(); resource.shutdown?.();
 		releaseLock?.(); await held.catch(() => {});
 	}
+});
+
+// 方案一 item2 双面钉死：编码会话 SDK 技能段含已装 skill、read 按绝对路径可达技能正文、write 仍拒（工作区边界不变）
+test("e2e: 编码会话技能挂载——read 可达 <stateDir>/skills 正文、write 拒绝", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-skills-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const skillDir = path.join(dir, "skills", "ease-code-review");
+	mkdirSync(skillDir, { recursive: true });
+	writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: ease-code-review\ndescription: 评审流程\n---\n# 评审流程\n读我");
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const workspace = new CodingWorkspace(config, "bot:u:admin-skills");
+	const resource = await createChatResource(config, runtime, {
+		key: "bot:u:admin-skills", meta: { isGroup: false, fromUserid: "admin" }, trust: "admin", toolset, workspace,
+	});
+	try {
+		const session = resource.session as AgentSession;
+		assert.ok(session.systemPrompt.includes("ease-code-review"), "SDK 技能段渲染已安装 skill");
+		assert.ok(!session.getActiveToolNames().includes("read"), "主会话不直接持有 read（BRD-003 方案A：收敛为 pi_code_agent 委派）");
+		// 子会话工具集 = pi_code_agent 委派内部的真实工具面（coding-agent runPiCodingAgent 同一构造）。
+		const { createPiCodingTools } = await import("../tools/pi-coding.ts");
+		const { loadSdk } = await import("../src/infra/sdk.ts");
+		const subTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs);
+		const invoke = async (name: string, params: unknown) => {
+			const tool = subTools.find((tool) => tool.name === name)!;
+			const execute = tool.execute as unknown as (id: string, params: unknown) => Promise<unknown>;
+			return execute("t", params);
+		};
+		assert.ok(subTools.some((tool) => tool.name === "read"), "子会话工具集有 read 工具");
+		const read = await invoke("read", { path: path.join(skillDir, "SKILL.md") });
+		assert.match(JSON.stringify(read), /评审流程/, "read 可达 <stateDir>/skills 技能正文（绝对路径）");
+		// write：包装层 checkedPath（不带 readRoots）直接拒绝——技能目录只读放行，写入仍限工作区。
+		await assert.rejects(
+			invoke("write", { path: path.join(skillDir, "EVIL.md"), content: "x" }),
+			/不在当前工作区内/,
+			"write 拒绝（技能目录只读放行，写入仍限工作区）",
+		);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+// BRD-005 R1/R2/R3 装配级：/task run（真 skill 解析）→ /approve（真 ApprovalGate）→ 目标挂载 + 逐阶段编排 + 阶段推送 → /stop
+test("e2e: 任务工作单——/task run 出卡（真 skill Steps）→ /approve 授权目标目录并逐阶段编排→阶段推送", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-workorder-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	// 目标目录必须在 stateDir/repoDir 之外（挂载黑名单含 stateDir——目录在状态目录内会被 fail-closed 拒绝）。
+	const target = mkdtempSync(path.join(tmpdir(), "mpb-wo-target-"));
+	t.after(() => rmSync(target, { recursive: true, force: true }));
+	// 真 skill 安装 → 宿主解析 ## Steps 复选框为阶段清单
+	const skillDir = path.join(dir, "skills", "ease-review");
+	mkdirSync(skillDir, { recursive: true });
+	writeFileSync(path.join(skillDir, "SKILL.md"), [
+		"---", "name: ease-review", "description: 评审", "---",
+		"# 评审流程", "## Steps",
+		"- [ ] 读取目标与范围", "- [ ] 逐模块评审", "- [ ] 报告写入目标 docs/",
+	].join("\n"));
+	const { resolveCodingSandbox } = await import("../tools/coding-sandbox.ts");
+	const sandbox = resolveCodingSandbox(config);
+	const key = "bot:u:admin-wo";
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const pushed: string[] = [];
+	const phaseCalls: number[] = [];
+	const { TaskWorkOrders } = await import("../src/chat/task-workorder.ts");
+	const router = new ChatRouter({
+		ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1_000,
+		commands: [],
+		create: async () => ({ session: {} as never, trust: "admin" }),
+	});
+	t.after(() => router.disposeAll());
+	let workOrders: TaskWorkOrders;
+	const gate: ApprovalGate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (c) => `ran:${c}`,
+		executeTask: async (id: string): Promise<string> => workOrders.start(id),
+		onOutcome: (event) => workOrders.handleApprovalOutcome(event),
+	});
+	workOrders = new TaskWorkOrders({
+		config,
+		runtime: { modelRuntime: {} as never, model: {} as never },
+		sandbox,
+		approvalGate: gate,
+		getRouter: () => router,
+		push: async (_k, text) => { pushed.push(text); },
+		// 子会话承载替换：委派被真实调度，但一轮 runTurn 由 stub 完成（工具集仍真装配）。
+		runPhase: async (order, index) => {
+			phaseCalls.push(index);
+			assert.equal(order.skill, "ease-review", "阶段携带 skill 名（触发正文注入）");
+			assert.ok(order.phases[index]!.instruction.length > 0);
+			return { text: `阶段${index + 1}：写 ${order.targetSandbox ?? order.target}/docs/report-${index + 1}.md` };
+		},
+	});
+	const ctx = {
+		key, session: {} as never, isGroup: false, trust: "admin", fromUserid: "admin",
+		getSelectedModel: () => undefined, setSelectedModel: () => {}, currentModel: () => undefined, switchModel: async () => {},
+	} as unknown as CommandContext;
+	// serve 形态：/approve 由门拦截（handleText 只认 /approve /deny /approvals，其余 null 穿透），/task 走命令注册表。
+	assert.equal(await gate.handleText({ ...meta, chatKey: key }, "/task run --skill ease-review --target " + target), null, "非审批命令穿透门");
+	const card = await workOrders.command().execute(ctx, `/task run --skill ease-review --target ${target}`);
+	assert.match(card, /工作单 .*（skill：ease-review）— 共 3 个阶段/);
+	assert.match(card, /1\. 读取目标与范围/);
+	assert.match(card, /3\. 报告写入目标 docs\//);
+	assert.match(card, new RegExp(target.replaceAll("\\", "\\\\")));
+	assert.equal(phaseCalls.length, 0, "未批准不编排");
+	const approve = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+	assert.match(approve ?? "", /已批准，开始逐阶段执行/);
+	assert.ok(sandbox.authority.isGranted(target), "目标目录随批准进入沙箱授权表");
+	// 等编排收尾
+	for (let i = 0; i < 200 && !pushed.some((p) => /工作单 .*已完成/.test(p)); i++) await new Promise((r) => setTimeout(r, 10));
+	await workOrders.close();
+	assert.deepEqual(phaseCalls, [0, 1, 2], "三阶段顺序委派");
+	assert.ok(pushed.some((p) => /阶段 1\/3「读取目标与范围」完成/.test(p)), "阶段1推送汇报");
+	assert.ok(pushed.some((p) => /完成 · 用时|阶段：3\/3 完成/.test(p)), "最终汇报");
+});
+
+test("e2e: 任务工作单——/stop 中止在途编排（阶段汇报后中止、无后续阶段）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-workorder-stop-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	mkdirSync(path.join(dir, "skills", "slow"), { recursive: true });
+	writeFileSync(path.join(dir, "skills", "slow", "SKILL.md"), "---\nname: slow\ndescription: 慢\n---\n## Steps\n- [ ] 甲\n- [ ] 乙\n- [ ] 丙\n");
+	const { resolveCodingSandbox } = await import("../tools/coding-sandbox.ts");
+	const sandbox = resolveCodingSandbox(config);
+	const key = "bot:u:admin-stop";
+	const pushed: string[] = [];
+	const started: number[] = [];
+	const { TaskWorkOrders } = await import("../src/chat/task-workorder.ts");
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1_000, commands: [], create: async () => ({ session: {} as never, trust: "admin" }) });
+	t.after(() => router.disposeAll());
+	let workOrders: TaskWorkOrders;
+	const gate: ApprovalGate = new ApprovalGate({
+		stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}`,
+		executeTask: async (id: string): Promise<string> => workOrders.start(id),
+		onOutcome: (event) => workOrders.handleApprovalOutcome(event),
+	});
+	workOrders = new TaskWorkOrders({
+		config, runtime: { modelRuntime: {} as never, model: {} as never }, sandbox, approvalGate: gate,
+		getRouter: () => router, push: async (_k, text) => { pushed.push(text); },
+		runPhase: (_order, index, signal) => {
+			started.push(index);
+			if (index === 2) return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ text: "已停止", failed: true, reason: "abort" }), { once: true }));
+			return Promise.resolve({ text: `阶段${index + 1}产物` });
+		},
+	});
+	const ctx = { key, session: {} as never, isGroup: false, trust: "admin", fromUserid: "admin", getSelectedModel: () => undefined, setSelectedModel: () => {}, currentModel: () => undefined, switchModel: async () => {} } as unknown as CommandContext;
+	await workOrders.command().execute(ctx, "/task run --skill slow");
+	await gate.handleText({ ...metaStop(), chatKey: key }, "/approve");
+	// 等到第三阶段在途
+	for (let i = 0; i < 200 && started.length < 3; i++) await new Promise((r) => setTimeout(r, 10));
+	assert.equal(started.length, 3);
+	assert.ok(workOrders.stop(key), "/stop 命中工作单");
+	await workOrders.close();
+	assert.ok(pushed.some((p) => /已取消/.test(p)), "中止汇报");
+	function metaStop() { return { isGroup: false, fromUserid: "admin" }; }
 });

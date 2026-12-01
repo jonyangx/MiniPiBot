@@ -95,7 +95,7 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 
 管理员单聊开启命令审批（默认开启，`MINIPIBOT_APPROVAL_MODE=admin`）：模型请求的白名单外命令不会执行，而是回复审批卡——回复 `/approve` 仅本次执行、`/approve session` 本会话内同命令免批、`/approve always` 永久放行（写入 `<stateDir>/approvals.json`）、`/deny` 取消；60 秒未回复自动取消。`/approvals list` 与 `/approvals clear` 管理永久放行列表。敏感目标与硬拒清单命令先于审批直接拒绝，不可经审批放行；shell 元字符命令（管线/重定向）维持拒绝。
 
-处理过程中发送 `/stop` 可中止当前任务：在途轮以「已停止本轮处理」结束，排队消息回执未处理。编码任务（编码工作区与外部 CLI）的超时预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。
+处理过程中发送 `/stop` 可中止当前任务：在途轮以「已停止本轮处理」结束，排队消息回执未处理；若该会话有正在编排的任务工作单（见下），当前阶段一并中止。编码任务（编码工作区与外部 CLI）的超时预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。
 
 ## 外部编码引擎（claude / agy）
 
@@ -106,6 +106,22 @@ echo 'MINIPIBOT_CODING_CLAUDE_BIN=/Users/jon/.local/bin/claude' >> ~/.minipibot/
 ```
 
 引擎在独立 HOME（`<stateDir>/coding-homes/<engine>`）中运行，工作目录为当前编码工作区；claude 的凭据会自动从 `~/.claude/settings.json` 种子（代理网关与令牌随之生效）。任务超时预算为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。运行中可用 `/stop` 中止。引擎直接运行于宿主（进程组超时 SIGKILL、输出截断；2026-12 起编码执行不再使用 bubblewrap 沙箱——pi 编码 Bash 走「敏感/硬拒扫描 → 自动审查 → 审批卡」门禁链，外部引擎内部 Bash 与 claude_code 一致按 workdir 约束为已知边界）。
+
+## 任务工作单（长任务编排，BRD-005）
+
+管理员单聊可把多阶段 skill 任务交给宿主编排器自主完成（审批一次、阶段汇报、无需反复催「继续」）：
+
+```
+/task run --skill ease-code-review --target ~/opensource/myproj
+```
+
+宿主从 skill 的 `SKILL.md` 解析阶段清单（skill 作者用 `## Steps` 节 + `- [ ]` 复选框声明步骤，每行一个阶段；无该节则整份正文作为单阶段），回复一张工作单卡（阶段清单 + 目标目录读写挂载 + 预算）。回复 `/approve` 批准整单后，bot 逐阶段自主执行并在每阶段完成时推送汇报；期间可发 `/stop` 中止。
+
+- `--target <目录>`：产物目标目录（评审报告等按 skill 要求写入其 `docs/`）——批准即授权沙箱内读写挂载（`/ext/<别名>`，目录内敏感文件始终遮蔽）；沙箱未激活时阶段内 bash 直接使用宿主路径。
+- `--workspace <别名>`：阶段委派使用的工作区（`/work` 的别名，默认 scratch）。
+- `/task status` 查看进度、`/task list` 列历史、`/task resume [序号]` 断点续跑（服务重启后已完成阶段不重跑）、`/task cancel [序号]` 取消。
+- 单会话同时只有一个进行中工作单；工作单批准不豁免阶段内命令审批（门禁链照常）。
+- 工作单记录持久化在 `<stateDir>/tasks/`（每会话保留最近 10 份）；`/status` 的 Tasks 行显示进行中数量。
 
 ## 接收文档附件（企业微信）
 
@@ -194,6 +210,7 @@ sudo journalctl -u minipibot -f
 | `models.json`、`models.enabled.json` | 模型目录和已启用列表 |
 | `channels.json` | 企微通道配置，可用 `setup channel wecom` 管理 |
 | `jobs.json`、`hooks.json` | 定时任务和事件钩子 |
+| `tasks/` | 任务工作单记录（每会话最近 10 份，`/task` 命令管理） |
 | `sessions/`、`memories/` | 持久会话和按会话隔离的记忆 |
 | `skills/`、`extensions/` | 运营者安装的本地技能和扩展 |
 | `launcher.pid`、`logs/` | 后台脚本的进程记录和日志 |

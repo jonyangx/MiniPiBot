@@ -18,8 +18,8 @@ export interface ApprovalMessage {
 export interface ApprovalOutcomeEvent {
 	chatKey: string;
 	kind: "executed" | "denied" | "expired" | "superseded";
-	/** 待批内容形态（命令/脚本/挂载授权）。 */
-	pendingKind: "command" | "script" | "mount";
+	/** 待批内容形态（命令/脚本/挂载授权/任务工作单）。 */
+	pendingKind: "command" | "script" | "mount" | "task";
 	/** 待批内容摘要（命令文本或脚本首段，截断）。 */
 	command: string;
 	/** executed 时：执行回执摘要（截断）。 */
@@ -42,15 +42,20 @@ export interface ApprovalGateOptions {
 	mountGranted?: (host: string) => boolean;
 	/** BRD-004 R3：挂载授权生效回调（审批通过后宿主记录动态/持久授权）并返回确认文案。 */
 	executeMount?: (mount: { command: string; mode: "ro" | "rw"; scope: "once" | "session" | "always" }) => Promise<string>;
+	/** BRD-005 R1：任务工作单批准回调（宿主编排器启动整单执行）；command = 工作单 id。 */
+	executeTask?: (taskId: string) => Promise<string>;
 	now?: () => number;
 	pendingTtlMs?: number;
 	sessionTtlMs?: number;
 	maxAlways?: number;
 }
 
+/** 待批内容形态（command/script/mount/task）。 */
+type PendingKind = "command" | "script" | "mount" | "task";
+
 interface PendingCommand {
 	command: string;
-	kind: "command" | "script" | "mount";
+	kind: PendingKind;
 	/** mount：请求的权限模式。 */
 	mode?: "ro" | "rw";
 	/** 批准时记录的作用域（run 阶段传给 executeMount：once/session/always）。 */
@@ -88,8 +93,8 @@ function normalizeScript(script: string): string {
 const MAX_HISTORY = 256;
 
 /** R2：卡片直推后的工具结果回执——模型知情但不再转述卡片内容，也不重复提交。 */
-function approvalAck(command: string, kind: "command" | "script" | "mount"): string {
-	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : "命令";
+function approvalAck(command: string, kind: PendingKind): string {
+	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : kind === "task" ? "任务工作单" : "命令";
 	const display = command.replaceAll("`", "'").slice(0, 120);
 	return `${ICON.queue} 审批卡已直接发送给用户，等待处理：${label} \`${display}\`。` +
 		`用户会回复 /approve（仅本次）、/approve session、/approve always 或 /deny；处理结果（授权生效/执行回执/取消/超时）会自动同步给你。` +
@@ -110,7 +115,7 @@ function relativeTime(deltaMs: number): string {
  * 明确告诉模型结局与行为约束（不重提、不声称等待批准），治「模型认知停留在等待批准」的漂移。
  */
 export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
-	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
+	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : event.pendingKind === "task" ? "任务工作单" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
 	switch (event.kind) {
 		case "executed":
 			return `${what}已被用户批准并已执行。回执摘要：${(event.result ?? "（无输出）").replaceAll("`", "'").slice(0, 800)}。` +
@@ -166,6 +171,11 @@ function scriptApprovalCard(script: string, isRepair = false, why?: string, ttlM
 		+ `0️⃣ 🚫 取消：/deny\n\n`
 		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
+/* BRD-005：工作单一次性语义判定（scope 限制/作用域排除用）。 */
+function kindOfPendingIsTask(pending: PendingCommand): boolean {
+	return pending.kind === "task";
+}
+
 /**
  * Hermes 式三级命令审批（管理员单聊，BRD-001 重构）：
  * 白名单外命令不执行，转为本轮审批卡；下一轮 /approve（一次）/ session（会话内同命令免批）/
@@ -181,7 +191,7 @@ export class ApprovalGate {
 	private readonly pending = new Map<string, PendingCommand>();
 	/** 每 chatKey 最近一次审批结局（R6）：executed/denied/expired/superseded，供落空文案解释。 */
 	private readonly history = new Map<string, OutcomeRecord>();
-	private readonly sessionOk = new Map<string, Map<string, { expires: number; kind: "command" | "script" | "mount" }>>();
+	private readonly sessionOk = new Map<string, Map<string, { expires: number; kind: PendingKind }>>();
 	private readonly active = new Set<Promise<string>>();
 	private always: string[] | undefined;
 
@@ -236,7 +246,9 @@ export class ApprovalGate {
 	}
 
 	/** 作用域匹配（R4）：命令走规范化匹配（同意图微变体不重复出卡），脚本仍精确匹配。 */
-	private scopeGranted(chatKey: string, kind: "command" | "script" | "mount", normalized: string): boolean {
+	private scopeGranted(chatKey: string, kind: PendingKind, normalized: string): boolean {
+		// BRD-005：工作单不可作用域化（一次性计划批准，无 session/always 语义）。
+		if (kind === "task") return false;
 		const always = this.loadAlways();
 		if (always.includes(normalized)) return true;
 		// approvals.json 无 kind 字段：多行条目是脚本（只精确匹配），单行条目是命令（可规范化匹配）。
@@ -249,12 +261,13 @@ export class ApprovalGate {
 	}
 
 	/**
-	 * bash 白名单未命中 / 模型请求挂载授权时调用：返回卡文本（本轮不执行），或 null 表示
-	 * 已在会话/永久/挂载表作用域放行、可直接执行。
+	 * bash 白名单未命中 / 模型请求挂载授权 / 宿主提交任务工作单时调用：返回卡文本（本轮不执行），
+	 * 或 null 表示已在会话/永久/挂载表作用域放行、可直接执行。
 	 * R2：配置 push 时卡片由宿主直推通道（覆盖时附替换说明），工具结果改为简短回执，
 	 * 避免模型转述失真；未配置 push 时回退旧路径（卡片作为工具结果由模型转述）。
+	 * BRD-005：opts.card 为宿主自定义卡片主体（工作单卡等）——生命周期（TTL/直推/覆盖/结局）不变。
 	 */
-	async request(meta: ApprovalMessage, command: string, opts?: { kind?: "command" | "script" | "mount"; goal?: string; why?: string; mode?: "ro" | "rw" }): Promise<string | null> {
+	async request(meta: ApprovalMessage, command: string, opts?: { kind?: PendingKind; goal?: string; why?: string; mode?: "ro" | "rw"; card?: string }): Promise<string | null> {
 		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
 		const kind = opts?.kind ?? "command";
 		const normalized = kind === "script" ? normalizeScript(command) : normalizeCommand(command);
@@ -278,11 +291,14 @@ export class ApprovalGate {
 		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
 		this.pending.set(meta.chatKey, { command: normalized, kind, mode: opts?.mode, expires, goal: opts?.goal });
 		const ttl = this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
-		const card = kind === "script"
-			? scriptApprovalCard(normalized, false, opts?.why, ttl, supersededNote)
-			: kind === "mount"
-				? mountApprovalCard(normalized, opts?.mode ?? "ro", opts?.why, ttl, supersededNote)
-				: approvalCard(normalized, opts?.why, ttl, supersededNote);
+		const card = opts?.card
+			// 宿主自定义卡片（工作单）：覆盖说明 + 卡片主体 + 统一 TTL 尾注（生命周期文案单点）。
+			? `${supersededNote ? `${supersededNote}\n\n` : ""}${opts.card}\n\n⏱ ${Math.round(ttl / 1000)} 秒内未回复将自动取消，不会执行。`
+			: kind === "script"
+				? scriptApprovalCard(normalized, false, opts?.why, ttl, supersededNote)
+				: kind === "mount"
+					? mountApprovalCard(normalized, opts?.mode ?? "ro", opts?.why, ttl, supersededNote)
+					: approvalCard(normalized, opts?.why, ttl, supersededNote);
 		if (this.options.push) {
 			await this.safePush(meta.chatKey, card);
 			return approvalAck(normalized, kind);
@@ -316,11 +332,17 @@ export class ApprovalGate {
 		}
 		this.pending.delete(meta.chatKey);
 		const scope = (match.groups?.scope ?? "").trim().toLowerCase();
+		// BRD-005：工作单是一次性计划批准——session/always 作用域无意义，解释后保留 pending（用户仍可 /approve）。
+		if (kindOfPendingIsTask(pending) && scope) {
+			this.pending.set(meta.chatKey, pending);
+			return `${ICON.info} 任务工作单是一次性计划批准：请直接回复 /approve（批准整单并开始执行）或 /deny（取消）。`;
+		}
 		if (scope === "session") {
-			const map = this.sessionOk.get(meta.chatKey) ?? new Map<string, { expires: number; kind: "command" | "script" | "mount" }>();
+			const map = this.sessionOk.get(meta.chatKey) ?? new Map<string, { expires: number; kind: PendingKind }>();
 			map.set(pending.command, { expires: this.now() + (this.options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS), kind: pending.kind });
 			this.sessionOk.set(meta.chatKey, map);
-		} else if (scope === "always" && pending.kind !== "mount") {
+		} else if (scope === "always" && pending.kind !== "mount" && pending.kind !== "task") {
+			// 挂载授权 always → sandbox-grants.json；工作单不可作用域化（上方已拦截，此为纵深）。
 			// 挂载授权的 always 作用域不走 approvals.json（executeMount scope=always → sandbox-grants.json）。
 			const list = this.loadAlways();
 			if (!list.includes(pending.command)) {
@@ -370,7 +392,11 @@ export class ApprovalGate {
 		const { command, kind } = pending;
 		try {
 			let reply: string;
-			if (kind === "mount") {
+			if (kind === "task") {
+				// BRD-005 R1：工作单批准——宿主编排器启动整单（异步编排，回执立即返回）。
+				if (!this.options.executeTask) throw new Error("任务工作单未启用（需审批模式 + 通道形态）。");
+				reply = await this.options.executeTask(command);
+			} else if (kind === "mount") {
 				// BRD-004 R3：挂载授权无执行段——宿主记录授权（once/session TTL、always 持久化）并返回确认。
 				if (!this.options.executeMount) throw new Error("当前未启用编码沙箱，目录挂载授权不可用。");
 				reply = await this.options.executeMount({ command, mode: pending.mode ?? "ro", scope: (pending.scope as "once" | "session" | "always") ?? "once" });
@@ -385,7 +411,7 @@ export class ApprovalGate {
 			this.emit(meta.chatKey, "executed", pending, reply);
 			return reply;
 		} catch (error) {
-			const reply = `${ICON.error} ${kind === "script" ? "脚本" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
+			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
 			this.emit(meta.chatKey, "executed", pending, reply);
 			return reply;
 		}
@@ -437,7 +463,7 @@ export class ApprovalGate {
 		if (!pending) return undefined;
 		const remaining = Math.max(0, Math.round((pending.expires - this.now()) / 1000));
 		const display = pending.command.replaceAll("`", "'").slice(0, 120);
-		return `${ICON.queue} 当前有一条待批审批等待用户处理：${pending.kind === "script" ? "脚本" : "命令"} \`${display}\`，约 ${remaining} 秒后自动取消。` +
+		return `${ICON.queue} 当前有一条待批审批等待用户处理：${pending.kind === "script" ? "脚本" : pending.kind === "mount" ? "目录挂载授权" : pending.kind === "task" ? "任务工作单" : "命令"} \`${display}\`，约 ${remaining} 秒后自动取消。` +
 			`若用户本轮消息与此相关，请勿重复提交同一请求，可提醒用户回复 /approve；与此无关则正常回答用户的问题。`;
 	}
 

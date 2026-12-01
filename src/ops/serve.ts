@@ -20,6 +20,8 @@ import { parseSystemCommand, readAppVersion, sourceUpdateDeps, systemCommandRepl
 import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
+import { TaskWorkOrders } from "../chat/task-workorder.ts";
+import { createCodingBashGate } from "../chat/assembly.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
@@ -79,13 +81,21 @@ export async function serveMain(): Promise<void> {
 	// 命令审批（Hermes 式三级）：管理员单聊白名单外命令转审批卡，跨轮 /approve 执行。
 	// R2：审批卡由宿主直推通道（绕过模型转述，覆盖时附替换说明）。
 	// R1：四类结局（执行/拒绝/超时/被替换）经 onOutcome → router.note 回注模型会话。
+	// BRD-005：executeTask 由宿主编排器（TaskWorkOrders，下方声明）启动整单执行。
+	let workOrders: TaskWorkOrders | undefined;
 	const approvalGate = client && config.approvalMode === "admin"
 		? new ApprovalGate({
 			stateDir: config.stateDir,
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
 			pendingTtlMs: config.approvalTtlMs,
 			push: pushApprovalCard,
-			onOutcome: (event) => router.note(event.chatKey, approvalOutcomeNote(event)),
+			onOutcome: (event) => {
+				router.note(event.chatKey, approvalOutcomeNote(event));
+				// BRD-005：/deny/超时/替换——未批准的工作单转 cancelled（终态，不可 resume）。
+				workOrders?.handleApprovalOutcome(event);
+			},
+			// BRD-005 R1：工作单批准即宿主编排器启动（回执立即返回，编排后台继续）。
+			executeTask: async (taskId) => workOrders?.start(taskId) ?? `${ICON.warn} 任务工作单未启用。`,
 			// BRD-004 R3：挂载授权卡复用三级作用域——always 持久化 sandbox-grants.json、
 			// session/once 记动态 TTL；黑名单在 authority.grant 内再校验一次（纵深）。
 			mountGranted: (host) => sandbox.authority.isGranted(host),
@@ -123,6 +133,27 @@ export async function serveMain(): Promise<void> {
 		: undefined;
 	// BRD-004：编码沙箱（静态 sandbox.json 加载 + 授权表；invalid 配置此处抛错拒启——fail-closed）。
 	const sandbox = resolveCodingSandbox(config);
+	// BRD-005 任务工作单：宿主编排器（/task 命令 + 审批整单 + 阶段汇报推送 + /stop 中止）。
+	// 仅审批模式 + 通道形态（需 approvalGate 出卡）；阶段汇报走 pushMarkdown（单聊）/日志兜底。
+	// 必须在 router 之前构造（命令注册表引用）；getRouter 惰性取用（阶段汇报时 router 已在）。
+	if (approvalGate && client) {
+		workOrders = new TaskWorkOrders({
+			config,
+			runtime: { modelRuntime: runtime.modelRuntime, model: runtime.model },
+			sandbox,
+			approvalGate,
+			getRouter: () => router,
+			push: async (chatKey, text) => {
+				if (chatKey.includes(":u:")) {
+					await client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+				} else {
+					log.info("[workorder] notification", { chatKey, text: text.slice(0, 200) });
+				}
+			},
+			// 门禁链按工作单归属构造：阶段内命令审批卡路由到发起人（与主会话同款链）。
+			bashGateFor: (chatKey, fromUserid) => createCodingBashGate(config, runtime, approvalGate, { chatKey, fromUserid, isGroup: false }),
+		});
+	}
 	// Hooks：运营者配置的外部动作（命令 / webhook），每次触发重新读配置——改完即生效。
 	const hookFile = hooksPath(config.stateDir);
 	const emitHook = (payload: HookPayload): void => {
@@ -177,7 +208,7 @@ export async function serveMain(): Promise<void> {
 	// 信任升级追踪：create 回调记录会话创建时的信任档位；配对完成后下一条消息发现提升
 	// （none/all-users → admin）即回收空闲会话重建（免 /new；在途会话等本轮结束后下一条消息）。
 	const lastTrust = new Map<string, string>();
-	const router = new ChatRouter({
+	const router: ChatRouter = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
@@ -186,7 +217,7 @@ export async function serveMain(): Promise<void> {
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		// 命令注册表：默认命令 + WeCom 配对指令 + skill 反思处理（配对仅通道形态注入）。
-		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config)],
+		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : [])],
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
@@ -201,6 +232,8 @@ export async function serveMain(): Promise<void> {
 		pendingNotice: (key) => approvalGate?.describePending(key),
 		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
 		sandboxStatus: () => sandboxStatusLine(config),
+		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
+		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
 		create: (key, meta) => {
 			const trust = trustFor(meta, config);
 			lastTrust.set(key, trust);
@@ -285,9 +318,11 @@ ${instruction}`),
 			const attachmentReply = await inbox?.handleText(m, m.text);
 			if (attachmentReply != null) return attachmentReply;
 			if (m.text.trim().toLowerCase() === "/stop") {
-				return router.stop(m.chatKey)
-					? `${ICON.stop} 已发送停止指令，正在结束当前处理。`
-					: `${ICON.info} 当前没有正在处理的任务。`;
+				// BRD-005 R3：/stop 先中止工作单编排（在途阶段 abort），再中止会话轮。
+				const stoppedOrder = workOrders?.stop(m.chatKey) ?? false;
+				const stoppedTurn = router.stop(m.chatKey);
+				if (stoppedOrder || stoppedTurn) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
+				return `${ICON.info} 当前没有正在处理的任务。`;
 			}
 			// /clear：清空所有会话（内存 + <stateDir>/sessions/ JSONL；/model /thinking 选择记忆一并清）。
 			// 全局操作仅单聊管理员（与 /update /restart 同门禁——pairings 并集）；群聊/非管理员拒。
@@ -376,11 +411,12 @@ ${instruction}`),
 			try { await skillReflection.waitForBuilds(); }
 			finally { client?.stop(); }
 		});
-		void Promise.all([
+	void Promise.all([
 			chatShutdown,
 			inbox?.close(),
 			a2aClose?.(),
 			approvalGate?.close(),
+			workOrders?.close(),
 			workflows?.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),

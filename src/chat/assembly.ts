@@ -145,6 +145,24 @@ function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: 
 	return parts.join("");
 }
 
+/**
+ * 编码 bash 门禁链（BRD-005 抽出共享：assembly 会话装配与 TaskWorkOrders 宿主编排器同款）。
+ * privileged + 审批模式 → reviewer 缓存 + 审批通道；无审批通道 → reviewer ask fail-closed（终端 operator 语义）。
+ */
+export function createCodingBashGate(
+	config: AppConfig,
+	runtime: { modelRuntime: ModelRuntime; model: BotModel },
+	approvalGate: ApprovalGate | undefined,
+	meta: { chatKey: string; fromUserid: string; isGroup: boolean },
+): CodingBashGate | undefined {
+	return {
+		review: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
+		requestApproval: approvalGate && config.approvalMode === "admin"
+			? (command: string, why?: string) => approvalGate.request(meta, command, { why })
+			: undefined,
+	};
+}
+
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
@@ -206,12 +224,7 @@ export async function createChatResource(
 		// 编码 bash 门禁（去沙箱后的统一信任模型）：privileged 会话接 auto-reviewer + 审批；
 		// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
 		// 供 pi_code_agent 子会话与 /code pi 直委派（resource.coding.runPi）共用。
-		const codingBashGate: CodingBashGate | undefined = privileged ? {
-			review: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
-			requestApproval: approvalGate && config.approvalMode === "admin"
-				? (command: string, why?: string) => approvalGate.request(gateMeta, command, { why })
-				: undefined,
-		} : undefined;
+		const codingBashGate: CodingBashGate | undefined = privileged ? createCodingBashGate(config, runtime, approvalGate, gateMeta) : undefined;
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
 		// （黑名单/嵌套校验在宿主，授权卡复用 approvalGate 三级作用域；敏感遮蔽不因授权失效）。
 		const codingSandbox = resolveCodingSandbox(config);

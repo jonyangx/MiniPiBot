@@ -111,6 +111,8 @@ export interface RouterOptions {
 	 */
 	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见，不静默）。 */
 	sandboxStatus?: () => string;
+	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
+	taskStatus?: () => string;
 	pendingNotice?: (key: string) => string | undefined;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
@@ -405,6 +407,7 @@ export class ChatRouter {
 				platformStatus: this.opts.platformStatus,
 				appVersion: this.opts.appVersion,
 				sandboxStatus: this.opts.sandboxStatus,
+				tasks: this.opts.taskStatus,
 			}, input);
 		}
 		const abort = new AbortController();
