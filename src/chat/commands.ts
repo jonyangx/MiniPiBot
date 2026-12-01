@@ -6,6 +6,7 @@ import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
+import { installSkill } from "./skill-install.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -321,7 +322,7 @@ export function pairingCommand(config: AppConfig): BotCommand {
  * /skill：skill 反思提案的处理（adopt/skip/never/list）。
  * 提案由 SkillReflection 主动推送给用户；adopt 批准草稿并启动后台构建。
  */
-export function skillCommand(reflection: SkillReflection): BotCommand {
+export function skillCommand(reflection: SkillReflection, config?: import("../config/config.ts").AppConfig): BotCommand {
 	return {
 		matches: (text) => /^\/skill(?:\s|$)/.test(text.trim()),
 		barrier: true,
@@ -331,6 +332,15 @@ export function skillCommand(reflection: SkillReflection): BotCommand {
 			if (arg === "skip") return reflection.skip(ctx.key);
 			if (arg === "never") return reflection.never(ctx.key);
 			if (arg === "list") return `${ICON.info} 已加载 skills：${reflection.listSkills().join("、") || "（无）"}`;
+			if (arg.startsWith("install")) {
+				if (ctx.isGroup) return `${ICON.deny} 群聊不支持安装 skill；请在单聊使用。`;
+				if (ctx.trust !== "admin" && ctx.trust !== "operator") {
+					return `${ICON.deny} 安装 skill 是全局操作（写入 skills/ 目录、影响后续所有会话），仅管理员可用。发送「配对」可申请管理员。`;
+				}
+				if (!config) return `${ICON.warn} 当前形态未接入安装器。`;
+				const source = text.trim().slice("/skill".length).trim().slice("install".length).trim();
+				return await installSkill(config, source);
+			}
 			return reflection.showPending(ctx.key);
 		},
 	};

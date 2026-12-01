@@ -47,33 +47,31 @@ function normalizeScript(script: string): string {
 	return script.trim().slice(0, MAX_SCRIPT_CHARS);
 }
 
-function approvalCard(command: string): string {
+function approvalCard(command: string, why?: string): string {
 	const display = command.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
-	return `${ICON.warn} 需要批准才能执行以下命令：\n\n💻 ${display}\n原因：不在白名单（命令审批模式已开启）\n\n`
+	const reason = why ?? "白名单未命中（命令审批模式已开启）";
+	return `${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n💻 ${display}\n\n${ICON.warn} 标记原因：${reason}\n\n`
 		+ `1️⃣ ✅ 仅本次执行：/approve\n`
 		+ `2️⃣ 🔁 本会话放行该命令：/approve session\n`
 		+ `3️⃣ ♾️ 永久放行：/approve always\n`
 		+ `0️⃣ 🚫 取消：/deny\n\n`
-		+ `⏱ 60 秒内未回复将自动取消。`;
+		+ `⏱ 60 秒内未回复将自动取消，不会执行。`;
 }
 
-/** 脚本审批卡：显示脚本主体（截断）+ 用途说明；审批后由宿主创建脚本文件执行。 */
+/** 脚本审批卡：bash 围栏展示脚本主体（截断）+ Hermes 式风险理由；审批后由宿主创建脚本文件执行。 */
 const MAX_SCRIPT_DISPLAY = 600;
-function scriptApprovalCard(script: string, isRepair = false): string {
-	if (isRepair) {
-		const longestRun = (script.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);
-		const fence = "`".repeat(longestRun + 1);
-		return `${ICON.warn} 请审核修订后的脚本：\n\n${fence}bash\n${script}\n${fence}\n\n`
-			+ "批准并重跑：/approve\n取消：/deny\n\n⏱ 60 秒内未回复将自动取消。";
-	}
-	const display = script.replaceAll("`", "'").slice(0, MAX_SCRIPT_DISPLAY);
-	const truncated = script.length > MAX_SCRIPT_DISPLAY ? `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : "";
-	return `${ICON.warn} 需要批准才能执行以下脚本：\n\n💻 ${display}${truncated}\n原因：shell 脚本审批（批准后自动创建并执行）\n\n`
+const SCRIPT_WHY = "shell 脚本是任意执行面——可创建子进程、修改文件，不经命令级白名单审查；本次批准仅对这一份脚本一次性生效。";
+function scriptApprovalCard(script: string, isRepair = false, why?: string): string {
+	const fence = (() => { const longestRun = (script.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2); return "`".repeat(longestRun + 1); })();
+	const body = script.length > MAX_SCRIPT_DISPLAY ? script.slice(0, MAX_SCRIPT_DISPLAY) + `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : script;
+	const reason = why ?? SCRIPT_WHY;
+	const header = isRepair ? `${ICON.warn} 请审核修订后的脚本：` : `${ICON.warn} MiniPiBot 想执行以下脚本，需要你的确认：`;
+	return `${header}\n\n${fence}bash\n${body}\n${fence}\n\n${ICON.warn} 标记原因：${reason}\n\n`
 		+ `1️⃣ ✅ 仅本次执行：/approve\n`
 		+ `2️⃣ 🔁 本会话放行该脚本：/approve session\n`
 		+ `3️⃣ ♾️ 永久放行：/approve always\n`
 		+ `0️⃣ 🚫 取消：/deny\n\n`
-		+ `⏱ 60 秒内未回复将自动取消。`;
+		+ `⏱ 60 秒内未回复将自动取消，不会执行。`;
 }
 
 /**
@@ -123,7 +121,7 @@ export class ApprovalGate {
 	 * bash 白名单未命中时调用：返回审批卡文本（本轮不执行），或 null 表示
 	 * 该命令已在会话/永久作用域放行、可直接执行。
 	 */
-	async request(meta: ApprovalMessage, command: string, opts?: { kind?: "command" | "script"; goal?: string }): Promise<string | null> {
+	async request(meta: ApprovalMessage, command: string, opts?: { kind?: "command" | "script"; goal?: string; why?: string }): Promise<string | null> {
 		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
 		const kind = opts?.kind ?? "command";
 		const normalized = kind === "script" ? normalizeScript(command) : normalizeCommand(command);
@@ -137,7 +135,7 @@ export class ApprovalGate {
 		}
 		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
 		this.pending.set(meta.chatKey, { command: normalized, kind, expires, goal: opts?.goal });
-		return kind === "script" ? scriptApprovalCard(normalized) : approvalCard(normalized);
+		return kind === "script" ? scriptApprovalCard(normalized, false, opts?.why) : approvalCard(normalized, opts?.why);
 	}
 
 	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。 */

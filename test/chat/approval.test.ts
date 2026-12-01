@@ -147,10 +147,12 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 
 	// 审批卡：标注脚本、显示主体（保留换行）、说明批准后自动创建并执行
 	const card = await box.request(meta, script, { kind: "script" });
-	assert.match(card ?? "", /需要批准才能执行以下脚本/);
+	assert.match(card ?? "", /想执行以下脚本，需要你的确认/);
+	assert.match(card ?? "", /```bash/);
+	assert.match(card ?? "", /标记原因：.*任意执行面/);
 	assert.match(card ?? "", /echo hello/);
 	assert.ok((card ?? "").split("\n").length >= 3, "脚本卡应保留换行");
-	assert.match(card ?? "", /批准后自动创建并执行/);
+	assert.match(card ?? "", /可创建子进程、修改文件/);
 	assert.deepEqual(scriptRuns, [], "未批准不执行");
 
 	// 会话作用域：/approve session 经 executeScript 执行一次；同脚本免批直行
@@ -160,7 +162,8 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 
 	// 命令审批与脚本互不干扰（分类走 execute，作用域键 = 原文）
 	const cmdCard = await box.request(meta, "ls -la");
-	assert.match(cmdCard ?? "", /需要批准才能执行以下命令/);
+	assert.match(cmdCard ?? "", /想执行以下命令，需要你的确认/);
+	assert.match(cmdCard ?? "", /标记原因：/);
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /cmd:ls -la/);
 	assert.deepEqual(executed, ["ls -la"]);
 

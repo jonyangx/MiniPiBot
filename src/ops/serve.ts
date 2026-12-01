@@ -128,7 +128,7 @@ export async function serveMain(): Promise<void> {
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		// 命令注册表：默认命令 + WeCom 配对指令 + skill 反思处理（配对仅通道形态注入）。
-		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection)],
+		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config)],
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。

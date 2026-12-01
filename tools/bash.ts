@@ -122,8 +122,8 @@ export function createBashTool(opts: {
 	hardDeny?: string[];
 	/** 审批模式：白名单外命令转 needs-approval 而非直接拒绝 */
 	needsApprovalVerdict?: boolean;
-	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行） */
-	onNeedsApproval?: (command: string) => Promise<string | null>;
+	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）；why = 审查理由（Hermes 式 Why it was flagged） */
+	onNeedsApproval?: (command: string, why?: string) => Promise<string | null>;
 	/** 自动审查钩子（auto-reviewer）：白名单未命中且进入审批前先经 LLM 判决；
 	 * allow=本次放行 / deny=拒并给理由 / ask=转人工审批卡。审查失败时钩子自身应回 ask。 */
 	onMissReview?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
@@ -166,11 +166,13 @@ export function createBashTool(opts: {
 			}
 			if (verdict === "needs-approval") {
 				let allowed = false;
+				let reviewReason: string | undefined;
 				if (opts.onMissReview) {
 					// auto-reviewer：机器审查先于人工（allow 本次放行 / deny 拒并给理由 / ask 转人工）。
 					// 只是降噪层：元字符/硬拒/敏感在更早的分类器已拒，不经此层。
 					const review = await opts.onMissReview(command);
 					if (review.verdict === "allow") allowed = true;
+					if (review.verdict === "ask") reviewReason = review.reason;
 					else if (review.verdict === "deny") {
 						return textResult(
 							`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或让用户确认后重试。`,
@@ -181,7 +183,8 @@ export function createBashTool(opts: {
 					if (!opts.onNeedsApproval) {
 						return textResult(`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`);
 					}
-					const prompt = await opts.onNeedsApproval(command);
+					// ask 判决理由随命令进审批卡（Hermes 式 Why it was flagged）。
+					const prompt = await opts.onNeedsApproval(command, reviewReason);
 					if (prompt !== null) return textResult(prompt);
 					allowed = true; // 会话/永久已放行 → 继续按 argv 直跑
 				}

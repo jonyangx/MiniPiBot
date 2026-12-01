@@ -19,8 +19,8 @@ export interface CodingCommandOptions {
 	hardDeny?: string[];
 	/** auto-reviewer：allow=本次放行 / deny=拒并给理由 / ask=转人工审批（无审批钩子时 fail-closed 拒）。 */
 	review?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
-	/** 审批钩子：返回审批卡文本（等待用户 /approve，本轮不执行）或 null（已放行直接执行）。 */
-	requestApproval?: (command: string) => Promise<string | null>;
+	/** 审批钩子：返回审批卡文本（等待用户 /approve，本轮不执行）或 null（已放行直接执行）；why = 审查理由（Hermes 式 Why it was flagged）。 */
+	requestApproval?: (command: string, why?: string) => Promise<string | null>;
 }
 
 /**
@@ -39,6 +39,8 @@ export interface CodingCommandOptions {
  */
 export async function runCodingCommand(command: string, opts: CodingCommandOptions): Promise<{ exitCode: number | null }> {
 	const emit = (text: string): void => { opts.onData?.(Buffer.from(`${text}\n`)); };
+	// ask 判决理由（Hermes 式 Why it was flagged）随审批卡；无 reviewer 时为 undefined。
+	let askReason: string | undefined;
 	// 1. 敏感/硬拒（命令文本尽力扫描；同 runShellScript 的纵深口径）
 	const verdict = classifyScript(command, { sensitivePatterns: opts.sensitivePatterns, hardDeny: opts.hardDeny });
 	if (verdict === "reject-harddeny") {
@@ -60,6 +62,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 			emit(`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或请用户手动确认。`);
 			return { exitCode: 1 };
 		}
+		askReason = review.verdict === "ask" ? review.reason : undefined;
 		if (review.verdict === "ask" && !opts.requestApproval) {
 			emit("DENIED: 该命令有副作用需人工确认，但当前无审批通道（终端形态或审批模式关闭）。请改用只读命令，或让用户开启审批模式后重试。");
 			return { exitCode: 1 };
@@ -68,7 +71,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	// 3. 审批卡（requestApproval 内部先查 session/always 放行——null 即已放行；文本=卡，本轮不执行）。
 	//    顺序在 reviewer 之后：reviewer allow 低风险命令直接执行不出卡（降噪），ask/未配置才走卡。
 	if (opts.requestApproval) {
-		const card = await opts.requestApproval(command);
+		const card = await opts.requestApproval(command, askReason);
 		if (card !== null) {
 			emit(card);
 			return { exitCode: 1 };

@@ -413,7 +413,8 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 			(id: string, params: { script: string; goal: string }) => Promise<{ content: { text: string }[] }>;
 		assert.match(session.systemPrompt, /脚本执行异常时/);
 		const card = await execute("id", { script: "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
-		assert.match(card.content[0].text, /需要批准才能执行以下脚本/);
+		assert.match(card.content[0].text, /想执行以下脚本，需要你的确认/);
+		assert.match(card.content[0].text, /```bash/);
 		assert.equal(existsSync(outputFile), false, "审批前没有产物");
 		const failed = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(failed ?? "", /退出码 1/);
@@ -594,7 +595,8 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		assert.match(JSON.stringify(hard), /FORBIDDEN/);
 		// 3) 普通命令（无 reviewer）：审批卡文本（本轮不执行）
 		const card = await invoke("bash", { command: "echo coding-e2e-gated" });
-		assert.match(JSON.stringify(card), /需要批准/);
+		assert.match(JSON.stringify(card), /想执行以下命令，需要你的确认/);
+		assert.match(JSON.stringify(card), /标记原因：/);
 		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
 		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");

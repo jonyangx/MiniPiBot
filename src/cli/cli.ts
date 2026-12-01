@@ -222,7 +222,7 @@ async function runChat(config: AppConfig): Promise<number> {
 		configuredModels: () => configuredModelList(config),
 		sessionMaxBytes: config.sessionMaxBytes,
 		// 命令注册表：默认命令 + skill 反思处理（终端无需配对指令）。
-		commands: [...defaultCommands(), skillCommand(skillReflection)],
+		commands: [...defaultCommands(), skillCommand(skillReflection, config)],
 		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
 		platformStatus: () => "终端（本机 REPL）",
 		appVersion: () => appVersion,

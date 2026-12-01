@@ -156,7 +156,7 @@ export async function createChatResource(
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
 				needsApprovalVerdict: true,
-				onNeedsApproval: (command) => approvalGate.request(gateMeta, command),
+				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
 				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
 				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
 				onMissReview: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
@@ -194,7 +194,7 @@ export async function createChatResource(
 			const codingBashGate: CodingBashGate | undefined = privileged ? {
 				review: config.execReviewer ? createExecReviewer(config, runtime) : undefined,
 				requestApproval: approvalGate && config.approvalMode === "admin"
-					? (command: string) => approvalGate.request(gateMeta, command)
+					? (command: string, why?: string) => approvalGate.request(gateMeta, command, { why })
 					: undefined,
 			} : undefined;
 			tools.push(...createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs, codingBashGate));
