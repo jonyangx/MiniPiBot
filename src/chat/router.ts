@@ -29,6 +29,8 @@ export interface DocsAccess {
 }
 export interface ChatResource {
 	session: TurnSession;
+	/** 会话 key（资源自描述：失败采集等按 key 归属）。 */
+	key?: string;
 	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
 	trust?: string;
 	web?: WebAccess;
@@ -85,6 +87,8 @@ export interface RouterOptions {
 	appVersion?: () => string;
 	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
 	sessionMaxBytes?: number;
+	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
+	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error") => void;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
 	maxActiveSessions: number;
@@ -361,6 +365,9 @@ export class ChatRouter {
 		const run = () => runTurn(resource.session, input, { timeoutMs, signal: abort?.signal, ...callbacks });
 		const answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
+		// 失败采集（自我进化复盘的输入）：只报状态，不抛错、不阻塞回复。
+		const reason = answer.text ? "ok" : answer.timedOut ? "timeout" : "empty";
+		if (reason !== "ok") this.opts.onTurnResult?.(resource.key ?? "unknown", input, reason);
 		return answer.text || (answer.timedOut ? `${ICON.warn} 本次处理超时，请稍后重试。` : `${ICON.warn} 本轮未得到有效回复，请重试。`);
 	}
 

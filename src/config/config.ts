@@ -50,6 +50,14 @@ export interface AppConfig {
 	attachmentMaxMiB?: number;
 	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
 	attachmentMaxChars: number;
+	/** 纠错学习：对话中自动提取用户纠正并持久生效（自我进化体系），默认开 */
+	correctionLearning: boolean;
+	/** 纠错自动提取周期（每 N 轮对话分析一次） */
+	correctionTurns: number;
+	/** 承诺跟踪：对话托付（提醒/到期检查）到期主动推送，默认开 */
+	commitmentTracking: boolean;
+	/** 失败复盘：每日低峰分析失败会话并提出改进（本地小时 0..23） */
+	postmortemHour: number;
 	/** IANA timezone used for newly configured chat workflows. */
 	workflowTimezone?: string;
 	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
@@ -258,6 +266,10 @@ export function loadConfig(): AppConfig {
 		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
+		correctionLearning: envf("MINIPIBOT_CORRECTION_LEARNING", "1") === "1",
+		correctionTurns: positiveInt("MINIPIBOT_CORRECTION_TURNS", 5, envf),
+		commitmentTracking: envf("MINIPIBOT_COMMITMENT_TRACKING", "1") === "1",
+		postmortemHour: positiveInt("MINIPIBOT_POSTMORTEM_HOUR", 4, envf),
 		workflowTimezone,
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),

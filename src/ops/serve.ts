@@ -17,6 +17,11 @@ import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
+import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
+import { CommitmentTracker } from "../chat/commitments.ts";
+import { Postmortem, recordFailure } from "../chat/postmortem.ts";
+import { correctionCommand, commitmentCommand, evolutionCommand } from "../chat/commands.ts";
+import { ensureSoul } from "../chat/soul.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler } from "./workflow-scheduler.ts";
@@ -105,6 +110,19 @@ export async function serveMain(): Promise<void> {
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
 	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
 	// 检查近期请求和记忆，向用户推送提案与后台构建结果。
+	// 推送回调（企微单聊 push / 日志兜底；skill 反思与自我进化共用）。
+	const notifyChat = async (chatKey: string, text: string) => {
+		if (client && chatKey.includes(":u:")) {
+			await client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+		} else {
+			log.info("[evolution] notification", { chatKey, text: text.slice(0, 200) });
+		}
+	};
+	// 自我进化（P0/P1）：SOUL 人格 + 纠错学习 + 承诺跟踪 + 失败复盘。
+	ensureSoul(config);
+	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
+	const commitments = new CommitmentTracker({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
+	const postmortem = new Postmortem({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	const skillReflection = new SkillReflection({
 		config,
 		ask: reflectionAsk(config, runtime),
@@ -137,6 +155,8 @@ export async function serveMain(): Promise<void> {
 		appVersion: () => appVersion,
 		// 命令事件钩子：注册表命令（/models、/model、/status）命中即回调。
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
+		// 失败采集（复盘输入）：超时/空回复记入样本队列。
+		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
 		create: (key, meta) => {
 			const trust = trustFor(meta, config);
 			lastTrust.set(key, trust);

@@ -4,6 +4,9 @@ import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
 import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./skill-reflection.ts";
+import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
+import { type CommitmentTracker } from "./commitments.ts";
+import { soulPrompt } from "./soul.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
@@ -130,10 +133,20 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 	} finally { await session.dispose(); }
 }
 
+/** 能力自述（自我模型）：本会话实际注入的工具名×已装技能——认知与真实能力一致（新 skill 采纳后新会话自动更新）。 */
+function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, reflection?: SkillReflection): string {
+	const names = tools.map((t) => t.name);
+	const parts = [`能力自述：本会话实际可用：${names.length ? `工具 ${names.join("、")}` : "无执行/联网工具"}${hasMemory ? "；跨会话记忆（memory_*）" : ""}。`];
+	const skills = reflection?.listSkills() ?? [];
+	if (skills.length) parts.push(`已装技能：${skills.join("、")}。`);
+	if (trust === "none") parts.push("没有执行/联网工具——不得编造实时信息，也不得把脚本交给用户执行。");
+	return parts.join("");
+}
+
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -209,7 +222,8 @@ export async function createChatResource(
 			hint: opts.trust === "none" ? CAPABILITY_HINT : undefined,
 			// 无 read/bash 工具的会话：已采纳 skills 正文由宿主注入（SDK 只在有 read/bash 时才列 skills）；
 			// admin/operator 有 pi coding 工具，走 SDK 原生 skills 机制，不重复注入。
-			extraPrompt: privileged ? undefined : adoptedSkillsPrompt(config),
+			// 自我进化注入（全会话）：SOUL 人格 + 当前时间 + 纠错规则 + 能力自述（实际注入工具×技能，认知与能力一致）。
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), !privileged ? adoptedSkillsPrompt(config) : ""].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
 			memory,
 		});
@@ -218,11 +232,15 @@ export async function createChatResource(
 			const detaches = [
 				memory?.attachExtraction(session),
 				opts.skillReflection && memory ? opts.skillReflection.attach(session, opts.key, memory) : undefined,
+				// 自我进化：纠错学习（agent_settled 计数提取）+ 承诺跟踪（最近一问一答提取托付）。
+				opts.correctionLearning?.attach(session, opts.key),
+				opts.commitments?.attach ? opts.commitments.attach(session, opts.key) : undefined,
 			];
 			const detach = () => { for (const d of detaches) d?.(); };
 			if (opts.fresh) persistNewChatSession(sessionManager);
 			return {
 				session,
+				key: opts.key,
 				trust: opts.trust,
 				web: privileged && opts.toolset.readPublicPage ? {
 					read: opts.toolset.readPublicPage,
