@@ -116,7 +116,7 @@
 <a id="hotspot-runtime"></a>
 **`inferred`** Pi 工作区 Bash 与外部引擎共用创建进程和超时终止实现。网络命名空间、HOME 或二进制装载方式的改动影响两种调用方和不同平台。
 
-来源: tools/coding-sandbox.ts:24 (hasCodingSandbox) [查看源码](../../tools/coding-sandbox.ts#L24)；来源: src/assembly.ts:174 (executeExternal) [查看源码](../../src/assembly.ts#L174)；[关联条目](02_CORE_MODULES.md#hotspot-runtime)
+来源: tools/coding-exec.ts (runCodingCommand/runExternalEngine) [查看源码](../../tools/coding-exec.ts)；来源: src/assembly.ts:174 (executeExternal) [查看源码](../../src/assembly.ts#L174)；[关联条目](02_CORE_MODULES.md#hotspot-runtime)
 
 ```mermaid
 flowchart LR
@@ -126,8 +126,8 @@ flowchart LR
     OOXML --> Archive
     Attach[企微附件] --> Fetch[fetch-url]
     Attach --> Doc
-    Pi[Pi 工作区工具] --> Sandbox[coding-sandbox]
-    External[外部编码引擎] --> Sandbox
+    Pi[Pi 工作区工具] --> Exec[coding-exec 门禁执行]
+    External[外部编码引擎] --> Exec
 ```
 
 ## 升级、废弃与替代策略
@@ -151,7 +151,7 @@ PDF 提取具备有条件的内置回退，7z 操作依赖可用外部命令。�
 
 来源: deploy/minipibot.service:17 (systemd 配置) [查看源码](../../deploy/minipibot.service#L17)；来源: AGENTS.md:73 (资源预算) [查看项目记录](../../AGENTS.md)；来源: AGENTS.md:137 (验证状态) [查看项目记录](../../AGENTS.md)；[关联条目](01_SYSTEM_OVERVIEW.md#shared-pi-measurements)
 
-平台隔离效果需要在相应设备上验证。查看 [沙箱测试](../../test/tools/coding-sandbox.test.ts) 的系统条件。
+编码执行门禁链（敏感/硬拒扫描 → auto-reviewer → 审批卡）在 test/tools/coding-exec.test.ts 与 e2e 验证。
 
 ## 关联文档
 

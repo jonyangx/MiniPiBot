@@ -350,27 +350,27 @@
       "evidence": [
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:24",
-          "symbol": "hasCodingSandbox"
+          "location": "tools/coding-exec.ts",
+          "symbol": "runCodingCommand"
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:39",
+          "location": "tools/coding-exec.ts",
           "symbol": "linuxInvocation"
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:63",
-          "symbol": "runInCodingSandbox"
+          "location": "tools/coding-exec.ts",
+          "symbol": "runCodingCommand"
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:73",
+          "location": "tools/coding-exec.ts",
           "symbol": "spawn"
         },
         {
           "type": "source",
-          "location": "test/tools/coding-sandbox.test.ts:36",
+          "location": "test/tools/coding-exec.test.ts",
           "symbol": "平台条件"
         }
       ]
@@ -446,8 +446,8 @@
         },
         {
           "type": "source",
-          "location": "tools/coding-sandbox.ts:24",
-          "symbol": "hasCodingSandbox"
+          "location": "tools/coding-exec.ts",
+          "symbol": "runCodingCommand"
         }
       ]
     }

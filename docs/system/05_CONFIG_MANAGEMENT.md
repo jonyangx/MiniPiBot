@@ -88,7 +88,7 @@ flowchart LR
 <a id="run-external-coding"></a>
 **`observed`** 显式外部编码支持 claude 与 agy，要求运营者配置可执行的绝对路径。引擎以工作区运行，经 stdin 得到任务，使用按引擎持久化的 coding-homes 目录；Claude 在源文件存在时复制当前用户的 .claude/settings.json。宿主按编码超时执行，并提取受长度限制的 JSON 文本结果。
 
-来源: src/assembly.ts:174 (executeExternal) [查看源码](../../src/assembly.ts#L174)；来源: tools/coding-sandbox.ts:119 (resolveEngineExecutable) [查看源码](../../tools/coding-sandbox.ts#L119)；[关联条目](04_DATA_MODEL.md#run-external-coding)
+来源: src/assembly.ts:174 (executeExternal) [查看源码](../../src/assembly.ts#L174)；来源: tools/coding-exec.ts (resolveEngineExecutable) [查看源码](../../tools/coding-exec.ts)；[关联条目](04_DATA_MODEL.md#run-external-coding)
 
 ## 配置控制面与失效半径
 
