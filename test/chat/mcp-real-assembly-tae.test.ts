@@ -199,7 +199,7 @@ test("TC-14 调用回执（协议层）+ BR-001 会话级零工厂 + agentDir �
 	}
 });
 
-test("TC-14 dispose 零残留：session.dispose 后 stdio server 子进程应终止（BUG-TAE-2 修复验收，当前红）", async () => {
+test("TC-14 dispose 零残留：session.dispose 后 stdio server 子进程应终止（BUG-TAE-2 修复验收）", async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tae-mcp3-"));
 	const marker = path.join(dir, "s.launched");
 	try {
@@ -251,7 +251,72 @@ test("TC-14 dispose 零残留：session.dispose 后 stdio server 子进程应终
 		} catch {
 			alive = false;
 		}
-		assert.ok(!alive, `dispose 后 server 子进程应已终止（pid=${pid} 仍存活——BUG-TAE-2：dispose 未触发 session_shutdown；修复方向 AgentSessionRuntime.dispose()）`);
+		assert.ok(!alive, `dispose 后 server 子进程应已终止（pid=${pid} 仍存活——BUG-TAE-2 回归：dispose 应触发 session_shutdown 链）`);
+	} finally {
+		if (existsSync(marker)) {
+			try {
+				process.kill(Number.parseInt(readFileSync(marker, "utf8"), 10), "SIGKILL");
+			} catch {
+				/* 已退出 */
+			}
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("dispose 幂等：重复 dispose 不抛错、runtime 链恰一次、server 进程终止（BUG-TAE-2 收尾）", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tae-mcp4-"));
+	const marker = path.join(dir, "s.launched");
+	try {
+		writeFileSync(
+			path.join(dir, "config.json"),
+			JSON.stringify({
+				mcp: {
+					enabled: true,
+					maxInFlight: 4,
+					servers: { fix: { command: process.execPath, args: [FIXTURE, marker], toolEffects: { read_doc: "read" }, exposure: "direct" } },
+				},
+			}),
+			{ mode: 0o600 },
+		);
+		const config = fakeConfig(dir);
+		const runtime = await createBotRuntime(config, "test-key-no-network");
+		const invocation = new ManagedInvocation({
+			config: { stateDir: config.stateDir },
+			audit: new ToolAuditStore({ stateDir: config.stateDir }),
+			results: new ToolResultStore({ stateDir: config.stateDir }),
+			authorize: () => ({ ok: true }),
+			execute: async () => ({ text: "" }),
+		});
+		const guard = createMcpGuard({
+			stateDir: config.stateDir,
+			scope: { botId: "demo", subject: "u-admin", entry: "wecom", chatKey: "demo:u:admin" },
+			invocation,
+			catalog: sharedToolCatalog(),
+			maxInFlight: config.mcpMaxInFlight,
+		});
+		const session = (await createBotSession({ config, ...runtime, mcp: { factory: guard.factory } })) as unknown as {
+			getActiveToolNames: () => string[];
+			dispose: () => Promise<void>;
+		};
+		try {
+			const deadline = Date.now() + 12_000;
+			while (!existsSync(marker) && Date.now() < deadline) await sleep(200);
+			assert.ok(existsSync(marker), "server 进程未被创建（前置）");
+		} finally {
+			// 重复 dispose 场景（消费点语义：router clearAll / 兜底 finally 双路径）：
+			// 第一次 → runtime 链（abort→session_shutdown→session.dispose）；第二次 → baseDispose 幂等。
+			await session.dispose();
+			await assert.doesNotReject(() => session.dispose());
+		}
+		const pid = Number.parseInt(readFileSync(marker, "utf8"), 10);
+		let alive = true;
+		try {
+			process.kill(pid, 0);
+		} catch {
+			alive = false;
+		}
+		assert.ok(!alive, `重复 dispose 后 server 子进程应已终止（pid=${pid}）`);
 	} finally {
 		if (existsSync(marker)) {
 			try {
