@@ -69,6 +69,8 @@ export interface CommandContext {
 	sandboxStatus?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	tasks?: () => string;
+	/** BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因）；注入后 /status 显示 Backend 行。 */
+	backendStatus?: () => Promise<string>;
 }
 
 export interface BotCommand {
@@ -168,6 +170,13 @@ const statusCommand: BotCommand = {
 		}
 		if (ctx.tasks) {
 			lines.push(`Tasks:       ${ctx.tasks()}`);
+		}
+		if (ctx.backendStatus) {
+			try {
+				lines.push(`Backend:     ${await ctx.backendStatus()}`);
+			} catch {
+				lines.push("Backend:     未知（探测失败）");
+			}
 		}
 		return lines.join("\n");
 	},

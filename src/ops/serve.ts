@@ -39,6 +39,7 @@ import { ICON } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
 import { createCodingContainerPruner, resolveCodingBackend } from "../../tools/coding-backend.ts";
 import { resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
+import { backendStatusLine } from "../../tools/coding-backend.ts";
 const execP = promisify(exec);
 
 let activeConfig: AppConfig | undefined;
@@ -235,6 +236,8 @@ export async function serveMain(): Promise<void> {
 		pendingNotice: (key) => approvalGate?.describePending(key),
 		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
 		sandboxStatus: () => sandboxStatusLine(config),
+		// BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因；probe 只读 docker version）。
+		backendStatus: () => backendStatusLine(config),
 		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
 		create: (key, meta) => {
@@ -328,7 +331,7 @@ export async function serveMain(): Promise<void> {
 			skillDescriptions: Object.fromEntries(config.a2aSkills.map((n) => [n, fileSkillDescription(config, n)])),
 			resolveSkill: createFileSkillResolver(config),
 			executors: {
-				runScript: (skillName, script) => runShellScript(scriptOpts, script),
+				runScript: (_skillName, script) => runShellScript(scriptOpts, script),
 				runPrompt: (skillName, body, instruction) => oneShot(
 					`你是 MiniPiBot 的 skill「${skillName}」执行器（A2A 远端调用，无工具、纯文本应答）。` +
 					`
@@ -443,6 +446,9 @@ ${instruction}`),
 		void tempCleaner.maybeRun();
 		void codingBackend.sweep?.();
 		void containerPruner.maybeRun();
+		// 失败复盘（Postmortem.maybeRun：小时门控 + ≥2 失败会话门控——同 daily 节流模式；
+		// A 基线实例未接线，随 B 批 sweeper 阻塞修复顺路补齐挂点）。
+		void postmortem.maybeRun().catch((err: unknown) => log.warn("[postmortem] run failed:", err));
 		void workflows?.tick();
 		// BRD-008：模型侧 managed 工作流的到期触发与投递恢复（同一 60s sweeper）。
 		void workflowManager.tick().catch((err: unknown) => log.warn("[workflow] tick failed:", err));

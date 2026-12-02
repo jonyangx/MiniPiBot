@@ -237,3 +237,109 @@ export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend" | "
 export function resetCodingBackendCache(): void {
 	cachedBackend = undefined;
 }
+
+/* ---------------- BRD-008 B（FR-8）：执行环境披露与解释 ---------------- */
+
+/** 后端能力披露（静态；每后端一行可读描述——BRD R08 能力语义）。 */
+export interface BackendCapabilities {
+	name: "local" | "docker";
+	/** 文件持久化语义。 */
+	filePersistence: string;
+	/** 命令执行语义。 */
+	commandExecution: string;
+	/** 进程生命周期语义（含已知边界）。 */
+	processLifecycle: string;
+	/** 网络语义。 */
+	network: string;
+	/** 状态语义（环境即状态/回收）。 */
+	stateSemantics: string;
+}
+
+export function backendCapabilities(name: "local" | "docker"): BackendCapabilities {
+	if (name === "docker") {
+		return {
+			name: "docker",
+			filePersistence: "容器卷同路径挂载（stop 保留、rm 丢失；workspace 消失每日 prune）",
+			commandExecution: "docker exec 进工作区持久容器（环境即状态：依赖安装跨委派保留）",
+			processLifecycle: "容器内 exec 进程（宿主侧只杀 docker CLI 客户端——容器内命令可能继续运行，已知边界）",
+			network: "容器默认网桥（share-net）",
+			stateSemantics: "容器按 workspace 持久；闲置超 TTL stop（不 rm）；宿主重启后 inspect 收养且闲置计时重置",
+		};
+	}
+	return {
+		name: "local",
+		filePersistence: "宿主工作区卷（即写即持久）",
+		commandExecution: "bash -c 直跑宿主（cwd=工作区）",
+		processLifecycle: "宿主 detached 进程组；超时/取消 SIGKILL 进程组必杀",
+		network: "宿主网络（bwrap 沙箱激活时按 net 策略）",
+		stateSemantics: "无容器状态；进程退出即回收",
+	};
+}
+
+/** 降级/不可用原因枚举（/status 与 doctor --tools 解释用；诊断只读不构造连接）。 */
+export type BackendDegradation =
+	| { code: "sandbox_gate_only"; detail: string }
+	| { code: "docker_image_missing"; detail: string }
+	| { code: "docker_daemon_unavailable"; detail: string }
+	| { code: "docker_windows_unsupported"; detail: string };
+
+export interface BackendProbe {
+	available: boolean;
+	reason?: string;
+	degradations: BackendDegradation[];
+}
+
+/**
+ * 运行时探测（只读）：docker probe = `docker version --format` ping（≤3s，只读查询——
+ * 与 A「诊断不起连接/进程」一致）；local probe 恒可用（bwrap 缺席 → 附注 gate-only 降级）。
+ * 显式 docker 失败即失败，不回退 local（BR-005，fail-closed 语义已在执行路径钉住）。
+ */
+export async function probeBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">, runner?: DockerCliRunner): Promise<BackendProbe> {
+	const degradations: BackendDegradation[] = [];
+	if (config.codingBackend === "docker") {
+		if (!config.codingDockerImage) {
+			return { available: false, reason: "docker_image_missing：MINIPIBOT_CODING_DOCKER_IMAGE 未配置（docker 后端必配）", degradations: [{ code: "docker_image_missing", detail: "MINIPIBOT_CODING_DOCKER_IMAGE 为空" }] };
+		}
+		if (process.platform === "win32" && !runner) {
+			return { available: false, reason: "docker_windows_unsupported：Windows 开发形态不支持 docker 后端", degradations: [{ code: "docker_windows_unsupported", detail: "process.platform === win32" }] };
+		}
+		try {
+			const probeRunner = runner ?? ((args, runOpts) => runProcess("docker", args, { cwd: "/", timeoutMs: runOpts.timeoutMs, env: { ...process.env } }));
+			const version = await probeRunner(["version", "--format", "{{.Server.Version}}"], { timeoutMs: 3000 });
+			if (version.code !== 0) {
+				return { available: false, reason: `docker_daemon_unavailable：daemon 不可达（exit ${version.code}）`, degradations: [{ code: "docker_daemon_unavailable", detail: "docker version ping 失败" }] };
+			}
+			return { available: true, degradations };
+		} catch (error) {
+			return { available: false, reason: `docker_daemon_unavailable：${(error as Error).message}`, degradations: [{ code: "docker_daemon_unavailable", detail: (error as Error).message.slice(0, 200) }] };
+		}
+	}
+	// local：恒可用；沙箱缺席时附注 gate-only 降级（延迟 import 避免循环依赖）。
+	const sandboxMode = (config as { sandboxMode?: string }).sandboxMode;
+	if (sandboxMode === "off") {
+		// 显式关闭：降级原因可辨（不依赖沙箱探测）。
+		degradations.push({ code: "sandbox_gate_only", detail: "已关闭（MINIPIBOT_SANDBOX=off）：命令仅门禁链把关，无文件系统视图围栏" });
+	} else {
+		try {
+			const { resolveCodingSandbox } = await import("./coding-sandbox.ts");
+			const sandbox = resolveCodingSandbox(config as import("../src/config/config.ts").AppConfig);
+			if (!sandbox.active) {
+				degradations.push({ code: "sandbox_gate_only", detail: `bwrap 缺席（${sandbox.reason}）：命令仅门禁链把关，无文件系统视图围栏` });
+			}
+		} catch { /* 沙箱探测失败不阻塞 local 可用性 */ }
+	}
+	return { available: true, degradations };
+}
+
+/** /status Backend 行（三元组：可用后端/当前生效/降级原因——诊断只读）。 */
+export async function backendStatusLine(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">): Promise<string> {
+	const probe = await probeBackend(config);
+	const effective = config.codingBackend;
+	if (effective === "docker") {
+		return probe.available
+			? `docker（生效；镜像 ${config.codingDockerImage}）；local 可用`
+			: `docker（生效但不可用：${probe.reason}）——显式选择不回退 local（BR-005）；local 可用`;
+	}
+	const notes = probe.degradations.map((entry) => `${entry.code}（${entry.detail}）`).join("；");
+	return `local（生效${notes ? `；${notes}` : ""}）；docker 需显式配置（MINIPIBOT_CODING_BACKEND=docker + 镜像）`;
+}

@@ -22,7 +22,6 @@ function fakeRunner(initialState: "missing" | "running" | "stopped" = "missing",
 		const [sub] = args;
 		if (sub === "inspect") {
 			if (opts.failInspect) throw new Error("Cannot connect to the Docker daemon at unix:///var/run/docker.sock");
-			const name = args[args.length - 1]!;
 			return state === "missing"
 				? { code: 1, stdout: "", stderr: "Error: No such object" }
 				: { code: 0, stdout: state === "running" ? "true\n" : "false\n", stderr: "" };
@@ -180,10 +179,6 @@ test("resolveCodingBackend：local 默认 / docker 工厂 / 缺镜像 fail-close
 	const again = resolveCodingBackend({ codingBackend: "docker", codingDockerImage: "img:1" });
 	assert.equal(docker, again, "同配置复用单例（容器闲置状态进程级）");
 	resetCodingBackendCache();
-	// local 后端回归：编码命令经门禁链直跑宿主（echo 通配白名单外也要审批——这里直接跑后端）
-	const backend = localCodingBackend();
-	// Windows PATH 解析 bash（git-bash）；POSIX /bin/bash
-	// biome-ignore lint: 测试环境差异由平台分支处理
 });
 
 test("local 后端回归：runCodingCommand 门禁链 + local 执行不变（管道命令真实执行）", async (t) => {
@@ -194,4 +189,57 @@ test("local 后端回归：runCodingCommand 门禁链 + local 执行不变（管
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const result = await runCodingCommand("printf 'a\\nb\\nc' | sort | head -1", { cwd: dir, timeoutMs: 10_000 });
 	assert.equal(result.exitCode, 0, "管道命令经 local 后端照常执行");
+});
+
+/* ---------------- BRD-008 B（FR-8）：能力披露与运行时探测 ---------------- */
+
+test("backendCapabilities：local/docker 五维披露（执行/持久化/进程/网络/状态）", async () => {
+	const { backendCapabilities } = await import("../../tools/coding-backend.ts");
+	const local = backendCapabilities("local");
+	assert.match(local.filePersistence, /宿主工作区卷/);
+	assert.match(local.processLifecycle, /SIGKILL 进程组/);
+	const docker = backendCapabilities("docker");
+	assert.match(docker.commandExecution, /docker exec/);
+	assert.match(docker.stateSemantics, /stop（不 rm）/);
+	assert.match(docker.processLifecycle, /已知边界/);
+});
+
+test("probeBackend：local 恒可用（macOS bwrap 缺席 → gate-only 降级附注）；docker 镜像缺失 fail-closed", async () => {
+	const { probeBackend } = await import("../../tools/coding-backend.ts");
+	const local = await probeBackend({ codingBackend: "local", codingDockerImage: "" });
+	assert.equal(local.available, true);
+	// sandboxMode=off（显式关闭）→ gate-only 降级原因可辨（不依赖沙箱探测）。
+	const off = await probeBackend({ codingBackend: "local", codingDockerImage: "", sandboxMode: "off" } as never);
+	assert.equal(off.available, true);
+	assert.ok(off.degradations.some((entry) => entry.code === "sandbox_gate_only"), "sandbox off → gate-only 降级可解释");
+	// 完整 config（macOS 开发机 bwrap 不可用 / Linux 沙箱激活均如实披露）。
+	const { fakeConfig } = await import("../helpers.ts");
+	const fullPath = (await import("node:fs")).mkdtempSync((await import("node:path")).join((await import("node:os")).tmpdir(), "mpb-probe-"));
+	const full = await probeBackend(fakeConfig(fullPath));
+	assert.equal(full.available, true);
+	if (process.platform !== "linux") {
+		assert.ok(full.degradations.some((entry) => entry.code === "sandbox_gate_only"), "bwrap 缺席 → gate-only 降级可解释");
+	}
+	(await import("node:fs")).rmSync(fullPath, { recursive: true, force: true });
+	// docker 显式选择但镜像未配置 → 明确失败 0 回退（BR-005）。
+	const noImage = await probeBackend({ codingBackend: "docker", codingDockerImage: "" });
+	assert.equal(noImage.available, false);
+	assert.match(noImage.reason ?? "", /docker_image_missing/);
+	// docker daemon 不可达（fake runner 报错）→ 明确失败。
+	const daemonDown = await probeBackend({ codingBackend: "docker", codingDockerImage: "img:1" }, async () => {
+		throw new Error("connect ENOENT /var/run/docker.sock");
+	});
+	assert.equal(daemonDown.available, false);
+	assert.match(daemonDown.reason ?? "", /docker_daemon_unavailable/);
+	// daemon 可达（fake runner 0 退出）→ available。
+	const daemonUp = await probeBackend({ codingBackend: "docker", codingDockerImage: "img:1" }, async () => ({ code: 0, stdout: "24.0.7", stderr: "" }));
+	assert.equal(daemonUp.available, true);
+});
+
+test("backendStatusLine：生效 docker 不可用 → 不回退文案（BR-005）；local 带降级附注", async () => {
+	const { backendStatusLine } = await import("../../tools/coding-backend.ts");
+	const dockerDown = await backendStatusLine({ codingBackend: "docker", codingDockerImage: "" });
+	assert.match(dockerDown, /不回退 local（BR-005）/);
+	const localLine = await backendStatusLine({ codingBackend: "local", codingDockerImage: "" });
+	assert.match(localLine, /local（生效/);
 });

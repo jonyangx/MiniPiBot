@@ -8,7 +8,7 @@ import { WorkflowManager } from "../ops/cronjob-manage.ts";
 import { createWorkflowRunner } from "../ops/workflow-runner.ts";
 import { createBotRuntime } from "../agent/session.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
-import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
+import { doctorExitCode, runDoctor, runToolAuditQuery, type DoctorCheck } from "../ops/doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { readAppVersion, systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
 import type { ProgressSink } from "../chat/progress.ts";
@@ -206,6 +206,19 @@ async function runDoctorCommand(config: AppConfig, fix: boolean, tools = false):
 	return doctorExitCode(checks);
 }
 
+/** BRD-008 B（OBSP-2）：doctor --tool-audit <callId>——ToolAuditStore 脱敏查询（读取 0 执行）。 */
+function runToolAuditQueryCommand(config: AppConfig, callId: string): number {
+	const result = runToolAuditQuery(config, callId);
+	console.log(`minipibot doctor --tool-audit ${callId}（state: ${config.stateDir}）`);
+	if (!result.found) {
+		console.log(result.lines[0] ?? "保留范围内无记录。");
+		return 1;
+	}
+	console.log(`审计事件 ${result.events} 条（终态唯一；固定字段投影，无原始参数）${result.corrupt ? "【注意：存储存在损坏诊断】" : ""}:`);
+	for (const line of result.lines) console.log(`  ${line}`);
+	return 0;
+}
+
 async function runChat(config: AppConfig): Promise<number> {
 	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
 	// /status 的 Version 行：repoDir 是 git 检出时读短哈希。
@@ -349,8 +362,19 @@ export async function main(argv: string[]): Promise<number> {
 			return restartService(config, backend());
 		case "status":
 			return backend() === "systemd" ? runSystemctl("status") : daemonStatus(config);
-		case "doctor":
+		case "doctor": {
+			// BRD-008 B（OBSP-2）：--tool-audit <callId> 审计对账（AC-1～3/5/6/7 验收入口）。
+			const auditFlag = argv.slice(1).indexOf("--tool-audit");
+			if (auditFlag >= 0) {
+				const callId = argv.slice(1)[auditFlag + 1];
+				if (!callId || callId.startsWith("--")) {
+					console.log("用法：minipibot doctor --tool-audit <callId>");
+					return 1;
+				}
+				return runToolAuditQueryCommand(config, callId);
+			}
 			return runDoctorCommand(config, argv.slice(1).includes("--fix"), argv.slice(1).includes("--tools"));
+		}
 		default:
 			return 1;
 	}

@@ -111,6 +111,8 @@ export interface RouterOptions {
 	 */
 	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见，不静默）。 */
 	sandboxStatus?: () => string;
+	/** BRD-008 B（FR-8）：执行后端三元组（/status Backend 行）。 */
+	backendStatus?: () => Promise<string>;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	taskStatus?: () => string;
 	pendingNotice?: (key: string) => string | undefined;
@@ -407,6 +409,7 @@ export class ChatRouter {
 				platformStatus: this.opts.platformStatus,
 				appVersion: this.opts.appVersion,
 				sandboxStatus: this.opts.sandboxStatus,
+				backendStatus: this.opts.backendStatus,
 				tasks: this.opts.taskStatus,
 			}, input);
 		}
