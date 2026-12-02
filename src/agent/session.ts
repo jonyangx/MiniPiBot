@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { Api, Context, Model, ModelsApiStreamOptions } from "@earendil-works/pi-ai";
 import type {
 	AgentSession,
+	InlineExtension,
 	ModelRuntime,
 	SessionManager,
 	ToolDefinition,
@@ -18,6 +19,7 @@ import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
 import { ModelWorkBudget, type ModelWorkload } from "./model-work-budget.ts";
 import { TurnToolBreaker } from "./tool-breaker.ts";
+import { createDiscoveryFactory, type DiscoveryHostOptions } from "./tool-discovery.ts";
 
 /**
  * pi SDK 经 loadSdk() 动态加载（<stateDir>/runtime，见 src/sdk.ts）。
@@ -224,9 +226,19 @@ export async function createBotSession(opts: {
 	hint?: string;
 	/** 宿主额外系统提示段（如已采纳 skills 正文，供无 read/bash 的会话复用）；由 assembly 注入。 */
 	extraPrompt?: string;
+	/** BRD-008 §4.1：显式挂载的扩展工厂（宿主受限包装后传入）。 */
+	extensionFactories?: InlineExtension[];
+	/** BRD-008 §4.1：发现工厂宿主侧选项（SDK tool_search 在 loadSdk 后接线）。 */
+	discovery?: DiscoveryHostOptions;
+	/** BRD-008 §4.1：会话构造后收窄活动集合（宿主过滤后的 direct ∪ tool_search）。 */
+	afterCreate?: (session: AgentSession) => void;
 }): Promise<AgentSession> {
 	const { config } = opts;
 	const sdk = await loadSdk(config.stateDir);
+	// BRD-008 §4.1：发现工厂仅在有 deferred 候选时挂载（SDK createToolSearchExtension + 宿主受限 API）。
+	const discoveryHandle = opts.discovery
+		? createDiscoveryFactory({ ...opts.discovery, createToolSearchExtension: () => sdk.createToolSearchExtension() })
+		: undefined;
 	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager, loadSkillsFromDir, formatSkillsForPrompt } = sdk;
 	// BRD-003 R2 方案 A：privileged 主会话不再持有 read/bash（编码收敛为 pi_code_agent 委派），
 	// 而 SDK 仅在有 read/bash 工具时渲染 skill 段——宿主按同款格式自行渲染，保住技能感知
@@ -265,6 +277,8 @@ export async function createBotSession(opts: {
 		],
 		// Explicit skill mount: <stateDir>/skills is the only skill source exposed to the bot.
 		additionalSkillPaths: opts.loadSkills === false ? [] : [path.join(config.stateDir, "skills")],
+		// BRD-008 §4.1：tool_search 发现工厂（宿主受限 API 包装）；不加载 codemode/MCP/自动发现。
+		extensionFactories: discoveryHandle ? [discoveryHandle.factory] : (opts.extensionFactories ?? []),
 		skillsOverride: opts.webAccess ? undefined : (base) => ({
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
@@ -294,6 +308,9 @@ export async function createBotSession(opts: {
 	session.prompt = (...args) => modelWorkContext.run({ ...modelWorkContext.getStore(), workload }, prompt, ...args);
 	// per-session 熔断器登记：runTurn 开始时重置计数（单轮语义）。
 	if (breaker) toolBreakers.set(session, breaker);
+	// BRD-008 §4.1：收窄活动集合（宿主过滤后的 direct ∪ tool_search）。
+	discoveryHandle?.narrowAfterCreate(session);
+	opts.afterCreate?.(session);
 	return session;
 }
 

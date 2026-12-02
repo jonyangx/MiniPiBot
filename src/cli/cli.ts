@@ -4,6 +4,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { buildChatToolset, configuredModelList, createChatResource } from "../chat/assembly.ts";
+import { WorkflowManager } from "../ops/cronjob-manage.ts";
+import { createWorkflowRunner } from "../ops/workflow-runner.ts";
 import { createBotRuntime } from "../agent/session.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
@@ -196,9 +198,10 @@ function safeLoadConfig(): AppConfig | null {
 	}
 }
 
-async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number> {
-	console.log(`minipibot doctor${fix ? " --fix" : ""}（state: ${config.stateDir}）`);
-	const checks = await runDoctor(config, { fix });
+async function runDoctorCommand(config: AppConfig, fix: boolean, tools = false): Promise<number> {
+	console.log(`minipibot doctor${fix ? " --fix" : ""}${tools ? " --tools" : ""}（state: ${config.stateDir}）`);
+	// BRD-008 AC-1：--tools 输出工具目录状态矩阵（ID/名称/组/来源/状态/缺失依赖）。
+	const checks = await runDoctor(config, { fix, ...(tools ? { tools: true } : {}) });
 	printChecks(checks);
 	return doctorExitCode(checks);
 }
@@ -253,7 +256,19 @@ ${text}
 				skillReflection,
 				correctionLearning: corrections,
 				commitments,
+			// BRD-008 §4.7：终端真会话的本地草稿/试跑（local_stdout；无外部推送）。
+			workflowManager: terminalWorkflowManager ? { manage: (scope, input) => terminalWorkflowManager!.manage(scope, input as never) } : undefined,
 		}),
+	});
+	// BRD-008 §4.7：终端本地工作流管理（诊断 + 无投递草稿/试跑；本地 stdout 回执）。
+	const terminalWorkflowManager = new WorkflowManager({
+		stateDir: config.stateDir,
+		timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		botId: "terminal",
+		run: createWorkflowRunner(config, { modelRuntime, model }),
+		notify: async (_owner, text) => { console.log(text); },
+		isAllowed: () => true,
+		isTerminalScope: () => true,
 	});
 	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
 	// 系统 slash 命令（/update、/restart）：终端操作员 = 本机管理员（运维形态，始终可执行）。
@@ -335,7 +350,7 @@ export async function main(argv: string[]): Promise<number> {
 		case "status":
 			return backend() === "systemd" ? runSystemctl("status") : daemonStatus(config);
 		case "doctor":
-			return runDoctorCommand(config, argv.slice(1).includes("--fix"));
+			return runDoctorCommand(config, argv.slice(1).includes("--fix"), argv.slice(1).includes("--tools"));
 		default:
 			return 1;
 	}

@@ -19,6 +19,8 @@ import { type CodingBashGate } from "../../tools/pi-coding.ts";
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
+import { buildManagedTools, registerCatalogEntries, toolAssemblyFor } from "./tool-assembly.ts";
+import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
 import { runExternalCoding } from "../../tools/external-coding.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
@@ -40,6 +42,30 @@ export interface ChatToolset {
 }
 
 export function buildChatToolset(config: AppConfig): ChatToolset {
+	// BRD-008 §4.1：宿主受管工具的目录元数据注册一次（进程级目录；投影按入口/主体实时过滤）。
+	try {
+		registerCatalogEntries(toolAssemblyFor(config).catalog, [
+			{ id: "minipibot/run_whitelisted_command", name: "run_whitelisted_command", group: TOOL_GROUPS[0], exposure: "direct", summary: "白名单命令/只读诊断（既有 bash 工具）" },
+			{ id: "minipibot/fetch_url", name: "fetch_url", group: "web", exposure: "direct", summary: "公开网页读取" },
+			{ id: "minipibot/a2a_call", name: "a2a_call", group: "agents", exposure: "direct", summary: "A2A 远端 agent 调用（配置后）" },
+			{ id: "minipibot/read_document", name: "read_document", group: "documents", exposure: "direct", summary: "工作区文档/归档读取" },
+			{ id: "minipibot/pack_archive", name: "pack_archive", group: "documents", exposure: "direct", summary: "工作区归档打包" },
+			{ id: "minipibot/pi_code_agent", name: "pi_code_agent", group: "coding", exposure: "direct", summary: "编码任务委派" },
+			{ id: "minipibot/run_shell_script", name: "run_shell_script", group: "operations", exposure: "direct", summary: "脚本审批执行" },
+			{ id: "minipibot/run_adopted_skill", name: "run_adopted_skill", group: "operations", exposure: "direct", summary: "已采纳 skill 固定脚本" },
+			{ id: "minipibot/request_workspace_mount", name: "request_workspace_mount", group: "coding", exposure: "direct", summary: "沙箱外部目录授权" },
+			{ id: "minipibot/skills_list", name: "skills_list", group: "skills", exposure: "direct", summary: "本地技能来源/版本列举" },
+			{ id: "minipibot/skill_manage", name: "skill_manage", group: "skills", exposure: "direct", summary: "技能安装/更新/归档/回退（需审批）" },
+			{ id: "minipibot/clarify", name: "clarify", group: "interaction", exposure: "direct", summary: "带标识澄清问题" },
+			{ id: "minipibot/todo_list", name: "todo_list", group: "interaction", exposure: "direct", summary: "跨轮任务 Todo" },
+			{ id: "minipibot/cronjob_manage", name: "cronjob_manage", group: "schedule", exposure: "direct", summary: "定时工作流模型侧管理" },
+			{ id: "minipibot/tool_result_read", name: "tool_result_read", group: "results", exposure: "direct", summary: "受管结果分页回读" },
+			{ id: "minipibot/session_search", name: "session_search", group: "history", exposure: "deferred", summary: "本会话历史检索（缺省 deferred）" },
+			{ id: "minipibot/skill_view", name: "skill_view", group: "skills", exposure: "deferred", summary: "技能正文/配套文件预览（缺省 deferred）" },
+		]);
+	} catch {
+		/* 目录注册失败仅影响诊断投影；工具本身照常装配 */
+	}
 	const fetchOptions = {
 		fallbackResolveHost: createFallbackDnsResolver(config.fetchDnsServers ?? []),
 		timeoutMs: Math.min(config.turnTimeoutMs, 30_000),
@@ -170,7 +196,7 @@ export function createCodingBashGate(
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> } },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -254,6 +280,47 @@ export async function createChatResource(
 				{ signal, createSession: opts.codingSessionFactory },
 			)));
 		}
+		// BRD-008 A：受管工具集（privileged 会话；tool_result_read/session_search/skills_list/
+		// skill_view/skill_manage/clarify/todo_list[/cronjob_manage]）+ 发现工厂（deferred 候选）。
+		const botId = opts.key.includes(":") ? opts.key.slice(0, opts.key.indexOf(":")) : "minipibot";
+		const managed = privileged
+			? buildManagedTools({
+				config,
+				scope: {
+					entry: opts.trust === "operator" ? "terminal" : "wecom",
+					subject: opts.meta.fromUserid,
+					botId,
+					trust: opts.trust,
+				},
+				chatKey: opts.key,
+				fromUserid: opts.meta.fromUserid,
+				hasApprovalChannel: Boolean(approvalGate) && config.approvalMode === "admin",
+				requestManagedApproval: approvalGate && config.approvalMode === "admin"
+					? (req) => approvalGate.request(gateMeta, req.display, {
+						kind: "managed",
+						why: req.why,
+						approvalId: req.binding.approvalId,
+						executeManaged: async (scope) => {
+							const receipt = await req.approve(scope);
+							return receipt.status === "succeeded"
+								? receipt.summary
+								: `${receipt.status}${receipt.reasonCode ? `（${receipt.reasonCode}）` : ""}：${receipt.summary}`;
+						},
+					})
+					: undefined,
+				cronjob: opts.workflowManager ? { manage: opts.workflowManager.manage } : undefined,
+				isTerminal: opts.trust === "operator",
+			})
+			: null;
+		if (managed) {
+			// direct 工具直接注入；deferred 工具注册为 exposure:"deferred"（默认不声明，搜索后同会话可用）。
+			tools.push(...managed.direct, ...managed.deferred);
+		}
+		// 发现工厂的活动集合收窄基线：全部声明工具（既有 direct + 受管 direct）——
+		// setActiveToolsByName 是整集替换，活动名单必须覆盖会话实际持有的全部声明工具。
+		const discoveryOptions = managed?.discovery
+			? { ...managed.discovery, activeNames: () => tools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name) }
+			: undefined;
 		const activeSkills = !opts.meta.isGroup ? await opts.evolution?.prompt(opts.key) : undefined;
 		const session = await createBotSession({
 			config,
@@ -273,6 +340,7 @@ export async function createChatResource(
 			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
 			memory,
+			discovery: discoveryOptions,
 		});
 		try {
 			// 生命周期退订：memory 抽取和完整对话结束时触发的 skill 反思。

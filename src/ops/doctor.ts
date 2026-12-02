@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseLegacyYamlObject } from "../config/config-files.ts";
 import { readRecoveryStatus } from "./recovery.ts";
+import { sharedToolCatalog } from "../agent/tool-catalog.ts";
 import { createBotRuntime } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
@@ -151,7 +152,7 @@ function permissionChecks(config: AppConfig): DoctorCheck {
 
 export async function runDoctor(
 	config: AppConfig,
-	opts: { fix?: boolean; ctx?: Partial<DoctorContext> } = {},
+	opts: { fix?: boolean; ctx?: Partial<DoctorContext>; /** BRD-008 AC-1：--tools 输出工具目录状态矩阵。 */ tools?: boolean } = {},
 ): Promise<DoctorCheck[]> {
 	const ctx: DoctorContext = {
 		env: process.env,
@@ -175,6 +176,25 @@ export async function runDoctor(
 		...opts.ctx,
 	};
 	const checks: DoctorCheck[] = [];
+
+	// ---- 工具目录（BRD-008 AC-1：--tools 输出 ID/名称/组/来源/状态/缺失依赖；诊断不构造模型、
+	// 不连外部账户、不起子进程；故障与冲突只有相应项目失效）----
+	if (opts.tools) {
+		const catalog = sharedToolCatalog();
+		const rows = catalog.diagnostics({ entry: "doctor", subject: "operator", botId: "local" });
+		const unavailable = rows.filter((row) => row.status !== "available" && row.status !== "factory_only");
+		const lines = rows.map((row) =>
+			`- ${row.id} · ${row.group} · ${row.source} · ${row.status}${row.reason ? `（${row.reason}）` : ""}${row.missingDependency ? ` · 缺依赖：${row.missingDependency}` : ""}`);
+		checks.push({
+			id: "tools-catalog",
+			label: "工具目录",
+			status: unavailable.length ? "warn" : "ok",
+			detail: lines.length
+				? `${rows.length} 项（${unavailable.length} 项不可用）：\n${lines.join("\n")}`
+				: "目录为空（未注册任何受管工具）。",
+			suggestion: unavailable.length ? "按状态逐项处理（disabled=组配置、restricted=入口授权、missing_dependency=补依赖、conflict=来源冲突）。" : undefined,
+		});
+	}
 
 	// ---- Node 版本 ----
 	if (cmpVersion(ctx.nodeVersion, 22, 19) < 0) {
