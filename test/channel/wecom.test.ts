@@ -166,7 +166,33 @@ test("企微定时工作的试跑和正式推送共用只读 Pi SDK 任务", asy
 		const payload = JSON.parse(Buffer.concat(pieces).toString());
 		payloads.push(payload);
 		const news = JSON.stringify(payload.messages).includes("BBC新闻");
-		const text = news ? "三段中英对照精读：词汇、短语和句子联想" : "深圳晴，气温 26°C";
+		const text = news ? [
+			"三段中英对照精读（词汇、短语、句子联想）",
+			"## 新闻 1",
+			"English: LOCAL_NEWS is the top story in the city today.",
+			"中文：本地新闻是今天市里的头条。",
+			"词汇：local（形容词，当地的）",
+			"短语：top story（头条新闻）",
+			"句子联想：The local news covers the city every morning.",
+			"## 新闻 2",
+			"English: The forecast team publishes a new bulletin each day.",
+			"中文：预报团队每天发布新的简报。",
+			"词汇：bulletin（名词，简报）",
+			"短语：publish a bulletin（发布简报）",
+			"句子联想：A short bulletin keeps readers informed.",
+			"## 新闻 3",
+			"English: Readers can study one phrase from each story.",
+			"中文：读者可以从每条新闻中学习一个短语。",
+			"词汇：phrase（名词，短语）",
+			"短语：study from stories（从新闻中学习）",
+			"句子联想：Studying one phrase a day builds vocabulary.",
+		].join("\n") : [
+			"深圳晴，气温 26°C",
+			"城市：深圳",
+			"日期：2026-06-10",
+			"气温：26 °C",
+			"来源：https://api.open-meteo.com/v1/forecast?latitude=22.5&longitude=114.1",
+		].join("\n");
 		response.writeHead(200, { "content-type": "text/event-stream" });
 		for (const event of [
 			{ type: "message_start", message: { id: "msg_test", type: "message", role: "assistant", model: "claude-haiku-4-5", content: [], usage: { input_tokens: 123, output_tokens: 0 } } },

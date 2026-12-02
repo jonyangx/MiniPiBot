@@ -161,7 +161,8 @@ export function listWorkOrders(config: AppConfig, chatKey: string): WorkOrderRec
 		.filter((name) => name.startsWith(prefix) && name.endsWith(".json"))
 		.map((name) => readOrderFile(path.join(tasksDir(config), name)))
 		.filter((order): order is WorkOrderRecord => order !== undefined)
-		.sort((a, b) => b.createdAt - a.createdAt);
+		// createdAt 同毫秒时 readdir 顺序不确定：按 id 序号降序 tie-break，最新单恒在首位。
+		.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 }
 
 /* ---------------- 工作单管理器 ---------------- */
@@ -496,7 +497,7 @@ export class TaskWorkOrders {
 			.concat([...this.records.values()].filter((order) => order.chatKey === chatKey))
 			// 去重（内存记录与盘上同 id 取内存态）。
 			.filter((order, index, all) => all.findIndex((other) => other.id === order.id) === index)
-			.sort((a, b) => b.createdAt - a.createdAt);
+			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 		const resumable = candidates.filter((order) => ["running", "paused", "failed"].includes(order.status));
 		const order = seqArg
 			? candidates.find((item) => item.id.endsWith(`-${String(Number(seqArg)).padStart(3, "0")}`))

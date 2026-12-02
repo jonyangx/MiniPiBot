@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { writeJsonAtomic } from "../../src/config/config-files.ts";
+import { sanitizeId } from "../../src/config/config.ts";
 import { fakeConfig } from "../helpers.ts";
 import { ApprovalGate } from "../../src/chat/approval.ts";
 import { ChatRouter } from "../../src/chat/router.ts";
@@ -169,7 +171,7 @@ test("R1：/approve 批准整单 → 目标目录进入授权表 + 编排执行�
 test("R3：/stop 中止在途阶段——abort 信号贯通、无后续阶段、推送中止汇报", async (t) => {
 	let release: (() => void) | undefined;
 	let phase1Started = false;
-	const runPhase: PhaseRunner = async (order, index, signal) => {
+	const runPhase: PhaseRunner = async (_order, index, signal) => {
 		if (index === 0) return { text: "阶段1产物" };
 		phase1Started = true;
 		await new Promise<void>((resolve) => {
@@ -284,7 +286,7 @@ test("R4：resume 断点续跑（已完成阶段不重跑）；/task list/status
 	// 第一实例：跑到第二阶段失败
 	const phaseRunnerLog: string[] = [];
 	const h = harness(t, {
-		runPhase: async (order, index) => {
+		runPhase: async (_order, index) => {
 			phaseRunnerLog.push(`inst1:${index}`);
 			return index === 1 ? { text: "失败", failed: true, reason: "断点前失败" } : { text: `阶段${index + 1}产物` };
 		},
@@ -297,7 +299,7 @@ test("R4：resume 断点续跑（已完成阶段不重跑）；/task list/status
 	// 第二实例（重启语义：内存态丢失，仅盘上记录）——/task list 可见；共享 stateDir。
 	const h2 = harness(t, {
 		sharedState: h.state,
-		runPhase: async (order, index) => {
+		runPhase: async (_order, index) => {
 			phaseRunnerLog.push(`inst2:${index}`);
 			return { text: `阶段${index + 1}产物` };
 		},
@@ -349,6 +351,19 @@ test("phaseReport 文案：完成+产物+下一步（最后阶段交代收尾）
 	assert.match(phaseReport(order, 0), /下一步：阶段 2「乙」/);
 });
 
+test("listWorkOrders：createdAt 同毫秒时按 id 序号降序，最新单稳定在首位", async (t: TestContext) => {
+	const h = harness(t);
+	// 直接落盘三份同 createdAt 记录验证排序（不经审批门以避开单会话活动单限制）。
+	const now = 1_700_000_000_000;
+	for (const seq of [1, 2, 3]) {
+		const order = { id: `${sanitizeId(KEY)}-${String(seq).padStart(3, "0")}`, chatKey: KEY, owner: "admin1", skill: "fake-review",
+			phases: [{ instruction: "x" }], status: "cancelled", currentPhase: 0, summaries: [""], budgetMs: 1, spentMs: 0,
+			createdAt: now, updatedAt: now } as WorkOrderRecord;
+		writeJsonAtomic(path.join(h.config.stateDir, "tasks", `${order.id}.json`), order);
+	}
+	assert.equal(listWorkOrders(h.config, KEY)[0]!.id, `${sanitizeId(KEY)}-003`);
+});
+
 test("持久化限额：每 chatKey 保留最近 10 份", async (t) => {
 	const h = harness(t, {
 		runPhase: async () => { throw new Error("boom"); },
@@ -367,7 +382,7 @@ test("持久化限额：每 chatKey 保留最近 10 份", async (t) => {
 
 test("close：中止在途编排并等待收尾（终态落盘）", async (t) => {
 	const h = harness(t, {
-		runPhase: (order, index, signal) => new Promise((resolve) => {
+		runPhase: (_order, _index, signal) => new Promise((resolve) => {
 			signal.addEventListener("abort", () => resolve({ text: "已停止", failed: true, reason: "abort" }), { once: true });
 		}),
 	});

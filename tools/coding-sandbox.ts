@@ -157,9 +157,12 @@ const SESSION_TTL_MS = 30 * 60_000;
 
 /** 确定性沙箱别名：/ext/<basename-去连字>-<hash6>（同 host 恒定，异 host 不撞）。 */
 export function sandboxAlias(host: string): string {
-	const base = path.basename(host).replace(/[^a-zA-Z0-9._-]/g, "").replace(/^-+/, "") || "dir";
+	// 同一路径的不同写法（macOS /var → /private/var、./ 等）必须得到同一别名：
+	// 授权表存 realpath，工具/测试常拿原始路径，不一致会导致挂载表 miss。
+	const canonical = realpathSyncSafe(host);
+	const base = path.basename(canonical).replace(/[^a-zA-Z0-9._-]/g, "").replace(/^-+/, "") || "dir";
 	let hash = 0;
-	for (const ch of host) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+	for (const ch of canonical) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
 	return `${CONTAINER_PREFIX}/${base.slice(0, 32).toLowerCase()}-${hash.toString(36).slice(0, 6)}`;
 }
 
