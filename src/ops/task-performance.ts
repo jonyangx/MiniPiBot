@@ -31,7 +31,7 @@ export interface TaskRun {
 	/** Set only when the user has explicitly confirmed the excerpt. */
 	sampleConfirmed?: boolean;
 	missingChecks?: readonly string[];
-	phase?: "trial" | "scheduled" | "manual";
+	phase?: "trial" | "scheduled" | "retry" | "manual";
 	relatedRunId?: string;
 }
 
@@ -148,7 +148,7 @@ function isRun(value: unknown): value is Run {
 		|| (value.sampleConfirmed !== undefined && typeof value.sampleConfirmed !== "boolean")
 		|| (value.relatedRunId !== undefined && !validRunId(value.relatedRunId))) return false;
 	const { sample, feedback, missingChecks, phase } = value;
-	return (phase === undefined || phase === "trial" || phase === "scheduled" || phase === "manual")
+	return (phase === undefined || phase === "trial" || phase === "scheduled" || phase === "retry" || phase === "manual")
 		&& (missingChecks === undefined || (Array.isArray(missingChecks) && missingChecks.length <= 8
 			&& missingChecks.every((text) => boundedText(text, MAX_SAMPLE))))
 		&& (sample === undefined || (object(sample)

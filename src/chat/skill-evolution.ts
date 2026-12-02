@@ -232,7 +232,7 @@ export class SkillEvolution {
 		}
 	}
 
-	async record(chatKey: string, subject: TaskSubject, startedAt: number, usage: { retries: number; cost?: number }, failure?: ReturnType<typeof failureOf>, sample?: { input?: string; output?: string }, meta: { phase?: "trial" | "scheduled" | "manual"; relatedRunId?: string; missingChecks?: readonly string[] } = {}): Promise<string | undefined> {
+	async record(chatKey: string, subject: TaskSubject, startedAt: number, usage: { retries: number; cost?: number }, failure?: ReturnType<typeof failureOf>, sample?: { input?: string; output?: string }, meta: { phase?: "trial" | "scheduled" | "retry" | "manual"; relatedRunId?: string; missingChecks?: readonly string[] } = {}): Promise<string | undefined> {
 		try {
 			const id = await this.performance.record({ subject, chatKey, success: !failure, failure, elapsedMs: Math.round(performance.now() - startedAt), ...usage, sample, ...meta });
 			if (subject.kind === "skill" && meta.phase !== "trial") await this.versions.recordUse(chatKey, subject.name, subject.version).catch(() => {});

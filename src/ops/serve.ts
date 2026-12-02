@@ -32,6 +32,7 @@ import { ensureSoul } from "../chat/soul.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler } from "./workflow-scheduler.ts";
+import { WorkflowManager } from "./cronjob-manage.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
@@ -247,9 +248,40 @@ export async function serveMain(): Promise<void> {
 				toolset,
 				approvalGate,
 				skillReflection,
+				// BRD-008 §4.7：模型侧定时工作流管理器（仅企微管理员单聊注入 cronjob_manage）。
+				workflowManager: workflowManager ? { manage: (scope, input) => workflowManager.manage(scope, input as never) } : undefined,
 			});
 		},
 	});
+	// BRD-008 §4.7/4.8：模型侧定时工作流管理（managedJobs + 运行/投递持久化）。
+	// 启动恢复：遗留 claimed/running → unknown；遗留 sending → unconfirmed（不新增传输）。
+	const workflowManager = new WorkflowManager({
+		stateDir: config.stateDir,
+		timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		botId,
+		run: createWorkflowRunner(config, runtime),
+		notify: async (owner, text) => {
+			if (client) await client.pushMarkdown(owner, text);
+			else log.info("[workflow]", text);
+		},
+		isAllowed: (scope) => trustFor({ isGroup: false, fromUserid: scope.owner }, config) === "admin",
+		deliveryGuard: (run) => {
+			// 投递前资格复查：原所有者管理员资格 + 任务仍启用 + 原授权目标（original_dm）。
+			if (trustFor({ isGroup: false, fromUserid: run.owner }, config) !== "admin") return { ok: false, reasonCode: "owner_not_admin" };
+			const managed = workflowManager.runStore.load().managedJobs?.find((job) => (job as { id?: unknown }).id === run.jobId) as { status?: string } | undefined;
+			if (run.phase === "scheduled" && managed?.status !== "active") return { ok: false, reasonCode: "workflow_inactive" };
+			return { ok: true, targetRef: run.delivery.targetRef ?? `dm:${run.owner}`, authorizationRef: "original_dm" };
+		},
+		deliver: async (run, sendKey) => {
+			if (!client) return { ack: "unconfirmed", reasonCode: "no_channel" };
+			const target = run.delivery.targetRef ?? `dm:${run.owner}`;
+			await client.pushMarkdown(target, run.summary ? `${ICON.job} 定时任务 ${run.jobId}\n\n${run.summary}` : `${ICON.job} 定时任务 ${run.jobId} 执行完成`);
+			void sendKey;
+			return { ack: "delivered", ackRef: `wecom:${target}` };
+		},
+	});
+	void workflowManager.runStore.recoverOnStart();
+
 	const jobsInFlight = new Set<Promise<void>>();
 	const scheduler = new Scheduler((job) => {
 		const work = (async () => {
@@ -406,6 +438,9 @@ ${instruction}`),
 		void codingBackend.sweep?.();
 		void containerPruner.maybeRun();
 		void workflows?.tick();
+		// BRD-008：模型侧 managed 工作流的到期触发与投递恢复（同一 60s sweeper）。
+		void workflowManager.tick().catch((err: unknown) => log.warn("[workflow] tick failed:", err));
+		void workflowManager.deliverPendingAll().catch((err: unknown) => log.warn("[workflow] delivery sweep failed:", err));
 	}, 60_000);
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
@@ -424,6 +459,7 @@ ${instruction}`),
 			approvalGate?.close(),
 			workOrders?.close(),
 			workflows?.close(),
+			workflowManager.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
 		]).then(() => {

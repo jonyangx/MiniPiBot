@@ -19,7 +19,8 @@ type Draft = WorkflowInput & { id: string; request: Request; tested: boolean; ex
 export interface WorkflowContext extends WorkflowInput {
 	id: string;
 	chatKey: string;
-	phase: "trial" | "scheduled";
+	/** BRD-008 §4.7：retry 为手动重试运行（同一 createWorkflowRunner）。 */
+	phase: "trial" | "scheduled" | "retry";
 	trialRunId?: string;
 	setRunId?: (id: string) => void;
 }
