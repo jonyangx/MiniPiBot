@@ -97,12 +97,23 @@ export interface InvokeDeps {
 		approve: (scope: "once" | "session" | "always") => Promise<InvocationReceipt>;
 		deny: () => void;
 	}) => Promise<string | null> | string | null;
-	/** 实际后端执行（守卫全部通过后才调用一次）。 */
+	/** 实际后端执行（守卫全部通过后才调用一次；invoke 的 per-call execute 覆盖此缺省）。 */
 	execute: (plan: ActionPlan, scope: InvocationScope, signal?: AbortSignal) => Promise<{ text: string; error?: string }>;
 	/** 结果溢出阈值（字符，UTF-16 计数；默认 100000）。 */
 	resultMaxChars?: number;
 	/** 结果页 TTL（缺省产物存储默认）。 */
 	now?: () => number;
+}
+
+/** invoke 选项（OBSP-4：per-call execute 覆盖——同一实例服务多工具时按调用注入真实执行段）。 */
+export interface InvokeOptions {
+	input?: unknown;
+	signal?: AbortSignal;
+	why?: string;
+	needsApproval?: boolean;
+	allowedScopes?: Array<"once" | "session" | "always">;
+	/** 本次调用的真实执行段（缺省 deps.execute）；需审路径批准后同样采用。 */
+	execute?: InvokeDeps["execute"];
 }
 
 /** 检查点文件（ActiveAudit，§5.1）。 */
@@ -221,8 +232,29 @@ export class ManagedInvocation {
 	/**
 	 * 受管调用主入口。input 是模型提交的原始参数（unknown）；宿主在 prepare 后传入
 	 * ActionPlan——本函数不再信任模型侧字段。
+	 *
+	 * 由分段原语组装（begin → approval? → dispatch → execute → settle），与 MCP 守卫
+	 * 直接使用原语的路径共享同一审计/检查点语义（02 §4.5 分段复用形态）。
 	 */
-	async invoke(plan: ActionPlan, scope: InvocationScope, opts?: { input?: unknown; signal?: AbortSignal; why?: string; needsApproval?: boolean; allowedScopes?: Array<"once" | "session" | "always"> }): Promise<InvocationReceipt> {
+	async invoke(plan: ActionPlan, scope: InvocationScope, opts?: InvokeOptions): Promise<InvocationReceipt> {
+		const begun = await this.beginInvocation(plan, scope);
+		if (!begun.ok) return begun.receipt;
+		const callId = begun.callId;
+		const needsApproval = opts?.needsApproval ?? plan.effect !== "read";
+		if (needsApproval && this.deps.requestApproval) {
+			return this.invokeWithApproval(plan, scope, callId, opts);
+		}
+		return this.invokeDirect(plan, scope, callId, opts?.signal, undefined, opts?.execute);
+	}
+
+	// ---- 分段原语（02 §4.5：供 MCP 守卫在「宿主不直接驱动执行」场景复用同一管道；
+	// invoke 自身亦由这些原语组装，两条路径的审计/检查点语义单源）----
+
+	/**
+	 * 段 1 begin：callId + 检查点（pre_dispatch）+ requested 审计 + 授权复查。
+	 * 失败时返回终态回执（rejected/audit_unavailable），调用方不得继续执行。
+	 */
+	async beginInvocation(plan: ActionPlan, scope: InvocationScope): Promise<{ ok: true; callId: string } | { ok: false; receipt: InvocationReceipt }> {
 		const callId = randomUUID();
 		this.callCreatedAt.set(callId, this.now());
 		if (this.callCreatedAt.size > 512) {
@@ -232,7 +264,7 @@ export class ManagedInvocation {
 		}
 		// 需审调用在申请前先落检查点（0600，容量守卫前置）。
 		if (!this.checkpointCapacityOk()) {
-			return this.auditUnavailable(callId, plan, null, "审计检查点容量已满，暂不能处理需确认的操作。");
+			return { ok: false, receipt: this.auditUnavailable(callId, plan, null, "审计检查点容量已满，暂不能处理需确认的操作。") };
 		}
 		const checkpoint: ActiveAuditCheckpoint = {
 			schemaVersion: 1,
@@ -254,33 +286,152 @@ export class ManagedInvocation {
 		};
 		const checkpointWrite = this.writeCheckpoint(checkpoint);
 		if (checkpointWrite.kind !== "committed") {
-			return this.auditUnavailable(callId, plan, null, "审计检查点写入失败，已取消本次操作（未执行任何副作用）。");
+			return { ok: false, receipt: this.auditUnavailable(callId, plan, null, "审计检查点写入失败，已取消本次操作（未执行任何副作用）。") };
 		}
 		// 申请审计（强制边界 1）。
 		const requested = this.auditWrite(this.auditBase(callId, null, "requested", plan, scope, { decision: "pending" }));
 		if (requested.kind !== "committed") {
 			this.removeCheckpointQuiet(callId);
-			return this.auditUnavailable(callId, plan, null, `审计申请持久化失败（${requested.kind}/${"stage" in requested ? requested.stage : "?"}），操作未执行。`);
+			return { ok: false, receipt: this.auditUnavailable(callId, plan, null, `审计申请持久化失败（${requested.kind}/${"stage" in requested ? requested.stage : "?"}），操作未执行。`) };
 		}
 		// 实时授权复查（只信当前宿主事实）。
 		const grant = this.deps.authorize(plan, scope);
 		if (!grant.ok) {
-			return this.settle(plan, scope, callId, null, {
+			return { ok: false, receipt: await this.settle(plan, scope, callId, null, {
 				status: "rejected",
 				reasonCode: grant.reasonCode ?? "policy_denied",
 				summary: "当前授权不允许该操作（宿主判定拒绝，未执行）。",
 				decision: "policy_denied",
-			});
+			}) };
 		}
-		const needsApproval = opts?.needsApproval ?? plan.effect !== "read";
-		if (needsApproval && this.deps.requestApproval) {
-			return this.invokeWithApproval(plan, scope, callId, opts);
+		return { ok: true, callId };
+	}
+
+	/**
+	 * 段 2 approval：approvalId + HMAC 绑定 + approval_requested 审计（强制边界 1.5）。
+	 * 失败返回 null（调用方按 audit_unavailable 处置；重启恢复接手残留检查点）。
+	 */
+	recordApprovalRequested(callId: string, plan: ActionPlan, scope: InvocationScope, opts?: { allowedScopes?: Array<"once" | "session" | "always"> }): ApprovalBinding | null {
+		const approvalId = randomUUID();
+		// 绑定：HMAC 摘要覆盖规范化参数/目标/主体/后端/版本（宿主私钥域）。
+		const binding: ApprovalBinding = {
+			approvalId,
+			callId,
+			ownerScope: this.scopeRef(scope),
+			slotRevision: 1,
+			actionDigest: digestOf(this.deps.config.stateDir, [plan.toolId, plan.verb, JSON.stringify(plan.effectiveArgs), plan.target ?? "", plan.backend, plan.version ?? "", scope.botId, scope.subject, scope.entry]),
+			expiresAt: this.now() + 300_000,
+			allowedScopes: opts?.allowedScopes ?? ["once"],
+		};
+		// 强制边界 1.5：approval_requested 持久确认后才能出卡。
+		const requested = this.auditWrite(this.auditBase(callId, approvalId, "approval_requested", plan, scope, { decision: "pending_approval" }));
+		if (requested.kind !== "committed") {
+			this.removeCheckpointQuiet(callId);
+			return null;
 		}
-		return this.invokeDirect(plan, scope, callId, opts?.signal);
+		return binding;
+	}
+
+	/** 审批决定审计（强制边界 2；approve/deny 共用）。返回 false = 持久化失败（决定未生效）。 */
+	recordApprovalDecided(callId: string, plan: ActionPlan, scope: InvocationScope, approvalId: string, decision: "approved" | "denied"): boolean {
+		const decided = this.auditWrite(this.auditBase(callId, approvalId, "approval_decided", plan, scope, { decision, approvalId }));
+		return decided.kind === "committed";
+	}
+
+	/**
+	 * 段 3 dispatch：started 审计（强制边界 3）+ dispatch_intent 检查点 + 最终授权复查。
+	 * ok 后调用方才可提交实际执行（SDK 工具直跑或 invoke 内部 execute）。
+	 */
+	async markDispatched(callId: string, plan: ActionPlan, scope: InvocationScope, approved?: { approvalId: string; approvedScope: string }): Promise<{ ok: true; startedAt: number } | { ok: false; receipt: InvocationReceipt }> {
+		const approvalId = approved?.approvalId ?? null;
+		// 强制边界 3：started 持久确认后才可提交派发意图。
+		const started = this.auditWrite(this.auditBase(callId, approvalId, "started", plan, scope, { decision: approved ? "approved" : "not_applicable" }));
+		if (started.kind !== "committed") {
+			this.removeCheckpointQuiet(callId);
+			return { ok: false, receipt: this.auditUnavailable(callId, plan, approvalId, "执行前审计持久化失败，操作未执行（含作用域写入）。") };
+		}
+		// pre_dispatch → dispatch_intent 原子变更（§5.1：即使 started 被轮转淘汰，检查点仍可证明风险窗口）。
+		const startedAt = this.now();
+		const checkpoint = this.readCheckpoint(callId);
+		if (!checkpoint) {
+			// 重复确认同一已结算调用：回原终态（重复确认增量 0，不重执行）。
+			const prior = this.statusOf(callId);
+			if (prior.found && prior.status) {
+				return { ok: false, receipt: {
+					callId,
+					...(approvalId ? { approvalId } : {}),
+					status: prior.status as InvocationStatus,
+					...(prior.reasonCode ? { reasonCode: prior.reasonCode } : {}),
+					summary: "该调用已结算（重复确认不重复执行）。",
+					backend: plan.backend,
+					executionStarted: prior.status !== "rejected",
+					auditStatus: prior.auditStatus,
+					outputState: "none",
+				} };
+			}
+			return { ok: false, receipt: this.auditUnavailable(callId, plan, approvalId, "执行前检查点缺失，操作未执行。") };
+		}
+		const intentWrite = this.writeCheckpoint({
+			...checkpoint,
+			approvalId,
+			phase: "dispatch_intent",
+			projection: { ...checkpoint.projection, startedAt },
+		});
+		if (intentWrite.kind !== "committed") {
+			this.removeCheckpointQuiet(callId);
+			return { ok: false, receipt: this.auditUnavailable(callId, plan, approvalId, "派发意图持久化失败，操作未执行。") };
+		}
+		// 最终复查：副作用前的当前授权/账号/目标/代际（变化即拒绝并给重提回执）。
+		const recheck = this.deps.authorize(plan, scope);
+		if (!recheck.ok) {
+			return { ok: false, receipt: await this.settleInvocation(callId, plan, scope, {
+				status: "rejected",
+				reasonCode: recheck.reasonCode ?? "scope_revoked",
+				summary: "执行前复查发现授权或目标已变化，操作已取消；请重新发起。",
+				decision: approved ? "approved" : "not_applicable",
+			}, approved) };
+		}
+		return { ok: true, startedAt };
+	}
+
+	/**
+	 * 段 4 settle：结果存储（脱敏+溢出产物）+ 终态 CAS + settled 审计。
+	 * outcome.text 提供且非拒绝时走产物存储；summary 为空串时用产物摘要，否则拼接。
+	 */
+	async settleInvocation(callId: string, plan: ActionPlan, scope: InvocationScope, outcome: {
+		status: InvocationStatus;
+		reasonCode?: string;
+		summary: string;
+		decision: string;
+		durationMs?: number;
+		text?: string;
+	}, approved?: { approvalId: string; approvedScope: string }): Promise<InvocationReceipt> {
+		const approvalId = approved?.approvalId ?? null;
+		let outputState: OutputState = "inline";
+		let artifactId: string | undefined;
+		let expiresAt: number | undefined;
+		let summaryText = outcome.summary;
+		if (outcome.text !== undefined && outcome.status !== "rejected") {
+			const stored = this.storeOutput(callId, scope, outcome.text);
+			outputState = stored.outputState;
+			artifactId = stored.artifactId;
+			expiresAt = stored.expiresAt;
+			summaryText = outcome.summary === "" ? stored.summaryText : `${outcome.summary}\n${stored.summaryText}`;
+		}
+		return this.settle(plan, scope, callId, approvalId, {
+			status: outcome.status,
+			reasonCode: outcome.reasonCode,
+			summary: summaryText,
+			decision: outcome.decision,
+			durationMs: outcome.durationMs,
+			outputState,
+			artifactId,
+			expiresAt,
+		});
 	}
 
 	/** 需审路径：approval_requested → 出卡 → 显式批准后 decided/started → 执行。 */
-	private async invokeWithApproval(plan: ActionPlan, scope: InvocationScope, callId: string, opts?: { why?: string; allowedScopes?: Array<"once" | "session" | "always"> }): Promise<InvocationReceipt> {
+	private async invokeWithApproval(plan: ActionPlan, scope: InvocationScope, callId: string, opts?: { why?: string; allowedScopes?: Array<"once" | "session" | "always">; execute?: InvokeDeps["execute"] }): Promise<InvocationReceipt> {
 		const approvalId = randomUUID();
 		// 绑定：HMAC 摘要覆盖规范化参数/目标/主体/后端/版本（宿主私钥域）。
 		const binding: ApprovalBinding = {
@@ -312,7 +463,7 @@ export class ManagedInvocation {
 						// 强制边界 2 失败：批准未生效（无作用域写入、无后端执行）。
 						return this.auditUnavailable(callId, plan, approvalId, "审批决定持久化失败，批准未生效（未执行）。");
 					}
-					return await this.invokeDirect(plan, scope, callId, undefined, { approvalId, approvedScope });
+					return await this.invokeDirect(plan, scope, callId, undefined, { approvalId, approvedScope }, opts?.execute);
 				},
 				deny: () => {
 					const decided = this.auditWrite(this.auditBase(callId, approvalId, "approval_decided", plan, scope, { decision: "denied" }));
@@ -348,7 +499,7 @@ export class ManagedInvocation {
 	}
 
 	/** 无需审/已批准公共路径：started 审计（边界 3）→ dispatch_intent → 最终复查 → 执行 → settle。 */
-	private async invokeDirect(plan: ActionPlan, scope: InvocationScope, callId: string, signal?: AbortSignal, approved?: { approvalId: string; approvedScope: string }): Promise<InvocationReceipt> {
+	private async invokeDirect(plan: ActionPlan, scope: InvocationScope, callId: string, signal?: AbortSignal, approved?: { approvalId: string; approvedScope: string }, execOverride?: InvokeDeps["execute"]): Promise<InvocationReceipt> {
 		const approvalId = approved?.approvalId ?? null;
 		// 强制边界 3：started 持久确认后才可提交派发意图。
 		const started = this.auditWrite(this.auditBase(callId, approvalId, "started", plan, scope, { decision: approved ? "approved" : "not_applicable" }));
@@ -397,11 +548,11 @@ export class ManagedInvocation {
 				decision: approved ? "approved" : "not_applicable",
 			});
 		}
-		// 后端调用（守卫通过后仅一次）。
+		// 后端调用（守卫通过后仅一次；per-call execute 覆盖构造级 deps.execute——OBSP-4）。
 		let result: { text: string; error?: string };
 		const startedTick = this.now();
 		try {
-			result = await this.deps.execute(plan, scope, signal);
+			result = await (execOverride ?? this.deps.execute)(plan, scope, signal);
 		} catch (err) {
 			result = { text: "", error: (err as Error).message };
 		}

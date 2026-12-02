@@ -16,6 +16,11 @@ export function fakeConfig(stateDir: string): AppConfig {
 	a2aServerBind: "127.0.0.1",
 	a2aServerToken: "",
 	a2aSkills: [], claudeWorkdirs: [], claudeAllowedTools: ["Bash"],
-		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
+	webSearchProvider: "none", webSearchBaseUrl: "", webSearchApiKeyEnv: "", webSearchMaxResults: 5, webExtractMaxUrls: 3,
+	jobsMaxActive: 4, jobsTimeoutMs: 600_000, jobsRingBufferBytes: 512 * 1024, jobsSpillEnabled: true,
+	checkpointEnabled: true, checkpointMaxFiles: 20, checkpointMaxTotalBytes: 64 * 1024 * 1024,
+	panelMaxActiveTasks: 100, panelRetentionDays: 30, panelDueActions: true,
+	maxParallelSubtasks: 2, mcpMaxInFlight: 4,
+	wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
 	};
 }

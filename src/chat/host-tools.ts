@@ -163,7 +163,8 @@ export function createSkillManageTool(deps: ManagedToolDeps & {
 			const plan: ActionPlan = {
 				toolId: "minipibot/skill_manage",
 				verb: op,
-				effectiveArgs: { name, sourceId: input.sourceId ?? null, expectedVersion: input.expectedVersion ?? null, fingerprint: input.fingerprint ?? null },
+				// candidate 进 effectiveArgs（HMAC 绑定覆盖全文；OBSP-1：真实执行段需 candidate 才能落地 update）。
+				effectiveArgs: { name, sourceId: input.sourceId ?? null, expectedVersion: input.expectedVersion ?? null, fingerprint: input.fingerprint ?? null, candidate: input.candidate ?? null },
 				target: name,
 				backend: "host:skill-catalog",
 				effect: "write",

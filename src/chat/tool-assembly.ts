@@ -110,15 +110,39 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 } | null {
 	const assembled = toolAssemblyFor(options.config);
 	const scopeRefBase = `${options.config.stateDir}`;
+	const skillScope = { chatKey: options.chatKey, subject: options.chatKey, isOperator: options.isTerminal };
 	const invocation = new ManagedInvocation({
 		config: { stateDir: options.config.stateDir },
 		audit: assembled.audit,
 		results: assembled.results,
 		authorize: () => ({ ok: true }),
 		requestApproval: options.requestManagedApproval,
-		execute: async () => ({ text: "" }),
+		// OBSP-1（GATE2 跨批缺陷修复）：生产装配不再占位——按 toolId 路由到真实执行段。
+		// 旧占位 `execute: async () => ({ text: "" })` 导致模型侧 skill_manage 四 op 显式批准后
+		// 实际变更不执行、回执却 succeeded（测试自建实例注入真实 execute 故未暴露）。
+		execute: async (plan) => {
+			if (plan.toolId === "minipibot/skill_manage") {
+				const args = plan.effectiveArgs as { name?: unknown; sourceId?: unknown; expectedVersion?: unknown; fingerprint?: unknown; candidate?: unknown };
+				const result = await assembled.skillCatalog.manage({ ...skillScope }, {
+					op: plan.verb as "install" | "update" | "archive" | "rollback",
+					name: typeof args.name === "string" ? args.name : String(plan.target ?? ""),
+					sourceId: typeof args.sourceId === "string" ? args.sourceId : undefined,
+					expectedVersion: typeof args.expectedVersion === "string" ? args.expectedVersion : undefined,
+					fingerprint: typeof args.fingerprint === "string" ? args.fingerprint : undefined,
+					candidate: (args.candidate && typeof args.candidate === "object")
+						? args.candidate as { title: string; summary: string; draft: string }
+						: undefined,
+					// 批准即确认：执行段只在审批绑定 approve 闭包内到达（approval_decided 已落审计）。
+					confirmed: true,
+				});
+				return result.ok
+					? { text: result.detail || `已${plan.verb === "install" ? "安装" : plan.verb === "update" ? "提交候选版本" : plan.verb === "archive" ? "归档" : "回退"}技能 ${plan.target ?? ""}${result.version ? `（版本 ${result.version.slice(0, 12)}）` : ""}。` }
+					: { text: "", error: `${result.reason}${result.detail ? `：${result.detail}` : ""}` };
+			}
+			// 其他 toolId：宿主尚未注册真实执行段——按失败结算（不静默 succeeded）。
+			return { text: "", error: `工具 ${plan.toolId} 没有注册执行段（宿主装配缺口）` };
+		},
 	});
-	const skillScope = { chatKey: options.chatKey, subject: options.chatKey, isOperator: options.isTerminal };
 	const direct: ToolDefinition[] = [];
 	const deferred: ToolDefinition[] = [];
 	try {

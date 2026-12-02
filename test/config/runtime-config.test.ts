@@ -136,6 +136,35 @@ test("validateConfigJson：类型错误报错；未知键不报错（前向兼�
 	assert.deepEqual(validateConfigJson(dir), []);
 });
 
+test("validateConfigJson：BRD-008 B 六新段（mcp/web/jobs/checkpoints/panel/agents）fail-closed 边界", (t) => {
+	const dir = tmp(t);
+	// 合法：全部新段合法值。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		mcp: { enabled: true, maxInFlight: 4, servers: { docs: { url: "https://mcp.internal/mcp", exposure: "deferred" } } },
+		web: { searchProvider: "searxng", searchBaseUrl: "http://10.0.0.5:8080", searchMaxResults: 10, extractMaxUrls: 5 },
+		jobs: { maxActive: 16, timeoutMs: 7_200_000, ringBufferBytes: 2 * 1024 * 1024, spillEnabled: false },
+		checkpoints: { enabled: true, maxFiles: 100, maxTotalBytes: 256 * 1024 * 1024 },
+		panel: { maxActiveTasks: 500, retentionDays: 365, dueActions: true },
+		agents: { maxParallelSubtasks: 4 },
+	}));
+	assert.deepEqual(validateConfigJson(dir), [], "恰达上限全部接受");
+	// OBS-3：作业时限超 7200s 拒启。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ jobs: { timeoutMs: 7_200_001 } }));
+	assert.match(validateConfigJson(dir).join(""), /jobs\.timeoutMs/);
+	// 恰达下限。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ jobs: { timeoutMs: 1000 } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+	// mcp.servers 非对象拒。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ mcp: { servers: [] } }));
+	assert.match(validateConfigJson(dir).join(""), /mcp\.servers/);
+	// web.searchBaseUrl 非 http(s) 拒；面板活跃任务越界拒；委派并行越界拒。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ web: { searchBaseUrl: "ftp://x" }, panel: { maxActiveTasks: 501 }, agents: { maxParallelSubtasks: 5 } }));
+	const errors = validateConfigJson(dir).join("");
+	assert.match(errors, /web\.searchBaseUrl/);
+	assert.match(errors, /panel\.maxActiveTasks/);
+	assert.match(errors, /agents\.maxParallelSubtasks/);
+});
+
 /* ---------------- loadConfig 分层（env > .env > config.json > 默认） ---------------- */
 
 test("loadConfig 分层：config.json 键生效；env 显式设置永远赢；非法 config.json 拒启（fail-closed）", (t) => {
@@ -190,13 +219,24 @@ test("loadConfig 运行段不进分层（approval.always/models.enabled 等由�
 
 test("reloadHotConfig：config.json 变更原地更新（返回变更键）；env 显式设置不覆盖；无效 config.json 跳过", (t) => {
 	const dir = tmp(t);
-	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns"> = {
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,
 		skillReflection: true,
 		skillReflectionTurns: 10,
+		webSearchMaxResults: 5,
+		webExtractMaxUrls: 3,
+		jobsMaxActive: 4,
+		jobsTimeoutMs: 600_000,
+		jobsRingBufferBytes: 512 * 1024,
+		checkpointMaxFiles: 20,
+		checkpointMaxTotalBytes: 64 * 1024 * 1024,
+		panelMaxActiveTasks: 100,
+		panelRetentionDays: 30,
+		maxParallelSubtasks: 2,
+		mcpMaxInFlight: 4,
 	};
 	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
 		bash: { allowlist: ["uptime", "date"] },
