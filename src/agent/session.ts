@@ -20,6 +20,7 @@ import { ICON } from "../chat/ui.ts";
 import { ModelWorkBudget, type ModelWorkload } from "./model-work-budget.ts";
 import { TurnToolBreaker } from "./tool-breaker.ts";
 import { buildLoadedMcpConfig } from "../chat/mcp-assembly.ts";
+import { createMcpTransportFactory } from "../../tools/mcp-sse-transport.ts";
 import { createDiscoveryFactory, type DiscoveryHostOptions } from "./tool-discovery.ts";
 
 /**
@@ -250,17 +251,21 @@ export async function createBotSession(opts: {
 	//（挂载门在 assembly：privileged && mcp.enabled && servers 非空；未启用零工厂零连接——BR-001）。
 	const sdkMcpFactory = opts.mcp
 		? (() => {
-			// SAFETY: LoadedMcpConfigLike 与 SDK LoadedMcpConfig 结构兼容（servers 条目 =
-			// McpServerEntry 形状对齐，GATE2 §3.1 对 config.d.ts 实核；TA 红测真装配取证）。
-			const create = sdk.createMcpExtension as (options: {
+			// SAFETY: 经 unknown 双段转换——LoadedMcpConfigLike 与 SDK LoadedMcpConfig 结构兼容
+			//（servers 条目 = McpServerEntry 形状对齐，GATE2 §3.1 对 config.d.ts 实核）；duck-type
+			// createTransport 的运行时产物 = pi-mcp McpTransport（SseLegacyTransport 实现五方法
+			// 接口 + Stdio/StreamableHttp 官方传输直建）；TA 真装配红测取证。
+			const create = sdk.createMcpExtension as unknown as (options: {
 				loadConfig: () => unknown;
 				startupWaitMs: number;
+				createTransport: (entry: { name: string; config: Record<string, unknown> }, cwd: string, authProvider: unknown) => unknown;
 			}) => InlineExtension;
 			// agentDir 可能尚不存在（MCP 扩展缺省写 mcp.log / mcp-auth.json 到该目录）。
 			try { fs.mkdirSync(config.agentDir, { recursive: true }); } catch { /* 已存在/无权限时由 SDK 兑底 */ }
 			return create({
 				loadConfig: () => buildLoadedMcpConfig(config.stateDir),
 				startupWaitMs: 10_000,
+				createTransport: createMcpTransportFactory(),
 			});
 		})()
 		: undefined;
