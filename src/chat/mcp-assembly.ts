@@ -50,6 +50,14 @@ export interface McpServerSpec {
 	toolEffects: Record<string, "read" | "write">;
 	timeout: number;
 	description?: string;
+	/** C 批（Q-4/OBSP-1 probe-gated）：server 显式 sampling 授权意向——SDK 1.7.0 无 server→client
+	 * sampling 回调面（探针 test/agent/sdk-seam-probe.test.ts P1 实证同名 API 无关），true 在
+	 * 接缝确认前不改变任何行为（默认拒绝=守卫 block+目录标注，终态形态）。 */
+	sampling?: boolean;
+	/** C 批（sseAdapter 条件接受）："sse" 旧传输经 SseLegacyTransport 注入（sseAdapter=true 才接受）。 */
+	type?: "sse";
+	/** C 批（oauthEntry 条件接受）：OAuth 授权意向（oauthEntry=true 才接受，凭据走 McpOAuthCredentialStore）。 */
+	oauth?: unknown;
 }
 
 export interface McpSection {
@@ -63,11 +71,24 @@ function interpolateEnv(value: string): string {
 	return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_all, name: string) => process.env[name] ?? "");
 }
 
-function parseServerSpec(name: string, raw: unknown): { spec: McpServerSpec } | { error: string } {
+/** 读 mcp 段级开关（sseAdapter/oauthEntry——缺省 false 保留 B 拒绝语义）。 */
+function sectionFlag(doc: Record<string, unknown>, key: string): boolean {
+	const raw = doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp) ? (doc.mcp as Record<string, unknown>)[key] : undefined;
+	return raw === true;
+}
+
+function parseServerSpec(name: string, raw: unknown, doc: Record<string, unknown> = {}): { spec: McpServerSpec } | { error: string } {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: `server ${name} 配置必须是对象` };
 	const entry = raw as Record<string, unknown>;
 	// C 批边界（TC-21/22）：旧 SSE / OAuth / codemode 明确拒绝，不静默降级。
-	if ("oauth" in entry || entry.type === "sse") return { error: `server ${name}：oauth/sse 传输不在 B 批（SDK 原生拒绝；兼容适配器留 C）` };
+	// C 批受控放宽（NFR-5 只紧不松）：oauth/sse 由 mcp.oauthEntry/mcp.sseAdapter 条件接受——
+	// 两开关缺省 false 时保留 B 拒绝语义逐字一致（TC-52 回归钉）。
+	if ("oauth" in entry && !sectionFlag(doc, "oauthEntry")) {
+		return { error: `server ${name}：oauth 授权入口未启用（mcp.oauthEntry=false，缺省）——保持 B 拒绝语义，0 连接` };
+	}
+	if (entry.type === "sse" && !sectionFlag(doc, "sseAdapter")) {
+		return { error: `server ${name}：SSE 兼容适配器未启用（mcp.sseAdapter=false，缺省）——保持 B 拒绝语义，0 连接` };
+	}
 	if (entry.exposure === "codemode") return { error: `server ${name}：exposure=codemode 被 B 批配置层显式禁止（OBS-1；缺省 deferred）` };
 	const timeoutRaw = entry.timeout === undefined ? 60 : entry.timeout;
 	if (typeof timeoutRaw !== "number" || !Number.isInteger(timeoutRaw) || timeoutRaw < 1 || timeoutRaw > 120) {
@@ -98,6 +119,10 @@ function parseServerSpec(name: string, raw: unknown): { spec: McpServerSpec } | 
 		toolEffects,
 		timeout: timeoutRaw,
 		...(typeof entry.description === "string" ? { description: entry.description } : {}),
+		// C 批 probe-gated / 条件接受键（parseServerSpec 入口已按 sectionFlag 门控 oauth/sse）。
+		...(entry.sampling === true ? { sampling: true } : {}),
+		...(entry.type === "sse" ? { type: "sse" as const } : {}),
+		...("oauth" in entry ? { oauth: entry.oauth } : {}),
 	};
 	if (typeof entry.command === "string" && entry.command.trim()) {
 		// stdio server。
@@ -141,7 +166,7 @@ export function readMcpSection(stateDir: string): McpSection {
 	const servers: Record<string, McpServerSpec> = {};
 	if (raw.servers && typeof raw.servers === "object" && !Array.isArray(raw.servers)) {
 		for (const [name, entry] of Object.entries(raw.servers as Record<string, unknown>)) {
-			const parsed = parseServerSpec(name, entry);
+			const parsed = parseServerSpec(name, entry, doc);
 			if ("spec" in parsed) servers[name] = parsed.spec;
 			// 非法 server 不进 servers（0 连接）——诊断原因见 buildLoadedMcpConfig 的 errors。
 		}
@@ -161,7 +186,7 @@ export function mcpServerErrors(stateDir: string): Array<{ server: string; error
 	const raw = (doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp) ? doc.mcp : {}) as Record<string, unknown>;
 	if (raw.servers && typeof raw.servers === "object" && !Array.isArray(raw.servers)) {
 		for (const [name, entry] of Object.entries(raw.servers as Record<string, unknown>)) {
-			const parsed = parseServerSpec(name, entry);
+			const parsed = parseServerSpec(name, entry, doc);
 			if ("error" in parsed) errors.push({ server: name, error: parsed.error });
 		}
 	}

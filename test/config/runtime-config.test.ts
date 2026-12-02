@@ -282,3 +282,72 @@ test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒�
 	assert.equal(runSetupCommand(config, ["config", "--set", "pairing.admins", '["x"]']), 1, "运行段不可经 setup 写");
 	assert.equal(runSetupCommand(config, ["config", "--set", "nope.key", "1"]), 1);
 });
+
+
+test("validateConfigJson：BRD-008 C 批新段（browser/desktop/mcp 扩展键/connectors/remote/media/platform/schedule）fail-closed", (t) => {
+	const dir = tmp(t);
+	// 合法：全部新段恰达边界值。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		browser: { enabled: true, endpoint: "wss://browser.internal", maxSessions: 4, sessionTimeoutMs: 1_800_000, idleTtlMs: 3_600_000, allowOrigins: ["https://a.com"] },
+		desktop: { enabled: true, endpoint: "https://desktop.internal", sessionTimeoutMs: 1_800_000, allowedWindows: ["Terminal"] },
+		mcp: { enabled: true, sseAdapter: true, oauthEntry: true, servers: {} },
+		remote: { host: "build.internal", port: 22, user: "ci", identityFileEnv: "SSH_KEY_PATH", authorizedDir: "/srv/work", connectTimeoutMs: 30_000 },
+		media: { enabled: true, provider: "fake", timeoutMs: 1_800_000, maxConcurrentPerProvider: 4, maxCostPerActionUsd: 100, maxActionsPerDay: 1000, maxUploadBytes: 100 * 1024 * 1024, voiceTranscribe: true },
+		platform: { reactionSupported: true, discordEnabled: true, discordEndpoint: "https://discord.internal", messageAgentTimeoutMs: 600_000 },
+		schedule: { provider: "chronos", chronosEndpoint: "https://chronos.internal", chronosPollIntervalMs: 1000 },
+	}));
+	assert.deepEqual(validateConfigJson(dir), [], "恰达上限全部接受");
+	// 非法逐项：endpoint scheme/凭据内嵌、组值越界、provider 枚举外、schedule.provider 枚举外。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		browser: { endpoint: "ftp://x" },
+		media: { provider: "Bad_Provider" },
+		schedule: { provider: "cronos" },
+		remote: { authorizedDir: "../escape" },
+		platform: { messageAgentTimeoutMs: 4999 },
+	}));
+	const errors = validateConfigJson(dir).join("");
+	assert.match(errors, /browser\.endpoint/);
+	assert.match(errors, /media\.provider/);
+	assert.match(errors, /schedule\.provider/);
+	assert.match(errors, /remote\.authorizedDir/);
+	assert.match(errors, /platform\.messageAgentTimeoutMs/);
+	// mcp 扩展键（sseAdapter/oauthEntry 缺省 false = B 逐字拒绝面）。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ mcp: { sseAdapter: true, oauthEntry: false } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ mcp: { sseAdapter: "yes" } }));
+	assert.match(validateConfigJson(dir).join(""), /mcp\.sseAdapter/);
+});
+
+test("readMcpSection：C 批受控放宽——sse/oauth 条件接受（开关缺省 false 保留 B 拒绝语义逐字）", async (t) => {
+	const dir = tmp(t);
+	// 开关缺省 false：oauth/sse server 被拒（B 拒绝语义逐字保留——TC-52 回归锚）。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		mcp: { enabled: true, servers: {
+			sseServer: { url: "https://x/sse", type: "sse" },
+			oauthServer: { url: "https://x/mcp", oauth: { provider: "x" } },
+			httpServer: { url: "https://x/mcp" },
+		} },
+	}));
+	const { readMcpSection: readMcp, mcpServerErrors } = await import("../../src/chat/mcp-assembly.ts");
+	const section = readMcp(dir);
+	assert.deepEqual(Object.keys(section.servers), ["httpServer"], "开关缺省 false：sse/oauth server 不进 servers（0 连接）");
+	const errors = mcpServerErrors(dir);
+	assert.match(errors.map((entry) => entry.error).join(""), /oauthEntry=false/);
+	assert.match(errors.map((entry) => entry.error).join(""), /sseAdapter=false/);
+	// 开关开启：sse/oauth server 条件接受。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		mcp: { enabled: true, sseAdapter: true, oauthEntry: true, servers: {
+			sseServer: { url: "https://x/sse", type: "sse" },
+			oauthServer: { url: "https://x/mcp", oauth: { provider: "x" } },
+		} },
+	}));
+	const opened = readMcp(dir);
+	assert.deepEqual(Object.keys(opened.servers).sort(), ["oauthServer", "sseServer"], "开关开启 → 条件接受");
+	assert.equal(opened.servers.sseServer?.type, "sse");
+	// sampling probe-gated 键透传（Q-4/OBSP-1：true 不改变行为——探针 P2 断言）。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		mcp: { enabled: true, servers: { docs: { url: "https://x/mcp", sampling: true } } },
+	}));
+	assert.equal(readMcp(dir).servers.docs?.sampling, true);
+	await t;
+});
