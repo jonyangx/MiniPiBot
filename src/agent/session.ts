@@ -19,6 +19,7 @@ import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
 import { ModelWorkBudget, type ModelWorkload } from "./model-work-budget.ts";
 import { TurnToolBreaker } from "./tool-breaker.ts";
+import { buildLoadedMcpConfig } from "../chat/mcp-assembly.ts";
 import { createDiscoveryFactory, type DiscoveryHostOptions } from "./tool-discovery.ts";
 
 /**
@@ -241,6 +242,28 @@ export async function createBotSession(opts: {
 	const discoveryHandle = opts.discovery
 		? createDiscoveryFactory({ ...opts.discovery, createToolSearchExtension: () => sdk.createToolSearchExtension() })
 		: undefined;
+	// BRD-008 B（FR-5 / BUG-TAE-1）：02 §4.5 挂载门——SDK createMcpExtension 独占传输生命周期
+	//（连接/命名/曝光声明/重连/停机回收），与宿主守卫工厂（opts.mcp.factory）同批挂载。
+	// loadConfig 显式单源 = config.json mcp.servers（buildLoadedMcpConfig：堵住 SDK 缺省读
+	// agent 目录与受信项目 mcp.json 的回退面——TC-19；exposure 缺省 deferred 覆写 SDK 缺省
+	// codemode——OBS-1）；startupWaitMs 沿用 SDK 缺省 10s（NFR-2）。仅在守卫挂载时创建
+	//（挂载门在 assembly：privileged && mcp.enabled && servers 非空；未启用零工厂零连接——BR-001）。
+	const sdkMcpFactory = opts.mcp
+		? (() => {
+			// SAFETY: LoadedMcpConfigLike 与 SDK LoadedMcpConfig 结构兼容（servers 条目 =
+			// McpServerEntry 形状对齐，GATE2 §3.1 对 config.d.ts 实核；TA 红测真装配取证）。
+			const create = sdk.createMcpExtension as (options: {
+				loadConfig: () => unknown;
+				startupWaitMs: number;
+			}) => InlineExtension;
+			// agentDir 可能尚不存在（MCP 扩展缺省写 mcp.log / mcp-auth.json 到该目录）。
+			try { fs.mkdirSync(config.agentDir, { recursive: true }); } catch { /* 已存在/无权限时由 SDK 兑底 */ }
+			return create({
+				loadConfig: () => buildLoadedMcpConfig(config.stateDir),
+				startupWaitMs: 10_000,
+			});
+		})()
+		: undefined;
 	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager, loadSkillsFromDir, formatSkillsForPrompt } = sdk;
 	// BRD-003 R2 方案 A：privileged 主会话不再持有 read/bash（编码收敛为 pi_code_agent 委派），
 	// 而 SDK 仅在有 read/bash 工具时渲染 skill 段——宿主按同款格式自行渲染，保住技能感知
@@ -279,10 +302,12 @@ export async function createBotSession(opts: {
 		],
 		// Explicit skill mount: <stateDir>/skills is the only skill source exposed to the bot.
 		additionalSkillPaths: opts.loadSkills === false ? [] : [path.join(config.stateDir, "skills")],
-		// BRD-008 §4.1：tool_search 发现工厂（宿主受限 API 包装）；B（FR-5）：MCP 守卫工厂同批挂载。
+		// BRD-008 §4.1：tool_search 发现工厂（宿主受限 API 包装）；B（FR-5 / BUG-TAE-1）：
+		// MCP 双工厂挂载（02 §4.5）：[sdk.createMcpExtension(传输层), 宿主守卫工厂（R02 收口）]。
 		// 连接式列表（02 §2/§4.5）：修复 A 现码 discovery 存在时丢弃 opts.extensionFactories 的形态。
 		extensionFactories: [
 			discoveryHandle?.factory,
+			sdkMcpFactory,
 			opts.mcp?.factory,
 			...(opts.extensionFactories ?? []),
 		].filter((factory): factory is InlineExtension => Boolean(factory)),
