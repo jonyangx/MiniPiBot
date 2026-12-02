@@ -54,3 +54,35 @@ test("remote-backend 可导入（BUG-TAE-1 验收：import 路径修复后转绿
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("remote transport：readFile/writeFile/exec/list/stat 走授权目录（聚焦复验取证 TC-31）", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tae-remote-t-"));
+	try {
+		writeConfigJson(dir, { remote: { host: "host.example", user: "ops", authorizedDir: "/srv/ws" } });
+		const config = readRemoteConfig(dir);
+		const calls: string[] = [];
+		const backend = createSshRemoteBackend({
+			config,
+			runner: async (argv) => {
+				calls.push(argv.at(-1) ?? "");
+				const cmd = argv.at(-1) ?? "";
+				if (cmd.includes("cat ")) return { code: 0, stdout: "file-content", stderr: "" };
+				if (cmd.includes("stat ")) return { code: 0, stdout: "42 1700000000\n", stderr: "" };
+				if (cmd.includes("find ")) return { code: 0, stdout: "/srv/ws/a.ts\n/srv/ws/sub\n", stderr: "" };
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		});
+		const transport = backend.transport();
+		await transport.writeFile("/srv/ws/new.txt", Buffer.from("data"));
+		assert.ok(calls.some((cmd) => cmd.includes('tee "/srv/ws/new.txt" > /dev/null')), "writeFile 应 tee 到授权目录路径");
+		const content = await transport.readFile("rel.txt");
+		assert.equal(content.toString("utf8"), "file-content", "readFile 相对路径应解析到授权目录");
+		assert.ok(calls.some((cmd) => cmd.includes('cat "/srv/ws/rel.txt"')), "相对路径应拼接 authorizedDir");
+		const entries = await transport.list("/srv/ws");
+		assert.deepEqual(entries.map((entry) => entry.name), ["a.ts", "sub"]);
+		const stat = await transport.stat("/srv/ws/a.ts");
+		assert.equal(stat?.size, 42);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
