@@ -228,6 +228,8 @@ export async function createBotSession(opts: {
 	extraPrompt?: string;
 	/** BRD-008 §4.1：显式挂载的扩展工厂（宿主受限包装后传入）。 */
 	extensionFactories?: InlineExtension[];
+	/** BRD-008 B（FR-5）：MCP 守卫工厂（与 SDK createMcpExtension 同批挂载；共享闭包接线）。 */
+	mcp?: { factory: InlineExtension };
 	/** BRD-008 §4.1：发现工厂宿主侧选项（SDK tool_search 在 loadSdk 后接线）。 */
 	discovery?: DiscoveryHostOptions;
 	/** BRD-008 §4.1：会话构造后收窄活动集合（宿主过滤后的 direct ∪ tool_search）。 */
@@ -277,8 +279,13 @@ export async function createBotSession(opts: {
 		],
 		// Explicit skill mount: <stateDir>/skills is the only skill source exposed to the bot.
 		additionalSkillPaths: opts.loadSkills === false ? [] : [path.join(config.stateDir, "skills")],
-		// BRD-008 §4.1：tool_search 发现工厂（宿主受限 API 包装）；不加载 codemode/MCP/自动发现。
-		extensionFactories: discoveryHandle ? [discoveryHandle.factory] : (opts.extensionFactories ?? []),
+		// BRD-008 §4.1：tool_search 发现工厂（宿主受限 API 包装）；B（FR-5）：MCP 守卫工厂同批挂载。
+		// 连接式列表（02 §2/§4.5）：修复 A 现码 discovery 存在时丢弃 opts.extensionFactories 的形态。
+		extensionFactories: [
+			discoveryHandle?.factory,
+			opts.mcp?.factory,
+			...(opts.extensionFactories ?? []),
+		].filter((factory): factory is InlineExtension => Boolean(factory)),
 		skillsOverride: opts.webAccess ? undefined : (base) => ({
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
@@ -308,7 +315,17 @@ export async function createBotSession(opts: {
 	session.prompt = (...args) => modelWorkContext.run({ ...modelWorkContext.getStore(), workload }, prompt, ...args);
 	// per-session 熔断器登记：runTurn 开始时重置计数（单轮语义）。
 	if (breaker) toolBreakers.set(session, breaker);
-	// BRD-008 §4.1：收窄活动集合（宿主过滤后的 direct ∪ tool_search）。
+	// BRD-008 B（FR-5）：MCP 工厂挂载时显式绑定扩展——session_start 仅由 bindExtensions 触发
+	//（D3 探针 H4 实证），不绑定则 SDK MCP 扩展永远不连接 server。stdio/HTTP 传输生命周期由
+	// SDK 承担（停机回收在其 session_shutdown 处理；宿主不重复实现）。
+	if (opts.mcp) {
+		// SAFETY: SDK 1.7.0 AgentSession 必有 bindExtensions（agent-session.d.ts:801）；
+		// TurnSession Pick 类型未收录，仅为本文件内部调用收窄。
+		await (session as unknown as { bindExtensions: (bindings?: unknown) => Promise<void> }).bindExtensions({});
+	}
+	// BRD-008 §4.1：收窄活动集合（宿主过滤后的 direct ∪ tool_search）。在 bindExtensions 之后：
+	// MCP server 异步连接，此刻尚未注册工具——整集替换不会触及后续注册的 MCP direct 工具
+	//（SDK 注册即自激活）；deferred 经 tool_search 按需激活（守卫激活过滤见 discovery）。
 	discoveryHandle?.narrowAfterCreate(session);
 	opts.afterCreate?.(session);
 	return session;

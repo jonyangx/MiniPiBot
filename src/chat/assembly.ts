@@ -20,6 +20,8 @@ import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../too
 import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { buildManagedTools, registerCatalogEntries, toolAssemblyFor } from "./tool-assembly.ts";
+import { createMcpGuard, readMcpSection } from "./mcp-assembly.ts";
+import { ManagedInvocation } from "../agent/tool-invocation.ts";
 import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from "../../tools/web-search.ts";
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
@@ -339,10 +341,52 @@ export async function createChatResource(
 			// direct 工具直接注入；deferred 工具注册为 exposure:"deferred"（默认不声明，搜索后同会话可用）。
 			tools.push(...managed.direct, ...managed.deferred);
 		}
-		// 发现工厂的活动集合收窄基线：全部声明工具（既有 direct + 受管 direct）——
+		// BRD-008 B（FR-5）：MCP 受控装配——privileged 且 mcp.enabled && servers 非空时挂载守卫工厂
+		//（普通单聊/群聊/定时/工作流/内部分析/A2A 不挂载：矩阵恒 0，未启用零连接零子进程——NFR-1）。
+		const mcpSection = privileged ? readMcpSection(config.stateDir) : undefined;
+		const mcpEnabled = Boolean(mcpSection?.enabled) && Object.keys(mcpSection?.servers ?? {}).length > 0;
+		const mcpApprovalChannel = Boolean(approvalGate) && config.approvalMode === "admin";
+		let mcpHandle: ReturnType<typeof createMcpGuard> | undefined;
+		if (privileged && mcpEnabled) {
+			const mcpInvocation = new ManagedInvocation({
+				config: { stateDir: config.stateDir },
+				audit: toolAssemblyFor(config).audit,
+				results: toolAssemblyFor(config).results,
+				authorize: () => ({ ok: true }),
+				// 守卫走分段原语（begin/record/mark/settle）——invoke 的审批分支不触发；
+				// 出卡单点在守卫 deps.requestApproval（managed 卡宿主直推/覆盖/结局同 A，BRD-001）。
+				execute: async () => ({ text: "" }),
+			});
+			mcpHandle = createMcpGuard({
+				stateDir: config.stateDir,
+				scope: { botId, subject: opts.meta.fromUserid, entry: opts.trust === "operator" ? "terminal" : "wecom", chatKey: opts.key },
+				invocation: mcpInvocation,
+				catalog: toolAssemblyFor(config).catalog,
+				requestApproval: mcpApprovalChannel
+					? (req) => approvalGate!.request(gateMeta, req.display, {
+						kind: "managed",
+						why: req.why,
+						approvalId: req.binding.approvalId,
+						allowedScopes: req.binding.allowedScopes,
+						executeManaged: async (approvedScope) => {
+							const receipt = await req.approve(approvedScope);
+							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
+						},
+					})
+					: undefined,
+				maxInFlight: config.mcpMaxInFlight,
+			});
+		}
+		// 发现工厂的活动集合收窄基线：全部声明工具（既有 direct + 受管 direct + MCP direct 观察）——
 		// setActiveToolsByName 是整集替换，活动名单必须覆盖会话实际持有的全部声明工具。
+		// deferredNames 扩展 MCP deferred 观察名；激活请求里的 mcp__ 名经守卫谓词实时判定（R5）。
 		const discoveryOptions = managed?.discovery
-			? { ...managed.discovery, activeNames: () => tools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name) }
+			? {
+				...managed.discovery,
+				activeNames: () => [...tools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name), ...(mcpHandle?.activeToolNames() ?? [])],
+				deferredNames: () => [...managed.discovery!.deferredNames(), ...(mcpHandle?.deferredToolNames() ?? [])],
+				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),
+			}
 			: undefined;
 		const activeSkills = !opts.meta.isGroup ? await opts.evolution?.prompt(opts.key) : undefined;
 		const session = await createBotSession({
@@ -364,6 +408,7 @@ export async function createChatResource(
 			customTools: tools,
 			memory,
 			discovery: discoveryOptions,
+			...(mcpHandle ? { mcp: { factory: mcpHandle.factory } } : {}),
 		});
 		try {
 			// 生命周期退订：memory 抽取和完整对话结束时触发的 skill 反思。

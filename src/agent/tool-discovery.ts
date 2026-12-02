@@ -56,6 +56,9 @@ export interface DiscoveryHostOptions {
 	guard: DiscoveryGuard;
 	/** 收窄后的活动集合（direct + 已激活 deferred）。 */
 	activeNames: () => string[];
+	/** BRD-008 B（FR-5）：MCP 工具激活谓词（tool_search 激活请求里的 mcp__ 名按当前配置实时判定——
+	 * MCP 工具清单不可预枚举（R5），声明集合之外按谓词放行；执行安全仍由守卫 tool_call 即时校验）。 */
+	activationAllowed?: (toolName: string) => boolean;
 }
 
 export interface DiscoveryOptions extends DiscoveryHostOptions {
@@ -92,10 +95,11 @@ export function createDiscoveryFactory(options: DiscoveryOptions): DiscoveryHand
 			},
 			getAllTools: () => api.getAllTools(),
 			getActiveTools: () => api.getActiveTools(),
-			// 激活请求过滤为当前可见集合（含仍获权的已激活工具）。
+			// 激活请求过滤为当前可见集合（含仍获权的已激活工具）；mcp__ 名经 activationAllowed 实时判定。
 			setActiveTools: (names: string[]) => {
 				const visible = new Set([...options.deferredNames(), ...options.activeNames()]);
-				const filtered = names.filter((name) => visible.has(name));
+				const filtered = names.filter((name) => visible.has(name)
+					|| (name.startsWith("mcp__") && options.activationAllowed?.(name) === true));
 				const dropped = names.length - filtered.length;
 				if (dropped > 0) log.info("[discovery] filtered activation requests", { dropped, requested: names.length });
 				api.setActiveTools(filtered);
