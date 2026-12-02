@@ -10,11 +10,16 @@
  *   B. direct 曝光工具进入会话声明集合（mcp__fix__read_doc ∈ getActiveToolNames）；
  *   C. 配置单源：全局/项目 mcp.json 夹具 0 读取（buildLoadedMcpConfig 只看 config.json）。
  *
- * ⚠ BUG-TAE-1（F-TA-E 发现）：当前交付仅挂载守卫工厂，sdk.createMcpExtension 全仓零调用——
- * 传输层缺失 → A/B 断言红（本测试即 DA 修复轮验收用例：修复后须转绿）。C 与传输无关，独立成立。
+ * 修复历史：
+ * - BUG-TAE-1（F-TA-E 首轮发现，HIGH）：仅挂守卫工厂、sdk.createMcpExtension 零调用——
+ *   DA 修复轮 1（555f597）接通双工厂后 TC-14/TC-19 转绿（测试 1 为回归锚）。
+ * - BUG-TAE-2（修复验证轮发现，MED-HIGH）：AgentSession.dispose() 不触发 session_shutdown
+ *   （SDK 仅 reload/quit 路径 emit；MCP 连接只在 session_shutdown 关闭）→ dispose 后 stdio
+ *   server 子进程残留（测试 4 红 = 修复验收用例；修复方向：宿主改用 SDK 公开导出
+ *   AgentSessionRuntime.dispose()——abort → session_shutdown → session.dispose 正确顺序）。
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -115,6 +120,146 @@ test("TC-19 配置单源：全局/项目 mcp.json 夹具 0 读取（只看 confi
 		assert.ok(!names.some((name) => name.startsWith("canary")), "agent 目录/项目 mcp.json canary 0 加载（TC-19）");
 		assert.equal(section.errors.length, 0);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("TC-14 调用回执（协议层）+ BR-001 会话级零工厂 + agentDir 修复面（修复验证轮）", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tae-mcp2-"));
+	const marker = path.join(dir, "s.launched");
+	const protoLog = path.join(dir, "protocol.jsonl");
+	try {
+		writeFileSync(
+			path.join(dir, "config.json"),
+			JSON.stringify({
+				mcp: {
+					enabled: true,
+					maxInFlight: 4,
+					servers: { fix: { command: process.execPath, args: [FIXTURE, marker, protoLog], toolEffects: { read_doc: "read" }, exposure: "direct" } },
+				},
+			}),
+			{ mode: 0o600 },
+		);
+		const config = fakeConfig(dir);
+		const runtime = await createBotRuntime(config, "test-key-no-network");
+		const invocation = new ManagedInvocation({
+			config: { stateDir: config.stateDir },
+			audit: new ToolAuditStore({ stateDir: config.stateDir }),
+			results: new ToolResultStore({ stateDir: config.stateDir }),
+			authorize: () => ({ ok: true }),
+			execute: async () => ({ text: "" }),
+		});
+		const guard = createMcpGuard({
+			stateDir: config.stateDir,
+			scope: { botId: "demo", subject: "u-admin", entry: "wecom", chatKey: "demo:u:admin" },
+			invocation,
+			catalog: sharedToolCatalog(),
+			maxInFlight: config.mcpMaxInFlight,
+		});
+		const session = (await createBotSession({ config, ...runtime, mcp: { factory: guard.factory } })) as unknown as {
+			getActiveToolNames: () => string[];
+			dispose: () => Promise<void>;
+		};
+		try {
+			// server 进程创建 + direct 声明（BUG-TAE-1 回归锚）。
+			const deadline = Date.now() + 12_000;
+			while (!existsSync(marker) && Date.now() < deadline) await sleep(200);
+			assert.ok(existsSync(marker), "server 进程未被创建（BUG-TAE-1 回归）");
+			assert.ok(session.getActiveToolNames().includes("mcp__fix__read_doc"), "声明集合应含 mcp__fix__read_doc");
+			// 协议往返：SDK ↔ 夹具真实 initialize/tools_list（声明即来自 server 真实清单）。
+			const hasEvent = (event: string) => existsSync(protoLog) && readFileSync(protoLog, "utf8").includes(`"event":"${event}"`);
+			const protoDeadline = Date.now() + 3000;
+			while ((!hasEvent("initialize") || !hasEvent("tools_list")) && Date.now() < protoDeadline) await sleep(100);
+			assert.ok(hasEvent("initialize"), "协议日志应含 initialize（SDK ↔ server 真实握手）");
+			assert.ok(hasEvent("tools_list"), "协议日志应含 tools_list（工具发现来自 server 真实清单）");
+			// 修复引入面（555f597）：挂载前 mkdir agentDir（SDK MCP 扩展缺省写 mcp.log/mcp-auth.json 到该目录）。
+			assert.ok(existsSync(config.agentDir) && statSync(config.agentDir).isDirectory(), "agentDir 应在位（mkdir 兜底；SDK 装配亦可能创建）");
+		} finally {
+			await session.dispose();
+		}
+		// BR-001 会话级：同一 mcp 配置、未传 opts.mcp → 零工厂零连接（server 不再被创建，标记 pid 不变）。
+		const before = readFileSync(marker, "utf8");
+		const runtime2 = await createBotRuntime(config, "test-key-no-network");
+		const session2 = (await createBotSession({ config, ...runtime2 })) as unknown as { dispose: () => Promise<void> };
+		try {
+			await sleep(2500);
+			assert.equal(readFileSync(marker, "utf8"), before, "未传 opts.mcp 时 server 不得被创建/重启（BR-001 零工厂零连接）");
+		} finally {
+			await session2.dispose();
+		}
+	} finally {
+		if (existsSync(marker)) {
+			try {
+				process.kill(Number.parseInt(readFileSync(marker, "utf8"), 10), "SIGKILL");
+			} catch {
+				/* 已退出 */
+			}
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("TC-14 dispose 零残留：session.dispose 后 stdio server 子进程应终止（BUG-TAE-2 修复验收，当前红）", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tae-mcp3-"));
+	const marker = path.join(dir, "s.launched");
+	try {
+		writeFileSync(
+			path.join(dir, "config.json"),
+			JSON.stringify({
+				mcp: {
+					enabled: true,
+					maxInFlight: 4,
+					servers: { fix: { command: process.execPath, args: [FIXTURE, marker], toolEffects: { read_doc: "read" }, exposure: "direct" } },
+				},
+			}),
+			{ mode: 0o600 },
+		);
+		const config = fakeConfig(dir);
+		const runtime = await createBotRuntime(config, "test-key-no-network");
+		const invocation = new ManagedInvocation({
+			config: { stateDir: config.stateDir },
+			audit: new ToolAuditStore({ stateDir: config.stateDir }),
+			results: new ToolResultStore({ stateDir: config.stateDir }),
+			authorize: () => ({ ok: true }),
+			execute: async () => ({ text: "" }),
+		});
+		const guard = createMcpGuard({
+			stateDir: config.stateDir,
+			scope: { botId: "demo", subject: "u-admin", entry: "wecom", chatKey: "demo:u:admin" },
+			invocation,
+			catalog: sharedToolCatalog(),
+			maxInFlight: config.mcpMaxInFlight,
+		});
+		const session = (await createBotSession({ config, ...runtime, mcp: { factory: guard.factory } })) as unknown as {
+			getActiveToolNames: () => string[];
+			dispose: () => Promise<void>;
+		};
+		try {
+			const deadline = Date.now() + 12_000;
+			while (!existsSync(marker) && Date.now() < deadline) await sleep(200);
+			assert.ok(existsSync(marker), "server 进程未被创建（前置）");
+		} finally {
+			await session.dispose();
+		}
+		// 冻结判据（FR-5「关闭时子进程与连接回收（0 残留）」/NFR-4）：dispose 后 server 子进程应已终止。
+		// 根因：AgentSession.dispose() 不 emit session_shutdown（SDK 仅 reload/quit 路径），
+		// MCP 连接只在 session_shutdown 关闭 → 宿主 TTL 回收/retire 每次泄漏 server 进程。
+		const pid = Number.parseInt(readFileSync(marker, "utf8"), 10);
+		let alive = true;
+		try {
+			process.kill(pid, 0);
+		} catch {
+			alive = false;
+		}
+		assert.ok(!alive, `dispose 后 server 子进程应已终止（pid=${pid} 仍存活——BUG-TAE-2：dispose 未触发 session_shutdown；修复方向 AgentSessionRuntime.dispose()）`);
+	} finally {
+		if (existsSync(marker)) {
+			try {
+				process.kill(Number.parseInt(readFileSync(marker, "utf8"), 10), "SIGKILL");
+			} catch {
+				/* 已退出 */
+			}
+		}
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
