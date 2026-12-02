@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { log } from "../infra/logger.ts";
 
@@ -24,6 +25,12 @@ export function breakerReply(toolName: string, limit: number): string {
 	].join("\n");
 }
 
+/**
+ * BRD-008 §4.2：受管调用包装作用域——同一稳定 ID 的嵌套执行不重复扣减
+ * （SDK 直调、发现后调用与受管间接调用共享同一计数实例）。
+ */
+const wrapScope = new AsyncLocalStorage<{ toolId: string }>();
+
 /** 会话级熔断器：包装该会话的全部 customTools（计数每轮重置）。 */
 export class TurnToolBreaker {
 	readonly limit: number;
@@ -32,6 +39,16 @@ export class TurnToolBreaker {
 
 	constructor(limit: number) {
 		this.limit = limit;
+	}
+
+	/**
+	 * 按宿主稳定 ID 记一次调用尝试（§4.2 consume 语义）。
+	 * 当前执行已在同 ID 的包装作用域内（嵌套间接调用）时返回 false 且不重复扣减。
+	 */
+	consume(toolId: string): boolean {
+		const active = wrapScope.getStore();
+		if (active?.toolId === toolId) return false;
+		return this.record(toolId);
 	}
 
 	/** 单轮开始：清空计数与熔断标记。 */
@@ -57,7 +74,7 @@ export class TurnToolBreaker {
 			const wrapped: ToolDefinition = {
 				...tool,
 				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-					if (breaker.record(tool.name)) {
+					if (breaker.consume(tool.name)) {
 						// 首次熔断告警一次（重复触发不再刷屏）；后续调用计数仍记录，便于诊断。
 						if (!breaker.tripped.has(tool.name)) {
 							breaker.tripped.add(tool.name);
@@ -68,7 +85,8 @@ export class TurnToolBreaker {
 							details: undefined,
 						};
 					}
-					return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+					// 同 ID 嵌套执行（工具内部间调受管路径）不重复扣减。
+					return wrapScope.run({ toolId: tool.name }, () => tool.execute(toolCallId, params, signal, onUpdate, ctx));
 				},
 			};
 			return wrapped;
