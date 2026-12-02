@@ -1,5 +1,5 @@
-import { log } from "../infra/logger.ts";
-import { readRuntimeSection } from "../config/runtime-config.ts";
+import { log } from "../src/infra/logger.ts";
+import { readRuntimeSection } from "../src/config/runtime-config.ts";
 import { codingEnv, runProcess } from "./coding-exec.ts";
 import type { CodingExecutionBackend, CodingExecutionRunOptions } from "./coding-backend.ts";
 
