@@ -40,7 +40,17 @@ export interface PanelTask {
 	blockReason?: string;
 	comments: Array<{ at: number; text: string }>;
 	attachments: Array<{ kind: "artifact" | "file" | "url"; ref: string; addedAt: number }>;
-	due?: { dueAt: number; action: string; firedAt?: number };
+	due?: {
+		dueAt: number;
+		action: string;
+		firedAt?: number;
+		/** C 批（FR-6⑦/Q-8/C10）：周期维度——缺省 once（B 基线逐字不变）。 */
+		repeat?: "once" | "daily" | "weekly";
+		/** C 批：上次触发时刻（repeat 逐次 fired 标记——不重放）。 */
+		lastFiredAt?: number;
+		/** C 批：下次到期（repeat 推进；重启后 sweepDue 扫描自然续期）。 */
+		nextDueAt?: number;
+	};
 	completedAt?: number;
 }
 
@@ -294,7 +304,7 @@ export class TaskPanelStore {
 		return { ok: true, message: `附件清单（${task.attachments.length}）：\n${lines}` };
 	}
 
-	scheduleDue(taskId: string, dueAt: number, action: string): PanelOutcome {
+	scheduleDue(taskId: string, dueAt: number, action: string, repeat?: "once" | "daily" | "weekly"): PanelOutcome {
 		return this.mutate((doc) => {
 			const task = this.find(doc, taskId);
 			if (!task) return { ok: false, reason: `任务 ${taskId} 不存在。`, reasonCode: "not_found" };
@@ -303,10 +313,15 @@ export class TaskPanelStore {
 			if (!/^remind$|^transition:(todo|in_progress|blocked|review|done|cancelled)$/.test(action)) {
 				return { ok: false, reason: "action 必须是 remind 或 transition:<status>（Q-4 一次性语义）。", reasonCode: "invalid" };
 			}
-			if (task.due && !task.due.firedAt) return { ok: false, reason: "该任务已有未决到期动作（每任务至多 1 个）。", reasonCode: "limit" };
-			task.due = { dueAt, action };
-			this.touch(task, "scheduled_due", action);
-			return { ok: true, message: `到期动作已登记：${new Date(dueAt).toISOString()} → ${action}（一次性；触发后恰执行 1 次）。` };
+			const repeatValue = repeat ?? "once";
+			if (!["once", "daily", "weekly"].includes(repeatValue)) {
+				return { ok: false, reason: "repeat 必须是 once | daily | weekly。", reasonCode: "invalid" };
+			}
+			// repeat 非 once 时允许到期后重新登记（周期语义——旧 once 已 fired 不阻塞新周期）。
+			if (task.due && !task.due.firedAt && repeatValue === "once") return { ok: false, reason: "该任务已有未决到期动作（每任务至多 1 个）。", reasonCode: "limit" };
+			task.due = { dueAt, action, repeat: repeatValue };
+			this.touch(task, "scheduled_due", `${action}(${repeatValue})`);
+			return { ok: true, message: `到期动作已登记：${new Date(dueAt).toISOString()} → ${action}（${repeatValue}；${repeatValue === "once" ? "触发后恰执行 1 次" : "周期触发逐次推进不重放"}）。` };
 		});
 	}
 
@@ -346,9 +361,20 @@ export async function runDueTaskPanelActions(options: {
 		}
 		let dirty = false;
 		for (const task of doc.tasks) {
-			if (!task.due || task.due.firedAt !== undefined || task.due.dueAt > now()) continue;
-			// 先原子标记（重复到期 0 重放——即使推送失败也不重置 firedAt）。
-			task.due.firedAt = now();
+			if (!task.due || task.due.dueAt > now()) continue;
+			// repeat 周期判定：once 看 firedAt（一次即终）；daily/weekly 看 nextDueAt（逐次推进）。
+			const isRepeat = task.due.repeat === "daily" || task.due.repeat === "weekly";
+			if (!isRepeat && task.due.firedAt !== undefined) continue;
+			if (isRepeat && task.due.nextDueAt !== undefined && task.due.nextDueAt > now()) continue;
+			// 先原子标记（重复到期 0 重放——即使推送失败也不回滚推进）。
+			task.due.firedAt = task.due.firedAt ?? now();
+			task.due.lastFiredAt = now();
+			if (isRepeat) {
+				// 推进 nextDueAt（daily +24h / weekly +7d）。
+				const step = task.due.repeat === "daily" ? 86_400_000 : 7 * 86_400_000;
+				task.due.dueAt = (task.due.dueAt < now() ? now() : task.due.dueAt) + step;
+				task.due.nextDueAt = task.due.dueAt;
+			}
 			dirty = true;
 			const chatKeyHint = doc.chatKey ?? ""; // 新文件内嵌真实 chatKey；无 chatKey 的旧文件跳过推送
 			const text = `${ICON.queue} 任务面板到期：「${task.title.slice(0, 60)}」（${task.id}）→ ${task.due.action}`;
