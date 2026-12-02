@@ -1,0 +1,477 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import type { AppConfig } from "../src/config/config.ts";
+import { log } from "../src/infra/logger.ts";
+import { redactText } from "../src/infra/redact.ts";
+import { classifyScript } from "./script-shell.ts";
+import { isReadOnlyCommand } from "./coding-exec.ts";
+import { codingEnv } from "./coding-exec.ts";
+import type { CodingBashGate } from "./pi-coding.ts";
+
+/**
+ * BRD-008 B（FR-2）：后台作业 process_manage（tools/job-process.ts，02 §4.2）。
+ *
+ * - submit：命令文本先过编码 bash 同一完整门禁链（classifyScript 敏感/硬拒 → 只读免审 →
+ *   reviewer → 审批卡）；审批通过后才真正 spawn。审批绑定的是「启动该命令为后台作业」。
+ * - spawnJobProcess：runProcess 同款 detached 进程组、超时/停止 SIGKILL、stdout/stderr 管道
+ *   捕获 + 时间戳序列——但不等待退出（后台化）。
+ * - 归属绑定：ownerScope = scopeRefOf(botId, subject, entry, chatKey, taskId)；poll/log/wait/
+ *   write/stop/close 全部先验当前 scope 相等——他主体/他 Bot 统一安全回执（0 数据、不泄漏
+ *   路径/命令摘要）。
+ * - 并发：进程级活跃作业上限 maxActive（缺省 4）；第 5 个 submit 回并发上限回执。
+ * - 输出：内存环形缓冲（ringBufferBytes，保留最近，丢弃计数可查）+ 全量流式落盘
+ *   `<stateDir>/tmp/jobs/<jobId>.out`（0600）；close 时发布为授权产物，落盘失败回退纯截断。
+ * - 终态：完成/超时/取消/停止先落定者胜（CAS）；迟到回调只做清理不覆盖；stop 后进程组
+ *   必杀、执行槽数归 0；元数据内存保留 24h（惰性清理），进程句柄即时释放。
+ * - 重启语义：作业是本进程子进程，进程退出即随之终止——重启后旧 jobId 统一无权回执。
+ *   不支持跨主体 handoff（Q-7 冻结口径）。
+ */
+
+export type JobStatus = "running" | "succeeded" | "failed" | "stopped" | "timed_out" | "cancelled";
+
+export interface JobRecord {
+	jobId: string;
+	ownerScope: string;
+	workspaceRoot: string;
+	backend: string;
+	commandDigest: string;
+	/** 仅供 owner 展示的脱敏命令摘要（≤80 字符）。 */
+	commandDisplay: string;
+	status: JobStatus;
+	exitCode: number | null;
+	startedAt: number;
+	endedAt?: number;
+	/** OP-4：submit 调用的 callId（审计映射：doctor --tool-audit <submitCallId> 可对账）。 */
+	submitCallId?: string;
+	droppedBytes: number;
+	truncated: boolean;
+	artifactId?: string;
+	stdinOpen: boolean;
+}
+
+export interface JobProcessOptions {
+	config: Pick<AppConfig, "stateDir" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "jobsSpillEnabled" | "toolResultMaxChars">;
+	/** 编码超时上限（缺省钳制 jobsTimeoutMs 之上不再放宽）。 */
+	codingTimeoutMs: number;
+	backend: { name?: string };
+	review?: CodingBashGate["review"];
+	requestApproval?: CodingBashGate["requestApproval"];
+	now?: () => number;
+	/** scopeRefOf 绑定（宿主注入：ownerScope 判定单源）。 */
+	scopeRefOf: (parts: Array<string | undefined>) => string;
+	/** 敏感目标子串（submit 门禁链第一步；命中即拒）。 */
+	sensitivePatterns: string[];
+	/** 硬拒清单（命中即拒，任何配置不可越过）。 */
+	hardDeny: string[];
+}
+
+export interface SubmitInput {
+	command: string;
+	scope: { botId: string; subject: string; entry: string; chatKey: string; taskId?: string };
+	workspaceRoot: string;
+	/** submit 经受管管道（OBSP-4：审计三事件）；缺省直跑仅测试用。 */
+	invokeSubmit?: (input: { needsApproval: boolean; why?: string; execute: () => Promise<{ text: string; error?: string }>; planArgs: Record<string, unknown> }) => Promise<{ callId?: string; status: string; reasonCode?: string; summary: string }>;
+}
+
+export const UNAUTHORIZED_JOB_REPLY = "作业不存在或无权访问。";
+
+const META_RETENTION_MS = 24 * 60 * 60_000;
+const LOG_PAGE_BYTES = 8192;
+/** 溢出落盘上限（与产物存储预留额度同量级；超限停止追加并标 truncated）。 */
+const OUT_FILE_MAX_BYTES = 64 * 1024 * 1024;
+
+export class JobRegistry {
+	private readonly options: JobProcessOptions;
+	/** spawnJob 的 record 字面量需与此内部类型一致（child/outFd/drain/timer 以 undefined 起始后赋值）。 */
+	private readonly jobs = new Map<string, JobRecord & {
+		child?: ChildProcess;
+		ring: Buffer;
+		ringStart: number; // 环形缓冲丢弃后的全局起始偏移
+		totalWritten: number;
+		outPath: string;
+		outFd?: number;
+		outBytes: number;
+		finalSettled: boolean;
+		drain?: NodeJS.Timeout;
+		timer?: NodeJS.Timeout;
+	}>();
+	private readonly now: () => number;
+
+	constructor(options: JobProcessOptions) {
+		this.options = options;
+		this.now = options.now ?? Date.now;
+		try {
+			fs.mkdirSync(path.join(options.config.stateDir, "tmp", "jobs"), { recursive: true, mode: 0o700 });
+		} catch { /* 写入时再试 */ }
+	}
+
+	/** 活跃作业数（并发上限判据；惰性清理过期元数据）。 */
+	get activeCount(): number {
+		this.sweepExpired();
+		let count = 0;
+		for (const job of this.jobs.values()) if (job.status === "running") count += 1;
+		return count;
+	}
+
+	/** 后端名（submit 的 ActionPlan.backend 记实际后端）。 */
+	backendName(): string {
+		return this.options.backend.name ?? "local";
+	}
+
+	private sweepExpired(): void {
+		const cutoff = this.now() - META_RETENTION_MS;
+		for (const [jobId, job] of this.jobs) {
+			if (job.status !== "running" && (job.endedAt ?? 0) < cutoff) {
+				this.jobs.delete(jobId);
+			}
+		}
+	}
+
+	ownerScopeOf(scope: SubmitInput["scope"]): string {
+		return this.options.scopeRefOf([scope.botId, scope.subject, scope.entry, scope.chatKey, scope.taskId]);
+	}
+
+	/**
+	 * 提交后台作业：门禁链（敏感/硬拒 → 只读免审 → reviewer → 审批）在 spawn 之前；
+	 * invokeSubmit 缺省时（测试注入）直接执行 execute。
+	 */
+	async submit(input: SubmitInput): Promise<{ ok: true; jobId: string; status: string; needsApproval?: boolean } | { ok: false; reason: string; reasonCode?: string }> {
+		this.sweepExpired();
+		const command = input.command.trim();
+		const ownerScope = this.ownerScopeOf(input.scope);
+		// 1. 敏感/硬拒（任何配置不可越过；0 进程创建）。
+		const gateVerdict = classifyScript(command, { sensitivePatterns: this.options.sensitivePatterns, hardDeny: this.options.hardDeny });
+		if (gateVerdict !== "run") {
+			return { ok: false, reason: gateVerdict === "reject-harddeny" ? "FORBIDDEN: 命令命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" : gateVerdict === "reject-sensitive" ? "DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。" : "REJECTED: 命令为空或超过长度上限。", reasonCode: gateVerdict };
+		}
+		if (this.activeCount >= this.options.config.jobsMaxActive) {
+			return { ok: false, reason: `并发作业已达上限（${this.options.config.jobsMaxActive}）；当前活跃 ${this.activeCount} 个，请等待既有作业完成或 stop 后重试。`, reasonCode: "job_limit" };
+		}
+		// 2. 只读免审 / reviewer / 审批判定。
+		let needsApproval = false;
+		let why: string | undefined;
+		if (!isReadOnlyCommand(command)) {
+			if (this.options.review) {
+				const review = await this.options.review(command);
+				if (review.verdict === "deny") {
+					return { ok: false, reason: `DENY: 自动审查拒绝该后台作业${review.reason ? `（${review.reason}）` : ""}。`, reasonCode: "reviewer_deny" };
+				}
+				if (review.verdict === "ask") {
+					if (!this.options.requestApproval) {
+						return { ok: false, reason: "DENIED: 该命令有副作用需人工确认，但当前无审批通道。", reasonCode: "approval_unavailable" };
+					}
+					needsApproval = true;
+					why = review.reason;
+				}
+			} else if (this.options.requestApproval) {
+				needsApproval = true;
+			}
+		}
+		// 3. 经受管管道提交（审计三事件 + 审批卡 managed；OP-4：submit callId 补记）。
+		const backendName = this.options.backend.name ?? "local";
+		const execute = async (): Promise<{ text: string; error?: string }> => {
+			const spawned = this.spawnJob(command, input.workspaceRoot, ownerScope, backendName, input.scope.taskId);
+			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。` };
+		};
+		if (input.invokeSubmit) {
+			const receipt = await input.invokeSubmit({ needsApproval, why, execute, planArgs: { commandDigest: digestOf(command), workspaceRoot: input.workspaceRoot } });
+			if (receipt.status !== "succeeded") {
+				return { ok: false, reason: receipt.reasonCode === "pending_approval" ? receipt.summary : `提交失败：${receipt.summary}`, reasonCode: receipt.reasonCode };
+			}
+			const jobId = /作业 (\S+) 已在后台启动/.exec(receipt.summary)?.[1];
+			const job = jobId ? [...this.jobs.values()].find((candidate) => candidate.jobId === jobId) : undefined;
+			if (job && receipt.callId) job.submitCallId = receipt.callId; // OP-4：审计映射补记
+			return job ? { ok: true, jobId: job.jobId, status: job.status } : { ok: false, reason: "作业注册失败。" };
+		}
+		const spawned = execute().then((result) => /作业 (\S+) 已在后台启动/.exec(result.text)?.[1]);
+		const jobId = await spawned;
+		return jobId ? { ok: true, jobId, status: "running" } : { ok: false, reason: "作业注册失败。" };
+	}
+
+	/** runProcess 同款语义的后台化 spawn：detached 进程组、超时/停止 SIGKILL、输出捕获 + 流式落盘。 */
+	private spawnJob(command: string, cwd: string, ownerScope: string, backendName: string, taskId?: string): { jobId: string } {
+		const jobId = `job_${randomUUID().slice(0, 8)}`;
+		const outPath = path.join(this.options.config.stateDir, "tmp", "jobs", `${jobId}.out`);
+		const record = {
+			jobId,
+			ownerScope,
+			workspaceRoot: cwd,
+			backend: backendName,
+			commandDigest: digestOf(command),
+			commandDisplay: redactText(command).replaceAll(/\s+/g, " ").slice(0, 80),
+			status: "running" as JobStatus,
+			exitCode: null as number | null,
+			startedAt: this.now(),
+			droppedBytes: 0,
+			truncated: false,
+			stdinOpen: true,
+			ring: Buffer.alloc(0) as Buffer,
+			ringStart: 0,
+			totalWritten: 0,
+			outPath,
+			outBytes: 0,
+			finalSettled: false,
+			child: undefined as ChildProcess | undefined,
+			outFd: undefined as number | undefined,
+			drain: undefined as NodeJS.Timeout | undefined,
+			timer: undefined as NodeJS.Timeout | undefined,
+		};
+		this.jobs.set(jobId, record);
+		try {
+			fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 });
+			record.outFd = fs.openSync(outPath, "w", 0o600);
+		} catch (err) {
+			log.warn("[jobs] 输出落盘打开失败（回退环形缓冲）:", (err as Error).message);
+			record.outFd = undefined;
+		}
+		const timeoutMs = this.options.config.jobsTimeoutMs;
+		const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", command], {
+			cwd,
+			env: codingEnv(cwd),
+			detached: true,
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		record.child = child;
+		const terminateGroup = (): void => {
+			if (!child.pid) return;
+			try { process.kill(-child.pid, "SIGKILL"); } catch { /* 进程组可能已退出 */ }
+		};
+		const timer = setTimeout(() => {
+			if (!record.finalSettled) {
+				this.settle(record, "timed_out", null);
+			}
+			terminateGroup();
+		}, timeoutMs);
+		record.timer = timer;
+		const appendChunk = (chunk: Buffer): void => {
+			// 环形缓冲：保留最近 ringBufferBytes，丢弃计数可查。
+			const capacity = this.options.config.jobsRingBufferBytes;
+			record.totalWritten += chunk.byteLength;
+			if (chunk.byteLength >= capacity) {
+				record.droppedBytes += record.ring.byteLength + chunk.byteLength - capacity;
+				record.ring = chunk.subarray(chunk.byteLength - capacity);
+				record.ringStart = record.totalWritten - record.ring.byteLength;
+			} else {
+				const merged = Buffer.concat([record.ring, chunk]);
+				if (merged.byteLength > capacity) {
+					const drop = merged.byteLength - capacity;
+					record.droppedBytes += drop;
+					record.ring = merged.subarray(drop);
+					record.ringStart = record.totalWritten - record.ring.byteLength;
+				} else {
+					record.ring = merged;
+				}
+			}
+			// 全量流式落盘（spill 关闭或超限时标 truncated）。
+			if (record.outFd !== undefined && this.options.config.jobsSpillEnabled) {
+				if (record.outBytes + chunk.byteLength > OUT_FILE_MAX_BYTES) {
+					record.truncated = true;
+					return;
+				}
+				try {
+					fs.writeSync(record.outFd, chunk);
+					record.outBytes += chunk.byteLength;
+				} catch (err) {
+					log.warn("[jobs] 输出落盘写入失败（回退纯截断）:", (err as Error).message);
+					record.truncated = true;
+				}
+			}
+		};
+		child.stdout?.on("data", appendChunk);
+		child.stderr?.on("data", appendChunk);
+		child.stdin?.on("error", () => { record.stdinOpen = false; });
+		child.once("exit", (code, signalName) => {
+			// 先落定者胜；迟到退出回调只做清理不覆盖终态。
+			if (!record.finalSettled) {
+				if (signalName === "SIGKILL" && record.status === "running") {
+					this.settle(record, "stopped", code);
+				} else {
+					this.settle(record, code === 0 ? "succeeded" : "failed", code);
+				}
+			}
+			terminateGroup();
+			record.drain = setTimeout(() => {
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+			}, 200);
+		});
+		child.once("error", (err) => {
+			log.warn("[jobs] 作业进程错误:", jobId, err.message);
+			if (!record.finalSettled) this.settle(record, "failed", null);
+		});
+		record.child = child;
+		void taskId;
+		return { jobId };
+	}
+
+	/** 唯一终态 CAS：finalSettled 先落定者胜；释放进程句柄与输出 fd（槽数归 0）。 */
+	private settle(record: { finalSettled: boolean; status: JobStatus } & JobRecord & { child?: ChildProcess; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout }, status: JobStatus, exitCode: number | null): void {
+		if (record.finalSettled) return;
+		record.finalSettled = true;
+		record.status = status;
+		record.exitCode = exitCode;
+		record.endedAt = this.now();
+		record.stdinOpen = false;
+		if (record.timer) clearTimeout(record.timer);
+		if (record.drain) clearTimeout(record.drain);
+		record.child = undefined;
+		if (record.outFd !== undefined) {
+			try { fs.closeSync(record.outFd); } catch { /* 已关闭 */ }
+			record.outFd = undefined;
+		}
+	}
+
+	/** 归属校验：ownerScope 不相等 → 统一安全回执（0 数据）。 */
+	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ring: Buffer; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; commandDisplay: string } } | { error: string } {
+		this.sweepExpired();
+		const record = this.jobs.get(jobId);
+		if (!record || record.ownerScope !== ownerScope) return { error: UNAUTHORIZED_JOB_REPLY };
+		return { record };
+	}
+
+	status(jobId: string, ownerScope: string): string {
+		const verdict = this.authorize(jobId, ownerScope);
+		if ("error" in verdict) return verdict.error;
+		const job = verdict.record;
+		const elapsed = Math.round(((job.endedAt ?? this.now()) - job.startedAt) / 1000);
+		return [
+			`作业 ${job.jobId}：${job.status}${job.exitCode !== null ? `（exit ${job.exitCode}）` : ""}`,
+			`运行 ${elapsed}s · 后端 ${job.backend}`,
+			`输出 ${job.totalWritten} 字节${job.droppedBytes > 0 ? `（环形丢弃 ${job.droppedBytes}）` : ""}${job.truncated ? " · 落盘已截断" : ""}`,
+			job.artifactId ? `产物 ${job.artifactId}` : "",
+			job.status === "running" ? "用 op=log 分页读取输出、op=stop 终止。" : "",
+		].filter(Boolean).join("\n");
+	}
+
+	list(ownerScope: string): string {
+		this.sweepExpired();
+		const mine = [...this.jobs.values()].filter((job) => job.ownerScope === ownerScope);
+		if (!mine.length) return "名下没有作业。";
+		return mine.map((job) => {
+			const elapsed = Math.round(((job.endedAt ?? this.now()) - job.startedAt) / 1000);
+			return `- ${job.jobId} · ${job.status}${job.exitCode !== null ? ` exit=${job.exitCode}` : ""} · ${elapsed}s · ${job.commandDisplay || job.commandDigest.slice(0, 12)}${job.submitCallId ? ` · submit=${job.submitCallId.slice(0, 8)}…` : ""}`;
+		}).join("\n");
+	}
+
+	/** log 分页：优先 .out 文件（完整），落盘不可用时回退环形缓冲；≤8KiB/页，码点边界收尾。 */
+	log(jobId: string, ownerScope: string, cursor?: string): { text: string; nextCursor?: string } | { error: string } {
+		const verdict = this.authorize(jobId, ownerScope);
+		if ("error" in verdict) return { error: verdict.error };
+		const job = verdict.record;
+		const offset = Math.max(0, Number(cursor ?? 0) || 0);
+		if (job.outFd === undefined && fs.existsSync(job.outPath) && this.options.config.jobsSpillEnabled) {
+			try {
+				const fd = fs.openSync(job.outPath, "r");
+				try {
+					const size = fs.fstatSync(fd).size;
+					if (offset >= size) return { text: job.totalWritten > offset ? "（游标位置超出已落盘范围）" : "（无更多输出）" };
+					const buffer = Buffer.alloc(Math.min(LOG_PAGE_BYTES, size - offset));
+					fs.readSync(fd, buffer, 0, buffer.byteLength, offset);
+					return this.page(job, offset, buffer);
+				} finally {
+					fs.closeSync(fd);
+				}
+			} catch {
+				// 落盘不可用 → 环形缓冲回退
+			}
+		}
+		// 环形缓冲窗口：仅保留最近 ringBufferBytes。
+		const availableFrom = Math.max(job.ringStart, offset);
+		if (availableFrom >= job.totalWritten) return { text: "（无更多输出）" };
+		const relative = availableFrom - job.ringStart;
+		const chunk = job.ring.subarray(relative, relative + LOG_PAGE_BYTES);
+		if (!chunk.byteLength) return { text: job.droppedBytes > 0 ? `（最早 ${job.droppedBytes} 字节已按环形策略丢弃，输出仅保留最近 ${this.options.config.jobsRingBufferBytes} 字节）` : "（无更多输出）" };
+		return this.page(job, availableFrom, chunk);
+	}
+
+	private page(job: { totalWritten: number }, offset: number, chunk: Buffer): { text: string; nextCursor?: string } {
+		let text = chunk.toString("utf8");
+		// UTF-8 码点边界收尾：截掉不完整的多字节序列尾部。
+		while (text.length && /[\u0080-\u00BF]$/.test(text)) text = text.slice(0, -1);
+		const next = offset + chunk.byteLength;
+		return {
+			text: `${text}${next < job.totalWritten ? `\n…（继续读取：op=log cursor=${next}）` : "\n（已到末尾）"}`,
+			...(next < job.totalWritten ? { nextCursor: String(next) } : {}),
+		};
+	}
+
+	/** wait：至多 waitMs（≤60s）；返回终态或仍在运行。 */
+	async wait(jobId: string, ownerScope: string, waitMs: number): Promise<string> {
+		const verdict = this.authorize(jobId, ownerScope);
+		if ("error" in verdict) return verdict.error;
+		const budget = Math.min(Math.max(0, waitMs), 60_000);
+		const deadline = this.now() + budget;
+		const record = verdict.record;
+		while (record.status === "running" && this.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, Math.min(200, deadline - this.now())));
+		}
+		return record.status === "running" ? `作业 ${jobId} 仍在运行（等待 ${Math.round(budget / 1000)}s 后返回）。` : this.status(jobId, ownerScope);
+	}
+
+	write(jobId: string, ownerScope: string, stdin: string): string {
+		const verdict = this.authorize(jobId, ownerScope);
+		if ("error" in verdict) return verdict.error;
+		const record = verdict.record;
+		if (record.status !== "running" || !record.stdinOpen || !record.child?.stdin) return `作业 ${jobId} 已${record.status}，无法写入输入。`;
+		const payload = Buffer.from(stdin, "utf8");
+		if (payload.byteLength > 8192) return "单次输入超过 8KiB 上限。";
+		try {
+			record.child.stdin.write(payload);
+			return `已写入 ${payload.byteLength} 字节到作业 ${jobId} 的 stdin。`;
+		} catch {
+			record.stdinOpen = false;
+			return `写入失败（stdin 管道已关闭）：作业 ${jobId}。`;
+		}
+	}
+
+	stop(jobId: string, ownerScope: string): string {
+		const verdict = this.authorize(jobId, ownerScope);
+		if ("error" in verdict) return verdict.error;
+		const record = verdict.record;
+		if (record.status !== "running") return `作业 ${jobId} 已${record.status}。`;
+		this.settle(record, "stopped", null);
+		if (record.child?.pid) {
+			try { process.kill(-record.child.pid, "SIGKILL"); } catch { /* 进程组已退出 */ }
+		}
+		return `作业 ${jobId} 已停止（SIGKILL 进程组）；执行槽已释放。`;
+	}
+
+	close(jobId: string, ownerScope: string, publish: (content: Buffer, ref: string) => string | undefined): string {
+		const verdict = this.authorize(jobId, ownerScope);
+		if ("error" in verdict) return verdict.error;
+		const record = verdict.record;
+		if (record.status === "running") return `作业 ${jobId} 仍在运行；请先 stop 或 wait。`;
+		if (record.artifactId) return `作业 ${jobId} 已关闭（产物 ${record.artifactId}）。`;
+		let content: Buffer;
+		try {
+			content = fs.readFileSync(record.outPath);
+		} catch {
+			content = record.ring;
+		}
+		if (!content.byteLength) {
+			this.jobs.delete(jobId);
+			return `作业 ${jobId} 已关闭（无输出留存）。`;
+		}
+		const artifactId = publish(content, jobId);
+		if (artifactId) {
+			record.artifactId = artifactId;
+			try { fs.rmSync(record.outPath, { force: true }); } catch { /* 尽力清理 */ }
+			return `作业 ${jobId} 输出已发布为授权产物 ${artifactId.slice(0, 24)}…（3 天 TTL；用 tool_result_read 分页读取）。`;
+		}
+		// 发布失败：保留 .out（落盘失败回退语义，不阻塞）。
+		return `作业 ${jobId} 输出留存于 ${record.outPath}${record.truncated ? "（已截断）" : ""}；产物发布失败，可稍后重试 close。`;
+	}
+}
+
+/** 命令摘要（作业元数据用；与审批绑定 digest 同构但独立作用域）。 */
+function digestOf(command: string): string {
+	// 轻量摘要：仅用于 list 展示与去重，非安全边界（安全判定走门禁链原文）。
+	return `${command.length.toString(36)}-${hashOf(command)}`;
+}
+
+function hashOf(command: string): string {
+	// 与 tool-invocation digestOf 区分（此处无 HMAC 需求，快速摘要即可）。
+	return createHash("sha256").update(command).digest("hex").slice(0, 16);
+}
