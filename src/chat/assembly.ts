@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -19,9 +21,11 @@ import { type CodingBashGate } from "../../tools/pi-coding.ts";
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
-import { buildManagedTools, registerCatalogEntries, toolAssemblyFor } from "./tool-assembly.ts";
+import { buildManagedTools, managedScopeRef, registerCatalogEntries, toolAssemblyFor } from "./tool-assembly.ts";
 import { createMcpGuard, readMcpSection } from "./mcp-assembly.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
+import { createDelegateTaskTool, DelegateRegistry } from "./delegate-tasks.ts";
+import { createTaskPanelTool, TaskPanelStore } from "./task-panel.ts";
 import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from "../../tools/web-search.ts";
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
@@ -221,7 +225,7 @@ export function createCodingBashGate(
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> } },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -304,6 +308,31 @@ export async function createChatResource(
 				task,
 				{ signal, createSession: opts.codingSessionFactory },
 			)));
+		}
+		// BRD-008 B（R07）：有界委派 + 私有任务面板（管理员单聊/终端操作员；冻结矩阵——
+		// 普通单聊/群聊/定时/子会话不注入：越权 0 执行的结构性保证）。
+		if (privileged && workspace) {
+			const delegateRegistry = new DelegateRegistry({
+				config,
+				agent: { config, runtime, workspace, bashGate: codingBashGate },
+			});
+			tools.push(createDelegateTaskTool({ registry: delegateRegistry, chatKey: opts.key, subject: opts.meta.fromUserid }));
+		}
+		if (privileged) {
+			const panelStore = new TaskPanelStore({
+				config,
+				chatKey: opts.key,
+				ownerScope: managedScopeRef(config.stateDir, opts.key),
+				push: opts.panelPush ? (text) => opts.panelPush!(opts.key, text) : undefined,
+				fileExists: workspace ? (relativePath) => {
+					try { return fs.existsSync(path.join(workspace.root(), relativePath)); } catch { return false; }
+				} : undefined,
+				artifactExists: (artifactId) => {
+					const page = toolAssemblyFor(config).results.readPage(artifactId, { scopeRef: managedScopeRef(config.stateDir, opts.key) });
+					return page.ok ? "ok" : page.reason === "expired" ? "expired" : "missing";
+				},
+			});
+			tools.push(createTaskPanelTool({ store: panelStore }));
 		}
 		// BRD-008 A：受管工具集（privileged 会话；tool_result_read/session_search/skills_list/
 		// skill_view/skill_manage/clarify/todo_list[/cronjob_manage]）+ 发现工厂（deferred 候选）。

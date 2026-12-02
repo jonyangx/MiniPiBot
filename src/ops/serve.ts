@@ -9,6 +9,7 @@ import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from ".
 import { WeComBotClient } from "../channel/wecom.ts";
 import { createA2aServer, createFileSkillResolver, fileSkillDescription } from "../channel/a2a-server.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
+import { runDueTaskPanelActions } from "../chat/task-panel.ts";
 import { reloadHotConfig } from "../config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { triggerRestartScript } from "./service.ts";
@@ -250,6 +251,11 @@ export async function serveMain(): Promise<void> {
 				skillReflection,
 				// BRD-008 §4.7：模型侧定时工作流管理器（仅企微管理员单聊注入 cronjob_manage）。
 				workflowManager: workflowManager ? { manage: (scope, input) => workflowManager.manage(scope, input as never) } : undefined,
+				// BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊）。
+				panelPush: client ? (chatKey, text) => {
+					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+					return undefined;
+				} : undefined,
 			});
 		},
 	});
@@ -441,6 +447,15 @@ ${instruction}`),
 		// BRD-008：模型侧 managed 工作流的到期触发与投递恢复（同一 60s sweeper）。
 		void workflowManager.tick().catch((err: unknown) => log.warn("[workflow] tick failed:", err));
 		void workflowManager.deliverPendingAll().catch((err: unknown) => log.warn("[workflow] delivery sweep failed:", err));
+		// BRD-008 B（R07）：任务面板到期动作（sweeper 挂点 + 持久化一次性触发；先写 firedAt 后推——
+		// 重复到期 0 重放，推送失败不重置，OBSP-3 口径）。
+		void runDueTaskPanelActions({
+			stateDir: config.stateDir,
+			push: client ? (chatKey, text) => {
+				if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+				return undefined;
+			} : undefined,
+		}).catch((err: unknown) => log.warn("[task-panel] due sweep failed:", err));
 	}, 60_000);
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
