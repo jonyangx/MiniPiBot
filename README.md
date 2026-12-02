@@ -44,6 +44,21 @@ Bot 默认每 10 轮单聊检查近期请求和记忆。发现有复用价值的
 
 管理员单聊中，通过 `/approve` 执行的 Bash 脚本出错时，Bot 会结合预期结果、退出状态和输出诊断。如果能安全重跑，Bot 会提交含验证步骤的修订稿，等待再次批准后执行。
 
+## 长期记忆与历史检索
+
+单聊用户可以让 Bot 记住跨会话生效的偏好和事实：直接说「记住 回答先给结论」「更正 先给结论 为 先列步骤」「忘掉 先列步骤」（内容前可加「画像：」或「记忆：」指定目标）。写入由宿主直接执行并回显结果；Bot 无法被网页或工具输出诱导写入长期记忆。
+
+```bash
+/memory status                     # 条目数量与容量
+/memory list                       # 全部条目
+/memory search 发布窗口 after:2026-06-01   # 查找历史对话（需 MINIPIBOT_MEMORY_HISTORY=1，默认关）
+/memory candidates                 # 审阅记忆候选（需 MINIPIBOT_MEMORY_CANDIDATES=1，默认关）
+/memory accept 1 · reject 1        # 确认或拒绝候选
+/memory clear entries|history|all  # 三档清除（带确认码）
+```
+
+长期记忆跨 `/new` 与重启生效；`/memory clear history` 只清除本单聊历史与索引，长期记忆保留；`/clear` 是管理员全局清空，两者不同。
+
 ## 企微定时任务
 
 在管理员单聊中直接描述频率、时间和任务，例如：

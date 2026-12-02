@@ -54,9 +54,16 @@ test("matches：/memory、自然语言记住/更正/忘掉、查历史均命中�
 	assert.ok(isMemoryCommand("记住 回答先给结论"));
 	assert.ok(isMemoryCommand("更正 先给结论 为 先列步骤"));
 	assert.ok(isMemoryCommand("忘掉 先列步骤"));
+	// 中段显式措辞（R3 宿主独占写路径，必须命中防静默丢失）。
+	assert.ok(isMemoryCommand("帮我记住 部署窗口是周日"));
+	assert.ok(isMemoryCommand("请记住 用中文回复"));
+	assert.ok(isMemoryCommand("帮我更正 先给结论 为 先列步骤"));
+	assert.ok(isMemoryCommand("记得忘掉 旧窗口约定"));
 	assert.ok(isMemoryCommand("查历史 发布窗口"));
 	assert.ok(!isMemoryCommand("今天天气怎么样"));
 	assert.ok(!isMemoryCommand("这个 bug 怎么修，记住是浮点误差就行了吗"));
+	assert.ok(!isMemoryCommand("我记住了你说的话"));
+	assert.ok(!isMemoryCommand("帮我看看这个怎么改"));
 });
 
 test("自然语言记住：写入并回显；画像目标与默认目标", async (t) => {

@@ -26,6 +26,7 @@ import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection
 import { CorrectionLearning, correctionsPrompt } from "../src/chat/correction-learning.ts";
 import { listEvolution } from "../src/chat/evolution.ts";
 import { ensureSoul } from "../src/chat/soul.ts";
+import { sanitizeId } from "../src/config/config.ts";
 import { fakeConfig } from "./helpers.ts";
 import { readConfigJson, writeConfigJson } from "../src/config/runtime-config.ts";
 
@@ -1152,4 +1153,65 @@ test("e2e: BRD-009 审批执行后 resume 自动续跑（宿主事件信封注�
 	assert.equal(resumeSettled.length, 1, "denied 不触发 resume");
 	assert.equal(resumed.length, 1, "denied 无新轮");
 	assert.equal(readFileSync(transcript, "utf8"), jsonl, "denied 仅被动 note：transcript 无新增");
+});
+
+test("e2e: BRD-011 装配级——memoryAdmin 注入真实 ChatResource，/memory 直答与 memory_* 工具同一 store 互见", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-mem-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:mem-e2e";
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset });
+	try {
+		// 装配级断言：ChatResource 暴露 memoryAdmin（/memory 直答入口存在）。
+		const admin = resource.memoryAdmin?.();
+		assert.ok(admin, "ChatResource 应注入 memoryAdmin");
+		// R3 安全规则：模型侧仅 memory_read（写路径 = 宿主直答，间接输入无权发起持久化）。
+		const sessionTools = (resource.session as unknown as AgentSession).getActiveToolNames();
+		assert.ok(sessionTools.includes("memory_read"), "单聊装配应含 memory_read");
+		assert.ok(!sessionTools.includes("memory_add") && !sessionTools.includes("memory_replace") && !sessionTools.includes("memory_remove"),
+			`模型不应持有写工具（宿主直答独占写路径）: ${sessionTools.join(",")}`);
+		void t;
+		// 宿主直答写路径（R3）：自然语言「记住…」开头 → 宿主经 pi-memory 落盘 → /memory list 立即可见。
+		const router = new ChatRouter({
+			ttlMs: 60_000, maxActiveSessions: 2, timeoutMs: 5_000, create: async () => resource,
+			commands: defaultCommands(),
+		});
+		try {
+			assert.match(await router.handle(key, "记住 回答先给结论", meta), /已保存/, "宿主直答执行持久化");
+			assert.match(await router.handle(key, "/memory list", meta), /回答先给结论/, "list 立即读到新值（R3）");
+			assert.match(await router.handle(key, "/memory", meta), /长期记忆（MEMORY）：1 条/);
+			// 更正与忘掉（同一宿主路径）。
+			assert.match(await router.handle(key, "更正 回答先给结论 为 回答先列步骤", meta), /已更正/);
+			assert.match(await router.handle(key, "/memory list", meta), /先列步骤/);
+			// 中段显式措辞（R3：宿主独占写路径下「帮我记住」也必须命中，否则静默丢失）。
+			assert.match(await router.handle(key, "帮我记住 部署窗口是周日", meta), /已保存/);
+			assert.match(await router.handle(key, "/memory list", meta), /部署窗口/);
+		} finally { await router.disposeAll(); }
+	} finally { resource.detach?.(); await resource.session.dispose(); }
+});
+
+test("e2e: BRD-011 R2 降级——scope 目录被同名文件占位时聊天装配成功且 memoryAdmin 缺席", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-mem-degrade-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u2" };
+	const key = "bot:u:mem-degrade";
+	// 用 sanitizeId 精确计算 scope 目录路径，并以同名**文件**占位 → createMemoryScope 抛错。
+	const scopePath = path.join(dir, "memories", sanitizeId(key));
+	mkdirSync(path.dirname(scopePath), { recursive: true });
+	writeFileSync(scopePath, "blocker");
+	try {
+		// R2 降级：createChatResource 不抛——聊天继续，memoryAdmin 缺席（无记忆工具、无快照）。
+		const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset });
+		try {
+			assert.equal(resource.memoryAdmin?.(), undefined, "降级后无 memoryAdmin");
+			const degradedTools = (resource.session as unknown as AgentSession).getActiveToolNames();
+			assert.ok(!degradedTools.some((n: string) => n.startsWith("memory_")), "降级后无 memory_* 工具");
+		} finally { resource.detach?.(); await resource.session.dispose(); }
+	} finally { rmSync(scopePath, { force: true }); }
 });
