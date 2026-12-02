@@ -638,10 +638,16 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		const hard = await tool("bash").execute("test", { command: "mkfs.ext4 /dev/sda" });
 		assert.match(JSON.stringify(hard), /FORBIDDEN/);
 		// 3) 普通命令（无 reviewer）：审批卡文本（本轮不执行）
-		const card = await tool("bash").execute("test", { command: "echo coding-e2e-gated" });
+		// 3) BRD-006 R1：只读命令直接执行、不出卡、不付 reviewer（echo 在只读清单内）。
+		const readonly = await tool("bash").execute("test", { command: "echo coding-e2e-readonly" });
+		assert.match(JSON.stringify(readonly), /coding-e2e-readonly/, "只读命令放行并执行");
+		assert.doesNotMatch(JSON.stringify(readonly), /需要你的确认/, "只读命令不出审批卡");
+		// 4) 有副作用命令（无 reviewer）：审批卡文本（本轮不执行）
+		const card = await tool("bash").execute("test", { command: "touch coding-e2e-gated" });
 		assert.match(JSON.stringify(card), /想执行以下命令，需要你的确认/);
 		assert.match(JSON.stringify(card), /标记原因：/);
-		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
+		assert.match(JSON.stringify(card), /标记原因：/);
+		assert.doesNotMatch(JSON.stringify(card), /"exitCode":0/, "卡轮不执行命令");
 		// 4) 技能正文只读放行：read 可按绝对路径读 <stateDir>/skills（loadSkills 子会话要能加载 SKILL.md）；write 仍拒。
 		const skillBody = await tool("read").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md") });
 		assert.match(JSON.stringify(skillBody), /gate-skill-body/, "read 只读放行技能正文");
@@ -677,7 +683,7 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		assert.match(JSON.stringify(delegated), /工作区/, "委派结果宿主标注工作区路径");
 		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
-		assert.match(reply ?? "", /ran:echo coding-e2e-gated/);
+		assert.match(reply ?? "", /ran:touch coding-e2e-gated/);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 

@@ -54,6 +54,8 @@ export interface AppConfig {
 	skillReflectionTurns: number;
 	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
 	execReviewer: boolean;
+	/** BRD-006 R2：副作用后置校验追加清单（union 只增不减；空值回落默认）。 */
+	execReviewerSideEffects: string[];
 	/** 单个附件下载大小（MiB），默认 100，最高 100。 */
 	attachmentMaxMiB?: number;
 	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
@@ -78,6 +80,8 @@ export interface AppConfig {
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
 	toolCallLimit: number;
+	/** BRD-006 R4：工具结果溢出阈值（字符；超出落盘返回桩）。 */
+	toolResultMaxChars: number;
 	adminUserids: string[];
 	fetchDnsServers?: string[];
 	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1 给普通单聊开放白名单运维命令。 */
@@ -294,6 +298,8 @@ export function loadConfig(): AppConfig {
 		skillReflection: envf("MINIPIBOT_SKILL_REFLECTION", "1") === "1",
 		skillReflectionTurns: positiveInt("MINIPIBOT_SKILL_REFLECTION_TURNS", 10, envf),
 		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
+		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
+		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
 		correctionLearning: envf("MINIPIBOT_CORRECTION_LEARNING", "1") === "1",
@@ -315,6 +321,8 @@ export function loadConfig(): AppConfig {
 			return level;
 		})(),
 		toolCallLimit: positiveInt("MINIPIBOT_TOOL_CALL_LIMIT", 20, envf),
+		// BRD-006 R4：溢出落盘阈值（对齐 Hermes 100K；env 可调）。
+		toolResultMaxChars: positiveInt("MINIPIBOT_TOOL_RESULT_MAX_CHARS", 100_000, envf),
 		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
 		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
 		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持

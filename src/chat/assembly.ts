@@ -50,6 +50,9 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			cwd: config.stateDir,
 			sensitivePatterns: config.sensitivePatterns,
 			hardDeny: config.shellHardDeny,
+			// BRD-006 R4：超阈值完整输出落盘返回桩（首尾预览+分页读取提示），不再纯截断。
+			stateDir: config.stateDir,
+			resultMaxChars: config.toolResultMaxChars,
 		}),
 		adminExtraTools: [createFetchUrlTool(fetchOptions), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
 		readPublicPage: (url) => readPublicPage(url, fetchOptions),
@@ -189,6 +192,8 @@ export async function createChatResource(
 				cwd: config.stateDir,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
+				stateDir: config.stateDir,
+				resultMaxChars: config.toolResultMaxChars,
 				needsApprovalVerdict: true,
 				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
 				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），

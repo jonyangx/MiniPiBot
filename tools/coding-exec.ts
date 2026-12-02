@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { log } from "../src/infra/logger.ts";
 import { classifyScript } from "./script-shell.ts";
+import { matchesReadOnly } from "./bash.ts";
 import { localCodingBackend, type CodingExecutionBackend } from "./coding-backend.ts";
 
 const LIMIT = 128 * 1024;
@@ -23,10 +25,34 @@ export interface CodingCommandOptions {
 	/** 审批钩子：返回审批卡文本（等待用户 /approve，本轮不执行）或 null（已放行直接执行）；why = 审查理由（Hermes 式 Why it was flagged）。 */
 	requestApproval?: (command: string, why?: string) => Promise<string | null>;
 	/**
+	 * BRD-006 R1：只读免审清单开关（默认开）。只读命令（与 chat 侧同一份 matchesReadOnly）
+	 * 直接放行，不付 reviewer 调用、不出卡——但敏感/硬拒/重定向判定仍先行。
+	 */
+	readOnlyBypass?: boolean;
+	/**
 	 * R6 执行后端（门禁链判定通过后接管执行段）：local（默认，bash -c 直跑宿主）/
 	 * docker 持久容器。后端不改变任何批准语义；docker 不可用时明确报错、不静默回退 local。
 	 */
 	backend?: CodingExecutionBackend;
+}
+
+/**
+ * BRD-006 R1：只读判定（与 chat 侧单源）。
+ * 编码命令是 shell 串，因此只接受「单条命令、无重定向/管道/命令链接」的形态才走免审——
+ * 写重定向与管道会把只读动词变成副作用面（`cat a > b`、`ls | xargs rm`），
+ * 这类一律回落到 reviewer/审批链。
+ */
+export function isReadOnlyCommand(command: string): boolean {
+	const text = command.trim();
+	if (!text) return false;
+	// 任何 shell 控制符（重定向/管道/链接/子 shell）都不算只读。
+	if (/[><|;&`$()\\\n]/.test(text)) return false;
+	return matchesReadOnly(text);
+}
+
+/** 审计：只读免审留痕（可复盘谁在何时少付了一次 reviewer 调用）。 */
+function logReadOnly(command: string): void {
+	log.info("[coding-exec] readonly bypass", { command: command.slice(0, 120) });
 }
 
 /**
@@ -60,6 +86,14 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	if (verdict === "reject") {
 		emit("REJECTED: 命令为空或超过长度上限。");
 		return { exitCode: 1 };
+	}
+	// BRD-006 R1：只读免审（与 chat 侧同一份 matchesReadOnly 清单）——
+	// 敏感/硬拒/穿越已在上方判完，这里只放行无副作用诊断命令，不付 reviewer 调用也不出卡。
+	// 含重定向/管道的命令不进入只读分支（写副作用不在只读语义内）。
+	if (opts.readOnlyBypass !== false && isReadOnlyCommand(command)) {
+		logReadOnly(command);
+		const backend = opts.backend ?? localCodingBackend();
+		return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
 	}
 	// 2. auto-reviewer（可用时）：deny 拒；ask 无审批钩子时 fail-closed 拒并提示
 	if (opts.review) {

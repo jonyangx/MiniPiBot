@@ -12,6 +12,44 @@ export interface ExecReviewVerdict {
 const ASK_VERDICT: ExecReviewVerdict = { verdict: "ask", reason: "" };
 
 /**
+ * BRD-006 R2：副作用后置校验清单（宿主维护，不信任模型输出）。
+ * reviewer 判 allow 但命令文本命中任一模式 → 自动升 ask（附降级理由）。
+ * union 语义：env 追加只增不减（同 MINIPIBOT_SENSITIVE_PATTERNS）；空值回落默认。
+ */
+const DEFAULT_SIDE_EFFECT_PATTERNS = [
+	"rm ", "rmdir ", "unlink ", "shred ", "truncate ",
+	"mv ", "cp ", "dd ", "tee ", "chmod ", "chown ", "chgrp ", "ln ",
+	">", "tee", "sed -i", "install ",
+	"apt ", "apt-get ", "npm install", "npm i ", "yarn add", "pnpm add", "pip install", "pip3 install", "brew install",
+	"git push", "git reset", "git checkout", "git clean", "git commit", "git rebase", "git stash",
+	"curl -o", "curl --output", "wget ", "scp ", "rsync ", "sftp ",
+	"ssh ", "nc ", "netcat ", "telnet ",
+	"systemctl restart", "systemctl stop", "systemctl start", "systemctl enable", "systemctl disable",
+	"reboot", "shutdown", "halt", "poweroff", "mkfs", "fdisk", "parted",
+	"kill ", "pkill ", "killall ", "crontab ", "useradd ", "usermod ", "passwd ",
+];
+
+/** 命令文本是否命中副作用模式（大小写不敏感子串，行级拆分后逐行判）。 */
+export function hasSideEffectPattern(command: string, extra: string[] = []): boolean {
+	const patterns = [...DEFAULT_SIDE_EFFECT_PATTERNS, ...extra.map((p) => p.trim()).filter(Boolean)];
+	const lines = command.toLowerCase().split(/[\r\n;]+/).map((line) => line.trim()).filter(Boolean);
+	return patterns.some((pattern) => lines.some((line) => line.includes(pattern)));
+}
+
+/** 侧效果后置校验：reviewer 判 allow 时调用——具副作用的 allow 降级为 ask（D2 裁定：不信任模型输出）。 */
+export function downgradeAllowIfSideEffect(
+	verdict: ExecReviewVerdict,
+	command: string,
+	extra: string[] = [],
+): ExecReviewVerdict {
+	if (verdict.verdict !== "allow") return verdict;
+	if (!hasSideEffectPattern(command, extra)) return verdict;
+	const reason = `模型判 allow 但命令文本含副作用模式（写/删/装包/提交/网络外发类），已升级人工确认。原判理由：${verdict.reason || "（无）"}`;
+	log.info("[exec-reviewer] allow downgraded to ask (side-effect pattern)", { command: command.slice(0, 120) });
+	return { verdict: "ask", reason };
+}
+
+/**
  * 命令风险自动审查员：白名单未命中命令在转人工审批卡之前先经一次轻量 LLM 判决。
  * - allow：只读/无副作用 → 本次放行（不记忆，下次再审）；
  * - deny：明显破坏性/越权 → 拒并带理由（模型可改用更安全的等价命令或让用户确认）；
@@ -44,7 +82,9 @@ export function createExecReviewer(
 			if (start < 0 || end <= start) return ASK_VERDICT;
 			const doc = JSON.parse(raw.slice(start, end + 1)) as Partial<ExecReviewVerdict>;
 			if (doc.verdict === "allow" || doc.verdict === "deny" || doc.verdict === "ask") {
-				const verdict = { verdict: doc.verdict, reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "" };
+				const parsed: ExecReviewVerdict = { verdict: doc.verdict, reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "" };
+				// BRD-006 R2：宿主后置校验——allow 但命令具副作用模式 → 升 ask（不信任模型输出）。
+				const verdict = downgradeAllowIfSideEffect(parsed, command, config.execReviewerSideEffects);
 				// 审批架构 O3（审计）：每次判决留痕——可观测、可复盘（reviewer 误判可回溯）。
 				log.info("[exec-reviewer] verdict", { verdict: verdict.verdict, command: command.slice(0, 120), reason: verdict.reason.slice(0, 80) });
 				return verdict;

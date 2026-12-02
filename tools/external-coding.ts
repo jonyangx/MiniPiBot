@@ -5,6 +5,7 @@ import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { mountsForRoot, resolveCodingSandbox } from "./coding-sandbox.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
+import { spillResult } from "../src/infra/spillover.ts";
 
 export type ExternalCodingEngine = "claude" | "agy";
 
@@ -48,7 +49,11 @@ export async function runExternalCoding(config: AppConfig, root: string, engine:
 		if ("is_error" in reply && reply.is_error === true) throw new Error(`${engine} CLI 报告任务失败。`);
 		for (const field of ["result", "response", "message", "text"] as const) {
 			const text = (reply as Record<string, unknown>)[field];
-			if (typeof text === "string" && text.trim()) return text.slice(0, 20_000);
+			// BRD-006 R4：超阈值完整结果落盘返回桩（首尾预览+分页读取提示），不再纯截断丢尾。
+			if (typeof text === "string" && text.trim()) {
+				const spilled = spillResult({ stateDir: config.stateDir, tool: `engine-${engine}`, output: text, maxChars: config.toolResultMaxChars });
+				return spilled?.stub ?? text.slice(0, 20_000);
+			}
 		}
 	}
 	throw new Error(`${engine} CLI 没有返回可识别的任务结果。`);

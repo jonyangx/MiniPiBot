@@ -93,7 +93,7 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 
 ## 命令审批与停止
 
-管理员单聊开启命令审批（默认开启，`MINIPIBOT_APPROVAL_MODE=admin`）：模型请求的白名单外命令不会执行，而是回复审批卡——回复 `/approve` 仅本次执行、`/approve session` 本会话内同命令免批、`/approve always` 永久放行（写入 `<stateDir>/approvals.json`）、`/deny` 取消；60 秒未回复自动取消。`/approvals list` 与 `/approvals clear` 管理永久放行列表。敏感目标与硬拒清单命令先于审批直接拒绝，不可经审批放行；shell 元字符命令（管线/重定向）维持拒绝。
+管理员单聊开启命令审批（默认开启，`MINIPIBOT_APPROVAL_MODE=admin`）：模型请求的白名单外命令不会执行，而是回复审批卡。只读诊断命令（ls/cat/grep/git status 等，聊天与编码两侧同一份清单）直接执行不打扰；自动审查（reviewer）判「放行」的命令若含写文件/装包/提交/网络外发等副作用，仍会升级为审批卡（不信任模型裁决）——回复 `/approve` 仅本次执行、`/approve session` 本会话内同命令免批、`/approve always` 永久放行（写入 `<stateDir>/approvals.json`）、`/deny` 取消；60 秒未回复自动取消。`/approvals list` 与 `/approvals clear` 管理永久放行列表。敏感目标与硬拒清单命令先于审批直接拒绝，不可经审批放行；shell 元字符命令（管线/重定向）维持拒绝。
 
 处理过程中发送 `/stop` 可中止当前任务：在途轮以「已停止本轮处理」结束，排队消息回执未处理；若该会话有正在编排的任务工作单（见下），当前阶段一并中止。编码任务（编码工作区与外部 CLI）的超时预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600 秒）。
 
@@ -211,6 +211,7 @@ sudo journalctl -u minipibot -f
 | `channels.json` | 企微通道配置，可用 `setup channel wecom` 管理 |
 | `jobs.json`、`hooks.json` | 定时任务和事件钩子 |
 | `tasks/` | 任务工作单记录（每会话最近 10 份，`/task` 命令管理） |
+| `tmp/spillover/` | 超过 10 万字符的工具输出全文（`read` 可分页读取，3 天过期清理） |
 | `sessions/`、`memories/` | 持久会话和按会话隔离的记忆 |
 | `skills/`、`extensions/` | 运营者安装的本地技能和扩展 |
 | `launcher.pid`、`logs/` | 后台脚本的进程记录和日志 |

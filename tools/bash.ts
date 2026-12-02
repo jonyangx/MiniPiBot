@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { spillResult } from "../src/infra/spillover.ts";
 
 const execFileP = promisify(execFile);
 
@@ -240,6 +241,10 @@ export function createBashTool(opts: {
 	timeoutMs?: number;
 	maxOutputChars?: number;
 	cwd?: string;
+	/** BRD-006 R4：溢出落盘目录（<stateDir>）；传入后输出超 toolResultMaxChars 时写 spillover 文件返回桩，不再纯截断。 */
+	stateDir?: string;
+	/** BRD-006 R4：溢出阈值（默认 100K 字符，建议传 config.toolResultMaxChars）。 */
+	resultMaxChars?: number;
 	/** 敏感目标子串（命中即拒，白名单也不可越过）；不传 = 不启用该层 */
 	sensitivePatterns?: string[];
 	/** 硬拒清单（argv 首词，`*` 后缀通配；任何配置不可越过）；不传 = 不启用该层 */
@@ -254,6 +259,14 @@ export function createBashTool(opts: {
 }): ToolDefinition {
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
+	// BRD-006 R4：超阈值的完整输出落盘返回桩（写入失败回退纯截断）；未配置 stateDir = 维持旧行为。
+	const withSpillover = (output: string): string => {
+		const spilled = opts.stateDir
+			? spillResult({ stateDir: opts.stateDir, tool: "bash", output, maxChars: opts.resultMaxChars })
+			: undefined;
+		if (spilled) return spilled.stub;
+		return truncate(output);
+	};
 	const parameters = {
 		type: "object",
 		properties: {
@@ -334,7 +347,7 @@ export function createBashTool(opts: {
 					maxBuffer: 4 * 1024 * 1024,
 					encoding: "utf8",
 				});
-				return textResult(truncate([stdout, stderr].filter(Boolean).join("\n") || "(no output)"));
+				return textResult(withSpillover([stdout, stderr].filter(Boolean).join("\n") || "(no output)"));
 			} catch (err) {
 				const e = err as { stdout?: string; stderr?: string; killed?: boolean; code?: string | number; message?: string };
 				const output = [e.stderr, e.stdout, e.message].filter(Boolean).join("\n");
