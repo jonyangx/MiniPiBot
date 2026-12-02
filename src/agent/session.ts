@@ -259,6 +259,9 @@ export async function createBotSession(opts: {
 				loadConfig: () => unknown;
 				startupWaitMs: number;
 				createTransport: (entry: { name: string; config: Record<string, unknown> }, cwd: string, authProvider: unknown) => unknown;
+				/** C 批（FR-3②）：OAuth headless——openUrl no-op + updateConfig no-op。 */
+				openUrl: (url: string) => void;
+				updateConfig: () => void;
 			}) => InlineExtension;
 			// agentDir 可能尚不存在（MCP 扩展缺省写 mcp.log / mcp-auth.json 到该目录）。
 			try { fs.mkdirSync(config.agentDir, { recursive: true }); } catch { /* 已存在/无权限时由 SDK 兑底 */ }
@@ -266,6 +269,15 @@ export async function createBotSession(opts: {
 				loadConfig: () => buildLoadedMcpConfig(config.stateDir),
 				startupWaitMs: 10_000,
 				createTransport: createMcpTransportFactory(),
+				// C 批（FR-3②/C4）：OAuth headless 三接线——openUrl no-op（绝不打开平台浏览器）；
+				// updateConfig no-op（配置单源，防 SDK 缺省写散落 mcp.json）；credentials 走 SDK 缺省
+				// agentDir（mcp-auth.json 落 Bot 自有目录 0600——B 已 mkdir，02 §4.3②）。
+				openUrl: () => {
+					log.debug("[mcp] openUrl suppressed（headless——授权 URL 经宿主投递）");
+				},
+				updateConfig: () => {
+					log.debug("[mcp] updateConfig suppressed（配置单源 config.json）");
+				},
 			});
 		})()
 		: undefined;

@@ -118,7 +118,8 @@ test("mcp server 语义校验：codemode/oauth/sse/timeout>120/非法 group/坏�
 		const errors = mcpServerErrors(dir);
 		const messages = errors.map((entry) => entry.error).join("\n");
 		assert.match(messages, /codemode/);
-		assert.match(messages, /oauth\/sse/);
+		assert.match(messages, /oauthEntry=false/);
+		assert.match(messages, /sseAdapter=false/);
 		assert.match(messages, /timeout/);
 		assert.match(messages, /group/);
 		assert.match(messages, /command\+args|url/);

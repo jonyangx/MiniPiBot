@@ -82,3 +82,26 @@ test("P2/P3 默认拒绝终态形态：sampling/prompts/elicitation 配置键 pr
 });
 
 
+
+
+test("P4 OAuth 入口面核验：signInMcpServer 未从 SDK 顶层导出（PKCE 流 probe-gated）", async () => {
+	// C 批（FR-3②/Q-3）：oauth.d.ts 定义 signInMcpServer/McpOAuthCredentialStore，但 exports map
+	// 仅 "."/"./rpc-entry"——深层 mcp/oauth 不可导入 → PKCE 授权流 probe-gated（与 sampling 同口径）。
+	const { fileURLToPath } = await import("node:url");
+	const fs = await import("node:fs");
+	const path = await import("node:path");
+	const entryPath = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+	const sdkRoot = path.dirname(path.dirname(entryPath));
+	const pkg = JSON.parse(fs.readFileSync(path.join(sdkRoot, "package.json"), "utf8")) as { exports?: Record<string, unknown> };
+	const exportKeys = Object.keys(pkg.exports ?? {});
+	assert.deepEqual(exportKeys, [".", "./rpc-entry"], "SDK exports 仅主入口与 rpc-entry（mcp/oauth 深层不可导入）");
+	// oauth.d.ts 内部定义在位（架构设计目标实核）。
+	const oauthDts = fs.readFileSync(path.join(sdkRoot, "dist/extensions/mcp/oauth.d.ts"), "utf8");
+	assert.ok(oauthDts.includes("signInMcpServer"), "oauth.d.ts 定义 signInMcpServer（内部 API，exports 不可达）");
+	assert.ok(oauthDts.includes("McpSignInPrompt"), "oauth.d.ts 定义 McpSignInPrompt（内部 API）");
+	// mcp/index.d.ts 四选项在位（credentials/openUrl/updateConfig/createTransport——本批接线面）。
+	const mcpIndexDts = fs.readFileSync(path.join(sdkRoot, "dist/extensions/mcp/index.d.ts"), "utf8");
+	for (const option of ["credentials", "openUrl", "updateConfig", "createTransport", "logPath"]) {
+		assert.ok(mcpIndexDts.includes(option + "?") || mcpIndexDts.includes(option + "?:") || mcpIndexDts.includes(option), `McpExtensionOptions.${option} 接缝在位`);
+	}
+});
