@@ -22,6 +22,7 @@ export const ICON = {
 	job: "🗓️", // 定时任务
 	queue: "⏳", // 排队 / 稍候
 	note: "📎", // 附带说明
+	resume: "📋", // 审批续跑 / 宿主事件唤醒（BRD-009）
 	warn: "⚠️", // 提醒
 	error: "❌", // 失败
 	ok: "✅", // 成功

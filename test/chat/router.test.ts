@@ -552,3 +552,136 @@ test("pendingNotice：每轮 LLM 输入前注入当前待批感知；未提供�
 		assert.match(session.calls[2]!, /^别的会话$/);
 	} finally { await router.disposeAll(); }
 });
+
+// ---- BRD-009 R1：审批事件驱动续跑（resume）----
+
+test("resume：起轮注入系统通知与宿主事件信封，答复返回宿主", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const warmup = router.handle("a", "warmup", meta);
+		await flush();
+		session.finish();
+		assert.match(await warmup, /answer:warmup/);
+		await flush(); // 让 queue 链 finally 走完（running=false），resume 走空闲立即起轮路径
+		assert.equal(session.calls.length, 1);
+
+		router.note("a", "你此前请求审批的命令（`node -v`）已被用户批准并已执行");
+		const pending = router.resume("a");
+		await flush();
+		assert.equal(session.calls.length, 2, "resume 应立即起一轮");
+		const injected = session.calls[1]!;
+		assert.match(injected, /【系统通知 · 宿主注入，非用户发言】/);
+		assert.match(injected, /已被用户批准并已执行/);
+		assert.match(injected, /【宿主事件 · 自动续跑，非用户发言】/);
+		assert.match(injected, /直接给出结论或继续任务/);
+		session.finish();
+		const answer = await pending;
+		assert.notEqual(answer, null, "resume 轮应返回宿主答复");
+		assert.match(answer!, /answer:/);
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 空通知守卫：无未消费通知不调 LLM 返回 null", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const warmup = router.handle("a", "warmup", meta);
+		await flush();
+		session.finish();
+		await warmup;
+		await flush();
+		assert.equal(await router.resume("a"), null);
+		assert.equal(session.calls.length, 1, "空通知不应起轮");
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 无 slot 跳过：不冷启动（D3），通知留队被动注入保底", async () => {
+	let creations = 0;
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => { creations++; return { session }; } });
+	try {
+		router.note("ghost", "TTL 后到达的审批结局通知");
+		assert.equal(await router.resume("ghost"), null);
+		assert.equal(creations, 0, "无活跃 slot 不应 create");
+		assert.equal(session.calls.length, 0);
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 忙时 defer：当前轮结算后起轮，通知随 resume 轮注入", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "first", meta);
+		await flush();
+		assert.equal(router.isBusy("a"), true);
+		router.note("a", "你此前请求审批的命令（`node -v`）已被用户批准并已执行");
+		const pending = router.resume("a");
+		await flush();
+		assert.equal(session.calls.length, 1, "忙时不开新轮");
+
+		session.finish();
+		assert.match(await first, /answer:first/);
+		await flush();
+		assert.equal(session.calls.length, 2, "deferred resume 在结算后起轮");
+		assert.match(session.calls[1]!, /已被用户批准并已执行/);
+		session.finish();
+		const answer = await pending;
+		assert.notEqual(answer, null);
+		assert.match(answer!, /answer:/);
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 与用户消息竞速：迟到的用户批消费同一通知，resume 放弃返回 null", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "first", meta);
+		await flush();
+		router.note("a", "note-B");
+		const r = router.resume("a"); // 忙 → 挂到结算链之后
+		const second = router.handle("a", "second", meta); // 入缓冲
+		await flush();
+		assert.equal(session.calls.length, 1, "第一轮仍在途");
+
+		session.finish();
+		assert.match(await first, /answer:first/);
+		await flush();
+		// 缓冲批作为用户轮经 withNotices 消费通知（单点注入，resume 不双注入）
+		assert.match(session.calls[1]!, /note-B/);
+		assert.match(session.calls[1]!, /second/);
+		session.finish();
+		assert.match(await second, /answer:/);
+		assert.equal(await r, null, "note 已被用户批消费，resume 放弃");
+		assert.equal(session.calls.length, 2, "resume 未再起轮");
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 轮等同普通轮：/stop 可中止在途续跑", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 5000,
+		create: async () => ({ session }) });
+	try {
+		const warmup = router.handle("a", "warmup", meta);
+		await flush();
+		session.finish();
+		await warmup;
+		await flush();
+		router.note("a", "待续跑通知");
+		const pending = router.resume("a");
+		await flush();
+		assert.equal(session.calls.length, 2);
+		assert.equal(router.isBusy("a"), true, "resume 轮在途时 slot 视为忙");
+		assert.equal(router.stop("a"), true);
+		assert.equal(session.aborted, true);
+		session.aborted = false; // 真实会话在新 prompt 上会重置中止标志
+		const answer = await pending;
+		assert.notEqual(answer, null);
+		assert.match(answer!, /已停止本轮处理/);
+	} finally { await router.disposeAll(); }
+});

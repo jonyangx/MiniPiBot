@@ -257,13 +257,14 @@ test("loadConfig 运行段不进分层（approval.always/models.enabled 等由�
 
 test("reloadHotConfig：config.json 变更原地更新（返回变更键）；env 显式设置不覆盖；无效 config.json 跳过", (t) => {
 	const dir = tmp(t);
-	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns"> = {
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "approvalResume"> = {
 		bashAllowlist: ["uptime"],
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,
 		skillReflection: true,
 		skillReflectionTurns: 10,
+		approvalResume: true,
 	};
 	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
 		bash: { allowlist: ["uptime", "date"] },
@@ -308,4 +309,46 @@ test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒�
 	// 未知键拒绝
 	assert.equal(runSetupCommand(config, ["config", "--set", "pairing.admins", '["x"]']), 1, "运行段不可经 setup 写");
 	assert.equal(runSetupCommand(config, ["config", "--set", "nope.key", "1"]), 1);
+});
+
+/* ---------------- BRD-009 R5：approval.resume 热加载与分层 ---------------- */
+
+test("reloadHotConfig approval.resume：config.json 变更原地更新（返回变更键）；重跑无变更；env 显式设置不覆盖", (t) => {
+	const dir = tmp(t);
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "approvalResume"> = {
+		bashAllowlist: ["uptime"],
+		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
+		toolCallLimit: 20,
+		toolResultMaxChars: 100_000,
+		skillReflection: true,
+		skillReflectionTurns: 10,
+		approvalResume: true,
+	};
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ approval: { resume: false } }));
+	assert.deepEqual(reloadHotConfig(dir, config), ["approval.resume"], "唯一变更键");
+	assert.equal(config.approvalResume, false, "原地更新已活的 config 对象（读点每次取值，无需 retire）");
+	// 重跑无变更
+	assert.deepEqual(reloadHotConfig(dir, config), []);
+	// env 显式设置：热加载不覆盖（config.json 改回 true 也不生效，值保持 false）
+	withEnv(t, { MINIPIBOT_APPROVAL_RESUME: "1" }, () => {
+		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ approval: { resume: true } }));
+		assert.deepEqual(reloadHotConfig(dir, config), [], "env 设置时热键不更新");
+		assert.equal(config.approvalResume, false, "值不被覆盖");
+	});
+});
+
+test("approval.resume：schema 类型错误 fail-closed；loadConfig 三层（默认 true / config.json false / env=1 true）", (t) => {
+	const dir = tmp(t);
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ approval: { resume: "yes" } }));
+	assert.match(validateConfigJson(dir).join(""), /approval\.resume/, "类型非法报错含键名");
+	withEnv(t, { MINIPIBOT_STATE_DIR: dir, MINIPIBOT_APPROVAL_RESUME: undefined }, () => {
+		fs.writeFileSync(path.join(dir, "config.json"), "{}");
+		assert.equal(loadConfig().approvalResume, true, "无配置默认开");
+		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ approval: { resume: false } }));
+		assert.equal(loadConfig().approvalResume, false, "config.json 层生效");
+		withEnv(t, { MINIPIBOT_STATE_DIR: dir, MINIPIBOT_APPROVAL_RESUME: "1" }, () => {
+			assert.equal(loadConfig().approvalResume, true, "env 显式设置 > config.json");
+		});
+	});
 });

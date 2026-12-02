@@ -3,7 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { promisify } from "node:util";
 import { createAttachmentInbox } from "../channel/attachment-service.ts";
-import { ApprovalGate, approvalOutcomeNote } from "../chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval } from "../chat/approval.ts";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
@@ -33,7 +33,7 @@ import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler } from "./workflow-scheduler.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
-import { ICON } from "../chat/ui.ts";
+import { ICON, icon } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
 import { createCodingContainerPruner, resolveCodingBackend } from "../../tools/coding-backend.ts";
 import { resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
@@ -90,10 +90,21 @@ export async function serveMain(): Promise<void> {
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
 			pendingTtlMs: config.approvalTtlMs,
 			push: pushApprovalCard,
+			// BRD-009 R4：审批卡回执文案按唤醒开关如实描述（读点每次取值，热加载即时反映）。
+			resumeNotify: () => config.approvalResume,
 			onOutcome: (event) => {
 				router.note(event.chatKey, approvalOutcomeNote(event));
 				// BRD-005：/deny/超时/替换——未批准的工作单转 cancelled（终态，不可 resume）。
 				workOrders?.handleApprovalOutcome(event);
+				// BRD-009 R2/R5：分类唤醒（executed: command/script/mount + expired；denied/
+				// superseded/task 仅被动 note）+ 总开关（热加载键 approval.resume，读点每次取值）。
+				if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
+				void router.resume(event.chatKey).then((reply) => {
+					if (!reply) return;
+					// D4：pushMarkdown 一次性推送（不走流式气泡）；resume 轮 settle 同样触发 turn_end hooks。
+					pushApprovalCard?.(event.chatKey, icon(reply, "resume"));
+					emitHook({ event: "turn_end", text: "[approval-resume]", answer: reply, chatKey: event.chatKey, isGroup: false });
+				}).catch((err: unknown) => log.warn("[approval] resume turn failed:", (err as Error).message));
 			},
 			// BRD-005 R1：工作单批准即宿主编排器启动（回执立即返回，编排后台继续）。
 			executeTask: async (taskId) => workOrders?.start(taskId) ?? `${ICON.warn} 任务工作单未启用。`,
@@ -114,20 +125,27 @@ export async function serveMain(): Promise<void> {
 				...scriptGuards,
 			}, script),
 			repairScript: createScriptRepair(createOneShotAsk(config, runtime), scriptGuards),
+			// 审批通过的命令执行回执（BRD-009 R3）：用户直答与模型侧回执分离——输出超
+			// MINIPIBOT_TOOL_RESULT_MAX_CHARS 时全文落盘 spillover，结局 note 换紧凑桩
+			// （路径+首尾 400 字符+cat 提示）；阈值内零落盘。用户直答形态与历史逐字节一致。
 			execute: async (command) => {
 				try {
 					const { stdout, stderr } = await execP(command, {
 						timeout: config.turnTimeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
 						cwd: config.stateDir, windowsHide: true,
 					});
-					const output = `${stdout}${stderr}`.trimEnd();
-					return `${ICON.ok} 已执行：${command}\n\n${output ? output.slice(0, 20_000) : "（无输出）"}`;
+					return formatExecutedReply({
+						command, output: `${stdout}${stderr}`.trimEnd(), ok: true,
+						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
+					});
 				} catch (error) {
 					const err = error as { stdout?: string; stderr?: string; code?: string | number; killed?: boolean; message?: string };
 					if (err.killed) return `${ICON.error} 命令执行超时已终止。`;
-					const output = `${err.stdout ?? ""}${err.stderr ?? ""}`.trimEnd();
-					const reason = err.code !== undefined && err.code !== "" ? `退出码 ${err.code}` : (err.message ?? "未知错误").slice(0, 200);
-					return `${ICON.error} 命令执行失败（${reason}）：\n\n${output ? output.slice(0, 20_000) : "（无输出）"}`;
+					return formatExecutedReply({
+						command, output: `${err.stdout ?? ""}${err.stderr ?? ""}`.trimEnd(), ok: false,
+						reason: err.code !== undefined && err.code !== "" ? `退出码 ${err.code}` : (err.message ?? "未知错误").slice(0, 200),
+						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
+					});
 				}
 			},
 		})

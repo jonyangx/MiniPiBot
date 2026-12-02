@@ -1,6 +1,7 @@
 import path from "node:path";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
 import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
+import { spillResult } from "../infra/spillover.ts";
 import { MAX_SCRIPT_CHARS, type ScriptRepair, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { commandScopeMatches } from "../../tools/bash.ts";
 import { log } from "../infra/logger.ts";
@@ -30,8 +31,9 @@ export interface ApprovalOutcomeEvent {
 export interface ApprovalGateOptions {
 	stateDir: string;
 	isAllowed: (meta: ApprovalMessage) => boolean;
-	/** 执行已批准的命令并返回格式化回执（运行方注入：超时/截断/退出码语义由运行方定义）。 */
-	execute: (command: string) => Promise<string>;
+	/** 执行已批准的命令并返回格式化回执（运行方注入：超时/截断/退出码语义由运行方定义）。
+	 *  BRD-009 R3：可返回 ExecutedReply 双形态——用户直答与模型侧回执分离；纯 string 向后兼容。 */
+	execute: (command: string) => Promise<string | ExecutedReply>;
 	/** 执行已批准的 shell 脚本（run_shell_script 路径：宿主创建临时脚本文件并执行）；未注入时脚本审批回退 execute。 */
 	executeScript?: (script: string) => Promise<ShellScriptResult | string>;
 	repairScript?: ScriptRepair;
@@ -39,6 +41,8 @@ export interface ApprovalGateOptions {
 	push?: (chatKey: string, text: string) => Promise<void> | void;
 	/** R1：审批结局回调——宿主据此把结局摘要注入模型会话（approvalOutcomeNote 生成注入文本）。 */
 	onOutcome?: (event: ApprovalOutcomeEvent) => void;
+	/** BRD-009 R4：审批卡回执文案按唤醒开关如实描述（读点每次取值——热加载切换即时反映）；未注入按开（默认）。 */
+	resumeNotify?: () => boolean;
 	/** BRD-004 R3：挂载授权判定——request() 短路（静态/动态/持久授权已覆盖该目录时不出卡直接放行）。 */
 	mountGranted?: (host: string) => boolean;
 	/** BRD-004 R3：挂载授权生效回调（审批通过后宿主记录动态/持久授权）并返回确认文案。 */
@@ -94,12 +98,56 @@ function normalizeScript(script: string): string {
 /** 审批历史容量上限（每 chatKey 一条，LRU 式覆盖最旧）。 */
 const MAX_HISTORY = 256;
 
+/** BRD-009 R3：审批执行回执双形态——用户直答与模型侧回执分离（溢出落盘时模型侧换桩）。 */
+export interface ExecutedReply {
+	/** 用户直答（/approve 的返回值；形态与历史一致：内联截 2 万字符）。 */
+	reply: string;
+	/** 模型侧回执（结局 note 用）；缺省 = reply（emit 截断链照旧）。 */
+	modelResult?: string;
+}
+
+/**
+ * BRD-009 R3：审批执行回执格式化（execute 的成功/失败共用）。
+ * reply 保持历史形态不变（R3：用户侧已有 2 万内联，够读）；输出超溢出阈值
+ * （MINIPIBOT_TOOL_RESULT_MAX_CHARS）时全文落盘 <stateDir>/tmp/spillover/，模型侧
+ * 换紧凑桩（路径 + 首尾 400 字符预览 + cat 提示——chat 会话无 read 工具）；
+ * 阈值内不落盘（无谓不写 SD），modelResult 留空走既有 emit 截断链。
+ */
+export function formatExecutedReply(opts: {
+	command: string;
+	/** 完整输出（未截断；空串 = 无输出）。 */
+	output: string;
+	ok: boolean;
+	/** 失败原因（ok=false 时的状态行内容）。 */
+	reason?: string;
+	stateDir: string;
+	/** 溢出阈值（MINIPIBOT_TOOL_RESULT_MAX_CHARS）。 */
+	maxChars: number;
+}): ExecutedReply {
+	const statusLine = opts.ok
+		? `${ICON.ok} 已执行：${opts.command}`
+		: `${ICON.error} 命令执行失败（${opts.reason ?? "未知错误"}）：`;
+	const reply = `${statusLine}\n\n${opts.output ? opts.output.slice(0, 20_000) : "（无输出）"}`;
+	const spill = spillResult({
+		stateDir: opts.stateDir,
+		tool: "approval",
+		output: opts.output,
+		maxChars: opts.maxChars,
+		previewChars: 400,
+		hint: "可用白名单只读命令（cat / head / tail）按该路径分页查看全文",
+	});
+	return { reply, modelResult: spill ? `${statusLine}\n\n${spill.stub}` : undefined };
+}
+
 /** R2：卡片直推后的工具结果回执——模型知情但不再转述卡片内容，也不重复提交。 */
-function approvalAck(command: string, kind: PendingKind): string {
+function approvalAck(command: string, kind: PendingKind, wakeup: boolean): string {
 	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : kind === "task" ? "任务工作单" : "命令";
 	const display = command.replaceAll("`", "'").slice(0, 120);
+	const sync = wakeup
+		? `处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话，并在通知到达时自动唤醒你一轮——届时请当轮直接给出执行结论（成功/失败/输出要点），不要等待用户催促，也不要先处理无关话题。`
+		: `处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话（随下一条用户消息生效），届时请直接给出执行结论。`;
 	return `${ICON.queue} 审批卡已直接发送给用户，等待处理：${label} \`${display}\`。` +
-		`用户会回复 /approve（仅本次）、/approve session、/approve always 或 /deny；处理结果（授权生效/执行回执/取消/超时）会自动同步给你。` +
+		`用户会回复 /approve（仅本次）、/approve session、/approve always 或 /deny；${sync}` +
 		`在收到结果前请勿重复提交该请求，也不要在回复中重复完整审批卡内容；用户问到其他事可正常处理。`;
 }
 
@@ -115,20 +163,35 @@ function relativeTime(deltaMs: number): string {
 /**
  * R1：审批结局 → 注入模型会话的摘要文本（宿主 serve 接线 onOutcome → router.note）。
  * 明确告诉模型结局与行为约束（不重提、不声称等待批准），治「模型认知停留在等待批准」的漂移。
+ * BRD-009 R4：executed/expired 分支带输出纪律（唤醒当轮直接给结论——治「回执注入轮先做别的事」）；
+ * BRD-009 R3：回执含溢出落盘路径时附 cat 提示（chat 会话无 read 工具）。
  */
 export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
 	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : event.pendingKind === "task" ? "任务工作单" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
 	switch (event.kind) {
-		case "executed":
-			return `${what}已被用户批准并已执行。回执摘要：${(event.result ?? "（无输出）").replaceAll("`", "'").slice(0, 800)}。` +
-				`请基于该回执继续任务；不要重复提交或重新执行该请求，也不要声称仍在等待批准。`;
+		case "executed": {
+			const detail = (event.result ?? "（无输出）").replaceAll("`", "'");
+			const spillHint = event.result?.includes("tmp/spillover/")
+				? "回执含溢出落盘路径——可用白名单只读命令（cat / head / tail）按路径分页查看全文后再下结论。" : "";
+			return `${what}已被用户批准并已执行。回执摘要：${detail.slice(0, 1400)}。` +
+				`${spillHint}请基于该回执当轮直接给出执行结论（成功/失败/输出要点），不要先处理无关话题，也不要等待用户催促；不要重复提交或重新执行该请求，也不要声称仍在等待批准。`;
+		}
 		case "denied":
 			return `${what}已被用户取消（/deny），未执行。除非用户明确要求，否则不要再次提交同一请求。`;
 		case "expired":
-			return `${what}已因超时自动取消（用户未在限期内回复 /approve），未执行。若仍需完成该任务，请先告知用户审批已超时，待用户确认后再重新发起。`;
+			return `${what}已因超时自动取消（用户未在限期内回复 /approve），未执行。请本轮直接告知用户审批已超时取消；若仍需完成该任务，待用户确认后再重新发起。`;
 		case "superseded":
 			return `${what}已被你的新审批请求替换，旧请求未执行，无需再关注。`;
 	}
+}
+
+/**
+ * BRD-009 R2：结局分类唤醒策略——executed（command/script/mount）与 expired 触发续跑；
+ * task（编排启动 ack，宿主编排器自推进，见 BRD-009 D7）/denied（用户自己取消，知情）/
+ * superseded（新卡已替换，describePending 覆盖感知）仅被动 note。
+ */
+export function shouldResumeOnApproval(event: ApprovalOutcomeEvent): boolean {
+	return event.kind === "expired" || (event.kind === "executed" && event.pendingKind !== "task");
 }
 
 function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string): string {
@@ -236,7 +299,7 @@ export class ApprovalGate {
 		try {
 			this.options.onOutcome?.({
 				chatKey, kind, pendingKind: pending.kind,
-				command: pending.command.slice(0, 160), result: result?.slice(0, 1200),
+				command: pending.command.slice(0, 160), result: result?.slice(0, 1500),
 			});
 		} catch (err) {
 			log.warn("[approval] outcome callback failed:", (err as Error).message);
@@ -304,7 +367,7 @@ export class ApprovalGate {
 					: approvalCard(normalized, opts?.why, ttl, supersededNote);
 		if (this.options.push) {
 			await this.safePush(meta.chatKey, card);
-			return approvalAck(normalized, kind);
+			return approvalAck(normalized, kind, this.options.resumeNotify?.() ?? true);
 		}
 		return card;
 	}
@@ -405,6 +468,8 @@ export class ApprovalGate {
 
 	private async run(meta: ApprovalMessage, pending: PendingCommand): Promise<string> {
 		const { command, kind } = pending;
+		// BRD-009 R3：模型侧回执（execute 双形态时与用户直答分离）。
+		let modelResult: string | undefined;
 		try {
 			let reply: string;
 			if (kind === "task") {
@@ -415,8 +480,12 @@ export class ApprovalGate {
 				// BRD-004 R3：挂载授权无执行段——宿主记录授权（once/session TTL、always 持久化）并返回确认。
 				if (!this.options.executeMount) throw new Error("当前未启用编码沙箱，目录挂载授权不可用。");
 				reply = await this.options.executeMount({ command, mode: pending.mode ?? "ro", scope: (pending.scope as "once" | "session" | "always") ?? "once" });
-			} else if (kind !== "script" || !this.options.executeScript) reply = await this.options.execute(command);
-			else {
+			} else if (kind !== "script" || !this.options.executeScript) {
+				const raw = await this.options.execute(command);
+				const executedReply = typeof raw === "string" ? { reply: raw } : raw;
+				reply = executedReply.reply;
+				modelResult = executedReply.modelResult;
+			} else {
 				const result = await this.options.executeScript(command);
 				if (pending.test) {
 					if (typeof result === "string") reply = `${ICON.warn} 脚本试跑执行器未返回可验证状态。`;
@@ -425,10 +494,11 @@ export class ApprovalGate {
 					reply = typeof result === "string" ? result
 						: result.status !== "failed" && result.status !== "timeout" ? result.text
 						: await this.repairAfterFailure(meta, pending, result);
+					// 脚本输出在 runShellScript 源头已截 2 万字符（< 默认溢出阈值）——不落盘，modelResult 留空。
 				}
 			}
 			// R1：结局回注——无论成败，让模型知道审批已处理完，不再重提/声称等待批准。
-			this.emit(meta.chatKey, "executed", pending, reply);
+			this.emit(meta.chatKey, "executed", pending, modelResult ?? reply);
 			return reply;
 		} catch (error) {
 			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;

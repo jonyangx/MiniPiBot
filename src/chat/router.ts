@@ -131,6 +131,14 @@ const QUEUE_FULL_REPLY = `${ICON.queue} 当前排队消息较多，请稍后重�
 const MERGED_NOTICE = `${ICON.note} 已与前面排队的消息合并处理，回复见上一条。`;
 const ERROR_PREFIX = `${ICON.error} 出错了`;
 
+/**
+ * BRD-009 R1：宿主事件续跑（resume）的 synthetic 输入信封。
+ * 通知正文由 withNotices 唯一注入（不双注入）；本信封只是触发指令——
+ * 不含 "/" 前缀（不会命中命令注册表），不含任何正文旁路（D8）。
+ */
+const RESUME_ENVELOPE = "宿主事件通知到达：请基于本轮注入的系统通知直接给出结论或继续任务；若无待处理事项，简短确认即可。";
+const RESUME_INPUT_LABEL = "【宿主事件 · 自动续跑，非用户发言】";
+
 /** 每 key 队列；创建也占用容量，忙碌会话不被回收或驱逐。 */
 export class ChatRouter {
 	private readonly selectedModels = new Map<string, BotModel>();
@@ -189,12 +197,88 @@ export class ChatRouter {
 		return queue ?? [];
 	}
 
+	/**
+	 * BRD-009 R1：宿主事件驱动续跑——审批结局等宿主事件发生后主动拉起一轮 LLM。
+	 *
+	 * 语义（与用户轮共用 slot 串行链）：
+	 * - 无活跃 slot（TTL 已 dispose）→ 跳过不冷启动（D3）：note 留队，被动注入保底；
+	 * - slot 忙 → 挂到 slot.queue 结算链之后（busy-deferred）：当前轮 + 缓冲批次全部
+	 *   settle 后再判；结算瞬间被迟到的用户批抢占则放弃（其轮次会经 withNotices 消费
+	 *   同一批 note——天然去重）；
+	 * - slot 空闲且仍有未消费 note → 立即起轮（startResume）；
+	 * - 起轮时 note 已被并发的用户消息消费 → 空通知守卫：不调 LLM 直接结束（R1.2）。
+	 *
+	 * resume 轮不占 queueMax、不计 slot.pending（宿主轮）；lastUsed 照常刷新（TTL 一致）。
+	 * 返回该轮答复（无回复轮返回 null——调用方无需投递）；不抛错（失败返回错误文案，
+	 * 与普通轮 prompt 收尾口径一致）。
+	 */
+	resume(key: string): Promise<string | null> {
+		if (this.closed) return Promise.resolve(null);
+		const slot = this.slots.get(key);
+		if (!slot) {
+			log.info("[router] resume skipped (no-slot)", { key: sanitizeId(key) });
+			return Promise.resolve(null);
+		}
+		slot.lastUsed = this.now();
+		if (slot.running) {
+			log.info("[router] resume deferred (busy)", { key: sanitizeId(key) });
+			return slot.queue.then(() => this.fireResume(key, slot));
+		}
+		return this.fireResume(key, slot);
+	}
+
+	/** resume 触发点：空闲判定 + 空通知守卫 + 起轮。 */
+	private fireResume(key: string, slot: Slot): Promise<string | null> {
+		if (this.closed || this.slots.get(key) !== slot) return Promise.resolve(null);
+		if (slot.running) {
+			// 迟到的用户批已抢占（startRun 的 late-batch fallback）：它的轮次会消费同一批 note。
+			log.info("[router] resume skipped (busy at fire time)", { key: sanitizeId(key) });
+			return Promise.resolve(null);
+		}
+		const notes = this.notes.get(key);
+		if (!notes?.length) {
+			log.info("[router] resume skipped (no-note)", { key: sanitizeId(key) });
+			return Promise.resolve(null);
+		}
+		return this.startResume(key, slot);
+	}
+
+	/**
+	 * 起一轮 resume：与 startRun 同款 queue/buffer/finally 链（resume 期间到达的用户消息
+	 * 照常入缓冲、结算后成批处理），但不做批次结算、不减 slot.pending（宿主轮）。
+	 * 轮语义等同普通轮：runTurn + 单轮超时（coding 会话用 codingTimeoutMs）+ tool-breaker
+	 * 单轮计数重置 + onTurnResult 采集 + /stop 可中止（slot.abort）。
+	 */
+	private startResume(key: string, slot: Slot): Promise<string | null> {
+		slot.running = true;
+		const result = slot.queue.then(() => this.runOnce(key, slot, RESUME_ENVELOPE, {}, RESUME_INPUT_LABEL));
+		slot.queue = result.then(() => {}, () => {}).then(async () => {
+			while (slot.buffer.length > 0) {
+				const next = this.nextBatch(slot);
+				try {
+					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks);
+					this.settleBatch(next, reply);
+				} catch (err) {
+					this.settleBatch(next, err as Error);
+				}
+				slot.lastUsed = this.now();
+			}
+		}).then(() => {}, () => {}).finally(() => {
+			slot.running = false;
+			slot.lastUsed = this.now();
+			// resume 期间到达的迟到缓冲消息（handle 入队与排空循环退出的竞速窗口）兜底。
+			const late = this.nextBatch(slot);
+			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late);
+		});
+		return result;
+	}
+
 	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string> {
 		if (this.closed) return Promise.reject(new Error("router is shutting down"));
 		let slot = this.slots.get(key);
 		if (!slot) {
 			if (this.slots.size >= this.opts.maxActiveSessions) {
-				const idle = [...this.slots].filter(([, s]) => s.pending === 0)
+				const idle = [...this.slots].filter(([, s]) => s.pending === 0 && !s.running)
 					.sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
 				if (!idle) return Promise.resolve("当前会话繁忙，请稍后重试。");
 				this.retire(idle[0], idle[1]);
@@ -373,7 +457,7 @@ export class ChatRouter {
 	}
 
 	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
-	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks): Promise<string> {
+	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks, inputLabel?: string): Promise<string> {
 		const resource = await slot.ready;
 		const { session } = resource;
 		const command = this.findCommand(input);
@@ -413,22 +497,24 @@ export class ChatRouter {
 		const abort = new AbortController();
 		slot.abort = abort;
 		try {
-			return await this.prompt(resource, this.withNotices(key, input), callbacks, abort);
+			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort);
 		} finally {
 			if (slot.abort === abort) slot.abort = undefined;
 		}
 	}
 
 	/**
-	 * 通知与 pending 感知注入（R1/R3）：普通 LLM 轮输入前拼入宿主系统通知段；
+	 * 通知与 pending 感知注入（R1/R3，BRD-001）：普通 LLM 轮输入前拼入宿主系统通知段；
 	 * 命令轮不注入（宿主直答不经模型，注入无意义，通知留待下一普通轮）。
+	 * inputLabel：输入段的标签——普通轮是用户消息；resume 轮（BRD-009）是宿主事件，
+	 * 显式标注非用户发言，防模型把续跑指令当成用户新诉求。
 	 */
-	private withNotices(key: string, input: string): string {
+	private withNotices(key: string, input: string, inputLabel = "【用户消息】"): string {
 		const notices = this.drainNotes(key);
 		const pending = this.opts.pendingNotice?.(key);
 		if (!notices.length && !pending) return input;
 		const lines = [...notices, ...(pending ? [pending] : [])].join("\n");
-		return `【系统通知 · 宿主注入，非用户发言】\n${lines}\n（请将以上通知纳入你的上下文认知；不要复述本段，不要重复提交已完结的请求。）\n\n【用户消息】\n${input}`;
+		return `【系统通知 · 宿主注入，非用户发言】\n${lines}\n（请将以上通知纳入你的上下文认知；不要复述本段，不要重复提交已完结的请求。）\n\n${inputLabel}\n${input}`;
 	}
 
 	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController): Promise<string> {

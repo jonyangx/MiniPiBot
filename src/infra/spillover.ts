@@ -26,9 +26,13 @@ export interface SpilloverResult {
 /**
  * 溢出落盘：输出超阈值时写文件并返回桩；否则返回 undefined（调用方维持内联原文）。
  * 写盘失败不阻塞工具结果（回退纯截断桩，只记日志）。
+ * previewChars/hint：桩形态定制（BRD-009 R3 审批回执用紧凑桩——note 有 1500 字符上限，
+ * 2KB×2 预览的默认桩会被截掉路径之后的主体；chat 会话无 read 工具，提示语也不同）。
  */
-export function spillResult(opts: { stateDir: string; tool: string; output: string; maxChars?: number }): SpilloverResult | undefined {
+export function spillResult(opts: { stateDir: string; tool: string; output: string; maxChars?: number; previewChars?: number; hint?: string }): SpilloverResult | undefined {
 	const maxChars = opts.maxChars ?? DEFAULT_RESULT_MAX_CHARS;
+	const previewChars = opts.previewChars ?? PREVIEW_CHARS;
+	const hint = opts.hint ?? "用 read 工具按该路径分页读取";
 	const output = opts.output;
 	if (output.length <= maxChars) return undefined;
 	const file = spilloverFile(opts.stateDir, opts.tool, output);
@@ -43,13 +47,13 @@ export function spillResult(opts: { stateDir: string; tool: string; output: stri
 	return { stub: [
 		`<persisted-output>`,
 		`完整输出已保存到：${file}`,
-		`（共 ${output.length} 字符，超内联上限 ${maxChars}；用 read 工具按该路径分页读取——文件不会重算，内容与原始输出逐字节一致。）`,
+		`（共 ${output.length} 字符 / ${output.split("\n").length} 行，超内联上限 ${maxChars}；${hint}——文件不会重算，内容与原始输出逐字节一致。）`,
 		``,
 		`—— 首部预览 ——`,
-		output.slice(0, PREVIEW_CHARS),
+		output.slice(0, previewChars),
 		``,
 		`—— 尾部预览 ——`,
-		output.slice(-PREVIEW_CHARS),
+		output.slice(-previewChars),
 		`</persisted-output>`,
 	].join("\n"), file };
 }

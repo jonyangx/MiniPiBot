@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | **草案（待评审拍板）** |
+| 状态 | **已实现（2026-12，§8 实现补录）** |
 | 日期 | 2026-12-04 |
 | 来源 | 一次真实使用的复盘：`/approve` 执行完成后模型停在「等待批准」心智，用户发「继续」才出结论。外部 agent 对宿主源码的全链路分析（已逐条对照代码核实） |
 | 范围 | `src/chat/router.ts`（新增事件驱动续跑）、`src/chat/approval.ts`（结局分类策略 + 文案）、`src/ops/serve.ts`（接线：onOutcome → resume + 回复投递）、`src/infra/spillover.ts`（审批回执落盘复用） |
@@ -136,3 +136,19 @@
 | 被动注入（现状） | note 排队，等下一条普通用户消息的轮次才 drain 进输入——本 BRD 之前的唯一通道 |
 | 合并（coalesce） | 同一 key 的多个结局/多个 resume 触发收敛为一轮；忙时挂到结算链之后只挂一个 |
 | 空通知守卫 | resume 轮开始时无可消费 note 即不调 LLM——用户消息抢先消费后 resume 空转退出 |
+
+## 8. 实现补录（2026-12）
+
+**R1 `src/chat/router.ts`**：`resume(key)` 公开方法 + 私有 `fireResume`/`startResume`；固定信封 `RESUME_ENVELOPE`（「宿主事件通知到达：……简短确认即可。」）与输入标签 `RESUME_INPUT_LABEL`（「【宿主事件 · 自动续跑，非用户发言】」）；`withNotices`/`runOnce` 增加可选 `inputLabel` 参数（默认仍「【用户消息】」）——通知正文仍由 withNotices 唯一注入，无双注入（D8）。语义约束逐条落地：无 slot → `null` 不冷启动（D3）；slot 忙 → 挂 `slot.queue` 结算链后 `fireResume`（每 key 最多一个挂起）；空闲 → 立即 `startResume`；resume 轮设 `slot.running`、走 `runOnce`（单轮超时/tool-breaker 重置/onTurnResult 采集/`/stop` 可中止全继承）、结束排空同款 buffer、**不减 `slot.pending`**（不占用户队列）、`lastUsed` 照常刷新；空通知守卫在 `fireResume`（note 队列空 → `null` 不调 LLM）。`handle()` 的驱逐过滤同步收紧为 `pending === 0 && !running`（防挂起 resume 的会话被消息驱逐误判）。已知行为细节：忙时 defer 的 resume 在结算后典型命中「no-note」分支（用户消息抢先消费）——与 R1.2 空转退出同语义，仅日志分支归属不同。
+
+**R2 `src/chat/approval.ts`**：`shouldResumeOnApproval(event)` = `expired || (executed && pendingKind !== "task")`——策略表六行收敛为一个谓词；serve 接线处先查 R5 总开关再查谓词。
+
+**R3 `src/infra/spillover.ts` + `src/chat/approval.ts` + `src/ops/serve.ts`**：`spillResult` 增加 `previewChars?/hint?` 选项（审批用紧凑桩：400 字符预览 + cat 提示，桩长 ~1.1K < emit 1500 / note 1400 截断链，不二次截断）；新增 `formatExecutedReply({command, output, ok, reason?, stateDir, maxChars})` 返回 `{reply, modelResult?}` 双形态——`reply` 保持历史用户直答形态（内联截 2 万字符），`modelResult` 阈值内 `undefined`（走既有 emit 截断链、零落盘）、超阈值取紧凑桩（落盘 `tmp/spillover/approval-<UTC戳>-<hash8>.txt`，0600、纳入 tmp-cleanup）；`ApprovalGate.execute` 签名放宽为 `string | ExecutedReply`，`run()` 的 emit 用 `modelResult ?? reply`；`approvalOutcomeNote` executed 分支：`result.slice(0, 1400)` + 输出纪律句，result 含 `tmp/spillover/` 时追加「cat / head / tail 分页查看」提示（chat 会话无 read 工具，cat 在 R5 内置只读清单）；emit 截断 1200→1500。serve 的 execute 成功/失败两分支改用 `formatExecutedReply`（killed 超时保持原字符串路径）。
+
+**R4 `src/chat/approval.ts`**：`approvalAck(command, kind, wakeup)` 增加唤醒态参数——开：「处理结果会自动唤醒你一轮」「届时请当轮直接给出执行结论」；关：「处理结果会随下一条用户消息注入你的会话并生效」（如实描述被动注入）；expired 分支 note 追加「请本轮直接告知用户审批已超时取消」。
+
+**R5 `src/config/config.ts` + `src/config/runtime-config.ts` + `src/config/setup-cli.ts`**：`MINIPIBOT_APPROVAL_RESUME`（默认 `1`，layeredBool）；config.json `approval.resume`（schema `BOOL` fail-closed）+ `HOT_ENV` 热加载键（60s sweeper，env 显式设置永远赢）——`reloadHotConfig` 参数面加 `approvalResume`；`setup config --set approval.resume <0|1>`；关闭时 resume 零触发、行为与历史逐字节一致。
+
+**serve 接线 `src/ops/serve.ts`**：gate 选项 `resumeNotify: () => config.approvalResume`（读点每次取值，热加载即时生效无需 retire）；`onOutcome` = note + workOrders.handleApprovalOutcome + `（总开关 && shouldResumeOnApproval）→ router.resume(key)` → 有答复则 `pushMarkdown(chatKey, icon(reply, "resume"))`（📋 前缀，一次性推送不走流式气泡，D4）+ `emitHook turn_end`（`[approval-resume]`，与普通轮口径一致）；失败仅记日志。`src/chat/ui.ts` 增 `ICON.resume`。
+
+**测试**：`test/chat/router.test.ts` +6（起轮注入/空通知守卫/无 slot 不冷启动/忙时 defer/用户消息抢先竞速///stop 中止）；`test/chat/approval.test.ts` +5（策略表全组合/R3 阈值内零落盘/超阈值落盘逐字节一致/失败回执落盘/R4 文案三态 + note 纪律与 cat 提示）；`test/config/runtime-config.test.ts` +2（热加载三层/schema fail-closed + env > config.json）；`test/e2e.test.ts` +1（装配级闭环：真 SDK 会话工具触发审批卡 → /approve → formatExecutedReply 双形态 → onOutcome → resume 起轮 → transcript JSONL 断言信封+结局 note+续跑标签进真实会话；denied 仅被动 note、transcript 零新增）。全部绿；全量 `npm test` 3 例既有失败（wecom workflow + coding-sandbox R2/R3，干净 HEAD 对照复现，非本 BRD 回归）。

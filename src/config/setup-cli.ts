@@ -261,7 +261,7 @@ function parseConfigValue(raw: string): unknown {
 
 /** 可设置的运营键白名单（点路径 → 段.键）；未知键拒绝（防误写运行段）。 */
 const SETTABLE_KEYS = new Set([
-	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects",
+	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects", "approval.resume",
 	"bash.allowlist",
 	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax",
 	"tmp.cleanup", "tmp.days", "tmp.hour",

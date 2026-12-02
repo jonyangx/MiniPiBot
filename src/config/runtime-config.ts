@@ -214,7 +214,7 @@ interface SectionSpec { [key: string]: (v: unknown) => boolean }
  * 未知键**不报错**（前向兼容；doctor 提示），已知键类型错误一律抛错（fail-closed）。
  */
 const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
-	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY },
+	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT },
 	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23) },
@@ -269,6 +269,7 @@ const HOT_ENV: Record<string, string> = {
 	"limits.toolResultMaxChars": "MINIPIBOT_TOOL_RESULT_MAX_CHARS",
 	"reflection.enabled": "MINIPIBOT_SKILL_REFLECTION",
 	"reflection.turns": "MINIPIBOT_SKILL_REFLECTION_TURNS",
+	"approval.resume": "MINIPIBOT_APPROVAL_RESUME",
 };
 
 /**
@@ -283,6 +284,7 @@ export function reloadHotConfig(stateDir: string, config: {
 	toolResultMaxChars: number;
 	skillReflection: boolean;
 	skillReflectionTurns: number;
+	approvalResume: boolean;
 }): string[] {
 	let doc: Record<string, unknown>;
 	try { doc = readConfigJson(stateDir); } catch (err) {
@@ -352,6 +354,12 @@ export function reloadHotConfig(stateDir: string, config: {
 	if (!envSet("reflection.turns") && turns !== undefined && turns > 0 && turns !== config.skillReflectionTurns) {
 		config.skillReflectionTurns = turns;
 		changed.push("reflection.turns");
+	}
+	// approval.resume（BRD-009 R5：审批事件续跑总开关热加载——读点每次取值，无需 retire）
+	const resume = bool("approval", "resume");
+	if (!envSet("approval.resume") && resume !== undefined && resume !== config.approvalResume) {
+		config.approvalResume = resume;
+		changed.push("approval.resume");
 	}
 	if (changed.length) log.info("[config] 热加载生效", { keys: changed.join(",") });
 	return changed;

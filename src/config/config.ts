@@ -99,6 +99,8 @@ export interface AppConfig {
 	approvalMode: "off" | "admin";
 	/** 审批待批 TTL（毫秒）：企微对话节奏下 60s 过紧（60s sweeper 清除后 /approve 落入「没有待批准」），默认 5 分钟 */
 	approvalTtlMs?: number;
+	/** BRD-009 R5：审批结局事件驱动续跑总开关（默认开；0 = 全部结局退回纯被动 note） */
+	approvalResume: boolean;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
@@ -387,6 +389,8 @@ export function loadConfig(): AppConfig {
 			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
 		})(),
 		approvalTtlMs: layeredInt("MINIPIBOT_APPROVAL_TTL_MS", "approval", "ttlMs", 300_000),
+		// BRD-009 R5：审批事件续跑总开关（默认开；热加载键 approval.resume——60s sweeper 重读，关唤醒不需重启）。
+		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
 		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
 			["uptime", "free -m", "df -h", "vcgencmd measure_temp"]),
 		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),

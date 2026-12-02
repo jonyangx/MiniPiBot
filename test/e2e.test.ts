@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
-import { ApprovalGate, approvalOutcomeNote } from "../src/chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
@@ -1058,4 +1058,98 @@ test("e2e: 任务工作单——/stop 中止在途编排（阶段汇报后中止
 	await workOrders.close();
 	assert.ok(pushed.some((p) => /已取消/.test(p)), "中止汇报");
 	function metaStop() { return { isGroup: false, fromUserid: "admin" }; }
+});
+
+/**
+ * BRD-009 审批执行后 resume 自动续跑（装配级，serve.ts 同款接线形状）：
+ * executed（command）→ gate.execute（R3 双形态回执）→ onOutcome → router.note + router.resume
+ * → 空闲 slot 立即起轮 → withNotices 单点注入（结局 note + RESUME_ENVELOPE 信封 + 续跑标签）
+ * 进真实 SDK 会话（JSONL transcript 可验）；denied 仅被动 note——无新轮、transcript 无新增。
+ */
+test("e2e: BRD-009 审批执行后 resume 自动续跑（宿主事件信封注入真实会话）；denied 不唤醒", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-resume-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const pushed: { chatKey: string; text: string }[] = [];
+	const resumed: string[] = [];
+	const resumeSettled: Promise<void>[] = [];
+	let captured: Awaited<ReturnType<typeof createChatResource>> | undefined;
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		// serve.ts 同款 R3 双形态回执（短输出不落盘，modelResult 留空走既有截断链）
+		execute: async (command) => formatExecutedReply({
+			command, output: `ran:${command}`, ok: true,
+			stateDir: dir, maxChars: config.toolResultMaxChars,
+		}),
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+		// BRD-009 R4：ack 文案按唤醒开关如实描述（读点每次取值，热加载即时反映）
+		resumeNotify: () => config.approvalResume,
+		// serve.ts 同款接线（router 在下方声明，回调仅在运行时触发）：R1 结局 → router.note；
+		// BRD-009 R2/R5：分类唤醒（executed: command/script/mount + expired）+ 总开关。
+		onOutcome: (event) => {
+			router.note(event.chatKey, approvalOutcomeNote(event));
+			if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
+			const settled = router.resume(event.chatKey).then((reply) => {
+				if (reply) resumed.push(reply);
+			}).catch(() => {});
+			resumeSettled.push(settled);
+		},
+	});
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 2,
+		timeoutMs: 300, // 无网络轮尽快超时收敛
+		create: async (k, m) => {
+			captured = await createChatResource(config, runtime, { key: k, meta: m, trust: "admin", toolset, approvalGate: gate });
+			return captured;
+		},
+	});
+	t.after(() => router.disposeAll());
+
+	// 1) 命令轮直答建 slot（无 LLM 开销）→ 真会话 bash 工具触发审批卡（R2 直推 + R4 ack 预告续跑）
+	assert.match(await router.handle(key, "/status", meta), /Session ID:/);
+	const session = captured!.session as AgentSession;
+	const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+	const execute = tool.execute as unknown as
+		(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+	const ack = await execute("id", { command: "node -v" });
+	assert.match(ack.content[0].text, /审批卡已直接发送给用户/);
+	assert.match(ack.content[0].text, /自动唤醒你一轮/, "R4：唤醒开启时 ack 如实预告自动续跑");
+	assert.equal(pushed.length, 1, "审批卡直推通道");
+	assert.match(pushed[0].text, /node -v/);
+	assert.match(pushed[0].text, /\/approve/);
+
+	// 2) /approve → R3 用户直答形态不变 + executed 唤醒 resume 自动起轮（无网络 → 有界文案）
+	const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+	assert.match(reply ?? "", /ran:node -v/, "R3：用户直答形态不变（短输出内联）");
+	await Promise.all(resumeSettled);
+	assert.ok(resumed.length >= 1, "executed 应自动拉起一轮 resume");
+	assert.ok(resumed[0].length > 0, "resume 轮答复非空（超时/空回复兜底文案）");
+
+	// 3) transcript 断言（核心装配级证据）：结局 note + 宿主信封 + 续跑标签经 withNotices 进真实会话 JSONL
+	await new Promise((r) => setTimeout(r, 120)); // 等 abort 收尾写盘落定，取干净基线
+	const transcript = captured!.transcriptFile?.();
+	assert.ok(transcript, "持久会话应有 transcript 文件");
+	const jsonl = readFileSync(transcript, "utf8");
+	assert.match(jsonl, /已被用户批准并已执行/, "approvalOutcomeNote 结局摘要进会话");
+	assert.match(jsonl, /宿主事件通知到达/, "RESUME_ENVELOPE 信封进会话");
+	assert.match(jsonl, /【宿主事件 · 自动续跑，非用户发言】/, "resume 输入标签进会话（withNotices 单点注入）");
+
+	// 4) denied 不唤醒：第二张卡（R5 只读清单外的命令才出卡）→ /deny → 仅被动 note，无新轮
+	const denyAck = await execute("id", { command: "touch denied-probe.tmp" });
+	assert.match(denyAck.content[0].text, /审批卡已直接发送给用户/);
+	assert.equal(pushed.length, 2, "第二张卡直推");
+	const denyReply = await gate.handleText({ ...meta, chatKey: key }, "/deny");
+	assert.match(denyReply ?? "", /已取消/);
+	await Promise.all(resumeSettled); // 无新增，立即返回
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(resumeSettled.length, 1, "denied 不触发 resume");
+	assert.equal(resumed.length, 1, "denied 无新轮");
+	assert.equal(readFileSync(transcript, "utf8"), jsonl, "denied 仅被动 note：transcript 无新增");
 });

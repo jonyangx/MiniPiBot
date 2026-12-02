@@ -6,7 +6,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import fs from "node:fs";
 import { MountAuthority } from "../../tools/coding-sandbox.ts";
-import { ApprovalGate, approvalOutcomeNote, type ApprovalOutcomeEvent } from "../../src/chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalOutcomeEvent } from "../../src/chat/approval.ts";
 
 const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 
@@ -17,6 +17,8 @@ function gate(t: TestContext, over: {
 	stateDir?: string;
 	/** 传入则启用 R2 直推模式（request 返回简短回执，卡片经 push 送达）；不传 = 模型转述回退。 */
 	push?: (chatKey: string, text: string) => Promise<void> | void;
+	/** BRD-009 R4：审批回执唤醒文案开关（未注入 = 默认开）。 */
+	resumeNotify?: () => boolean;
 } = {}) {
 	const stateDir = over.stateDir ?? mkdtempSync(path.join(tmpdir(), "mpb-approve-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -29,6 +31,7 @@ function gate(t: TestContext, over: {
 		now: over.now,
 		pendingTtlMs: over.pendingTtlMs,
 		push: over.push,
+		resumeNotify: over.resumeNotify,
 		onOutcome: (event) => outcomes.push(event),
 	});
 	return { stateDir, calls, box, outcomes };
@@ -447,4 +450,93 @@ test("BRD-004 R3：挂载授权——卡直推、always 进 config.json sandbox.
 		approvalOutcomeNote({ chatKey: meta.chatKey, kind: "executed", pendingKind: "mount", command: target, result: "已授权" }),
 		/目录挂载授权/,
 	);
+});
+
+// ---- BRD-009：审批事件唤醒闭环（R2 唤醒策略 / R3 回执双形态 / R4 文案如实描述） ----
+
+test("BRD-009 R2：唤醒策略表——executed(command/script/mount)=true、executed(task)=false、expired=true、denied/superseded=false", () => {
+	const ev = (kind: ApprovalOutcomeEvent["kind"], pendingKind: ApprovalOutcomeEvent["pendingKind"]): ApprovalOutcomeEvent =>
+		({ chatKey: meta.chatKey, kind, pendingKind, command: "x" });
+	assert.equal(shouldResumeOnApproval(ev("executed", "command")), true);
+	assert.equal(shouldResumeOnApproval(ev("executed", "script")), true);
+	assert.equal(shouldResumeOnApproval(ev("executed", "mount")), true);
+	assert.equal(shouldResumeOnApproval(ev("executed", "task")), false, "工作单编排启动 ack 不唤醒（宿主编排器自推进）");
+	assert.equal(shouldResumeOnApproval(ev("expired", "command")), true);
+	assert.equal(shouldResumeOnApproval(ev("expired", "task")), true, "expired 恒唤醒（pending 已消失，用户需知情）");
+	assert.equal(shouldResumeOnApproval(ev("denied", "command")), false, "用户自己取消，被动知情即可");
+	assert.equal(shouldResumeOnApproval(ev("superseded", "command")), false, "新卡已替换，被动知情即可");
+});
+
+test("BRD-009 R3：formatExecutedReply 阈值内零落盘（modelResult undefined，无 spillover 目录）", (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-r3-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const output = "x".repeat(10_000);
+	const { reply, modelResult } = formatExecutedReply({
+		command: "cat /var/log/app.log", output, ok: true, stateDir, maxChars: 100_000,
+	});
+	assert.equal(modelResult, undefined, "阈值内不落盘，模型侧回执留空走既有 emit 截断链");
+	assert.match(reply, /已执行：cat \/var\/log\/app\.log/);
+	assert.ok(reply.includes(output), "reply 内联完整输出（历史形态）");
+	assert.ok(!fs.existsSync(path.join(stateDir, "tmp", "spillover")), "零写盘（无谓不写 SD）");
+});
+
+test("BRD-009 R3：formatExecutedReply 超阈值落盘——reply 形态不变、modelResult 换紧凑桩、原文逐字节一致", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-spill-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const output = "x".repeat(200_000);
+	const { reply, modelResult } = formatExecutedReply({
+		command: "cat big.log", output, ok: true, stateDir, maxChars: 100_000,
+	});
+	assert.ok(reply.length < 21_000, "用户直答保持历史形态（内联截 2 万字符）");
+	assert.ok(modelResult, "超阈值时模型侧换桩");
+	assert.match(modelResult, /tmp\/spillover\/approval-/, "桩含落盘路径");
+	assert.match(modelResult, /cat \/ head \/ tail/, "桩含白名单只读 cat 提示（chat 会话无 read 工具）");
+	assert.match(modelResult, /共 200000 字符/, "桩含字/行数");
+	assert.ok(modelResult.length <= 1500, "紧凑桩在 emit 1500 / note 1400 截断链内完整保留");
+	const dir = path.join(stateDir, "tmp", "spillover");
+	const files = fs.readdirSync(dir);
+	assert.equal(files.length, 1, "恰好落盘一个文件");
+	const persisted = await readFile(path.join(dir, files[0]!), "utf8");
+	assert.equal(persisted.length, 200_000);
+	assert.equal(persisted, output, "落盘内容与原始输出逐字节一致");
+});
+
+test("BRD-009 R3：失败回执同样落盘（状态行换失败形态，桩含失败状态行与路径）", (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-fail-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const output = "e".repeat(150_000);
+	const { reply, modelResult } = formatExecutedReply({
+		command: "make build", output, ok: false, reason: "退出码 2", stateDir, maxChars: 100_000,
+	});
+	assert.match(reply, /命令执行失败（退出码 2）：/);
+	assert.ok(reply.length < 21_000, "失败直答同样内联截 2 万字符");
+	assert.ok(modelResult, "失败且超阈值同样落盘");
+	assert.match(modelResult, /命令执行失败（退出码 2）/, "模型侧桩同样带失败状态行");
+	assert.match(modelResult, /tmp\/spillover\/approval-/, "失败桩同样含落盘路径");
+});
+
+test("BRD-009 R4：审批回执文案随唤醒开关如实描述；结局 note 带输出纪律与 cat 提示", async (t) => {
+	// (a) resumeNotify 默认（未注入）与显式 true：回执含唤醒描述
+	const on = gate(t, { push: async () => {} });
+	const ackOn = await on.box.request(meta, "cat /var/log/a.log");
+	assert.match(ackOn ?? "", /自动唤醒你一轮/);
+	assert.match(ackOn ?? "", /当轮直接给出执行结论/);
+	const onExplicit = gate(t, { push: async () => {}, resumeNotify: () => true });
+	assert.match((await onExplicit.box.request(meta, "cat /var/log/b.log")) ?? "", /自动唤醒你一轮/, "显式 true 同默认");
+	// (a) resumeNotify=false：如实描述「随下一条用户消息生效」，不提唤醒
+	const off = gate(t, { push: async () => {}, resumeNotify: () => false });
+	const ackOff = await off.box.request(meta, "cat /var/log/c.log");
+	assert.doesNotMatch(ackOff ?? "", /自动唤醒你一轮/);
+	assert.match(ackOff ?? "", /随下一条用户消息生效/);
+	// (b) approvalOutcomeNote executed：输出纪律（当轮直接给结论、不等催促）
+	const executed = approvalOutcomeNote({ chatKey: meta.chatKey, kind: "executed", pendingKind: "command", command: "cat file.txt", result: "file.txt" });
+	assert.match(executed, /当轮直接给出执行结论/);
+	assert.match(executed, /不要等待用户催促/);
+	assert.ok(!executed.includes("cat / head / tail"), "回执无落盘路径时不带 cat 提示");
+	// (b) 回执含溢出落盘路径 → 追加 cat 提示
+	const spilled = approvalOutcomeNote({ chatKey: meta.chatKey, kind: "executed", pendingKind: "command", command: "cat file.txt", result: "完整输出已保存到 /state/tmp/spillover/approval-x.txt" });
+	assert.match(spilled, /cat \/ head \/ tail/);
+	// (b) expired：唤醒当轮直接告知用户超时取消
+	const expired = approvalOutcomeNote({ chatKey: meta.chatKey, kind: "expired", pendingKind: "command", command: "cat file.txt" });
+	assert.match(expired, /本轮直接告知用户/);
 });
