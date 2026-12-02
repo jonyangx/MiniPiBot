@@ -8,7 +8,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		turnTimeoutMs: 120000, codingTimeoutMs: 600000, codingBackend: "local", codingDockerImage: "", sandboxMode: "off", sandboxNet: true, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		queueMax: 8,
 		thinkingLevel: "medium", toolCallLimit: 20, toolResultMaxChars: 100_000,
-		approvalMode: "admin", approvalResume: true, execReviewerSideEffects: [], memoryExtraction: false, skillReflection: true, skillReflectionTurns: 10, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],
+		approvalMode: "admin", approvalResume: true, execReviewerSideEffects: [], memoryExtraction: false, memoryCandidates: false, memoryHistory: false, skillReflection: true, skillReflectionTurns: 10, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],
 		logMaxBytes: 100 * 1024 * 1024, logFiles: 3, tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
 		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main",
 		a2aAgents: [],

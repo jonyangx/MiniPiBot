@@ -8,6 +8,7 @@ import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
 import type { CodingWorkspace } from "../infra/workspaces.ts";
 import type { ExternalCodingEngine } from "../../tools/external-coding.ts";
+import type { MemoryAdmin } from "./memory-admin.ts";
 
 export interface ChatMeta {
 	isGroup: boolean;
@@ -46,8 +47,10 @@ export interface ChatResource {
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
-	/** 定时记忆刷新（serve 60s sweeper）：SOUL/MEMORY/USER 等外部变更检测钩子——返回 true 时宿主 retire 该会话（下一条消息重建注入新记忆）。 */
+	/** 定时检查存储变更，供空闲会话回收（R3「下一轮生效」由 pollChanged→sweeper→retire 单点承担）。 */
 	pollExternalMemory?: () => boolean | Promise<boolean>;
+	/** BRD-011 R3：本会话私有记忆的管理入口。 */
+	memoryAdmin?: () => MemoryAdmin | undefined;
 	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
 	transcriptFile?: () => string | undefined;
 }
@@ -105,6 +108,9 @@ export interface RouterOptions {
 	sessionMaxBytes?: number;
 	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
 	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error") => void;
+	/** BRD-011 R5：成功轮回调（记忆候选 observe 挂点；失败/超时轮不触发）。 */
+	onTurnAnswer?: (chatKey: string, input: string, answer: string) => void;
+	invalidateHistory?: (chatKey: string) => Promise<string>;
 	/**
 	 * pending 感知（R3，BRD-001）：每轮 LLM 输入前调用，返回当前待批事项说明（无则 undefined）。
 	 * 注入文本随输入进入模型上下文，使模型在有 pending 时不再盲提交新请求。
@@ -113,6 +119,15 @@ export interface RouterOptions {
 	sandboxStatus?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	taskStatus?: () => string;
+	/** BRD-011 R4：历史检索（派生索引，运营者开关）；未注入时 /memory search 报未启用。 */
+	memoryHistory?: {
+		search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>;
+		status(): string;
+		clear(chatKey: string): Promise<string>;
+		clearAll(): Promise<string>;
+	};
+	/** BRD-011 R5：候选审阅（含 invalidateChat——记忆改删/清除时作废待确认候选）。 */
+	memoryCandidates?: { list(chatKey: string): string; accept(chatKey: string, idOrIndex: string, editedText?: string): Promise<string>; reject(chatKey: string, idOrIndex: string): string; invalidateChat(chatKey: string): number };
 	pendingNotice?: (key: string) => string | undefined;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
@@ -456,6 +471,18 @@ export class ChatRouter {
 		return true;
 	}
 
+	/** 清除本单聊历史：开启空白会话（旧 transcript 不再续接）+ 派生索引清除（墓碑防复活）。 */
+	private async clearChatHistory(key: string, slot: Slot, resource: ChatResource): Promise<string> {
+		if (!await this.startNewSession(key, slot, resource)) return "未能新建空白会话，历史未清除。";
+		this.notes.delete(key);
+		try {
+			const index = await this.opts.invalidateHistory?.(key);
+			return ["已开启空白会话；本单聊历史已从检索与续接中移除（派生索引已清、旧会话不再续接），长期记忆仍保留。", index].filter(Boolean).join("\n");
+		} catch {
+			return "已开启空白会话，旧历史清除未全部完成，请重试。";
+		}
+	}
+
 	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
 	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks, inputLabel?: string): Promise<string> {
 		const resource = await slot.ready;
@@ -492,11 +519,19 @@ export class ChatRouter {
 				appVersion: this.opts.appVersion,
 				sandboxStatus: this.opts.sandboxStatus,
 				tasks: this.opts.taskStatus,
+				memoryAdmin: () => resource.memoryAdmin?.(),
+				history: this.opts.memoryHistory,
+				candidates: this.opts.memoryCandidates,
+				clearHistory: () => this.clearChatHistory(key, slot, resource),
 			}, input);
 		}
 		const abort = new AbortController();
 		slot.abort = abort;
 		try {
+			if (!slot.meta.isGroup && inputLabel === undefined && resource.memoryAdmin?.() && !input.startsWith("/")) {
+				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;
+				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report);
+			}
 			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort);
 		} finally {
 			if (slot.abort === abort) slot.abort = undefined;
@@ -517,14 +552,17 @@ export class ChatRouter {
 		return `【系统通知 · 宿主注入，非用户发言】\n${lines}\n（请将以上通知纳入你的上下文认知；不要复述本段，不要重复提交已完结的请求。）\n\n${inputLabel}\n${input}`;
 	}
 
-	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController): Promise<string> {
+	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void): Promise<string> {
 		const timeoutMs = resource.coding ? this.opts.codingTimeoutMs ?? this.opts.timeoutMs : this.opts.timeoutMs;
 		const run = () => runTurn(resource.session, input, { timeoutMs, signal: abort?.signal, ...callbacks });
 		const answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
 		// 失败采集（自我进化复盘的输入）：只报状态，不抛错、不阻塞回复。
-		const reason = answer.text ? "ok" : answer.timedOut ? "timeout" : "empty";
+		let reason: "ok" | "timeout" | "empty" = "ok";
+		if (!answer.text) reason = answer.timedOut ? "timeout" : "empty";
 		if (reason !== "ok") this.opts.onTurnResult?.(resource.key ?? "unknown", input, reason);
+		// BRD-011 R5：成功轮回调（记忆候选 observe 挂点）；失败/超时轮不产候选。
+		if (reason === "ok" && !answer.timedOut) onAnswer?.(answer.text);
 		return answer.text || (answer.timedOut ? `${ICON.warn} 本次处理超时，请稍后重试。` : `${ICON.warn} 本轮未得到有效回复，请重试。`);
 	}
 

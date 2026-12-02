@@ -4,7 +4,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { buildChatToolset, configuredModelList, createChatResource } from "../chat/assembly.ts";
-import { createBotRuntime } from "../agent/session.ts";
+import { MemoryHistory } from "../chat/memory-history.ts";
+import { MemoryCandidates } from "../chat/memory-candidates.ts";
+import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
+import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
@@ -148,8 +151,11 @@ export class TerminalChat {
 					this.io.output.write(delta);
 				})
 				.then((answer) => {
-					if (!streamed) this.io.output.write(answer ? `${answer}\n` : "");
-					else this.io.output.write("\n");
+					if (streamed) {
+						this.io.output.write("\n");
+					} else {
+						this.io.output.write(answer ? `${answer}\n` : "");
+					}
 				})
 				.catch((err: unknown) => {
 					this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
@@ -221,6 +227,27 @@ ${text}
 	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
 	const commitments = new CommitmentTracker({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
 	const postmortem = new Postmortem({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
+	// BRD-011 R4/R5：历史检索与记忆候选（终端形态同款装配；运营者开关，默认关）。
+	const memoryHistory = config.memoryHistory ? new MemoryHistory(config.stateDir) : undefined;
+	const memoryAdmins = new Map<string, Promise<MemoryAdmin>>();
+	const memoryAdminFor = (chatKey: string): Promise<MemoryAdmin> => {
+		let admin = memoryAdmins.get(chatKey);
+		if (!admin) {
+			admin = createMemoryAdmin(config.stateDir, chatKey);
+			memoryAdmins.set(chatKey, admin);
+		}
+		return admin;
+	};
+	const memoryCandidates = new MemoryCandidates({
+		config,
+		enabled: config.memoryCandidates,
+		ask: createOneShotAsk(config, { modelRuntime, model }),
+		persist: async (chatKey, text) => {
+			const outcome = await (await memoryAdminFor(chatKey)).add("memory", text);
+			if (!outcome.ok) throw new Error(outcome.message ?? "记忆写入失败");
+		},
+		notify: notifyTerminal,
+	});
 	// skill 提案和后台构建结果直接打印到终端。
 	const skillReflection = new SkillReflection({
 		config,
@@ -228,13 +255,14 @@ ${text}
 		notify: async (_chatKey, text) => { process.stdout.write(`\n${text}\n`); },
 	});
 	// 失败采集 + 承诺到期提醒（终端 60s sweeper）。
-	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); }, 60_000);
+	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); memoryCandidates.sweep(); }, 60_000);
 	sweeper.unref(); // 不阻塞 REPL 退出
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
 		queueMax: config.queueMax,
 		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
+		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer); },
 		timeoutMs: config.turnTimeoutMs,
 		modelRuntime,
 		configuredModels: () => configuredModelList(config),
@@ -244,6 +272,19 @@ ${text}
 		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
 		platformStatus: () => "终端（本机 REPL）",
 		appVersion: () => appVersion,
+		memoryHistory: memoryHistory ? {
+			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
+			status: () => memoryHistory.status(),
+			clear: (key) => memoryHistory.clear(key),
+			clearAll: () => memoryHistory.clearAll(),
+		} : undefined,
+		invalidateHistory: memoryHistory ? (key) => memoryHistory.clear(key) : undefined,
+		memoryCandidates: memoryCandidates.enabled() ? {
+			list: (key) => memoryCandidates.list(key),
+			accept: (key, id, edited) => memoryCandidates.accept(key, id, edited),
+			reject: (key, id) => memoryCandidates.reject(key, id),
+			invalidateChat: (key) => memoryCandidates.invalidateChat(key),
+		} : undefined,
 		create: (key) => createChatResource(config, { modelRuntime, model }, {
 			key,
 			// 终端 = 本机操作员运维形态（operator）：全量工具 + 私有 memory。

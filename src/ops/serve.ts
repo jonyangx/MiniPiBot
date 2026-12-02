@@ -22,6 +22,9 @@ import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { TaskWorkOrders } from "../chat/task-workorder.ts";
+import { MemoryHistory } from "../chat/memory-history.ts";
+import { MemoryCandidates } from "../chat/memory-candidates.ts";
+import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { createCodingBashGate } from "../chat/assembly.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
@@ -227,6 +230,29 @@ export async function serveMain(): Promise<void> {
 	// 信任升级追踪：create 回调记录会话创建时的信任档位；配对完成后下一条消息发现提升
 	// （none/all-users → admin）即回收空闲会话重建（免 /new；在途会话等本轮结束后下一条消息）。
 	const lastTrust = new Map<string, string>();
+	// BRD-011 R4/R7：派生历史检索（JSONL 为正本，SQLite 仅派生索引；运营者开关，默认关）。
+	const memoryHistory = config.memoryHistory ? new MemoryHistory(config.stateDir) : undefined;
+	// BRD-011 R5：记忆候选（observe→提案→用户确认；运营者开关，默认关）。
+	// persist 走 pi-memory（R3 同一写入路径）；每 chatKey 缓存一个 admin（与聊天会话同量级）。
+	const memoryAdmins = new Map<string, Promise<MemoryAdmin>>();
+	const memoryAdminFor = (chatKey: string): Promise<MemoryAdmin> => {
+		let admin = memoryAdmins.get(chatKey);
+		if (!admin) {
+			admin = createMemoryAdmin(config.stateDir, chatKey);
+			memoryAdmins.set(chatKey, admin);
+		}
+		return admin;
+	};
+	const memoryCandidates = new MemoryCandidates({
+		config,
+		enabled: config.memoryCandidates,
+		ask: createOneShotAsk(config, runtime),
+		persist: async (chatKey, text) => {
+			const outcome = await (await memoryAdminFor(chatKey)).add("memory", text);
+			if (!outcome.ok) throw new Error(outcome.message ?? "记忆写入失败");
+		},
+		notify: notifyChat,
+	});
 	const router: ChatRouter = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
@@ -247,12 +273,29 @@ export async function serveMain(): Promise<void> {
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		// 失败采集（复盘输入）：超时/空回复记入样本队列。
 		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
+		// BRD-011 R5：成功轮喂记忆候选（observe fire-and-forget，不占聊天轮；权限档位用于跳过 none）。
+		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
 		// pending 感知（R3）：每轮 LLM 输入前注入当前待批事项摘要+剩余时间。
 		pendingNotice: (key) => approvalGate?.describePending(key),
 		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
 		sandboxStatus: () => sandboxStatusLine(config),
 		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
+		// BRD-011 R4：历史检索（未启用时 undefined → /memory search 报未启用）。
+		memoryHistory: memoryHistory ? {
+			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
+			status: () => memoryHistory.status(),
+			clear: (key) => memoryHistory.clear(key),
+			clearAll: () => memoryHistory.clearAll(),
+		} : undefined,
+		invalidateHistory: memoryHistory ? (key) => memoryHistory.clear(key) : undefined,
+	/** BRD-011 R5：候选审阅（enabled 才注入）。 */
+		memoryCandidates: memoryCandidates.enabled() ? {
+			list: (key) => memoryCandidates.list(key),
+			accept: (key, id, edited) => memoryCandidates.accept(key, id, edited),
+			reject: (key, id) => memoryCandidates.reject(key, id),
+			invalidateChat: (key) => memoryCandidates.invalidateChat(key),
+		} : undefined,
 		create: (key, meta) => {
 			const trust = trustFor(meta, config);
 			lastTrust.set(key, trust);
@@ -308,7 +351,7 @@ export async function serveMain(): Promise<void> {
 			skillDescriptions: Object.fromEntries(config.a2aSkills.map((n) => [n, fileSkillDescription(config, n)])),
 			resolveSkill: createFileSkillResolver(config),
 			executors: {
-				runScript: (skillName, script) => runShellScript(scriptOpts, script),
+				runScript: (_skillName, script) => runShellScript(scriptOpts, script),
 				runPrompt: (skillName, body, instruction) => oneShot(
 					`你是 MiniPiBot 的 skill「${skillName}」执行器（A2A 远端调用，无工具、纯文本应答）。` +
 					`
@@ -353,6 +396,10 @@ ${instruction}`),
 					await router.clearAll();
 					approvalGate?.clear();
 					router.clearNotes();
+					// BRD-011：候选失效 + 派生索引全清（墓碑先落，旧内容不可经重建/恢复复活）。
+					memoryCandidates.invalidateChat(m.chatKey);
+					try { await memoryHistory?.clearAll(); }
+					catch (error) { log.warn("[ops] /clear history index cleanup failed:", error); }
 					const sessionsDir = path.join(config.stateDir, "sessions");
 					try {
 						fs.rmSync(sessionsDir, { recursive: true, force: true });
@@ -420,6 +467,7 @@ ${instruction}`),
 		} catch (err) { log.error("[refresh] memory check failed:", err); }
 		void inbox?.sweep();
 		void approvalGate?.sweep();
+		memoryCandidates.sweep();
 		void tempCleaner.maybeRun();
 		void codingBackend.sweep?.();
 		void containerPruner.maybeRun();
@@ -431,7 +479,9 @@ ${instruction}`),
 		log.info(`[minipibot] ${signal}, shutting down`);
 		scheduler.stop();
 		clearInterval(sweeper);
-		const chatShutdown = router.disposeAll().finally(async () => {
+		const chatShutdown = router.disposeAll()
+		.then(() => memoryCandidates.idle())
+		.finally(async () => {
 			try { await skillReflection.waitForBuilds(); }
 			finally { client?.stop(); }
 		});

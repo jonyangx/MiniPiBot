@@ -1,14 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import type {
-	AgentSession,
-	ModelRuntime,
-	ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import type { ExtractionRunner } from "@amaster.ai/pi-memory";
+import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { loadPiMemory } from "../infra/sdk.ts";
-import { sanitizeId, type AppConfig } from "../config/config.ts";
-import { memoryModelRegistry } from "../agent/session.ts";
+import { MemoryAdmin, memoryScopeDir } from "./memory-admin.ts";
+import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
 import { backupFileRotating } from "../infra/backup.ts";
 
@@ -22,9 +17,7 @@ import { backupFileRotating } from "../infra/backup.ts";
  * appendSystemPrompt 注入（快照语义：只在 store.loadFromDisk() 重建——
  * 写类工具成功后宿主刷新，见下方包装层）。
  *
- * 后台 extraction（派生子代理调 LLM 汇总对话）默认关闭
- * （MINIPIBOT_MEMORY_EXTRACTION=1 开启）；开启时注入本进程 ModelRegistry，
- * 不会摸到用户全局 ~/.pi/agent 凭据。
+ * 后台抽取由宿主管理，用户确认候选后才写入。
  */
 export interface MemoryScope {
 	tools: ToolDefinition[];
@@ -32,24 +25,26 @@ export interface MemoryScope {
 	/** 订阅会话 turn_end 驱动后台抽取；返回退订函数（会话释放时调用） */
 	/** 定时检查（serve 60s sweeper）：MEMORY/USER.md 外部变更 → 重建快照并返回 true（宿主据此 retire 会话，下轮注入新记忆）。 */
 	pollChanged(): Promise<boolean>;
-	attachExtraction(session: AgentSession): () => void;
-	shutdown(): void;
+	/** BRD-011：同实例管理入口（/memory 直答命令）——与 memory_* 工具共享同一 MemoryStore，语义一致。 */
+	admin(): MemoryAdmin;
+	snapshotChanged(): boolean;
 }
 
 const WRITE_TOOLS = new Set(["memory_add", "memory_replace", "memory_remove"]);
 
 export async function createMemoryScope(
 	config: AppConfig,
-	modelRuntime: ModelRuntime,
+	_modelRuntime: ModelRuntime,
 	scopeId: string,
 ): Promise<MemoryScope> {
-	const { MemoryStore, createMemoryTools, createExtractionRunner } = await loadPiMemory(config.stateDir);
-	const scopeDir = path.join(config.stateDir, "memories", sanitizeId(scopeId));
-	// scope 目录随会话创建（「无用例前不建 memories/」语义保持：建 scope = 该 chat 已开聊）；
-	// 兼容空 scope 的 loadFromDisk/poll（避免父链缺失的内部 mkdir ENOENT）。
-	try { fs.mkdirSync(scopeDir, { recursive: true, mode: 0o700 }); } catch { /* 已存在/失败由后续读路径报 */ }
+	const { MemoryStore, createMemoryTools } = await loadPiMemory(config.stateDir);
+	const scopeDir = memoryScopeDir(config.stateDir, scopeId);
+	fs.mkdirSync(scopeDir, { recursive: true, mode: 0o700 });
+	if (!fs.lstatSync(scopeDir).isDirectory()) throw new Error("记忆范围目录无效");
+	const snapshotStamp = memoryStamp(scopeDir);
 	const store = new MemoryStore({ dir: scopeDir });
 	await store.loadFromDisk();
+	const admin = new MemoryAdmin(store, scopeDir);
 
 	const tools = createMemoryTools(store).map((tool) => {
 		// SAFETY: pi-memory 工具与 SDK ToolDefinition 同构（execute 五参）；仅读取 name 并按原签名转发参数。
@@ -106,40 +101,14 @@ export async function createMemoryScope(
 		log.info("[memory] external change detected; snapshot refreshed", { scope: scopeId });
 		return true;
 	};
-	let runner: ExtractionRunner | null = null;
-	if (config.memoryExtraction) {
-		runner = createExtractionRunner({
-			store,
-			modelConfig: { provider: config.modelProvider, model: config.modelId },
-			interval: 5,
-			modelRegistry: await memoryModelRegistry(config.stateDir, modelRuntime),
-		});
-	}
-
 	return {
 		tools,
 		get appendSystemPrompt() {
-			return [store.formatAllForSystemPrompt()];
+			return [store.formatAllForSystemPrompt().split("\n§\n").map((entry) => MemoryAdmin.containsSecret(entry) ? "[敏感内容已隐藏]" : entry).join("\n§\n")];
 		},
 		pollChanged,
-		attachExtraction(session: AgentSession): () => void {
-			if (!runner) return () => {};
-			let turnIndex = 0; // pi 会话事件的 turn_end 不带 turnIndex，宿主自计
-			const unsubscribe = session.subscribe((event) => {
-				if (event.type === "turn_end") {
-					turnIndex += 1;
-					runner.onTurnEnd({
-						turnIndex,
-						message: event.message,
-						toolResults: event.toolResults,
-					});
-				}
-			});
-			return unsubscribe;
-		},
-		shutdown() {
-			runner?.shutdown();
-		},
+		admin: () => admin,
+		snapshotChanged: () => memoryStamp(scopeDir) !== snapshotStamp,
 	};
 }
 
@@ -149,7 +118,7 @@ function memoryStamp(scopeDir: string): string {
 		return (["MEMORY.md", "USER.md"] as const).map((name) => {
 			try {
 				const stat = fs.statSync(path.join(scopeDir, name));
-				return `${name}:${stat.mtimeMs}:${stat.size}`;
+				return `${name}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`;
 			} catch { return `${name}:-`; }
 		}).join("|");
 	} catch { return ""; }

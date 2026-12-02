@@ -6,7 +6,9 @@ import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
+import type { MemoryAdmin } from "./memory-admin.ts";
 import { installSkill } from "./skill-install.ts";
+import { createMemoryCommand } from "./memory-command.ts";
 import { type CorrectionLearning } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { forgetEvolution, listEvolution } from "./evolution.ts";
@@ -69,6 +71,14 @@ export interface CommandContext {
 	sandboxStatus?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	tasks?: () => string;
+	/** BRD-011：本会话私有记忆的管理入口（单聊/终端才有；群聊与 trust=none 不注入）。 */
+	memoryAdmin?: () => MemoryAdmin | undefined;
+	/** BRD-011 R4：历史检索访问（router 注入；未启用时 undefined）。 */
+	history?: { search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>; status(): string; clear(chatKey: string): Promise<string>; clearAll(): Promise<string> } | undefined;
+	/** BRD-011 R5：记忆候选审阅；invalidateChat 供记忆改删/清除时作废待确认候选（防已删内容被确认写入）。 */
+	candidates?: { list(chatKey: string): string; accept(chatKey: string, idOrIndex: string, editedText?: string): Promise<string>; reject(chatKey: string, idOrIndex: string): string; invalidateChat(chatKey: string): number } | undefined;
+	/** BRD-011 R6：清除本范围派生历史（墓碑 + 派生索引；正本 JSONL 由 SDK 生命周期管理）。 */
+	clearHistory?: () => Promise<string>;
 }
 
 export interface BotCommand {
@@ -440,8 +450,9 @@ export function commitmentCommand(commitments: CommitmentTracker): BotCommand {
 }
 
 /** 默认命令注册表。 */
+
 export function defaultCommands(): BotCommand[] {
-	return [...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, workCommand, codeCommand, fetchCommand, docCommand, packCommand];
+	return [...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, fetchCommand, docCommand, packCommand];
 }
 
 /** /models、/model：查看/切换 minipibot 自己配置的模型。 */

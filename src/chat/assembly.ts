@@ -7,6 +7,7 @@ import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
+import { log } from "../infra/logger.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
@@ -22,7 +23,6 @@ import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from ".
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
 import { runExternalCoding } from "../../tools/external-coding.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
-import { loadSdk } from "../infra/sdk.ts";
 
 /**
  * 共享装配（src/index.ts 服务形态与 src/cli.ts 终端形态的唯一来源）。
@@ -174,11 +174,12 @@ export async function createChatResource(
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
-	// 群聊不加载任何私有记忆或运维权限。
-	const memory = opts.meta.isGroup ? undefined : await createMemoryScope(config, runtime.modelRuntime, opts.key);
-	try {
-		// sessionManager 创建（mkdir/rename，SD 满会抛）必须在 try 内：失败时回收 memory 再抛，
-		// 否则每次失败的 create 泄漏一份 MemoryStore + extraction runner（评审 delta 复核）。
+	// 群聊不加载任何私有记忆或运维权限。R2 降级：提供方初始化失败时聊天继续（无记忆工具、无快照注入）。
+	const memory = opts.meta.isGroup ? undefined : await createMemoryScope(config, runtime.modelRuntime, opts.key)
+		.catch(() => { log.warn("[memory] provider unavailable"); return undefined; });
+	const retryMemoryAt = Date.now() + 60_000;
+	{
+		// sessionManager 创建（mkdir/rename，SD 满会抛）：失败直接抛出——memory 为纯文件态，无需回收。
 		const sessionManager = await openChatSessionManager(config, opts.key, opts.fresh);
 		const tools = chatToolsFor(opts.meta, opts.toolset, opts.trust);
 		// 审批模式：管理员单聊将共享 bash 工具替换为带审批钩子的按会话实例（bash 无共享可变状态，安全）。
@@ -254,7 +255,7 @@ export async function createChatResource(
 				{ signal, createSession: opts.codingSessionFactory },
 			)));
 		}
-		const activeSkills = !opts.meta.isGroup ? await opts.evolution?.prompt(opts.key) : undefined;
+		const activeSkills = opts.meta.isGroup ? undefined : await opts.evolution?.prompt(opts.key);
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,
@@ -272,12 +273,11 @@ export async function createChatResource(
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
-			memory,
+			memory: memory ? { ...memory, tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
 		});
 		try {
-			// 生命周期退订：memory 抽取和完整对话结束时触发的 skill 反思。
+			// 生命周期退订：完整对话结束时触发的 skill 反思（BRD-011：后台抽取已由宿主候选流程承接）。
 			const detaches = [
-				memory?.attachExtraction(session),
 				opts.skillReflection && memory ? opts.skillReflection.attach(session, opts.key, memory) : undefined,
 				// 自我进化：纠错学习（agent_settled 计数提取）+ 承诺跟踪（最近一问一答提取托付）。
 				opts.correctionLearning?.attach(session, opts.key),
@@ -310,8 +310,8 @@ export async function createChatResource(
 				detach,
 				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时
 				// serve sweeper retire 空闲会话，下一条消息重建注入新快照。
-				pollExternalMemory: memory ? () => memory.pollChanged() : undefined,
-				shutdown: () => memory?.shutdown(),
+				pollExternalMemory: opts.meta.isGroup ? undefined : () => memory?.snapshotChanged() ?? (Date.now() >= retryMemoryAt),
+				memoryAdmin: memory ? () => memory.admin() : undefined,
 				transcriptFile: () => sessionManager.getSessionFile(),
 				startNewSession: (selected) => createChatResource(config, {
 					...runtime, model: selected ?? runtime.model,
@@ -321,8 +321,5 @@ export async function createChatResource(
 			await session.dispose();
 			throw err;
 		}
-	} catch (err) {
-		memory?.shutdown();
-		throw err;
 	}
 }

@@ -63,7 +63,7 @@ test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory�
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 
 	const memory = await createMemoryScope(config, runtime.modelRuntime, "bot:u:e2e");
-	t.after(() => memory.shutdown());
+
 	const bash = createBashTool({ allowlist: config.bashAllowlist, cwd: dir });
 
 	const single = await createBotSession({ config, ...runtime, customTools: [bash], memory });
@@ -92,7 +92,7 @@ test("e2e: 系统提示含记忆快照（写后刷新）；无 memory 时不注�
 	const config = fakeConfig(dir);
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const memory = await createMemoryScope(config, runtime.modelRuntime, "bot:u:e2e2");
-	t.after(() => memory.shutdown());
+
 	const add = memory.tools.find((tool) => tool.name === "memory_add")!;
 	await (add.execute as unknown as (id: string, params: unknown) => Promise<unknown>)("id", {
 		target: "memory",
@@ -233,7 +233,7 @@ test("e2e: /new opens a fresh persistent session and keeps pi-memory out of the 
 		const tool = memory.tools.find(({ name }) => name === "memory_add")!;
 		const save = tool.execute as unknown as (id: string, params: unknown) => Promise<unknown>;
 		await save("id", { target: "memory", content: "private-memory-marker" });
-	} finally { memory.shutdown(); }
+	} finally { /* MemoryStore 为纯文件态，无 shutdown 语义 */ }
 
 	const toolset = buildChatToolset(config);
 	const create = () => createChatResource(config, runtime, { key, meta, trust: "none", toolset });
@@ -715,7 +715,7 @@ test("e2e: 自我进化注入——SOUL+时间+纠错规则+能力自述进系�
 		assert.ok(prompt.includes("当前时间"), "时间感知注入");
 		assert.ok(prompt.includes("回复用中文"), "纠错规则注入");
 		assert.ok(prompt.includes("能力自述"), "能力自述注入");
-		assert.ok(prompt.includes("memory_add"), "能力自述列出实际工具");
+		assert.ok(prompt.includes("memory_read"), "能力自述列出实际工具");
 		assert.ok(prompt.includes("没有执行/联网工具"), "能力自述含边界声明");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 	// 4) attach 自动提取（fake session + cadence=1）

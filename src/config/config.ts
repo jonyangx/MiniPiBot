@@ -49,6 +49,10 @@ export interface AppConfig {
 	sessionMaxBytes: number;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
+	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
+	memoryCandidates: boolean;
+	/** BRD-011 R4/R7：派生历史检索索引（SQLite，JSONL 为正本）；默认关。 */
+	memoryHistory: boolean;
 	/** skill 反思：记忆中反复出现的任务触发反思并向用户提议沉淀为 skill，默认开启 */
 	skillReflection: boolean;
 	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆） */
@@ -277,7 +281,13 @@ export function loadConfig(): AppConfig {
 	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
 	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
 	const configDoc = readConfigJson(stateDir);
-	const fromJson = (section: string, key: string): unknown => operatorValue(configDoc, section, key);
+	const fromJson = (section: string, key: string): string | boolean | number | string[] | undefined => {
+		const value = operatorValue(configDoc, section, key);
+		// 边界解析：分层取值只接受三类标量与字符串数组（bash.allowlist 等 ALLOW 清单）；其余按缺失处理。
+		if (typeof value === "string" || typeof value === "boolean" || typeof value === "number") return value;
+		if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value as string[];
+		return undefined;
+	};
 	const envKey = (name: string): string | undefined => {
 		const v = process.env[name];
 		return v === undefined || v === "" ? undefined : v;
@@ -339,6 +349,8 @@ export function loadConfig(): AppConfig {
 		queueMax: layeredInt("MINIPIBOT_QUEUE_MAX", "session", "queueMax", 8),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
+		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
+		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
 		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
 		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 10),
 		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
