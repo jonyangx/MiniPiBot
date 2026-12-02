@@ -338,6 +338,36 @@ export async function createBotSession(opts: {
 	const prompt = session.prompt.bind(session);
 	const workload = opts.workload ?? "interactive";
 	session.prompt = (...args) => modelWorkContext.run({ ...modelWorkContext.getStore(), workload }, prompt, ...args);
+	// BUG-TAE-2（FR-5「关闭回收 0 残留」判据）：session.dispose() 不触发 session_shutdown →
+	// MCP stdio 子进程泄漏（SDK mcp/index.js 仅监听 session_shutdown 关闭连接；
+	// agent-session.js dispose() 不 emit）。宿主改用 SDK 导出的 AgentSessionRuntime 包装：
+	// 其 dispose() = abort（在途轮）→ session_shutdown（MCP 扩展杀 stdio 进程组）→
+	// session.dispose → settleCredentialWrites——与 SDK 自身退出路径同序，回收语义只强不弱。
+	// - services 仅喂给 dispose 链（createRuntime 永不调用——minipibot 无 /new//resume 替换流）；
+	// - 首次 dispose 走 runtime 链；重复 dispose 保持 A 语义（直接 session.dispose，幂等）；
+	// - 签名兼容：TurnSession.dispose 声明 () => void，赋 async 函数——await 调用方拿到
+	//   完整完成语义（router 淘汰/编码子会话/one-shot/终端退出全部 await），
+	//   fire-and-forget 调用方（workflow-runner）行为不变（链在后台完成）。
+	const botRuntime = new sdk.AgentSessionRuntime(session, {
+		cwd: opts.cwd ?? config.stateDir,
+		agentDir: config.agentDir,
+		modelRuntime: opts.modelRuntime,
+		settingsManager: settings,
+		resourceLoader: loader,
+		diagnostics: [],
+	}, async () => {
+		throw new Error("session replacement is not supported by minipibot createBotSession");
+	});
+	const baseDispose = session.dispose.bind(session);
+	let runtimeDisposed = false;
+	session.dispose = async () => {
+		if (runtimeDisposed) {
+			baseDispose(); // 重复 dispose：与 A 语义一致（SDK dispose 幂等）
+			return;
+		}
+		runtimeDisposed = true;
+		await botRuntime.dispose();
+	};
 	// per-session 熔断器登记：runTurn 开始时重置计数（单轮语义）。
 	if (breaker) toolBreakers.set(session, breaker);
 	// BRD-008 B（FR-5）：MCP 工厂挂载时显式绑定扩展——session_start 仅由 bindExtensions 触发
