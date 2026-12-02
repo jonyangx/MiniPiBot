@@ -104,11 +104,13 @@ export class ControlledBrowserAdapter implements BrowserAdapter {
 	private idleTtlMs: number;
 	private sessionTimeoutMs: number;
 
-	constructor(opts?: { now?: () => number; idleTtlMs?: number; sessionTimeoutMs?: number }) {
+	constructor(opts?: { now?: () => number; idleTtlMs?: number; sessionTimeoutMs?: number; maxSessions?: number }) {
 		this.now = opts?.now ?? Date.now;
 		this.idleTtlMs = opts?.idleTtlMs ?? 900_000;
 		this.sessionTimeoutMs = opts?.sessionTimeoutMs ?? 600_000;
+		this.maxSessions = opts?.maxSessions ?? 1;
 	}
+	private maxSessions: number;
 
 	/** 注入下一次动作失败（probe 断连/执行失败取证用）。 */
 	injectFailure(action: string): void {
@@ -130,10 +132,11 @@ export class ControlledBrowserAdapter implements BrowserAdapter {
 
 	async openSession(profileRef: string): Promise<BrowserSession> {
 		this.checkFail("openSession");
-		// 闲置回收：超 idleTtlMs 的旧会话 close + 引用失效。
+		// 闲置回收：超 idleTtlMs 的旧会话 close + 引用失效（registry delete + 对象 closed=true——终态一致）。
 		for (const [ref, session] of this.sessions) {
 			if (this.now() - session.lastActive > this.idleTtlMs) {
 				this.log.push({ action: "idle_close", detail: ref });
+				session.closed = true;
 				this.sessions.delete(ref);
 			}
 		}
@@ -141,11 +144,14 @@ export class ControlledBrowserAdapter implements BrowserAdapter {
 		for (const [ref, session] of this.sessions) {
 			if (this.now() - session.createdAt > this.sessionTimeoutMs) {
 				this.log.push({ action: "timeout_close", detail: ref });
+				session.closed = true;
 				this.sessions.delete(ref);
 			}
 		}
-		// 并发上限。
-		if (this.sessions.size >= 4) throw new Error("busy：浏览器会话并发已达上限");
+		// 并发上限（maxSessions 缺省 1——冻结 NFR-2；BUG-TAF-2 修复：硬编码 4 → 可配置）。
+		if (this.sessions.size >= this.maxSessions) {
+			throw new Error(`busy：浏览器会话并发已达上限（${this.maxSessions}）——请等待闲置回收或显式 close。`);
+		}
 		let session = this.sessions.get(profileRef) as ControlledBrowserSession | undefined;
 		if (!session) {
 			session = new ControlledBrowserSession(profileRef, this.now(), this);

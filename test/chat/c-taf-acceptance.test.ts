@@ -24,7 +24,7 @@ import { writeConfigJson } from "../../src/config/runtime-config.ts";
 /* ---------------- ④ CDP/多会话隔离（browser-adapter） ---------------- */
 
 test("browser 多会话隔离：双 scopeRef profileRef 不可碰撞、会话状态互不串用（兜底④）", async () => {
-	const adapter = new ControlledBrowserAdapter();
+	const adapter = new ControlledBrowserAdapter({ maxSessions: 4 });
 	const refA = browserProfileRef("scope-A");
 	const refB = browserProfileRef("scope-B");
 	assert.notEqual(refA, refB, "scopeRef 五元组 HMAC：跨主体 profileRef 不可碰撞");
@@ -40,7 +40,7 @@ test("browser 多会话隔离：双 scopeRef profileRef 不可碰撞、会话状
 
 test("browser 闲置/时长回收与后端失败明确回执（兜底④）", async () => {
 	let now = 1_000_000;
-	const adapter = new ControlledBrowserAdapter({ now: () => now, idleTtlMs: 900_000, sessionTimeoutMs: 600_000 });
+	const adapter = new ControlledBrowserAdapter({ now: () => now, idleTtlMs: 900_000, sessionTimeoutMs: 600_000, maxSessions: 4 });
 	const session = await adapter.openSession("ref-taf");
 	await session.navigate("https://x.example");
 	// idle 回收：推进超过 idleTtlMs → 旧会话引用失效（touch 抛已关闭）。
