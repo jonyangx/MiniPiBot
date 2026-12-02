@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { fakeConfig } from "../helpers.ts";
 import {
 	migrateLegacyConfig,
+	migrateRunStateOut,
 	readConfigJson,
 	readRuntimeSection,
 	reloadHotConfig,
@@ -82,26 +83,26 @@ test("readRuntimeSection：缺失段返回 fallback；损坏容错返回 fallbac
 
 /* ---------------- 迁移 ---------------- */
 
-test("migrateLegacyConfig：六个旧文件一次性导入 config.json；幂等（重跑不再导入）；旧文件保留", (t) => {
+test("migrateLegacyConfig：五个旧文件一次性导入 config.json；幂等（重跑不再导入）；旧文件保留", (t) => {
 	const dir = tmp(t);
 	fs.writeFileSync(path.join(dir, "approvals.json"), JSON.stringify({ commands: ["systemctl status nginx"] }));
 	fs.writeFileSync(path.join(dir, "sandbox-grants.json"), JSON.stringify({ grants: [{ host: "/data/proj", mode: "rw", at: 1 }] }));
 	fs.writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ admins: ["u1"], pending: [{ code: "AB2CD3", userid: "u2", expiresAt: 9e15 }] }));
 	fs.writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({ models: ["magpie/glm-5"] }));
 	fs.writeFileSync(path.join(dir, "skill-proposals.json"), JSON.stringify({ chats: { "bot:u:u1": { adopted: ["sk"], rejected: [] } } }));
-	fs.writeFileSync(path.join(dir, "run-state.json"), JSON.stringify({ runs: [{ pid: 1, startedAt: 1 }] }));
 
 	const migrated = migrateLegacyConfig(dir);
-	assert.deepEqual(new Set(migrated), new Set(["approval", "sandbox", "pairing", "models", "reflection", "runtime"]));
+	assert.deepEqual(new Set(migrated), new Set(["approval", "sandbox", "pairing", "models", "reflection"]));
 	const doc = readConfigJson(dir);
 	assert.deepEqual((doc.approval as { always: string[] }).always, ["systemctl status nginx"]);
 	assert.deepEqual((doc.sandbox as { grants: Array<{ host: string }> }).grants.map((g) => g.host), ["/data/proj"]);
 	assert.deepEqual((doc.pairing as { admins: string[] }).admins, ["u1"]);
 	assert.deepEqual((doc.models as { enabled: string[] }).enabled, ["magpie/glm-5"]);
 	assert.deepEqual(Object.keys((doc.reflection as { state: Record<string, unknown> }).state), ["bot:u:u1"]);
-	assert.deepEqual((doc.runtime as { runState: { runs: Array<{ pid: number }> } }).runState.runs.map((r) => r.pid), [1]);
+	// BRD-010：run-state.json 不再迁入（遥测恢复独立文件）
+	assert.equal(doc.runtime, undefined, "runtime 段不再是迁移目标");
 	// 旧文件仍在盘（回滚安全）
-	for (const name of ["approvals.json", "sandbox-grants.json", "pairings.json", "models.enabled.json", "skill-proposals.json", "run-state.json"]) {
+	for (const name of ["approvals.json", "sandbox-grants.json", "pairings.json", "models.enabled.json", "skill-proposals.json"]) {
 		assert.ok(fs.existsSync(path.join(dir, name)), `${name} 保留`);
 	}
 	// 幂等：重跑不重复导入（段已存在）
@@ -118,6 +119,72 @@ test("staleLegacyFiles：config.json 存在 + 旧文件在盘 → 标注为陈�
 	fs.writeFileSync(path.join(dir, "approvals.json"), "{}");
 	fs.writeFileSync(path.join(dir, "config.json"), "{}");
 	assert.deepEqual(staleLegacyFiles(dir), ["approvals.json"]);
+});
+
+/* ---------------- BRD-010：run-state 反向迁移 ---------------- */
+
+test("migrateRunStateOut：config 段导出回独立文件并删段；幂等；运营者键保留；runtime 段空壳收敛", (t) => {
+	const dir = tmp(t);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		bash: { allowlist: ["uptime"] },
+		runtime: { runState: { runs: [{ pid: 7, startedAt: 1_700_000_000_000 }] } },
+	}));
+	assert.equal(migrateRunStateOut(dir), true, "首次迁移返回 true");
+	const runs = (JSON.parse(fs.readFileSync(path.join(dir, "run-state.json"), "utf8")) as { runs: Array<{ pid: number }> }).runs;
+	assert.deepEqual(runs.map((r) => r.pid), [7], "遥测数据完整落地独立文件");
+	const doc = readConfigJson(dir);
+	assert.equal(doc.runtime, undefined, "runtime 段删空后整段收敛（D2 不留空壳）");
+	assert.deepEqual((doc.bash as { allowlist: string[] }).allowlist, ["uptime"], "运营者键保留");
+	// 幂等：段已删，重跑无动作
+	assert.equal(migrateRunStateOut(dir), false);
+});
+
+test("migrateRunStateOut：双写冲突以 run-state.json 为准（D1：只删 config 段，不覆盖文件）", (t) => {
+	const dir = tmp(t);
+	fs.writeFileSync(path.join(dir, "run-state.json"), JSON.stringify({ runs: [{ pid: 100, startedAt: 1 }] }));
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		runtime: { runState: { runs: [{ pid: 200, startedAt: 2 }] } },
+	}));
+	assert.equal(migrateRunStateOut(dir), true);
+	const runs = (JSON.parse(fs.readFileSync(path.join(dir, "run-state.json"), "utf8")) as { runs: Array<{ pid: number }> }).runs;
+	assert.deepEqual(runs.map((r) => r.pid), [100], "独立文件不被迁移覆盖");
+	assert.equal(readConfigJson(dir).runtime, undefined, "config 段仍被清除");
+});
+
+test("migrateRunStateOut：runtime 段有其他键时只删 runState（保留同段兄弟键）；空/非法 runs 只删段不建文件", (t) => {
+	const dir = tmp(t);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		runtime: { futureKey: { keep: true }, runState: { runs: "junk" } },
+	}));
+	assert.equal(migrateRunStateOut(dir), true);
+	const doc = readConfigJson(dir);
+	assert.deepEqual((doc.runtime as { futureKey: { keep: boolean } }).futureKey, { keep: true }, "同段其他键保留");
+	assert.equal((doc.runtime as Record<string, unknown>).runState, undefined);
+	assert.ok(!fs.existsSync(path.join(dir, "run-state.json")), "无合法 runs 不建文件");
+});
+
+test("migrateRunStateOut：损坏 config.json fail-open 不抛错；无 runtime 段无动作", (t) => {
+	const dir = tmp(t);
+	fs.writeFileSync(path.join(dir, "config.json"), "{broken");
+	assert.equal(migrateRunStateOut(dir), false, "损坏不抛错、不迁移");
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ bash: { allowlist: ["ls"] } }));
+	assert.equal(migrateRunStateOut(dir), false, "无 runtime.runState 段无动作");
+	assert.deepEqual((readConfigJson(dir) as { bash: { allowlist: string[] } }).bash, { allowlist: ["ls"] }, "原文件未被重写");
+});
+
+test("loadConfig 启动路径：存量 runtime.runState 段被自动反向迁出；schema 校验不受影响", (t) => {
+	const dir = tmp(t);
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		approval: { mode: "off" },
+		runtime: { runState: { runs: [{ pid: 42, startedAt: 1_700_000_000_000 }] } },
+	}));
+	withEnv(t, { MINIPIBOT_STATE_DIR: dir }, () => {
+		const config = loadConfig();
+		assert.equal(config.approvalMode, "off");
+		assert.ok(fs.existsSync(path.join(dir, "run-state.json")), "loadConfig 完成反向迁移：独立文件落地");
+		assert.equal(readConfigJson(dir).runtime, undefined, "config.json 段已删除");
+	});
 });
 
 /* ---------------- schema 校验 ---------------- */

@@ -17,14 +17,14 @@ import { fakeConfig } from "../helpers.ts";
 /** 写一个手工构造的 run-state.json（用于 stale/live/malformed 场景）。 */
 function seedRunState(stateDir: string, runs: unknown[]): void {
 	mkdirSync(stateDir, { recursive: true });
-	// BRD-006 R6：状态在 config.json runtime.runState（写坏 config.json = 损坏场景）。
-	writeFileSync(path.join(stateDir, "config.json"), JSON.stringify({ runtime: { runState: { runs } } }));
+	// BRD-010：状态恢复独立文件 run-state.json（不再写 config.json）。
+	writeFileSync(path.join(stateDir, "run-state.json"), JSON.stringify({ runs }));
 }
 
 /** 从磁盘读回 run-state.json 的 runs（结构校验交给被测代码）。 */
 function readRaw(stateDir: string): { runs: RecoveryRecord[] } {
-	const doc = JSON.parse(readFileSync(path.join(stateDir, "config.json"), "utf8")) as { runtime?: { runState?: { runs: RecoveryRecord[] } } };
-	return { runs: doc.runtime?.runState?.runs ?? [] };
+	const doc = JSON.parse(readFileSync(path.join(stateDir, "run-state.json"), "utf8")) as { runs?: RecoveryRecord[] };
+	return { runs: doc.runs ?? [] };
 }
 
 test("recovery: 正常转换 —— beginRun 落记录、markClean/readRecoveryStatus 报 clean", (t) => {
@@ -36,7 +36,9 @@ test("recovery: 正常转换 —— beginRun 落记录、markClean/readRecoveryS
 	const t0 = 1_700_000_000_000;
 	const begun = beginRun(config, { pid: process.pid, now: t0, pidAlive: () => false });
 	assert.deepEqual(begun, { pid: process.pid, startedAt: t0, prior: null });
-	assert.ok(existsSync(path.join(config.stateDir, "config.json")));
+	assert.ok(existsSync(path.join(config.stateDir, "run-state.json")));
+	assert.ok(!existsSync(path.join(config.stateDir, "config.json")),
+		"BRD-010：recovery 不触碰 config.json（遥测与配置故障域分离）");
 
 	const status = readRecoveryStatus(config, { pidAlive: () => false });
 	assert.equal(status?.lastRun?.kind, "stale-unclean", "end 缺失 + pid 死 → 非正常关闭（原因未知）");
@@ -88,22 +90,22 @@ test("recovery: malformed 文件 —— 损坏/非数组/非法条目按空历�
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
 
-	writeFileSync(path.join(config.stateDir, "config.json"), "{ not json !!!");
+	writeFileSync(path.join(config.stateDir, "run-state.json"), "{ not json !!!");
 	assert.equal(readRecoveryStatus(config), null);
 	const begun1 = beginRun(config, { pid: 1, now: 1_700_000_000_000 });
 	assert.equal(begun1.prior, null);
 
-	writeFileSync(path.join(config.stateDir, "config.json"), JSON.stringify({ runtime: { runState: { runs: "nope" } } }));
+	writeFileSync(path.join(config.stateDir, "run-state.json"), JSON.stringify({ runs: "nope" }));
 	assert.equal(readRecoveryStatus(config), null);
 
-	writeFileSync(path.join(config.stateDir, "config.json"), JSON.stringify({ runtime: { runState: {
+	writeFileSync(path.join(config.stateDir, "run-state.json"), JSON.stringify({
 		runs: [
 			"junk",
 			{ pid: -1, startedAt: 1 },
 			{ pid: 2, startedAt: "x" },
 			{ pid: 3, startedAt: 1_700_000_000_000, end: { at: 1_700_000_000_100, kind: "clean" } },
 		],
-	} } }));
+	}));
 	const status = readRecoveryStatus(config, { pidAlive: () => false });
 	assert.equal(status?.lastRun?.kind, "clean", "只保留合法条目，末条为 clean");
 	assert.equal(status?.runCount, 1);
@@ -147,7 +149,7 @@ test("recovery: 文件权限 600；本代闭环 begin→mark→status；pid 1 �
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
 	beginRun(config, { pid: process.pid, now: 1_700_000_000_000 });
-	assert.equal(statSync(path.join(config.stateDir, "config.json")).mode & 0o777, 0o600);
+	assert.equal(statSync(path.join(config.stateDir, "run-state.json")).mode & 0o777, 0o600);
 	markCleanShutdown(config);
 	const status = readRecoveryStatus(config);
 	assert.equal(status?.lastRun?.kind, "clean");

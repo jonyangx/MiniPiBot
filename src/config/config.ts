@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { resolveChannelEnv } from "./setup.ts";
-import { migrateLegacyConfig, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
+import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
 
 export interface WecomConfig {
 	enabled: boolean;
@@ -267,6 +267,9 @@ export function loadConfig(): AppConfig {
 	// BRD-006 R6：旧文件一次性迁入 config.json（幂等；旧文件保留作回滚副本），
 	// schema 校验 fail-closed（非法键/类型拒启，不静默忽略）。
 	migrateLegacyConfig(stateDir);
+	// BRD-010：run-state.json 退出 config.json（一次性反向迁移，幂等；遥测 fail-open，
+	// 失败不阻塞启动——config 段残留无害，下次启动重试）。
+	migrateRunStateOut(stateDir);
 	const schemaErrors = validateConfigJson(stateDir);
 	if (schemaErrors.length) throw new Error(`config.json 校验失败：${schemaErrors.join("；")}`);
 	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；

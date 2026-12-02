@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | **方向已拍板（用户 2026-12-04 裁定：run-state.json 不并入 config.json）；草案待排期实现** |
+| 状态 | **已实现（2026-12-04：R1–R4 全部落地，单测迁移/反向迁移/独立文件读写全绿）** |
 | 日期 | 2026-12-04 |
 | 来源 | 用户对 BRD-006 R6 已落地行为的复审裁定（六状态段合并中，唯独 run-state.json 退出） |
 | 范围 | `src/ops/recovery.ts`（读写恢复独立文件）、`src/config/runtime-config.ts`（移除导入 + 反向迁移）、`test/config/runtime-config.test.ts` 与 recovery 相关测试、AGENTS.md / env 表口径 |
@@ -67,3 +67,12 @@ BRD-006 R6 已把六个状态文件并入 `<stateDir>/config.json`（`src/config
 - 已升级 R6 的存量部署会经历一次反向迁移（config.json 一次重写）；迁移失败（盘满等）不阻塞启动——config 段残留无害，下次启动重试。
 - R6 落地前的老部署（run-state.json 一直在盘上）：无迁移动作，行为与 R6 之前一致。
 - BRD-007（五 setup 专属文件合并）不受影响——那是另一范围的存档，本 BRD 只修正 R6 的遥测段。
+
+## 6. 实现补录（2026-12-04）
+
+- **R1（`src/ops/recovery.ts`）**：`readRecoveryFile`/`writeRecoveryFile`/`readRecoveryStatus` 恢复 R6 之前的独立文件实现（`<stateDir>/run-state.json`，tmp+rename 原子写、0600、环形 50 条、读侧 fail-open）；移除对 runtime-config 的依赖（遥测模块不再触碰 config.json——故障域分离落到 import 层）；`isRecoveryRecord` 导出供反向迁移共用同一结构判定（防两套口径漂移）。
+- **R2（`src/config/runtime-config.ts`）**：`migrateLegacyConfig` 移除 run-state.json 导入分支；`LEGACY_FILES` 移除该文件（doctor 不再标注陈旧副本）；`OPERATOR_SCHEMA` 移除 `runtime: {}` 段（运行段退出 schema 视野）。新增 `migrateRunStateOut(stateDir)`：config.json 含 runtime.runState → 独立文件缺失且段内有合法 runs 则导出写回（`writeJsonAtomic` 0600 + 环形截断），随后删键、runtime 段空则整段删除（D2）；双写冲突以独立文件为准（D1）；config.json 损坏/写失败一律 fail-open 返回 false 不阻塞启动（残留无害下次重试）；**导出失败不删段**（先保证遥测落地）。
+- **接线（`src/config/config.ts`）**：loadConfig 在 `migrateLegacyConfig` 之后调 `migrateRunStateOut`——所有经 loadConfig 的入口（serve/CLI/doctor）自动完成存量反向迁移；先于 `validateConfigJson`，schema 校验不受残留段影响。
+- **R3（文档）**：AGENTS.md config.json 段（六→五状态段 + BRD-010 修正说明）与 `MINIPIBOT_STATE_DIR` env 表行更新；BRD-006 追加「§12 变更记录（BRD-010 修正）」；BRD-007 §1 背景更新（五段 + 修正注记）。
+- **R4（测试）**：`test/ops/recovery.test.ts` 全部断言迁移回独立文件（seedRunState/readRaw 写读 run-state.json；正常转换用例新增「recovery 不创建 config.json」的解耦断言；权限断言改 stat run-state.json）。`test/config/runtime-config.test.ts` 迁移用例改五文件（断言 runtime 段不再是迁移目标）；新增反向迁移 5 例（导出+幂等+运营者键保留+runtime 空壳收敛、双写冲突以文件为准 D1、同段兄弟键保留+非法 runs 只删段、损坏 fail-open+无段无动作、loadConfig 启动路径端到端迁出）。
+- **cycle 审计**：`runtime-config.ts → recovery.ts → service.ts` 链中 service 对 config.ts 仅 type import（编译期擦除），无运行时循环依赖。

@@ -162,3 +162,7 @@ Hermes 完成「AIHOT 过去 24 小时」查询全程**零审批打扰**、**无
 - **doctor**：config.json schema 校验（error→修正提示）+ 迁移陈旧副本提示（warn→可删除）。
 - **测试**：`test/config/runtime-config.test.ts` 10 例（读写容错、运行段保留运营者键、六文件迁移幂等+已配置段优先、schema fail-closed、loadConfig 分层 env>config.json>默认、热加载含 env 保护、setup 往返）；既有测试更新至 config.json 断言（pairing/approval/coding-sandbox/recovery/skill-reflection/assembly/doctor/e2e 配对）。
 - **排错记录**：`layeredBool` 初版在「无 env 无 config」时回落 `undefined ?? String(fallback)` 与 `raw === "true"` 的求值序 bug（默认 true 判成 false）——已被 config.test 钉住。
+
+## 12. 变更记录（BRD-010 修正，2026-12-04）
+
+- **runtime.runState 段退出 config.json**（用户复审裁定）：run-state.json 恢复独立文件——遥测 fail-open 与配置 fail-closed 的故障域分离、启停高频写与运营低频写错配、`setup config --show`/diff 审计噪声。合并清单由六状态段修订为**五状态段**（approval.always / sandbox.grants / pairing / models.enabled / reflection.state 不变）；存量段由 `migrateRunStateOut` 在 loadConfig 时一次性反向迁出（幂等，双写冲突以 run-state.json 为准）。裁定理由与实现见 `docs/brd/010-run-state-deconsolidation.md`。本文 §4 R6 / §5 / §11 中的六文件表述为历史记录，不再反映现状。

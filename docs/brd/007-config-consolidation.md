@@ -9,7 +9,7 @@
 
 ## 1. 背景
 
-BRD-006 R6 已落地：config.json 承载运营参数（env > .env > config.json > 默认）+ 六个系统状态段（approval.always / sandbox.grants / pairing / models.enabled / reflection.state / runtime.runState）。pi agent 私有文件（models.json / models-store.json / `.pi/`）明确不合并。
+BRD-006 R6 已落地：config.json 承载运营参数（env > .env > config.json > 默认）+ 五个系统状态段（approval.always / sandbox.grants / pairing / models.enabled / reflection.state）。pi agent 私有文件（models.json / models-store.json / `.pi/`）明确不合并。**BRD-010 修正（2026-12-04）**：原第六段 runtime.runState（run-state.json 遥测）已退出 config.json、恢复独立文件——纯遥测与运营配置故障域分离；本 BRD 范围不受影响。
 
 剩余五个散落的系统配置文件各有专属 `setup` 子命令与独立读写路径，用户裁定本轮不动、存档为 BRD-007。
 

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "./config-files.ts";
+import { isRecoveryRecord, MAX_RECOVERY_RECORDS, RECOVERY_FILE } from "../ops/recovery.ts";
 import { log } from "../infra/logger.ts";
 
 /**
@@ -12,26 +13,27 @@ import { log } from "../infra/logger.ts";
  *   pairing.{admins,pending} ← pairings.json（配对 bootstrap）
  *   models.enabled         ← models.enabled.json（生效模型列表）
  *   reflection.state.chats ← skill-proposals.json（skill 反思/采纳状态）
- *   runtime.runState       ← run-state.json（进程生命周期遥测）
  *   bash/session/tmp/limits/... 运营级参数（env > .env > config.json > 默认）
  *
  * 不合并（pi agent 私有）：models.json（SDK modelsPath 直读）、models-store.json（SDK 缓存）、.pi/。
  * 不合并（各有 setup 子命令，BRD-007 存档）：channels.json / jobs.json / hooks.json / workspaces.json / sandbox.json。
+ * **BRD-010 修正**：runtime.runState（进程生命周期遥测）已退出本文件——run-state.json
+ * 恢复独立载体（遥测 fail-open 与配置 fail-closed 的故障域分离；存量段由
+ * migrateRunStateOut 一次性反向迁出，幂等）。
  *
- * 写入纪律：运行段由服务进程写（配对码/永久放行/skill 采纳/模型启用/崩溃遥测）——
+ * 写入纪律：运行段由服务进程写（配对码/永久放行/skill 采纳/模型启用）——
  * 一律经 updateRuntimeConfig（重读全文件 → 改目标段 → 原子写回），运营者键不丢。
  */
 
 /** 配置载体文件名。 */
 export const CONFIG_JSON = "config.json";
-/** 已迁移的旧文件（保留在盘上作回滚/审计，doctor 标注为陈旧副本）。 */
+/** 已迁移的旧文件（保留在盘上作回滚/审计，doctor 标注为陈旧副本）。BRD-010：run-state.json 已移出（重新成为事实源）。 */
 export const LEGACY_FILES = [
 	"approvals.json",
 	"sandbox-grants.json",
 	"pairings.json",
 	"models.enabled.json",
 	"skill-proposals.json",
-	"run-state.json",
 ] as const;
 
 export function configJsonPath(stateDir: string): string {
@@ -88,7 +90,7 @@ export function updateRuntimeSection(stateDir: string, section: string, mutator:
 	writeConfigJson(stateDir, doc);
 }
 
-/* ---------------- 一次性迁移（六个旧文件 → config.json） ---------------- */
+/* ---------------- 一次性迁移（旧文件 → config.json / run-state 逆向迁出） ---------------- */
 
 function readLegacyJson(stateDir: string, name: string): unknown {
 	try { return JSON.parse(fs.readFileSync(path.join(stateDir, name), "utf8")); }
@@ -134,10 +136,6 @@ export function migrateLegacyConfig(stateDir: string): string[] {
 		const chats = (raw as { chats?: unknown })?.chats;
 		return chats && typeof chats === "object" ? { state: chats } : undefined;
 	});
-	importIf("runtime", "run-state.json", (raw) => {
-		const runs = (raw as { runs?: unknown })?.runs;
-		return Array.isArray(runs) ? { runState: { runs } } : undefined;
-	});
 	if (migrated.length) {
 		// 合并进已有段（不覆盖运营者已配置的同段其他键）。
 		const merged: Record<string, unknown> = { ...doc };
@@ -145,6 +143,53 @@ export function migrateLegacyConfig(stateDir: string): string[] {
 		log.info("[config] 旧文件已迁入 config.json", { sections: migrated.join(",") });
 	}
 	return migrated;
+}
+
+/**
+ * BRD-010：run-state.json 退出 config.json —— 一次性**反向迁移**（幂等，R6 存量部署用）。
+ *
+ * config.json 含 runtime.runState 段时：
+ * 1. `<stateDir>/run-state.json` 缺失且段内有合法 runs → 导出写回独立文件（0600 原子写、环形截断）；
+ *    **双写冲突（独立文件已在）以 run-state.json 为准（D1：服务进程是遥测唯一合法写者）——只删段，不覆盖文件**；
+ * 2. 从 config.json 删除 runState 键；runtime 段删后为空则整段删除（D2，不留空壳键）。
+ *
+ * 遥测 fail-open：config.json 损坏返回 false 不抛错（损坏本身由 loadConfig 的 fail-closed
+ * 路径另行报错，迁移绝不新增拒启面）；导出/写回失败同样不阻塞启动——config 段残留无害，下次启动重试。
+ * 返回是否修改了 config.json（供启动日志）。
+ */
+export function migrateRunStateOut(stateDir: string): boolean {
+	let doc: Record<string, unknown>;
+	try { doc = readConfigJson(stateDir); }
+	catch { return false; }
+	const runtime = doc.runtime;
+	if (!runtime || typeof runtime !== "object" || Array.isArray(runtime)) return false;
+	const rt = runtime as Record<string, unknown>;
+	if (!("runState" in rt)) return false;
+	const runs = (rt.runState as { runs?: unknown } | undefined)?.runs;
+	const target = path.join(stateDir, RECOVERY_FILE);
+	if (Array.isArray(runs) && !fs.existsSync(target)) {
+		const valid = (runs as unknown[]).filter(isRecoveryRecord).slice(-MAX_RECOVERY_RECORDS);
+		if (valid.length) {
+			try {
+				writeJsonAtomic(target, { runs: valid });
+				try { fs.chmodSync(target, 0o600); } catch { /* 权限收紧失败不致命 */ }
+			} catch (err) {
+				// 导出失败不删段——先保证遥测数据落地，下次启动重试。
+				log.warn("[config] run-state 反向迁移导出失败（残留无害，下次重试）:", (err as Error).message);
+				return false;
+			}
+		}
+	}
+	delete rt.runState;
+	if (Object.keys(rt).length === 0) delete doc.runtime;
+	try {
+		writeConfigJson(stateDir, doc);
+	} catch (err) {
+		log.warn("[config] run-state 反向迁移写回 config.json 失败（残留无害，下次重试）:", (err as Error).message);
+		return false;
+	}
+	log.info("[config] runtime.runState 已迁出 config.json（BRD-010：run-state.json 恢复独立遥测文件）");
+	return true;
 }
 
 /** doctor：哪些旧文件仍存在（迁移后为陈旧副本，可安全删除）。 */
@@ -178,7 +223,6 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	models: { enabled: STR_ARRAY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },
-	runtime: {},
 };
 
 /**
