@@ -1,0 +1,24 @@
+{
+  "gate": "GATE2",
+  "slug": "002-tools-common-operations",
+  "track": "brd",
+  "risk_tier": "Strict",
+  "conclusion": "PASS",
+  "failed_items": [],
+  "review_rounds_used": 0,
+  "snapshot": {
+    "files": {
+      "docs/specs/002-tools-common-operations/01-requirements-review.md": "be078d123c2efb3ad28b3418597b7b2d8354bbe260c1450e91715f96f06111cf",
+      "docs/specs/002-tools-common-operations/01-requirements.md": "871a4173481a9ba72d1b1f191e09110aa13eb50f15b410d5d654974086f3920d",
+      "docs/specs/002-tools-common-operations/02-architecture-review.md": "89bc7f045d83fbb1d8f1e10108c54e3a62b2d865e0efe28e566ff08e8bde943f",
+      "docs/specs/002-tools-common-operations/02-architecture.md": "eef6d09dea2bcefe1cb45de2f0dea09342cd8156a0eb17e271e086e14c635ae5",
+      "docs/specs/002-tools-common-operations/03-test-cases.md": "c971a8c1a6898d25cee05d17b054f84038ecb5e66dcf74b8aa605532a0acda6a"
+    },
+    "head": "7dda314b413781f747f7c984ac53ae6037fbd270",
+    "id": "8dd11f66f39f7fddc8069c0d0cbdaef4ee01d65786b7003bbdb04c99565d14c7",
+    "mode": "worktree",
+    "scopes": [
+      "docs/specs/002-tools-common-operations"
+    ]
+  }
+}

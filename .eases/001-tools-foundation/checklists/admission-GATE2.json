@@ -1,0 +1,24 @@
+{
+  "gate": "GATE2",
+  "slug": "001-tools-foundation",
+  "track": "brd",
+  "risk_tier": "Strict",
+  "conclusion": "PASS",
+  "failed_items": [],
+  "review_rounds_used": 2,
+  "snapshot": {
+    "files": {
+      "docs/specs/001-tools-foundation/01-requirements-review.md": "aa8a0d6434156f8250be5d5c1d6f0e986679dad1aefad940d62ddf67cccb555e",
+      "docs/specs/001-tools-foundation/01-requirements.md": "97746acb23025f7e6072d999e9ebd0b80b5a58c2579d44890e45cdeb562da038",
+      "docs/specs/001-tools-foundation/02-architecture-review.md": "3eadaff3cc75b000b93d685f31d69fa8847b17292f67b67fbc23ba1dd21dc358",
+      "docs/specs/001-tools-foundation/02-architecture.md": "ca6bb48a4baf8645a5d2ce7459113d3ee5a74bf8b707e796ad93966194f06f25",
+      "docs/specs/001-tools-foundation/03-test-cases.md": "8a3dd846ce6cdd72882d711afa012c61e546ab4c7bce310383843a818dbba52f"
+    },
+    "head": "7dda314b413781f747f7c984ac53ae6037fbd270",
+    "id": "bd787b05c89936233f69c0a344b6d85d0e09d14e1e6c9fc1690cb079bb3884fa",
+    "mode": "worktree",
+    "scopes": [
+      "docs/specs/001-tools-foundation"
+    ]
+  }
+}

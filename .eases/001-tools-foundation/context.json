@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "change_id": "001-tools-foundation",
+  "domain_id": "001-tools",
+  "track": "brd",
+  "requirement_source": "docs/brd/008-tools-module.md §6 发布条件 A（工具基础与轻量调度），docs/brd/008-tools-module-inventory.md 及 F-SA 派发范围",
+  "git": {
+    "branch": "feature/001-tools-foundation",
+    "worktree_path": "/Users/jon/opensource/.ease-worktrees/MiniPiBot/feature/001-tools-foundation",
+    "worktree_policy": "auto",
+    "isolation_status": "active"
+  }
+}

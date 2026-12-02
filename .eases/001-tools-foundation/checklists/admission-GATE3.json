@@ -1,0 +1,27 @@
+{
+  "gate": "GATE3",
+  "slug": "001-tools-foundation",
+  "track": "brd",
+  "risk_tier": "Strict",
+  "conclusion": "PASS",
+  "failed_items": [],
+  "head_commit": "e2a1bc7dca44810074bf0287e61df6ef4571fe8f",
+  "review_rounds_used": 0,
+  "snapshot": {
+    "files": {
+      "docs/specs/001-tools-foundation/01-requirements-review.md": "aa8a0d6434156f8250be5d5c1d6f0e986679dad1aefad940d62ddf67cccb555e",
+      "docs/specs/001-tools-foundation/01-requirements.md": "97746acb23025f7e6072d999e9ebd0b80b5a58c2579d44890e45cdeb562da038",
+      "docs/specs/001-tools-foundation/02-architecture-review.md": "3eadaff3cc75b000b93d685f31d69fa8847b17292f67b67fbc23ba1dd21dc358",
+      "docs/specs/001-tools-foundation/02-architecture.md": "ca6bb48a4baf8645a5d2ce7459113d3ee5a74bf8b707e796ad93966194f06f25",
+      "docs/specs/001-tools-foundation/03-test-cases.md": "8a3dd846ce6cdd72882d711afa012c61e546ab4c7bce310383843a818dbba52f",
+      "docs/specs/001-tools-foundation/04-test-report.md": "7caddd741802ead1c80e1df91cdb5574d9084607c2390e8605400b29c4577277",
+      "docs/specs/001-tools-foundation/05-acceptance.md": "1e13d8b1743d2c7a7d9a0169e5028bc452ef037b26b550848d5d0d05d726a452"
+    },
+    "head": "7dda314b413781f747f7c984ac53ae6037fbd270",
+    "id": "83dfbc1a67e3564ee04a2b6ca0b0ca6684e25cff5cc4e7901a532451a7449d46",
+    "mode": "worktree",
+    "scopes": [
+      "docs/specs/001-tools-foundation"
+    ]
+  }
+}
