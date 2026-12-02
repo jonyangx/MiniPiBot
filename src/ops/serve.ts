@@ -9,6 +9,7 @@ import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from ".
 import { WeComBotClient } from "../channel/wecom.ts";
 import { createA2aServer, createFileSkillResolver, fileSkillDescription } from "../channel/a2a-server.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
+import { reloadHotConfig } from "../config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { triggerRestartScript } from "./service.ts";
 import { pairedAdmins } from "../config/pairing.ts";
@@ -391,8 +392,13 @@ ${instruction}`),
 	const sweeper = setInterval(() => {
 		router.sweep();
 		try {
-			const changed = globalMemoryChanged() ? router.retireAllIdle() : 0;
-			void router.refreshExternalMemory().then((n) => { if (n + changed) log.info("[refresh] memory changed; retired idle sessions", { global: changed, perScope: n }); });
+			// BRD-006 R6/D6 热加载：bash.allowlist / tmp.* / limits.* / reflection.* 60s 重读
+			// （env 显式设置不覆盖）；有变更时回收空闲会话——新会话按新值装配（已建的进程级单例
+		// 如 bash 工具闭包仍持旧值，会话 TTL/重建后换新；文档口径：热键 ≤60s+会话重建生效）。
+			const hotKeys = reloadHotConfig(config.stateDir, config);
+			const changed = hotKeys.length ? router.retireAllIdle() : 0;
+			const memoryChanged = globalMemoryChanged() ? router.retireAllIdle() : 0;
+			void router.refreshExternalMemory().then((n) => { if (n + changed + memoryChanged) log.info("[refresh] retired idle sessions", { hot: changed, global: memoryChanged, perScope: n }); });
 		} catch (err) { log.error("[refresh] memory check failed:", err); }
 		void inbox?.sweep();
 		void approvalGate?.sweep();

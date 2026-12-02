@@ -1,7 +1,6 @@
 import { randomInt } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
-import { writeJsonAtomic } from "./config-files.ts";
+import { readRuntimeSection, updateRuntimeSection } from "./runtime-config.ts";
 
 /**
  * WeCom 新 bot 配对（管理员 bootstrap）。
@@ -46,10 +45,13 @@ export function pairingsPath(stateDir: string): string {
 	return path.join(stateDir, "pairings.json");
 }
 
-/** 读取配对状态：解析失败 / 文件缺失按空处理；过期 pending 在读取时过滤（不落盘）。 */
+/**
+ * 读取配对状态（BRD-006 R6：config.json pairing 段，旧 pairings.json 已迁移）：解析失败
+ * / 缺失按空处理；过期 pending 在读取时过滤（不落盘）。
+ */
 export function readPairings(stateDir: string, now = Date.now()): Pairings {
 	try {
-		const raw = JSON.parse(fs.readFileSync(pairingsPath(stateDir), "utf8")) as Partial<Pairings>;
+		const raw = readRuntimeSection<Partial<Pairings>>(stateDir, "pairing", {});
 		const admins = Array.isArray(raw.admins) ? raw.admins.filter((u): u is string => typeof u === "string") : [];
 		const pending = Array.isArray(raw.pending)
 			? raw.pending.filter((p): p is PendingPairing =>
@@ -103,7 +105,8 @@ export function completePairing(stateDir: string, code: string, opts?: { now?: n
 }
 
 function writePairings(stateDir: string, data: Pairings): void {
-	writeJsonAtomic(pairingsPath(stateDir), data);
+	// BRD-006 R6：写 config.json pairing 段（保留运营者键）；旧 pairings.json 不再写。
+	updateRuntimeSection(stateDir, "pairing", () => ({ admins: data.admins, pending: data.pending }));
 }
 
 function generatePairingCode(): string {

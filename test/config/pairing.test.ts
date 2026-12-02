@@ -58,19 +58,19 @@ test("completePairing: 命中即绑定 userid；码一次性；大小写归一�
 	}
 });
 
-test("pairings.json: 0600 权限原子写入（POSIX）；损坏文件按空处理", () => {
+test("pairing 段（BRD-006 R6 config.json）：0600 权限原子写入（POSIX）；损坏 config.json 按空处理", () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-pair-"));
 	try {
 		createPendingPairing(dir, "a");
 		if (process.platform !== "win32") {
 			// Windows 不遵循 writeFileSync mode 参数（0600 语义仅 POSIX 有效，目标平台为 Pi/Linux）
-			const st = statSync(pairingsPath(dir));
+			const st = statSync(path.join(dir, "config.json"));
 			assert.equal(st.mode & 0o777, 0o600);
 		}
-		writeFileSync(pairingsPath(dir), "{broken");
+		writeFileSync(path.join(dir, "config.json"), "{broken");
 		assert.deepEqual(readPairings(dir), { pending: [], admins: [] });
 		assert.deepEqual(pairedAdmins(dir), []);
-		assert.equal(fs.existsSync(pairingsPath(dir)), true); // 读取失败不删文件
+		assert.equal(fs.existsSync(path.join(dir, "config.json")), true); // 读取失败不删文件
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

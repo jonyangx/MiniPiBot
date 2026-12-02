@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { resolveChannelEnv } from "./setup.ts";
+import { migrateLegacyConfig, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
 
 export interface WecomConfig {
 	enabled: boolean;
@@ -263,6 +264,44 @@ export function loadConfig(): AppConfig {
 	};
 	mergeEnvFile(path.join(stateDir, ".env"));
 	const envf = makeEnvLookup(stateDir);
+	// BRD-006 R6：旧文件一次性迁入 config.json（幂等；旧文件保留作回滚副本），
+	// schema 校验 fail-closed（非法键/类型拒启，不静默忽略）。
+	migrateLegacyConfig(stateDir);
+	const schemaErrors = validateConfigJson(stateDir);
+	if (schemaErrors.length) throw new Error(`config.json 校验失败：${schemaErrors.join("；")}`);
+	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
+	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
+	const configDoc = readConfigJson(stateDir);
+	const fromJson = (section: string, key: string): unknown => operatorValue(configDoc, section, key);
+	const envKey = (name: string): string | undefined => {
+		const v = process.env[name];
+		return v === undefined || v === "" ? undefined : v;
+	};
+	/** 数值型分层：env > .env（envf 逐 key 检测需显式传 fallback）> config.json > 默认。 */
+	const layeredInt = (envName: string, section: string, key: string, fallback: number): number => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
+		const value = Number(raw ?? String(fallback));
+		if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${envName}/${section}.${key} must be a positive integer`);
+		return value;
+	};
+	const layeredBool = (envName: string, section: string, key: string, fallback: boolean): boolean => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "boolean" ? String(fromJson(section, key)) : undefined) ?? String(fallback);
+		return raw === "1" || raw === "true";
+	};
+	const layeredIntInRange = (envName: string, section: string, key: string, fallback: number, min: number, max: number): number => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
+		const value = Number(raw ?? String(fallback));
+		if (!Number.isInteger(value) || value < min || value > max) {
+			throw new Error(`${envName}/${section}.${key} must be an integer in [${min}, ${max}]`);
+		}
+		return value;
+	};
+	const layeredList = (envName: string, section: string, key: string, fallback: string[]): string[] => {
+		const raw = envKey(envName);
+		if (raw !== undefined) return splitList(raw);
+		const fromConfig = fromJson(section, key);
+		return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? fromConfig as string[] : fallback;
+	};
 	const workflowTimezone = envf("MINIPIBOT_WORKFLOW_TIMEZONE", "Asia/Shanghai");
 	try { new Intl.DateTimeFormat("en", { timeZone: workflowTimezone }); }
 	catch { throw new Error("MINIPIBOT_WORKFLOW_TIMEZONE must be a valid time zone (e.g. Asia/Shanghai)"); }
@@ -276,9 +315,9 @@ export function loadConfig(): AppConfig {
 		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
 		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
-		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000, envf),
-		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000, envf),
-		codingTimeoutMs: positiveInt("MINIPIBOT_CODING_TIMEOUT_MS", 600000, envf),
+		sessionIdleTtlMs: layeredInt("MINIPIBOT_SESSION_IDLE_TTL_MS", "session", "idleTtlMs", 900000),
+		turnTimeoutMs: layeredInt("MINIPIBOT_TURN_TIMEOUT_MS", "session", "turnTimeoutMs", 120000),
+		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
 		codingBackend: (() => {
 			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
 			if (raw === "local" || raw === "docker") return raw;
@@ -292,12 +331,12 @@ export function loadConfig(): AppConfig {
 		})(),
 		sandboxNet: envf("MINIPIBOT_SANDBOX_NET", "1") !== "0",
 		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
-		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
+		queueMax: layeredInt("MINIPIBOT_QUEUE_MAX", "session", "queueMax", 8),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
-		skillReflection: envf("MINIPIBOT_SKILL_REFLECTION", "1") === "1",
-		skillReflectionTurns: positiveInt("MINIPIBOT_SKILL_REFLECTION_TURNS", 10, envf),
-		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
+		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
+		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 10),
+		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
 		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
 		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
@@ -310,9 +349,9 @@ export function loadConfig(): AppConfig {
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
 		tmpCleanup: {
-			enabled: envf("MINIPIBOT_TMP_CLEANUP", "1") === "1",
-			olderThanDays: positiveInt("MINIPIBOT_TMP_CLEANUP_DAYS", 3, envf),
-			hour: intInRange("MINIPIBOT_TMP_CLEANUP_HOUR", 4, 0, 23, envf),
+			enabled: layeredBool("MINIPIBOT_TMP_CLEANUP", "tmp", "cleanup", true),
+			olderThanDays: layeredInt("MINIPIBOT_TMP_CLEANUP_DAYS", "tmp", "days", 3),
+			hour: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_HOUR", "tmp", "hour", 4, 0, 23),
 		},
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");
@@ -320,9 +359,9 @@ export function loadConfig(): AppConfig {
 			if (!level) throw new Error(`MINIPIBOT_THINKING_LEVEL must be one of ${THINKING_LEVELS.join(", ")}: ${raw}`);
 			return level;
 		})(),
-		toolCallLimit: positiveInt("MINIPIBOT_TOOL_CALL_LIMIT", 20, envf),
-		// BRD-006 R4：溢出落盘阈值（对齐 Hermes 100K；env 可调）。
-		toolResultMaxChars: positiveInt("MINIPIBOT_TOOL_RESULT_MAX_CHARS", 100_000, envf),
+		toolCallLimit: layeredInt("MINIPIBOT_TOOL_CALL_LIMIT", "limits", "toolCallLimit", 20),
+		// BRD-006 R4：溢出落盘阈值（对齐 Hermes 100K；env 可调；config.json limits.toolResultMaxChars 分层）。
+		toolResultMaxChars: layeredInt("MINIPIBOT_TOOL_RESULT_MAX_CHARS", "limits", "toolResultMaxChars", 100_000),
 		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
 		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
 		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
@@ -338,15 +377,15 @@ export function loadConfig(): AppConfig {
 			.map((s) => s.trim())
 			.filter(Boolean),
 		approvalMode: (() => {
-			const raw = envf("MINIPIBOT_APPROVAL_MODE", "admin");
+			const raw = envKey("MINIPIBOT_APPROVAL_MODE")
+				?? (fromJson("approval", "mode") === "admin" || fromJson("approval", "mode") === "off" ? String(fromJson("approval", "mode")) : undefined)
+				?? "admin";
 			if (raw === "admin" || raw === "off") return raw;
 			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
 		})(),
-		approvalTtlMs: positiveInt("MINIPIBOT_APPROVAL_TTL_MS", 300_000, envf),
-		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
+		approvalTtlMs: layeredInt("MINIPIBOT_APPROVAL_TTL_MS", "approval", "ttlMs", 300_000),
+		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
+			["uptime", "free -m", "df -h", "vcgencmd measure_temp"]),
 		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
 		a2aServerPort: intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf),
 		a2aServerBind: envf("MINIPIBOT_A2A_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",

@@ -207,9 +207,10 @@ sudo journalctl -u minipibot -f
 | `bin/` | 编译后的 MiniPiBot 和运维脚本 |
 | `runtime/current` | 当前私有 Pi SDK 与扩展版本的指针 |
 | `.env`、`.pi/auth.json` | 服务环境变量和模型认证 |
-| `models.json`、`models.enabled.json` | 模型目录和已启用列表 |
+| `models.json` | 模型目录（pi 原生格式，`setup --set` 等管理） |
+| `config.json` | 单一配置载体（BRD-006）：运营参数 + 审批放行/挂载授权/配对/生效模型/技能采纳/运行状态六段；`setup config` 管理 |
 | `channels.json` | 企微通道配置，可用 `setup channel wecom` 管理 |
-| `jobs.json`、`hooks.json` | 定时任务和事件钩子 |
+| `jobs.json`、`hooks.json` | 定时任务和事件钩子（BRD-007 存档：暂未并入 config.json） |
 | `tasks/` | 任务工作单记录（每会话最近 10 份，`/task` 命令管理） |
 | `tmp/spillover/` | 超过 10 万字符的工具输出全文（`read` 可分页读取，3 天过期清理） |
 | `sessions/`、`memories/` | 持久会话和按会话隔离的记忆 |

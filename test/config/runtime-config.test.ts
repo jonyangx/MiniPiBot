@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { fakeConfig } from "../helpers.ts";
+import {
+	migrateLegacyConfig,
+	readConfigJson,
+	readRuntimeSection,
+	reloadHotConfig,
+	staleLegacyFiles,
+	updateRuntimeSection,
+	validateConfigJson,
+} from "../../src/config/runtime-config.ts";
+import { loadConfig, type AppConfig } from "../../src/config/config.ts";
+import { runSetupCommand } from "../../src/config/setup-cli.ts";
+
+function tmp(t: TestContext): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-cfg-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+function withEnv(t: TestContext, vars: Record<string, string | undefined>, run: () => void): void {
+	const prev: Record<string, string | undefined> = {};
+	for (const [k, v] of Object.entries(vars)) {
+		prev[k] = process.env[k];
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
+	t.after(() => {
+		for (const [k, v] of Object.entries(prev)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	});
+	run();
+}
+
+/* ---------------- 读写与运行段 ---------------- */
+
+test("readConfigJson：缺失返回 {}；空文件返回 {}；损坏 JSON 抛错（fail-closed）", (t) => {
+	const dir = tmp(t);
+	assert.deepEqual(readConfigJson(dir), {});
+	fs.writeFileSync(path.join(dir, "config.json"), "");
+	assert.deepEqual(readConfigJson(dir), {});
+	fs.writeFileSync(path.join(dir, "config.json"), "{broken");
+	assert.throws(() => readConfigJson(dir), /不是有效 JSON/);
+	fs.writeFileSync(path.join(dir, "config.json"), "[]");
+	assert.throws(() => readConfigJson(dir), /必须是对象/);
+});
+
+test("updateRuntimeSection：只改目标段、保留运营者键与未知键（last-write-wins 不吞噬）", (t) => {
+	const dir = tmp(t);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		bash: { allowlist: ["uptime"] },
+		approval: { mode: "off", always: ["ls"] },
+		unknownSection: { keep: true },
+	}));
+	updateRuntimeSection(dir, "pairing", () => ({ admins: ["u1"], pending: [] }));
+	const doc = readConfigJson(dir);
+	assert.deepEqual((doc.pairing as { admins: string[] }).admins, ["u1"]);
+	assert.deepEqual((doc.bash as { allowlist: string[] }).allowlist, ["uptime"], "运营者 bash.allowlist 保留");
+	assert.equal((doc.approval as { mode: string }).mode, "off", "运营者 approval.mode 保留");
+	assert.deepEqual((doc.approval as { always: string[] }).always, ["ls"], "approval.always（原运行段）保留");
+	assert.deepEqual((doc.unknownSection as { keep: boolean }).keep, true, "未知段保留");
+	// 再次更新另一段仍不覆盖
+	updateRuntimeSection(dir, "sandbox", () => ({ grants: [] }));
+	assert.deepEqual((doc2(readConfigJson(dir)).pairing as { admins: string[] }).admins, ["u1"]);
+	function doc2(d: Record<string, unknown>) { return d; }
+});
+
+test("readRuntimeSection：缺失段返回 fallback；损坏容错返回 fallback", (t) => {
+	const dir = tmp(t);
+	assert.deepEqual(readRuntimeSection(dir, "pairing", { admins: [] }), { admins: [] });
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ pairing: { admins: ["a"] } }));
+	assert.deepEqual(readRuntimeSection<{ admins: string[] }>(dir, "pairing", { admins: [] }).admins, ["a"]);
+	fs.writeFileSync(path.join(dir, "config.json"), "{broken");
+	assert.deepEqual(readRuntimeSection(dir, "pairing", { admins: [] }), { admins: [] }, "损坏不抛错");
+});
+
+/* ---------------- 迁移 ---------------- */
+
+test("migrateLegacyConfig：六个旧文件一次性导入 config.json；幂等（重跑不再导入）；旧文件保留", (t) => {
+	const dir = tmp(t);
+	fs.writeFileSync(path.join(dir, "approvals.json"), JSON.stringify({ commands: ["systemctl status nginx"] }));
+	fs.writeFileSync(path.join(dir, "sandbox-grants.json"), JSON.stringify({ grants: [{ host: "/data/proj", mode: "rw", at: 1 }] }));
+	fs.writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ admins: ["u1"], pending: [{ code: "AB2CD3", userid: "u2", expiresAt: 9e15 }] }));
+	fs.writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({ models: ["magpie/glm-5"] }));
+	fs.writeFileSync(path.join(dir, "skill-proposals.json"), JSON.stringify({ chats: { "bot:u:u1": { adopted: ["sk"], rejected: [] } } }));
+	fs.writeFileSync(path.join(dir, "run-state.json"), JSON.stringify({ runs: [{ pid: 1, startedAt: 1 }] }));
+
+	const migrated = migrateLegacyConfig(dir);
+	assert.deepEqual(new Set(migrated), new Set(["approval", "sandbox", "pairing", "models", "reflection", "runtime"]));
+	const doc = readConfigJson(dir);
+	assert.deepEqual((doc.approval as { always: string[] }).always, ["systemctl status nginx"]);
+	assert.deepEqual((doc.sandbox as { grants: Array<{ host: string }> }).grants.map((g) => g.host), ["/data/proj"]);
+	assert.deepEqual((doc.pairing as { admins: string[] }).admins, ["u1"]);
+	assert.deepEqual((doc.models as { enabled: string[] }).enabled, ["magpie/glm-5"]);
+	assert.deepEqual(Object.keys((doc.reflection as { state: Record<string, unknown> }).state), ["bot:u:u1"]);
+	assert.deepEqual((doc.runtime as { runState: { runs: Array<{ pid: number }> } }).runState.runs.map((r) => r.pid), [1]);
+	// 旧文件仍在盘（回滚安全）
+	for (const name of ["approvals.json", "sandbox-grants.json", "pairings.json", "models.enabled.json", "skill-proposals.json", "run-state.json"]) {
+		assert.ok(fs.existsSync(path.join(dir, name)), `${name} 保留`);
+	}
+	// 幂等：重跑不重复导入（段已存在）
+	assert.deepEqual(migrateLegacyConfig(dir), []);
+	// 已手工配置的段不被旧文件覆盖
+	fs.writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ admins: ["hacker"] }));
+	assert.deepEqual(migrateLegacyConfig(dir), []);
+	assert.deepEqual(readRuntimeSection<{ admins: string[] }>(dir, "pairing", { admins: [] }).admins, ["u1"], "已配置段优先于旧文件");
+});
+
+test("staleLegacyFiles：config.json 存在 + 旧文件在盘 → 标注为陈旧副本", (t) => {
+	const dir = tmp(t);
+	assert.deepEqual(staleLegacyFiles(dir), []);
+	fs.writeFileSync(path.join(dir, "approvals.json"), "{}");
+	fs.writeFileSync(path.join(dir, "config.json"), "{}");
+	assert.deepEqual(staleLegacyFiles(dir), ["approvals.json"]);
+});
+
+/* ---------------- schema 校验 ---------------- */
+
+test("validateConfigJson：类型错误报错；未知键不报错（前向兼容）", (t) => {
+	const dir = tmp(t);
+	assert.deepEqual(validateConfigJson(dir), []);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ bash: { allowlist: "not-array" } }));
+	assert.match(validateConfigJson(dir).join(""), /bash\.allowlist/);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ approval: { mode: "weird" } }));
+	assert.match(validateConfigJson(dir).join(""), /approval\.mode/);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ futureSection: { x: 1 }, tmp: { hour: 99 } }));
+	assert.match(validateConfigJson(dir).join(""), /tmp\.hour/);
+	assert.ok(!validateConfigJson(dir).join("").includes("futureSection"), "未知段不报错");
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ limits: { toolCallLimit: 20, toolResultMaxChars: 100000 } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+});
+
+/* ---------------- loadConfig 分层（env > .env > config.json > 默认） ---------------- */
+
+test("loadConfig 分层：config.json 键生效；env 显式设置永远赢；非法 config.json 拒启（fail-closed）", (t) => {
+	const dir = tmp(t);
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		bash: { allowlist: ["uptime", "whoami"] },
+		tmp: { cleanup: false, days: 7, hour: 5 },
+		limits: { toolCallLimit: 30 },
+		reflection: { enabled: false, turns: 25 },
+		approval: { mode: "off", ttlMs: 600000 },
+		session: { queueMax: 4 },
+	}));
+	withEnv(t, { MINIPIBOT_STATE_DIR: dir }, () => {
+		const config = loadConfig();
+		assert.deepEqual(config.bashAllowlist, ["uptime", "whoami"], "config.json bash.allowlist 生效");
+		assert.equal(config.tmpCleanup.enabled, false);
+		assert.equal(config.tmpCleanup.olderThanDays, 7);
+		assert.equal(config.tmpCleanup.hour, 5);
+		assert.equal(config.toolCallLimit, 30);
+		assert.equal(config.skillReflection, false);
+		assert.equal(config.skillReflectionTurns, 25);
+		assert.equal(config.approvalMode, "off");
+		assert.equal(config.approvalTtlMs, 600_000);
+		assert.equal(config.queueMax, 4);
+		// env 覆盖 config.json
+		withEnv(t, { MINIPIBOT_STATE_DIR: dir, MINIPIBOT_BASH_ALLOWLIST: "date" }, () => {
+			assert.deepEqual(loadConfig().bashAllowlist, ["date"], "env > config.json");
+		});
+		// 非法 schema → 启动失败
+		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ limits: { toolCallLimit: "many" } }));
+		assert.throws(() => loadConfig(), /校验失败.*toolCallLimit/);
+	});
+});
+
+test("loadConfig 运行段不进分层（approval.always/models.enabled 等由专用读点访问）", (t) => {
+	const dir = tmp(t);
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		approval: { always: ["ls"], mode: "admin" },
+		models: { enabled: ["p/m"] },
+	}));
+	withEnv(t, { MINIPIBOT_STATE_DIR: dir }, () => {
+		const config = loadConfig();
+		assert.equal(config.approvalMode, "admin", "运营键参与分层");
+		// always/enabled 是运行段：不进 AppConfig（由 ApprovalGate/模型读点直读 config.json）
+		assert.ok(!("approvalAlways" in config));
+	});
+});
+
+/* ---------------- 热加载 ---------------- */
+
+test("reloadHotConfig：config.json 变更原地更新（返回变更键）；env 显式设置不覆盖；无效 config.json 跳过", (t) => {
+	const dir = tmp(t);
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns"> = {
+		bashAllowlist: ["uptime"],
+		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
+		toolCallLimit: 20,
+		toolResultMaxChars: 100_000,
+		skillReflection: true,
+		skillReflectionTurns: 10,
+	};
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+		bash: { allowlist: ["uptime", "date"] },
+		limits: { toolCallLimit: 33 },
+		tmp: { days: 9 },
+	}));
+	const changed = reloadHotConfig(dir, config);
+	assert.ok(changed.includes("bash.allowlist"));
+	assert.ok(changed.includes("limits.toolCallLimit"));
+	assert.ok(changed.includes("tmp.days"));
+	assert.deepEqual(config.bashAllowlist, ["uptime", "date"]);
+	assert.equal(config.toolCallLimit, 33);
+	assert.equal(config.tmpCleanup.olderThanDays, 9);
+	assert.equal(config.tmpCleanup.hour, 4, "未变更的子键保持");
+	// 无变更 → 空列表
+	assert.deepEqual(reloadHotConfig(dir, config), []);
+	// env 显式设置：热加载不覆盖
+	withEnv(t, { MINIPIBOT_BASH_ALLOWLIST: "fixed-by-env" }, () => {
+		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ bash: { allowlist: ["from-config"] } }));
+		assert.deepEqual(reloadHotConfig(dir, config), [], "env 设置时热键不更新");
+		assert.deepEqual(config.bashAllowlist, ["uptime", "date"], "值不被 config.json 覆盖");
+	});
+	// 损坏 config.json → 跳过不抛错
+	fs.writeFileSync(path.join(dir, "config.json"), "{broken");
+	assert.deepEqual(reloadHotConfig(dir, config), []);
+});
+
+/* ---------------- setup config 命令 ---------------- */
+
+test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒绝", (t) => {
+	const dir = tmp(t);
+	const config = fakeConfig(dir);
+	assert.equal(runSetupCommand(config, ["config", "--set", "bash.allowlist", '["uptime","date"]']), 0);
+	assert.deepEqual(readRuntimeSection<{ allowlist: string[] }>(dir, "bash", { allowlist: [] }).allowlist, ["uptime", "date"]);
+	assert.equal(runSetupCommand(config, ["config", "--set", "tmp.days", "9"]), 0);
+	assert.equal((readRuntimeSection<Record<string, unknown>>(dir, "tmp", {}).days as number), 9, "数值解析");
+	assert.equal(runSetupCommand(config, ["config", "--set", "limits.toolCallLimit", "35"]), 0);
+	assert.equal(readRuntimeSection<Record<string, unknown>>(dir, "limits", {}).toolCallLimit as number, 35);
+	// --unset 回落
+	assert.equal(runSetupCommand(config, ["config", "--unset", "limits.toolCallLimit"]), 0);
+	assert.deepEqual(readRuntimeSection<Record<string, unknown>>(dir, "limits", {}), {}, "键已移除");
+	// 未知键拒绝
+	assert.equal(runSetupCommand(config, ["config", "--set", "pairing.admins", '["x"]']), 1, "运行段不可经 setup 写");
+	assert.equal(runSetupCommand(config, ["config", "--set", "nope.key", "1"]), 1);
+});

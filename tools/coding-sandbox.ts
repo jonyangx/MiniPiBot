@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { writeJsonAtomic } from "../src/config/config-files.ts";
+import { readRuntimeSection, updateRuntimeSection } from "../src/config/runtime-config.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { containsPath, workspaceRoots } from "../src/infra/workspaces.ts";
@@ -174,14 +174,12 @@ export class MountAuthority {
 	readonly config: SandboxConfig;
 	private readonly stateDir: string;
 	private readonly repoDir?: string;
-	private readonly grantsPath: string;
 	private readonly now: () => number;
 
 	constructor(opts: { stateDir: string; repoDir?: string; config: SandboxConfig; now?: () => number }) {
 		this.stateDir = opts.stateDir;
 		this.repoDir = opts.repoDir;
 		this.config = opts.config;
-		this.grantsPath = path.join(opts.stateDir, "sandbox-grants.json");
 		this.now = opts.now ?? Date.now;
 	}
 
@@ -189,7 +187,8 @@ export class MountAuthority {
 		if (this.persistent) return this.persistent;
 		let grants: Array<{ host: string; mode: MountMode; at: number }> = [];
 		try {
-			const doc = JSON.parse(fs.readFileSync(this.grantsPath, "utf8")) as { grants?: unknown };
+			// BRD-006 R6：持久授权存 config.json sandbox.grants（旧 sandbox-grants.json 已迁移）。
+			const doc = readRuntimeSection<{ grants?: unknown }>(this.stateDir, "sandbox", {});
 			if (Array.isArray(doc.grants)) {
 				for (const item of doc.grants) {
 					const host = (item as Record<string, unknown>).host;
@@ -206,7 +205,13 @@ export class MountAuthority {
 	}
 
 	private savePersistent(): void {
-		writeJsonAtomic(this.grantsPath, { grants: this.persistent ?? [] });
+		// BRD-006 R6：写 config.json sandbox 段（重读全文件 → 只改 grants → 原子写回，运营者键不丢）。
+		updateRuntimeSection(this.stateDir, "sandbox", (current) => {
+			const base = (current && typeof current === "object" && !Array.isArray(current)
+				? { ...(current as Record<string, unknown>) } : {});
+			base.grants = this.persistent ?? [];
+			return base;
+		});
 	}
 
 	/** 黑名单/嵌套校验（request_workspace_mount 工具与 grant 共用；通过返回 realpath）。 */

@@ -5,6 +5,7 @@ import { readRecoveryStatus } from "./recovery.ts";
 import { createBotRuntime } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
+import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.ts";
 import { readAppVersion } from "./ops.ts";
 import { MAX_LOG_BYTES } from "../infra/logger.ts";
 import { probeBwrap } from "../../tools/coding-sandbox.ts";
@@ -255,6 +256,26 @@ export async function runDoctor(
 			id: "model-probe", label: "模型可用", status: "error",
 			detail: `模型解析失败: ${(err as Error).message}`,
 			suggestion: "检查凭据 / MINIPIBOT_MODEL_PROVIDER+MODEL_ID / models.json 后重启",
+		});
+	}
+
+	// ---- config.json（BRD-006 R6）：schema 校验 + 迁移陈旧副本提示 ----
+	const schemaErrors = validateConfigJson(config.stateDir);
+	if (schemaErrors.length) {
+		checks.push({
+			id: "runtime-config", label: "config.json",
+			status: "error",
+			detail: schemaErrors.join("；"),
+			suggestion: "修正 config.json 的键类型后重启（fail-closed：非法配置不静默忽略）",
+		});
+	} else {
+		const stale = staleLegacyFiles(config.stateDir);
+		checks.push({
+			id: "runtime-config", label: "config.json",
+			status: stale.length ? "warn" : "ok",
+			detail: stale.length
+				? `已合并为 config.json；旧副本仍在盘上：${stale.join("、")}（确认无需回滚后可删除）`
+				: "单一配置载体，schema 校验通过",
 		});
 	}
 

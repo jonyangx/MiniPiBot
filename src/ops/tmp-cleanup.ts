@@ -82,12 +82,14 @@ export async function cleanTempDir(tmpDir: string, cutoff: number): Promise<Clea
  * 删除是幂等的，无副作用。
  */
 export function createTempCleaner(config: AppConfig): TempCleaner {
-	const { tmpDir, tmpCleanup } = config;
+	const tmpDir = config.tmpDir;
 	let lastRunDate = "";
 	return {
 		async maybeRun(now = Date.now()) {
 			const date = new Date(now);
 			const key = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+			// BRD-006 R6 热键：tmp 配置调用时取值（config 对象被 sweeper 热重载原地更新）。
+			const tmpCleanup = config.tmpCleanup;
 			const due = tmpCleanup.enabled && key !== lastRunDate && date.getHours() >= tmpCleanup.hour;
 			if (!due) return { ran: false, removed: 0, bytes: 0 };
 			lastRunDate = key;

@@ -158,8 +158,8 @@ test("doctor: 管理员/配对 bootstrap 体检——未配置 warn（指引配�
 	assert.match(admin.detail, /尚未配置任何管理员/);
 	assert.match(admin.suggestion ?? "", /配对/);
 	assert.equal(byId(checks, "approval").status, "ok");
-	// 配对后有管理员：ok
-	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["jon"] }));
+	// 配对后有管理员：ok（BRD-006 R6：写 config.json pairing 段）
+	writeFileSync(path.join(dir, "config.json"), JSON.stringify({ pairing: { pending: [], admins: ["jon"] } }));
 	checks = await runDoctor(config, { ctx: ctx(dir) });
 	assert.equal(byId(checks, "admin").status, "ok");
 	assert.match(byId(checks, "admin").detail, /配对 1 个/);

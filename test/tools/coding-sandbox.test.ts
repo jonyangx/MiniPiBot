@@ -246,9 +246,9 @@ test("R3: MountAuthority——once/session TTL、always 持久化、RW 覆盖 RO
 	assert.ok(authority.isGranted(grantDir));
 	now += 2 * 60_000;
 	assert.equal(authority.isGranted(grantDir), false, "session 30min 失效");
-	// always 持久化（sandbox-grants.json），跨实例生效
+	// always 持久化（BRD-006 R6：config.json sandbox.grants），跨实例生效
 	authority.grant(grantDir, "rw", { scope: "always" });
-	assert.match(fs.readFileSync(path.join(state, "sandbox-grants.json"), "utf8"), /grant/);
+	assert.match(fs.readFileSync(path.join(state, "config.json"), "utf8"), /grant/);
 	const reloaded = new MountAuthority({ stateDir: state, config: { ro: [], rw: [], mask: [] } });
 	assert.ok(reloaded.isGranted(grantDir), "持久授权跨实例");
 	assert.equal(reloaded.active().find((r) => r.host === fs.realpathSync(grantDir))?.mode, "rw");
@@ -264,8 +264,8 @@ test("R3: MountAuthority——once/session TTL、always 持久化、RW 覆盖 RO
 	assert.throws(() => authority.grant(state, "ro", { scope: "once" }), /黑名单/);
 	// cap 100：持久化列表截断
 	for (let i = 0; i < 103; i++) authority.grant(mkdir(ext, `g${i}`), "ro", { scope: "always" });
-	const persisted = JSON.parse(fs.readFileSync(path.join(state, "sandbox-grants.json"), "utf8")) as { grants: unknown[] };
-	assert.ok(persisted.grants.length <= 100, "持久授权上限 100");
+	const persisted = JSON.parse(fs.readFileSync(path.join(state, "config.json"), "utf8")) as { sandbox?: { grants?: unknown[] } };
+	assert.ok((persisted.sandbox?.grants?.length ?? 0) <= 100, "持久授权上限 100");
 });
 
 test("R3: request_workspace_mount 工具——已授权短路、黑名单直拒无卡、出卡、null 记会话", async (t) => {

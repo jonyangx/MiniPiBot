@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { isPidAlive } from "./service.ts";
+import { configJsonPath, readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 
 /**
  * 进程生命周期标记（<stateDir>/run-state.json）—— 崩溃可观测性的轻量实现。
@@ -78,8 +79,9 @@ function isRecoveryRecord(v: unknown): v is RecoveryRecord {
 /** 读状态文件；缺失/损坏/结构非法一律按空历史处理（可观测性不引入新故障面）。 */
 function readRecoveryFile(config: AppConfig): RunStateFile {
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(recoveryFilePath(config), "utf8"));
-		const runs = (parsed as { runs?: unknown })?.runs;
+		// BRD-006 R6：状态存 config.json runtime.runState（旧 run-state.json 已迁移）。
+		const section = readRuntimeSection<{ runState?: { runs?: unknown } }>(config.stateDir, "runtime", {});
+		const runs = section?.runState?.runs;
 		if (!Array.isArray(runs)) return { runs: [] };
 		return { runs: runs.filter(isRecoveryRecord) };
 	} catch {
@@ -89,19 +91,16 @@ function readRecoveryFile(config: AppConfig): RunStateFile {
 
 /** tmp + rename 原子写；环形截断；600 权限（含已存在文件的收紧）。失败仅记 stderr。 */
 function writeRecoveryFile(config: AppConfig, state: RunStateFile): void {
-	const p = recoveryFilePath(config);
-	const tmp = `${p}.tmp`;
+	// BRD-006 R6：写 config.json runtime.runState 段（保留运营者键；环形截断）。失败仅记 stderr。
 	try {
-		fs.mkdirSync(config.stateDir, { recursive: true });
-		fs.writeFileSync(tmp, JSON.stringify({ runs: state.runs.slice(-MAX_RECOVERY_RECORDS) }, null, "\t"), { mode: 0o600 });
-		fs.renameSync(tmp, p);
-		try {
-			fs.chmodSync(p, 0o600);
-		} catch {
-			/* chmod 失败不致命 */
-		}
+		updateRuntimeSection(config.stateDir, "runtime", (current) => {
+			const base = (current && typeof current === "object" && !Array.isArray(current)
+				? { ...(current as Record<string, unknown>) } : {});
+			base.runState = { runs: state.runs.slice(-MAX_RECOVERY_RECORDS) };
+			return base;
+		});
 	} catch (err) {
-		console.error(`[recovery] run-state.json 写入失败 (non-fatal): ${(err as Error).message}`);
+		console.error(`[recovery] run-state 段写入失败 (non-fatal): ${(err as Error).message}`);
 	}
 }
 
@@ -134,7 +133,9 @@ export function readRecoveryStatus(
 ): RecoveryStatus | null {
 	const pidAlive = opts.pidAlive ?? isPidAlive;
 	try {
-		if (!fs.existsSync(recoveryFilePath(config))) return null;
+		// BRD-006 R6：状态在 config.json runtime.runState；旧 run-state.json 仍在盘上时也视为有历史
+		//（迁移幂等：旧文件内容已导入，config.json 存在即状态载体）。
+		if (!fs.existsSync(configJsonPath(config.stateDir)) && !fs.existsSync(recoveryFilePath(config))) return null;
 	} catch {
 		return null;
 	}

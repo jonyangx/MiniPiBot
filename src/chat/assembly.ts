@@ -10,7 +10,7 @@ import { soulPrompt } from "./soul.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
-import { enabledModelsPath, providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
+import { providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
@@ -72,7 +72,7 @@ export function configuredModelList(config: AppConfig): Array<{ provider: string
 	for (const [name, entry] of Object.entries(models?.providers ?? {})) {
 		for (const id of providerModelIds(entry)) catalog.push({ provider: name, id });
 	}
-	const enabled = readEnabledModels(enabledModelsPath(config.stateDir));
+	const enabled = readEnabledModels(config.stateDir);
 	let list = catalog;
 	if (enabled.length) {
 		const keys = new Set(enabled);

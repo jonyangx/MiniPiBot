@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeJsonAtomic } from "../../src/config/config-files.ts";
 import { test } from "node:test";
 import { ensureGlobalHome, loadConfig } from "../../src/config/config.ts";
 import {
@@ -456,22 +457,24 @@ test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", ()
 	}
 });
 
-test("enabled 模型列表：enableModel 去重原子写、readEnabledModels 跳过非法条目", (t) => {
+test("enabled 模型列表（BRD-006 R6 config.json 段）：enableModel 去重、readEnabledModels 跳过非法条目", async (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-en-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const p = enabledModelsPath(dir);
-	assert.deepEqual(readEnabledModels(p), [], "缺失文件返回空");
+	assert.deepEqual(readEnabledModels(dir), [], "缺失段返回空");
 
-	enableModel(p, "magpie", "zhipu/glm-5.3-flash");
-	enableModel(p, "magpie", "codex/gpt-6.2-sol");
-	enableModel(p, "magpie", "zhipu/glm-5.3-flash"); // 重复添加去重
-	const list = readEnabledModels(p);
+	enableModel(dir, "magpie", "zhipu/glm-5.3-flash");
+	enableModel(dir, "magpie", "codex/gpt-6.2-sol");
+	enableModel(dir, "magpie", "zhipu/glm-5.3-flash"); // 重复添加去重
+	const list = readEnabledModels(dir);
 	assert.deepEqual(list, ["magpie/codex/gpt-6.2-sol", "magpie/zhipu/glm-5.3-flash"]);
-	assert.equal(fs.statSync(p).mode & 0o777, 0o600, "生效列表应 600");
+	// 运营者键保留：写入 enabled 不吞噬 config.json 其他段
+	const { readConfigJson } = await import("../../src/config/runtime-config.ts");
+	writeJsonAtomic(path.join(dir, "config.json"), { ...readConfigJson(dir), approval: { mode: "off" } });
+	assert.deepEqual(readEnabledModels(dir), list, "运营者写回后列表仍在");
 
 	// 非法条目读取时跳过（不抛错）
-	fs.writeFileSync(p, JSON.stringify({ models: ["ok/a", "no-slash", 42, null, "x/y/z"] }));
-	assert.deepEqual(readEnabledModels(p), ["ok/a", "x/y/z"]);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { enabled: ["ok/a", "no-slash", 42, null, "x/y/z"] } }));
+	assert.deepEqual(readEnabledModels(dir), ["ok/a", "x/y/z"]);
 });
 
 test("loadConfig: DENY 类配置 union 语义——env 只增不减，不可缩小默认保护", () => {

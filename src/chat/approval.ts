@@ -1,5 +1,6 @@
 import path from "node:path";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
+import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 import { MAX_SCRIPT_CHARS, type ScriptRepair, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { commandScopeMatches } from "../../tools/bash.ts";
 import { log } from "../infra/logger.ts";
@@ -202,22 +203,23 @@ export class ApprovalGate {
 
 	private alwaysPath(): string { return path.join(this.options.stateDir, "approvals.json"); }
 
+	/** BRD-006 R6：永久放行存 config.json approval.always（旧 approvals.json 已迁移）；启动迁移后此文件不再读。 */
 	private loadAlways(): string[] {
 		if (this.always) return this.always;
-		let commands: string[] = [];
-		try {
-			const doc = readConfigObjectSafe(this.alwaysPath()) as { commands?: unknown };
-			if (Array.isArray(doc.commands)) {
-				commands = doc.commands.filter((item): item is string => typeof item === "string")
-					.slice(0, this.options.maxAlways ?? DEFAULT_MAX_ALWAYS);
-			}
-		} catch { /* 缺失或损坏按空处理 */ }
-		this.always = commands;
+		const doc = readRuntimeSection<{ always?: unknown }>(this.options.stateDir, "approval", {});
+		const commands = Array.isArray(doc.always) ? doc.always.filter((c): c is string => typeof c === "string") : [];
+		this.always = commands.slice(0, this.options.maxAlways ?? DEFAULT_MAX_ALWAYS);
 		return commands;
 	}
 
+	/** BRD-006 R6：写回 config.json 运行段（重读全文件 → 只改 approval.always → 原子写回，运营者键不丢）。 */
 	private saveAlways(): void {
-		writeJsonAtomic(this.alwaysPath(), { commands: this.always ?? [] });
+		updateRuntimeSection(this.options.stateDir, "approval", (current) => {
+			const base = (current && typeof current === "object" && !Array.isArray(current)
+				? { ...(current as Record<string, unknown>) } : {});
+			base.always = this.always ?? [];
+			return base;
+		});
 	}
 
 	private track(work: Promise<string>): Promise<string> {

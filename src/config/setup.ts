@@ -7,6 +7,7 @@ import {
 	removeLegacyYaml,
 	writeJsonAtomic,
 } from "./config-files.ts";
+import { readRuntimeSection, updateRuntimeSection } from "./runtime-config.ts";
 
 /** pi 原生 models.json 的 provider 条目（最小类型，宽松解析）。 */
 export interface ProviderEntry {
@@ -205,31 +206,36 @@ function assertValidIdentifier(kind: string, value: string): void {
 }
 
 /**
- * 生效模型列表（<stateDir>/models.enabled.json）：运营者经 `setup --set` /
- * `--add-model` 显式启用的模型子集（models.json 本身是 pi 原生格式，不塞私有字段，
- * copy-global 复制的目录条目不自动生效）。/models、/model 只认该列表 ∪ 默认模型；
- * 文件缺失/为空时回退整个 models.json（向后兼容手工维护的配置）。
+/**
+ * 生效模型列表（BRD-006 R6：config.json models.enabled；旧 models.enabled.json 已迁移）：
+ * 运营者经 `setup --set` / `--add-model` 显式启用的模型子集（models.json 本身是 pi 原生
+ * 格式不塞私有字段，copy-global 复制的目录条目不自动生效）。/models、/model 只认该列表
+ * ∪ 默认模型；段缺失/为空时回退整个 models.json（向后兼容手工维护的配置）。
  */
 export function enabledModelsPath(stateDir: string): string {
 	return path.join(stateDir, "models.enabled.json");
 }
 
-/** 读生效列表：解析失败/条目非法（无 provider 前缀等）的条目跳过，不抛错。 */
-export function readEnabledModels(p: string): string[] {
-	const doc = readJsonSafe(p);
-	const models = doc?.models;
+/** 读生效列表（stateDir）：解析失败/条目非法（无 provider 前缀等）的条目跳过，不抛错。 */
+export function readEnabledModels(stateDir: string): string[] {
+	const section = readRuntimeSection<{ enabled?: unknown }>(stateDir, "models", {});
+	const models = section?.enabled;
 	if (!Array.isArray(models)) return [];
 	return models.filter((m): m is string => typeof m === "string" && /^[^/\s]+\/\S+$/.test(m));
 }
 
-/** 把 provider/modelId 加入生效列表（去重、原子写、600）。 */
-export function enableModel(p: string, provider: string, modelId: string): void {
+/** 把 provider/modelId 加入生效列表（config.json models.enabled；去重、原子写回保留运营者键）。 */
+export function enableModel(stateDir: string, provider: string, modelId: string): void {
 	assertValidIdentifier("provider", provider);
 	if (typeof modelId !== "string" || !modelId.trim()) throw new Error(`模型 id 非法："${modelId}"`);
-	const current = new Set(readEnabledModels(p));
+	const current = new Set(readEnabledModels(stateDir));
 	current.add(`${provider}/${modelId.trim()}`);
-	writeFileAtomic(p, `${JSON.stringify({ models: [...current].sort() }, null, "\t")}\n`);
-	try { fs.chmodSync(p, 0o600); } catch { /* 权限调整失败不致命 */ }
+	updateRuntimeSection(stateDir, "models", (cur) => {
+		const base = (cur && typeof cur === "object" && !Array.isArray(cur)
+			? { ...(cur as Record<string, unknown>) } : {});
+		base.enabled = [...current].sort();
+		return base;
+	});
 }
 
 /** 校验可选 baseUrl / apiKey / api：非法值抛错（不静默丢弃）。 */

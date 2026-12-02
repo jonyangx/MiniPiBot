@@ -89,9 +89,9 @@ test("configuredModelList：enabled 文件限定生效子集，默认模型永�
 		const full = configuredModelList(config);
 		assert.equal(full.length, 5); // 4 条目录 + 默认 anthropic/claude-haiku-4-5
 
-		// enabled 生效子集：只显示显式启用的 + 默认模型（copy-global 整本目录不进来）
-		writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({
-			models: ["magpie/zhipu/glm-5.3-flash", "magpie/codex/gpt-6.2-sol"],
+		// enabled 生效子集：只显示显式启用的 + 默认模型（BRD-006 R6：config.json models.enabled）
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+			models: { enabled: ["magpie/zhipu/glm-5.3-flash", "magpie/codex/gpt-6.2-sol"] },
 		}));
 		const effective = configuredModelList(config);
 		assert.deepEqual(effective, [
@@ -101,8 +101,8 @@ test("configuredModelList：enabled 文件限定生效子集，默认模型永�
 		]);
 
 		// enabled 含默认模型时不重复
-		writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({
-			models: ["anthropic/claude-haiku-4-5", "magpie/zhipu/glm-5.3"],
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+			models: { enabled: ["anthropic/claude-haiku-4-5", "magpie/zhipu/glm-5.3"] },
 		}));
 		const withDefault = configuredModelList(config);
 		assert.equal(withDefault.length, 2);
@@ -110,7 +110,7 @@ test("configuredModelList：enabled 文件限定生效子集，默认模型永�
 		assert.deepEqual(withDefault[1], { provider: "magpie", id: "zhipu/glm-5.3" });
 
 		// enabled 空数组 → 回退整个目录
-		writeFileSync(path.join(dir, "models.enabled.json"), JSON.stringify({ models: [] }));
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { enabled: [] } }));
 		assert.equal(configuredModelList(config).length, 5);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -125,8 +125,8 @@ test("trustFor：配对管理员（pairings.json）与 env 管理员并集，群
 
 	// 配对前：普通用户（无 toolsForAllUsers）
 	assert.equal(trustFor(meta, config), "none");
-	// 后台完成配对（pairings.json 写入 admins）→ 动态识别为 admin（无需重启）
-	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["paired"] }));
+	// 后台完成配对（BRD-006 R6：config.json pairing 段写入 admins）→ 动态识别为 admin（无需重启）
+	writeFileSync(path.join(dir, "config.json"), JSON.stringify({ pairing: { pending: [], admins: ["paired"] } }));
 	assert.equal(trustFor(meta, config), "admin");
 	// env 管理员依旧有效（并集）
 	config.adminUserids = ["env-admin"];

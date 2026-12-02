@@ -27,6 +27,7 @@ import { CorrectionLearning, correctionsPrompt } from "../src/chat/correction-le
 import { listEvolution } from "../src/chat/evolution.ts";
 import { ensureSoul } from "../src/chat/soul.ts";
 import { fakeConfig } from "./helpers.ts";
+import { readConfigJson, writeConfigJson } from "../src/config/runtime-config.ts";
 
 /**
  * R2 子会话注入（fake TurnSession）：prompt 内用真实编码工具（customTools，工厂侧由
@@ -382,8 +383,8 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 		assert.ok(!(before.session as AgentSession).getActiveToolNames().includes("pi_code_agent"), "无 workspace 会话不注入 pi_code_agent");
 	} finally { before.detach?.(); await before.session.dispose(); before.shutdown?.(); }
 
-	// 2) 后台完成配对（写 pairings.json）→ trustFor 动态识别为 admin
-	writeFileSync(path.join(dir, "pairings.json"), JSON.stringify({ pending: [], admins: ["paired-admin"] }));
+	// 2) 后台完成配对（BRD-006 R6：写 config.json pairing 段）→ trustFor 动态识别为 admin
+	writeConfigJson(dir, { ...readConfigJson(dir), pairing: { pending: [], admins: ["paired-admin"] } });
 	assert.equal(trustFor(meta, config), "admin");
 
 	// 3) 审批模式 + 管理员会话 → run_shell_script 注入（工具可见 + 系统提示引导）

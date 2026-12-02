@@ -2,6 +2,7 @@ import path from "node:path";
 import type { AppConfig } from "./config.ts";
 import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../ops/hooks.ts";
 import { completePairing, pairedAdmins } from "./pairing.ts";
+import { readConfigJson, writeConfigJson } from "./runtime-config.ts";
 import {
 	addJob,
 	addProvider,
@@ -63,6 +64,8 @@ function dispatchSetup(config: AppConfig, argv: string[]): SetupOutcome {
 			return setupHook(config, rest);
 		case "channel":
 			return setupChannel(config, rest);
+		case "config":
+			return setupConfig(config, rest);
 		default:
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help）`);
 	}
@@ -88,7 +91,7 @@ function setupModel(config: AppConfig, rest: string[], mode: string): SetupOutco
 			apiKey: flagValue(rest, "--api-key") || undefined,
 		});
 		// 显式设置 = 生效（/models、/model 的列表来源）。
-		enableModel(enabledModelsPath(config.stateDir), provider, modelId);
+		enableModel(config.stateDir, provider, modelId);
 		return result;
 	}
 	if (mode === "--add-provider") {
@@ -104,7 +107,7 @@ function setupModel(config: AppConfig, rest: string[], mode: string): SetupOutco
 		if (!provider || !modelId) throw new Error("用法: minipibot setup --add-model <provider> <modelId>");
 		const result = ensureModel(target, provider, modelId);
 		// 显式添加 = 生效；copy-global 复制的目录条目不自动生效（运营者按需 --add-model）。
-		enableModel(enabledModelsPath(config.stateDir), provider, modelId);
+		enableModel(config.stateDir, provider, modelId);
 		return result;
 	}
 	if (mode === "--import-models") {
@@ -204,4 +207,90 @@ function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 		...(args.includes("--enable") ? { enabled: true } : {}),
 		...(args.includes("--disable") ? { enabled: false } : {}),
 	});
+}
+
+
+/* ---------------- BRD-006 R6：config.json 运营配置 ---------------- */
+
+/** setup config [--show | --set <k> <v> | --unset <k>]：点路径键（如 bash.allowlist）。 */
+function setupConfig(config: AppConfig, rest: string[]): SetupOutcome {
+	const [mode, key, value] = rest;
+	if (!mode || mode === "--show") return showRuntimeConfig(config);
+	if (mode === "--set") {
+		if (!key) throw new Error("用法: setup config --set <k> <v>（点路径键如 bash.allowlist）");
+		const parsed = parseConfigValue(rest.slice(2).join(" "));
+		return setConfigKey(config, key, parsed);
+	}
+	if (mode === "--unset") {
+		if (!key) throw new Error("用法: setup config --unset <k>");
+		return unsetConfigKey(config, key);
+	}
+	throw new Error(`未知 setup config 参数: ${mode}（可用 --show / --set / --unset）`);
+}
+
+/** 展示 config.json 全文 + 分层生效值（env 优先级提示）。 */
+function showRuntimeConfig(config: AppConfig): SetupOutcome {
+	const doc = readConfigJson(config.stateDir);
+	const summary = Object.keys(doc).length
+		? JSON.stringify(doc, null, "	")
+		: "（config.json 尚不存在——全部使用 env/内置默认值）";
+	const hot = [
+		"bash.allowlist", "tmp.cleanup", "tmp.days", "tmp.hour",
+		"limits.toolCallLimit", "limits.toolResultMaxChars", "reflection.enabled", "reflection.turns",
+	].join(", ");
+	return { summary: [
+		`<stateDir>/config.json 内容：`,
+		summary,
+		"",
+		`热加载键（60s 内生效，env 显式设置时 env 优先）：${hot}`,
+		"其余键（approval.mode、models.*、session.*、通道凭据等）需重启生效。",
+		"优先级：真实环境变量 > .env > config.json > 内置默认。",
+	].join("\n") };
+}
+
+/** 值解析：true/false → 布尔；整数 → 数字；其余保持字符串（数组用 JSON）。 */
+function parseConfigValue(raw: string): unknown {
+	const text = raw.trim();
+	if (text === "true" || text === "false") return text === "true";
+	if (/^-?\d+$/.test(text)) return Number(text);
+	if (text.startsWith("[") || text.startsWith("{")) {
+		try { return JSON.parse(text); } catch { /* 保留原文 */ }
+	}
+	return text;
+}
+
+/** 可设置的运营键白名单（点路径 → 段.键）；未知键拒绝（防误写运行段）。 */
+const SETTABLE_KEYS = new Set([
+	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects",
+	"bash.allowlist",
+	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax",
+	"tmp.cleanup", "tmp.days", "tmp.hour",
+	"limits.toolCallLimit", "limits.toolResultMaxChars",
+	"reflection.enabled", "reflection.turns",
+]);
+
+function setConfigKey(config: AppConfig, dotted: string, value: unknown): SetupOutcome {
+	if (!SETTABLE_KEYS.has(dotted)) {
+		throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
+	}
+	const [section, key] = dotted.split(".");
+	const doc = readConfigJson(config.stateDir);
+	const current = (doc[section] && typeof doc[section] === "object" && !Array.isArray(doc[section])
+		? { ...(doc[section] as Record<string, unknown>) } : {});
+	current[key] = value;
+	doc[section] = current;
+	writeConfigJson(config.stateDir, doc);
+	return { summary: `已设置 ${dotted} = ${JSON.stringify(value)}（写入 config.json；热键 60s 内生效，其余需重启）。` };
+}
+
+function unsetConfigKey(config: AppConfig, dotted: string): SetupOutcome {
+	if (!SETTABLE_KEYS.has(dotted)) throw new Error(`不可操作的键：${dotted}`);
+	const [section, key] = dotted.split(".");
+	const doc = readConfigJson(config.stateDir);
+	const current = (doc[section] && typeof doc[section] === "object" && !Array.isArray(doc[section])
+		? (doc[section] as Record<string, unknown>) : undefined);
+	if (!current || !(key in current)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
+	delete current[key];
+	writeConfigJson(config.stateDir, doc);
+	return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
 }

@@ -77,7 +77,9 @@ test("always 持久化：跨实例生效，list/clear 可管理", async (t) => {
 	const first = gate(t, { stateDir });
 	assert.ok((await first.box.request(meta, "systemctl status nginx"))!.includes("/approve"));
 	assert.match((await first.box.handleText(meta, "/approve always")) ?? "", /out:systemctl/);
-	assert.match(await readFile(path.join(stateDir, "approvals.json"), "utf8"), /systemctl status nginx/);
+	// BRD-006 R6：永久放行存 config.json approval.always（旧 approvals.json 已迁移）。
+	const cfg = JSON.parse(await readFile(path.join(stateDir, "config.json"), "utf8")) as { approval?: { always?: string[] } };
+	assert.ok(cfg.approval?.always?.includes("systemctl status nginx"), "永久放行落 config.json approval.always");
 	const second = gate(t, { stateDir });
 	assert.equal(await second.box.request(meta, "systemctl status nginx"), null, "永久放行跨实例直行");
 	assert.match((await second.box.handleText(meta, "/approvals")) ?? "", /systemctl status nginx/);
@@ -384,7 +386,7 @@ test("R6 落空文案永有解释：executed/denied/superseded/无历史 各有�
 
 // ---- BRD-004 R3：挂载授权卡复用三级作用域（gate × MountAuthority 接线） ----
 
-test("BRD-004 R3：挂载授权——卡直推、always 进 sandbox-grants.json 而非 approvals.json、session 免卡、deny/结局回注", async (t) => {
+test("BRD-004 R3：挂载授权——卡直推、always 进 config.json sandbox.grants 而非 approval.always、session 免卡、deny/结局回注", async (t) => {
 	const ext = mkdtempSync(path.join(tmpdir(), "mpb-mount-ext-"));
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-mount-state-"));
 	t.after(() => { rmSync(ext, { recursive: true, force: true }); rmSync(state, { recursive: true, force: true }); });
@@ -413,12 +415,13 @@ test("BRD-004 R3：挂载授权——卡直推、always 进 sandbox-grants.json 
 	assert.match(pushes[0]!, /请求为编码沙箱挂载外部目录/);
 	assert.match(pushes[0]!, /读写/);
 	assert.match(pushes[0]!, /修改外部配置/, "why 上卡（Hermes 式 Why it was flagged）");
-	assert.match(pushes[0]!, /sandbox-grants\.json/);
-	// 2) /approve always → executeMount(scope=always) → sandbox-grants.json；approvals.json 不受污染
+	assert.match(pushes[0]!, /沙箱|挂载/);
+	// 2) /approve always → executeMount(scope=always) → config.json sandbox.grants；approval.always 不受污染
 	const reply = await box.handleText(meta, "/approve always");
 	assert.match(reply ?? "", /已授权挂载/);
-	assert.match(fs.readFileSync(path.join(state, "sandbox-grants.json"), "utf8"), /collab/);
-	assert.ok(!fs.existsSync(path.join(state, "approvals.json")), "挂载授权不进命令 approvals.json");
+	const mountCfg = JSON.parse(fs.readFileSync(path.join(state, "config.json"), "utf8")) as { sandbox?: { grants?: Array<{ host?: string }> }; approval?: { always?: unknown } };
+	assert.ok(mountCfg.sandbox?.grants?.some((g) => String(g.host).includes("collab")), "挂载授权落 config.json sandbox.grants");
+	assert.ok(!mountCfg.approval?.always, "挂载授权不进命令 approval.always");
 	assert.ok(authority.isGranted(target));
 	// 3) 再请求同目录 → mountGranted 短路，无卡无新推送
 	assert.equal(await box.request(meta, target, { kind: "mount", mode: "rw" }), null);

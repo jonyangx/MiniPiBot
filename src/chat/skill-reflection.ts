@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createOneShotAsk, type BotModel } from "../agent/session.ts";
-import { writeJsonAtomic } from "../config/config-files.ts";
+import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
 import { ICON } from "./ui.ts";
@@ -47,12 +47,12 @@ const MAX_FIELD_CHARS = 2_000;
 const MAX_RECENT_REQUESTS = 25;
 const MAX_REQUEST_CHARS = 500;
 
-/** 已采纳 skills 全局并集（skill-proposals.json 的 adopted 去重）。 */
+/** 已采纳 skills 全局并集（config.json reflection.state 的 adopted 去重）。 */
 export function adoptedSkillNames(config: AppConfig): string[] {
 	try {
-		const doc = JSON.parse(fs.readFileSync(path.join(config.stateDir, "skill-proposals.json"), "utf8")) as { chats?: Record<string, ChatReflectionState> };
+		const doc = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
 		const names = new Set<string>();
-		for (const state of Object.values(doc?.chats ?? {})) {
+		for (const state of Object.values(doc?.state ?? {})) {
 			if (!state || !Array.isArray(state.adopted)) continue;
 			for (const entry of state.adopted) {
 				const name = typeof entry === "string" ? entry : entry?.name;
@@ -77,9 +77,9 @@ export function isAdoptedSkill(config: AppConfig, name: string): boolean {
 export function readAdoptedScript(config: AppConfig, name: string): string | null {
 	if (!SKILL_NAME_RE.test(name)) return null;
 	try {
-		const doc = JSON.parse(fs.readFileSync(path.join(config.stateDir, "skill-proposals.json"), "utf8")) as { chats?: Record<string, ChatReflectionState> };
+		const doc = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
 		let pin: string | undefined;
-		for (const state of Object.values(doc?.chats ?? {})) {
+		for (const state of Object.values(doc?.state ?? {})) {
 			for (const entry of state?.adopted ?? []) {
 				if ((typeof entry === "string" ? entry : entry?.name) === name && typeof entry === "object" && entry?.scriptHash) {
 					pin = entry.scriptHash;
@@ -359,31 +359,34 @@ export class SkillReflection {
 		return path.join(this.opts.config.stateDir, "skills", name);
 	}
 
-	private statePath(): string {
-		return path.join(this.opts.config.stateDir, "skill-proposals.json");
+	/** BRD-006 R6：反思状态存 config.json reflection.state（旧 skill-proposals.json 已迁移）。 */
+	private readChats(): Record<string, ChatReflectionState> {
+		try {
+			const section = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(this.opts.config.stateDir, "reflection", {});
+			const chats = section?.state;
+			if (chats && typeof chats === "object") return chats;
+		} catch { /* 缺失/损坏按空处理 */ }
+		return {};
 	}
 
 	private chatState(chatKey: string): ChatReflectionState {
-		try {
-			const doc = JSON.parse(fs.readFileSync(this.statePath(), "utf8")) as { chats?: Record<string, ChatReflectionState> };
-			const s = doc?.chats?.[chatKey];
-			if (s && Array.isArray(s.adopted) && Array.isArray(s.rejected)) return { adopted: [...s.adopted], rejected: [...s.rejected] };
-		} catch { /* 缺失/损坏按空处理 */ }
+		const s = this.readChats()[chatKey];
+		if (s && Array.isArray(s.adopted) && Array.isArray(s.rejected)) return { adopted: [...s.adopted], rejected: [...s.rejected] };
 		return { adopted: [], rejected: [] };
 	}
 
 	private mutateState(chatKey: string, mutate: (s: ChatReflectionState) => void): void {
-		let doc: { chats?: Record<string, ChatReflectionState> } = {};
-		try {
-			doc = JSON.parse(fs.readFileSync(this.statePath(), "utf8")) as typeof doc;
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-		}
-		const chats = doc.chats ?? {};
+		const chats = this.readChats();
 		const state = chats[chatKey] ?? { adopted: [], rejected: [] };
 		mutate(state);
 		chats[chatKey] = state;
-		writeJsonAtomic(this.statePath(), { chats });
+		// 写回运行段（保留运营者 reflection.enabled/turns 与其他键）。
+		updateRuntimeSection(this.opts.config.stateDir, "reflection", (current) => {
+			const base = (current && typeof current === "object" && !Array.isArray(current)
+				? { ...(current as Record<string, unknown>) } : {});
+			base.state = chats;
+			return base;
+		});
 	}
 
 	private buildPrompt(chatKey: string, snapshot: string, requests: readonly string[]): string {

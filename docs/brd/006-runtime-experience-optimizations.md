@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | R1–R5 已实现（2026-12-03，单测 9 例 + e2e 更新）；R6 已确认待实现（合并边界最终裁定：系统配置相关 JSON 合并、pi agent JSON 不合并；唯一遗留 D7'） |
+| 状态 | **R1–R6 全部已实现**（2026-12-03：R1–R5 单测 9 例 + e2e 更新；R6 单测 10 例 + 迁移/热加载/setup config/doctor）；D7' 拆出 BRD-007 存档（五个 setup 专属文件暂不合并） |
 | 日期 | 2026-12-02 |
 | 对标 | Hermes Agent 的一次真实 AIHOT 查询复盘（技能重扫签名、approvals.mode=smart 审查链、spillover/pruned/scratch 三层落盘） |
 | 范围 | `tools/coding-exec.ts`（只读免审 + reviewer 权限约束）、`src/chat/refresh.ts`（skills 目录变更检测）、`tools/bash.ts` + 编码工具（结果溢出落盘）、`src/agent/session.ts`（TMPDIR 引导）、`src/config/runtime-config.ts`（新增：config.json 加载/合并/迁移/运行段读写）、`src/config/config.ts`（分层合并）、`src/config/pairing.ts`/`src/chat/skill-reflection.ts`/`src/chat/approval.ts`/`src/config/setup.ts`（状态文件改写 config.json 运行段）、`src/cli/setup-cli.ts`（setup config 子命令） |
@@ -116,7 +116,7 @@ Hermes 完成「AIHOT 过去 24 小时」查询全程**零审批打扰**、**无
 | D6 | 热加载键集 | ✅ bash.allowlist / tmp.* / limits.* / reflection.* 热加载；approval.mode、通道凭据需重启 |
 | D7 | pi agent 文件 | ✅ **不合并**（用户裁定）：models.json / models-store.json / `.pi/`——SDK 自有读写路径，合并即改写 pi 运行时行为 |
 | D8 | sandbox-grants.json | ✅ 并入 `sandbox.grants`（与 approvals.json 同构对称） |
-| D7' | channels/jobs/hooks/workspaces/sandbox.json | ⚠️ **待确认（唯一遗留）**：五个「有家」的系统配置文件（专属 setup 子命令）本轮不合并、记为后续可选收敛；若你要一并并入单文件，回复时说明即可 |
+| D7' | channels/jobs/hooks/workspaces/sandbox.json | ✅ 用户裁定：**新建 BRD-007 存档、暂不实现**（docs/brd/007-config-consolidation.md） |
 
 ## 6. 已知边界与不做的事
 
@@ -145,3 +145,20 @@ Hermes 完成「AIHOT 过去 24 小时」查询全程**零审批打扰**、**无
 - **R5**：`codingEnv` 既有 TMPDIR=工作区（local 后端）+ `CODING_AGENT_PROMPT` 增加临时目录指引（写 $TMPDIR，不写系统 /tmp）；沙箱内 /tmp 为 tmpfs（既有语义不变）。
 - **测试**：`test/chat/brd006.test.ts` 9 例（spillover 落盘/失败回退、副作用模式/降级、exec-reviewer 全链 fake ask、只读判定矩阵、R1 链路 fake 注入、skills watch 触发矩阵、TMPDIR 提示）；e2e「去沙箱后编码 bash 门禁」按 R1 新预期更新（只读 echo 直接执行不出卡 + touch 出卡→/approve 执行）。
 - **已知边界**：e2e 验证 `assert.deepEqual(arr, [])` 在 `@types/node` 的 `deepStrictEqual<T>(actual, expected): asserts actual is T` 下会把 arr 收窄为 never[]——空数组字面量期望值须显式标注（`[] as string[]`）。
+
+## 11. R6 实现补录（2026-12-03）
+
+- **`src/config/runtime-config.ts`（新模块）**：`readConfigJson`（缺失=空；损坏 JSON/非对象抛错 fail-closed）、`readRuntimeSection`（容错读段）、`updateRuntimeSection`（重读全文件→只改目标段→原子写回，600；**运营者键永不丢失**——last-write-wins 但不吞噬对方段落）、`migrateLegacyConfig`（六旧文件一次性幂等导入；旧文件保留不删，`staleLegacyFiles` 供 doctor 标注陈旧副本）、`validateConfigJson`（运营段 schema：已知键类型错误 fail-closed 拒启，未知键前向兼容不报错）、`reloadHotConfig`（热键重读）。
+- **loadConfig 分层**：`layeredInt/layeredBool/layeredIntInRange/layeredList`——真实环境变量 > .env > config.json > 内置默认（env 显式设置永远赢）。接入键：bash.allowlist、approval.{mode,ttlMs,reviewer}、session.{idleTtlMs,turnTimeoutMs,codingTimeoutMs,queueMax}、tmp.{cleanup,days,hour}、limits.{toolCallLimit,toolResultMaxChars}、reflection.{enabled,turns}、models.enabled（读点）。
+- **六状态段改写**（读点直读 config.json，写点统一 `updateRuntimeSection`）：
+  - `approval.always` ← approvals.json（ApprovalGate loadAlways/saveAlways）；
+  - `sandbox.grants` ← sandbox-grants.json（MountAuthority loadPersistent/savePersistent）；
+  - `pairing` ← pairings.json（readPairings/createPendingPairing/completePairing；配对完成即时生效语义不变——每次读取 config.json）；
+  - `models.enabled` ← models.enabled.json（readEnabledModels/enableModel 改收 stateDir）；
+  - `reflection.state` ← skill-proposals.json（chatState/mutateState/adoptedSkillNames/readAdoptedScript）；
+  - `runtime.runState` ← run-state.json（readRecoveryFile/writeRecoveryFile；损坏 config.json 时 loadConfig 已 fail-closed 拒启，双实例守卫先于配置损坏被拦截）。
+- **热加载（D6）**：serve 60s sweeper 调 `reloadHotConfig`——bash.allowlist / tmp.* / limits.* / reflection.* 原地更新 config 对象（env 显式设置不覆盖）+ 有变更即 `router.retireAllIdle()`（新会话按新值装配）；tmp-cleanup 读点改为调用时取值。approval.mode / models.* / 通道凭据 / session.* 不热加载（需重启，与改 models.json 需重启口径一致）。
+- **`minipibot setup config`**：`--show`（全文+热键/重启键说明+优先级）、`--set <k> <v>`（点路径白名单 `SETTABLE_KEYS`，运行段不可经 setup 写）、`--unset <k>`；值解析 true/false/整数/JSON。
+- **doctor**：config.json schema 校验（error→修正提示）+ 迁移陈旧副本提示（warn→可删除）。
+- **测试**：`test/config/runtime-config.test.ts` 10 例（读写容错、运行段保留运营者键、六文件迁移幂等+已配置段优先、schema fail-closed、loadConfig 分层 env>config.json>默认、热加载含 env 保护、setup 往返）；既有测试更新至 config.json 断言（pairing/approval/coding-sandbox/recovery/skill-reflection/assembly/doctor/e2e 配对）。
+- **排错记录**：`layeredBool` 初版在「无 env 无 config」时回落 `undefined ?? String(fallback)` 与 `raw === "true"` 的求值序 bug（默认 true 判成 false）——已被 config.test 钉住。

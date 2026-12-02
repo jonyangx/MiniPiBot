@@ -128,9 +128,10 @@ test("后台构建失败会通知用户，排除故障后可以重新采纳原�
 	const { dir, reflection, notified } = setup();
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	await reflection.reflect("k", memory);
-	const state = path.join(dir, "skill-proposals.json");
+	// BRD-006 R6：状态在 config.json 运行段——用「config.json 是目录」迫使写入失败（模拟构建故障）。
+	const state = path.join(dir, "config.json");
 	const file = path.join(dir, "skills", "weather-report", "SKILL.md");
-	mkdirSync(state);
+	mkdirSync(state, { recursive: true });
 	assert.match(await reflection.adopt("k"), /将在后台构建/);
 	await reflection.waitForBuilds();
 	assert.equal(existsSync(file), false, "失败后不留下可加载的半成品");

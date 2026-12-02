@@ -1,0 +1,314 @@
+import fs from "node:fs";
+import path from "node:path";
+import { writeJsonAtomic } from "./config-files.ts";
+import { log } from "../infra/logger.ts";
+
+/**
+ * BRD-006 R6：`<stateDir>/config.json` —— 单一配置载体（运营配置 + 系统状态段）。
+ *
+ * 结构（缺省段不存在即视为空）：
+ *   approval.always        ← approvals.json（/approve always 永久放行）
+ *   sandbox.grants         ← sandbox-grants.json（/approve always 挂载授权）
+ *   pairing.{admins,pending} ← pairings.json（配对 bootstrap）
+ *   models.enabled         ← models.enabled.json（生效模型列表）
+ *   reflection.state.chats ← skill-proposals.json（skill 反思/采纳状态）
+ *   runtime.runState       ← run-state.json（进程生命周期遥测）
+ *   bash/session/tmp/limits/... 运营级参数（env > .env > config.json > 默认）
+ *
+ * 不合并（pi agent 私有）：models.json（SDK modelsPath 直读）、models-store.json（SDK 缓存）、.pi/。
+ * 不合并（各有 setup 子命令，BRD-007 存档）：channels.json / jobs.json / hooks.json / workspaces.json / sandbox.json。
+ *
+ * 写入纪律：运行段由服务进程写（配对码/永久放行/skill 采纳/模型启用/崩溃遥测）——
+ * 一律经 updateRuntimeConfig（重读全文件 → 改目标段 → 原子写回），运营者键不丢。
+ */
+
+/** 配置载体文件名。 */
+export const CONFIG_JSON = "config.json";
+/** 已迁移的旧文件（保留在盘上作回滚/审计，doctor 标注为陈旧副本）。 */
+export const LEGACY_FILES = [
+	"approvals.json",
+	"sandbox-grants.json",
+	"pairings.json",
+	"models.enabled.json",
+	"skill-proposals.json",
+	"run-state.json",
+] as const;
+
+export function configJsonPath(stateDir: string): string {
+	return path.join(stateDir, CONFIG_JSON);
+}
+
+/** 读取整个 config.json：缺失返回 {}；JSON 损坏/非对象 → 抛错（fail-closed，不静默丢配置）。 */
+export function readConfigJson(stateDir: string): Record<string, unknown> {
+	const file = configJsonPath(stateDir);
+	let raw: string;
+	try { raw = fs.readFileSync(file, "utf8"); }
+	catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw err;
+	}
+	if (!raw.trim()) return {};
+	let doc: unknown;
+	try { doc = JSON.parse(raw); }
+	catch (err) { throw new Error(`${CONFIG_JSON} 不是有效 JSON：${(err as Error).message}（${file}）`); }
+	if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error(`${CONFIG_JSON} 必须是对象（${file}）`);
+	return doc as Record<string, unknown>;
+}
+
+/** 原子写整个 config.json（600；运营段与运行段同文件）。 */
+export function writeConfigJson(stateDir: string, doc: Record<string, unknown>): void {
+	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+	writeJsonAtomic(configJsonPath(stateDir), doc);
+	try { fs.chmodSync(configJsonPath(stateDir), 0o600); } catch { /* 权限收紧失败不致命 */ }
+}
+
+/**
+ * 运行段读取（只读、容错）：段名 → 值；缺失/类型不符返回 fallback。
+ * 供配对/放行/skill 提案/模型启用/崩溃遥测的读点使用。
+ */
+export function readRuntimeSection<T>(stateDir: string, section: string, fallback: T): T {
+	try {
+		const doc = readConfigJson(stateDir);
+		const value = doc[section];
+		return value === undefined ? fallback : (value as T);
+	} catch (err) {
+		log.warn("[config] 读取运行段失败，按空处理:", `${section}: ${(err as Error).message}`);
+		return fallback;
+	}
+}
+
+/**
+ * 运行段写入：重读全文件 → 只改目标段 → 原子写回。
+ * 运营者同时编辑 config.json 时 last-write-wins，但互不吞噬对方段落（保留未知键）。
+ * 写失败抛错（调用方决定是否致命：审批放行/skill 采纳属功能路径，应让用户看到失败）。
+ */
+export function updateRuntimeSection(stateDir: string, section: string, mutator: (current: unknown) => unknown): void {
+	const doc = readConfigJson(stateDir);
+	doc[section] = mutator(doc[section]);
+	writeConfigJson(stateDir, doc);
+}
+
+/* ---------------- 一次性迁移（六个旧文件 → config.json） ---------------- */
+
+function readLegacyJson(stateDir: string, name: string): unknown {
+	try { return JSON.parse(fs.readFileSync(path.join(stateDir, name), "utf8")); }
+	catch { return undefined; }
+}
+
+/**
+ * 旧文件 → config.json 一次性导入（幂等）：仅当 config.json 对应段缺失且旧文件存在时导入；
+ * 旧文件**保留不删**（回滚安全），doctor 标注「已迁移」。
+ * 返回导入的段名列表（供启动日志/doctor）。
+ */
+export function migrateLegacyConfig(stateDir: string): string[] {
+	const migrated: string[] = [];
+	let doc: Record<string, unknown>;
+	try { doc = readConfigJson(stateDir); }
+	catch (err) { throw new Error(`迁移中止：${(err as Error).message}`); }
+	const importIf = (section: string, name: string, extract: (raw: unknown) => unknown): void => {
+		if (doc[section] !== undefined) return; // 已迁移或已手工配置
+		const raw = readLegacyJson(stateDir, name);
+		if (raw === undefined) return;
+		const value = extract(raw);
+		if (value === undefined) return;
+		doc[section] = value;
+		migrated.push(section);
+	};
+	importIf("approval", "approvals.json", (raw) => {
+		const commands = (raw as { commands?: unknown })?.commands;
+		return Array.isArray(commands) ? { always: commands.filter((c): c is string => typeof c === "string") } : undefined;
+	});
+	importIf("sandbox", "sandbox-grants.json", (raw) => {
+		const grants = (raw as { grants?: unknown })?.grants;
+		return Array.isArray(grants) ? { grants } : undefined;
+	});
+	importIf("pairing", "pairings.json", (raw) => {
+		const doc2 = raw as { admins?: unknown; pending?: unknown };
+		return { admins: Array.isArray(doc2?.admins) ? doc2.admins : [], pending: Array.isArray(doc2?.pending) ? doc2.pending : [] };
+	});
+	importIf("models", "models.enabled.json", (raw) => {
+		const models = (raw as { models?: unknown })?.models;
+		return Array.isArray(models) ? { enabled: models.filter((m): m is string => typeof m === "string") } : undefined;
+	});
+	importIf("reflection", "skill-proposals.json", (raw) => {
+		const chats = (raw as { chats?: unknown })?.chats;
+		return chats && typeof chats === "object" ? { state: chats } : undefined;
+	});
+	importIf("runtime", "run-state.json", (raw) => {
+		const runs = (raw as { runs?: unknown })?.runs;
+		return Array.isArray(runs) ? { runState: { runs } } : undefined;
+	});
+	if (migrated.length) {
+		// 合并进已有段（不覆盖运营者已配置的同段其他键）。
+		const merged: Record<string, unknown> = { ...doc };
+		writeConfigJson(stateDir, merged);
+		log.info("[config] 旧文件已迁入 config.json", { sections: migrated.join(",") });
+	}
+	return migrated;
+}
+
+/** doctor：哪些旧文件仍存在（迁移后为陈旧副本，可安全删除）。 */
+export function staleLegacyFiles(stateDir: string): string[] {
+	// config.json 存在即视为已迁移（内容可为空对象——运营者可能是先建空文件）。
+	if (!fs.existsSync(configJsonPath(stateDir))) return [];
+	return LEGACY_FILES.filter((name) => fs.existsSync(path.join(stateDir, name)));
+}
+
+/* ---------------- schema 校验（fail-closed，不静默忽略） ---------------- */
+
+const POSITIVE_INT = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+const BOOL = (v: unknown): boolean => typeof v === "boolean";
+const STR_ARRAY = (v: unknown): boolean => Array.isArray(v) && v.every((s) => typeof s === "string");
+const INT_IN = (min: number, max: number) => (v: unknown): boolean =>
+	typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
+
+interface SectionSpec { [key: string]: (v: unknown) => boolean }
+
+/**
+ * 运营段 schema（config.json 中可被运营者手写的段/键）。
+ * 未知键**不报错**（前向兼容；doctor 提示），已知键类型错误一律抛错（fail-closed）。
+ */
+const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
+	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY },
+	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
+	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT },
+	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23) },
+	limits: { toolCallLimit: POSITIVE_INT, toolResultMaxChars: POSITIVE_INT },
+	reflection: { enabled: BOOL, turns: POSITIVE_INT },
+	models: { enabled: STR_ARRAY },
+	pairing: { admins: STR_ARRAY, pending: Array.isArray },
+	sandbox: { grants: Array.isArray },
+	runtime: {},
+};
+
+/**
+ * 校验 config.json 的运营段：已知段必须是对象、已知键类型必须匹配。
+ * 返回错误列表（空 = 通过）；loadConfig 在启动时遇错即抛（fail-closed）。
+ */
+export function validateConfigJson(stateDir: string): string[] {
+	let doc: Record<string, unknown>;
+	try { doc = readConfigJson(stateDir); }
+	catch (err) { return [(err as Error).message]; }
+	const errors: string[] = [];
+	for (const [section, spec] of Object.entries(OPERATOR_SCHEMA)) {
+		const value = doc[section];
+		if (value === undefined) continue;
+		if (!value || typeof value !== "object" || Array.isArray(value)) {
+			errors.push(`${section} 必须是对象`);
+			continue;
+		}
+		for (const [key, check] of Object.entries(spec)) {
+			const entry = (value as Record<string, unknown>)[key];
+			if (entry === undefined) continue;
+			if (!check(entry)) errors.push(`${section}.${key} 类型非法：${JSON.stringify(entry)}`);
+		}
+	}
+	return errors;
+}
+
+/** 读取运营段某键（config.json 视角，供分层合并）。 */
+export function operatorValue(doc: Record<string, unknown>, section: string, key: string): unknown {
+	const sec = doc[section];
+	if (!sec || typeof sec !== "object" || Array.isArray(sec)) return undefined;
+	return (sec as Record<string, unknown>)[key];
+}
+
+/* ---------------- 热加载（D6：bash.allowlist / tmp.* / limits.* / reflection.*） ---------------- */
+
+/** 热加载键的 env 名映射（env 优先：显式环境变量永远赢，热加载不覆盖）。 */
+const HOT_ENV: Record<string, string> = {
+	"bash.allowlist": "MINIPIBOT_BASH_ALLOWLIST",
+	"tmp.cleanup": "MINIPIBOT_TMP_CLEANUP",
+	"tmp.days": "MINIPIBOT_TMP_CLEANUP_DAYS",
+	"tmp.hour": "MINIPIBOT_TMP_CLEANUP_HOUR",
+	"limits.toolCallLimit": "MINIPIBOT_TOOL_CALL_LIMIT",
+	"limits.toolResultMaxChars": "MINIPIBOT_TOOL_RESULT_MAX_CHARS",
+	"reflection.enabled": "MINIPIBOT_SKILL_REFLECTION",
+	"reflection.turns": "MINIPIBOT_SKILL_REFLECTION_TURNS",
+};
+
+/**
+ * BRD-006 R6/D6：热加载键重点（60s sweeper 调用）。
+ * 读 config.json → 对可热加载键原地更新已活的 config 对象（env 显式设置时不覆盖）。
+ * 返回「有变更」的键名列表（空 = 无变更）。approval.mode / models.* / 通道凭据 / session.* 不在此列（需重启）。
+ */
+export function reloadHotConfig(stateDir: string, config: {
+	bashAllowlist: string[];
+	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number };
+	toolCallLimit: number;
+	toolResultMaxChars: number;
+	skillReflection: boolean;
+	skillReflectionTurns: number;
+}): string[] {
+	let doc: Record<string, unknown>;
+	try { doc = readConfigJson(stateDir); } catch (err) {
+		log.warn("[config] 热加载跳过（config.json 不可读）:", (err as Error).message);
+		return [];
+	}
+	const changed: string[] = [];
+	const envSet = (key: string): boolean => {
+		const name = HOT_ENV[key];
+		if (!name) return false;
+		const v = process.env[name];
+		return v !== undefined && v !== "";
+	};
+	const num = (section: string, field: string): number | undefined => {
+		const v = operatorValue(doc, section, field);
+		return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+	};
+	const bool = (section: string, field: string): boolean | undefined => {
+		const v = operatorValue(doc, section, field);
+		return typeof v === "boolean" ? v : undefined;
+	};
+	// bash.allowlist
+	if (!envSet("bash.allowlist")) {
+		const list = operatorValue(doc, "bash", "allowlist");
+		if (Array.isArray(list) && list.every((s) => typeof s === "string")) {
+			const next = list as string[];
+			if (JSON.stringify(next) !== JSON.stringify(config.bashAllowlist)) {
+				config.bashAllowlist = next;
+				changed.push("bash.allowlist");
+			}
+		}
+	}
+	// tmp.*
+	const cleanup = bool("tmp", "cleanup");
+	const days = num("tmp", "days");
+	const hour = num("tmp", "hour");
+	if (!envSet("tmp.cleanup") && cleanup !== undefined && cleanup !== config.tmpCleanup.enabled) {
+		config.tmpCleanup = { ...config.tmpCleanup, enabled: cleanup };
+		changed.push("tmp.cleanup");
+	}
+	if (!envSet("tmp.days") && days !== undefined && days > 0 && days !== config.tmpCleanup.olderThanDays) {
+		config.tmpCleanup = { ...config.tmpCleanup, olderThanDays: days };
+		changed.push("tmp.days");
+	}
+	if (!envSet("tmp.hour") && hour !== undefined && hour >= 0 && hour <= 23 && hour !== config.tmpCleanup.hour) {
+		config.tmpCleanup = { ...config.tmpCleanup, hour };
+		changed.push("tmp.hour");
+	}
+	// limits.*
+	const limit = num("limits", "toolCallLimit");
+	if (!envSet("limits.toolCallLimit") && limit !== undefined && limit > 0 && limit !== config.toolCallLimit) {
+		config.toolCallLimit = limit;
+		changed.push("limits.toolCallLimit");
+	}
+	const maxChars = num("limits", "toolResultMaxChars");
+	if (!envSet("limits.toolResultMaxChars") && maxChars !== undefined && maxChars > 0 && maxChars !== config.toolResultMaxChars) {
+		config.toolResultMaxChars = maxChars;
+		changed.push("limits.toolResultMaxChars");
+	}
+	// reflection.*
+	const reflection = bool("reflection", "enabled");
+	if (!envSet("reflection.enabled") && reflection !== undefined && reflection !== config.skillReflection) {
+		config.skillReflection = reflection;
+		changed.push("reflection.enabled");
+	}
+	const turns = num("reflection", "turns");
+	if (!envSet("reflection.turns") && turns !== undefined && turns > 0 && turns !== config.skillReflectionTurns) {
+		config.skillReflectionTurns = turns;
+		changed.push("reflection.turns");
+	}
+	if (changed.length) log.info("[config] 热加载生效", { keys: changed.join(",") });
+	return changed;
+}
