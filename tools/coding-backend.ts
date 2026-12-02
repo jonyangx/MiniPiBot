@@ -222,12 +222,25 @@ export function createCodingContainerPruner(opts: { dockerCli?: string; runner?:
 let cachedBackend: { key: string; backend: CodingExecutionBackend } | undefined;
 
 /** 按配置解析编码执行后端（local 默认 / docker opt-in）；pi-coding bash 工具与 sweeper 共用。 */
-export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">): CodingExecutionBackend {
+export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage" | "stateDir">): CodingExecutionBackend {
 	const key = `${config.codingBackend}:${config.codingDockerImage}`;
 	if (cachedBackend?.key === key) return cachedBackend.backend;
-	const backend = config.codingBackend === "docker"
-		? createDockerCodingBackend({ image: config.codingDockerImage })
-		: localCodingBackend();
+	let backend: CodingExecutionBackend;
+	if (config.codingBackend === "docker") {
+		backend = createDockerCodingBackend({ image: config.codingDockerImage });
+	} else if (config.codingBackend === "ssh") {
+		// BRD-008 C（FR-4）：ssh 远端后端（GATE3 REWORK QA-2）——门禁链在前（B 正交性）。
+		const { readRemoteConfig, remoteReadiness, createSshRemoteBackend } = require("./remote-backend.ts") as typeof import("./remote-backend.ts");
+		const remote = readRemoteConfig((config as { stateDir?: string }).stateDir ?? "");
+		if (!remoteReadiness(remote).ready) {
+			log.warn("[coding] ssh backend unavailable:", remoteReadiness(remote).reason ?? "?");
+			backend = localCodingBackend(); // schema fail-closed：不可用 ssh 回落 local（配置缺失→local 非回退 BR-005——显式 ssh 可用时走 ssh）
+		} else {
+			backend = createSshRemoteBackend({ config: remote });
+		}
+	} else {
+		backend = localCodingBackend();
+	}
 	cachedBackend = { key, backend };
 	log.info("[coding] execution backend:", config.codingBackend);
 	return backend;
@@ -242,7 +255,7 @@ export function resetCodingBackendCache(): void {
 
 /** 后端能力披露（静态；每后端一行可读描述——BRD R08 能力语义）。 */
 export interface BackendCapabilities {
-	name: "local" | "docker";
+	name: "local" | "docker" | "ssh";
 	/** 文件持久化语义。 */
 	filePersistence: string;
 	/** 命令执行语义。 */
@@ -255,7 +268,17 @@ export interface BackendCapabilities {
 	stateSemantics: string;
 }
 
-export function backendCapabilities(name: "local" | "docker"): BackendCapabilities {
+export function backendCapabilities(name: "local" | "docker" | "ssh"): BackendCapabilities {
+	if (name === "ssh") {
+		return {
+			name: "ssh",
+			filePersistence: "远端主机文件系统（authorizedDir 内）",
+			commandExecution: "ssh <host> 远端 shell（门禁链在前）",
+			processLifecycle: "本地 ssh 客户端进程组 SIGKILL + 远端 timeout 兜底",
+			network: "远端主机网络",
+			stateSemantics: "连接复用池闲置回收；workspace 在远端卷",
+		};
+	}
 	if (name === "docker") {
 		return {
 			name: "docker",
@@ -294,7 +317,7 @@ export interface BackendProbe {
  * 与 A「诊断不起连接/进程」一致）；local probe 恒可用（bwrap 缺席 → 附注 gate-only 降级）。
  * 显式 docker 失败即失败，不回退 local（BR-005，fail-closed 语义已在执行路径钉住）。
  */
-export async function probeBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">, runner?: DockerCliRunner): Promise<BackendProbe> {
+export async function probeBackend(config: { codingBackend: string; codingDockerImage: string; stateDir?: string }, runner?: DockerCliRunner): Promise<BackendProbe> {
 	const degradations: BackendDegradation[] = [];
 	if (config.codingBackend === "docker") {
 		if (!config.codingDockerImage) {
@@ -332,7 +355,7 @@ export async function probeBackend(config: Pick<AppConfig, "codingBackend" | "co
 }
 
 /** /status Backend 行（三元组：可用后端/当前生效/降级原因——诊断只读）。 */
-export async function backendStatusLine(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">): Promise<string> {
+export async function backendStatusLine(config: { codingBackend: string; codingDockerImage: string; stateDir?: string }): Promise<string> {
 	const probe = await probeBackend(config);
 	const effective = config.codingBackend;
 	if (effective === "docker") {

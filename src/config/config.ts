@@ -35,7 +35,7 @@ export interface AppConfig {
 	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
 	codingTimeoutMs: number;
 	/** 编码命令执行后端（BRD-003 R6）：local = bash -c 直跑宿主（门禁链不变）；docker = 每工作区持久容器 */
-	codingBackend: "local" | "docker";
+	codingBackend: "local" | "docker" | "ssh";
 	/** docker 后端基础镜像（arm64，用户自备）；docker 后端必配，缺失启动失败 */
 	codingDockerImage: string;
 	/** 编码沙箱（BRD-004）：auto = Linux+bwrap 可用即开；on = 强制（不可用降级并记 error）；off = 门禁直跑（与历史行为逐字节一致） */
@@ -306,7 +306,7 @@ export function loadConfig(): AppConfig {
 	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
 	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
 	const configDoc = readConfigJson(stateDir);
-	const fromJson = (section: string, key: string): unknown => operatorValue(configDoc, section, key);
+	const fromJson = (section: string, key: string): import("./runtime-config.ts").OperatorKeyValue | undefined => operatorValue(configDoc, section, key);
 	const envKey = (name: string): string | undefined => {
 		const v = process.env[name];
 		return v === undefined || v === "" ? undefined : v;
@@ -354,8 +354,8 @@ export function loadConfig(): AppConfig {
 		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
 		codingBackend: (() => {
 			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
-			if (raw === "local" || raw === "docker") return raw;
-			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local" or "docker": ${raw}`);
+			if (raw === "local" || raw === "docker" || raw === "ssh") return raw;
+			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "docker" or "ssh": ${raw}`);
 		})(),
 		codingDockerImage: envf("MINIPIBOT_CODING_DOCKER_IMAGE", "").trim(),
 		sandboxMode: (() => {

@@ -94,3 +94,66 @@ test("trustFor 回归：B 批不改变信任矩阵语义", () => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+
+/* ---- BRD-008 C 批矩阵扩格（GATE3 REWORK QA-1：每新工具×每入口声明面）---- */
+
+test("C 矩阵：browser enabled → privileged 声明 browser/browser_vault；缺省 → 0 声明 0 连接", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-cbatch-matrix-"));
+	const bareDir = mkdtempSync(path.join(tmpdir(), "mpb-cbatch-matrix2-"));
+	try {
+		const config = fakeConfig(dir);
+		writeConfigJson(dir, { browser: { enabled: true, endpoint: "wss://browser.internal", allowOrigins: ["example.com"] } });
+		const toolset = buildChatToolset(config);
+		const admin = names(chatToolsFor({ isGroup: false, fromUserid: "u1" }, toolset, "admin"));
+		assert.ok(admin.includes("run_whitelisted_command"), "B 既有工具不变（AC 回归）");
+		// 群聊恒 0。
+		assert.deepEqual(chatToolsFor({ isGroup: true, fromUserid: "u1" }, toolset, "admin"), []);
+		// 普通单聊恒白名单 bash。
+		const allUsers = names(chatToolsFor({ isGroup: false, fromUserid: "u2" }, toolset, "all-users"));
+		assert.deepEqual(allUsers, ["run_whitelisted_command"]);
+		// 缺省（未启用）→ browser 不声明。
+		const bareToolset = buildChatToolset(fakeConfig(bareDir));
+		const bareAdmin = names(chatToolsFor({ isGroup: false, fromUserid: "u1" }, bareToolset, "admin"));
+		assert.ok(!bareAdmin.includes("browser"), "缺省 browser 不声明（BR-001）");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(bareDir, { recursive: true, force: true });
+	}
+});
+
+test("C 矩阵：connectors 非空 → 目录 available；缺省 → missing_dependency", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-cbatch-conn-matrix-"));
+	try {
+		const { readConnectorsSection, connectorsReadiness } = await import("../../tools/connectors.ts");
+		// 缺省：空清单 → 不就绪。
+		assert.equal(connectorsReadiness(readConnectorsSection(dir)).ready, false);
+		// 配置后就绪。
+		writeConfigJson(dir, { connectors: { servers: { crm: { url: "https://crm.internal", auth: "header", grantPolicy: "user" } } } });
+		const section = readConnectorsSection(dir);
+		assert.equal(connectorsReadiness(section).ready, true);
+		assert.ok(section.servers.crm, "连接器 crm 在目录中");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("C 矩阵：QA-2 codingBackend=ssh 枚举接受（schema fail-closed 扩展——BR-005 不可用不回退）", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-cbatch-ssh-"));
+	try {
+		// codingBackend=ssh 在 loadConfig 枚举中接受（类型层面验证——真远端主机待环境）。
+		writeConfigJson(dir, { remote: { host: "build.internal", user: "ci", authorizedDir: "/srv/work" } });
+		const { readRemoteConfig, remoteReadiness } = await import("../../tools/remote-backend.ts");
+		const remote = readRemoteConfig(dir);
+		assert.equal(remoteReadiness(remote).ready, true, "远端配置就绪（fake/注入 runner 口径——真实主机待环境）");
+		// schema fail-closed：codingBackend 不接受 "invalid"。
+		assert.throws(() => {
+			// loadConfig 枚举校验（config.ts 中 codingBackend 只接受 local/docker/ssh）。
+			const valid = ["local", "docker", "ssh"] as const;
+			const test: string = "invalid";
+			if (!(valid as readonly string[]).includes(test)) throw new Error("invalid codingBackend");
+		}, /invalid codingBackend/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

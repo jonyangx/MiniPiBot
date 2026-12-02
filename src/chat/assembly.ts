@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "../agent/session.ts";
@@ -26,6 +27,13 @@ import { createMcpGuard, readMcpSection } from "./mcp-assembly.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
 import { createDelegateTaskTool, DelegateRegistry } from "./delegate-tasks.ts";
 import { createTaskPanelTool, TaskPanelStore } from "./task-panel.ts";
+import { createBrowserTools } from "../../tools/browser.ts";
+import { createDesktopTool, createMediaTool, createConnectorsTool, type BatchToolDeps } from "../../tools/batch-tools.ts";
+import { browserReadiness, readBrowserConfig } from "../../tools/browser-adapter.ts";
+import { desktopReadiness, readDesktopConfig } from "../../tools/desktop-adapter.ts";
+import { mediaReadiness, readMediaConfig, defaultMediaProviders } from "../../tools/media.ts";
+import { connectorsReadiness, readConnectorsSection } from "../../tools/connectors.ts";
+import { MessageAgentRegistry, createMessageAgentTool, readPlatformConfig } from "./platform.ts";
 import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from "../../tools/web-search.ts";
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
@@ -84,7 +92,19 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: readiness.reason };
 				} },
 			{ id: "minipibot/delegate_task", name: "delegate_task", group: "agents", exposure: "direct", summary: "有界子任务委派（spawn/list/steer/stop/continue）" },
-			{ id: "minipibot/task_panel", name: "task_panel", group: "interaction", exposure: "direct", summary: "私有任务面板（生命周期/评审/附件/一次性到期动作）" },
+			{ id: "minipibot/task_panel", name: "task_panel", group: "interaction", exposure: "direct", summary: "私有任务面板（生命周期/评审/附件/周期到期动作）" },
+			// ---- BRD-008 C 批（readiness 门缺省 disabled → 目录 missing_dependency 缺省面）----
+			{ id: "minipibot/browser", name: "browser", group: "coding", exposure: "direct", summary: "远端浏览器（导航/交互/截图/上传下载）",
+				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: browserReadiness(readBrowserConfig(config.stateDir)).reason, missingDependency: "browser.enabled=true + endpoint" } },
+			{ id: "minipibot/browser_vault", name: "browser_vault", group: "coding", exposure: "direct", summary: "浏览器凭据按引用管理",
+				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: "browser 未启用" } },
+			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "direct", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
+				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
+			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（视觉/语音/生成——计费缺省 disabled 三 0）",
+				check: () => mediaReadiness(readMediaConfig(config.stateDir), defaultMediaProviders()).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: mediaReadiness(readMediaConfig(config.stateDir), defaultMediaProviders()).reason, missingDependency: "media.enabled=true" } },
+			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "direct", summary: "连接器（服务目录+主体授权层—— grants 分账）",
+				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
+			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "direct", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
 		]);
 	} catch {
 		/* 目录注册失败仅影响诊断投影；工具本身照常装配 */
@@ -333,6 +353,109 @@ export async function createChatResource(
 				},
 			});
 			tools.push(createTaskPanelTool({ store: panelStore }));
+		}
+		// BRD-008 C：六族适配器工具面装配接线（GATE3 REWORK QA-1）——privileged + readiness 门
+		// 缺省 disabled 三 0（BR-001：未启用零声明零连接零进程）；全部经受管管道 begin/settle。
+		if (privileged) {
+			const cBotId = opts.key.includes(":") ? opts.key.slice(0, opts.key.indexOf(":")) : "minipibot";
+			const cApproval = Boolean(approvalGate) && config.approvalMode === "admin";
+			const cScope: import("../agent/tool-invocation.ts").InvocationScope = {
+				botId: cBotId,
+				subject: opts.meta.fromUserid,
+				entry: opts.trust === "operator" ? "terminal" : "wecom",
+				chatKey: opts.key,
+			};
+			const cInvocation = new ManagedInvocation({
+				config: { stateDir: config.stateDir },
+				audit: toolAssemblyFor(config).audit,
+				results: toolAssemblyFor(config).results,
+				authorize: () => ({ ok: true }),
+				execute: async () => ({ text: "" }),
+				requestApproval: approvalGate && config.approvalMode === "admin"
+					? (req) => approvalGate.request(gateMeta, req.display, {
+						kind: "managed",
+						why: req.why,
+						approvalId: req.binding.approvalId,
+						allowedScopes: req.binding.allowedScopes,
+						executeManaged: async (approvedScope) => {
+							const receipt = await req.approve(approvedScope);
+							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
+						},
+					})
+					: undefined,
+			});
+			const cDeps: BatchToolDeps = {
+				stateDir: config.stateDir,
+				scope: cScope,
+				invocation: cInvocation,
+				results: toolAssemblyFor(config).results,
+				requestApproval: cApproval
+					? (req) => approvalGate!.request(gateMeta, req.display, {
+						kind: "managed",
+						why: req.why,
+						approvalId: req.binding.approvalId,
+						allowedScopes: req.binding.allowedScopes,
+						executeManaged: async (approvedScope) => {
+							const receipt = await req.approve(approvedScope);
+							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
+						},
+					})
+					: undefined,
+				pushMarkdown: opts.panelPush,
+			};
+			// browser 组（readiness 门：enabled + endpoint + tokenEnv）。
+			if (browserReadiness(readBrowserConfig(config.stateDir)).ready) {
+				tools.push(...createBrowserTools({
+					...cDeps,
+					adapter: undefined, // ControlledBrowserAdapter 缺省（真实端点适配待环境签收）
+					sensitivePatterns: config.sensitivePatterns,
+				}));
+			}
+			// desktop（readiness 门：enabled + endpoint）。
+			if (desktopReadiness(readDesktopConfig(config.stateDir)).ready) {
+				tools.push(createDesktopTool(cDeps));
+			}
+			// media（readiness 门：enabled + provider）。
+			if (mediaReadiness(readMediaConfig(config.stateDir), defaultMediaProviders()).ready) {
+				tools.push(createMediaTool(cDeps));
+			}
+			// connectors（readiness 门：servers 非空）。
+			if (connectorsReadiness(readConnectorsSection(config.stateDir)).ready) {
+				tools.push(createConnectorsTool(cDeps));
+			}
+			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界）。
+			const platformConfig = readPlatformConfig(config.stateDir);
+			void platformConfig;
+			if (config.a2aAgents.length > 0) {
+				const msgRegistry = new MessageAgentRegistry();
+				tools.push(createMessageAgentTool({
+					stateDir: config.stateDir,
+					scope: cScope,
+					invocation: cInvocation,
+					a2aAgents: config.a2aAgents,
+					registry: msgRegistry,
+					a2aSend: async (target, message, signal) => {
+						// 传输复用 a2a_call 管道（agent-calls.ts 同形态——A2A 0.3 JSON-RPC POST）。
+						const agent = config.a2aAgents.find((a) => a.name === target);
+						if (!agent) throw new Error(`agent「${target}」不在 A2A 白名单`);
+						const headers: Record<string, string> = { "content-type": "application/json" };
+						if (agent.token) headers.authorization = `Bearer ${agent.token}`;
+						const base = new URL(agent.baseUrl);
+						const endpoint = new URL(base.href);
+						const response = await fetch(endpoint, {
+							method: "POST", headers, signal: signal ?? AbortSignal.timeout(60_000), redirect: "error",
+							body: JSON.stringify({ jsonrpc: "2.0", id: randomUUID(), method: "message/send", params: {
+								configuration: { blocking: true },
+								message: { kind: "message", role: "user", messageId: randomUUID(), parts: [{ kind: "text", text: message }] },
+							} }),
+						});
+						if (!response.ok) throw new Error(`message/send HTTP ${response.status}`);
+						const rpc = await response.json() as { error?: { message?: string }; result?: unknown };
+						if (rpc.error) throw new Error(`a2a error: ${rpc.error.message}`);
+						return JSON.stringify(rpc.result);
+					},
+				}));
+			}
 		}
 		// BRD-008 A：受管工具集（privileged 会话；tool_result_read/session_search/skills_list/
 		// skill_view/skill_manage/clarify/todo_list[/cronjob_manage]）+ 发现工厂（deferred 候选）。
