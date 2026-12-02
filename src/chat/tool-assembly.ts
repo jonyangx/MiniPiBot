@@ -66,8 +66,11 @@ export function toolAssemblyFor(config: AppConfig): {
 }
 
 /** 目录条目注册（受管工具元数据；buildChatToolset 一次）。 */
-export function registerCatalogEntries(catalog: ToolCatalog, entries: Array<{ id: string; name: string; group: Parameters<ToolCatalog["register"]>[0]["group"]; exposure: "direct" | "deferred"; summary?: string }>): void {
+export function registerCatalogEntries(catalog: ToolCatalog, entries: Array<{ id: string; name: string; group: Parameters<ToolCatalog["register"]>[0]["group"]; exposure: "direct" | "deferred"; summary?: string; /** 实时资格（web 工具的就绪性：未配置提供方 → missing_dependency）。 */ check?: () => { status: "available" | "missing_dependency" | "init_failed"; reason?: string; missingDependency?: string } }>): void {
 	for (const entry of entries) {
+		const check = entry.check
+			? (): { status: "available" | "missing_dependency" | "init_failed"; reason?: string; missingDependency?: string } => entry.check!()
+			: (): { status: "available" } => ({ status: "available" });
 		catalog.register({
 			id: entry.id,
 			name: entry.name,
@@ -75,7 +78,7 @@ export function registerCatalogEntries(catalog: ToolCatalog, entries: Array<{ id
 			source: "host",
 			exposure: entry.exposure,
 			summary: entry.summary,
-			check: () => ({ status: "available" }),
+			check: check as Parameters<ToolCatalog["register"]>[0]["check"],
 		});
 	}
 }

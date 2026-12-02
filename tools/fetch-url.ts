@@ -183,16 +183,6 @@ async function readCapped(response: PageResponse, signal: AbortSignal): Promise<
 	}
 }
 
-function formatPage(url: URL, raw: string, contentType: string, limit: number): string {
-	const html = contentType === "text/html" || contentType === "application/xhtml+xml";
-	const title = html ? decodeEntities(/<title\b[^<>]*>([^<]*)<\/title\s*>/i.exec(raw)?.[1] ?? "").replace(/\s+/g, " ").trim().slice(0, 300) : "";
-	const text = html ? extractReadableText(raw) : raw.trim();
-	if (!text && html) throw new Error("未提取到页面正文。页面可能依赖脚本渲染或需要登录。");
-	if (!text) throw new Error("页面响应没有可读文本。");
-	const note = text.length > limit ? `\n\n[已截断：显示前 ${limit} / 共 ${text.length} 字符]` : "";
-	return `URL: ${url.href}\n${title ? `标题: ${title}\n` : ""}\n${text.slice(0, limit)}${note}`;
-}
-
 export interface FetchUrlOptions {
 	fetchImpl?: typeof fetch;
 	resolveHost?: HostResolver;
@@ -223,14 +213,63 @@ async function withPublicResponse<T>(raw: string, opts: FetchUrlOptions, signal:
 	}
 }
 
-function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: AbortSignal): Promise<string> {
-	return withPublicResponse(raw, opts, signal, async (response, url) => {
+async function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: AbortSignal): Promise<string> {
+	const page = await retrievePage(raw, opts, signal);
+	return formatPage(page, limit);
+}
+
+/** 页面内容（URL/标题/正文；fetch_url 与 web_extract 共用同一检索内核）。 */
+interface RetrievedPage { url: URL; title: string; text: string }
+
+async function retrievePage(raw: string, opts: FetchUrlOptions, signal: AbortSignal): Promise<RetrievedPage> {
+	return await withPublicResponse(raw, opts, signal, async (response, url) => {
 		const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
 		if (!type.startsWith("text/") && !["application/json", "application/xhtml+xml", "application/rss+xml", "application/atom+xml", "application/xml"].includes(type) && !type.endsWith("+json")) {
 			throw new Error("链接返回的内容类型暂不支持。请提供网页、文本、新闻订阅源或 JSON 链接。");
 		}
-		return formatPage(url, await readCapped(response, signal), type, limit);
+		const rawPage = await readCapped(response, signal);
+		const html = type === "text/html" || type === "application/xhtml+xml";
+		const title = html ? decodeEntities(/<title\b[^<>]*>([^<]*)<\/title\s*>/i.exec(rawPage)?.[1] ?? "").replace(/\s+/g, " ").trim().slice(0, 300) : "";
+		const text = html ? extractReadableText(rawPage) : rawPage.trim();
+		if (!text && html) throw new Error("未提取到页面正文。页面可能依赖脚本渲染或需要登录。");
+		if (!text) throw new Error("页面响应没有可读文本。");
+		return { url, title, text };
 	});
+}
+
+function formatPage(page: RetrievedPage, limit: number): string {
+	const note = page.text.length > limit ? `\n\n[已截断：显示前 ${limit} / 共 ${page.text.length} 字符]` : "";
+	return `URL: ${page.url.href}\n${page.title ? `标题: ${page.title}\n` : ""}\n${page.text.slice(0, limit)}${note}`;
+}
+
+/** web_extract 的结构化提取（与 fetch_url 同一公网边界：SSRF/重定向/字节/字符上限）。 */
+export interface PublicPageExtraction {
+	url: string;
+	title?: string;
+	text: string;
+	chars: number;
+	truncated: boolean;
+}
+
+export async function fetchPublicText(raw: string, opts: FetchUrlOptions = {}, signal?: AbortSignal, maxChars?: number): Promise<PublicPageExtraction> {
+	const timeout = AbortSignal.timeout(opts.timeoutMs ?? 30_000);
+	const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	try {
+		if (typeof raw !== "string" || !raw.trim() || raw.length > 4096) throw new Error("请提供最多 4096 字符的网页链接。");
+		const max = typeof maxChars === "number" && Number.isFinite(maxChars) ? maxChars : opts.maxChars ?? MAX_CHARS;
+		const page = await retrievePage(raw, opts, abort);
+		return {
+			url: page.url.href,
+			...(page.title ? { title: page.title } : {}),
+			text: page.text.slice(0, Math.max(1, Math.min(MAX_CHARS, Math.floor(max)))),
+			chars: Math.min(page.text.length, Math.max(1, Math.min(MAX_CHARS, Math.floor(max)))),
+			truncated: page.text.length > Math.max(1, Math.min(MAX_CHARS, Math.floor(max))),
+		};
+	} catch (error) {
+		if (signal?.aborted) throw new Error("请求已取消。");
+		if (timeout.aborted) throw new Error("抓取超时。");
+		throw error;
+	}
 }
 
 function attachmentBody(response: PageResponse, maxBytes: number) {

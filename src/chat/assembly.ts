@@ -20,11 +20,11 @@ import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../too
 import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { buildManagedTools, registerCatalogEntries, toolAssemblyFor } from "./tool-assembly.ts";
+import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from "../../tools/web-search.ts";
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
 import { runExternalCoding } from "../../tools/external-coding.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
-import { loadSdk } from "../infra/sdk.ts";
 
 /**
  * 共享装配（src/index.ts 服务形态与 src/cli.ts 终端形态的唯一来源）。
@@ -38,6 +38,10 @@ import { loadSdk } from "../infra/sdk.ts";
 export interface ChatToolset {
 	bashTool: ToolDefinition;
 	adminExtraTools: ToolDefinition[];
+	/** BRD-008 B（R04）：web_search/web_extract（仅 privileged 注入；webReady 实时门控声明）。 */
+	webTools: ToolDefinition[];
+	/** 实时就绪性（配置逐调用现读；未配置提供方 → 工具不声明 + 目录 missing_dependency）。 */
+	webReady: () => boolean;
 	readPublicPage?: (url: string) => Promise<string>;
 }
 
@@ -62,6 +66,19 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/tool_result_read", name: "tool_result_read", group: "results", exposure: "direct", summary: "受管结果分页回读" },
 			{ id: "minipibot/session_search", name: "session_search", group: "history", exposure: "deferred", summary: "本会话历史检索（缺省 deferred）" },
 			{ id: "minipibot/skill_view", name: "skill_view", group: "skills", exposure: "deferred", summary: "技能正文/配套文件预览（缺省 deferred）" },
+			// ---- BRD-008 B 批（02 §4.9 矩阵；web 组就绪性实时门控，其余 privileged 直接声明）----
+			{ id: "minipibot/web_search", name: "web_search", group: "web", exposure: "direct", summary: "网页关键词搜索（运营者配置提供方；未配置不声明）",
+				check: () => {
+					const readiness = webSearchReadiness(readWebSearchSettings(config.stateDir));
+					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: readiness.reason };
+				} },
+			{ id: "minipibot/web_extract", name: "web_extract", group: "web", exposure: "direct", summary: "公开网页正文批量提取（逐条成功/失败）",
+				check: () => {
+					const readiness = webSearchReadiness(readWebSearchSettings(config.stateDir));
+					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: readiness.reason };
+				} },
+			{ id: "minipibot/delegate_task", name: "delegate_task", group: "agents", exposure: "direct", summary: "有界子任务委派（spawn/list/steer/stop/continue）" },
+			{ id: "minipibot/task_panel", name: "task_panel", group: "interaction", exposure: "direct", summary: "私有任务面板（生命周期/评审/附件/一次性到期动作）" },
 		]);
 	} catch {
 		/* 目录注册失败仅影响诊断投影；工具本身照常装配 */
@@ -81,6 +98,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			resultMaxChars: config.toolResultMaxChars,
 		}),
 		adminExtraTools: [createFetchUrlTool(fetchOptions), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
+		webTools: createWebSearchTools({ stateDir: config.stateDir }),
+		webReady: () => webSearchReadiness(readWebSearchSettings(config.stateDir)).ready,
 		readPublicPage: (url) => readPublicPage(url, fetchOptions),
 	};
 }
@@ -131,7 +150,11 @@ export function trustFor(meta: ChatMeta, config: AppConfig): ChatTrust {
 
 export function chatToolsFor(meta: ChatMeta, toolset: ChatToolset, trust: ChatTrust): ToolDefinition[] {
 	if (meta.isGroup || trust === "none") return [];
-	if (trust === "admin" || trust === "operator") return [toolset.bashTool, ...toolset.adminExtraTools];
+	if (trust === "admin" || trust === "operator") {
+		// BRD-008 B：web 组工具按实时就绪性声明（未配置提供方 → 0 声明；普通单聊/群聊/定时恒 0——
+		// 矩阵明文；本分支只服务 privileged 会话）。
+		return [toolset.bashTool, ...toolset.adminExtraTools, ...(toolset.webReady() ? toolset.webTools : [])];
+	}
 	return [toolset.bashTool];
 }
 

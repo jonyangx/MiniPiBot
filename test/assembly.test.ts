@@ -9,6 +9,9 @@ import { fakeConfig } from "./helpers.ts";
 const toolset = {
 	bashTool: { name: "run_whitelisted_command" } as never,
 	adminExtraTools: [{ name: "a2a_call" } as never],
+	// BRD-008 B：web 组工具（webReady 门控声明；fake 配置 provider=none → 不声明）。
+	webTools: [{ name: "web_search" } as never, { name: "web_extract" } as never],
+	webReady: () => false,
 };
 const names = (tools: readonly { name: string }[]) => tools.map((t) => t.name);
 
