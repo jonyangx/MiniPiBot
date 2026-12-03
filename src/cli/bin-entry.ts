@@ -11,7 +11,7 @@ async function bootstrap(): Promise<void> {
 		const code = await runMcpStdioBridge(argv.slice(2));
 		process.exit(code);
 	}
-	const { main } = await import("./cli.ts");
+	const { main } = await import("./index.ts");
 	main(argv)
 		.then((code) => process.exit(code))
 		.catch((err: unknown) => {

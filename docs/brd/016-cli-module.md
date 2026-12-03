@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 需求草案，待评审 |
+| 状态 | **已实现（2026-12-03，macOS 全绿：tsc 干净 + 既有套件与新增 CLI 测试通过）** |
 | 日期 | 2026-12-03 |
 | 目标用户 | MiniPiBot 运营者、本机终端操作员、自动化运维脚本 / CI |
 | 需求一句话 | 将散落在 `src/cli/cli.ts`、`src/config/setup-cli.ts`、`src/ops/pi-runtime.ts` 及聊天侧的运维操作命令统一收口至独立、模块化的 `src/cli/`；建立零重型依赖的命令注册表与按需懒加载机制；补齐日志、更新、工作区、沙箱、技能、记忆、会话、审批、单轮问答等本机 CLI 能力，让运营者无需进入聊天即可通过 `minipibot` CLI 完成全生命周期管理 |
@@ -203,15 +203,30 @@ src/cli/
 | 编译二进制兼容 | `scripts/build-bin.sh` 入口更新至 `src/cli/bin-entry.ts`；懒加载动态 `import()` 经静态路径表显式声明，确保 `bun build` 完整打包不丢模块 |
 | 双进程内存守卫 | `chat`、`ask`、`job run` 等会加载 `ModelRuntime` 的命令在检测到常驻服务运行且内存吃紧时，在文档/日志给出提示；`gateway mcp-stdio` 严禁加载 Pi SDK |
 
-## 8. 评审待决项（决策点）
+## 8. 决策定案（2026-12-03）
 
-| 编号 | 问题 | 选项与建议 |
+| 编号 | 问题 | 裁定结论 |
 |---|---|---|
-| **D1** | **CLI 框架选型：零依赖自研 vs `node:util` `parseArgs` vs `commander`** | **推荐 `node:util` `parseArgs` + 轻量自研 `framework.ts`**：Node ≥22.19 原生内置 `parseArgs`，零外部依赖、零包体积膨胀，且便于和 `bun build` 及严格懒加载配合。 |
-| **D2** | **旧 `setup` 语法与新「名词 动词」体系的关系** | **推荐长期保留 `setup` 作为兼容别名，新文档主推一级名词命令**（如 `minipibot admin pair` 替代 `minipibot setup channel wecom pair`，`minipibot config set` 替代 `minipibot setup config --set`），不破坏存量脚本和 `docs/INSTALL.md`。 |
-| **D3** | **`minipibot ask` 默认工具权限** | **推荐默认开启白名单只读/运维工具还是默认 `--no-tools`？** 建议默认 `--no-tools`（纯问答安全默认，最符合管道总结日志场景），需要工具时显式传 `--tools`（等价 operator 权限），降低脚本误调用副作用风险。 |
-| **D4** | **运行中服务与 CLI 修改状态的同步方式** | 现状热加载键（`config.json`）、`pairings.json`、`hooks.json` 已支持无需重启生效；但 `session clear` / `memory clear` 涉及运行中内存槽。首期建议 CLI 检测到服务存活时明确提示「需重启或在企微执行 `/clear`」；待 BRD-013 本地控制通道落地后，CLI 可直接向运行中服务发送同步指令。 |
-| **D5** | **`bun build` 打包与懒加载兼容** | `bun build` 对完全动态的 `import(variable)` 无法静态分析打包——必须采用**静态 switch/map 中的字面量 `() => import("./commands/service.ts")`**，既实现运行时懒加载又保证单文件二进制完整打包。 |
+| **D1** | **CLI 框架选型：零依赖自研 vs `node:util` `parseArgs` vs `commander`** | ✅ **零依赖手写解析器框架（与原草案建议有别）**：原草案建议评估 `node:util` `parseArgs`，定案改为手写约 180 行 `src/cli/framework.ts`——零外部依赖，且更精确控制「遇首个非 flag 位置参数即停止全局解析」、任一级子命令自动 `--help` 渲染、全局/命令选项合并及 `confirmDestructive` 确认护栏。 |
+| **D2** | **旧 `setup` 语法与新「名词 动词」体系的关系** | ✅ **长期保留 `setup` 为 100% 兼容别名（采纳建议定案）**：`dispatchSetup` 同步分发自原 `src/config/setup-cli.ts` 原样迁入 `src/cli/commands/config.ts`，与一级名词命令共享同一批领域函数；另在 `src/cli/commands/setup-compat.ts` 保留 `runSetupCommand` 函数形态兼容出口供既有测试与脚本调用。 |
+| **D3** | **`minipibot ask` 默认工具权限** | ✅ **默认 `--no-tools`（采纳建议定案）**：默认纯问答安全模式（无工具 + `inMemory` 会话），管道总结日志场景零副作用；需要执行能力时显式传 `--tools`（等价 operator 工具面：白名单 bash + `adminExtraTools`）。 |
+| **D4** | **运行中服务与 CLI 修改状态的同步方式** | ✅ **检测常驻服务存活即拒绝破坏性运维并指引（较原草案「仅提示」收紧）**：CLI 通过 pid 文件（`readPidEntry` + `isPidAlive`）检测服务存活时，对 `session clear` / `memory clear` / `memory reindex` / `task cancel` 直接 fail-closed 拒绝（退出码 2）并指引改经企微 `/clear`（或 `/task cancel`/`/stop`）或先 `minipibot stop` 再离线执行，防止内存槽/快照与磁盘清理互相踩踏。 |
+| **D5** | **`bun build` 打包与懒加载兼容** | ✅ **`LOADERS` 字面量箭头函数映射表（采纳建议定案）**：`src/cli/index.ts` 以字面量 `() => import("./commands/<name>.ts")` 声明映射表，且重模块仅在对应命令 `run()` 内动态 `import()`，兼顾 `bun build` 静态分析完整打包与运行时按需懒加载。 |
+
+## 8.5 实现落地记录（2026-12-03）
+
+- **文件布局**：`src/cli/` = `index.ts`（主入口 `main(argv, io)`、`parseCommand` 兼容出口、`COMMANDS` 注册表、`LOADERS` 字面量映射、`self-repair` 配置前拦截）+ `bin-entry.ts`（编译二进制入口，保留 `gateway mcp-stdio` 最早分派）+ `framework.ts`（零依赖手写框架：`EXIT` 常量、`CliIo` 注入缝、`parseGlobalFlags`、`matchCommand`、`renderHelp`、`confirmDestructive`）+ `output.ts`（`Out` 统一输出：`{ok:true,data}`/`{ok:false,error}` 封套、自动脱敏、`renderRows`）+ `terminal-chat.ts`（拆出的 `TerminalChat` REPL）+ `commands/` 11 个模块（`service.ts`、`config.ts`、`chat.ts`、`doctor.ts`、`pi.ts`、`gateway.ts`、`skill.ts`、`memory.ts`、`ops-state.ts`、`evolution.ts`、`setup-compat.ts`）；新增 `src/infra/redact.ts` 作为脱敏单一来源；旧 `src/cli/cli.ts` 与 `src/config/setup-cli.ts` 已删除；`src/ops/pi-runtime.ts` CLI 参数解析层已迁至 `src/cli/commands/pi.ts`；`bin/minipibot.js` 改拉 `src/cli/index.ts`（保留 `gateway mcp-stdio` 最早分派直跑 `src/gateway/mcp-stdio.ts`）。
+- **命令树概览**：
+  - 服务与系统：`start` / `run` / `stop` / `restart [--detached]` / `status`（聚合 pid/后端/版本/上次退出/模型/企微/Gateway/stateDir）/ `logs [-n] [-f] [--level] [--source main|restart]` / `update [--dry-run] [--no-restart]` / `version` / `service <install|uninstall|start|stop|restart|status>` / `doctor [--fix]` / `pi [list|install|remove|update|uninstall]`；
+  - 对话与单轮：`chat [--fresh] [--model] [--thinking]`、`ask [提问] [--tools|--no-tools] [--session <名称>] [--timeout <秒>]`（支持非 TTY stdin 管道拼接，默认 `--no-tools`）；
+  - 配置与资源：`model` / `channel` / `job`（含 `job run <name> [--notify]` 手动试跑）/ `hook` / `config`（`show|get|set|unset`）/ `project` / `workspace`（`list|add|remove` 全量安全校验）/ `sandbox`（`status|mounts|revoke`）/ `admin`（`list|pair|remove`），以及 100% 兼容别名 `setup`（`dispatchSetup` + `setup-compat.ts` 的 `runSetupCommand`）；
+  - 业务域本机运维：`skill`（`list|install|show|remove|versions|rollback`）、`memory`（`status|list|search|clear|reindex`）、`session`（`list|clear`）、`approval`（`list|revoke|clear`）、`task`（`list|status|cancel`）、`evolution`（`list|forget`）、`reflect`（`status|list|show` 只读，编排动作指引服务侧）、`gateway`（`status|mcp-stdio`）；
+  - 配置前拦截：`self-repair boot-rollback|status`（坏配置不堵死回滚通道，零 SDK 依赖）。
+- **退出码契约**：`0` 成功 / `1` 运行时错误 / `2` 参数错、未知命令、破坏性操作未确认或服务存活拒绝 / `3` `status` 服务未运行（LSB）或 `doctor` 存在 error 项。
+- **懒加载不变量**：`src/cli/index.ts` 仅静态导入轻量命令模块元数据；重模块（Pi SDK、`serve.ts`、WeCom SDK、MCP SDK、`session.ts`、`assembly.ts`、`ModelRuntime`）仅在命令 `run()` 内动态 `import()`；`parseGlobalFlags` 遇首个位置参数即停止解析，**全局 flag 须置于命令动词之前**（子命令级 `-h`/`--help` 仍可在命令后触发帮助渲染并返回 0）。
+- **全局选项与护栏**：`--state-dir <path>`（空格/`=` 双形态）临时覆写 `MINIPIBOT_STATE_DIR`（优先于环境变量）；`--json` 输出 `{ok:true,data}` / `{ok:false,error}` 且轻命令自动经 `quietLogs` 关闭库日志 stdout 镜像（文件日志照常落盘，诊断走 stderr）；`--yes` 跳过破坏性确认（非 TTY 无 `--yes` 一律退出码 2 拒绝，TTY 交互确认默认拒）；服务存活时 `session clear` / `memory clear` / `memory reindex` / `task cancel` 拒绝执行并给指引（D4）。
+- **脱敏单源**：`src/infra/redact.ts`（`maskSecretValue`、`maskObject`、`maskSecretsInText`）统一按敏感键名（`secret`/`apiKey`/`token`/`password`/`credential`/`privateKey` 等，保尾 2 字符）+ 自由文本密钥正则掩码，`Out.json()` / `Out.error()` / `Out.diag()` 自动应用。
+- **测试落点**：新增 `test/cli/{framework,commands,cold-start,ask}.test.ts` + `test/helpers/forbid-heavy.mjs` / `forbid-heavy-hooks.mjs`（Node ESM resolve hook 守卫钉死轻命令零加载 Pi SDK / `serve.ts` / WeCom SDK / MCP SDK / `session.ts`，含正向对照探针）；既有 `test/cli.test.ts`、`test/config/pairing.test.ts`、`test/config/runtime-config.test.ts` 断言不变全绿。
 
 ## 9. 建议分期实施路径
 

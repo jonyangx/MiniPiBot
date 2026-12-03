@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fakeConfig } from "../helpers.ts";
-import { runSetupCommand } from "../../src/config/setup-cli.ts";
+import { runSetupCommand } from "../../src/cli/commands/setup-compat.ts";
 import {
 	completePairing,
 	createPendingPairing,

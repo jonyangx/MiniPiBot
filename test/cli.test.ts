@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import type { ChatMeta } from "../src/chat/router.ts";
-import { parseCommand, TerminalChat } from "../src/cli/cli.ts";
+import { parseCommand } from "../src/cli/index.ts";
+import { TerminalChat } from "../src/cli/terminal-chat.ts";
 import { isPidAlive, resolveBackend } from "../src/ops/service.ts";
 
 const meta: ChatMeta = { isGroup: false, fromUserid: "tester" };

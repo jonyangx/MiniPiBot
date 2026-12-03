@@ -25,7 +25,7 @@ import type { ApprovalGate } from "./approval.ts";
  * 不进注册表的命令（各归其位，勿混）：
  * - `/update`、`/restart`：ops.ts 的 stage-0 门禁（连 SDK 会话都不建、不受轮超时约束），
  *   在 router.handle 之前由宿主拦截；
- * - `/exit`、`/quit`：终端 REPL 本地命令（src/cli/cli.ts TerminalChat）。
+ * - `/exit`、`/quit`：终端 REPL 本地命令（src/cli/terminal-chat.ts TerminalChat）。
  */
 
 /** 命令执行上下文：router 提供会话与状态访问，命令实现保持无内部状态、可独立单测。 */

@@ -1,0 +1,376 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { test, type TestContext } from "node:test";
+import { EXIT, type CliIo } from "../../src/cli/framework.ts";
+import { main } from "../../src/cli/index.ts";
+import { sanitizeId } from "../../src/config/config.ts";
+
+interface RunResult {
+	code: number;
+	stdout: string;
+	stderr: string;
+}
+
+interface JsonEnvelope {
+	ok: boolean;
+	data?: unknown;
+	error?: string;
+}
+
+interface JsonRunResult extends RunResult {
+	json: JsonEnvelope;
+}
+
+const ISOLATED_ENV_KEYS = [
+	"MINIPIBOT_STATE_DIR",
+	"MINIPIBOT_ADMIN_USERIDS",
+	"MINIPIBOT_WECOM_ENABLED",
+	"WECOM_BOT_ID",
+	"WECOM_BOT_SECRET",
+	"WECOM_NOTIFY_CHATID",
+] as const;
+
+function makeMemoryIo(): { io: CliIo; stdoutText: () => string; stderrText: () => string } {
+	const stdin = new PassThrough();
+	stdin.end();
+	const stdout = new PassThrough();
+	const stderr = new PassThrough();
+	const outChunks: Buffer[] = [];
+	const errChunks: Buffer[] = [];
+	stdout.on("data", (chunk: Buffer | string) => outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+	stderr.on("data", (chunk: Buffer | string) => errChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+	return {
+		io: { stdin, stdout, stderr, isTTY: false },
+		stdoutText: () => Buffer.concat(outChunks).toString("utf8"),
+		stderrText: () => Buffer.concat(errChunks).toString("utf8"),
+	};
+}
+
+function createHarness(t: TestContext): {
+	stateDir: string;
+	run: (args: string[]) => Promise<RunResult>;
+	runJson: (args: string[]) => Promise<JsonRunResult>;
+} {
+	const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-cli-"));
+	const savedEnv = new Map<string, string | undefined>();
+	for (const key of ISOLATED_ENV_KEYS) {
+		savedEnv.set(key, process.env[key]);
+		delete process.env[key];
+	}
+
+	t.after(() => {
+		for (const [key, val] of savedEnv.entries()) {
+			if (val === undefined) delete process.env[key];
+			else process.env[key] = val;
+		}
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	});
+
+	const run = async (args: string[]): Promise<RunResult> => {
+		const { io, stdoutText, stderrText } = makeMemoryIo();
+		const code = await main(["--state-dir", stateDir, ...args], io);
+		return { code, stdout: stdoutText(), stderr: stderrText() };
+	};
+
+	const runJson = async (args: string[]): Promise<JsonRunResult> => {
+		const res = await run(["--json", ...args]);
+		const json = JSON.parse(res.stdout) as JsonEnvelope;
+		return { ...res, json };
+	};
+
+	return { stateDir, run, runJson };
+}
+
+test("model：--json model 返回 {ok:true} 且 data.summary 为字符串", async (t) => {
+	const { runJson } = createHarness(t);
+	const res = await runJson(["model"]);
+	assert.equal(res.code, EXIT.ok);
+	assert.equal(res.json.ok, true);
+	const data = res.json.data as { summary?: unknown };
+	assert.equal(typeof data.summary, "string");
+	assert.ok((data.summary as string).length > 0);
+});
+
+test("job 生命周期：add 落盘 jobs.json → --json list 含任务 → remove 后清空", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	const added = await run(["job", "add", "t1", "--every", "30m", "--prompt", "测试"]);
+	assert.equal(added.code, EXIT.ok);
+
+	const jobsFile = path.join(stateDir, "jobs.json");
+	assert.ok(fs.existsSync(jobsFile));
+	const persisted = JSON.parse(fs.readFileSync(jobsFile, "utf8")) as {
+		jobs?: Array<{ name: string; intervalMs: number; prompt: string }>;
+	};
+	assert.ok(Array.isArray(persisted.jobs));
+	assert.equal(persisted.jobs.length, 1);
+	assert.deepEqual(persisted.jobs[0], { name: "t1", intervalMs: 30 * 60_000, prompt: "测试" });
+
+	const listed = await runJson(["job", "list"]);
+	assert.equal(listed.code, EXIT.ok);
+	assert.equal(listed.json.ok, true);
+	const listData = listed.json.data as { summary: string };
+	assert.ok(listData.summary.includes("t1"));
+
+	const removed = await run(["job", "remove", "t1"]);
+	assert.equal(removed.code, EXIT.ok);
+
+	const afterRemove = await runJson(["job", "list"]);
+	assert.equal(afterRemove.code, EXIT.ok);
+	assert.ok(!(afterRemove.json.data as { summary: string }).summary.includes("t1"));
+});
+
+test("job add 缺 --every：返回退出码 2（用法错误）", async (t) => {
+	const { run } = createHarness(t);
+	const res = await run(["job", "add", "t-missing", "--prompt", "只有提示"]);
+	assert.equal(res.code, EXIT.usage);
+	assert.match(res.stderr, /用法:/);
+});
+
+test("setup 兼容语法：setup job add 写入同一 jobs.json", async (t) => {
+	const { stateDir, run } = createHarness(t);
+
+	const first = await run(["job", "add", "t1", "--every", "30m", "--prompt", "p1"]);
+	assert.equal(first.code, EXIT.ok);
+
+	const compat = await run(["setup", "job", "add", "t2", "--every", "1h", "--prompt", "p2"]);
+	assert.equal(compat.code, EXIT.ok);
+
+	const jobsFile = path.join(stateDir, "jobs.json");
+	const persisted = JSON.parse(fs.readFileSync(jobsFile, "utf8")) as {
+		jobs: Array<{ name: string; intervalMs: number; prompt: string }>;
+	};
+	const names = persisted.jobs.map((j) => j.name);
+	assert.deepEqual(names, ["t1", "t2"]);
+	const t2 = persisted.jobs.find((j) => j.name === "t2");
+	assert.deepEqual(t2, { name: "t2", intervalMs: 3_600_000, prompt: "p2" });
+});
+
+test("hook 生命周期：add/list/remove 读写 hooks.json", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	const added = await run(["hook", "add", "h1", "--event", "message", "--cmd", "/bin/echo", "hello"]);
+	assert.equal(added.code, EXIT.ok);
+
+	const hooksFile = path.join(stateDir, "hooks.json");
+	assert.ok(fs.existsSync(hooksFile));
+	const doc = JSON.parse(fs.readFileSync(hooksFile, "utf8")) as {
+		hooks: Array<{ id: string; event: string; type: string; argv: string[] }>;
+	};
+	assert.equal(doc.hooks.length, 1);
+	assert.deepEqual(doc.hooks[0], { id: "h1", event: "message", type: "command", argv: ["/bin/echo", "hello"] });
+
+	const listed = await runJson(["hook", "list"]);
+	assert.equal(listed.code, EXIT.ok);
+	assert.equal(listed.json.ok, true);
+	assert.ok((listed.json.data as { summary: string }).summary.includes("h1"));
+
+	const removed = await run(["hook", "remove", "h1"]);
+	assert.equal(removed.code, EXIT.ok);
+
+	const afterRemove = await runJson(["hook", "list"]);
+	assert.equal(afterRemove.code, EXIT.ok);
+	assert.ok(!(afterRemove.json.data as { summary: string }).summary.includes("h1"));
+});
+
+test("workspace 管理：add 合法绝对路径、拒绝相对路径与 $HOME、list 与 remove", async (t) => {
+	const { run, runJson } = createHarness(t);
+	const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-ws-"));
+	t.after(() => fs.rmSync(wsDir, { recursive: true, force: true }));
+
+	const added = await run(["workspace", "add", "w1", wsDir]);
+	assert.equal(added.code, EXIT.ok);
+
+	const rel = await run(["workspace", "add", "bad", "relative/workspace"]);
+	assert.equal(rel.code, EXIT.error);
+	assert.match(rel.stderr, /绝对路径/);
+
+	const home = await run(["workspace", "add", "home", os.homedir()]);
+	assert.equal(home.code, EXIT.error);
+	assert.match(home.stderr, /\$HOME/);
+
+	const listed = await runJson(["workspace", "list"]);
+	assert.equal(listed.code, EXIT.ok);
+	assert.equal(listed.json.ok, true);
+	const rows = listed.json.data as Array<{ alias: string; path: string }>;
+	assert.ok(Array.isArray(rows));
+	assert.ok(rows.some((r) => r.alias === "w1" && r.path === fs.realpathSync(wsDir)));
+
+	const removed = await run(["workspace", "remove", "w1"]);
+	assert.equal(removed.code, EXIT.ok);
+
+	const afterRemove = await runJson(["workspace", "list"]);
+	assert.equal(afterRemove.code, EXIT.ok);
+	const remaining = (afterRemove.json.data as Array<{ alias: string }>).filter((r) => r.alias !== "scratch");
+	assert.deepEqual(remaining, []);
+});
+
+test("admin list（空）返回 0；--json memory status 返回 data.scopes 数组", async (t) => {
+	const { run, runJson } = createHarness(t);
+
+	const adminText = await run(["admin", "list"]);
+	assert.equal(adminText.code, EXIT.ok);
+
+	const adminJson = await runJson(["admin", "list"]);
+	assert.equal(adminJson.code, EXIT.ok);
+	assert.equal(adminJson.json.ok, true);
+	assert.deepEqual((adminJson.json.data as { admins: unknown[] }).admins, []);
+
+	const mem = await runJson(["memory", "status"]);
+	assert.equal(mem.code, EXIT.ok);
+	assert.equal(mem.json.ok, true);
+	const memData = mem.json.data as { scopes?: unknown };
+	assert.ok(Array.isArray(memData.scopes));
+});
+
+test("session：--json list 返回数组；clear --all 非 TTY 无 --yes 拒绝，带 --yes 放行", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	const sampleDir = path.join(stateDir, "sessions", "bot_u_alice");
+	fs.mkdirSync(sampleDir, { recursive: true });
+	fs.writeFileSync(path.join(sampleDir, "s1.jsonl"), '{"role":"user"}\n');
+
+	const listed = await runJson(["session", "list"]);
+	assert.equal(listed.code, EXIT.ok);
+	assert.equal(listed.json.ok, true);
+	assert.ok(Array.isArray(listed.json.data));
+	assert.equal((listed.json.data as Array<{ key: string }>).length, 1);
+
+	const refused = await run(["session", "clear", "--all"]);
+	assert.equal(refused.code, EXIT.usage);
+	assert.match(refused.stderr, /refusal/);
+	assert.ok(fs.existsSync(sampleDir));
+
+	const cleared = await run(["--yes", "session", "clear", "--all"]);
+	assert.equal(cleared.code, EXIT.ok);
+	assert.ok(!fs.existsSync(sampleDir));
+});
+
+test("approval list 与 --json task list：空态返回退出码 0", async (t) => {
+	const { run, runJson } = createHarness(t);
+
+	const approval = await run(["approval", "list"]);
+	assert.equal(approval.code, EXIT.ok);
+
+	const tasks = await runJson(["task", "list"]);
+	assert.equal(tasks.code, EXIT.ok);
+	assert.equal(tasks.json.ok, true);
+	assert.deepEqual(tasks.json.data, []);
+});
+
+test("evolution list 与 --json reflect status：空态返回退出码 0", async (t) => {
+	const { run, runJson } = createHarness(t);
+
+	const evo = await run(["evolution", "list"]);
+	assert.equal(evo.code, EXIT.ok);
+
+	const reflect = await runJson(["reflect", "status"]);
+	assert.equal(reflect.code, EXIT.ok);
+	assert.equal(reflect.json.ok, true);
+	const data = reflect.json.data as { transaction: unknown; issueCount: number };
+	assert.equal(data.transaction, null);
+	assert.equal(data.issueCount, 0);
+});
+
+test("config：set/get/show 运营键，未知键返回非 0", async (t) => {
+	const { run } = createHarness(t);
+
+	const setOk = await run(["config", "set", "bash.allowlist", '["uptime","date"]']);
+	assert.equal(setOk.code, EXIT.ok);
+
+	const got = await run(["config", "get", "bash.allowlist"]);
+	assert.equal(got.code, EXIT.ok);
+	assert.ok(got.stdout.includes('["uptime","date"]'));
+
+	const shown = await run(["config", "show"]);
+	assert.equal(shown.code, EXIT.ok);
+	assert.ok(shown.stdout.includes("allowlist"));
+	assert.ok(shown.stdout.includes("uptime"));
+
+	const badKey = await run(["config", "set", "nope.key", "1"]);
+	assert.notEqual(badKey.code, EXIT.ok);
+	assert.equal(badKey.code, EXIT.error);
+});
+
+test("未知命令：bogus-cmd 返回退出码 2 且 stderr 含「未知命令」", async (t) => {
+	const { run } = createHarness(t);
+	const res = await run(["bogus-cmd"]);
+	assert.equal(res.code, EXIT.usage);
+	assert.ok(res.stderr.includes("未知命令"));
+});
+
+test("帮助渲染：--help 返回 2、help 返回 0、--help job 返回 0 且含 minipibot job", async (t) => {
+	const { run } = createHarness(t);
+
+	const flagHelp = await run(["--help"]);
+	assert.equal(flagHelp.code, EXIT.usage);
+	assert.ok(flagHelp.stdout.includes("MiniPiBot CLI"));
+
+	const verbHelp = await run(["help"]);
+	assert.equal(verbHelp.code, EXIT.ok);
+	assert.ok(verbHelp.stdout.includes("MiniPiBot CLI"));
+
+	const jobHelp = await run(["--help", "job"]);
+	assert.equal(jobHelp.code, EXIT.ok);
+	assert.ok(jobHelp.stdout.includes("minipibot job"));
+});
+
+test("脱敏与权限：setup channel wecom 写 0600，--json channel wecom 不含明文 secret", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	const setRes = await run([
+		"setup",
+		"channel",
+		"wecom",
+		"--bot-id",
+		"bid",
+		"--secret",
+		"supersecret123",
+		"--notify-chatid",
+		"cx",
+	]);
+	assert.equal(setRes.code, EXIT.ok);
+
+	const channelsFile = path.join(stateDir, "channels.json");
+	assert.ok(fs.existsSync(channelsFile));
+	assert.equal(fs.statSync(channelsFile).mode & 0o777, 0o600);
+
+	const shown = await runJson(["channel", "wecom"]);
+	assert.equal(shown.code, EXIT.ok);
+	assert.equal(shown.json.ok, true);
+	assert.ok(!shown.stdout.includes("supersecret123"), "stdout 不得包含明文 secret");
+	assert.match(shown.stdout, /\*\*\*/);
+});
+
+test("顶层 --version：返回退出码 0 且 stdout 含 minipibot", async (t) => {
+	const { run } = createHarness(t);
+	const res = await run(["--version"]);
+	assert.equal(res.code, EXIT.ok);
+	assert.ok(res.stdout.includes("minipibot"));
+});
+
+test("未知全局选项与未知子命令均返回退出码 2（R1.3/R1.4）", async (t) => {
+	const { run } = createHarness(t);
+	const badGlobal = await run(["--bogus-global", "model"]);
+	assert.equal(badGlobal.code, EXIT.usage);
+	assert.ok(badGlobal.stderr.includes("未知全局选项"));
+
+	const badSub = await run(["model", "nonexistent-sub"]);
+	assert.equal(badSub.code, EXIT.usage);
+	assert.ok(badSub.stderr.includes("未知"));
+});
+
+test("session clear --scope：按真实 sanitizeId(chatKey) 定位并清理对应目录", async (t) => {
+	const { stateDir, run } = createHarness(t);
+	const chatKey = "bot1:u:alice";
+	const realDir = path.join(stateDir, "sessions", sanitizeId(chatKey));
+	fs.mkdirSync(realDir, { recursive: true });
+	fs.writeFileSync(path.join(realDir, "s1.jsonl"), '{"role":"user"}\n');
+
+	const res = await run(["--yes", "session", "clear", "--scope", chatKey]);
+	assert.equal(res.code, EXIT.ok);
+	assert.ok(!fs.existsSync(realDir));
+});

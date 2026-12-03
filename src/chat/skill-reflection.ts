@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { createOneShotAsk, type BotModel } from "../agent/session.ts";
+import type { BotModel } from "../agent/session.ts";
 import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
@@ -165,8 +165,14 @@ export function reflectionAsk(
 	config: AppConfig,
 	runtime: { modelRuntime: import("@earendil-works/pi-coding-agent").ModelRuntime; model: BotModel },
 ): (prompt: string) => Promise<string> {
-	const ask = createOneShotAsk(config, runtime);
-	return (prompt) => ask(["你是任务模式反思器。只输出要求的 JSON，不要任何其他文本。", prompt].join("\n"));
+	let cached: ((prompt: string) => Promise<string>) | undefined;
+	return async (prompt) => {
+		if (!cached) {
+			const { createOneShotAsk } = await import("../agent/session.ts");
+			cached = createOneShotAsk(config, runtime);
+		}
+		return cached(["你是任务模式反思器。只输出要求的 JSON，不要任何其他文本。", prompt].join("\n"));
+	};
 }
 
 export class SkillReflection {

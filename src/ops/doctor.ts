@@ -4,7 +4,6 @@ import { spawnSync } from "node:child_process";
 import os from "node:os";
 import { parseLegacyYamlObject } from "../config/config-files.ts";
 import { readRecoveryStatus } from "./recovery.ts";
-import { createBotRuntime } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.ts";
@@ -61,11 +60,13 @@ export interface DoctorContext {
 	modelProbe: (config: AppConfig, apiKey?: string) => Promise<{ provider: string; id: string }>;
 }
 
-function defaultModelProbe(config: AppConfig, apiKey?: string) {
-	return createBotRuntime(config, apiKey, { inMemoryModelStore: true }).then(({ model }) => ({
+async function defaultModelProbe(config: AppConfig, apiKey?: string) {
+	const { createBotRuntime } = await import("../agent/session.ts");
+	const { model } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
+	return {
 		provider: model.provider,
 		id: model.id,
-	}));
+	};
 }
 
 function cmpVersion(version: string, minMajor: number, minMinor: number): number {

@@ -15,7 +15,7 @@ import {
 	validateConfigJson,
 } from "../../src/config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../../src/config/config.ts";
-import { runSetupCommand } from "../../src/config/setup-cli.ts";
+import { runSetupCommand } from "../../src/cli/commands/setup-compat.ts";
 
 function tmp(t: TestContext): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-cfg-"));

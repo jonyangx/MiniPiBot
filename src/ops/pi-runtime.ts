@@ -350,27 +350,4 @@ export function uninstallRuntime(stateDir: string): string {
 	return "已卸载私有 Pi 运行时（managed 扩展随 release 移除）；extensions/ 下运营者手放的本地扩展已保留，会话、记忆和凭据未动。";
 }
 
-export async function runPiCommand(stateDir: string, argv: string[]): Promise<number> {
-	const [action, ...args] = argv;
-	if (!action || action === "list") {
-		console.log(listRuntime(stateDir));
-		return 0;
-	}
-	try {
-		const summary = await withRuntimeLock(stateDir, async () => {
-			if (action === "install") return installRuntime(stateDir, { sources: args });
-			if (action === "remove" && args.length) return installRuntime(stateDir, { remove: args });
-			if (action === "update" && (!args.length || (args.length === 1 && args[0] === "--extensions"))) {
-				return installRuntime(stateDir, { update: true });
-			}
-			if (action === "uninstall" && !args.length) return uninstallRuntime(stateDir);
-			throw new Error("用法: minipibot pi install [npm:<包>|<本地.tgz|目录>...] | pi remove <包名>... | pi update [--extensions] | pi uninstall | pi list");
-		});
-		console.log(summary);
-		if (action !== "uninstall") console.log("运行中的服务重启后使用新版本。");
-		return 0;
-	} catch (error) {
-		console.error(`Pi 管理失败: ${error instanceof Error ? error.message : String(error)}`);
-		return 1;
-	}
-}
+// BRD-016 R2.2：CLI 参数解析与打印已迁至 src/cli/commands/pi.ts——本文件回归纯安装库。
