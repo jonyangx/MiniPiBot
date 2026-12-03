@@ -119,6 +119,8 @@ export interface RouterOptions {
 	sandboxStatus?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	taskStatus?: () => string;
+	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
+	selfRepairStatus?: () => string;
 	/** BRD-011 R4：历史检索（派生索引，运营者开关）；未注入时 /memory search 报未启用。 */
 	memoryHistory?: {
 		search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>;
@@ -519,6 +521,7 @@ export class ChatRouter {
 				appVersion: this.opts.appVersion,
 				sandboxStatus: this.opts.sandboxStatus,
 				tasks: this.opts.taskStatus,
+				selfRepairStatus: this.opts.selfRepairStatus,
 				memoryAdmin: () => resource.memoryAdmin?.(),
 				history: this.opts.memoryHistory,
 				candidates: this.opts.memoryCandidates,
@@ -555,7 +558,14 @@ export class ChatRouter {
 	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void): Promise<string> {
 		const timeoutMs = resource.coding ? this.opts.codingTimeoutMs ?? this.opts.timeoutMs : this.opts.timeoutMs;
 		const run = () => runTurn(resource.session, input, { timeoutMs, signal: abort?.signal, ...callbacks });
-		const answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
+		let answer;
+		try {
+			answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
+		} catch (err) {
+			// BRD-012 R1：runTurn 抛错（重试耗尽等）计入 onTurnResult error 车道，再按原路径上抛。
+			this.opts.onTurnResult?.(resource.key ?? "unknown", input, "error");
+			throw err;
+		}
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
 		// 失败采集（自我进化复盘的输入）：只报状态，不抛错、不阻塞回复。
 		let reason: "ok" | "timeout" | "empty" = "ok";

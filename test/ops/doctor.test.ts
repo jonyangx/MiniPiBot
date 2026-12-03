@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { runDoctor, doctorExitCode, type DoctorContext } from "../../src/ops/doctor.ts";
 import { SERVICE_NAME } from "../../src/ops/service.ts";
+import { saveProjects, selfRepairPath } from "../../src/ops/self-repair-store.ts";
 import { fakeConfig } from "../helpers.ts";
 
 const fsRead = (p: string) => readFileSync(p, "utf8");
@@ -169,4 +170,56 @@ test("doctor: 管理员/配对 bootstrap 体检——未配置 warn（指引配�
 	assert.match(byId(checks, "approval").detail, /run_shell_script 不注入/);
 	// 应用版本检查存在（info；fakeConfig repoDir 非 git → 未知）
 	assert.match(byId(checks, "app-version").detail, /未知|^[0-9a-f]+$/);
+});
+
+test("doctor: 自修体检——未启用 info；缺 tsc warn（D5）；坏项目 error；残留事务 warn/终态不警告", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-sr-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+	const config = fakeConfig(dir);
+	const env = { env: { ANTHROPIC_API_KEY: "k" } };
+	// 默认未启用 → info 指引
+	let checks = await runDoctor(config, { ctx: ctx(dir, env) });
+	const off = byId(checks, "self-repair");
+	assert.equal(off.status, "info");
+	assert.match(off.detail, /未启用/);
+	assert.match(off.detail, /MINIPIBOT_SELF_REPAIR=1/);
+
+	// 启用但缺 tsc（fakeConfig repoDir = stateDir，无 node_modules）→ warn + D5 建议
+	const enabled = { ...config, selfRepair: { ...config.selfRepair, enabled: true } };
+	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
+	const warn = byId(checks, "self-repair");
+	assert.equal(warn.status, "warn");
+	assert.match(warn.detail, /缺 typescript/);
+	assert.match(warn.suggestion ?? "", /npm install/);
+
+	// tsc 就绪 → ok（devDependencies 就绪 + 配额展示）
+	mkdirSync(path.join(dir, "node_modules", ".bin"), { recursive: true });
+	writeFileSync(path.join(dir, "node_modules", ".bin", "tsc"), "#!/bin/sh\n");
+	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
+	const ok = byId(checks, "self-repair");
+	assert.equal(ok.status, "ok");
+	assert.match(ok.detail, /devDependencies 就绪/);
+	assert.match(ok.detail, /bootTimeout=30s/);
+
+	// 注册表中坏项目（非 git 目录）→ error + remove 指引
+	const plain = path.join(dir, "plain");
+	mkdirSync(plain, { recursive: true });
+	saveProjects(dir, [{ name: "demo", repoDir: plain, applyMode: "full" }]);
+	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
+	const proj = byId(checks, "self-repair-projects");
+	assert.equal(proj.status, "error");
+	assert.match(proj.detail, /git 仓库/);
+	assert.match(proj.suggestion ?? "", /setup project remove demo/);
+
+	// 残留未收尾事务 → warn + boot-rollback 指引；终态事务不产生该行
+	mkdirSync(selfRepairPath(dir), { recursive: true });
+	writeFileSync(selfRepairPath(dir, "active.json"), JSON.stringify({ repairId: "rep-doc1", phase: "installing" }));
+	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
+	const active = byId(checks, "self-repair-active");
+	assert.equal(active.status, "warn");
+	assert.match(active.detail, /rep-doc1.*installing/);
+	assert.match(active.suggestion ?? "", /boot-rollback/);
+	writeFileSync(selfRepairPath(dir, "active.json"), JSON.stringify({ repairId: "rep-doc1", phase: "verified" }));
+	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
+	assert.ok(!checks.some((c) => c.id === "self-repair-active"), "终态事务不应警告");
 });

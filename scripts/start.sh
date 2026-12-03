@@ -54,6 +54,11 @@ start() {
     fi
     printf '%s %s\n' "$pid" "$identity" > "$lock_dir/pid"
     mv -f "$lock_dir/pid" "$pid_file"
+    # BRD-012 R6/D4：自修事务处于 restarting 时拉起启动看门狗（就绪窗口内无握手即回滚）。
+    if grep -q '"phase": "restarting"' "$state_dir/self-repair/active.json" 2>/dev/null \
+        && [ -x "$(dirname "$0")/boot-guard.sh" ]; then
+        nohup "$(dirname "$0")/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
+    fi
     printf 'MiniPiBot 已在后台启动（PID %s），日志写入 %s。\n' "$pid" "$log_file"
 }
 

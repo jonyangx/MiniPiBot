@@ -71,6 +71,8 @@ export interface CommandContext {
 	sandboxStatus?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	tasks?: () => string;
+	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
+	selfRepairStatus?: () => string;
 	/** BRD-011：本会话私有记忆的管理入口（单聊/终端才有；群聊与 trust=none 不注入）。 */
 	memoryAdmin?: () => MemoryAdmin | undefined;
 	/** BRD-011 R4：历史检索访问（router 注入；未启用时 undefined）。 */
@@ -178,6 +180,9 @@ const statusCommand: BotCommand = {
 		}
 		if (ctx.tasks) {
 			lines.push(`Tasks:       ${ctx.tasks()}`);
+		}
+		if (ctx.selfRepairStatus) {
+			lines.push(`Self-Repair: ${ctx.selfRepairStatus()}`);
 		}
 		return lines.join("\n");
 	},

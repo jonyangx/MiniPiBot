@@ -220,6 +220,11 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23) },
 	limits: { toolCallLimit: POSITIVE_INT, toolResultMaxChars: POSITIVE_INT },
 	reflection: { enabled: BOOL, turns: POSITIVE_INT },
+	selfRepair: {
+		enabled: BOOL, timeoutMs: POSITIVE_INT, bootTimeoutS: INT_IN(10, 300), reviewTtlMs: POSITIVE_INT,
+		dailyQuota: POSITIVE_INT, cooldownDays: POSITIVE_INT, maxPerFingerprint: POSITIVE_INT, verifyTimeoutS: INT_IN(10, 600),
+		strictProtectedDeny: BOOL,
+	},
 	models: { enabled: STR_ARRAY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },

@@ -91,19 +91,41 @@ export class CodingWorkspace {
 	}
 
 	async run<T>(action: (root: string) => Promise<T>): Promise<T> {
-		const root = this.root();
-		const lockDir = path.join(this.config.stateDir, "coding-locks");
-		fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
-		const lock = path.join(lockDir, createHash("sha256").update(root).digest("hex"));
-		try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); }
-		catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("工作区已有任务运行，请稍后重试。");
-			throw error;
-		}
-		try { return await action(root); }
-		finally {
-			try { fs.rmSync(lock, { force: true }); }
-			catch (error) { log.warn("[coding] workspace lock cleanup failed", error); }
-		}
+		return withWorkspaceRootLock(this.config.stateDir, this.root(), action);
 	}
+}
+
+/** 结构化工作区接口（BRD-012：自修 worktree 适配 CodingWorkspace 的最小形态）。 */
+export interface WorkspaceLike {
+	root(): string;
+	run<T>(action: (root: string) => Promise<T>): Promise<T>;
+}
+
+/**
+ * per-root 跨进程互斥锁（CodingWorkspace.run 的单点实现）：
+ * <stateDir>/coding-locks/<sha256(root)> wx 文件锁；EEXIST → 「工作区已有任务运行」。
+ * 自修 worktree 工作区复用同一把锁，防聊天编码与修复并发进同一棵树。
+ */
+export async function withWorkspaceRootLock<T>(stateDir: string, root: string, action: (root: string) => Promise<T>): Promise<T> {
+	const lockDir = path.join(stateDir, "coding-locks");
+	fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+	const lock = path.join(lockDir, createHash("sha256").update(root).digest("hex"));
+	try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("工作区已有任务运行，请稍后重试。");
+		throw error;
+	}
+	try { return await action(root); }
+	finally {
+		try { fs.rmSync(lock, { force: true }); }
+		catch (error) { log.warn("[coding] workspace lock cleanup failed", error); }
+	}
+}
+
+/** 自修专用工作区：固定 root（git worktree 目录），锁语义与 CodingWorkspace 一致。 */
+export function worktreeWorkspace(root: string, stateDir: string): WorkspaceLike {
+	return {
+		root: () => root,
+		run: <T>(action: (r: string) => Promise<T>) => withWorkspaceRootLock(stateDir, root, action),
+	};
 }

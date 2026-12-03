@@ -7,6 +7,7 @@ import { writeJsonAtomic } from "../config/config-files.ts";
 import type { CodingWorkspace } from "../infra/workspaces.ts";
 import { CodingWorkspace as WorkspaceCtor } from "../infra/workspaces.ts";
 import { log } from "../infra/logger.ts";
+import { emitDiagnostic } from "../infra/diagnostics.ts";
 import type { ChatRouter } from "./router.ts";
 import type { ApprovalGate } from "./approval.ts";
 import type { BotCommand, CommandContext } from "./commands.ts";
@@ -189,10 +190,21 @@ export class TaskWorkOrders {
 		this.now = deps.now ?? Date.now;
 	}
 
+	/** BRD-012：是否存在活动工作单（自修流水线的构建互斥判据）。 */
+	hasActiveWork(): boolean {
+		return this.activeForAnyChat() !== undefined;
+	}
+
 	/** /status 的 Tasks 行。 */
 	statusLine(): string {
 		const running = [...this.records.values()].filter((o) => o.status === "running" || o.status === "pending-approval").length;
 		return running ? `${running} 个进行中工作单（/task status 查看）` : "无进行中工作单";
+	}
+
+	/** 任意会话的活动工作单（BRD-012 构建互斥；内存态即可——编排是本进程的事）。 */
+	private activeForAnyChat(): WorkOrderRecord | undefined {
+		return [...this.records.values()].find((order) =>
+			order.status === "pending-approval" || order.status === "running" || order.status === "paused");
 	}
 
 	/** 活动工作单（同 chatKey 重叠校验/诊断用；内存态 ∪ 盘上记录——重启后仍能拦住重叠）。 */
@@ -355,6 +367,7 @@ export class TaskWorkOrders {
 				if (order.spentMs >= order.budgetMs) {
 					order.status = "budget-exhausted";
 					order.reason = `总预算 ${fmtDuration(order.budgetMs)} 已耗尽`;
+					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）预算耗尽：${order.reason}` });
 					break;
 				}
 				const index = order.currentPhase;
@@ -373,6 +386,7 @@ export class TaskWorkOrders {
 					order.status = "failed";
 					order.failedPhase = index;
 					order.reason = `阶段 ${index + 1} 委派异常：${(error as Error).message.slice(0, 300)}`;
+					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）${order.reason}` });
 					break;
 				}
 				order.spentMs += Math.max(0, this.now() - started);
@@ -382,6 +396,7 @@ export class TaskWorkOrders {
 					order.status = "failed";
 					order.failedPhase = index;
 					order.reason = `阶段 ${index + 1} 失败：${result.reason ?? "委派未返回有效结果"}`.slice(0, 400);
+					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）${order.reason}` });
 					break;
 				}
 				order.summaries[index] = summarizePhase(result.text);

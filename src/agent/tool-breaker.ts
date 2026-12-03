@@ -1,4 +1,5 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { emitDiagnostic } from "../infra/diagnostics.ts";
 import { log } from "../infra/logger.ts";
 
 /**
@@ -62,6 +63,8 @@ export class TurnToolBreaker {
 						if (!breaker.tripped.has(tool.name)) {
 							breaker.tripped.add(tool.name);
 							log.warn("[session] tool loop breaker tripped", { tool: tool.name, limit: breaker.limit });
+							// BRD-012 R1：熔断事件进诊断流（反思输入）。
+							emitDiagnostic({ kind: "tool-breaker", summary: `工具 ${tool.name} 单轮调用超过 ${breaker.limit} 次被熔断（模型疑似循环调用）` });
 						}
 						return {
 							content: [{ type: "text" as const, text: breakerReply(tool.name, breaker.limit) }],

@@ -13,6 +13,9 @@ ExecStart=/usr/bin/node --experimental-strip-types --max-old-space-size=256 src/
 #   将启动器安装到 minipibot 用户可写的 /opt/minipibot/dist/，便于 /update 替换。
 # ExecStart=/opt/minipibot/dist/minipibot run
 #   注意：用 run（前台常驻）；二进制内 start 回退为前台 serve，但语义以 run 为准。
+# BRD-012 R6：自修启动看门狗（防变砖）——active.json 非 phase=restarting 时立即 exit 0（零开销）；
+#   仅当 self-repair 安装后受控重启未就绪时才进入回滚流程。部署时确保脚本可执行（chmod +x）。
+ExecStartPost=/opt/minipibot/scripts/boot-guard.sh
 Restart=always
 RestartSec=5
 MemoryHigh=350M

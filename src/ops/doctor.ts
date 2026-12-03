@@ -6,6 +6,7 @@ import { createBotRuntime } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.ts";
+import { loadProjects, readTransaction, validateProjectRepo } from "./self-repair-store.ts";
 import { readAppVersion } from "./ops.ts";
 import { MAX_LOG_BYTES } from "../infra/logger.ts";
 import { probeBwrap } from "../../tools/coding-sandbox.ts";
@@ -479,6 +480,7 @@ export async function runDoctor(
 		id: "approval", label: "命令审批", status: config.approvalMode === "admin" ? "ok" : "info",
 		detail: `approvalMode=${config.approvalMode}${config.approvalMode === "off" ? "（白名单外命令直接拒绝；run_shell_script 不注入）" : "（run_shell_script 脚本审批执行可用）"}`,
 	});
+	checks.push(...selfRepairChecks(config));
 
 	// ---- 其余 fix（state-dirs 之外的，检查后执行） ----
 	if (opts.fix) {
@@ -492,6 +494,58 @@ export async function runDoctor(
 function pidFilePathLabel(config: AppConfig): string {
 	return path.join(config.stateDir, `${SERVICE_NAME}.pid`);
 }
+
+/**
+ * BRD-012 R8/D5：自修能力体检。
+ * - enabled + self 源码模式：devDependencies（tsc）必须就绪——`npm ci --omit=dev` 的
+ *   默认部署装不出 `npm run build`，D5 要求启用自修的环境保留 devDependencies；
+ * - projects.json 全量校验（路径/git 健康）；
+ * - active.json 残留非终态事务 → 提示处置（boot-rollback CLI）；
+ * - 流水线冻结态提示。
+ */
+function selfRepairChecks(config: AppConfig): DoctorCheck[] {
+	const out: DoctorCheck[] = [];
+	const sr = config.selfRepair;
+	if (!sr.enabled) {
+		out.push({ id: "self-repair", label: "自修闭环", status: "info", detail: "未启用（MINIPIBOT_SELF_REPAIR=1 开启；启用需企微通道 + 审批模式 + devDependencies 就绪）" });
+		return out;
+	}
+	// D5：tsc 就绪检查（self 源码模式门禁需要 npm run build）
+	const tscBin = path.join(config.repoDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+	const tscReady = fs.existsSync(tscBin);
+	out.push({
+		id: "self-repair", label: "自修闭环", status: tscReady ? "ok" : "warn",
+		detail: tscReady
+			? `已启用；devDependencies 就绪（tsc 可用）；bootTimeout=${sr.bootTimeoutS}s；每日配额 ${sr.dailyQuota}`
+			: "已启用，但源码目录缺 typescript（npm ci --omit=dev 的默认部署装不出 tsc）——self 修复门禁会失败",
+		suggestion: tscReady ? undefined : "在源码目录执行 npm install（保留 devDependencies）；或 MINIPIBOT_SELF_REPAIR=1 的环境让 npm ci 不带 --omit=dev（BRD-012 D5）",
+	});
+	// 注册项目健康
+	try {
+		for (const p of loadProjects(config.stateDir)) {
+			try {
+				validateProjectRepo(p.repoDir, config.stateDir);
+				out.push({ id: "self-repair-projects", label: `项目 ${p.name}`, status: "ok", detail: `${p.repoDir}（${p.applyMode}）` });
+			} catch (err) {
+				out.push({ id: "self-repair-projects", label: `项目 ${p.name}`, status: "error", detail: (err as Error).message, suggestion: `minipibot setup project remove ${p.name} 后重新注册` });
+			}
+		}
+	} catch { /* 注册表缺文件 */ }
+	// 残留事务单
+	try {
+		const tx = readTransaction(config.stateDir);
+		if (tx && !["verified", "failed", "delivered", "cancelled", "rolled-back"].includes(tx.phase)) {
+			out.push({
+				id: "self-repair-active", label: "自修事务", status: "warn",
+				detail: `残留未收尾事务 ${tx.repairId}（phase=${tx.phase}）`,
+				suggestion: "minipibot self-repair boot-rollback 回滚；或确认服务健康后人工删除 self-repair/active.json",
+			});
+		}
+	} catch { /* 忽略 */ }
+	return out;
+}
+
+
 
 export function doctorExitCode(checks: DoctorCheck[]): number {
 	return checks.some((c) => c.status === "error") ? 1 : 0;

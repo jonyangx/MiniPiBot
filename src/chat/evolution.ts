@@ -7,7 +7,10 @@ import { log } from "../infra/logger.ts";
 /** 账本上限（1MB）：超出即重写保留后半（进化史按近因保留，jsonl 逐行）。 */
 const MAX_LEDGER_BYTES = 1024 * 1024;
 
-export type EvolutionKind = "correction" | "correction-forgotten" | "skill-adopted" | "skill-installed" | "skill-rejected";
+/** BRD-012 R7：self-repair-* 为自修闭环留痕（verified/自动回滚/人工回滚）。 */
+export type EvolutionKind =
+	| "correction" | "correction-forgotten" | "skill-adopted" | "skill-installed" | "skill-rejected"
+	| "self-repair-verified" | "self-repair-rolled-back" | "self-repair-manual-rollback";
 
 export interface EvolutionEvent {
 	id: string;

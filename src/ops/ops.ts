@@ -149,7 +149,14 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 		step = "git fetch";
 		await git(["fetch", "origin"]);
 		steps.push("git fetch origin ✓");
+		// BRD-012 D2：本地自修提交（autofix/* 合入的本地发布分支提交）默认不 push——
+		// reset --hard origin/<ref> 会丢弃它们；检测到未推送提交时显式警告（不阻止，运营者裁量）。
 		const target = `origin/${deps.updateRef}`;
+		const unpushed = Number((await git(["rev-list", "--count", `${target}..HEAD`]).catch(() => ({ stdout: "0" }))).stdout.trim() || "0");
+		if (unpushed > 0) {
+			log.warn("[ops] update will discard local commits", { unpushed, repo: deps.repoDir });
+			steps.push(`⚠️ 检测到 ${unpushed} 个未推送的本地提交（可能含自修提交 autofix/*）：reset --hard origin/${deps.updateRef} 将丢弃它们，建议先推送或备份分支`);
+		}
 		step = "版本比对";
 		const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
 		const remote = (await git(["rev-parse", target])).stdout.trim();

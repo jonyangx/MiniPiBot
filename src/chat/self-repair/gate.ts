@@ -1,0 +1,132 @@
+import path from "node:path";
+import type { AppConfig } from "../../config/config.ts";
+import { redactText } from "../../infra/diagnostics.ts";
+import type { ResolvedProject } from "../../ops/self-repair-store.ts";
+import { SELF_PROTECTED_DEFAULTS } from "../../ops/self-repair-store.ts";
+import { diffNameStatus, fileDiff, hostExec, NPM_TIMEOUT_MS } from "../../ops/self-repair-git.ts";
+import type { HostRun } from "../../ops/self-repair-git.ts";
+import { splitCommand } from "../../ops/self-repair-install.ts";
+
+/**
+ * BRD-012 R4：安装前验证门禁（宿主确定性执行，不经模型转译）+ R3 安全红线扫描。
+ * - self：npm run build → npm test（二进制模式的 build-bin 试编挪到安装阶段单次执行，
+ *   避免 Pi 2GB 双次编译——有意偏离 BRD R4.1 原文，资源纪律优先）；
+ * - 外部项目：buildCmd? → testCmd?（缺 testCmd → noAutoTests，卡片强制人工确认）；
+ * - 失败摘录脱敏限长，回喂修复子会话（≤2 轮自修迭代）。
+ */
+
+export interface GateDeps {
+	config: AppConfig;
+	run?: HostRun;
+}
+
+export interface GateStep {
+	cmd: string;
+	ok: boolean;
+	durationMs: number;
+}
+
+export interface GateReport {
+	passed: boolean;
+	steps: GateStep[];
+	/** 失败摘录（脱敏 + 限长），供修复子会话迭代。 */
+	failureExcerpt?: string;
+	/** 外部项目缺 testCmd：门禁以人工确认为准。 */
+	noAutoTests?: boolean;
+}
+
+const EXCERPT_CHARS = 4000;
+
+export async function runGateChecks(deps: GateDeps, opts: { project: ResolvedProject; cwd: string }): Promise<GateReport> {
+	const run = deps.run ?? hostExec;
+	const steps: GateStep[] = [];
+	const project = opts.project;
+	const buildCmd = project.isSelf ? "npm run build" : project.buildCmd;
+	const testCmd = project.isSelf ? "npm test" : project.testCmd;
+
+	for (const cmd of [buildCmd, testCmd].filter((c): c is string => !!c)) {
+		const started = Date.now();
+		let ok = true;
+		let output = "";
+		try {
+			const argv = splitCommand(cmd);
+			const result = await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, opts.cwd);
+			output = `${result.stdout}\n${result.stderr}`;
+		} catch (err) {
+			ok = false;
+			const e = err as Error & { stdout?: string; stderr?: string };
+			output = `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message}`;
+		}
+		steps.push({ cmd, ok, durationMs: Date.now() - started });
+		if (!ok) {
+			return {
+				passed: false,
+				steps,
+				failureExcerpt: redactText(output.slice(-EXCERPT_CHARS), deps.config.sensitivePatterns),
+			};
+		}
+	}
+	return { passed: true, steps, noAutoTests: !project.isSelf && !testCmd ? true : undefined };
+}
+
+/* ---------------- 红线扫描（R3.3，宿主确定性，不信任模型自述） ---------------- */
+
+export interface RedlineResult {
+	/** 硬拒（strictProtectedDeny 命中 / 越界路径）——fail-closed 直接失败。 */
+	blocked: boolean;
+	blockedFiles: string[];
+	/** 高风险触碰（审阅卡顶部标红 + 禁免审 + 强制闸门 2）。 */
+	highRisk: string[];
+	sensitiveHits: string[];
+	files: Array<{ status: string; file: string }>;
+}
+
+function matchPattern(file: string, pattern: string): boolean {
+	const p = pattern.endsWith("/") ? pattern : pattern;
+	return file === p || file.startsWith(p) || (p.startsWith("*") && file.endsWith(p.slice(1)));
+}
+
+/** 依赖清单变更（D5 安装行为 + 卡片风险提示）。 */
+export function touchesDependencyManifest(files: Array<{ file: string }>): boolean {
+	return files.some((f) => f.file === "package.json" || f.file === "package-lock.json");
+}
+
+export async function redlineScan(deps: GateDeps & { run?: HostRun }, opts: {
+	project: ResolvedProject; repoDir: string; fromCommit: string;
+}): Promise<RedlineResult> {
+	const run = deps.run ?? hostExec;
+	const files = await diffNameStatus(run, opts.repoDir, opts.fromCommit).catch(() => []);
+	const protectedList = [
+		...(opts.project.isSelf ? SELF_PROTECTED_DEFAULTS : []),
+		...(opts.project.protectedPaths ?? []),
+	];
+	const blockedFiles: string[] = [];
+	const highRisk: string[] = [];
+	const sensitiveHits: string[] = [];
+	for (const { file } of files) {
+		// 越界判定：diff 出现绝对路径 / 越出仓库的相对跳转 → fail-closed
+		if (file.startsWith("/") || file.split("/").includes("..")) {
+			blockedFiles.push(file);
+			continue;
+		}
+		if (protectedList.some((p) => matchPattern(file, p))) highRisk.push(file);
+		if (deps.config.sensitivePatterns.some((p) => p && file.toLowerCase().includes(p.toLowerCase()))) sensitiveHits.push(file);
+	}
+	const blocked = deps.config.selfRepair.strictProtectedDeny && highRisk.length > 0;
+	return {
+		blocked: blocked || blockedFiles.length > 0,
+		blockedFiles: blocked ? [...blockedFiles, ...(blocked && deps.config.selfRepair.strictProtectedDeny ? highRisk : [])] : blockedFiles,
+		highRisk: [...new Set([...highRisk, ...sensitiveHits])],
+		sensitiveHits,
+		files,
+	};
+}
+
+/** 审阅卡高危文件的逐文件 diff 摘录（≤3 文件 × 60 行）。 */
+export async function redlineExcerpts(run: HostRun, repoDir: string, fromCommit: string, files: string[]): Promise<string> {
+	const out: string[] = [];
+	for (const file of files.slice(0, 3)) {
+		out.push(`【${file}】`, await fileDiff(run, repoDir, fromCommit, file, 3000).catch(() => "（diff 不可用）"));
+	}
+	return out.join("\n").slice(0, 9000);
+}

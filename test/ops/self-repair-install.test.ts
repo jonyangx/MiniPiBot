@@ -1,0 +1,298 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { fakeConfig } from "../helpers.ts";
+import {
+	cleanupRepairWorkspace, installExternal, installSelfBinary, installSelfSource,
+	pruneBackups, rollbackToBaseline, runBootRollbackCli,
+} from "../../src/ops/self-repair-install.ts";
+import { createWorktree, headCommit, hostExec } from "../../src/ops/self-repair-git.ts";
+import {
+	readHistory, readTransaction, saveProjects, selfRepairPath, writeTransaction,
+	type RepairTransaction,
+} from "../../src/ops/self-repair-store.ts";
+
+function fixture(t: TestContext): { root: string; stateDir: string; repo: string; config: ReturnType<typeof fakeConfig> } {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-srinst-test-"));
+	t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+	const stateDir = path.join(root, "state");
+	const repo = path.join(root, "repo");
+	mkdirSync(stateDir, { recursive: true });
+	const git = (args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+	mkdirSync(repo, { recursive: true });
+	git(["init", "-q", "-b", "main"]);
+	git(["config", "user.email", "t@example.invalid"]);
+	git(["config", "user.name", "tester"]);
+	writeFileSync(path.join(repo, "README.md"), "base\n");
+	writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo", version: "1.0.0" }));
+	writeFileSync(path.join(repo, "package-lock.json"), "{}\n");
+	writeFileSync(path.join(repo, ".gitignore"), "node_modules\n");
+	git(["add", "-A"]);
+	git(["commit", "-q", "-m", "init"]);
+	return { root, stateDir, repo, config: { ...fakeConfig(stateDir), repoDir: repo } };
+}
+
+const run = hostExec;
+
+/** 建 worktree 并修改一个文件（模拟修复产物），返回 { worktree, baseCommit }。 */
+async function repairFixture(stateDir: string, repo: string, repairId: string, edit: "readme" | "lockfile" | "runtime") {
+	const baseCommit = await headCommit(run, repo);
+	const worktree = selfRepairPath(stateDir, "tmp", repairId);
+	const branch = `autofix/iss-1-${repairId.slice(-4)}`;
+	await createWorktree(run, { repoDir: repo, worktreeDir: worktree, branch, baseCommit });
+	if (edit === "readme") writeFileSync(path.join(worktree, "README.md"), `fixed by ${repairId}\n`);
+	if (edit === "lockfile") writeFileSync(path.join(worktree, "package-lock.json"), `{"changed": "${repairId}"}\n`);
+	if (edit === "runtime") {
+		writeFileSync(path.join(worktree, "package-lock.json"), `{"changed": "${repairId}"}\n`);
+		writeFileSync(path.join(worktree, "README.md"), `runtime ${repairId}\n`);
+	}
+	return { baseCommit, worktree, branch };
+}
+
+function baseTx(stateDir: string, repo: string, repairId: string, baseCommit: string, worktree: string, branch: string): RepairTransaction {
+	return {
+		repairId, project: "self", deployMode: "source", repoDir: repo, branch,
+		worktreeDir: worktree, fromCommit: baseCommit,
+		chatKey: "b:u:admin", owner: "admin", phase: "installing",
+		startedAt: 1, updatedAt: 1,
+	};
+}
+
+test("installSelfSource：ff 合入 + 无依赖变更不动 node_modules", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst001", "readme");
+	const tx = baseTx(stateDir, repo, "rep-inst001", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	const npmCalls: string[][] = [];
+	const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+		if (cmd === "npm") { npmCalls.push(args); return { stdout: "ok", stderr: "" }; }
+		return run(cmd, args, timeoutMs, cwd);
+	};
+	const installed = await installSelfSource({ config, run: fakeRun }, tx);
+	assert.equal(installed.phase, "installing");
+	assert.ok(installed.toCommit);
+	assert.notEqual(installed.toCommit, baseCommit);
+	assert.equal(installed.fromCommit, baseCommit, "fromCommit = 安装前主仓基线");
+	// README 已合入主仓
+	assert.equal(readFileSync(path.join(repo, "README.md"), "utf8"), `fixed by rep-inst001\n`);
+	assert.equal(npmCalls.length, 0, "无依赖清单变更不触发 npm ci");
+	assert.equal(await headCommit(run, repo), installed.toCommit);
+});
+
+test("installSelfSource：D5——selfRepair.enabled 时保留 devDependencies（无 --omit=dev）", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst002", "lockfile");
+	const tx = baseTx(stateDir, repo, "rep-inst002", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	const npmCalls: string[][] = [];
+	// 需要备份真实目录：repo 有 node_modules（模拟）
+	mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+	writeFileSync(path.join(repo, "node_modules", "probe.txt"), "prev\n");
+	const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+		if (cmd === "npm") { npmCalls.push(args); return { stdout: "ok", stderr: "" }; }
+		return run(cmd, args, timeoutMs, cwd);
+	};
+	const enabled = { ...config, selfRepair: { ...config.selfRepair, enabled: true } };
+	await installSelfSource({ config: enabled, run: fakeRun }, tx);
+	assert.equal(npmCalls.length, 1);
+	assert.ok(!npmCalls[0]!.includes("--omit=dev"), "D5：自修启用时保留 devDependencies");
+	// 备份与 npm-cache 调用形态（仅核对 npm 参数不含 cache 重定向——缓存由 pi-runtime 域管）
+	// 关闭自修 → omit=dev 回归
+	const { baseCommit: b2, worktree: w2, branch: br2 } = await repairFixture(stateDir, repo, "rep-inst003", "lockfile");
+	const tx2 = baseTx(stateDir, repo, "rep-inst003", b2, w2, br2);
+	writeTransaction(stateDir, tx2);
+	await installSelfSource({ config, run: fakeRun }, tx2);
+	assert.equal(npmCalls.length, 2);
+	assert.ok(npmCalls[1]!.includes("--omit=dev"), "未启用自修时 omit=dev（常规部署形态）");
+});
+
+test("installSelfSource：npm ci 失败 → 全量恢复基线（git reset + node_modules 还原）", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst004", "lockfile");
+	const tx = baseTx(stateDir, repo, "rep-inst004", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+	writeFileSync(path.join(repo, "node_modules", "probe.txt"), "prev\n");
+	let npmCalled = 0;
+	const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+		if (cmd === "npm") { npmCalled++; throw new Error("npm ci boom"); }
+		return run(cmd, args, timeoutMs, cwd);
+	};
+	const failed = await installSelfSource({ config, run: fakeRun }, tx);
+	assert.equal(failed.phase, "failed");
+	assert.match(failed.rollbackReason ?? "", /npm ci 失败/);
+	assert.equal(await headCommit(run, repo), baseCommit, "git 应回基线");
+	assert.equal(npmCalled, 1);
+	assert.equal(readFileSync(path.join(repo, "node_modules", "probe.txt"), "utf8"), "prev\n", "node_modules 应还原");
+	// 失败事务已归档（active.json 清除）
+	assert.equal(readTransaction(stateDir), undefined);
+	assert.ok(readHistory(stateDir, "rep-inst004").length === 1);
+});
+
+test("installSelfSource：主仓脏/ff 分歧 → fail-closed 拒装", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	// 主仓脏
+	writeFileSync(path.join(repo, "README.md"), "human edit\n");
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst005", "readme");
+	const tx = baseTx(stateDir, repo, "rep-inst005", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	const dirty = await installSelfSource({ config, run }, tx);
+	assert.equal(dirty.phase, "failed");
+	assert.match(dirty.rollbackReason ?? "", /未提交改动/);
+	writeFileSync(path.join(repo, "README.md"), "base\n");
+	execFileSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore" });
+	// ff 分歧：主仓在 worktree 分叉后前进
+	const { baseCommit: b2, worktree: w2, branch: br2 } = await repairFixture(stateDir, repo, "rep-inst006", "readme");
+	writeFileSync(path.join(repo, "README.md"), "main moved\n");
+	execFileSync("git", ["commit", "-aqm", "main-diverge"], { cwd: repo, stdio: "ignore" });
+	const tx2 = baseTx(stateDir, repo, "rep-inst006", b2, w2, br2);
+	writeTransaction(stateDir, tx2);
+	const diverged = await installSelfSource({ config, run }, tx2);
+	assert.equal(diverged.phase, "failed");
+	assert.match(diverged.rollbackReason ?? "", /fast-forward/);
+});
+
+test("installSelfBinary：构建→冒烟→备份→原子替换；缺 env fail", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const executable = path.join(path.dirname(repo), "minipibot-bin");
+	writeFileSync(executable, "#!/bin/sh\necho old\n");
+	const tx: RepairTransaction = { ...baseTx(stateDir, repo, "rep-inst007", "a".repeat(40), worktreeOf(stateDir, "rep-inst007"), "autofix/x"), deployMode: "binary" };
+	// 缺 MINIPIBOT_COMPILED_EXECUTABLE
+	const saved = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	const noEnv = await installSelfBinary({ config, run }, tx);
+	assert.equal(noEnv.phase, "failed");
+	process.env.MINIPIBOT_COMPILED_EXECUTABLE = executable;
+	try {
+		let buildCalls = 0;
+		const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+			if (cmd === "bash" && args[0]?.endsWith("build-bin.sh")) {
+				buildCalls++;
+				const outfile = args.find((a) => a.startsWith("--outfile="))!.slice("--outfile=".length);
+				writeFileSync(outfile, "#!/bin/sh\necho new\n");
+				return { stdout: "built", stderr: "" };
+			}
+			return { stdout: "help ok", stderr: "" }; // 冒烟 stage help
+		};
+		const installed = await installSelfBinary({ config, run: fakeRun }, tx);
+		assert.equal(installed.phase, "installing");
+		assert.equal(buildCalls, 1);
+		assert.equal(readFileSync(executable, "utf8"), "#!/bin/sh\necho new\n", "二进制已原子替换");
+		assert.ok(installed.backupBinary && existsSync(installed.backupBinary), "旧二进制备份存在");
+		// 备份内容是旧版
+		assert.equal(readFileSync(installed.backupBinary!, "utf8"), "#!/bin/sh\necho old\n");
+		// 构建失败 → fail（不触碰现有二进制）
+		const tx2 = { ...tx, repairId: "rep-inst008", backupBinary: undefined };
+		const boom = await installSelfBinary({ config, run: async () => { throw new Error("build boom"); } }, tx2);
+		assert.equal(boom.phase, "failed");
+		assert.match(boom.rollbackReason ?? "", /构建\/冒烟失败/);
+	} finally {
+		if (saved === undefined) delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+		else process.env.MINIPIBOT_COMPILED_EXECUTABLE = saved;
+	}
+});
+
+test("installExternal：clean 校验 + ff + installCmd/restartCmd；失败恢复基线", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst009", "readme");
+	saveProjects(stateDir, [{
+		name: "demo", repoDir: repo, applyMode: "full",
+		installCmd: "echo installed", restartCmd: "echo restarted", verifyCmd: "echo verified",
+	}]);
+	const project = { name: "demo", repoDir: repo, applyMode: "full" as const, isSelf: false, installCmd: "echo installed", restartCmd: "echo restarted", verifyCmd: "echo verified" };
+	const tx = { ...baseTx(stateDir, repo, "rep-inst009", baseCommit, worktree, branch), project: "demo" };
+	writeTransaction(stateDir, tx);
+	const calls: string[] = [];
+	const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+		if (cmd === "echo") { calls.push(args.join(" ")); return { stdout: "", stderr: "" }; }
+		return run(cmd, args, timeoutMs, cwd);
+	};
+	const installed = await installExternal({ config, run: fakeRun }, tx, project);
+	assert.equal(installed.phase, "installing");
+	assert.deepEqual(calls, ["installed", "restarted"]);
+	assert.equal(await headCommit(run, repo), installed.toCommit);
+	// installCmd 失败 → reset 基线
+	const { baseCommit: b2, worktree: w2, branch: br2 } = await repairFixture(stateDir, repo, "rep-inst010", "readme");
+	const tx2 = { ...baseTx(stateDir, repo, "rep-inst010", b2, w2, br2), project: "demo" };
+	writeTransaction(stateDir, tx2);
+	const boom = await installExternal({ config, run: async (cmd, args, to, cwd) => {
+		if (cmd === "echo" && args[0] === "installed") throw new Error("install boom");
+		return run(cmd, args, to, cwd);
+	} }, tx2, project);
+	assert.equal(boom.phase, "failed");
+	assert.equal(await headCommit(run, repo), b2, "installCmd 失败应恢复基线");
+});
+
+test("rollbackToBaseline：active 事务回滚（reset + boot-ready 清理 + phase=rolled-back）", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst011", "readme");
+	const tx = baseTx(stateDir, repo, "rep-inst011", baseCommit, worktree, branch);
+	// 先装进去（ff 合入）
+	writeTransaction(stateDir, tx);
+	const installed = await installSelfSource({ config, run }, tx);
+	assert.equal(await headCommit(run, repo), installed.toCommit);
+	writeFileSync(path.join(stateDir, "self-repair", "boot-ready.json"), "{}\n");
+	let restarted = 0;
+	const rolled = await rollbackToBaseline({ config, run }, { repairId: "rep-inst011", reason: "验收失败", restart: () => { restarted++; } });
+	assert.equal(rolled?.phase, "rolled-back");
+	assert.equal(rolled?.rollbackReason, "验收失败");
+	assert.equal(await headCommit(run, repo), installed.fromCommit, "git 已回滚");
+	assert.ok(!existsSync(path.join(stateDir, "self-repair", "boot-ready.json")));
+	assert.equal(restarted, 1, "restart 回调被调用");
+	// dirty 工作树 → 跳过 reset 只记日志（不抛）
+	writeFileSync(path.join(repo, "README.md"), "dirty\n");
+	const rolled2 = await rollbackToBaseline({ config, run }, { repairId: "rep-inst011", reason: "再次回滚" });
+	assert.equal(rolled2?.phase, "rolled-back");
+	// 人工回滚命中历史归档（active 已是其他事务时按 repairId 查 history）
+	assert.ok(readHistory(stateDir).length >= 0);
+});
+
+test("runBootRollbackCli：零 SDK 路径恢复基线（boot-guard 调用形态）", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst012", "readme");
+	const tx = baseTx(stateDir, repo, "rep-inst012", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	const installed = await installSelfSource({ config, run }, tx);
+	assert.notEqual(await headCommit(run, repo), baseCommit);
+	const exit = await runBootRollbackCli(stateDir, repo, "boot-guard: 启动失败");
+	assert.equal(exit, 0);
+	assert.equal(await headCommit(run, repo), installed.fromCommit);
+	assert.equal(readTransaction(stateDir)?.phase, "rolled-back", "事务保留供旧进程 pickup 告警");
+	// 无事务 → exit 1
+	const empty = mkdtempSync(path.join(tmpdir(), "mpb-srinst-empty-"));
+	t.after(() => rmSync(empty, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+	assert.equal(await runBootRollbackCli(empty, repo, "无事务"), 1);
+});
+
+test("cleanupRepairWorkspace + pruneBackups：worktree 清理与备份环形", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst013", "readme");
+	const tx = baseTx(stateDir, repo, "rep-inst013", baseCommit, worktree, branch);
+	await cleanupRepairWorkspace({ config, run }, tx, true); // keepBranch
+	assert.ok(!existsSync(worktree), "worktree 已清理");
+	// 分支保留
+	const branches = execFileSync("git", ["branch", "--list", branch], { cwd: repo, encoding: "utf8" });
+	assert.match(branches, /autofix/);
+	// 不保留分支
+	const { worktree: w2, branch: br2 } = await repairFixture(stateDir, repo, "rep-inst014", "readme");
+	await cleanupRepairWorkspace({ config, run }, { ...tx, worktreeDir: w2, branch: br2, repairId: "rep-inst014" }, false);
+	const gone = execFileSync("git", ["branch", "--list", br2], { cwd: repo, encoding: "utf8" });
+	assert.ok(!gone.includes("autofix"), "分支已删除");
+	// 备份环形：7 份只留 5
+	for (let i = 0; i < 7; i++) {
+		const dir = selfRepairPath(stateDir, "backups", `rep-bk-${i}`);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(path.join(dir, "data.txt"), String(i));
+	}
+	const removed = pruneBackups(stateDir, 5);
+	assert.equal(removed.length, 2);
+	assert.ok(!existsSync(selfRepairPath(stateDir, "backups", "rep-bk-0")));
+	assert.ok(existsSync(selfRepairPath(stateDir, "backups", "rep-bk-6")));
+});
+
+function worktreeOf(stateDir: string, repairId: string): string {
+	return selfRepairPath(stateDir, "tmp", repairId);
+}

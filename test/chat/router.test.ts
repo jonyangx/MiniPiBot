@@ -685,3 +685,17 @@ test("resume 轮等同普通轮：/stop 可中止在途续跑", async () => {
 		assert.match(answer!, /已停止本轮处理/);
 	} finally { await router.disposeAll(); }
 });
+
+test("BRD-012 R1：runTurn 抛错计入 onTurnResult error 车道并原样上抛", async (t) => {
+	const reasons: Array<[string, string, string]> = [];
+	const session = new FakeSession();
+	session.prompt = async () => { throw new Error("retry exhausted"); };
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
+		onTurnResult: (key, input, reason) => { reasons.push([key, input, reason]); },
+		create: async () => ({ session, key: "a" }) });
+	try {
+		await assert.rejects(router.handle("a", "boom", meta), /retry exhausted/);
+		await flush();
+		assert.deepEqual(reasons, [["a", "boom", "error"]]);
+	} finally { await router.disposeAll(); }
+});

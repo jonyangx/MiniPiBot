@@ -12,6 +12,8 @@ import { loadConfig, type AppConfig } from "../config/config.ts";
 import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { readAppVersion, systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
+import { runBootRollbackCli } from "../ops/self-repair-install.ts";
+import { readTransaction } from "../ops/self-repair-store.ts";
 import type { ProgressSink } from "../chat/progress.ts";
 import type { ChatMeta } from "../chat/router.ts";
 import { ChatRouter } from "../chat/router.ts";
@@ -202,6 +204,40 @@ function safeLoadConfig(): AppConfig | null {
 	}
 }
 
+/**
+ * BRD-012：`minipibot self-repair` 子命令（boot-guard.sh 与人工回滚通道）。
+ * 零 SDK 依赖（stdlib + store/git 模块），坏配置/坏运行时也不阻塞回滚。
+ * 动词：boot-rollback [repairId]（看门狗回滚）、status（事务单状态）。
+ */
+function runSelfRepairCli(argv: string[]): number {
+	const verb = (argv[0] ?? "").trim().toLowerCase();
+	const stateDir = process.env.MINIPIBOT_STATE_DIR || path.join(os.homedir(), ".minipibot");
+	const repoDir = process.env.MINIPIBOT_REPO_DIR || process.cwd();
+	if (verb === "boot-rollback") {
+		const reason = argv.slice(1).filter((a) => !a.startsWith("--")).join(" ") || "boot watchdog rollback";
+		const repairId = /--repair-id[= ](\S+)/.exec(argv.join(" "))?.[1];
+		void runBootRollbackCli(stateDir, repoDir, repairId ? `${reason}（${repairId}）` : reason)
+			.then((code) => process.exit(code))
+			.catch((err) => {
+				console.error("[self-repair]", err);
+				process.exit(1);
+			});
+		return 0; // 实际退出码由上面的 process.exit 决定（bin-entry 以 resolve 后 exit 为约定）
+	}
+	if (verb === "status") {
+		const tx = readTransaction(stateDir);
+		if (!tx) {
+			console.log("无活动自修事务。");
+			return 0;
+		}
+		console.log(JSON.stringify(tx, null, 2));
+		return 0;
+	}
+	console.error("用法：minipibot self-repair boot-rollback [repairId] | status");
+	return 2;
+}
+
+
 async function runDoctorCommand(config: AppConfig, fix: boolean): Promise<number> {
 	console.log(`minipibot doctor${fix ? " --fix" : ""}（state: ${config.stateDir}）`);
 	const checks = await runDoctor(config, { fix });
@@ -349,6 +385,11 @@ function serveForever(): Promise<number> {
 }
 
 export async function main(argv: string[]): Promise<number> {
+	// BRD-012 R6：self-repair 回滚命令必须在 safeLoadConfig 之前拦截——坏配置
+	// （恰可能由一次失败的自修引入）不能堵死回滚通道。实现零 SDK 依赖。
+	if ((argv[0] ?? "").trim().toLowerCase() === "self-repair") {
+		return runSelfRepairCli(argv.slice(1));
+	}
 	const cmd = parseCommand(argv);
 	if (!cmd || cmd === "help") {
 		process.stdout.write(USAGE);

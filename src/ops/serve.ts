@@ -29,7 +29,13 @@ import { createCodingBashGate } from "../chat/assembly.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
-import { Postmortem, recordFailure } from "../chat/postmortem.ts";
+import { Postmortem } from "../chat/postmortem.ts";
+import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
+import { SelfRepairManager } from "../chat/self-repair/repair.ts";
+import { IssueStore, GovernanceStore } from "./self-repair-store.ts";
+import { writeBootReady, surveyBootState } from "./boot-recovery.ts";
+import { readTransaction } from "./self-repair-store.ts";
+import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { correctionCommand, commitmentCommand, evolutionCommand } from "../chat/commands.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
@@ -58,8 +64,11 @@ export async function serveMain(): Promise<void> {
 	const run = beginRun(config, { refuseLive: () => 3 });
 	if (run.prior?.kind === "live") throw new Error("另一个服务进程仍存活，请先检查 minipibot status");
 	activeConfig = config;
+	// BRD-012 R1：诊断事件流 sink（采集点经模块级 emitDiagnostic 落盘，self-repair 反思消费）。
+	setDiagnosticSink((event) => recordDiagnostic(config, event));
 	if (run.prior?.kind === "stale-unclean" || run.prior?.kind === "unclean") {
 		log.warn("[recovery] 上次运行未正常收尾，原因需结合系统日志确认", run.prior.kind);
+		recordDiagnostic(config, { kind: "unclean-exit", summary: `上次运行非正常退出（${run.prior.kind}）${run.prior.detail ? `：${run.prior.detail}` : ""}` });
 	}
 	log.info("[minipibot] starting", { node: process.version, rss: process.memoryUsage().rss });
 	const { enabled, botId, secret, notifyChatid } = config.wecom;
@@ -99,6 +108,8 @@ export async function serveMain(): Promise<void> {
 				router.note(event.chatKey, approvalOutcomeNote(event));
 				// BRD-005：/deny/超时/替换——未批准的工作单转 cancelled（终态，不可 resume）。
 				workOrders?.handleApprovalOutcome(event);
+				// BRD-012 R4：自修审阅卡同语义（未批准 → 修复转取消，分支保留）。
+				selfRepair?.handleApprovalOutcome(event);
 				// BRD-009 R2/R5：分类唤醒（executed: command/script/mount + expired；denied/
 				// superseded/task 仅被动 note）+ 总开关（热加载键 approval.resume，读点每次取值）。
 				if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
@@ -110,7 +121,11 @@ export async function serveMain(): Promise<void> {
 				}).catch((err: unknown) => log.warn("[approval] resume turn failed:", (err as Error).message));
 			},
 			// BRD-005 R1：工作单批准即宿主编排器启动（回执立即返回，编排后台继续）。
-			executeTask: async (taskId) => workOrders?.start(taskId) ?? `${ICON.warn} 任务工作单未启用。`,
+			// BRD-012 R4：rep- 前缀 = 自修发布审阅卡（闸门 2）→ SelfRepairManager.executeTask。
+			executeTask: async (taskId) => {
+				if (taskId.startsWith("rep-")) return selfRepair?.executeTask(taskId) ?? `${ICON.warn} 自修流水线未启用。`;
+				return workOrders?.start(taskId) ?? `${ICON.warn} 任务工作单未启用。`;
+			},
 			// BRD-004 R3：挂载授权卡复用三级作用域——always 持久化 sandbox-grants.json、
 			// session/once 记动态 TTL；黑名单在 authority.grant 内再校验一次（纵深）。
 			mountGranted: (host) => sandbox.authority.isGranted(host),
@@ -227,6 +242,46 @@ export async function serveMain(): Promise<void> {
 			}
 		},
 	});
+	// BRD-012 R1/R3-R7：自我反思 + 受控修复流水线（selfRepair.enabled 时启用）。
+	// 反思接管每日 behavior 车道（postmortem 不再重复推送）；修复需审批通道出卡。
+	const adminBroadcast = async (text: string) => {
+		const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
+		if (client && admins.length) {
+			for (const userid of admins) await client.pushMarkdown(userid, text).catch(() => undefined);
+		} else {
+			log.info("[self-repair] notification", { text: text.slice(0, 300) });
+		}
+	};
+	let selfRepair: SelfRepairManager | undefined;
+	let selfReflection: SelfReflection | undefined;
+	if (config.selfRepair.enabled) {
+		const issues = new IssueStore(config.stateDir);
+		const governance = new GovernanceStore(config.stateDir);
+		selfReflection = new SelfReflection({
+			config,
+			ask: createOneShotAsk(config, runtime),
+			notify: async (_chatKey, text) => { await adminBroadcast(text); },
+			issues,
+		});
+		if (approvalGate && client) {
+			selfRepair = new SelfRepairManager({
+				config,
+				runtime: { modelRuntime: runtime.modelRuntime, model: runtime.model },
+				approvalGate,
+				getRouter: () => router,
+				push: async (_chatKey, text) => { await adminBroadcast(text); },
+				restart: () => opsDeps.restart(),
+				platformHealth: () => (client ? client.statusLabel() : "离线模式（MINIPIBOT_WECOM_ENABLED=0）"),
+				bashGateFor: (chatKey, fromUserid) => createCodingBashGate(config, runtime, approvalGate, { chatKey, fromUserid, isGroup: false }),
+				codingBusy: () => !!workOrders?.hasActiveWork(),
+				issues,
+				governance,
+				reflection: selfReflection,
+			});
+		} else {
+			log.warn("[self-repair] MINIPIBOT_SELF_REPAIR=1 已开启，但缺少企微通道或审批模式——修复流水线不启用（反思仍运行）");
+		}
+	}
 	// 信任升级追踪：create 回调记录会话创建时的信任档位；配对完成后下一条消息发现提升
 	// （none/all-users → admin）即回收空闲会话重建（免 /new；在途会话等本轮结束后下一条消息）。
 	const lastTrust = new Map<string, string>();
@@ -262,7 +317,7 @@ export async function serveMain(): Promise<void> {
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		// 命令注册表：默认命令 + WeCom 配对指令 + skill 反思处理（配对仅通道形态注入）。
-		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : [])],
+		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : [])],
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
 		sessionMaxBytes: config.sessionMaxBytes,
 		// /status 的 Connected Platforms 行：wecom 连接状态实时可查。
@@ -271,8 +326,8 @@ export async function serveMain(): Promise<void> {
 		appVersion: () => appVersion,
 		// 命令事件钩子：注册表命令（/models、/model、/status）命中即回调。
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
-		// 失败采集（复盘输入）：超时/空回复记入样本队列。
-		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordFailure(config, chatKey, input, reason); },
+		// 失败采集（复盘输入）：超时/空回复/异常记入样本队列 + 诊断事件流（BRD-012 R1）。
+		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason); },
 		// BRD-011 R5：成功轮喂记忆候选（observe fire-and-forget，不占聊天轮；权限档位用于跳过 none）。
 		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
 		// pending 感知（R3）：每轮 LLM 输入前注入当前待批事项摘要+剩余时间。
@@ -281,6 +336,8 @@ export async function serveMain(): Promise<void> {
 		sandboxStatus: () => sandboxStatusLine(config),
 		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
+		// BRD-012 R7：自修流水线状态（/status Self-Repair 行）。
+		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
 		// BRD-011 R4：历史检索（未启用时 undefined → /memory search 报未启用）。
 		memoryHistory: memoryHistory ? {
 			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
@@ -369,6 +426,19 @@ ${instruction}`),
 		a2aClose = handle.close;
 		log.info("[a2a] inbound server on", `${config.a2aServerBind}:${handle.port}（skills: ${config.a2aSkills.join(",") || "无"}）`);
 	}
+	// BRD-012 R6：启动看门狗协议 TS 侧（在通道启动前完成——离线模式同样生效）。
+	// phase=restarting（本进程就是刚自修重启的新实例）→ 写就绪握手 + 异步验收；
+	// 其余 pickup（rolled-back 告警 / 中断恢复）→ 异步处置。shell 看门狗（boot-guard.sh）
+	// 在就绪窗口内等握手，超时/崩溃由它回滚——两侧以 active.json + boot-ready.json 为唯一事实源。
+	const bootTx = readTransaction(config.stateDir);
+	if (bootTx?.phase === "restarting") {
+		writeBootReady(config, { repairId: bootTx.repairId, pid: process.pid, commit: appVersion });
+		selfRepair?.beginVerify(bootTx);
+		log.info("[self-repair] boot-ready 已写，重启后验收异步执行", { repairId: bootTx.repairId });
+	} else {
+		const pickup = surveyBootState(config);
+		if (pickup) void selfRepair?.handlePickup(pickup);
+	}
 	client?.start(async (m) => {
 		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		const started = Date.now();
@@ -381,9 +451,11 @@ ${instruction}`),
 			if (attachmentReply != null) return attachmentReply;
 			if (m.text.trim().toLowerCase() === "/stop") {
 				// BRD-005 R3：/stop 先中止工作单编排（在途阶段 abort），再中止会话轮。
+				// BRD-012 R3：同语义中止在途自修（analyze/fix/gating 阶段）。
 				const stoppedOrder = workOrders?.stop(m.chatKey) ?? false;
+				const stoppedRepair = selfRepair?.stop(m.chatKey) ?? false;
 				const stoppedTurn = router.stop(m.chatKey);
-				if (stoppedOrder || stoppedTurn) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
+				if (stoppedOrder || stoppedRepair || stoppedTurn) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
 				return `${ICON.info} 当前没有正在处理的任务。`;
 			}
 			// /clear：清空所有会话（内存 + <stateDir>/sessions/ JSONL；/model /thinking 选择记忆一并清）。
@@ -472,6 +544,10 @@ ${instruction}`),
 		void codingBackend.sweep?.();
 		void containerPruner.maybeRun();
 		void workflows?.tick();
+		// BRD-012：自修流水线 tick（每日反思 + 验收超时看护）；未启用时维持 postmortem
+		// behavior 车道（修复 serve 形态此前缺失的每日复盘接线——仅 cli 形态有）。
+		if (config.selfRepair.enabled) { void selfRepair?.tick(); }
+		else { void postmortem.maybeRun(); }
 	}, 60_000);
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
@@ -491,6 +567,7 @@ ${instruction}`),
 			a2aClose?.(),
 			approvalGate?.close(),
 			workOrders?.close(),
+			selfRepair?.close(),
 			workflows?.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),

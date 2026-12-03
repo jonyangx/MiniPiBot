@@ -66,6 +66,8 @@ interface PendingCommand {
 	/** 批准时记录的作用域（run 阶段传给 executeMount：once/session/always）。 */
 	scope?: string;
 	expires: number;
+	/** 本次 pending 实际使用的 TTL（BRD-012：审阅卡可携带单次 TTL；超时文案与 sweep 不再猜实例默认）。 */
+	ttlMs?: number;
 	goal?: string;
 	repairs?: number;
 	test?: (result: ShellScriptResult) => Promise<string>;
@@ -333,7 +335,7 @@ export class ApprovalGate {
 	 * 避免模型转述失真；未配置 push 时回退旧路径（卡片作为工具结果由模型转述）。
 	 * BRD-005：opts.card 为宿主自定义卡片主体（工作单卡等）——生命周期（TTL/直推/覆盖/结局）不变。
 	 */
-	async request(meta: ApprovalMessage, command: string, opts?: { kind?: PendingKind; goal?: string; why?: string; mode?: "ro" | "rw"; card?: string }): Promise<string | null> {
+	async request(meta: ApprovalMessage, command: string, opts?: { kind?: PendingKind; goal?: string; why?: string; mode?: "ro" | "rw"; card?: string; ttlMs?: number }): Promise<string | null> {
 		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
 		const kind = opts?.kind ?? "command";
 		const normalized = kind === "script" ? normalizeScript(command) : normalizeCommand(command);
@@ -354,9 +356,11 @@ export class ApprovalGate {
 			this.emit(meta.chatKey, "superseded", superseded);
 			supersededNote = `${ICON.note} 注意：此审批卡已替换你之前的待批请求（${superseded.kind === "script" ? "脚本" : superseded.kind === "mount" ? "目录挂载授权" : "命令"}：\`${superseded.command.replaceAll("`", "'").slice(0, 120)}\`），旧请求不会执行。`;
 		}
-		const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
-		this.pending.set(meta.chatKey, { command: normalized, kind, mode: opts?.mode, expires, goal: opts?.goal });
-		const ttl = this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
+		// BRD-012 R4：发布审阅卡可携带单次 TTL（默认仍取 gate 实例 pendingTtlMs）。
+		const ttlMs = opts?.ttlMs ?? this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
+		const expires = this.now() + ttlMs;
+		this.pending.set(meta.chatKey, { command: normalized, kind, mode: opts?.mode, expires, goal: opts?.goal, ttlMs });
+		const ttl = ttlMs;
 		const card = opts?.card
 			// 宿主自定义卡片（工作单）：覆盖说明 + 卡片主体 + 统一 TTL 尾注（生命周期文案单点）。
 			? `${supersededNote ? `${supersededNote}\n\n` : ""}${opts.card}\n\n⏱ ${Math.round(ttl / 1000)} 秒内未回复将自动取消，不会执行。`
@@ -405,7 +409,7 @@ export class ApprovalGate {
 		if (this.now() >= pending.expires) {
 			this.pending.delete(meta.chatKey);
 			this.emit(meta.chatKey, "expired", pending);
-			return `${ICON.warn} 批准已超时（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒），命令未执行。请重新发起命令后再批准。`;
+			return `${ICON.warn} 批准已超时（${Math.round((pending.ttlMs ?? this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒），命令未执行。请重新发起命令后再批准。`;
 		}
 		this.pending.delete(meta.chatKey);
 		if (pending.test) return this.track(this.run(meta, pending));

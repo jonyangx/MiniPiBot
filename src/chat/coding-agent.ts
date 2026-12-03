@@ -4,11 +4,12 @@ import path from "node:path";
 import { createBotSession, runTurn, type BotRuntime, type TurnSession } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import { loadSdk } from "../infra/sdk.ts";
-import type { CodingWorkspace } from "../infra/workspaces.ts";
+import type { WorkspaceLike } from "../infra/workspaces.ts";
 import { stripFrontmatter } from "./skill-reflection.ts";
 import { createPiCodingTools, type CodingBashGate } from "../../tools/pi-coding.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
+import { emitDiagnostic } from "../infra/diagnostics.ts";
 
 /**
  * pi_code_agent 编码委派（BRD-003 R2 方案 A，2026-12 用户拍板）。
@@ -50,7 +51,7 @@ export const CODING_AGENT_PROMPT = [
 export interface PiCodingAgentDeps {
 	config: AppConfig;
 	runtime: Pick<BotRuntime, "modelRuntime" | "model">;
-	workspace: CodingWorkspace;
+	workspace: WorkspaceLike;
 	/** 编码 bash 门禁链（assembly 按 privileged/审批模式构建；undefined = 终端 operator 无审批通道语义）。 */
 	bashGate?: CodingBashGate;
 }
@@ -124,6 +125,8 @@ export interface PiCodingAgentRunOptions {
 	onDelta?: (delta: string) => void;
 	/** 测试注入（默认 createBotSession 真装配）；注入方仍收到真实编码工具 opts.customTools。 */
 	createSession?: CodingSessionFactory;
+	/** 本轮委派专属预算（BRD-012 自修分阶段预算；缺省仍 codingTimeoutMs）。 */
+	timeoutMs?: number;
 }
 
 /**
@@ -158,15 +161,22 @@ export async function runPiCodingAgent(
 		});
 		try {
 			const answer = await runTurn(session, trimmed, {
-				timeoutMs: config.codingTimeoutMs,
+				timeoutMs: opts.timeoutMs ?? config.codingTimeoutMs,
 				signal: opts.signal,
 				onProgress: opts.onProgress,
 				onDelta: opts.onDelta,
 			});
 			const header = `${ICON.agent} 工作区 ${root}\n\n`;
-			if (answer.stopped) return `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。`;
+			if (answer.stopped) {
+				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被停止（任务前 120 字：${trimmed.slice(0, 120)}）` });
+				return `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。`;
+			}
 			if (answer.text) return header + answer.text;
-			if (answer.timedOut) return `${header}${ICON.warn} 编码任务超时（${Math.round(config.codingTimeoutMs / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。`;
+			if (answer.timedOut) {
+				emitDiagnostic({ kind: "coding-failure", summary: `编码委派超时（${Math.round(config.codingTimeoutMs / 1000)}s，任务前 120 字：${trimmed.slice(0, 120)}）` });
+				return `${header}${ICON.warn} 编码任务超时（${Math.round(config.codingTimeoutMs / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。`;
+			}
+			emitDiagnostic({ kind: "coding-failure", summary: `编码委派未返回有效结果（任务前 120 字：${trimmed.slice(0, 120)}）` });
 			return `${header}${ICON.warn} 编码任务未返回有效结果，请重新委派并补充任务细节。`;
 		} finally {
 			await session.dispose();

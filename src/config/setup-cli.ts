@@ -3,6 +3,7 @@ import type { AppConfig } from "./config.ts";
 import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../ops/hooks.ts";
 import { completePairing, pairedAdmins } from "./pairing.ts";
 import { readConfigJson, writeConfigJson } from "./runtime-config.ts";
+import { setupProject } from "./setup-project.ts";
 import {
 	addJob,
 	addProvider,
@@ -66,6 +67,8 @@ function dispatchSetup(config: AppConfig, argv: string[]): SetupOutcome {
 			return setupChannel(config, rest);
 		case "config":
 			return setupConfig(config, rest);
+		case "project":
+			return setupProject(config, rest);
 		default:
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help）`);
 	}
@@ -267,6 +270,9 @@ const SETTABLE_KEYS = new Set([
 	"tmp.cleanup", "tmp.days", "tmp.hour",
 	"limits.toolCallLimit", "limits.toolResultMaxChars",
 	"reflection.enabled", "reflection.turns",
+	"selfRepair.enabled", "selfRepair.timeoutMs", "selfRepair.bootTimeoutS",
+	"selfRepair.reviewTtlMs", "selfRepair.dailyQuota", "selfRepair.cooldownDays",
+	"selfRepair.maxPerFingerprint", "selfRepair.verifyTimeoutS", "selfRepair.strictProtectedDeny",
 ]);
 
 function setConfigKey(config: AppConfig, dotted: string, value: unknown): SetupOutcome {

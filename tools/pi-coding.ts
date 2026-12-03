@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type PiSdk } from "../src/infra/sdk.ts";
-import { containsPath, type CodingWorkspace } from "../src/infra/workspaces.ts";
+import { containsPath, type WorkspaceLike } from "../src/infra/workspaces.ts";
 import { resolveCodingBackend } from "./coding-backend.ts";
 import { createSandboxCodingBackend, resolveCodingSandbox, type CodingExecutionBackendLike } from "./coding-sandbox.ts";
 import { runCodingCommand } from "./coding-exec.ts";
@@ -121,7 +121,7 @@ function definitions(sdk: PiSdk, root: string, config: import("../src/config/con
 	return tools;
 }
 
-export function createPiCodingTools(sdk: PiSdk, workspace: CodingWorkspace, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): ToolDefinition[] {
+export function createPiCodingTools(sdk: PiSdk, workspace: WorkspaceLike, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): ToolDefinition[] {
 	return definitions(sdk, process.cwd(), config, timeoutMs, bashGate).map(({ name, label, description, parameters }, index) => ({
 		name, label, description: `${description} Paths are relative to the selected MiniPiBot workspace.`, parameters,
 		promptGuidelines: name === "bash" ? ["Bash 执行异常时，结合退出码与输出定位原因，确认已产生的副作用，修正命令或脚本后验证重跑结果。需要审批时等待用户确认。"] : undefined,

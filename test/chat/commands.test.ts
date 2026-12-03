@@ -245,6 +245,18 @@ test("statusCommand：元数据缺失回退未知，未注入 stats/platform 省
 	assert.ok(!out2.includes("群聊不支持"));
 });
 
+test("statusCommand：注入 selfRepairStatus 输出 Self-Repair 行，未注入省略（BRD-012 R7）", async () => {
+	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
+	const out = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		selfRepairStatus: () => "事务无；在途修复无；今日发布 0/3；正常",
+	}), "/status");
+	assert.match(out, /Self-Repair: 事务无；在途修复无；今日发布 0\/3；正常/, "serve 注入 selfRepairStatus 时该行可见");
+	// 未注入（CLI 终端形态 / 流水线未启用）省略该行
+	const plain = await cmd.execute(fakeCtx({ session: statusSession() }), "/status");
+	assert.ok(!plain.includes("Self-Repair"), "未注入 selfRepairStatus 不应出现占位行");
+});
+
 test("命令注册表：默认注册表含 /status，经真实 router 直答并注入 stats/platformStatus", async () => {
 	const session = new FakeSession();
 	const router = new ChatRouter({

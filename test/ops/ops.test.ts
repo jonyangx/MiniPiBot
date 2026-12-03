@@ -222,3 +222,34 @@ test("runUpdate 互斥：进行中再次 /update 直接拒绝（评审 #4）", a
 		cleanup();
 	}
 });
+
+test("runUpdate: BRD-012 D2——检测到未推送本地提交（含自修分支）时警告且不阻止更新", async (t) => {
+	const calls: Array<{ cmd: string; args: string[] }> = [];
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		const run = async (cmd: string, args: string[], _timeoutMs: number): Promise<{ stdout: string; stderr: string }> => {
+			calls.push({ cmd, args });
+			if (cmd === "git") {
+				if (args.includes("status")) return { stdout: "", stderr: "" };
+				if (args.includes("rev-list")) return { stdout: "2\n", stderr: "" };
+				if (args.includes("rev-parse")) {
+					return args[args.length - 1] === "HEAD"
+						? { stdout: "local111\n", stderr: "" }
+						: { stdout: "remote222\n", stderr: "" };
+				}
+				return { stdout: "", stderr: "" }; // fetch / reset
+			}
+			if (cmd === "npm") return { stdout: "ok\n", stderr: "" };
+			throw new Error(`unexpected cmd: ${cmd}`);
+		};
+		const reply = await runUpdate({ ...deps, run });
+		assert.match(reply, /检测到 2 个未推送的本地提交/);
+		assert.match(reply, /更新完成/);
+		assert.equal(state.restarts, 1);
+		assert.ok(calls.some((c) => c.cmd === "git" && c.args.includes("rev-list")), "fetch 后核对未推送计数");
+	} finally {
+		cleanup();
+	}
+});

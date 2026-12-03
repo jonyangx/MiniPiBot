@@ -19,6 +19,28 @@ export interface WecomConfig {
 export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export const THINKING_LEVELS: readonly ThinkingLevelValue[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/** BRD-012：反思驱动的自我修复闭环配置（默认关；启用需管理员审批通道与 devDependencies 就绪）。 */
+export interface SelfRepairConfig {
+	/** 总开关（MINIPIBOT_SELF_REPAIR=1 或 config.json selfRepair.enabled） */
+	enabled: boolean;
+	/** 单次自修总超时预算（毫秒），覆盖分析+修复+门禁阶段，默认 20 分钟 */
+	timeoutMs: number;
+	/** 启动看门狗就绪窗口（秒，MINIPIBOT_REPAIR_BOOT_TIMEOUT_S），默认 30 */
+	bootTimeoutS: number;
+	/** 发布审阅卡待批 TTL（毫秒），默认 15 分钟 */
+	reviewTtlMs: number;
+	/** 全局每日最多完成的自修发布次数，默认 3 */
+	dailyQuota: number;
+	/** 同指纹冷却期（天），默认 7 */
+	cooldownDays: number;
+	/** 同指纹最多自动进入修复流程次数，默认 2 */
+	maxPerFingerprint: number;
+	/** 重启后验收测试预算（秒，D6 轻量快速验收），默认 60 */
+	verifyTimeoutS: number;
+	/** D3 保守开关：受保护安全文件被触碰时直接硬拒（默认 false = 允许补丁 + 强制标红 + 禁免审） */
+	strictProtectedDeny: boolean;
+}
+
 export interface AppConfig {
 	stateDir: string;
 	agentDir: string;
@@ -74,6 +96,8 @@ export interface AppConfig {
 	commitmentTracking: boolean;
 	/** 失败复盘：每日低峰分析失败会话并提出改进（本地小时 0..23） */
 	postmortemHour: number;
+	/** BRD-012：反思驱动的自我修复闭环（诊断反思 + 受控代码自修 + 防变砖回滚），默认关 */
+	selfRepair: SelfRepairConfig;
 	/** IANA timezone used for newly configured chat workflows. */
 	workflowTimezone?: string;
 	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
@@ -365,6 +389,17 @@ export function loadConfig(): AppConfig {
 		correctionTurns: positiveInt("MINIPIBOT_CORRECTION_TURNS", 5, envf),
 		commitmentTracking: envf("MINIPIBOT_COMMITMENT_TRACKING", "1") === "1",
 		postmortemHour: positiveInt("MINIPIBOT_POSTMORTEM_HOUR", 4, envf),
+		selfRepair: {
+			enabled: layeredBool("MINIPIBOT_SELF_REPAIR", "selfRepair", "enabled", false),
+			timeoutMs: layeredInt("MINIPIBOT_REPAIR_TIMEOUT_MS", "selfRepair", "timeoutMs", 1_200_000),
+			bootTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_BOOT_TIMEOUT_S", "selfRepair", "bootTimeoutS", 30, 10, 300),
+			reviewTtlMs: layeredInt("MINIPIBOT_REPAIR_REVIEW_TTL_MS", "selfRepair", "reviewTtlMs", 900_000),
+			dailyQuota: layeredInt("MINIPIBOT_REPAIR_DAILY_QUOTA", "selfRepair", "dailyQuota", 3),
+			cooldownDays: layeredInt("MINIPIBOT_REPAIR_COOLDOWN_DAYS", "selfRepair", "cooldownDays", 7),
+			maxPerFingerprint: layeredInt("MINIPIBOT_REPAIR_MAX_PER_FINGERPRINT", "selfRepair", "maxPerFingerprint", 2),
+			verifyTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_VERIFY_TIMEOUT_S", "selfRepair", "verifyTimeoutS", 60, 10, 600),
+			strictProtectedDeny: layeredBool("MINIPIBOT_REPAIR_STRICT_PROTECTED_DENY", "selfRepair", "strictProtectedDeny", false),
+		},
 		workflowTimezone,
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
