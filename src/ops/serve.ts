@@ -8,7 +8,7 @@ import { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
 import { ApprovalRules } from "../chat/approval-rules.ts";
 import { ApprovalStats } from "../chat/approval-stats.ts";
 import { ApprovalUndoStore } from "../chat/approval-undo.ts";
-import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
+import { buildChatToolset, configuredModelList, createChatResource, SHELL_OUTPUT_REPORT_RULE, trustFor } from "../chat/assembly.ts";
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { createGateway, type GatewayHandle } from "../gateway/index.ts";
@@ -229,7 +229,8 @@ export async function serveMain(): Promise<void> {
 			repairScript: createScriptRepair(createOneShotAsk(config, runtime), scriptGuards),
 			// 审批通过的命令执行回执（BRD-009 R3）：用户直答与模型侧回执分离——输出超
 			// MINIPIBOT_TOOL_RESULT_MAX_CHARS 时全文落盘 spillover，结局 note 换紧凑桩
-			// （路径+首尾 400 字符+cat 提示）；阈值内零落盘。用户直答形态与历史逐字节一致。
+			// （路径+首尾 400 字符+cat 提示）；阈值内 modelResult 内联。2026-12 输出纪律：
+			// 用户直答成功只发简短回执（输出原文经模型总结后再给用户），失败保留内联。
 			execute: async (command) => {
 				try {
 					const { stdout, stderr } = await execP(command, {
@@ -492,7 +493,8 @@ export async function serveMain(): Promise<void> {
 	const scheduler = new Scheduler((job) => {
 		const work = (async () => {
 			const session = await createBotSession({ config, ...runtime,
-				loadExtensions: false, customTools: [toolset.bashTool] });
+				// 定时任务结果直推用户（pushMarkdown），同样只发结论——不回流原始输出。
+				loadExtensions: false, customTools: [toolset.bashTool], extraPrompt: SHELL_OUTPUT_REPORT_RULE });
 			try {
 				const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });
 				const text = result.text || (result.timedOut ? "任务超时" : "未得到有效回复");

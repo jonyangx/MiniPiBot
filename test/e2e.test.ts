@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
-import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval } from "../src/chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalOutcomeEvent } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
@@ -405,6 +405,7 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 		assert.ok(names.includes("run_whitelisted_command"));
 		assert.ok(names.includes("run_adopted_skill"), "审批模式管理员会话应有 run_adopted_skill（采纳即审批，免重批）");
 		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
+		assert.ok(session.systemPrompt.includes("命令输出汇报规范"), "带执行工具会话应含命令输出汇报规范（回复用户只给结论，不贴原始输出）");
 	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
 
 	// 4) 无审批门禁 → 不注入 run_shell_script（白名单 bash 保持）
@@ -449,10 +450,12 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 	const outputFile = path.join(dir, "report.txt");
 	const revised = "printf 'approval-flow-ok\\n' > report.txt\ngrep -Fx approval-flow-ok report.txt";
 	const repairPrompts: string[] = [];
+	const outcomes: ApprovalOutcomeEvent[] = [];
 	const gate = new ApprovalGate({
 		stateDir: dir,
 		isAllowed: (m) => trustFor(m, config) === "admin",
 		execute: async (command) => `ran:${command}`,
+		onOutcome: (e) => outcomes.push(e),
 		executeScript: (script) => executeShellScript({ tmpDir: config.tmpDir, cwd: dir, timeoutMs: 5_000 }, script),
 		repairScript: createScriptRepair(async (prompt) => {
 			repairPrompts.push(prompt);
@@ -480,7 +483,9 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 		assert.equal(readFileSync(outputFile, "utf8"), "", "修订稿在再次批准前尚未执行");
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(reply ?? "", /脚本已执行完成/);
-		assert.match(reply ?? "", /approval-flow-ok/);
+		assert.ok(!reply?.includes("approval-flow-ok"), "2026-12 输出纪律：用户直答只发简短回执，不内联脚本输出原文");
+		const executed = outcomes.find((e) => e.kind === "executed" && e.pendingKind === "script");
+		assert.ok(executed?.result?.includes("approval-flow-ok"), "脚本输出经 modelResult 进结局 note（续跑轮模型总结的数据源）");
 		assert.equal(readFileSync(outputFile, "utf8"), "approval-flow-ok\n");
 		assert.equal(repairPrompts.length, 1);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
@@ -861,6 +866,7 @@ test("e2e: 群聊系统提示含编码边界规则且无 pi_code_agent（BRD-003
 		assert.ok(session.systemPrompt.includes("没有编码执行面"), "群聊系统提示应含编码任务边界规则");
 		assert.ok(session.systemPrompt.includes("思路"), "边界规则应说明可给思路/伪代码");
 		assert.ok(!session.getActiveToolNames().includes("pi_code_agent"), "群聊不注入 pi_code_agent");
+		assert.ok(!session.systemPrompt.includes("命令输出汇报规范"), "无执行工具会话不注入命令输出汇报规范（无输出可汇报）");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
@@ -1147,9 +1153,10 @@ test("e2e: BRD-009 审批执行后 resume 自动续跑（宿主事件信封注�
 	assert.match(pushed[0].text, /node -v/);
 	assert.match(pushed[0].text, /\/approve/);
 
-	// 2) /approve → R3 用户直答形态不变 + executed 唤醒 resume 自动起轮（无网络 → 有界文案）
+	// 2) /approve → R3 输出纪律：用户直答只发简短回执 + executed 唤醒 resume 自动起轮（无网络 → 有界文案）
 	const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
-	assert.match(reply ?? "", /ran:node -v/, "R3：用户直答形态不变（短输出内联）");
+	assert.match(reply ?? "", /已执行：node -v/, "2026-12 输出纪律：用户直答只发简短回执");
+	assert.ok(!reply?.includes("ran:"), "输出原文不再内联给用户（经 modelResult → 结局 note → 续跑轮总结）");
 	await Promise.all(resumeSettled);
 	assert.ok(resumed.length >= 1, "executed 应自动拉起一轮 resume");
 	assert.ok(resumed[0].length > 0, "resume 轮答复非空（超时/空回复兜底文案）");

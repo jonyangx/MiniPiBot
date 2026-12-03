@@ -140,7 +140,10 @@ test("失败脚本会主动诊断，修订版再次审批后才重跑", async (t
 	assert.ok(failedReply?.includes(revised));
 	assert.match(failedReply ?? "", /\/approve/);
 	assert.deepEqual(calls, [original]);
-	assert.equal(await box.handleText(meta, "/approve"), "expected");
+	// 2026-12 输出纪律：成功只发简短回执（输出经 modelResult 走结局 note → 续跑轮）。
+	const okReply = await box.handleText(meta, "/approve");
+	assert.match(okReply ?? "", /脚本已执行完成/);
+	assert.ok(!okReply?.includes("expected"), "用户直答不内联输出原文");
 	assert.deepEqual(calls, [original, revised]);
 });
 
@@ -169,6 +172,16 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 	assert.ok((card ?? "").split("\n").length >= 3, "脚本卡应保留换行");
 	assert.match(card ?? "", /可创建子进程、修改文件/);
 	assert.deepEqual(scriptRuns, [], "未批准不执行");
+	// 回归 pin（2026-12 实机卡出现两行相同「标记原因」的排查）：模板渲染恰好一次——
+	// script 卡与命令卡都不允许重复（将来模板改动意外重复会在此失败）。
+	assert.equal((card ?? "").split("标记原因").length - 1, 1, "脚本卡「标记原因」恰好一次");
+	{
+		const stateDir2 = mkdtempSync(path.join(tmpdir(), "mpb-approve-card-once-"));
+		t.after(() => rmSync(stateDir2, { recursive: true, force: true }));
+		const cmdBox = new ApprovalGate({ stateDir: stateDir2, isAllowed: () => true, execute: async (c) => `ran:${c}` });
+		const cmdCard = await cmdBox.request(meta, "curl -s https://wttr.in/lijiang");
+		assert.equal((cmdCard ?? "").split("标记原因").length - 1, 1, "命令卡「标记原因」恰好一次");
+	}
 
 	// 会话作用域：/approve session 经 executeScript 执行一次；同脚本免批直行
 	assert.match((await box.handleText(meta, "/approve session")) ?? "", /script:#!\/bin\/bash/);
@@ -485,27 +498,27 @@ test("BRD-009 R2：唤醒策略表——executed(command/script/mount)=true、ex
 	assert.equal(shouldResumeOnApproval(ev("superseded", "command")), false, "新卡已替换，被动知情即可");
 });
 
-test("BRD-009 R3：formatExecutedReply 阈值内零落盘（modelResult undefined，无 spillover 目录）", (t) => {
+test("BRD-009 R3：formatExecutedReply 阈值内零落盘（modelResult 内联全文，无 spillover 目录）", (t) => {
 	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-r3-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 	const output = "x".repeat(10_000);
 	const { reply, modelResult } = formatExecutedReply({
 		command: "cat /var/log/app.log", output, ok: true, stateDir, maxChars: 100_000,
 	});
-	assert.equal(modelResult, undefined, "阈值内不落盘，模型侧回执留空走既有 emit 截断链");
+	assert.ok(modelResult?.includes(output), "阈值内模型侧内联完整输出（结局 note/等待器数据源，与旧 emit 回退链等价）");
 	assert.match(reply, /已执行：cat \/var\/log\/app\.log/);
-	assert.ok(reply.includes(output), "reply 内联完整输出（历史形态）");
+	assert.ok(!reply.includes(output), "2026-12 输出纪律：用户直答只发简短回执，不内联输出原文");
 	assert.ok(!fs.existsSync(path.join(stateDir, "tmp", "spillover")), "零写盘（无谓不写 SD）");
 });
 
-test("BRD-009 R3：formatExecutedReply 超阈值落盘——reply 形态不变、modelResult 换紧凑桩、原文逐字节一致", async (t) => {
+test("BRD-009 R3：formatExecutedReply 超阈值落盘——reply 简短回执、modelResult 换紧凑桩、原文逐字节一致", async (t) => {
 	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-spill-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 	const output = "x".repeat(200_000);
 	const { reply, modelResult } = formatExecutedReply({
 		command: "cat big.log", output, ok: true, stateDir, maxChars: 100_000,
 	});
-	assert.ok(reply.length < 21_000, "用户直答保持历史形态（内联截 2 万字符）");
+	assert.ok(reply.length < 500 && !reply.includes(output), "用户直答只发简短回执（输出纪律，不内联 2 万）");
 	assert.ok(modelResult, "超阈值时模型侧换桩");
 	assert.match(modelResult, /tmp\/spillover\/approval-/, "桩含落盘路径");
 	assert.match(modelResult, /cat \/ head \/ tail/, "桩含白名单只读 cat 提示（chat 会话无 read 工具）");

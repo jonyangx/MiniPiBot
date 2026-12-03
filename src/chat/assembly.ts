@@ -130,6 +130,19 @@ const CAPABILITY_HINT = [
 	"- 用户需要运维/联网能力时，请提示其在与 bot 的单聊中发送「配对」，按回复在后台执行配对指令即可成为管理员。",
 ].join("\n");
 
+/**
+ * 回复侧输出规范（用户侧不回流原始输出）：命令执行结果原样进模型上下文供分析（分析材料不截断），
+ * 但发给用户的回复只给结论——用户唯一能看到的是模型回复文本，唯一漏原始输出的路径就是模型把原文
+ * 粘贴进回复。例外：用户明确要求查看原始输出。注入点：带执行工具的聊天会话（createChatResource）
+ * 与定时任务会话（serve scheduler）——两者的输出都直达用户。编码子会话另有固定汇报提示，不需此规则。
+ */
+export const SHELL_OUTPUT_REPORT_RULE = [
+	"## 命令输出汇报规范",
+	"- 命令/脚本的执行结果（stdout/stderr）仅供你分析，默认不要原样转发给用户。",
+	"- 回复只给结论与关键信息（是否成功、关键数字、变化、异常摘要）；确需细节时引用少量关键行，不要整段粘贴输出或日志。",
+	"- 仅当用户明确要求查看原始输出时才原样呈现；超长输出给摘要，并说明完整输出已存档（附路径）。",
+].join("\n");
+
 async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, model: BotModel, page: string): Promise<string> {
 	const session = await createBotSession({ config, modelRuntime, model, loadExtensions: false, loadSkills: false });
 	try {
@@ -384,7 +397,8 @@ export async function createChatResource(
 			// 无 workspace（群聊/普通单聊）= 边界应答（不贴脚本、给思路、引导配对）。
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
 			memory: memory ? { ...memory, tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
 		});

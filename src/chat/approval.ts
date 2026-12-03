@@ -196,18 +196,20 @@ const MAX_HISTORY = 256;
 
 /** BRD-009 R3：审批执行回执双形态——用户直答与模型侧回执分离（溢出落盘时模型侧换桩）。 */
 export interface ExecutedReply {
-	/** 用户直答（/approve 的返回值；形态与历史一致：内联截 2 万字符）。 */
+	/** 用户直答（/approve 的返回值）。2026-12 输出纪律：成功只发简短回执（不内联输出原文）；失败保留内联。 */
 	reply: string;
-	/** 模型侧回执（结局 note 用）；缺省 = reply（emit 截断链照旧）。 */
+	/** 模型侧回执（结局 note 与同步等待器用）；缺省 = reply（emit 截断链照旧）。 */
 	modelResult?: string;
 }
 
 /**
  * BRD-009 R3：审批执行回执格式化（execute 的成功/失败共用）。
- * reply 保持历史形态不变（R3：用户侧已有 2 万内联，够读）；输出超溢出阈值
+ * 用户侧输出纪律（2026-12，取代旧「reply 内联 2 万」定案——与提示层 SHELL_OUTPUT_REPORT_RULE
+ * 同一原则的宿主侧配套）：成功只发简短回执，原始输出经 modelResult（结局 note → 续跑轮）由模型
+ * 总结后发给用户；失败保留内联（错误需用户可见，通常很短）。输出超溢出阈值
  * （MINIPIBOT_TOOL_RESULT_MAX_CHARS）时全文落盘 <stateDir>/tmp/spillover/，模型侧
- * 换紧凑桩（路径 + 首尾 400 字符预览 + cat 提示——chat 会话无 read 工具）；
- * 阈值内不落盘（无谓不写 SD），modelResult 留空走既有 emit 截断链。
+ * 换紧凑桩（路径 + 首尾 400 字符预览 + cat 提示——chat 会话无 read 工具）；阈值内
+ * modelResult 内联全文（与旧 emit 回退链等价，模型侧信息量不变）。
  */
 export function formatExecutedReply(opts: {
 	command: string;
@@ -223,7 +225,8 @@ export function formatExecutedReply(opts: {
 	const statusLine = opts.ok
 		? `${ICON.ok} 已执行：${opts.command}`
 		: `${ICON.error} 命令执行失败（${opts.reason ?? "未知错误"}）：`;
-	const reply = `${statusLine}\n\n${opts.output ? opts.output.slice(0, 20_000) : "（无输出）"}`;
+	const inline = `${statusLine}\n\n${opts.output ? opts.output.slice(0, 20_000) : "（无输出）"}`;
+	const reply = opts.ok ? `${ICON.ok} 已执行：${opts.command}（输出已回传，结论随后发你）` : inline;
 	const spill = spillResult({
 		stateDir: opts.stateDir,
 		tool: "approval",
@@ -232,7 +235,7 @@ export function formatExecutedReply(opts: {
 		previewChars: 400,
 		hint: "可用白名单只读命令（cat / head / tail）按该路径分页查看全文",
 	});
-	return { reply, modelResult: spill ? `${statusLine}\n\n${spill.stub}` : undefined };
+	return { reply, modelResult: spill ? `${statusLine}\n\n${spill.stub}` : inline };
 }
 
 /** R2：卡片直推后的工具结果回执——模型知情但不再转述卡片内容，也不重复提交。 */
@@ -1165,7 +1168,14 @@ export class ApprovalGate {
 				if (pending.test) {
 					if (typeof result === "string") reply = `${ICON.warn} 脚本试跑执行器未返回可验证状态。`;
 					else reply = await pending.test(result);
+				} else if (typeof result !== "string" && result.status === "ok") {
+					// 用户侧输出纪律（2026-12，宿主侧配套提示层 SHELL_OUTPUT_REPORT_RULE）：
+					// 成功只发简短回执——原始输出经 modelResult 走结局 note → 续跑轮，
+					// 由模型总结后发给用户（用户不直接看到执行结果原文）。
+					modelResult = result.text;
+					reply = `${ICON.ok} 脚本已执行完成，输出已回传——结论随后发你。`;
 				} else {
+					// string 旧形态与 rejected 安全校验判定直答用户；failed/timeout 走修复诊断（结论直答，失败可见性）。
 					reply = typeof result === "string" ? result
 						: result.status !== "failed" && result.status !== "timeout" ? result.text
 						: await this.repairAfterFailure(meta, pending, result);
@@ -1175,13 +1185,15 @@ export class ApprovalGate {
 			// R6.3：撤销提示（仅快照成功且执行未报上下文失效时）。
 			if (undoId) reply = `${reply}${UNDO_HINT.replace("<编号>", `#${pending.seq}`)}`;
 			// R2：同步等待——批准结局连同输出解析等待器（子会话原工具调用继续）。
+			// 等待器消费者是编码子会话（模型侧）→ 用 modelResult（真实输出/spill 桩），
+			// 不用 reply（用户侧简短回执——输出纪律后 reply 不再携带输出原文）。
 			if (pending.waiter && !pending.waiter.settled) {
 				pending.waiter.settled = true;
 				if (pending.waiter.timer) clearTimeout(pending.waiter.timer);
 				pending.waiter.signal?.removeEventListener("abort", pending.waiter.onAbort!);
 				this.activeWaiters = Math.max(0, this.activeWaiters - 1);
 				pending.waiter.resume?.();
-				pending.waiter.resolve({ status: "approved", output: reply });
+				pending.waiter.resolve({ status: "approved", output: modelResult ?? reply });
 				pending.waiter = undefined;
 			}
 			// R1：结局回注——无论成败，让模型知道审批已处理完，不再重提/声称等待批准。
