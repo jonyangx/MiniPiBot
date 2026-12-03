@@ -4,7 +4,7 @@
 
 | 方式 | 适用场景 | 如何管理服务 |
 | --- | --- | --- |
-| 二进制和运维脚本 | macOS 或 Linux 用户目录，可脱离源码运行 | `start.sh`、`stop.sh`、`restart.sh` |
+| 二进制和运维脚本 | macOS、Linux 或 Windows 用户目录，可脱离源码运行 | POSIX：`start.sh`、`stop.sh`、`restart.sh`；Windows：`start.bat`、`stop.bat`、`restart.bat` |
 | 树莓派 systemd | 开机自启和退出后自动拉起 | `systemctl` |
 | 源码运行 | 开发和调试 | `npm start` 或 `bin/minipibot.js` |
 
@@ -22,6 +22,15 @@ install -m 755 dist/minipibot scripts/start.sh scripts/stop.sh scripts/restart.s
 ```
 
 跨机器部署时，复制目标平台对应的 `dist/minipibot` 和三个脚本到目标用户的 `~/.minipibot/bin/`。从 macOS 为 64 位树莓派构建时，使用 `npm run build:bin -- --target=bun-linux-arm64`。
+
+Windows 构建机执行 `npm run build:bin` 生成 `dist/minipibot.exe`，用 PowerShell 复制：
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.minipibot\bin" | Out-Null
+Copy-Item dist\minipibot.exe scripts\start.bat scripts\stop.bat scripts\restart.bat scripts\start.ps1 "$env:USERPROFILE\.minipibot\bin\"
+```
+
+`.bat` 是操作入口（双击或命令行均可，自带 `-ExecutionPolicy Bypass`）；进程 PID 捕获与身份校验的引擎逻辑在同目录 `start.ps1`——纯 batch 无法获取分离进程的 PID，`wmic` 在 Windows 11 24H2+ 已移除。
 
 以下命令可从任意工作目录执行。`pi install` 安装当前应用版本兼容的 Pi SDK 和 `pi-memory`，并初始化状态目录与 `.env` 模板。
 
@@ -63,17 +72,27 @@ tail -f "$HOME/.minipibot/logs/launcher.log"
 
 按 `Ctrl+C` 退出日志查看，后台服务继续运行。填好企微凭据后，运行 `restart.sh` 启用正式配置。上述命令中的离线环境变量仅作用于那次启动。
 
+Windows 用 `.bat` 入口（在 PowerShell 或 cmd 中执行；也可设 `MINIPIBOT_WECOM_ENABLED=0` 离线首启）：
+
+```powershell
+& "$env:USERPROFILE\.minipibot\bin\start.bat"
+Get-Content "$env:USERPROFILE\.minipibot\logs\minipibot.log" -Tail 20 -Wait
+```
+
 | 命令 | 行为 |
 | --- | --- |
 | `~/.minipibot/bin/start.sh` | 用 `nohup` 在后台运行，打印 PID 和日志路径。重复执行会报告已有进程 |
 | `~/.minipibot/bin/stop.sh` | 发出 `SIGTERM` 并等待优雅退出。若超时会保留 PID 以便再次检查 |
 | `~/.minipibot/bin/restart.sh` | 等旧进程停止后启动新进程 |
+| `~\.minipibot\bin\start.bat`（Windows） | `Start-Process` 分离启动（隐藏窗口），记录 PID 与进程起始时间（PID 复用防护）。重复执行会报告已有进程 |
+| `~\.minipibot\bin\stop.bat`（Windows） | `taskkill /F /T` 终止整棵进程树（启动器及其 node 子进程）。Windows 无跨进程信号，无法优雅退出；应用按崩溃容忍设计（会话可从 JSONL 恢复），等价于一次崩溃退出 |
+| `~\.minipibot\bin\restart.bat`（Windows） | 等旧进程停止后启动新进程 |
 | `~/.minipibot/bin/minipibot run` | 前台运行，按 `Ctrl+C` 退出 |
 | `~/.minipibot/bin/minipibot chat` | 仅在终端对话，输入 `/exit` 退出，需要模型凭据 |
 
 在企微单聊或终端对话发送 `/new` 可开始新会话。MiniPiBot 会回复「新会话已开始。」，长期记忆仍可在新会话中使用。群聊的会话由成员共享，`/new` 仅在单聊和终端可用。
 
-脚本把启动器进程记录在 `<stateDir>/launcher.pid`，将输出追加到 `<stateDir>/logs/launcher.log`。程序自己的 `minipibot.log` 会自动轮转。查看进程是否启动可重复运行 `start.sh`，检查企业微信是否连通请查看日志中的连接和认证记录。
+脚本把启动器进程记录在 `<stateDir>/launcher.pid`，将输出追加到 `<stateDir>/logs/launcher.log`（Windows 为 `launcher.out.log` / `launcher.err.log`，启动前轮换保留一代 `.old`）。程序自己的 `minipibot.log` 会自动轮转。查看进程是否启动可重复运行 `start.sh` / `start.bat`，检查企业微信是否连通请查看日志中的连接和认证记录。
 
 脚本和内置守护进程各自管理 PID。从脚本启动的实例统一用这三个脚本管理。如果通过 `MINIPIBOT_STATE_DIR` 指定了自定义状态目录，启动、停止和重启都应传入相同的目录。脚本依赖 `nohup` 让进程在退出终端后继续运行。需要开机自启或异常退出后自动拉起时，使用系统服务管理器。
 
