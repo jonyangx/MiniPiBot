@@ -14,9 +14,10 @@
     "build": "tsc --noEmit",
     "test": "MINIPIBOT_TEST_SDK=1 node --experimental-strip-types --test test/",
     "start": "node --experimental-strip-types src/index.ts",
-    "build:bin": "bash scripts/build-bin.sh"
+    "build:bin": "node scripts/build-bin.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@wecom/aibot-node-sdk": "^1.0.7"
   },
   "devDependencies": {

@@ -13,6 +13,7 @@ import type {
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "../chat/memory.ts";
 import { log } from "../infra/logger.ts";
+import { atomicReplace } from "../infra/platform.ts";
 import { loadSdk, managedExtensionPaths, type PiSdk } from "../infra/sdk.ts";
 import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
@@ -126,7 +127,8 @@ export async function openChatSessionManager(config: AppConfig, chatKey: string,
 	const manager = SessionManager.continueRecent(config.stateDir, dir);
 	const file = manager.getSessionFile();
 	if (file && fs.existsSync(file) && fs.statSync(file).size > config.sessionMaxBytes) {
-		fs.renameSync(file, path.join(dir, "chat.old"));
+		// BRD-013 R4：轮转走平台原子替换单点（POSIX 单次 rename 覆盖旧档不变；win32 EPERM/EBUSY 有界重试）。
+		atomicReplace(file, path.join(dir, "chat.old"));
 		log.info("[session] oversized transcript rotated");
 		return SessionManager.create(config.stateDir, dir);
 	}
@@ -142,7 +144,7 @@ export function persistNewChatSession(manager: SessionManager): void {
 		// Pi normally waits for the first message. Save the empty session so TTL and restart resume it.
 		const entries = [header, ...manager.getEntries()];
 		fs.writeFileSync(tmp, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, { flag: "wx", mode: 0o600 });
-		fs.renameSync(tmp, file);
+		atomicReplace(tmp, file); // BRD-013 R4：平台原子替换单点（POSIX 单次 rename 逐字节不变）
 		try { manager.setSessionFile(file); }
 		catch (error) {
 			fs.rmSync(file, { force: true });
@@ -321,6 +323,29 @@ export interface TurnResult {
 const PROGRESS_FIRST_DELAY_MS = 1200;
 
 /**
+ * BRD-014 R2：轮超时暂停器——审批同步等待期间暂停轮超时计时（等待有独立预算 =
+ * pending TTL），恢复后按剩余时间继续。runTurn 经 bind 注册内部处理；
+ * 审批等待方（coding-agent 的 bashGate 包装）调 pause()/resume()。
+ */
+export interface TimeoutPause {
+	/** runTurn 内部注册挂起/恢复处理（外部不可调用）。 */
+	bind(handlers: { onPause(): void; onResume(): void }): void;
+	/** 挂起轮超时（审批等待开始）。 */
+	pause(): void;
+	/** 恢复轮超时（审批等待结束；按剩余时间重新武装）。 */
+	resume(): void;
+}
+
+export function createTimeoutPause(): TimeoutPause {
+	let handlers: { onPause(): void; onResume(): void } | undefined;
+	return {
+		bind(h) { handlers = h; },
+		pause() { handlers?.onPause(); },
+		resume() { handlers?.onResume(); },
+	};
+}
+
+/**
  * 一轮对话：prompt 前先订阅，超时 abort。返回值只取**本轮** message_end 的
  * assistant 文本——getLastAssistantText() 在失败/中止轮会漏回上一轮答案，
  * 不能用。超时只发信号；prompt() 真正 settle（含重试）后才返回，调用方的
@@ -334,7 +359,7 @@ export type TurnSession = Pick<AgentSession,
 export async function runTurn(
 	session: TurnSession,
 	text: string,
-	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink; signal?: AbortSignal } = {},
+	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink; signal?: AbortSignal; timeoutPause?: TimeoutPause } = {},
 ): Promise<TurnResult> {
 	const signal = opts.signal ?? modelWorkContext.getStore()?.signal;
 	if (signal?.aborted) return { text: "", timedOut: false, stopped: true };
@@ -365,14 +390,32 @@ export async function runTurn(
 		void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
-	const timer =
-		opts.timeoutMs && opts.timeoutMs > 0
-			? setTimeout(() => {
-					timedOut = true;
-					requestAbort.abort();
-					void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
-				}, opts.timeoutMs)
-			: undefined;
+	// BRD-014 R2：timeoutPause.pause() 挂起定时器并记录剩余时间，resume() 按剩余时间重新武装——
+	// 审批等待有独立预算（pending TTL），不消耗轮超时。
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let pausedRemainingMs: number | undefined;
+	const armTimer = (ms: number): void => {
+		timer = setTimeout(() => {
+			timedOut = true;
+			requestAbort.abort();
+			void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
+		}, ms);
+	};
+	const deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
+	if (deadline !== undefined) armTimer(opts.timeoutMs!);
+	opts.timeoutPause?.bind({
+		onPause: () => {
+			if (timer === undefined || pausedRemainingMs !== undefined) return;
+			clearTimeout(timer);
+			timer = undefined;
+			pausedRemainingMs = deadline !== undefined ? deadline - Date.now() : undefined;
+		},
+		onResume: () => {
+			if (timer !== undefined || pausedRemainingMs === undefined) return;
+			if (pausedRemainingMs > 0) armTimer(pausedRemainingMs);
+			pausedRemainingMs = undefined;
+		},
+	});
 	try {
 		await modelWorkContext.run({ ...modelWorkContext.getStore(), signal: requestAbort.signal }, () => session.prompt(text));
 	} finally {
@@ -383,6 +426,9 @@ export async function runTurn(
 			signal?.removeEventListener("abort", onAbort);
 			progress.dispose(); // 丢弃未发出的延迟提示
 			unsubscribe();
+			// 轮已结算：封停 timeoutPause——迟到的 resume()（审批晚于轮结束，如 stub/异常路径）
+			// 不得复活计时器（无人的 setTimeout 拖住事件循环直至到期 abort 死会话）。
+			opts.timeoutPause?.bind({ onPause() {}, onResume() {} });
 		}
 	}
 	return stopped ? { text: last, timedOut, stopped: true } : { text: last, timedOut };

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { cleanTempDir, createTempCleaner } from "../../src/ops/tmp-cleanup.ts";
-import { fakeConfig } from "../helpers.ts";
+import { canSymlink, fakeConfig, skipUnless } from "../helpers.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 const exists = (p: string) => stat(p).then(() => true, () => false);
@@ -56,7 +56,7 @@ test("cleanTempDir removes stale entries, prunes young dirs, and keeps the root"
 	assert.equal(await exists(boundary), true);
 });
 
-test("removing an aged symlink never follows the link", { skip: process.platform === "win32" }, async (t: TestContext) => {
+test("removing an aged symlink never follows the link", { ...skipUnless(canSymlink, "需要 symlink 能力（Windows 无开发者模式时 EPERM）") }, async (t: TestContext) => {
 	const root = await mkdtemp(path.join(tmpdir(), "mpb-tmp-link-"));
 	t.after(() => rm(root, { recursive: true, force: true }));
 	const outside = await put(path.join(path.dirname(root), "outside.txt"), "survivor");

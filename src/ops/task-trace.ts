@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { isPosix, safeOpenAsyncNoFollow } from "../infra/platform.ts";
 import type { TaskRun } from "./task-performance.ts";
 
 export type TaskTraceEvent =
@@ -29,7 +30,6 @@ const DAY_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 const LINE_FEED = 0x0a;
 const SEGMENT_NAME = /^(\d{16})-(\d{4}-\d{2}-\d{2})\.jsonl$/;
-const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const queues = new Map<string, Promise<void>>();
 
 function segmentFromName(filename: string): Segment | undefined {
@@ -87,7 +87,7 @@ function parseLine(line: Buffer): TaskTraceEvent | undefined {
 }
 
 async function syncDirectory(dir: string): Promise<void> {
-	if (process.platform === "win32") return;
+	if (!isPosix()) return; // win32 无目录句柄语义，跳过（BRD-013 R1：平台判定单点）
 	const handle = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY);
 	try {
 		await handle.sync();
@@ -167,7 +167,8 @@ export class TaskTrace {
 	}
 
 	private async appendTo(segment: Segment, line: string, byteLength: number): Promise<boolean> {
-		const file = await open(path.join(this.dir, segment.filename), constants.O_RDWR | constants.O_APPEND | NO_FOLLOW);
+		// BRD-013 R4：nofollow 打开收口平台单点（POSIX O_NOFOLLOW 不变；win32 lstat+realpath 拒链接）。
+		const file = await safeOpenAsyncNoFollow(path.join(this.dir, segment.filename), constants.O_RDWR | constants.O_APPEND);
 		try {
 			const size = await segmentSize(file);
 			if (size > 0 && (size + byteLength > this.maxBytes || !await endsAtLine(file, size))) return false;
@@ -215,7 +216,7 @@ export class TaskTrace {
 		buffer: Buffer,
 		visit: (event: TaskTraceEvent) => void | Promise<void>,
 	): Promise<number> {
-		const file = await open(path.join(this.dir, segment.filename), constants.O_RDONLY | NO_FOLLOW);
+		const file = await safeOpenAsyncNoFollow(path.join(this.dir, segment.filename), constants.O_RDONLY);
 		try {
 			const size = await segmentSize(file);
 			if (start > size || !await endsAtLine(file, start)) throw new RangeError("Invalid task trace checkpoint offset");

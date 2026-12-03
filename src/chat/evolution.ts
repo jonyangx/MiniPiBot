@@ -10,7 +10,8 @@ const MAX_LEDGER_BYTES = 1024 * 1024;
 /** BRD-012 R7：self-repair-* 为自修闭环留痕（verified/自动回滚/人工回滚）。 */
 export type EvolutionKind =
 	| "correction" | "correction-forgotten" | "skill-adopted" | "skill-installed" | "skill-rejected"
-	| "self-repair-verified" | "self-repair-rolled-back" | "self-repair-manual-rollback";
+	| "self-repair-verified" | "self-repair-rolled-back" | "self-repair-manual-rollback"
+	| "approval-rule-added" | "approval-rule-revoked";
 
 export interface EvolutionEvent {
 	id: string;

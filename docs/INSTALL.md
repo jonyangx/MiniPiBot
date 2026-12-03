@@ -10,6 +10,55 @@
 
 运行机器需要 Node.js 22.19+ 和 npm，推荐 Node.js 24 LTS。构建机另外需要 Bun。MiniPiBot 将 Pi SDK 和扩展安装到自己的状态目录。
 
+## 平台支持分级（BRD-013）
+
+| 级别 | 平台 | 承诺 |
+| --- | --- | --- |
+| Tier 1 | Linux arm64（Raspberry Pi OS 64 位 / Debian 12+）、Linux x64（Debian/Ubuntu LTS），systemd | 全部功能；bwrap 沙箱可用时自动启用（Ubuntu 23.10+ 的 AppArmor userns 限制会在 doctor 中给出修复建议，降级 gate-only 并在 /status 明示原因） |
+| Tier 2 | macOS 14+（Apple 芯片优先） | 全部功能；launchd 托管；无 bwrap——编码执行面为 gate-only，审批卡会标注「本机无沙箱兜底」 |
+| Tier 3 | Windows 11 / Server 2022+ | 推荐 WSL2 内按 Tier 1 运行；原生形态：聊天、记忆、定时任务、白名单命令可用，**编码执行面默认关闭**（`MINIPIBOT_CODING_BACKEND=wsl` 或 `MINIPIBOT_CODING_NATIVE_CONFIRM=1` 显式开放） |
+
+任一安全能力（沙箱、ACL、no-follow、进程树终止）缺失都会呈现在 doctor、`/status`（Platform 行）和相关审批卡中——降级可见，不静默放宽。
+
+## macOS 部署（Tier 2：Mac mini 常驻）
+
+```bash
+bash scripts/install-macos.sh --ref main
+```
+
+脚本安装 Homebrew Node 24、源码部署到 `~/minipibot` 并执行 `minipibot service install`（launchd LaunchAgent：登录自启 + 崩溃自动拉起）。服务管理：
+
+```bash
+minipibot service status    # launchctl print gui/$UID/org.minipibot.bot
+minipibot service stop      # SIGTERM 优雅关停（控制通道优先）
+minipibot service restart
+minipibot service uninstall # bootout + 删除 plist
+```
+
+日志：`~/.minipibot/logs/`（应用）与 `~/Library/Logs/` 旁的 launchd.out.log / launchd.err.log（launchd 重定向到状态目录）。凭据配置 `~/.minipibot/.env`。
+
+## Windows 部署（Tier 3）
+
+**推荐路线（UC-002）**：`wsl --install` 安装 Ubuntu 后，在 WSL 内执行 Tier 1 安装（`scripts/install-pi.sh` 的 x64 变体，启用 WSL systemd），功能与树莓派一致。
+
+**原生轻量形态（UC-003）**：聊天 / 记忆 / 定时任务 / 白名单命令可用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Ref main
+```
+
+脚本经 winget 安装 Node 24、部署到 `%USERPROFILE%\minipibot`、注册任务计划程序常驻项（登录/开机自启、失败重启 ×3）、用 icacls 收紧状态目录 ACL。服务管理：
+
+```powershell
+minipibot service status    # schtasks /Query /TN MiniPiBot
+minipibot service stop      # 控制通道优雅关停优先（Windows 外部 SIGTERM 是强杀，不进 handler）
+minipibot service restart
+minipibot service uninstall
+```
+
+原生编码执行面默认关闭（无 bwrap、无文件系统围栏）：`minipibot doctor` 会给出 git-bash / WSL / 代码页 / 长路径检查结果；`/status` 的 Platform 行呈现实际能力。
+
+
 ## 安装到 `~/.minipibot/bin`
 
 在构建机的仓库根目录执行。macOS 构建脚本会自动进行 ad-hoc 签名。

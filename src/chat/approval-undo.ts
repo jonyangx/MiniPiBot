@@ -1,0 +1,223 @@
+import fs from "node:fs";
+import path from "node:path";
+import { log } from "../infra/logger.ts";
+
+/**
+ * BRD-014 R6.3 / D7：审批撤销快照。
+ *
+ * 可撤销范围刻意收窄（D7）：只覆盖**工作区内文件操作**——批准执行删除/覆盖写类命令前，
+ * 把影响预览列出的已存在文件复制到 `<stateDir>/tmp/approval-undo/<id>/`（0600），
+ * 执行后 10 分钟内 `/undo <编号>` 恢复；新建文件记录在案，撤销时删除。
+ * 系统级操作（服务、包管理）不承诺撤销（卡片按 assessRisk.reversible 标注「不可逆」）。
+ *
+ * 有界（低资源约束）：单快照 ≤200 文件 / 20MB；总量 ≤50MB；TTL 10 分钟；
+ * 位于 stateDir/tmp 下——纳入既有每日 tmp-cleanup，不新增常驻写盘点。
+ */
+
+export interface UndoFileRecord {
+	/** 工作区内相对路径。 */
+	rel: string;
+	/** 备份文件名（快照目录内）。 */
+	backup: string;
+	/** 执行前文件是否已存在（false = 本次新建，撤销时删除）。 */
+	existed: boolean;
+}
+
+export interface UndoEntry {
+	id: string;
+	chatKey: string;
+	seq: number;
+	command: string;
+	workspaceRoot: string;
+	createdAt: number;
+	files: UndoFileRecord[];
+	/** 快照占用字节（总量预算用）。 */
+	bytes: number;
+}
+
+export interface ApprovalUndoOptions {
+	stateDir: string;
+	now?: () => number;
+	ttlMs?: number;
+	maxFilesPerEntry?: number;
+	maxBytesPerEntry?: number;
+	maxTotalBytes?: number;
+	maxEntries?: number;
+}
+
+const DEFAULT_TTL_MS = 10 * 60_000;
+const DEFAULT_MAX_FILES_PER_ENTRY = 200;
+const DEFAULT_MAX_BYTES_PER_ENTRY = 20 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+const DEFAULT_MAX_ENTRIES = 24;
+
+/** 快照 id（文件系统安全：sanitize 后的 chatKey + 序号）。 */
+export function undoEntryId(chatKey: string, seq: number): string {
+	const safe = chatKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 60);
+	return `${safe}-${seq}-${Date.now().toString(36)}`;
+}
+
+export class ApprovalUndoStore {
+	private readonly now: () => number;
+	private readonly ttlMs: number;
+	private readonly maxFilesPerEntry: number;
+	private readonly maxBytesPerEntry: number;
+	private readonly maxTotalBytes: number;
+	private readonly maxEntries: number;
+	private readonly stateDir: string;
+	private readonly entries = new Map<string, UndoEntry>();
+
+	constructor(opts: ApprovalUndoOptions) {
+		this.stateDir = opts.stateDir;
+		this.now = opts.now ?? Date.now;
+		this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+		this.maxFilesPerEntry = opts.maxFilesPerEntry ?? DEFAULT_MAX_FILES_PER_ENTRY;
+		this.maxBytesPerEntry = opts.maxBytesPerEntry ?? DEFAULT_MAX_BYTES_PER_ENTRY;
+		this.maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
+		this.maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
+	}
+
+	private undoDir(): string { return path.join(this.stateDir, "tmp", "approval-undo"); }
+
+	/** 执行前快照（只复制已存在的文件；返回 entry id，失败返回 undefined——快照失败不阻塞执行）。 */
+	snapshot(chatKey: string, seq: number, command: string, workspaceRoot: string, affectedRelPaths: string[]): string | undefined {
+		if (!affectedRelPaths.length) return undefined;
+		const id = undoEntryId(chatKey, seq);
+		const dir = path.join(this.undoDir(), id);
+		try {
+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		} catch (err) {
+			log.warn("[approval-undo] mkdir failed:", (err as Error).message);
+			return undefined;
+		}
+		const files: UndoFileRecord[] = [];
+		let bytes = 0;
+		for (const rel of affectedRelPaths) {
+			if (files.length >= this.maxFilesPerEntry || bytes >= this.maxBytesPerEntry) break;
+			const abs = path.resolve(workspaceRoot, rel);
+			// 只快照工作区内的常规文件（目录本身不复制——撤销时只处理文件）
+			let st: fs.Stats | undefined;
+			try { st = fs.lstatSync(abs); } catch { /* 不存在 = 本次新建：记录 created，撤销时删除 */ }
+			if (st && !st.isFile()) continue;
+			const relInside = path.relative(workspaceRoot, abs);
+			if (relInside.startsWith("..") || path.isAbsolute(relInside)) continue; // 越出工作区不快照
+			if (!st) {
+				files.push({ rel: relInside, backup: "", existed: false });
+				continue;
+			}
+			const backup = `${files.filter((f) => f.existed).length}.bin`;
+			try {
+				fs.copyFileSync(abs, path.join(dir, backup));
+				files.push({ rel: relInside, backup, existed: true });
+				bytes += st.size;
+			} catch (err) {
+				log.warn("[approval-undo] copy failed:", relInside, (err as Error).message);
+			}
+		}
+		if (!files.length) {
+			// 没有已存在的文件可快照——仍记录 entry（撤销 = 删除本次新建文件）
+			try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 忽略 */ }
+			const entry: UndoEntry = { id, chatKey, seq, command, workspaceRoot, createdAt: this.now(), files: [], bytes: 0 };
+			this.entries.set(id, entry);
+			this.enforceLimits();
+			return id;
+		}
+		const entry: UndoEntry = { id, chatKey, seq, command, workspaceRoot, createdAt: this.now(), files, bytes };
+		this.entries.set(id, entry);
+		this.enforceLimits();
+		return id;
+	}
+
+	/** /undo：恢复快照（已存在文件回写原内容；本次新建文件删除）。返回回执文案。 */
+	undo(id: string): string {
+		const entry = this.entries.get(id);
+		if (!entry) return `⚠️ 未找到可撤销记录（${id}）。撤销窗口为 10 分钟，且只覆盖工作区文件操作。`;
+		if (this.now() - entry.createdAt > this.ttlMs) {
+			this.discard(id);
+			return `⚠️ 撤销窗口已过（10 分钟），快照已清理。请用工作区 git 恢复（如 git checkout / git clean）。`;
+		}
+		const dir = path.join(this.undoDir(), id);
+		let restored = 0;
+		let deleted = 0;
+		try {
+			for (const file of entry.files) {
+				if (!file.existed) continue; // 本次新建：deleteCreated 处理，无备份可回写
+				const abs = path.resolve(entry.workspaceRoot, file.rel);
+				fs.copyFileSync(path.join(dir, file.backup), abs);
+				restored++;
+			}
+			// 本次新建文件：无备份记录即删除——用执行命令的受影响清单减去已恢复清单不可靠，
+			// 改为快照时记录的 created 清单（existed=false 由调用方在执行后补记）。
+			deleted = this.deleteCreated(entry);
+			fs.rmSync(dir, { recursive: true, force: true });
+		} catch (err) {
+			log.warn("[approval-undo] restore failed:", (err as Error).message);
+			return `❌ 撤销失败：${(err as Error).message.slice(0, 160)}。请用工作区 git 手工核对。`;
+		}
+		this.entries.delete(id);
+		return `✅ 已撤销：恢复 ${restored} 个文件${deleted ? `、删除 ${deleted} 个本次新建文件` : ""}（工作区 ${entry.workspaceRoot}）。`;
+	}
+
+	/** 撤销 id 反查（/undo <序号> 用）：同 chatKey+seq 最近一条未过期 entry。 */
+	findBySeq(chatKey: string, seq: number): UndoEntry | undefined {
+		this.sweep();
+		let best: UndoEntry | undefined;
+		for (const entry of this.entries.values()) {
+			if (entry.chatKey !== chatKey || entry.seq !== seq) continue;
+			if (!best || entry.createdAt > best.createdAt) best = entry;
+		}
+		return best;
+	}
+
+	/** 记录「本次新建」文件（快照时不存在的受影响路径）：撤销时删除。 */
+	recordCreated(id: string, createdRelPaths: string[]): void {
+		const entry = this.entries.get(id);
+		if (!entry) return;
+		for (const rel of createdRelPaths.slice(0, this.maxFilesPerEntry)) {
+			entry.files.push({ rel, backup: "", existed: false });
+		}
+	}
+
+	/** TTL 清理（60s sweeper 调用）。 */
+	sweep(): void {
+		const now = this.now();
+		for (const [id, entry] of this.entries) {
+			if (now - entry.createdAt > this.ttlMs) this.discard(id);
+		}
+	}
+
+	/** 会话清空联动：丢弃全部快照。 */
+	clear(): void {
+		for (const id of [...this.entries.keys()]) this.discard(id);
+	}
+
+	private deleteCreated(entry: UndoEntry): number {
+		let deleted = 0;
+		for (const file of entry.files) {
+			if (file.existed || !file.rel) continue;
+			try {
+				fs.rmSync(path.resolve(entry.workspaceRoot, file.rel), { force: true });
+				deleted++;
+			} catch { /* 忽略单个失败 */ }
+		}
+		return deleted;
+	}
+
+	private discard(id: string): void {
+		const entry = this.entries.get(id);
+		this.entries.delete(id);
+		if (!entry) return;
+		try { fs.rmSync(path.join(this.undoDir(), id), { recursive: true, force: true }); } catch { /* 忽略 */ }
+	}
+
+	private enforceLimits(): void {
+		let totalBytes = 0;
+		for (const entry of this.entries.values()) totalBytes += entry.bytes;
+		while (this.entries.size > this.maxEntries || totalBytes > this.maxTotalBytes) {
+			const oldest = [...this.entries.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+			if (!oldest) break;
+			totalBytes -= oldest.bytes;
+			this.discard(oldest.id);
+		}
+	}
+}

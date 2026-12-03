@@ -3,6 +3,7 @@ import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { withRuntimeLock, installRuntime } from "./pi-runtime.ts";
 import { log } from "../infra/logger.ts";
+import { atomicReplace } from "../infra/platform.ts";
 import {
 	assertGitRepo, createWorktree, diffNameStatus, ffMerge, headCommit, hostExec, isClean,
 	nodeModulesSymlink, normalizeCommit, resetTo, NPM_TIMEOUT_MS, GIT_TIMEOUT_MS,
@@ -34,7 +35,7 @@ function stashNodeModules(config: AppConfig, tx: RepairTransaction): string | un
 	const backup = selfRepairPath(config.stateDir, "backups", tx.repairId, "node_modules.prev");
 	fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
 	fs.rmSync(backup, { force: true, recursive: true });
-	fs.renameSync(nm, backup);
+	atomicReplace(nm, backup); // BRD-013 R4：目录位移同样走平台原子替换单点（win32 AV 占用经有界重试）
 	return backup;
 }
 
@@ -42,7 +43,7 @@ function restoreNodeModules(tx: RepairTransaction): void {
 	if (!tx.backupNodeModules) return;
 	const nm = path.join(tx.repoDir, "node_modules");
 	fs.rmSync(nm, { force: true, recursive: true });
-	if (fs.existsSync(tx.backupNodeModules)) fs.renameSync(tx.backupNodeModules, nm);
+	if (fs.existsSync(tx.backupNodeModules)) atomicReplace(tx.backupNodeModules, nm); // BRD-013 R4
 }
 
 async function changedFiles(run: HostRun, tx: RepairTransaction): Promise<Set<string>> {
@@ -136,7 +137,7 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 		fs.copyFileSync(executable, backup, fs.constants.COPYFILE_EXCL);
 		const next: RepairTransaction = { ...tx, backupBinary: backup, phase: "installing" };
 		writeTransaction(config.stateDir, next);
-		fs.renameSync(stage, executable); // 原子替换
+		atomicReplace(stage, executable); // 原子替换（BRD-013 R4：win32 EPERM/EBUSY 有界重试）
 		return { ...next, toCommit: next.toCommit ?? tx.toCommit };
 	});
 }
@@ -213,7 +214,7 @@ export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: s
 			const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 			if (target.backupBinary && executable && fs.existsSync(target.backupBinary)) {
 				fs.rmSync(executable, { force: true });
-				fs.renameSync(target.backupBinary, executable);
+				atomicReplace(target.backupBinary, executable); // BRD-013 R4
 			}
 		} else if (target.fromCommit) {
 			await assertGitRepo(run, target.repoDir);

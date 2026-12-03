@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
+import { dirSymlinkType } from "../infra/platform.ts";
 import { npmInvocation } from "./pi-runtime.ts";
 import { log } from "../infra/logger.ts";
 
@@ -168,7 +169,7 @@ export function nodeModulesSymlink(worktreeDir: string, repoDir: string): void {
 	if (!fs.existsSync(target)) return; // 主仓无 node_modules（未安装依赖）时跳过，由门禁报错提示
 	try {
 		fs.rmSync(link, { force: true, recursive: true });
-		fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+		fs.symlinkSync(target, link, dirSymlinkType());
 	} catch (err) {
 		log.warn("[self-repair] node_modules 链接失败（门禁构建可能缺依赖）:", (err as Error).message);
 	}

@@ -8,6 +8,7 @@ import versions from "../../deploy/pi-runtime.json" with { type: "json" };
 import { installBundledSkills } from "../infra/bundled-skills.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { currentRuntime, MEMORY_PACKAGE, piRuntimeDir, runtimePackageDir, SDK_PACKAGE } from "../infra/sdk.ts";
+import { platformId } from "../infra/platform.ts";
 
 const exec = promisify(execFile);
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
@@ -228,7 +229,7 @@ async function matchesInstalledRelease(stage: string, previous: string, env: Nod
  * 导出供 ops.ts 的 DEFAULT_RUN（/update 的 npm ci）与测试共享。
  */
 export function npmInvocation(): { cmd: string; preArgs: string[] } {
-	if (process.platform !== "win32") return { cmd: "npm", preArgs: [] };
+	if (platformId() !== "win32") return { cmd: "npm", preArgs: [] };
 	const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 	if (!fs.existsSync(cli)) {
 		throw new Error(`Windows 下未找到随 Node 安装的 npm-cli.js（${cli}）；请使用官方 Node.js 发行版（node.exe 所在目录含 node_modules/npm）`);
@@ -242,7 +243,7 @@ export function npmInvocation(): { cmd: string; preArgs: string[] } {
  * 绝对路径，stage 本就是绝对路径）。导出供测试。
  */
 export function stageRuntimePointer(root: string, stage: string, pointer: string): void {
-	if (process.platform === "win32") fs.symlinkSync(stage, pointer, "junction");
+	if (platformId() === "win32") fs.symlinkSync(stage, pointer, "junction");
 	else fs.symlinkSync(path.relative(root, stage), pointer);
 }
 
@@ -260,7 +261,7 @@ export function activateRuntimePointer(root: string, pointer: string): void {
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		// 仅 win32 的「覆盖已存在目录链接」类错误走兜底，其余照旧抛出。
-		if (process.platform !== "win32" || (code !== "EPERM" && code !== "EEXIST" && code !== "ENOTEMPTY")) throw error;
+		if (platformId() !== "win32" || (code !== "EPERM" && code !== "EEXIST" && code !== "ENOTEMPTY")) throw error;
 		let stat: fs.Stats | undefined;
 		try {
 			stat = fs.lstatSync(current);

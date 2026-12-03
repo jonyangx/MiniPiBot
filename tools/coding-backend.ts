@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
+import { defaultShell, platformId, windowsToWslPath, type PlatformId } from "../src/infra/platform.ts";
 import { codingEnv, runProcess } from "./coding-exec.ts";
 
 /**
@@ -43,7 +44,7 @@ export function localCodingBackend(): CodingExecutionBackend & { name: "local" }
 		name: "local",
 		async run(command, opts) {
 			// Windows（开发机/git-bash）经 PATH 解析 bash；POSIX 平台为系统 bash。
-			const bash = process.platform === "win32" ? "bash" : "/bin/bash";
+			const bash = defaultShell(); // POSIX /bin/bash；win32 解析 git-bash（不可用 throw）
 			const result = await runProcess(bash, ["--noprofile", "--norc", "-c", command], {
 				cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData,
 				env: codingEnv(opts.cwd),
@@ -115,7 +116,7 @@ export function createDockerCodingBackend(opts: DockerBackendOptions): CodingExe
 	const docker = opts.dockerCli ?? "docker";
 	// Windows 部署 fail-closed：真实 docker 调用在 Windows 开发形态不可用（容器内路径视图与宿主不一致）；
 	// 注入 runner 的单测路由逻辑与平台无关，不受此限制。
-	const windowsGuard = process.platform === "win32" && !opts.runner;
+	const windowsGuard = platformId() === "win32" && !opts.runner;
 	// docker exec 的容器内进程不受宿主进程组 SIGKILL 波及；宿主侧只杀 docker CLI 客户端，
 	// 容器内命令可能继续运行（已知边界，与外部引擎同档声明）。
 	const runner: DockerCliRunner = opts.runner ?? ((args, runOpts) => runProcess(docker, args, {
@@ -218,16 +219,145 @@ export function createCodingContainerPruner(opts: { dockerCli?: string; runner?:
 	};
 }
 
+/* ---------------- BRD-013 R5.3：WSL2 后端（Windows 原生形态的 Linux 语义执行面） ---------------- */
+
+export interface WslBackendOptions {
+	/** WSL 发行版名（缺省 = 默认发行版，不带 -d）。 */
+	distro?: string;
+	/** wsl CLI（默认 wsl.exe；测试/非默认安装路径可覆写）。 */
+	wslCli?: string;
+	/** 默认 runProcess 包装；测试注入 fake（同 docker 后端 runner 模式）。 */
+	runner?: DockerCliRunner;
+}
+
+/** wsl.exe 命令行（纯函数，测试 pin）：`[-d <distro>] --cd <wslCwd> -- bash --noprofile --norc -c <command>`。 */
+export function wslCommandArgs(distro: string | undefined, cwdWsl: string, command: string): string[] {
+	return [
+		...(distro ? ["-d", distro] : []),
+		"--cd", cwdWsl,
+		"--", "/bin/bash", "--noprofile", "--norc", "-c", command,
+	];
+}
+
+/**
+ * WSL2 编码后端：编码命令在 WSL 发行版内以 bash 运行（Linux 语义——管道/路径/权限与
+ * Tier 1 一致；发行版内若装 bubblewrap 且 MINIPIBOT_SANDBOX=on 还可获得文件系统围栏）。
+ * 工作区路径经 windowsToWslPath 互转（/mnt/<drive> 访问 NTFS 性能较差——doctor 提示放
+ * WSL 文件系统内）；发行版内路径（\\wsl.localhost\…）不经 /mnt 直达。
+ * fail-closed：WSL 不可用（wsl.exe 缺失 / 无发行版 / 探测失败）明确报错不执行，绝不静默回退
+ * local——静默降级会让「以为在 WSL 里」的会话直跑 Windows 宿主，方向性错误。
+ * 已知边界：宿主超时 killTree 杀的是 wsl.exe 客户端，发行版内 bash 可能延迟退出（与 docker exec 同档）。
+ */
+export function createWslCodingBackend(opts: WslBackendOptions = {}): CodingExecutionBackend & { name: "wsl" } {
+	const wslCli = opts.wslCli ?? "wsl.exe";
+	// 非 Windows 宿主 + 未注入 runner → 配置错误（fail-closed）；注入 runner 的单测与平台无关。
+	const posixGuard = platformId() !== "win32" && !opts.runner;
+	/** WSL 可用性懒探测（首命令时一次；失败缓存——不逐命令重试拖慢报错路径）。 */
+	let unavailable: string | undefined;
+	async function probe(runner: DockerCliRunner, timeoutMs: number): Promise<void> {
+		if (unavailable) throw new Error(unavailable);
+		try {
+			// wsl.exe 输出为 UTF-16（版本相关），只看退出码不读内容。
+			const res = await runner(["--status"], { timeoutMs: Math.min(timeoutMs, 10_000) });
+			if (res.code !== 0) {
+				unavailable = `WSL 编码后端不可用（wsl --status exit ${res.code}）；请 wsl --install 后重试，绝不回退 local`;
+				throw new Error(unavailable);
+			}
+		} catch (err) {
+			unavailable ??= `WSL 编码后端不可用：${(err as Error).message}；绝不回退 local`;
+			throw new Error(unavailable);
+		}
+	}
+	return {
+		name: "wsl",
+		async run(command, runOpts) {
+			if (posixGuard) {
+				throw new Error("WSL 编码后端仅支持 Windows 宿主（POSIX 部署请用 MINIPIBOT_CODING_BACKEND=local）");
+			}
+			const runner: DockerCliRunner = opts.runner ?? ((args, runOpts2) => runProcess(wslCli, args, {
+				cwd: runOpts.cwd, timeoutMs: runOpts2.timeoutMs, signal: runOpts2.signal, onData: runOpts2.onData, env: { ...process.env },
+			}));
+			await probe(runner, runOpts.timeoutMs);
+			let cwdWsl: string;
+			try {
+				cwdWsl = windowsToWslPath(runOpts.cwd);
+			} catch (err) {
+				throw new Error(`WSL 编码后端：工作区路径无法映射进发行版（UNC 不支持）: ${(err as Error).message}`);
+			}
+			const result = await runner(wslCommandArgs(opts.distro || undefined, cwdWsl, command), {
+				timeoutMs: runOpts.timeoutMs, signal: runOpts.signal, onData: runOpts.onData,
+			});
+			return { exitCode: result.code };
+		},
+	};
+}
+
+/* ---------------- BRD-013 R5：Windows 原生编码执行面闸门（Tier 3 兜底） ---------------- */
+
+/**
+ * Windows 原生无 bwrap（gate-only）——编码执行面默认关闭，运营者显式确认风险后才开放：
+ * - MINIPIBOT_CODING_BACKEND=wsl：编码命令进 WSL 发行版（推荐，Linux 语义 + 可叠 bwrap）；
+ * - MINIPIBOT_CODING_NATIVE_CONFIRM=1：确知无沙箱兜底、坚持原生 git-bash 直跑。
+ * 非 win32 恒允许（Pi/macOS 不受影响，Linux 零回退）。assembly 据此撤 pi_code_agent 与 /code。
+ */
+export function windowsCodingFaceGate(opts?: {
+	platform?: PlatformId; backend?: string; confirm?: string;
+}): { allowed: boolean; reason?: string } {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return { allowed: true };
+	if (opts?.backend === "wsl") return { allowed: true };
+	if (opts?.confirm === "1") return { allowed: true };
+	return {
+		allowed: false,
+		reason: "Windows 原生编码执行面默认关闭：本平台无沙箱兜底（gate-only）。推荐在 WSL 内运行本服务（Tier 1 同级），"
+			+ "或设 MINIPIBOT_CODING_BACKEND=wsl 经发行版执行；确需原生执行请设 MINIPIBOT_CODING_NATIVE_CONFIRM=1 显式确认风险。",
+	};
+}
+
 /** 后端单例（每进程每配置一份；docker 容器名/闲置状态是进程级语义）。 */
 let cachedBackend: { key: string; backend: CodingExecutionBackend } | undefined;
 
-/** 按配置解析编码执行后端（local 默认 / docker opt-in）；pi-coding bash 工具与 sweeper 共用。 */
-export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage">): CodingExecutionBackend {
-	const key = `${config.codingBackend}:${config.codingDockerImage}`;
+/**
+ * BRD-014 R1 执行上下文快照（data，非闭包）：编码命令请求审批时记录的执行环境，
+ * 批准后严格按快照执行——治「请求在工作区 + 编码后端，批准后在 stateDir + 宿主 shell」
+ * 的执行上下文漂移。可 JSON 序列化（pending 持久化/重启恢复依赖）。
+ */
+export interface ExecutionSnapshot {
+	/** 请求时的工作区 root（批准时校验：目录仍在且与当前注册一致）。 */
+	workspaceRoot: string;
+	/** 命令工作目录（= workspace root）。 */
+	cwd: string;
+	/** 请求时的执行后端名（local/docker/wsl）。 */
+	backend: string;
+	/** 编码超时预算（600s 档，而非聊天轮 120s）。 */
+	timeoutMs: number;
+}
+
+/**
+ * R1 快照有效性校验：工作区目录仍在，且（提供当前 root 时）与当前注册的工作区一致。
+ * 任一失效返回失败原因；通过返回 undefined。执行仍走 resolveCodingBackend 的后端
+ * （批准只改变「准入」，不改变「执行视图」）。
+ */
+export function snapshotInvalidReason(
+	snapshot: ExecutionSnapshot,
+	currentRoot: string | undefined,
+): string | undefined {
+	if (!fs.existsSync(snapshot.workspaceRoot)) return `工作区已不存在（${snapshot.workspaceRoot}）`;
+	if (currentRoot !== undefined && currentRoot !== snapshot.workspaceRoot) {
+		return `工作区已切换（当前 ${currentRoot}，请求时 ${snapshot.workspaceRoot}）`;
+	}
+	return undefined;
+}
+
+/** 按配置解析编码执行后端（local 默认 / docker、wsl opt-in）；pi-coding bash 工具与 sweeper 共用。 */
+export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend" | "codingDockerImage"> & { wslDistro?: string }): CodingExecutionBackend {
+	const key = `${config.codingBackend}:${config.codingDockerImage}:${config.wslDistro ?? ""}`;
 	if (cachedBackend?.key === key) return cachedBackend.backend;
 	const backend = config.codingBackend === "docker"
 		? createDockerCodingBackend({ image: config.codingDockerImage })
-		: localCodingBackend();
+		: config.codingBackend === "wsl"
+			? createWslCodingBackend({ distro: config.wslDistro || undefined })
+			: localCodingBackend();
 	cachedBackend = { key, backend };
 	log.info("[coding] execution backend:", config.codingBackend);
 	return backend;

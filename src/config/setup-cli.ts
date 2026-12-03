@@ -4,6 +4,7 @@ import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../op
 import { completePairing, pairedAdmins } from "./pairing.ts";
 import { readConfigJson, writeConfigJson } from "./runtime-config.ts";
 import { setupProject } from "./setup-project.ts";
+import { gatewaySummary } from "../gateway/describe.ts";
 import {
 	addJob,
 	addProvider,
@@ -69,6 +70,9 @@ function dispatchSetup(config: AppConfig, argv: string[]): SetupOutcome {
 			return setupConfig(config, rest);
 		case "project":
 			return setupProject(config, rest);
+		case "gateway":
+			// BRD-015：Gateway 查看视图（监听/名单/接入示例；只读——token 仅经 env 提供无需写盘）。
+			return { summary: gatewaySummary(config) };
 		default:
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help）`);
 	}

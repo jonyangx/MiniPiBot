@@ -4,6 +4,9 @@ import {
 	codingContainerName,
 	createCodingContainerPruner,
 	createDockerCodingBackend,
+	createWslCodingBackend,
+	windowsCodingFaceGate,
+	wslCommandArgs,
 	dockerRunArgs,
 	localCodingBackend,
 	resolveCodingBackend,
@@ -194,4 +197,89 @@ test("local 后端回归：runCodingCommand 门禁链 + local 执行不变（管
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const result = await runCodingCommand("printf 'a\\nb\\nc' | sort | head -1", { cwd: dir, timeoutMs: 10_000 });
 	assert.equal(result.exitCode, 0, "管道命令经 local 后端照常执行");
+});
+
+/* ---------------- BRD-013 R5.3/R5：WSL2 后端 + Windows 原生编码面闸门 ---------------- */
+
+test("R5.3: wslCommandArgs——distro 与默认发行版两种形态 pin", () => {
+	assert.deepEqual(
+		wslCommandArgs("Ubuntu-24.04", "/mnt/c/wk", "echo hi"),
+		["-d", "Ubuntu-24.04", "--cd", "/mnt/c/wk", "--", "/bin/bash", "--noprofile", "--norc", "-c", "echo hi"],
+	);
+	assert.deepEqual(
+		wslCommandArgs(undefined, "/wk", "pwd"),
+		["--cd", "/wk", "--", "/bin/bash", "--noprofile", "--norc", "-c", "pwd"],
+	);
+});
+
+test("R5.3: WSL 后端 fail-closed——wsl 探测失败明确报错，不回退 local", async () => {
+	const calls: string[][] = [];
+	const runner: DockerCliRunner = async (args) => { calls.push(args); return { code: 1, stdout: "", stderr: "no distro" }; };
+	const backend = createWslCodingBackend({ runner });
+	await assert.rejects(
+		() => backend.run("echo hi", { cwd: "C:\\wk", timeoutMs: 5000 }),
+		/WSL 编码后端不可用.*绝不回退 local/s,
+	);
+	assert.deepEqual(calls, [["--status"]], "探测失败后不执行命令");
+	// 失败缓存：后续调用不再重复探测
+	await assert.rejects(() => backend.run("echo hi", { cwd: "C:\\wk", timeoutMs: 5000 }), /不可用/);
+	assert.equal(calls.length, 1);
+});
+
+test("R5.3: WSL 后端命令路由——--cd 经路径互转、退出码透传、onData 流式", async () => {
+	const calls: string[][] = [];
+	const chunks: Buffer[] = [];
+	const runner: DockerCliRunner = async (args, opts) => {
+		calls.push(args);
+		opts?.onData?.(Buffer.from("out"));
+		return { code: 0, stdout: "out", stderr: "" };
+	};
+	const backend = createWslCodingBackend({ distro: "Ubuntu-24.04", runner });
+	const result = await backend.run("echo hi", { cwd: "C:\\Users\\x\\wk", timeoutMs: 5000, onData: (c) => chunks.push(c) });
+	assert.equal(result.exitCode, 0);
+	// 首次调用含 --status 探测，随后命令路由（--cd 经 Windows→WSL 路径互转）。
+	assert.deepEqual(calls, [
+		["--status"],
+		["-d", "Ubuntu-24.04", "--cd", "/mnt/c/Users/x/wk", "--", "/bin/bash", "--noprofile", "--norc", "-c", "echo hi"],
+	]);
+	assert.equal(chunks.length, 1);
+	// 发行版内路径（\\wsl.localhost\…）不经 /mnt 直达
+	const routed: string[][] = [];
+	const runnerWrap: DockerCliRunner = async (args) => { routed.push(args); return { code: 0, stdout: "", stderr: "" }; };
+	const inner = createWslCodingBackend({ distro: "U", runner: runnerWrap });
+	await inner.run("pwd", { cwd: "\\\\wsl.localhost\\Ubuntu-24.04\\home\\x", timeoutMs: 5000 });
+	assert.equal(routed[1]?.[routed[1].indexOf("--cd") + 1], "/home/x", "发行版内路径直达（不经 /mnt）");
+});
+
+test("R5.3: WSL 后端——UNC 工作区 fail-closed 拒绝、POSIX 宿主未注入 runner 拒绝", async () => {
+	const backend = createWslCodingBackend({ runner: async () => ({ code: 0, stdout: "", stderr: "" }) });
+	await assert.rejects(
+		() => backend.run("echo hi", { cwd: "\\\\server\\share\\wk", timeoutMs: 5000 }),
+		/UNC/,
+	);
+	// 当前测试宿主非 Windows（macOS/linux CI）——未注入 runner 即配置错误。
+	const real = createWslCodingBackend();
+	await assert.rejects(() => real.run("echo hi", { cwd: "C:\\wk", timeoutMs: 5000 }), /仅支持 Windows 宿主/);
+});
+
+test("R5: windowsCodingFaceGate 矩阵——非 win32 恒允许；win32 需 wsl 后端或显式确认", () => {
+	assert.deepEqual(windowsCodingFaceGate({ platform: "linux" }), { allowed: true });
+	assert.deepEqual(windowsCodingFaceGate({ platform: "darwin" }), { allowed: true });
+	const denied = windowsCodingFaceGate({ platform: "win32", backend: "local" });
+	assert.equal(denied.allowed, false);
+	assert.match(denied.reason ?? "", /默认关闭/);
+	assert.match(denied.reason ?? "", /NATIVE_CONFIRM/);
+	assert.deepEqual(windowsCodingFaceGate({ platform: "win32", backend: "wsl" }), { allowed: true });
+	assert.deepEqual(windowsCodingFaceGate({ platform: "win32", backend: "local", confirm: "1" }), { allowed: true });
+});
+
+test("R5.3: resolveCodingBackend wsl 配置 → wsl 后端（单例 key 含 distro）", () => {
+	resetCodingBackendCache();
+	const wsl = resolveCodingBackend({ codingBackend: "wsl", codingDockerImage: "", wslDistro: "Ubuntu-24.04" });
+	assert.equal((wsl as { name?: string }).name, "wsl");
+	const again = resolveCodingBackend({ codingBackend: "wsl", codingDockerImage: "", wslDistro: "Ubuntu-24.04" });
+	assert.equal(wsl, again);
+	const other = resolveCodingBackend({ codingBackend: "wsl", codingDockerImage: "", wslDistro: "Debian" });
+	assert.notEqual(wsl, other, "distro 变更 → 新后端实例");
+	resetCodingBackendCache();
 });

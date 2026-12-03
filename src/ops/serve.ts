@@ -3,18 +3,26 @@ import path from "node:path";
 import fs from "node:fs";
 import { promisify } from "node:util";
 import { createAttachmentInbox } from "../channel/attachment-service.ts";
-import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval } from "../chat/approval.ts";
+import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalTelemetry } from "../chat/approval.ts";
+import { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
+import { ApprovalRules } from "../chat/approval-rules.ts";
+import { ApprovalStats } from "../chat/approval-stats.ts";
+import { ApprovalUndoStore } from "../chat/approval-undo.ts";
 import { buildChatToolset, configuredModelList, createChatResource, trustFor } from "../chat/assembly.ts";
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
-import { createA2aServer, createFileSkillResolver, fileSkillDescription } from "../channel/a2a-server.ts";
+import { createGateway, type GatewayHandle } from "../gateway/index.ts";
+import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../gateway/catalog.ts";
+import { GatewayConcurrency } from "../gateway/concurrency.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
 import { reloadHotConfig } from "../config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
-import { triggerRestartScript } from "./service.ts";
+import { spawnRestart } from "./service.ts";
+import { startControlChannel } from "./control-channel.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
+import { platformLine } from "./doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
 import { parseSystemCommand, readAppVersion, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
@@ -45,7 +53,9 @@ import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
 import { createCodingContainerPruner, resolveCodingBackend } from "../../tools/coding-backend.ts";
-import { resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
+import { gateOnlyApprovalNote, resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
+import { logEvolution } from "../chat/evolution.ts";
+import { CodingWorkspace } from "../infra/workspaces.ts";
 const execP = promisify(exec);
 
 let activeConfig: AppConfig | undefined;
@@ -96,12 +106,86 @@ export async function serveMain(): Promise<void> {
 	// R1：四类结局（执行/拒绝/超时/被替换）经 onOutcome → router.note 回注模型会话。
 	// BRD-005：executeTask 由宿主编排器（TaskWorkOrders，下方声明）启动整单执行。
 	let workOrders: TaskWorkOrders | undefined;
+	// BRD-014 Smart Approve 组件：遥测（R9）/ 规则（R7）/ 任务信封（R4）/ 撤销快照（R6.3）。
+	// 仅审批模式 + 通道形态构造（与 approvalGate 同生命周期）。
+	const approvalStats = client && config.approvalMode === "admin"
+		? new ApprovalStats({ stateDir: config.stateDir, cardRatePerMin: config.approvalCardRatePerMin })
+		: undefined;
+	const approvalTelemetry: ApprovalTelemetry | undefined = approvalStats ? {
+		noteCardPushed: (key) => approvalStats.noteCardPushed(key),
+		noteApprove: (key, latencyMs) => approvalStats.noteApprove(key, latencyMs),
+		recordDecision: (kind, durationMs) => approvalStats.recordDecision(kind, durationMs),
+		recordCardIssued: () => approvalStats.recordCardIssued(),
+		recordReviewerAgreement: (match) => approvalStats.recordReviewerAgreement(match),
+		recordFamilyDecision: (family, workspaceRoot, approved) => approvalStats.recordFamilyDecision(family, workspaceRoot, approved),
+		familyCounts: (family, workspaceRoot, windowMs) => approvalStats.familyCounts(family, workspaceRoot, windowMs),
+	} : undefined;
+	const approvalRules = client && config.approvalMode === "admin"
+		? new ApprovalRules({
+			stateDir: config.stateDir,
+			onLedger: (kind, detail) => { try { logEvolution(config, kind, detail); } catch { /* 账本失败不影响审批流 */ } },
+		})
+		: undefined;
+	const approvalEnvelopes = client && config.approvalMode === "admin" ? new ApprovalEnvelopes() : undefined;
+	const approvalUndo = client && config.approvalMode === "admin"
+		? new ApprovalUndoStore({ stateDir: config.stateDir })
+		: undefined;
+	// BRD-014 R1：当前会话工作区注册表（快照有效性校验用——工作区被切换后批准即失效；
+	// create 闭包登记，LRU 上限防 chatKey 无界增长）。
+	const workspaceRegistry = new Map<string, CodingWorkspace>();
+	const registerWorkspace = (key: string, workspace: CodingWorkspace): void => {
+		workspaceRegistry.delete(key);
+		workspaceRegistry.set(key, workspace);
+		while (workspaceRegistry.size > 64) {
+			const oldest = workspaceRegistry.keys().next().value!;
+			workspaceRegistry.delete(oldest);
+		}
+	};
 	const approvalGate = client && config.approvalMode === "admin"
 		? new ApprovalGate({
 			stateDir: config.stateDir,
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
 			pendingTtlMs: config.approvalTtlMs,
+			// BRD-013 R5.4：gate-only 平台审批卡加注「本机无沙箱兜底」（读点每次取值）。
+			sandboxNote: () => gateOnlyApprovalNote(config),
 			push: pushApprovalCard,
+			// BRD-014：Smart Approve 注入（R1 执行上下文 / R2 挂起上限 / R3 队列上限 / R9 遥测 / R7 规则 / R6 撤销）。
+			executeCoding: async (command, snapshot) => {
+				// 按请求时快照执行：工作区 + 编码后端 + 编码超时预算（批准只改变「准入」，
+				// 不改变「执行视图」——后端由配置在批准时重新解析）。
+				try {
+					const chunks: Buffer[] = [];
+					const backend = resolveCodingBackend(config);
+					const result = await backend.run(command, {
+						cwd: snapshot.cwd, timeoutMs: snapshot.timeoutMs,
+						onData: (data: Buffer) => chunks.push(data),
+					});
+					const output = Buffer.concat(chunks).toString("utf8").trimEnd();
+					const ok = result.exitCode === 0 || result.exitCode === null;
+					return formatExecutedReply({
+						command, output, ok,
+						reason: ok ? undefined : `退出码 ${result.exitCode}`,
+						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
+					});
+				} catch (error) {
+					return `${ICON.error} 编码命令执行失败：${(error as Error).message.slice(0, 200)}`;
+				}
+			},
+			resolveWorkspaceRoot: (chatKey) => {
+				try { return workspaceRegistry.get(chatKey)?.root(); } catch { return undefined; }
+			},
+			telemetry: approvalTelemetry,
+			rules: approvalRules,
+			undo: approvalUndo,
+			// BRD-014 R3/D3 + R2/D2：pending 队列上限与同步挂起上限（Pi 2GB 档默认 1）。
+			pendingMax: config.approvalPendingMax,
+			waitLimit: config.approvalWaitLimit,
+			// BRD-014 R4：计划批准 → 注册任务信封（命令族 + 路径前缀 + 工作区）。
+			executePlan: async (plan) => {
+				const envelope = approvalEnvelopes?.register(plan.chatKey, plan, workspaceRegistry.get(plan.chatKey)?.root() ?? plan.paths[0] ?? config.stateDir);
+				if (!envelope) return `${ICON.warn} 计划已批准，但预计命令无法解析为命令族——信封未注册，命令将逐条审批。`;
+				return `${ICON.ok} 任务信封已生效（${Math.round((envelope.expires - Date.now()) / 60_000)} 分钟内）：命中「${envelope.families.join("、")}」族且路径在 ${envelope.pathPrefixes.join("、") || "（未声明）"} 内的命令自动放行；删除类/网络外发类与信封外命令仍逐条审批。/stop 作废信封。`;
+			},
 			// BRD-009 R4：审批卡回执文案按唤醒开关如实描述（读点每次取值，热加载即时反映）。
 			resumeNotify: () => config.approvalResume,
 			onOutcome: (event) => {
@@ -198,17 +282,16 @@ export async function serveMain(): Promise<void> {
 			log.warn("[hooks] 触发失败:", (err as Error).message));
 	};
 	// 系统 slash 命令（/update、/restart）依赖：restart 延迟 2s 触发——先让回复经
-	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）
-	// → exit(0) → systemd Restart=always 拉起（Pi）。shutdown 声明在下方，调用发生在消息期。
+	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）。
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
-		// /restart 修复（2026-12，用户拍板：依赖 scripts/restart.sh，不依赖 systemd）：脚本 stop 段
-		// SIGTERM 本进程 → 既有优雅关停；脚本等退出后 nohup 拉起新实例 + pid 文件。脚本不可用
-		//（无 scripts/ 或无 /bin/sh）回退 exit(0) 语义（systemd Restart=always 兜底）。
+		// BRD-013 R2：Node 重启器（spawn 当前入口跑 restart --detached，子进程 stop→start 全程），
+		// 零 shell 依赖（Windows /restart 缺口闭合）；spawn 失败回退 shutdown("restart") 交
+		// systemd Restart=always / 守护层拉起。
 		restart: () => setTimeout(() => {
-			if (triggerRestartScript(config)) {
-				log.info("[ops] restart via scripts/restart.sh（stop→SIGTERM 本进程→优雅退出→start 拉起）");
-				// 兜底：脚本异常未能在 8s 内发 SIGTERM 时自行退出，避免重启悬挂。
+			if (spawnRestart(config)) {
+				log.info("[ops] restart via Node restarter（restart --detached：stop 旧实例→boot-guard→start）");
+				// 兜底：重启器子进程异常未能在 8s 内触发关停时自行退出，避免重启悬挂。
 				setTimeout(() => { if (!stopping) shutdown("restart"); }, 8_000);
 				return;
 			}
@@ -326,18 +409,36 @@ export async function serveMain(): Promise<void> {
 		appVersion: () => appVersion,
 		// 命令事件钩子：注册表命令（/models、/model、/status）命中即回调。
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
+		// BRD-014 R4：/stop 中止在途轮 → 作废该会话的任务信封（计划级自动放行随任务中止失效）。
+		onStop: (chatKey) => { approvalEnvelopes?.void(chatKey); },
 		// 失败采集（复盘输入）：超时/空回复/异常记入样本队列 + 诊断事件流（BRD-012 R1）。
 		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason); },
 		// BRD-011 R5：成功轮喂记忆候选（observe fire-and-forget，不占聊天轮；权限档位用于跳过 none）。
 		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
 		// pending 感知（R3）：每轮 LLM 输入前注入当前待批事项摘要+剩余时间。
 		pendingNotice: (key) => approvalGate?.describePending(key),
+		// BRD-013 R8：/status Platform 行（os/arch/服务后端/沙箱能力摘要——与 platformInfo 同源）。
+		platformLine: () => platformLine(config),
 		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
 		sandboxStatus: () => sandboxStatusLine(config),
 		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
 		// BRD-012 R7：自修流水线状态（/status Self-Repair 行）。
 		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
+		// BRD-015：Gateway 行（各协议监听地址与暴露数；关闭时显示未启用）。
+		gatewayStatus: () => gatewayHandle?.statusLine() ?? "未启用",
+		// BRD-014：审批形态行（待批 / 任务信封 / 放行规则——Smart Approve 可见性）。
+		approvals: (key) => {
+			if (!approvalGate && !approvalEnvelopes && !approvalRules) return undefined;
+			const parts: string[] = [];
+			const pending = approvalGate?.pendingCount(key) ?? 0;
+			if (pending) parts.push(`${pending} 项待批（/approve <编号> 或 /approve all）`);
+			const envelope = approvalEnvelopes?.describe(key);
+			if (envelope) parts.push(envelope);
+			const ruleCount = approvalRules?.list().length ?? 0;
+			if (ruleCount) parts.push(`放行规则 ${ruleCount} 条（/approvals rules）`);
+			return parts.length ? parts.join(" · ") : undefined;
+		},
 		// BRD-011 R4：历史检索（未启用时 undefined → /memory search 报未启用）。
 		memoryHistory: memoryHistory ? {
 			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
@@ -356,6 +457,9 @@ export async function serveMain(): Promise<void> {
 		create: (key, meta) => {
 			const trust = trustFor(meta, config);
 			lastTrust.set(key, trust);
+			// BRD-014 R1：会话工作区在 serve 登记（快照有效性校验——工作区被切换后批准即失效）。
+			const workspace = new CodingWorkspace(config, key);
+			registerWorkspace(key, workspace);
 			return createChatResource(config, runtime, {
 				key,
 				meta,
@@ -363,11 +467,27 @@ export async function serveMain(): Promise<void> {
 				// （claude_code/a2a 是白名单外执行面，只给管理员）；群聊=无。
 				trust,
 				toolset,
+				workspace,
 				approvalGate,
 				skillReflection,
+				envelopes: approvalEnvelopes,
+				rules: approvalRules,
 			});
 		},
 	});
+	// BRD-014 R8.3：重启恢复待批（异步模式——子会话已丢失，批准后按快照执行 + 结局唤醒；
+	// 编号保持不变）。task/plan 卡不持久化，重启即作废（voided-by-restart 主动说明，不静默）。
+	if (approvalGate && client) {
+		const recovery = approvalGate.restorePersisted();
+		if (recovery.restored.length) {
+			const chatKey = recovery.restored[0]!.chatKey;
+			const lines = recovery.restored.slice(0, 10).map((p) => `#${p.seq} \`${p.command.replaceAll("`", "'").slice(0, 80)}\``).join("\n");
+			void pushApprovalCard?.(chatKey, `${ICON.info} 服务重启完成，以下待批请求已恢复（发起它们的子会话已随重启结束——批准后将在原工作区按原上下文执行并回执）：\n${lines}\n回复 /approve <编号>、/approve all，或 /deny all 全部取消。`);
+		}
+		for (const v of recovery.voided.slice(0, 5)) {
+			void pushApprovalCard?.(v.chatKey, `${ICON.warn} 服务重启导致待批请求失效（voided-by-restart，未执行）：${v.kind === "plan" ? "任务计划" : v.kind} \`${v.command.slice(0, 80)}\`。请让 bot 重新发起。`);
+		}
+	}
 	const jobsInFlight = new Set<Promise<void>>();
 	const scheduler = new Scheduler((job) => {
 		const work = (async () => {
@@ -392,25 +512,24 @@ export async function serveMain(): Promise<void> {
 		run: createWorkflowRunner(config, runtime),
 		notify: (owner, text) => client.pushMarkdown(owner, text),
 	}) : undefined;
-	// A2A 入站 server（其他 agent 经 A2A 协议调用本 bot，范围限 MINIPIBOT_A2A_SKILLS）：
-	// prompt skill = 一次性无工具 LLM 会话（与 exec-reviewer/skill 反思同信任模型——无 bash/memory）；
+	// BRD-015 Gateway：统一对外服务网关（A2A 迁移 + MCP Server；按协议分端口监听，共享并发槽）。
+	// capability 解析/执行经 CapabilityCatalog 单一真相源（白名单 + 哈希校验 + 两类执行形态）；
+	// prompt skill = 一次性无工具 LLM 会话（与 exec-reviewer/skill 反思同信任模型）；
 	// script skill = 已采纳固定脚本（哈希校验 + runShellScript 全套护栏，无参执行）。
-	let a2aClose: (() => Promise<void>) | undefined;
+	let gatewayClose: (() => Promise<void>) | undefined;
+	let gatewayHandle: GatewayHandle | undefined;
 	let stopping = false;
-	if (config.a2aServerPort > 0) {
+	if (config.a2aServerPort > 0 || config.mcpServerPort > 0) {
 		const oneShot = createOneShotAsk(config, runtime);
 		const scriptOpts = { tmpDir: config.tmpDir, cwd: config.stateDir, timeoutMs: config.turnTimeoutMs, ...scriptGuards };
-		const a2a = createA2aServer({
-			port: config.a2aServerPort,
-			bind: config.a2aServerBind,
-			token: config.a2aServerToken,
-			skills: config.a2aSkills,
-			skillDescriptions: Object.fromEntries(config.a2aSkills.map((n) => [n, fileSkillDescription(config, n)])),
-			resolveSkill: createFileSkillResolver(config),
+		const catalog = new CapabilityCatalog({
+			skills: [...new Set([...config.a2aSkills, ...config.mcpSkills])],
+			resolver: createFileSkillResolver(config),
+			describe: (name) => fileSkillDescription(config, name),
 			executors: {
 				runScript: (_skillName, script) => runShellScript(scriptOpts, script),
 				runPrompt: (skillName, body, instruction) => oneShot(
-					`你是 MiniPiBot 的 skill「${skillName}」执行器（A2A 远端调用，无工具、纯文本应答）。` +
+					`你是 MiniPiBot 的 skill「${skillName}」执行器（Gateway 远端调用，无工具、纯文本应答）。` +
 					`
 
 严格按以下 skill 指引处理用户指令，不得执行任何系统命令、不得编造能力：
@@ -420,11 +539,30 @@ ${body}
 用户指令：
 ${instruction}`),
 			},
-			version: readAppVersion(config.repoDir),
 		});
-		const handle = await a2a.start(); // 非 loopback 绑定且无 token 时 start 内 fail-closed 拒绝
-		a2aClose = handle.close;
-		log.info("[a2a] inbound server on", `${config.a2aServerBind}:${handle.port}（skills: ${config.a2aSkills.join(",") || "无"}）`);
+		const gateway = createGateway({
+			version: appVersion,
+			rateLimitPerMin: config.gatewayRateLimit,
+			requestTimeoutMs: config.turnTimeoutMs,
+			concurrency: new GatewayConcurrency(config.gatewayMaxConcurrency),
+			catalog,
+			a2a: {
+				port: config.a2aServerPort, bind: config.a2aServerBind,
+				token: config.a2aServerToken || config.gatewayToken,
+				skills: config.a2aSkills, allowedOrigins: config.gatewayAllowedOrigins,
+				tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN",
+			},
+			mcp: {
+				port: config.mcpServerPort, bind: config.mcpServerBind,
+				token: config.mcpServerToken || config.gatewayToken,
+				skills: config.mcpSkills, allowedOrigins: config.gatewayAllowedOrigins,
+				exposePrompts: config.mcpExposePrompts,
+				tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN",
+			},
+		});
+		gatewayHandle = await gateway.start(); // 非 loopback 无 token / 端口冲突 fail-closed 拒启
+		gatewayClose = () => gatewayHandle!.close();
+		log.info("[gateway] inbound servers on", gatewayHandle.statusLine());
 	}
 	// BRD-012 R6：启动看门狗协议 TS 侧（在通道启动前完成——离线模式同样生效）。
 	// phase=restarting（本进程就是刚自修重启的新实例）→ 写就绪握手 + 异步验收；
@@ -468,6 +606,8 @@ ${instruction}`),
 					await router.clearAll();
 					approvalGate?.clear();
 					router.clearNotes();
+					// BRD-014：任务信封全清（/clear 后模型上下文已失，信封滞留必误放行）。
+					approvalEnvelopes?.voidAll();
 					// BRD-011：候选失效 + 派生索引全清（墓碑先落，旧内容不可经重建/恢复复活）。
 					memoryCandidates.invalidateChat(m.chatKey);
 					try { await memoryHistory?.clearAll(); }
@@ -549,12 +689,22 @@ ${instruction}`),
 		if (config.selfRepair.enabled) { void selfRepair?.tick(); }
 		else { void postmortem.maybeRun(); }
 	}, 60_000);
+	// BRD-013 R2：本机控制通道（win32 命名管道 / POSIX unix socket + 共享 token）——
+	// `minipibot stop`/重启器优先经它下发 shutdown（走既有优雅关停链，run-state 记 clean）。
+	// 端点被占用（并发实例）只记日志不阻断启动（daemonStop 的 SIGTERM 路径仍是兜底）。
+	let controlChannel: Awaited<ReturnType<typeof startControlChannel>> | undefined;
+	try {
+		controlChannel = await startControlChannel(config, { onShutdown: (reason) => shutdown(`control-channel${reason ? `: ${reason}` : ""}`) });
+	} catch (err) {
+		log.warn("[minipibot] 控制通道启动失败（stop 将走 SIGTERM 路径）:", (err as Error).message);
+	}
 	const shutdown = (signal: string): void => {
 		if (stopping) return;
 		stopping = true;
 		log.info(`[minipibot] ${signal}, shutting down`);
 		scheduler.stop();
 		clearInterval(sweeper);
+		try { controlChannel?.close(); } catch { /* 已关 */ }
 		const chatShutdown = router.disposeAll()
 		.then(() => memoryCandidates.idle())
 		.finally(async () => {
@@ -564,8 +714,9 @@ ${instruction}`),
 	void Promise.all([
 			chatShutdown,
 			inbox?.close(),
-			a2aClose?.(),
+			gatewayClose?.(),
 			approvalGate?.close(),
+			approvalStats?.close(),
 			workOrders?.close(),
 			selfRepair?.close(),
 			workflows?.close(),
@@ -585,6 +736,8 @@ ${instruction}`),
 	};
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
+	// BRD-013 R2：Windows Ctrl+Break——与 SIGTERM/SIGINT 同路优雅关停（外部强杀仍不进 handler，见控制通道）。
+	process.on("SIGBREAK", () => shutdown("SIGBREAK"));
 
 	const removed = await withRuntimeLock(config.stateDir, async () => pruneOldRuntimes(config.stateDir))
 		.catch((error) => { log.warn("[sdk] 本次启动未清理旧 Pi 运行时:", error); return 0; });

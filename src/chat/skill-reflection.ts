@@ -10,6 +10,7 @@ import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
 import { ICON } from "./ui.ts";
 import { log } from "../infra/logger.ts";
+import { normalizeScriptNewlines } from "../infra/platform.ts";
 
 /**
  * skill 反思（记忆驱动，process 级单例）：
@@ -33,9 +34,10 @@ import { log } from "../infra/logger.ts";
 /** skill 名字：小写 kebab-case，≤40 字符（拒路径穿越/特殊字符）。 */
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
-/** 从 skill 草稿中提取固定脚本：取首个 ```bash（或 ```sh）围栏内容。 */
+/** 从 skill 草稿中提取固定脚本：取首个 ```bash（或 ```sh）围栏内容。
+ * BRD-013 R3：草稿先归一 CRLF——Windows 端提交的草稿提取出 LF 脚本，采纳哈希随之稳定。 */
 export function extractSkillScript(draft: string): string | null {
-	const m = /```(?:bash|sh)\r?\n([\s\S]*?)```/.exec(draft);
+	const m = /```(?:bash|sh)\n([\s\S]*?)```/.exec(normalizeScriptNewlines(draft));
 	const script = m?.[1]?.trim();
 	return script ? script : null;
 }
@@ -89,7 +91,10 @@ export function readAdoptedScript(config: AppConfig, name: string): string | nul
 		if (!pin) return null;
 		const file = path.join(config.stateDir, "skills", name, "script.sh");
 		const script = fs.readFileSync(file, "utf8");
-		if (createHash("sha256").update(script).digest("hex") !== pin) return null; // 内容漂移
+		// 哈希双算（BRD-013 R3）：新 pin = 归一化文本哈希；旧部署 raw 哈希仍接受——漂移拒绝语义不变。
+		const canon = createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex");
+		const raw = createHash("sha256").update(script).digest("hex");
+		if (canon !== pin && raw !== pin) return null; // 内容漂移
 		return script;
 	} catch {
 		return null;
@@ -264,8 +269,9 @@ export class SkillReflection {
 		const name = proposal.skillName;
 		const dir = this.skillsDirOf(name);
 		const root = path.dirname(dir);
-		const script = extractSkillScript(stripFrontmatter(proposal.draft));
-		const scriptHash = script ? createHash("sha256").update(script).digest("hex") : undefined;
+		const script = extractSkillScript(stripFrontmatter(proposal.draft)); // 已归一 CRLF
+		// 采纳 pin = 归一化文本哈希（normalizeScriptNewlines 幂等；读取侧双算兼容旧 raw pin）。
+		const scriptHash = script ? createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex") : undefined;
 		let staging: string | undefined;
 		let ownsDir = false;
 		let reply: string;
@@ -490,7 +496,7 @@ function clampStr(v: unknown, max = MAX_FIELD_CHARS): string {
 }
 
 /** LLM 草稿若自带 frontmatter（虽已禁止），剥掉首块，避免与宿主构造的元数据叠加。 */
-/** 剥离 SKILL.md/草稿的 YAML frontmatter，返回正文（a2a-server 复用）。 */
+/** 剥离 SKILL.md/草稿的 YAML frontmatter，返回正文（gateway 能力目录复用）。 */
 export function stripFrontmatter(draft: string): string {
 	const text = draft.trim();
 	if (!text.startsWith("---")) return text;

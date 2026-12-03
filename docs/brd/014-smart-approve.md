@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 需求草案，待评审 |
+| 状态 | **已实现（2026-12-03，macOS 全绿）**：R1–R9 全部落地；评审定案见下方「评审定案」 |
 | 日期 | 2026-12-03 |
 | 目标用户 | 企业微信单聊管理员、本机终端操作员、运营者 |
 | 需求一句话 | 在 BRD-001（三级审批）、BRD-006（只读免审/副作用后置校验）、BRD-009（结局唤醒续跑）之上，把审批从「逐条命令打断 + 事后重新委派」升级为 **Smart Approve**：执行上下文忠实、任务不断点、按意图批量审批、风险分级与影响预览、从用户决策中学习规则，并且全链路可度量。目标是**更少的卡、更快的决策、批准后任务原地继续**，安全边界不降低 |
@@ -226,22 +226,35 @@ sequenceDiagram
 - **成本**：reviewer 增加上下文后 token 增长需有上限（用户请求摘要 ≤300 字符、历史统计 ≤5 条）；规则与信封命中后不调用 reviewer。
 - **安全不变量**：元字符/硬拒/敏感先行判定不变；自动放行只来自三种用户明示来源——作用域批准、计划信封、确认过的规则；删除类与网络外发类不进入自动放行；所有自动放行写审计日志并可在 `/approvals` 中追溯。
 
-## 8. 评审待决项
+## 8. 评审待决项（已定案，2026-12-03）
 
-| 编号 | 问题 | 建议 |
+| 编号 | 问题 | 定案 |
 |---|---|---|
-| D1 | 执行上下文快照的范围 | 建议 P0 先覆盖编码命令（问题最严重），聊天白名单 bash 维持 stateDir（其本身语义就是宿主运维） |
-| D2 | 同步等待是否扩展到聊天主会话 | 建议首期只用于编码子会话与工作单阶段；主会话短命令继续 BRD-009 异步唤醒，避免主会话长时间占用槽位 |
-| D3 | 多 pending 的上限与 `/approve all` 语义 | 建议上限 5；`all` 排除高风险项；无编号 `/approve` 在多待批时要求带编号，避免误批 |
-| D4 | 计划信封的匹配粒度 | 建议「命令模式 + 路径前缀 + 工作区」三元约束；不支持任意正则，防止信封过宽 |
-| D5 | 规则建议阈值 | 建议 7 天内批准 ≥3 次且 0 次拒绝；阈值热加载可调 |
-| D6 | 企微卡片按钮 | 需先确认官方 SDK 的模板卡片回调能力；不可用时数字快捷回复作为首期方案 |
-| D7 | `/undo` 范围 | 建议只覆盖工作区内文件操作（git stash 或复制快照）；系统级操作（服务、包管理）不承诺撤销，卡片标注「不可逆」 |
+| D1 | 执行上下文快照的范围 | **按建议**：编码命令按快照执行（ExecutionSnapshot：workspaceRoot/cwd/backend/timeoutMs，批准时经 resolveCodingBackend 重解析）；聊天白名单 bash 维持 stateDir。快照失效（工作区删除/切换）→ 批准后不执行并说明 |
+| D2 | 同步等待是否扩展到聊天主会话 | **按建议**：仅编码子会话与工作单阶段（requestAndWait + waiter）；主会话短命令维持 BRD-009 异步唤醒。挂起上限默认 1（`approval.waitLimit`），超出回退异步卡。runTurn 超时计时在等待期间暂停（TimeoutPause） |
+| D3 | 多 pending 的上限与 `/approve all` 语义 | **按建议**：上限 5（`approval.pendingMax`，溢出最旧按 expired 结算并唤醒）；`/approve all` 排除高风险与计划/工作单/脚本类；无编号 `/approve` 多待批时要求带编号；同命令重复请求合并刷新；替换语义仅保留脚本修订 |
+| D4 | 计划信封的匹配粒度 | **按建议**：「命令族（exec+子命令，canonical）+ 路径前缀（realpath）+ 工作区」三元约束；无任意正则。信封 TTL 30min 或任务结束即失效；/stop 作废；删除类/网络外发类永不命中 |
+| D5 | 规则建议阈值 | **按建议**：7 天内批准 ≥3 次且 0 次拒绝（`ApprovalRules.suggestMin`）；建议推送后 `/approve rule` 确认生效、`/deny` 忽略进 7 天冷却；规则存 config.json `approval.rules`，`/approvals rules` 列表、`/approvals revoke <id>` 撤销，变化写进化账本 |
+| D6 | 企微卡片按钮 | **数字快捷回复先行**：单待批时 1=批准、2=会话作用域、0=拒绝；官方模板卡片回调能力待确认后再接按钮 |
+| D7 | `/undo` 范围 | **按建议**：只覆盖工作区文件操作（删除/覆盖写类命令执行前快照原文件，`<stateDir>/tmp/approval-undo/`，10 分钟窗口、200 文件/20MB 单笔上限）；本次新建文件撤销时删除；系统级操作不承诺撤销，卡片按 reversible 标注 |
 
-## 9. 分期
+## 9. 分期（三阶段已一次性交付，2026-12-03）
 
-| 阶段 | 范围 | 里程碑 |
-|---|---|---|
-| Phase 1 | R1 执行上下文忠实、R3 多请求队列、R8 持久化与到期提醒 | 修正执行上下文漂移；一轮多请求不再互相替换；重启不丢待批 |
-| Phase 2 | R2 子会话挂起恢复、R6 风险分级与影响预览、R5 结构化副作用判定 | 编码任务批准后原地继续；卡片可判断、可撤销 |
-| Phase 3 | R4 计划信封、R7 规则学习、R9 指标与疲劳防护 | 出卡数与决策耗时有可度量的下降（目标：同类编码任务出卡数下降 50%，以 R9 指标为准） |
+| 阶段 | 范围 | 里程碑 | 状态 |
+|---|---|---|---|
+| Phase 1 | R1 执行上下文忠实、R3 多请求队列、R8 持久化与到期提醒 | 修正执行上下文漂移；一轮多请求不再互相替换；重启不丢待批 | ✅ |
+| Phase 2 | R2 子会话挂起恢复、R6 风险分级与影响预览、R5 结构化副作用判定 | 编码任务批准后原地继续；卡片可判断、可撤销 | ✅ |
+| Phase 3 | R4 计划信封、R7 规则学习、R9 指标与疲劳防护 | 出卡数与决策耗时有可度量的下降（目标：同类编码任务出卡数下降 50%，以 R9 指标为准） | ✅（指标基线自启用 `approval-stats.json` 起累计） |
+
+## 10. 实现落点（2026-12-03）
+
+- **R1**：`tools/coding-backend.ts` 增 `ExecutionSnapshot` + `snapshotInvalidReason`；`tools/pi-coding.ts` bash exec 构造快照透传；gate `executeCoding(command, snapshot)`（serve 用 resolveCodingBackend 在批准时重解析后端）；`validateSnapshot` 失效即拒执行。
+- **R2**：gate `requestAndWait`（waiter deferred + TTL timer + abort 竞态守卫）；`src/agent/session.ts` `TimeoutPause`（runTurn 计时暂停/恢复）；`src/chat/coding-agent.ts` bashGate 包装等待审批时暂停超时并推送进度提示；挂起上限 `approval.waitLimit`（默认 1）超出回退异步卡。
+- **R3**：gate 多 pending `Map<chatKey, Map<seq, PendingCommand>>`；`/approve [n] [session|always]`、`/approve all`（排除高风险与计划/工作单/脚本）、`/deny [n|all]`、数字快捷 1/2/0、同命令去重、汇总卡合并窗口（3s）、溢出淘汰唤醒；`/status` 增 Approvals 行。
+- **R4**：`src/chat/approval-envelope.ts` 任务信封（族=canonical exec+子命令；路径前缀 realpath；工作区相等）；`createProposePlanTool`（assembly，宿主校验 delete/network 拒绝）→ plan 卡 → 批准注册信封；委派结束/`/stop` 作废；命中写审计日志与 envelopeHits。
+- **R5**：`tools/risk.ts` `parseCommandSegments`（引号/子 shell 感知分段）+ 结构化副作用判定（tee 仅按程序名且目标非全 /dev/null；`>` 目标 ≠ /dev/null；sed -i；程序名精确匹配——`steep` 不误判）；env 追加清单保留子串 fallback。
+- **R6**：`tools/risk.ts` `assessRisk`（🟢🟡🔴 + reversible + category）+ `impactPreview`（删除展开/git push 提交数/包名，宿主只读）；卡片带风险分级与影响段；`src/chat/approval-undo.ts` 撤销快照（删除/覆盖写类执行前复制原文件，/undo 恢复+删新建，10min TTL）。
+- **R7**：`src/chat/approval-rules.ts`（config.json `approval.rules`；族匹配=exec+子命令+flag 集全等、位置参数不参与；工作区限定）+ gate 决策后 `maybeSuggestRule` 推建议卡（≥3/0-deny/7d 冷却）→ `/approve rule` 确认；进化账本 `approval-rule-added/revoked`。
+- **R8**：到期前 1 分钟一次性提醒；`/approve later [30m]`（≤2 次、总窗 2h、等待器计时器同步重置）；`<stateDir>/approvals-pending.json`（0600、上限 20 条）+ `restorePersisted()`（恢复命令 pending；快照失效延迟到批准时 fail-closed 判定；task/plan 不持久化）。
+- **R9**：`src/chat/approval-stats.ts`（per-day `<stateDir>/approval-stats.json` 30 天：出卡/决策/耗时 p50 p90/reviewer 一致率/免审命中；出卡限流 6/min→汇总卡；盲批检测：连续 5 次 <3s 或 1 分钟 ≥10 张 → 6h 冷却提示）；`/approvals stats`。
+- **测试**：`test/tools/risk.test.ts`（6 例）、`test/chat/approval-brd014.test.ts`（信封/规则/统计/撤销 7 例）、`test/chat/approval-wait.test.ts`（等待/延期/提醒/持久化/快捷回复/限流 11 例）、`test/tools/coding-exec-wait.test.ts`（门禁链顺序与快照透传 5 例）+ 既有 approval.test.ts / e2e 门禁用例升级到 R1+R2 语义（等待模式 + 快照工作区执行 + 产物落工作区断言）。

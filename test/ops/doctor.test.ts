@@ -4,9 +4,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { runDoctor, doctorExitCode, type DoctorContext } from "../../src/ops/doctor.ts";
+import { runDoctor, doctorExitCode, platformLine, type DoctorContext } from "../../src/ops/doctor.ts";
 import { SERVICE_NAME } from "../../src/ops/service.ts";
 import { saveProjects, selfRepairPath } from "../../src/ops/self-repair-store.ts";
+import { tscBinName } from "../../src/infra/platform.ts";
 import { fakeConfig } from "../helpers.ts";
 
 const fsRead = (p: string) => readFileSync(p, "utf8");
@@ -54,8 +55,8 @@ test("doctor: state 目录缺失可 fix，权限过宽可 fix", async (t) => {
 	const dirs = byId(checks, "dirs");
 	assert.ok(dirs.fixedNote, "dirs should be fixed");
 	assert.ok(existsSync(config.stateDir) && existsSync(config.agentDir));
-	// 修复后 state 目录 700，permissions 检查应为 ok
-	assert.equal((statSync(config.stateDir).mode & 0o777), 0o700);
+	// 修复后 state 目录 700，permissions 检查应为 ok（BRD-013 R9：Windows 无 mode 位，mode 断言仅 POSIX）
+	if (process.platform !== "win32") assert.equal((statSync(config.stateDir).mode & 0o777), 0o700);
 	assert.equal(byId(checks, "permissions").status, "ok");
 });
 
@@ -80,7 +81,7 @@ test("doctor: env/auth 权限收紧；models.json 语法错误 error、$ENV 缺�
 
 	const perms = await runDoctor(config, { fix: true, ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
 	assert.equal(byId(perms, "permissions").status, "ok");
-	assert.equal((statSync(path.join(dir, "env")).mode & 0o777), 0o600);
+	if (process.platform !== "win32") assert.equal((statSync(path.join(dir, "env")).mode & 0o777), 0o600); // Windows 无 mode 位
 });
 
 test("doctor: jobs 无效条目 warn、语法错误 error；磁盘紧张 error", async (t) => {
@@ -194,7 +195,7 @@ test("doctor: 自修体检——未启用 info；缺 tsc warn（D5）；坏项�
 
 	// tsc 就绪 → ok（devDependencies 就绪 + 配额展示）
 	mkdirSync(path.join(dir, "node_modules", ".bin"), { recursive: true });
-	writeFileSync(path.join(dir, "node_modules", ".bin", "tsc"), "#!/bin/sh\n");
+	writeFileSync(path.join(dir, "node_modules", ".bin", tscBinName()), "#!/bin/sh\n"); // 按平台命名（win32 是 tsc.cmd）
 	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
 	const ok = byId(checks, "self-repair");
 	assert.equal(ok.status, "ok");
@@ -222,4 +223,67 @@ test("doctor: 自修体检——未启用 info；缺 tsc warn（D5）；坏项�
 	writeFileSync(selfRepairPath(dir, "active.json"), JSON.stringify({ repairId: "rep-doc1", phase: "verified" }));
 	checks = await runDoctor(enabled, { ctx: ctx(dir, env) });
 	assert.ok(!checks.some((c) => c.id === "self-repair-active"), "终态事务不应警告");
+});
+
+/* ---------------- BRD-013 R8：Platform 行 + 平台分组检查 ---------------- */
+
+test("BRD-013 R8: platformLine——os/arch/服务后端/沙箱能力摘要（与 platformInfo 同源）", () => {
+	const config = fakeConfig(mkdtempSync(path.join(tmpdir(), "mpb-dr-pl-")));
+	const line = platformLine(config);
+	if (process.platform === "darwin") assert.match(line, /^macOS arm64 · 服务: launchd · 沙箱: gate-only/);
+	else if (process.platform === "win32") assert.match(line, /^Windows/);
+	else assert.match(line, /^Linux .* · 服务: /);
+	assert.ok(line.includes("沙箱:"));
+});
+
+test("BRD-013 R8: darwin 平台分组——launchctl 已加载 ok / 未加载 info + install 指引", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-dr-darwin-"));
+	const config = fakeConfig(dir);
+	let checks = await runDoctor(config, { ctx: ctx(dir, { platform: "darwin", run: (cmd, args) => ({ status: cmd === "launchctl" && args[0] === "print" ? 0 : 1, stdout: "", stderr: "" }) }) });
+	assert.equal(byId(checks, "service-backend").status, "ok");
+	checks = await runDoctor(config, { ctx: ctx(dir, { platform: "darwin", run: () => ({ status: 1, stdout: "", stderr: "error" }) }) });
+	const darwin = byId(checks, "service-backend");
+	assert.equal(darwin.status, "info");
+	assert.match(darwin.suggestion ?? "", /service install/);
+});
+
+test("BRD-013 R8: win32 平台分组——schtasks/wsl/chcp/长路径 + git-bash 缺失 warn", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-dr-win-"));
+	const config = fakeConfig(dir);
+	const checks = await runDoctor(config, {
+		ctx: ctx(dir, {
+			platform: "win32",
+			run: (cmd, args) => {
+				if (cmd === "schtasks") return { status: 0, stdout: "TaskName: MiniPiBot", stderr: "" };
+				if (cmd === "wsl.exe") return { status: 0, stdout: "", stderr: "" };
+				if (cmd === "cmd.exe") return { status: 0, stdout: "活动代码页: 936", stderr: "" };
+				if (cmd === "reg.exe") return { status: 0, stdout: "LongPathsEnabled REG_DWORD 0x1", stderr: "" };
+				return { status: 1, stdout: "", stderr: "" };
+			},
+		}),
+	});
+	assert.equal(byId(checks, "service-backend").status, "ok");
+	const wsl = byId(checks, "win-wsl");
+	assert.equal(wsl.status, "ok");
+	assert.match(wsl.detail, /wsl/);
+	assert.match(byId(checks, "win-codepage").detail, /936/);
+	assert.match(byId(checks, "win-longpath").detail, /LongPathsEnabled 已开启/);
+	// 测试宿主 PATH 无 bash.exe → win-shell warn（fail-closed 呈现，不误报 ok）
+	assert.equal(byId(checks, "win-shell").status, "warn");
+});
+
+test("BRD-013 R8: 沙箱能力检查——probe 归因进 detail（gate-only 降级可见 + AppArmor fix）", async (t) => {
+	const { resetCodingSandboxCache } = await import("../../tools/coding-sandbox.ts");
+	resetCodingSandboxCache();
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-dr-sandbox-"));
+	const config = fakeConfig(dir);
+	config.sandboxMode = "auto";
+	const checks = await runDoctor(config, { ctx: ctx(dir, { platform: "linux" }) });
+	const sandbox = byId(checks, "coding-sandbox");
+	if (process.platform !== "linux") {
+		// 非 linux 探测短路降级——detail 写明 gate-only + 能力摘要
+		assert.match(sandbox.detail, /gate-only/);
+		assert.match(sandbox.detail, /沙箱:|gate-only/);
+	}
+	resetCodingSandboxCache();
 });

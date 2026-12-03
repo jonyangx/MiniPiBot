@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
+import { platformId, restrictToOwner } from "../infra/platform.ts";
+import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
 import { resolveChannelEnv } from "./setup.ts";
 import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
 
@@ -57,10 +59,12 @@ export interface AppConfig {
 	turnTimeoutMs: number;
 	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
 	codingTimeoutMs: number;
-	/** 编码命令执行后端（BRD-003 R6）：local = bash -c 直跑宿主（门禁链不变）；docker = 每工作区持久容器 */
-	codingBackend: "local" | "docker";
+	/** 编码命令执行后端（BRD-003 R6 + BRD-013 R5.3）：local = bash -c 直跑宿主；docker = 每工作区持久容器；wsl = Windows 经 WSL 发行版执行（fail-closed） */
+	codingBackend: "local" | "docker" | "wsl";
 	/** docker 后端基础镜像（arm64，用户自备）；docker 后端必配，缺失启动失败 */
 	codingDockerImage: string;
+	/** WSL 发行版名（BRD-013 R5.3，wsl 后端）；缺省 = 默认发行版 */
+	wslDistro: string;
 	/** 编码沙箱（BRD-004）：auto = Linux+bwrap 可用即开；on = 强制（不可用降级并记 error）；off = 门禁直跑（与历史行为逐字节一致） */
 	sandboxMode: "auto" | "on" | "off";
 	/** 沙箱网络：true = share-net（默认，编码需包安装）；false = --unshare-net */
@@ -128,6 +132,12 @@ export interface AppConfig {
 	approvalMode: "off" | "admin";
 	/** 审批待批 TTL（毫秒）：企微对话节奏下 60s 过紧（60s sweeper 清除后 /approve 落入「没有待批准」），默认 5 分钟 */
 	approvalTtlMs?: number;
+	/** BRD-014 R3/D3：每 chatKey 并存待批上限（默认 5，超出最旧按 expired 结算） */
+	approvalPendingMax?: number;
+	/** BRD-014 R2：进程级审批同步挂起上限（默认 1——Pi 2GB 档；超出回退异步唤醒模式） */
+	approvalWaitLimit?: number;
+	/** BRD-014 R9：同一 chatKey 每分钟出卡上限（默认 6，超出合并为汇总卡） */
+	approvalCardRatePerMin?: number;
 	/** BRD-009 R5：审批结局事件驱动续跑总开关（默认开；0 = 全部结局退回纯被动 note） */
 	approvalResume: boolean;
 	bashAllowlist: string[];
@@ -139,8 +149,28 @@ export interface AppConfig {
 	a2aServerBind: string;
 	/** A2A server Bearer token（Authorization: Bearer <token>） */
 	a2aServerToken: string;
-	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝） */
+	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝；空 = 回落 gatewaySkills） */
 	a2aSkills: string[];
+	/** BRD-015 Gateway 公共默认凭据（各协议未单独配 token 时共用；token 仅允许 env/$ENV，禁写 config.json） */
+	gatewayToken: string;
+	/** BRD-015 跨协议共享并发槽上限（1..4，默认 1——Pi 2GB 档） */
+	gatewayMaxConcurrency: number;
+	/** BRD-015 每分钟请求上限（固定窗口限流，默认 60；各监听器独立计数） */
+	gatewayRateLimit: number;
+	/** BRD-015 全局默认暴露 skill 名单（各协议未单独指定时继承） */
+	gatewaySkills: string[];
+	/** BRD-015 允许的跨域 Origin（携带 Origin 且不在列表 → 403；防 DNS Rebinding） */
+	gatewayAllowedOrigins: string[];
+	/** BRD-015 MCP 协议独立监听端口（0 = 关闭） */
+	mcpServerPort: number;
+	/** BRD-015 MCP 协议绑定地址（默认 127.0.0.1） */
+	mcpServerBind: string;
+	/** BRD-015 MCP 协议独立 token（可选覆盖 gatewayToken） */
+	mcpServerToken: string;
+	/** BRD-015 MCP 暴露 skill 名单（空 = 回落 gatewaySkills） */
+	mcpSkills: string[];
+	/** BRD-015 P1：将 prompt 类 skill 的 SKILL.md 正文投影为 MCP Prompts 只读模板（默认关） */
+	mcpExposePrompts: boolean;
 	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
@@ -190,9 +220,10 @@ export function ensureGlobalHome(stateDir: string): void {
 		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
 	}
 	try {
-		fs.chmodSync(stateDir, 0o700);
+		// BRD-013 R4：收紧走平台单点（POSIX 即 chmod 700 原口径；win32 icacls 切继承+仅当前用户），失败不致命。
+		restrictToOwner(stateDir, { dir: true });
 	} catch {
-		/* chmod 失败不致命 */
+		/* 收紧失败不致命（doctor permissions 项呈现） */
 	}
 	const dotenv = path.join(stateDir, ".env");
 	if (!fs.existsSync(dotenv)) {
@@ -203,6 +234,7 @@ export function ensureGlobalHome(stateDir: string): void {
 			"",
 		].join("\n"), { mode: 0o600 });
 	}
+	try { restrictToOwner(dotenv); } catch { /* 密钥文件 ACL 收紧失败：doctor permissions 项呈现 */ }
 	fs.chmodSync(path.join(stateDir, "tmp"), 0o700);
 }
 
@@ -233,9 +265,15 @@ function unionEnvList(envf: (name: string, fallback?: string) => string, name: s
 	return [...seen];
 }
 
-/** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。 */
+/** Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9；前缀经非法字符替换后不可能含点，故只需锚定整词）：
+ * 目录/文件名组件不可用，前缀 `_` 规避（哈希后缀保唯一性）。 */
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。
+ * BRD-013 R4：前缀命中 Windows 保留名时加 `_` 前缀——NTFS 上 `CON-xxx` 这类目录会静默创建失败。 */
 export function sanitizeId(raw: string): string {
-	const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
+	let prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
+	if (WINDOWS_RESERVED_NAME.test(prefix)) prefix = `_${prefix}`;
 	return `${prefix}-${createHash("sha256").update(raw).digest("hex")}`;
 }
 
@@ -251,6 +289,11 @@ function intInRange(name: string, fallback: number, min: number, max: number, lo
 		throw new Error(`${name} must be an integer in [${min}, ${max}]`);
 	}
 	return value;
+}
+
+/** Gateway 暴露名单归一：小写 + 去重 + 过滤非法名（与 SKILL_NAME_RE 同口径；fail-closed 静默滤除）。 */
+function normalizeSkillNames(raw: string[]): string[] {
+	return [...new Set(raw.map((v) => v.trim().toLowerCase()).filter((v) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(v)))];
 }
 
 /**
@@ -362,10 +405,12 @@ export function loadConfig(): AppConfig {
 		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
 		codingBackend: (() => {
 			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
-			if (raw === "local" || raw === "docker") return raw;
-			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local" or "docker": ${raw}`);
+			if (raw === "local" || raw === "docker" || raw === "wsl") return raw;
+			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "docker" or "wsl": ${raw}`);
 		})(),
 		codingDockerImage: envf("MINIPIBOT_CODING_DOCKER_IMAGE", "").trim(),
+		// BRD-013 R5.3：WSL 发行版（wsl 后端；缺省 = 默认发行版）。
+		wslDistro: envf("MINIPIBOT_WSL_DISTRO", "").trim(),
 		sandboxMode: (() => {
 			const raw = envf("MINIPIBOT_SANDBOX", "auto");
 			if (raw === "auto" || raw === "on" || raw === "off") return raw;
@@ -421,10 +466,12 @@ export function loadConfig(): AppConfig {
 		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
 		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
 		// replace——白名单本就是运营者自定义集。
+		// BRD-013 R3：默认值 = 通用 ∪ 平台专属（tools/guard-defaults.ts 单点）；DENY 类仍走
+		// unionEnvList（默认 ∪ env，env 只增不减，空值回落平台默认）。Linux 默认与改造前逐字节一致。
 		sensitivePatterns: unionEnvList(envf, "MINIPIBOT_SENSITIVE_PATTERNS",
-			".env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential"),
+			defaultSensitive(platformId()).join(",")),
 		shellHardDeny: unionEnvList(envf, "MINIPIBOT_SHELL_HARD_DENY",
-			"mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard"),
+			defaultHardDeny(platformId()).join(",")),
 		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", process.cwd())),
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
@@ -439,18 +486,33 @@ export function loadConfig(): AppConfig {
 			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
 		})(),
 		approvalTtlMs: layeredInt("MINIPIBOT_APPROVAL_TTL_MS", "approval", "ttlMs", 300_000),
+		// BRD-014：Smart Approve 参数（D3 pending 上限 5 / D2 挂起上限 1 / R9 出卡限流 6/min）。
+		approvalPendingMax: layeredInt("MINIPIBOT_APPROVAL_PENDING_MAX", "approval", "pendingMax", 5),
+		approvalWaitLimit: layeredInt("MINIPIBOT_APPROVAL_WAIT_LIMIT", "approval", "waitLimit", 1),
+		approvalCardRatePerMin: layeredInt("MINIPIBOT_APPROVAL_CARD_RATE", "approval", "cardRatePerMin", 6),
 		// BRD-009 R5：审批事件续跑总开关（默认开；热加载键 approval.resume——60s sweeper 重读，关唤醒不需重启）。
 		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
 		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
-			["uptime", "free -m", "df -h", "vcgencmd measure_temp"]),
+			defaultAllowlist(platformId())), // BRD-013 R3：Linux 四条原文不变；darwin/windows 平台默认
 		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
 		a2aServerPort: intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf),
 		a2aServerBind: envf("MINIPIBOT_A2A_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
 		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", ""),
-		a2aSkills: [...new Set(envf("MINIPIBOT_A2A_SKILLS", "")
-			.split(",")
-			.map((v) => v.trim().toLowerCase())
-			.filter((v) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(v)))],
+		// BRD-015 Gateway 配置段（config.json gateway.* 分层；token 仅 env——schema 拒绝明文写盘）。
+		gatewayToken: envf("MINIPIBOT_GATEWAY_TOKEN", "").trim(),
+		gatewayMaxConcurrency: layeredIntInRange("MINIPIBOT_GATEWAY_MAX_CONCURRENCY", "gateway", "maxConcurrency", 1, 1, 4),
+		gatewayRateLimit: layeredInt("MINIPIBOT_GATEWAY_RATE_LIMIT", "gateway", "rateLimit", 60),
+		gatewayAllowedOrigins: layeredList("MINIPIBOT_MCP_ALLOWED_ORIGINS", "gateway", "allowedOrigins", []),
+		mcpServerPort: intInRange("MINIPIBOT_MCP_SERVER_PORT", 0, 0, 65535, envf),
+		mcpServerBind: envf("MINIPIBOT_MCP_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
+		mcpServerToken: envf("MINIPIBOT_MCP_SERVER_TOKEN", ""),
+		mcpExposePrompts: layeredBool("MINIPIBOT_MCP_EXPOSE_PROMPTS", "gateway", "exposePrompts", false),
+		gatewaySkills: normalizeSkillNames(layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", [])),
+		// skill 名单分层（BRD-015 R6）：协议显式名单（env > config.json）→ 全局 gatewaySkills 回落。
+		a2aSkills: normalizeSkillNames(layeredList("MINIPIBOT_A2A_SKILLS", "gateway", "a2aSkills",
+			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
+		mcpSkills: normalizeSkillNames(layeredList("MINIPIBOT_MCP_SKILLS", "gateway", "mcpSkills",
+			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
 		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
 			.split(",")
 			.map((s) => s.trim())

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import { hasUnixShell, skipUnless } from "../helpers.ts";
 import { prepareAttachmentDocument, supportsAttachmentIndex } from "../../src/channel/attachment-document.ts";
 
 async function fixture(t: TestContext, name: string, contents?: string | Buffer) {
@@ -117,7 +118,7 @@ test("aborted reads, search and preparation reject without publishing a partial 
 	await assert.rejects(document.search("report", 1, aborted), { name: "AbortError" });
 });
 
-test("aborting a running PDF extractor waits for it to exit and removes its scratch index", { skip: process.platform === "win32" && "requires executable script" }, async (t) => {
+test("aborting a running PDF extractor waits for it to exit and removes its scratch index", { ...skipUnless(hasUnixShell, "依赖 POSIX 可执行位与 shell 脚本") }, async (t) => {
 	const input = await fixture(t, "report.pdf", "PDF extractor fixture");
 	const binary = path.join(input.dir, "pdftotext");
 	const marker = path.join(input.dir, "started");

@@ -1,9 +1,40 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
 import { spillResult } from "../src/infra/spillover.ts";
 
 const execFileP = promisify(execFile);
+
+/* ------------------------------------------------------------------ */
+/* BRD-013 R3：分类器平台化（默认 posix → 现路径行为逐字节不变）           */
+/* ------------------------------------------------------------------ */
+
+export type ClassifierPlatform = "posix" | "windows";
+
+/** 分类器平台单源：业务代码一律经此取值，不得直接读宿主平台全局（守卫测试钉住）。 */
+export function classifierPlatform(): ClassifierPlatform {
+	return platformId() === "win32" ? "windows" : "posix";
+}
+
+/** POSIX 元字符（与迁移前 :43/:220 两处重复正则逐字符一致，统一为单点）。 */
+const META_POSIX = /[;&|$`<>()\\\r\n'\x22]/;
+/** Windows：`\` 是合法路径分隔符不再算元字符；新增 cmd 展开字符 `^ % !` 与 PowerShell 反引号。 */
+const META_WINDOWS = /[;&|^<>%\r\n'\x22`!]/;
+
+export function hasShellMetachar(command: string, platform: ClassifierPlatform = "posix"): boolean {
+	return platform === "windows" ? META_WINDOWS.test(command) : META_POSIX.test(command);
+}
+
+/** Windows 可执行后缀（matchesHardDeny/matchesReadOnly 的 basename 归一口径）。 */
+const WIN_EXE_SUFFIX = /\.(exe|com|bat|cmd)$/;
+
+/** Windows basename 归一：双分隔符切段 + 剥 .exe/.com/.bat/.cmd（`format.com` → format，`.exe` 绕过封死）。 */
+function win32Basename(word: string): string {
+	let base = word.split(/[\\/]/).pop() ?? "";
+	if (WIN_EXE_SUFFIX.test(base)) base = base.slice(0, -4);
+	return base;
+}
 
 /**
  * 线性 glob 匹配：按 "*" 分段顺序扫描，无正则回溯——超长输入 + 多通配模式也只花
@@ -37,17 +68,24 @@ export function globMatch(pattern: string, text: string): boolean {
  * Allowlist pattern → anchored match. "*" matches any run of characters,
  * everything else is matched literally after whitespace collapsing.
  */
-export function matchesAllowlist(command: string, patterns: string[]): boolean {
+export function matchesAllowlist(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
 	const cmd = command.trim().replace(/\s+/g, " ");
-	// 禁止 shell 控制字符，即使模式含通配符也不能放行链式/替换命令。
-	if (cmd === "" || /[;&|$`<>()\\\r\n'\x22]/.test(command)) return false;
+	// 禁止 shell 控制字符，即使模式含通配符也不能放行链式/替换命令（按平台元字符集）。
+	if (cmd === "" || hasShellMetachar(command, platform)) return false;
 	return patterns.some((p) => globMatch(p.trim().replace(/\s+/g, " "), cmd));
 }
 
 /** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"。 */
-export function matchesSensitive(command: string, patterns: string[]): boolean {
+export function matchesSensitive(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
 	const cmd = command.toLowerCase();
-	return patterns.some((p) => p !== "" && cmd.includes(p.toLowerCase()));
+	if (platform !== "windows") return patterns.some((p) => p !== "" && cmd.includes(p.toLowerCase()));
+	// windows：`/` 与 `\` 等效——原串 ∪ 分隔符归一串双查，模式同步归一
+	const normalized = cmd.replace(/\//g, "\\");
+	return patterns.some((p) => {
+		const pat = p.toLowerCase();
+		if (pat === "") return false;
+		return cmd.includes(pat) || normalized.includes(pat.replace(/\//g, "\\"));
+	});
 }
 
 /**
@@ -57,13 +95,13 @@ export function matchesSensitive(command: string, patterns: string[]): boolean {
  * `*` 仅作后缀通配（mkfs* → mkfs.ext4）。全词探测同时覆盖 busybox/toybox
  * 多调用二进制（busybox mkfs.ext4 → mkfs.ext4 本身就是 argv 词）。
  */
-export function matchesHardDeny(command: string, patterns: string[]): boolean {
+export function matchesHardDeny(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
 	const candidates = new Set<string>();
 	for (const w of command.trim().split(/\s+/)) {
 		const word = w.toLowerCase();
 		if (!word) continue;
 		candidates.add(word);
-		const base = word.split("/").pop();
+		const base = platform === "windows" ? win32Basename(word) : word.split("/").pop();
 		if (base) candidates.add(base);
 	}
 	if (candidates.size === 0) return false;
@@ -76,9 +114,12 @@ export function matchesHardDeny(command: string, patterns: string[]): boolean {
 	});
 }
 
-/** 相对路径穿越：任一 token 的路径段含 ".."（a..b 不算）。白名单内也不放行。 */
-export function containsParentDir(command: string): boolean {
-	return command.trim().split(/\s+/).some((tok) => tok.split("/").includes(".."));
+/** 相对路径穿越：任一 token 的路径段含 ".."（a..b 不算）。白名单内也不放行。
+ * windows：按 `\` `/` 双分隔符切段；驱动器前缀/UNC 属绝对路径 token，段内 `..` 同样拒。 */
+export function containsParentDir(command: string, platform: ClassifierPlatform = "posix"): boolean {
+	return command.trim().split(/\s+/).some((tok) =>
+		platform === "windows" ? tok.split(/[\\/]/).includes("..") : tok.split("/").includes(".."),
+	);
 }
 
 /**
@@ -119,11 +160,34 @@ const READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
 	["dmesg", (tokens) => !tokens.some((tok) => tok === "-c" || tok === "--read-clear" || tok.startsWith("--console-level"))],
 ]);
 
-/** 内置只读判定：head 取 basename（/bin/ls ≡ ls）；大小写不敏感。 */
-export function matchesReadOnly(command: string): boolean {
+/* BRD-013 R3：Windows 平台专属只读清单（∪ 通用清单，只增不减）。 */
+const WIN_READ_ONLY_SIMPLE = new Set(["tasklist", "systeminfo", "hostname", "driverquery"]);
+const WIN_READ_ONLY_SUBCOMMANDS = new Map<string, Set<string>>([
+	["reg", new Set(["query"])],
+	["sc", new Set(["query", "qc", "qdescription", "qfailure"])],
+	["schtasks", new Set(["query"])],
+	["wevtutil", new Set(["qe"])],
+]);
+const WIN_READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
+	// ipconfig 的变异形态：/release /renew /flushdns /registerdns /setclassid /setdns 任一命中即非只读
+	["ipconfig", (tokens) => !tokens.some((tok) =>
+		["/release", "/renew", "/flushdns", "/registerdns", "/setclassid", "/setdns"].includes(tok.toLowerCase()))],
+]);
+
+/** 内置只读判定：head 取 basename（/bin/ls ≡ ls）；大小写不敏感。
+ * BRD-013 R3：windows 在通用清单之上 ∪ 平台专属清单（清单只增不减），head 同样剥路径与可执行后缀。 */
+export function matchesReadOnly(command: string, platform: ClassifierPlatform = "posix"): boolean {
 	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
-	const head = (argv[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
+	let head = (argv[0] ?? "").split(platform === "windows" ? /[\\/]/ : "/").pop()?.toLowerCase() ?? "";
+	if (platform === "windows" && WIN_EXE_SUFFIX.test(head)) head = head.slice(0, -4);
 	if (!head) return false;
+	if (platform === "windows") {
+		if (WIN_READ_ONLY_SIMPLE.has(head)) return true;
+		const guard = WIN_READ_ONLY_TOKEN_GUARDS.get(head);
+		if (guard) return guard(argv.slice(1));
+		const subs = WIN_READ_ONLY_SUBCOMMANDS.get(head);
+		if (subs !== undefined && subs.has((argv[1] ?? "").toLowerCase())) return true;
+	}
 	if (READ_ONLY_SIMPLE.has(head)) return true;
 	const guard = READ_ONLY_TOKEN_GUARDS.get(head);
 	if (guard) return guard(argv.slice(1));
@@ -150,9 +214,10 @@ export interface CommandParts {
  * + 路径形态归一。仅用于「用户已明示放行」的命令匹配（/approve session|always），
  * 不参与放行判定本身——分类器（元字符/硬拒/敏感/穿越）永远先于作用域匹配运行。
  */
-export function canonicalCommandParts(command: string): CommandParts {
+export function canonicalCommandParts(command: string, platform: ClassifierPlatform = "posix"): CommandParts {
 	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
-	const exec = (argv.shift() ?? "").split("/").pop()?.toLowerCase() ?? "";
+	let exec = (argv.shift() ?? "").split(platform === "windows" ? /[\\/]/ : "/").pop()?.toLowerCase() ?? "";
+	if (platform === "windows" && WIN_EXE_SUFFIX.test(exec)) exec = exec.slice(0, -4);
 	const flags: string[] = [];
 	const positional: string[] = [];
 	for (const tok of argv) (tok.length > 1 && tok.startsWith("-") ? flags : positional).push(normalizeArgToken(tok));
@@ -189,9 +254,9 @@ function expandFlags(flags: string[]): Set<string> {
  * 刻意 fail-closed：任何位置参数变化（换文件 mv a b → mv a b c）或语义性 flag
  * （find -delete、-f、-y）都不匹配——作用域放行绝不因文本方差扩大执行面。
  */
-export function commandScopeMatches(approved: string, candidate: string): boolean {
-	const a = canonicalCommandParts(approved);
-	const b = canonicalCommandParts(candidate);
+export function commandScopeMatches(approved: string, candidate: string, platform: ClassifierPlatform = "posix"): boolean {
+	const a = canonicalCommandParts(approved, platform);
+	const b = canonicalCommandParts(candidate, platform);
 	if (a.exec !== b.exec) return false;
 	if (a.positional.join(" ") !== b.positional.join(" ")) return false;
 	const fa = expandFlags(a.flags);
@@ -211,21 +276,30 @@ export type CommandVerdict = "run" | "reject" | "reject-sensitive" | "reject-har
  * 三级分类（shell 安全原则）：元字符 → 硬拒清单 → 敏感目标 → 白名单。
  * 硬拒/敏感优先于白名单：白名单放行不了密钥读取与系统破坏命令；
  * 元字符拒绝任何配置都不可绕过。
+ * BRD-013 R3：platform 默认 posix（现行为逐字节不变）；windows 先 CRLF→LF 归一再分类，
+ * 元字符/穿越/basename/敏感子串按 Windows 口径（tools/bash.ts 平台矩阵测试钉住）。
  */
 export function classifyCommand(
 	command: string,
-	opts: { allowlist: string[]; sensitivePatterns?: string[]; hardDeny?: string[]; needsApproval?: boolean },
+	opts: {
+		allowlist: string[]; sensitivePatterns?: string[]; hardDeny?: string[]; needsApproval?: boolean;
+		platform?: ClassifierPlatform;
+	},
 ): CommandVerdict {
-	const cmd = command.trim().replace(/\s+/g, " ");
-	if (cmd === "" || /[;&|$`<>()\\\r\n'\x22]/.test(command)) return "reject";
+	const platform = opts.platform ?? "posix";
+	// windows：先 CRLF→LF 归一再分类；元字符检查取**归一后未折叠**文本——行边界（\n）不被
+	// 空白折叠吞掉（posix 同口径：原始文本含换行即拒）。posix 分支 normalized === command（逐字节不变）。
+	const normalized = platform === "windows" ? normalizeScriptNewlines(command) : command;
+	const cmd = normalized.trim().replace(/\s+/g, " ");
+	if (cmd === "" || hasShellMetachar(normalized, platform)) return "reject";
 	if (command.length > MAX_COMMAND_CHARS) return "reject";
-	if (matchesHardDeny(cmd, opts.hardDeny ?? [])) return "reject-harddeny";
-	if (matchesSensitive(cmd, opts.sensitivePatterns ?? [])) return "reject-sensitive";
-	if (containsParentDir(cmd)) return "reject";
-	if (matchesAllowlist(command, opts.allowlist)) return "run";
+	if (matchesHardDeny(cmd, opts.hardDeny ?? [], platform)) return "reject-harddeny";
+	if (matchesSensitive(cmd, opts.sensitivePatterns ?? [], platform)) return "reject-sensitive";
+	if (containsParentDir(cmd, platform)) return "reject";
+	if (matchesAllowlist(platform === "windows" ? cmd : command, opts.allowlist, platform)) return "run";
 	// R5 内置只读放行（BRD-001）：ls/cat/grep 等无副作用诊断命令免审免卡，
 	// 在白名单与 reviewer/审批之前直接放行；敏感/硬拒/穿越已在上方先行拦截。
-	if (matchesReadOnly(cmd)) return "run";
+	if (matchesReadOnly(cmd, platform)) return "run";
 	// 审批模式：白名单外命令不直接拒绝，转交审批层（敏感/硬拒/元字符已在上方先行拦截，不可批）。
 	return opts.needsApproval ? "needs-approval" : "reject";
 }
@@ -294,6 +368,7 @@ export function createBashTool(opts: {
 				sensitivePatterns: opts.sensitivePatterns,
 				hardDeny: opts.hardDeny,
 				needsApproval: opts.needsApprovalVerdict,
+				platform: classifierPlatform(), // BRD-013 R3：分类平台单源（进程生命周期内恒定）
 			});
 			if (verdict === "reject-harddeny") {
 				return textResult("FORBIDDEN: 命令命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。");

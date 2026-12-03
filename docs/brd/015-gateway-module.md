@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 需求定案（D1–D4 已由用户裁定，2026-12-03） |
+| 状态 | **已实现（Phase 1+2：R1–R6 全量落地，2026-12-03；macOS 全绿——A2A 套件零改动断言迁移、MCP Streamable HTTP 真机 SDK 联调、mcp-stdio 薄壳 RSS<120MB、a2a_call 客户端 loopback e2e。R7（Phase 3）不在本期范围）** |
 | 日期 | 2026-12-03 |
 | 目标用户 | MiniPiBot 运营者、外部 AI Agent（A2A 调用方）、本地/局域网 IDE 与 MCP 客户端（Claude Desktop / Cursor / 其他 Agent）、自动化集成方 |
 | 需求一句话 | 新建独立的 `src/gateway/` 模块，统一承接 MiniPiBot **作为服务提供方对外暴露能力**的全部协议与基础设施：迁移现有 `src/channel/a2a-server.ts`，引入官方 `@modelcontextprotocol/sdk` 新增 MCP Server（Streamable HTTP + 本机 `mcp-stdio` 转发薄壳），按协议**分端口隔离监听**，并共享统一认证/限流/审计、跨协议共享并发槽与严格白名单化的能力目录（`CapabilityCatalog`） |
@@ -220,7 +220,16 @@ flowchart LR
 | **D2** | **MCP Server 实现方式：零依赖自研 vs 引入 `@modelcontextprotocol/sdk`** | ✅ **引入 `@modelcontextprotocol/sdk`**：遵循项目复用原则，直接采用官方 SDK（`McpServer` + `StreamableHTTPServerTransport`）保证协议标准兼容性；仅在 MCP 启用时懒加载，安全认证/Origin/并发/限流仍由 Gateway 中间件前置兜底，并按惯例在 Pi 4 实测内存开销后记入复用清单。 |
 | **D3** | **本机 `mcp-stdio` 的运行形态** | ✅ **纯 loopback HTTP 转发薄壳（stdio ↔ 本机 MCP 端口 `/mcp`）**：绝不加载 Pi SDK 或第二个 `ModelRuntime`，守住单进程内存预算并复用常驻服务的并发槽与审计日志。 |
 | **D4** | **MCP 是否允许暴露除 Skill 外的内置工具（如 `read_document`、`fetch_url`）** | ✅ **严格限制**：MCP（与 A2A 同口径）仅暴露运营者白名单内的 Skill，绝不暴露内置工具、私有单聊记忆、自由 bash、编码工具与审批面；不提供「一键暴露内置工具」开关。 |
-| **D5** | **`src/channel/a2a-server.ts` 迁移清理方式** | 待确认（建议直接迁至 `src/gateway/protocols/a2a.ts` 并删除旧文件，避免两套代码并存）。 |
+| **D5** | **`src/channel/a2a-server.ts` 迁移清理方式** | ✅ **直接迁移并删除旧文件（采纳建议定案）**：`src/channel/a2a-server.ts` 与 `test/channel/a2a-server.test.ts` 已删除，逻辑分别迁至 `src/gateway/protocols/a2a.ts` / `test/gateway/a2a.test.ts`（断言零修改），无两套代码并存。 |
+
+## 8.5 实现落地记录（2026-12-03）
+
+- **模块布局**：`src/gateway/` = `index.ts`（`createGateway` 宿主：按协议适配器静态/懒构造、认证 fail-closed、端口冲突预检（bindsOverlap 含通配）、顺序监听失败全量回滚、`GatewayHandle` endpoints/statusLine/close）+ `server.ts`（单协议监听工厂：/healthz 免认证 → 限流 429 → Origin 403 → Bearer 401（恒定时间 sha256+timingSafeEqual）→ 256KiB 上限 → 请求超时 504 → res.on("close") 断连中止 → 结构化审计 `{requestId, protocol, method, capability, callerId, status, durationMs}`（callerId=token 摘要前 8 hex 或 anonymous，绝不记 token 原文与请求参数））+ `middleware.ts` + `concurrency.ts`（1..4 共享槽，满即拒不排队）+ `catalog.ts`（CapabilityCatalog：白名单 fail-closed、script=哈希 pin+runShellScript 护栏 / prompt=SKILL.md 正文≤16KiB+一次性无工具 LLM，每次 resolve 读盘免重启生效）+ `protocols/{types,a2a,mcp}.ts` + `mcp-stdio.ts`（零第三方 import 转发薄壳）+ `describe.ts`/`doctor.ts`。
+- **A2A 兼容（R4）**：协议 100% 兼容（card 双 well-known 路径、POST 任意路径、全部错误码/文案），迁移测试**断言零修改**全绿；旧 env（`MINIPIBOT_A2A_SERVER_PORT/BIND/TOKEN/SKILLS`）保持一等公民，token 兜底链 `MINIPIBOT_A2A_SERVER_TOKEN → MINIPIBOT_GATEWAY_TOKEN`。
+- **MCP（R5/D2）**：官方 `@modelcontextprotocol/sdk@^1.32`（McpServer + StreamableHTTPServerTransport，无状态 JSON 模式）——每请求新建 server/transport；工具 `skill_<name>`（script 无参 / prompt instruction ≤16KiB zod）；P1 Prompts 投影（exposePrompts，正文只读模板不触发 LLM）；**仅 MCP 端口 >0 时懒加载 SDK**（未启用零加载，子进程级断言）。实测坑已 pin 进测试：registerTool 必须显式 `inputSchema`（否则 args 丢失）、POST 需 `Accept: application/json, text/event-stream`、通知 → 202、未知工具 → isError 结果（非 JSON-RPC error）。
+- **mcp-stdio（R5.4/D3）**：`bin/minipibot.js` 最早分派直跑 `src/gateway/mcp-stdio.ts`（绕过 CLI 装配链），stdin 行 → loopback POST /mcp；实测 RSS <120MB（Pi SDK 完整 import ≈90MB+ 被排除）；端口不可达返回清晰 -32603 不悬挂。
+- **配置（R6）**：`config.json` `gateway` 段（maxConcurrency 1..4 / rateLimit / skills / a2aSkills / mcpSkills / allowedOrigins / exposePrompts），env > .env > config.json > 默认；**token 键明文写 config.json 被 schema fail-closed 拒绝**（仅允许环境变量）；CLI `minipibot gateway status`、`setup gateway`、`gateway mcp-stdio`；`/status` Gateway 行；doctor 体检项（非 loopback 无 token / 端口冲突 / 名单内坏 skill 与哈希漂移 / 空名单 warn）。
+- **测试**：`test/gateway/` 6 文件（core 7 / a2a 14+兼容 / middleware 6 / mcp 7 / mcp-stdio 3 / catalog 4）+ `test/e2e.test.ts` BRD-015 loopback e2e（生产文件 skill + 采纳哈希 pin + `a2a_call` 客户端真实往返：prompt/script 全链、名单外拒、错 token 401、拒绝路径不触执行）。
 
 ## 8. 建议分期实施路径
 

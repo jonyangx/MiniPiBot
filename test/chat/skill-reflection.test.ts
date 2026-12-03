@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { test } from "node:test";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { fakeConfig } from "../helpers.ts";
 import { extractSkillScript, readAdoptedScript, SkillReflection, type SkillProposal } from "../../src/chat/skill-reflection.ts";
+import { updateRuntimeSection } from "../../src/config/runtime-config.ts";
 import { skillCommand } from "../../src/chat/commands.ts";
 
 const memory = { appendSystemPrompt: ["用户多次要求查询深圳天气（3 次记录）；喜欢详细天气报告"] };
@@ -243,4 +245,48 @@ test("无围栏 adopt：不落 script.sh；readAdoptedScript null；无脚本 sk
 	assert.doesNotMatch(notified[1]!.text, /并收录其固定脚本/, "无脚本 adopt 不提示收录脚本");
 	assert.equal(readAdoptedScript(config, "weather-report"), null);
 	assert.ok(!existsSync(path.join(dir, "skills", "weather-report", "script.sh")));
+});
+
+/* ---------------- BRD-013 R3：CRLF 归一与哈希双算 ---------------- */
+
+test("extractSkillScript: CRLF 草稿归一为 LF（采纳哈希随之稳定）", () => {
+	assert.equal(extractSkillScript("```bash\r\necho hi\r\n```"), "echo hi");
+	assert.equal(extractSkillScript("```bash\r\nline1\r\nline2\r\n```"), "line1\nline2");
+	assert.equal(extractSkillScript("```sh\r\nuptime\r\n```"), "uptime");
+});
+
+test("adopt CRLF 草稿：提取归一 LF 落盘，pin=归一哈希，readAdoptedScript 命中", async (t) => {
+	const { dir, config, reflection, notified } = setup({ ask: async () => JSON.stringify({ proposals: [{ ...proposal, draft: "## 步骤\n```bash\r\necho weather-ok\r\n```" }] }) });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	await reflection.reflect("k", memory);
+	await reflection.adopt("k");
+	await reflection.waitForBuilds();
+	const file = path.join(dir, "skills", "weather-report", "script.sh");
+	assert.equal(readFileSync(file, "utf8"), "echo weather-ok", "落盘为 LF 归一文本");
+	assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-ok");
+	assert.match(notified[1]!.text, /固定脚本/);
+});
+
+test("readAdoptedScript 哈希双算：raw 旧 pin 兼容、归一 pin 命中 LF/CRLF 两种存储、真漂移仍拒", async (t) => {
+	const { dir, config } = setup();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const skillDir = path.join(dir, "skills", "weather-report");
+	mkdirSync(skillDir, { recursive: true });
+	const scriptPath = path.join(skillDir, "script.sh");
+	writeFileSync(scriptPath, "echo a\r\necho b");
+	const setPin = (scriptHash: string) =>
+		updateRuntimeSection(config.stateDir, "reflection", () => ({
+			state: { k: { adopted: [{ name: "weather-report", scriptHash }] } },
+		}));
+	// 旧部署形态：pin = raw 哈希（归一改造前 build 写入的值）→ 双算 raw 分支命中
+	setPin(createHash("sha256").update("echo a\r\necho b").digest("hex"));
+	assert.equal(readAdoptedScript(config, "weather-report"), "echo a\r\necho b", "raw 旧 pin 兼容");
+	// 新部署形态：pin = 归一化哈希 → 同一逻辑内容的 LF/CRLF 存储都命中（canon 分支）
+	setPin(createHash("sha256").update("echo a\necho b").digest("hex"));
+	assert.equal(readAdoptedScript(config, "weather-report"), "echo a\r\necho b", "CRLF 文件对归一 pin 命中");
+	writeFileSync(scriptPath, "echo a\necho b");
+	assert.equal(readAdoptedScript(config, "weather-report"), "echo a\necho b", "LF 文件对归一 pin 同样命中");
+	// 真漂移仍拒（语义不变）
+	writeFileSync(scriptPath, "echo tampered");
+	assert.equal(readAdoptedScript(config, "weather-report"), null, "内容漂移被拒");
 });

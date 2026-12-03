@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { runCodingCommand } from "../../tools/coding-exec.ts";
+import { engineSpawnSpec, runCodingCommand } from "../../tools/coding-exec.ts";
 
 function tmp(): string {
 	return mkdtempSync(path.join(tmpdir(), "mpb-codingexec-"));
@@ -105,4 +105,23 @@ test("runCodingCommand: 超时 SIGKILL 必杀（进程组）", async (t) => {
 	const dir = tmp();
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	await assert.rejects(runCodingCommand("sleep 20 & wait", { cwd: dir, timeoutMs: 150 }), /超时/);
+});
+
+/* ---------------- BRD-013 R5.5：引擎 spawn 规格（win32 .cmd 包装） ---------------- */
+
+test("R5.5: engineSpawnSpec——POSIX 原样直跑；win32 .cmd 经 cmd.exe 引号行 + verbatim", () => {
+	// POSIX：程序与 argv 原样（现行为不变）
+	const posix = engineSpawnSpec("/usr/local/bin/claude", ["-p", "hi"], { platform: "darwin" });
+	assert.deepEqual(posix, { program: "/usr/local/bin/claude", args: ["-p", "hi"], windowsVerbatimArguments: false });
+	// win32 .cmd → cmd.exe /d /s /c + windowsVerbatimArguments（Node 禁止无 shell 直启 .cmd）
+	const cmd = engineSpawnSpec("C:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd", ["-p", "hi there"], { platform: "win32" });
+	assert.equal(cmd.program, "C:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd");
+	assert.equal(cmd.windowsVerbatimArguments, true);
+	assert.deepEqual(cmd.args.slice(0, 3), ["/d", "/s", "/c"]);
+	// 单条已引号命令行（windowsVerbatimArguments 直传，Node 不再二次转义）
+	assert.match(cmd.args[3] ?? "", /^".*claude\.cmd.*"$/);
+	assert.ok((cmd.args[3] ?? "").includes('"hi there"'));
+	// win32 .exe → 解析后原样 argv 直跑（无 cmd.exe 包装）
+	const exe = engineSpawnSpec("C:\\tools\\agy.exe", ["--print"], { platform: "win32" });
+	assert.deepEqual(exe, { program: "C:\\tools\\agy.exe", args: ["--print"], windowsVerbatimArguments: false });
 });

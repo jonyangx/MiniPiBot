@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { atomicReplace, restrictToOwner } from "../infra/platform.ts";
 
 /**
  * 配置文件统一读写：JSON 为唯一权威格式（与 pi agent 配置一致）。
@@ -8,13 +9,16 @@ import { randomUUID } from "node:crypto";
  * 写入一律回 JSON；写回后可用 removeLegacyYaml 清理旧文件。
  */
 
-/** 原子写私有 JSON 文件（600）；写入失败保留原文件。 */
+/** 原子写私有 JSON 文件（600）；写入失败保留原文件。Windows 上目标被占用时有界重试（BRD-013 R4 atomicReplace）。
+ * BRD-013 R4：写回后收紧为仅属主（POSIX 与临时文件 0600 模式一致，幂等；win32 mode 位无效——icacls 切继承+仅当前用户），
+ * 失败吞错不阻塞（doctor permissions 项会呈现过宽）。 */
 export function writeJsonAtomic(file: string, value: unknown): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const temporary = `${file}.${randomUUID()}.tmp`;
 	try {
 		fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-		fs.renameSync(temporary, file);
+		atomicReplace(temporary, file);
+		try { restrictToOwner(file); } catch { /* ACL 收紧失败不阻塞写入 */ }
 	} finally {
 		if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
 	}

@@ -1,0 +1,539 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+	atomicReplace,
+	codingEnv,
+	codingPath,
+	cmdExeCommandLine,
+	cmdExeQuoteArg,
+	containsPathFs,
+	decodeConsoleOutput,
+	defaultShell,
+	dirSymlinkType,
+	hostToContainerPath,
+	isOwnerOnly,
+	isPosix,
+	killTree,
+	normalizeScriptNewlines,
+	platformId,
+	platformInfo,
+	processIdentity,
+	restrictToOwner,
+	resetPlatformInfoCache,
+	resolveExecutable,
+	safeOpenAsyncNoFollow,
+	safeOpenNoFollow,
+	sanitizeFilename,
+	tscBinName,
+	windowsGitCmdDir,
+	windowsToWslPath,
+	wslToWindowsPath,
+	type SyncRunner,
+} from "../../src/infra/platform.ts";
+import { isWindows, skipUnless } from "../helpers.ts";
+
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+/* ---------------- 平台信息 ---------------- */
+
+test("platformInfo: 注入三平台探测矩阵", () => {
+	const win = platformInfo({
+		platform: "win32", arch: "x64", env: { WSL_DISTRO_NAME: "" } as NodeJS.ProcessEnv,
+		exists: () => true, readText: () => "", tmpdir: () => os.tmpdir(),
+	});
+	assert.equal(win.os, "win32");
+	assert.equal(win.isWSL, false);
+	assert.equal(win.hasSystemd, false); // systemd 探测仅 Linux——非 Linux 短路为 false
+	assert.equal(win.isContainer, false);
+
+	const wsl = platformInfo({
+		platform: "linux", arch: "x86_64", env: {},
+		exists: () => false, readText: () => "Linux version 5.15.153.1-microsoft-standard-WSL2", tmpdir: () => os.tmpdir(),
+	});
+	assert.equal(wsl.isWSL, true);
+	assert.equal(wsl.isContainer, false);
+	assert.equal(wsl.hasSystemd, false);
+
+	const docker = platformInfo({
+		platform: "linux", arch: "aarch64", env: { WSL_DISTRO_NAME: "Ubuntu" },
+		exists: (p) => p === "/.dockerenv" || p === "/run/systemd/system", readText: () => "Linux version 6.1.0", tmpdir: () => os.tmpdir(),
+	});
+	assert.equal(docker.isWSL, true); // env 优先于 /proc/version
+	assert.equal(docker.isContainer, true);
+	assert.equal(docker.hasSystemd, true);
+
+	const other = platformInfo({
+		platform: "other", arch: "x64", env: {},
+		exists: () => true, readText: () => "", tmpdir: () => os.tmpdir(),
+	});
+	assert.equal(other.os, "other");
+	assert.equal(other.isContainer, false);
+	assert.equal(other.hasSystemd, false);
+});
+
+test("platformInfo: caseSensitiveFs 探测与 containsPathFs 默认值同源", () => {
+	const info = platformInfo();
+	assert.equal(typeof info.caseSensitiveFs, "boolean");
+	// containsPathFs 不传 caseSensitive 时应取平台探测值——同一对路径在两种显式取值下
+	// 若结果不同，默认值必等于其中之一（同源性验证）。
+	const explicitTrue = containsPathFs("/home/w", "/Home/W/sub", { caseSensitive: true });
+	const explicitFalse = containsPathFs("/home/w", "/Home/W/sub", { caseSensitive: false });
+	assert.notEqual(explicitTrue, explicitFalse);
+	const byDefault = containsPathFs("/home/w", "/Home/W/sub");
+	assert.equal(byDefault, info.caseSensitiveFs ? explicitTrue : explicitFalse);
+});
+
+test("platformId/isPosix 读缓存且与真实平台一致", () => {
+	assert.equal(platformId(), platformInfo().os);
+	assert.equal(isPosix(), process.platform !== "win32");
+});
+
+/* ---------------- cmd.exe 转义金表 ---------------- */
+
+test("cmdExeQuoteArg: MS CRT list2cmdline 金表", () => {
+	assert.equal(cmdExeQuoteArg(""), '""');
+	assert.equal(cmdExeQuoteArg("abc"), "abc");
+	assert.equal(cmdExeQuoteArg("a b"), '"a b"');
+	assert.equal(cmdExeQuoteArg("C:\\Program Files\\Git\\bin\\bash.exe"), '"C:\\Program Files\\Git\\bin\\bash.exe"');
+	assert.equal(cmdExeQuoteArg('a"b'), '"a\\"b"');
+	assert.equal(cmdExeQuoteArg("a\\b"), "a\\b");
+	assert.equal(cmdExeQuoteArg("a b\\"), '"a b\\\\"'); // 尾随反斜杠在引号串内翻倍
+	assert.equal(cmdExeQuoteArg('a b\\"'), '"a b\\\\\\""'); // 尾部 \" → \\ + \"
+	assert.equal(cmdExeQuoteArg('pre "q" post'), '"pre \\"q\\" post"');
+	assert.throws(() => cmdExeQuoteArg("a%b"), /%/);
+	assert.throws(() => cmdExeQuoteArg("a\nb"), /换行/);
+});
+
+test("cmdExeCommandLine: /d /s /c 外层引号", () => {
+	const argv = cmdExeCommandLine("C:\\tools\\npm.cmd", ["install", "left-pad"]);
+	assert.deepEqual(argv, ["cmd.exe", "/d", "/s", "/c", '"C:\\tools\\npm.cmd install left-pad"']);
+});
+
+/* ---------------- resolveExecutable ---------------- */
+
+test("resolveExecutable: posix 原样返回（spawn 语义不变）", () => {
+	assert.deepEqual(resolveExecutable("git", { platform: "linux" }), { cmd: "git", preArgs: [], viaCmdExe: false });
+	assert.deepEqual(resolveExecutable("/usr/bin/7z", { platform: "darwin" }), { cmd: "/usr/bin/7z", preArgs: [], viaCmdExe: false });
+});
+
+test("resolveExecutable: win32 按 PATHEXT 扫 PATH，.cmd/.bat 标记 viaCmdExe", () => {
+	const exists = (p: string) => p === "C:\\tools\\npm.cmd" || p === "C:\\bin\\git.exe";
+	const npm = resolveExecutable("npm", { platform: "win32", pathEnv: "C:\\bin;C:\\tools", pathExt: ".exe;.cmd", exists });
+	assert.equal(npm.cmd, "C:\\tools\\npm.cmd");
+	assert.equal(npm.viaCmdExe, true);
+	const git = resolveExecutable("git", { platform: "win32", pathEnv: "C:\\bin;C:\\tools", pathExt: ".exe;.cmd", exists });
+	assert.deepEqual(git, { cmd: "C:\\bin\\git.exe", preArgs: [], viaCmdExe: false });
+	assert.throws(() => resolveExecutable("missing", { platform: "win32", pathEnv: "C:\\bin", pathExt: ".EXE", exists }), /找不到/);
+	const abs = resolveExecutable("C:\\x\\claude.cmd", { platform: "win32", exists: () => true });
+	assert.equal(abs.viaCmdExe, true);
+	const absExe = resolveExecutable("C:\\x\\bun.exe", { platform: "win32", exists: () => true });
+	assert.equal(absExe.viaCmdExe, false);
+});
+
+/* ---------------- killTree ---------------- */
+
+test("killTree: posix 进程组 SIGKILL（ESRCH 吞掉）", () => {
+	killTree(999_999_999, { platform: "linux" }); // 不存在的进程组：断言不抛
+});
+
+test("killTree: win32 taskkill /T /F 注入断言", () => {
+	const calls: Array<{ cmd: string; args: string[] }> = [];
+	const fake = ((cmd: string, args: string[]) => {
+		calls.push({ cmd, args });
+		return { status: 0, stdout: "", stderr: "" };
+	}) as unknown as typeof spawnSync;
+	killTree(4242, { platform: "win32", spawnSync: fake });
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]!.cmd, "taskkill");
+	assert.deepEqual(calls[0]!.args, ["/pid", "4242", "/T", "/F"]);
+});
+
+/* ---------------- atomicReplace ---------------- */
+
+test("atomicReplace: posix 单次 rename", () => {
+	const calls: string[][] = [];
+	atomicReplace("t1", "t2", { platform: "linux", rename: (a, b) => { calls.push([a, b]); } });
+	assert.deepEqual(calls, [["t1", "t2"]]);
+});
+
+test("atomicReplace: win32 EPERM 重试后成功", () => {
+	let attempts = 0;
+	const sleeps: number[] = [];
+	atomicReplace("t", "target", {
+		platform: "win32",
+		rename: () => {
+			attempts++;
+			if (attempts < 3) {
+				const e = new Error("busy") as NodeJS.ErrnoException;
+				e.code = "EPERM";
+				throw e;
+			}
+		},
+		sleep: (ms) => sleeps.push(ms),
+	});
+	assert.equal(attempts, 3);
+	assert.deepEqual(sleeps, [10, 20]);
+});
+
+test("atomicReplace: win32 预算耗尽抛明确错误", () => {
+	const e = new Error("locked") as NodeJS.ErrnoException;
+	e.code = "EBUSY";
+	assert.throws(
+		() => atomicReplace("t", "state/config.json", { platform: "win32", rename: () => { throw e; }, sleep: () => {} }),
+		/被其他程序占用.*config\.json/,
+	);
+});
+
+test("atomicReplace: win32 结构性错误立即抛不重试", () => {
+	let attempts = 0;
+	const e = new Error("gone") as NodeJS.ErrnoException;
+	e.code = "ENOENT";
+	assert.throws(() => atomicReplace("t", "x", { platform: "win32", rename: () => { attempts++; throw e; }, sleep: () => {} }), /gone/);
+	assert.equal(attempts, 1);
+});
+
+/* ---------------- restrictToOwner / isOwnerOnly ---------------- */
+
+test("restrictToOwner: posix chmod 0600/0700", { skip: isRoot }, () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-plat-"));
+	try {
+		const file = path.join(dir, "secret.txt");
+		fs.writeFileSync(file, "x", { mode: 0o666 });
+		fs.chmodSync(file, 0o666);
+		restrictToOwner(file, { platform: "linux" });
+		assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+		const sub = path.join(dir, "d");
+		fs.mkdirSync(sub);
+		fs.chmodSync(sub, 0o755);
+		restrictToOwner(sub, { platform: "linux", dir: true });
+		assert.equal(fs.statSync(sub).mode & 0o777, 0o700);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("restrictToOwner: win32 icacls 序列 + SID 注入", () => {
+	const calls: Array<{ cmd: string; args: string[] }> = [];
+	const run: SyncRunner = (cmd, args) => {
+		calls.push({ cmd, args });
+		return { status: 0, stdout: "", stderr: "" };
+	};
+	restrictToOwner("C:\\mpb\\.env", { platform: "win32", run, sid: "S-1-5-21-1-2-1001" });
+	assert.deepEqual(calls, [
+		{ cmd: "icacls", args: ["C:\\mpb\\.env", "/inheritance:r"] },
+		{ cmd: "icacls", args: ["C:\\mpb\\.env", "/grant:r", "*S-1-5-21-1-2-1001:F"] },
+	]);
+	calls.length = 0;
+	restrictToOwner("C:\\mpb", { platform: "win32", run, sid: "S-1-5-21-1-2-1001", dir: true });
+	assert.equal(calls[1]!.args[2], "*S-1-5-21-1-2-1001:(OI)(CI)F");
+});
+
+test("restrictToOwner: win32 icacls 失败 throw", () => {
+	const run: SyncRunner = () => ({ status: 2, stdout: "", stderr: "Access is denied." });
+	assert.throws(() => restrictToOwner("C:\\x", { platform: "win32", run, sid: "S-1-5-21-1" }), /Access is denied/);
+});
+
+test("isOwnerOnly: posix mode 位", { skip: isRoot }, () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-plat-"));
+	try {
+		const file = path.join(dir, "f");
+		fs.writeFileSync(file, "x");
+		fs.chmodSync(file, 0o600);
+		assert.equal(isOwnerOnly(file, { platform: "linux" }), true);
+		fs.chmodSync(file, 0o644);
+		assert.equal(isOwnerOnly(file, { platform: "linux" }), false);
+		assert.equal(isOwnerOnly(path.join(dir, "missing"), { platform: "linux" }), false);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("isOwnerOnly: win32 icacls 输出解析（fail-closed）", () => {
+	const ownerOnly = [
+		"C:\\mpb\\.env NT AUTHORITY\\SYSTEM:(F)",
+		"  BUILTIN\\Administrators:(F)",
+		"  DESKTOP\\jon:(F)",
+		"Successfully processed 1 files",
+	].join("\n");
+	assert.equal(isOwnerOnly("C:\\mpb\\.env", { platform: "win32", readOut: () => ownerOnly }), true);
+	assert.equal(isOwnerOnly("C:\\mpb\\.env", { platform: "win32", readOut: () => ownerOnly.replace("DESKTOP\\jon:(F)", "Everyone:(F)") }), false);
+	assert.equal(isOwnerOnly("C:\\mpb\\.env", { platform: "win32", readOut: () => ownerOnly.replace("DESKTOP\\jon:(F)", "S-1-5-32-545:(F)") }), false);
+	assert.equal(isOwnerOnly("C:\\mpb\\.env", { platform: "win32", readOut: () => " Access is denied. " }), false);
+});
+
+/* ---------------- safeOpenNoFollow ---------------- */
+
+test("safeOpenNoFollow: posix O_NOFOLLOW 正常打开/软链拒", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-plat-"));
+	try {
+		const file = path.join(dir, "f");
+		fs.writeFileSync(file, "data");
+		const fd = safeOpenNoFollow(file, fs.constants.O_RDONLY, { platform: "linux" });
+		assert.ok(fd >= 0);
+		fs.closeSync(fd);
+		const link = path.join(dir, "link");
+		fs.symlinkSync(file, link);
+		assert.throws(() => safeOpenNoFollow(link, fs.constants.O_RDONLY, { platform: "linux" }), (e: NodeJS.ErrnoException) => e.code === "ELOOP");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("safeOpenNoFollow: win32 分支 lstat + realpath 注入", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-plat-"));
+	try {
+		const file = path.join(dir, "f");
+		fs.writeFileSync(file, "data");
+		const fd = safeOpenNoFollow(file, fs.constants.O_RDONLY, { platform: "win32", realpath: (p) => p }); // 恒等 realpath → 打开成功
+		fs.closeSync(fd);
+		assert.throws(
+			() => safeOpenNoFollow(file, fs.constants.O_RDONLY, { platform: "win32", realpath: (p) => `${p}?` }),
+			(e: NodeJS.ErrnoException) => e.code === "ELOOP", // realpath 变化 → junction/挂载点口径拒
+		);
+		const link = path.join(dir, "link");
+		fs.symlinkSync(file, link);
+		assert.throws(
+			() => safeOpenNoFollow(link, fs.constants.O_RDONLY, { platform: "win32", realpath: (p) => p }),
+			(e: NodeJS.ErrnoException) => e.code === "ELOOP", // 真实 symlink → lstat 拒
+		);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/* ---------------- codingPath / codingEnv ---------------- */
+
+test("codingPath: POSIX 逐字节与迁移前一致", () => {
+	assert.equal(codingPath({ platform: "linux" }), "/usr/bin:/bin:/usr/local/bin");
+	assert.equal(codingPath({ platform: "darwin" }), "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin");
+	assert.equal(codingPath({ platform: "win32", systemRoot: "C:\\WINDOWS" }), "C:\\WINDOWS\\System32;C:\\WINDOWS;C:\\WINDOWS\\System32\\Wbem");
+});
+
+test("codingEnv: POSIX 与迁移前逐字节一致", () => {
+	assert.deepEqual(codingEnv("/w", { platform: "linux" }), { PATH: "/usr/bin:/bin:/usr/local/bin", HOME: "/w", TMPDIR: "/w", LANG: "C.UTF-8", TERM: "dumb" });
+	assert.deepEqual(codingEnv("/w", { platform: "darwin" }), { PATH: "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", HOME: "/w", TMPDIR: "/w", LANG: "C.UTF-8", TERM: "dumb" });
+});
+
+test("codingEnv: win32 最小白名单——宿主密钥不带入", () => {
+	const env = codingEnv("C:\\w", {
+		platform: "win32",
+		env: {
+			SystemRoot: "C:\\WINDOWS", ComSpec: "C:\\WINDOWS\\system32\\cmd.exe",
+			PATHEXT: ".COM;.EXE", ANTHROPIC_API_KEY: "sk-secret", PATH: "C:\\leaked;C:\\paths",
+			APPDATA: "C:\\Users\\x\\AppData\\Roaming",
+		} as NodeJS.ProcessEnv,
+	});
+	assert.ok(env.PATH!.startsWith("C:\\WINDOWS\\System32;"));
+	assert.ok(env.PATH!.includes("AppData\\Roaming\\npm")); // npm 全局段
+	assert.ok(env.PATH!.endsWith("C:\\w")); // 工作区在末尾
+	assert.equal(env.PATH!.includes("C:\\leaked"), false);
+	assert.equal(env.ANTHROPIC_API_KEY, undefined);
+	assert.equal(env.SystemRoot, "C:\\WINDOWS");
+	assert.equal(env.PATHEXT, ".COM;.EXE");
+	assert.equal(env.TEMP, "C:\\w");
+	assert.equal(env.TMP, "C:\\w");
+	assert.equal(env.HOME, "C:\\w");
+	assert.equal(env.LANG, "C.UTF-8");
+});
+
+test("codingEnv: win32 MINIPIBOT_CODING_ENV_ALLOW 追加白名单", () => {
+	const env = codingEnv("C:\\w", {
+		platform: "win32",
+		env: { MYVAR: "yes", HTTP_PROXY: "http://p", MINIPIBOT_CODING_ENV_ALLOW: "MYVAR,HTTP_PROXY" } as NodeJS.ProcessEnv,
+	});
+	assert.equal(env.MYVAR, "yes");
+	assert.equal(env.HTTP_PROXY, "http://p");
+	const strict = codingEnv("C:\\w", { platform: "win32", env: { MYVAR: "yes" } as NodeJS.ProcessEnv });
+	assert.equal(strict.MYVAR, undefined);
+});
+
+/* ---------------- defaultShell / windowsGitCmdDir ---------------- */
+
+test("defaultShell: posix 固定 /bin/bash", () => {
+	assert.equal(defaultShell({ platform: "linux" }), "/bin/bash");
+	assert.equal(defaultShell({ platform: "darwin" }), "/bin/bash");
+});
+
+test("defaultShell: win32 git-bash 探测、git cmd 推导与 fail", () => {
+	const exists = (p: string) => p === "C:\\Program Files\\Git\\bin\\bash.exe" || p === "C:\\Program Files\\Git\\cmd\\git.exe";
+	assert.equal(defaultShell({ platform: "win32", exists }), "C:\\Program Files\\Git\\bin\\bash.exe");
+	assert.equal(windowsGitCmdDir({ platform: "win32", exists }), "C:\\Program Files\\Git\\cmd");
+	// bash 在 PATH 上但不是 git-bash（如 System32 的 WSL bash）→ git cmd 段为 null
+	const loneBash = (p: string) => p === "C:\\WINDOWS\\System32\\bash.exe";
+	assert.equal(defaultShell({ platform: "win32", exists: loneBash, pathEnv: "C:\\WINDOWS\\System32" }), "C:\\WINDOWS\\System32\\bash.exe");
+	assert.equal(windowsGitCmdDir({ platform: "win32", exists: loneBash, pathEnv: "C:\\WINDOWS\\System32" }), null);
+	assert.equal(windowsGitCmdDir({ platform: "linux", exists }), null);
+	assert.throws(() => defaultShell({ platform: "win32", exists: () => false }), /git-bash/);
+});
+
+/* ---------------- sanitizeFilename / dirSymlinkType ---------------- */
+
+test("sanitizeFilename: Windows 保留名/非法字符矩阵", () => {
+	assert.equal(sanitizeFilename("CON"), "_CON");
+	assert.equal(sanitizeFilename("con.txt"), "_con.txt");
+	assert.equal(sanitizeFilename("NUL"), "_NUL");
+	assert.equal(sanitizeFilename("com1"), "_com1");
+	assert.equal(sanitizeFilename("lpt9.log"), "_lpt9.log");
+	assert.equal(sanitizeFilename("aux"), "_aux");
+	assert.equal(sanitizeFilename("report.md"), "report.md");
+	assert.equal(sanitizeFilename("a<b>c:d\"e/f\\g|h?i*j"), "a_b_c_d_e_f_g_h_i_j");
+	assert.equal(sanitizeFilename("trailing dots..."), "trailing dots");
+	assert.equal(sanitizeFilename(""), "_");
+	assert.equal(sanitizeFilename("normal-name_1.0.json"), "normal-name_1.0.json");
+});
+
+test("dirSymlinkType: win32 junction / posix dir", () => {
+	assert.equal(dirSymlinkType("win32"), "junction");
+	assert.equal(dirSymlinkType("linux"), "dir");
+	assert.equal(dirSymlinkType("darwin"), "dir");
+});
+
+/* ---------------- containsPathFs ---------------- */
+
+test("containsPathFs: 大小写敏感/不敏感双分支", () => {
+	assert.equal(containsPathFs("/home/w", "/home/w/sub/f.ts", { caseSensitive: true }), true);
+	assert.equal(containsPathFs("/home/w", "/home/other/f.ts", { caseSensitive: true }), false);
+	assert.equal(containsPathFs("/home/w", "/home/w", { caseSensitive: true }), false); // root===file 不算包含
+	assert.equal(containsPathFs("/home/w", "/home/w/../w2/f", { caseSensitive: true }), false);
+	assert.equal(containsPathFs("/home/w", "/Home/W/sub", { caseSensitive: true }), false);
+	assert.equal(containsPathFs("/home/w", "/Home/W/sub", { caseSensitive: false }), true);
+});
+
+test("containsPathFs: win32 驱动器大小写归一（仅 Windows 宿主——path 模块语义随宿主）", { ...skipUnless(isWindows, "path.relative 的反斜杠语义仅 Windows 宿主") }, () => {
+	assert.equal(containsPathFs("C:\\Users\\x\\ws", "c:\\users\\x\\ws\\a.txt", { caseSensitive: false }), true);
+	assert.equal(containsPathFs("C:\\Users\\x\\ws", "C:\\Users\\x\\other", { caseSensitive: false }), false);
+});
+
+/* ---------------- processIdentity ---------------- */
+
+test("processIdentity: linux /proc/stat starttime 解析", () => {
+	// ')' 后 fields[0]=state(第3字段)，starttime=第22字段 → 偏移 19（state 后恰 18 个 filler）
+	const stat = (pid: number, comm: string, start: string): string =>
+		`${pid} (${comm}) S ${Array(18).fill("0").join(" ")} ${start} 0 0 0\n`;
+	assert.equal(processIdentity(123, { platform: "linux", readText: () => stat(123, "bash", "999") }), "999");
+	assert.equal(processIdentity(123, { platform: "linux", readText: () => { throw new Error("gone"); } }), null);
+	assert.equal(processIdentity(456, { platform: "linux", readText: () => stat(456, "a)b(c", "777") }), "777"); // comm 含 ')' → 取最后一个
+});
+
+test("processIdentity: darwin ps / win32 powershell 注入", () => {
+	assert.equal(processIdentity(1, { platform: "darwin", ps: () => "Mon Dec  3 10:00:00 2026" }), "Mon Dec  3 10:00:00 2026");
+	assert.equal(processIdentity(1, { platform: "darwin", ps: () => null }), null);
+	assert.equal(processIdentity(1, { platform: "win32", powershell: () => "133900000000000000" }), "133900000000000000");
+	assert.equal(processIdentity(1, { platform: "win32", powershell: () => null }), null);
+});
+
+/* ---------------- decodeConsoleOutput ---------------- */
+
+test("decodeConsoleOutput: posix 恒 utf8；win32 chcp 注入", () => {
+	const buf = Buffer.from("你好", "utf8");
+	assert.equal(decodeConsoleOutput(buf, { platform: "linux" }), "你好");
+	const gbk = Buffer.from([0xc4, 0xe3, 0xba, 0xc3]); // "你好" 的 GBK 编码
+	const run: SyncRunner = () => ({ status: 0, stdout: "Active code page: 936\n", stderr: "" });
+	assert.equal(decodeConsoleOutput(gbk, { platform: "win32", run }), "你好");
+	const utf8Run: SyncRunner = () => ({ status: 0, stdout: "Active code page: 65001\n", stderr: "" });
+	assert.equal(decodeConsoleOutput(buf, { platform: "win32", run: utf8Run }), "你好");
+	const failRun: SyncRunner = () => ({ status: 1, stdout: "", stderr: "no" });
+	assert.equal(decodeConsoleOutput(buf, { platform: "win32", run: failRun }), "你好");
+});
+
+/* ---------------- 脚本归一与杂项 ---------------- */
+
+test("normalizeScriptNewlines: CRLF/孤 CR 归 LF", () => {
+	assert.equal(normalizeScriptNewlines("a\r\nb\rc\n"), "a\nb\nc\n");
+	assert.equal(normalizeScriptNewlines("clean\n"), "clean\n");
+});
+
+test("tscBinName: win32 tsc.cmd", () => {
+	assert.equal(tscBinName("win32"), "tsc.cmd");
+	assert.equal(tscBinName("linux"), "tsc");
+	assert.equal(tscBinName("darwin"), "tsc");
+});
+
+/* ---------------- 路径互转 ---------------- */
+
+test("windowsToWslPath: 驱动器/UNC/wsl$ 矩阵", () => {
+	assert.equal(windowsToWslPath("C:\\a\\b.txt"), "/mnt/c/a/b.txt");
+	assert.equal(windowsToWslPath("C:\\"), "/mnt/c");
+	assert.equal(windowsToWslPath("c:"), "/mnt/c");
+	assert.equal(windowsToWslPath("D:/x/y"), "/mnt/d/x/y");
+	assert.equal(windowsToWslPath("\\\\wsl.localhost\\Ubuntu\\home\\u"), "/home/u");
+	assert.equal(windowsToWslPath("\\\\wsl$\\Debian\\"), "/");
+	assert.throws(() => windowsToWslPath("\\\\server\\share\\x"), /无法/);
+});
+
+test("wslToWindowsPath: /mnt 反向与发行版内路径", () => {
+	assert.equal(wslToWindowsPath("/mnt/c/a/b"), "C:\\a\\b");
+	assert.equal(wslToWindowsPath("/mnt/d"), "D:\\");
+	assert.equal(wslToWindowsPath("/home/u", { distro: "Ubuntu" }), "\\\\wsl.localhost\\Ubuntu\\home\\u");
+	assert.throws(() => wslToWindowsPath("/home/u"), /发行版/);
+});
+
+test("hostToContainerPath: /workspace 统一挂载点", () => {
+	assert.equal(hostToContainerPath("/home/w", "/home/w"), "/workspace");
+	assert.equal(hostToContainerPath("/home/w/sub/f.ts", "/home/w"), "/workspace/sub/f.ts");
+	assert.equal(hostToContainerPath("C:\\w\\a.txt", "C:\\w"), "/workspace/a.txt");
+	assert.throws(() => hostToContainerPath("/etc/passwd", "/home/w"), /不在工作区/);
+});
+
+/* ---------------- 缓存复位 ---------------- */
+
+test("resetPlatformInfoCache: 复位后重新探测结果一致", () => {
+	const before = platformId();
+	resetPlatformInfoCache();
+	assert.equal(platformId(), before);
+});
+
+/* ---------------- safeOpenAsyncNoFollow（BRD-013 R4：pi-coding FileHandle 形态） ---------------- */
+
+test("safeOpenAsyncNoFollow: posix O_NOFOLLOW 正常打开/软链拒；win32 分支注入 realpath", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-plat-"));
+	try {
+		const file = path.join(dir, "f");
+		fs.writeFileSync(file, "data");
+		const h1 = await safeOpenAsyncNoFollow(file, fs.constants.O_RDONLY, undefined, { platform: "linux" });
+		assert.equal((await h1.stat()).isFile(), true);
+		await h1.close();
+		const link = path.join(dir, "link");
+		fs.symlinkSync(file, link);
+		await assert.rejects(
+			() => safeOpenAsyncNoFollow(link, fs.constants.O_RDONLY, undefined, { platform: "linux" }),
+			(e: NodeJS.ErrnoException) => e.code === "ELOOP",
+		);
+		// win32 分支：恒等 realpath 打开成功；realpath 变化拒（junction/挂载点/大小写口径）
+		const h2 = await safeOpenAsyncNoFollow(file, fs.constants.O_RDONLY, undefined, { platform: "win32", realpath: (p) => p });
+		await h2.close();
+		await assert.rejects(
+			() => safeOpenAsyncNoFollow(file, fs.constants.O_RDONLY, undefined, { platform: "win32", realpath: (p) => `${p}?` }),
+			(e: NodeJS.ErrnoException) => e.code === "ELOOP",
+		);
+		// O_CREAT + 目标不存在：直接创建（ENOENT 放行分支）
+		const fresh = path.join(dir, "new-f");
+		const h3 = await safeOpenAsyncNoFollow(fresh, fs.constants.O_WRONLY | fs.constants.O_CREAT, 0o600, { platform: "win32" });
+		await h3.close();
+		assert.ok(fs.existsSync(fresh), "O_CREAT 不存在目标已创建");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/* ---------------- containsPathFs inclusive 语义（BRD-013 R4） ---------------- */
+
+test("containsPathFs: 默认排他（相等不算）、inclusive 相等算包含（workspaces 原语义）", () => {
+	assert.equal(containsPathFs("/a/b", "/a/b"), false, "默认：root === file 不算包含");
+	assert.equal(containsPathFs("/a/b", "/a/b/c"), true);
+	assert.equal(containsPathFs("/a/b", "/a/b/../x"), false);
+	assert.equal(containsPathFs("/a/b", "/a/b", { inclusive: true }), true, "inclusive：相等算包含");
+	assert.equal(containsPathFs("/a/b", "/a/b/c", { inclusive: true }), true);
+	assert.equal(containsPathFs("/a/b", "/a/x", { inclusive: true }), false);
+	assert.equal(containsPathFs("/a/b", "/A/B/C", { caseSensitive: false }), true, "大小写不敏感折叠");
+	assert.equal(containsPathFs("/a/b", "/a/B/c", { caseSensitive: true }), false, "敏感模式不折叠");
+});
+
+test("containsPathFs: caseSensitive 默认平台探测（linux/darwin 宿主为敏感，win32 为不敏感）", () => {
+	const expected = process.platform === "win32" ? false : true;
+	assert.equal(containsPathFs("/a/b", "/a/B/c"), expected);
+});

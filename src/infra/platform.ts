@@ -1,0 +1,764 @@
+import { spawnSync } from "node:child_process";
+import fs, { constants, promises as fsp } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+/**
+ * BRD-013 R1：平台差异唯一来源。
+ *
+ * 硬规则：除本文件与测试外，业务代码禁止直接读 `process.platform`（test/infra/platform-guard.test.ts
+ * 扫描守卫）。所有函数的第一形态是「显式传入平台/依赖」，默认值才是真实环境——与既有
+ * resolveBackend(exists, platform) / probeBwrap(platform) 同构，macOS 开发机即可单测覆盖 win32 分支。
+ *
+ * Linux 零回退：POSIX 分支与迁移前行为逐字节一致（LINUX_PATH/MAC_PATH/codingEnv 原文迁入）；
+ * 探测全部一次并缓存（resetPlatformInfoCache 供测试隔离）。
+ */
+
+export type PlatformId = "linux" | "darwin" | "win32" | "other";
+
+/** 同步子进程调用结果（icacls/whoami/taskkill 等注入缝）。 */
+export interface RunResult {
+	status: number | null;
+	stdout: string;
+	stderr: string;
+}
+export type SyncRunner = (cmd: string, args: string[], opts?: { timeoutMs?: number }) => RunResult;
+
+const defaultSyncRunner: SyncRunner = (cmd, args, opts) => {
+	const res = spawnSync(cmd, args, { encoding: "utf8", timeout: opts?.timeoutMs ?? 10_000, windowsHide: true });
+	return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+};
+
+function normalizePlatform(raw: string): PlatformId {
+	return raw === "linux" || raw === "darwin" || raw === "win32" ? raw : "other";
+}
+
+/* ------------------------------------------------------------------ */
+/* 探测信息（启动一次、缓存）                                           */
+/* ------------------------------------------------------------------ */
+
+export interface PlatformInfo {
+	os: PlatformId;
+	arch: string;
+	/** WSL 环境（WSL_DISTRO_NAME env 或 /proc/version 含 microsoft）。 */
+	isWSL: boolean;
+	/** 容器内（/.dockerenv）。 */
+	isContainer: boolean;
+	/** systemd 可用（/run/systemd/system）。 */
+	hasSystemd: boolean;
+	/** 文件系统大小写敏感（tmp 下建 probe 后 stat 大小写变体探测一次）。 */
+	caseSensitiveFs: boolean;
+}
+
+export interface PlatformProbeDeps {
+	platform: PlatformId;
+	arch: string;
+	env: NodeJS.ProcessEnv;
+	exists: (p: string) => boolean;
+	readText: (p: string) => string;
+	tmpdir: () => string;
+}
+
+function probeCaseSensitiveFs(tmpdir: () => string): boolean {
+	// 探测失败（tmpdir 不可写等）→ 默认按大小写敏感处理：对包含判断是 fail-closed 方向
+	// （大小写变体路径会被拒，不会放行越界）。APFS/NTFS 逐目录例外由 doctor 呈现。
+	const probe = path.join(tmpdir(), `mpb-cs-${Math.random().toString(36).slice(2)}`);
+	let fd: number;
+	try {
+		fd = fs.openSync(probe, "wx");
+		fs.closeSync(fd);
+	} catch {
+		return true;
+	}
+	try {
+		fs.statSync(probe.toUpperCase());
+		return false; // 大小写变体命中 → 不敏感
+	} catch {
+		return true;
+	} finally {
+		fs.rmSync(probe, { force: true });
+	}
+}
+
+function computePlatformInfo(deps?: Partial<PlatformProbeDeps>): PlatformInfo {
+	const env = deps?.env ?? process.env;
+	const osId = deps?.platform ?? normalizePlatform(process.platform);
+	const exists = deps?.exists ?? ((p: string) => fs.existsSync(p));
+	const readText = deps?.readText ?? ((p: string) => fs.readFileSync(p, "utf8"));
+	const isWSL = osId === "linux"
+		&& (Boolean(env.WSL_DISTRO_NAME) || (() => {
+			try { return readText("/proc/version").toLowerCase().includes("microsoft"); } catch { return false; }
+		})());
+	return {
+		os: osId,
+		arch: deps?.arch ?? process.arch,
+		isWSL,
+		isContainer: osId === "linux" && exists("/.dockerenv"),
+		hasSystemd: osId === "linux" && exists("/run/systemd/system"),
+		caseSensitiveFs: deps?.tmpdir ? probeCaseSensitiveFs(deps.tmpdir) : probeCaseSensitiveFs(() => os.tmpdir()),
+	};
+}
+
+let cachedInfo: PlatformInfo | null = null;
+
+/** 平台探测（启动一次、缓存；传入 deps 时按注入值新鲜计算、不读写缓存——测试缝）。 */
+export function platformInfo(deps?: Partial<PlatformProbeDeps>): PlatformInfo {
+	if (deps) return computePlatformInfo(deps);
+	cachedInfo ??= computePlatformInfo();
+	return cachedInfo;
+}
+
+/** 热路径快查（读缓存，无 syscall）。 */
+export function platformId(): PlatformId {
+	return platformInfo().os;
+}
+
+export function isPosix(): boolean {
+	return platformId() !== "win32";
+}
+
+/** 测试隔离：清空本模块全部缓存（平台信息 / bash / SID / 代码页）。 */
+export function resetPlatformInfoCache(): void {
+	cachedInfo = null;
+	shellCache = undefined;
+	sidCache = undefined;
+	consoleDecoder = undefined;
+}
+
+/* ------------------------------------------------------------------ */
+/* 可执行解析（BRD-013 R1）                                             */
+/* ------------------------------------------------------------------ */
+
+export interface ExecutableResolution {
+	/** spawn 程序（win32 .cmd/.bat 时为本体路径，需经 cmd.exe 调用）。 */
+	cmd: string;
+	preArgs: string[];
+	/** true 时必须以 spawn("cmd.exe", cmdExeCommandLine(...), { windowsVerbatimArguments: true }) 调用。 */
+	viaCmdExe: boolean;
+}
+
+const WIN_EXE_EXT = ".exe";
+
+function hasDirComponent(name: string): boolean {
+	return name.includes("/") || name.includes("\\");
+}
+
+function extOf(name: string): string {
+	const base = name.split(/[\\/]/).pop() ?? "";
+	const dot = base.lastIndexOf(".");
+	return dot > 0 ? base.slice(dot).toLowerCase() : "";
+}
+
+/** PATHEXT 语义：带目录成分 → 在该目录补扩展名；裸名 → 扫 PATH 逐目录×扩展名。 */
+function resolveWin32Executable(name: string, opts: {
+	pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): ExecutableResolution {
+	const exists = opts.exists ?? ((p: string) => fs.existsSync(p));
+	const exts = (opts.pathExt ?? ".COM;.EXE;.BAT;.CMD")
+		.split(";").map((e) => e.trim()).filter((e) => e.startsWith("."));
+	const current = extOf(name);
+	if (hasDirComponent(name)) {
+		if (current === ".cmd" || current === ".bat") return { cmd: name, preArgs: [], viaCmdExe: true };
+		if (current) return { cmd: name, preArgs: [], viaCmdExe: false };
+		for (const ext of exts) {
+			const candidate = `${name}${ext}`;
+			if (exists(candidate)) {
+				return ext === ".cmd" || ext === ".bat"
+					? { cmd: candidate, preArgs: [], viaCmdExe: true }
+					: { cmd: candidate, preArgs: [], viaCmdExe: false };
+			}
+		}
+		throw new Error(`找不到可执行文件: ${name}`);
+	}
+	const dirs = (opts.pathEnv ?? "").split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
+	for (const dir of dirs) {
+		for (const ext of exts) {
+			const candidate = path.win32.join(dir, name + ext);
+			if (!exists(candidate)) continue;
+			const extLower = ext.toLowerCase();
+			return extLower === ".cmd" || extLower === ".bat"
+				? { cmd: candidate, preArgs: [], viaCmdExe: true }
+				: { cmd: candidate, preArgs: [], viaCmdExe: false };
+		}
+	}
+	throw new Error(`PATH 上找不到可执行文件: ${name}`);
+}
+
+/**
+ * 按平台解析外部命令。POSIX 原样返回（spawn 语义不变）；win32 按 PATHEXT 扫 PATH，
+ * .cmd/.bat（CVE-2024-27980 后不能直接 spawn）经 cmd.exe 包装（见 cmdExeCommandLine）。
+ */
+export function resolveExecutable(name: string, opts?: {
+	platform?: PlatformId; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): ExecutableResolution {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return { cmd: name, preArgs: [], viaCmdExe: false };
+	return resolveWin32Executable(name, {
+		pathEnv: opts?.pathEnv,
+		pathExt: opts?.pathExt,
+		exists: opts?.exists,
+	});
+}
+
+/* ------------------------------------------------------------------ */
+/* cmd.exe 命令行构造（仅 .cmd/.bat 目标）                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * MS CRT list2cmdline 引号规则（cmd.exe /c 解析 argv 的反解析口径）：
+ * 空串/含空白/含引号 → 引号包裹；反斜杠字面保留，但引号前的连续反斜杠翻倍再补 1，尾随翻倍。
+ * fail-closed：`%`（cmd 环境变量展开无行内转义）与换行直接拒——受控调用点（npm/claude）
+ * 从不产生这类参数，静默变义比报错更危险。
+ */
+export function cmdExeQuoteArg(arg: string): string {
+	if (/[\r\n]/.test(arg)) throw new Error("cmd.exe 参数不能包含换行符");
+	if (arg.includes("%")) throw new Error(`cmd.exe 参数不能包含 %（环境变量展开无法安全转义）: ${arg.slice(0, 60)}`);
+	const needsQuoting = arg === "" || /[\s"]/.test(arg);
+	if (!needsQuoting) return arg;
+	let out = '"';
+	let run = 0;
+	for (const ch of arg) {
+		if (ch === "\\") { run++; continue; }
+		if (ch === '"') { out += "\\".repeat(run * 2 + 1) + '"'; run = 0; continue; }
+		out += "\\".repeat(run) + ch;
+		run = 0;
+	}
+	out += "\\".repeat(run * 2) + '"';
+	return out;
+}
+
+/**
+ * 构造 `cmd.exe /d /s /c "<quoted line>"` 参数：/d 忽略注册表 AutoRun；/s 使 cmd 只剥
+ * 最外层一对引号（内层引号完整传给目标程序）。调用方必须用 windowsVerbatimArguments: true
+ * spawn，否则 Node 会对已构造好的引号再做一层转义。
+ */
+export function cmdExeCommandLine(program: string, args: string[]): string[] {
+	const line = [cmdExeQuoteArg(program), ...args.map(cmdExeQuoteArg)].join(" ");
+	return ["cmd.exe", "/d", "/s", "/c", `"${line}"`];
+}
+
+/* ------------------------------------------------------------------ */
+/* 进程树终止（BRD-013 R1）                                             */
+/* ------------------------------------------------------------------ */
+
+/** POSIX 进程组 SIGKILL（负 pid，ESRCH 吞掉，同 coding-exec 原语义）；win32 taskkill 树杀。 */
+export function killTree(pid: number, opts?: { platform?: PlatformId; spawnSync?: typeof spawnSync }): void {
+	const platform = opts?.platform ?? platformId();
+	if (platform === "win32") {
+		const run = opts?.spawnSync ?? spawnSync;
+		run("taskkill", ["/pid", String(pid), "/T", "/F"], { timeout: 10_000, windowsHide: true });
+		return;
+	}
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		/* 进程组可能已退出 */
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* 文件权限（BRD-013 R4）                                               */
+/* ------------------------------------------------------------------ */
+
+let sidCache: string | undefined;
+
+/** 当前用户 SID（win32；首用 whoami 解析并缓存）。 */
+export function currentWindowsSid(run: SyncRunner = defaultSyncRunner): string {
+	sidCache ??= (() => {
+		const res = run("whoami", ["/user", "/fo", "csv", "/nh"]);
+		const m = /S-1-5(?:-\d+)+/.exec(res.stdout);
+		if (!m) throw new Error(`无法确定当前用户 SID: ${(res.stderr || res.stdout).trim().slice(0, 200)}`);
+		return m[0];
+	})();
+	return sidCache;
+}
+
+function runOrThrow(run: SyncRunner, cmd: string, args: string[], what: string): void {
+	const res = run(cmd, args);
+	if ((res.status ?? 1) !== 0) {
+		const detail = (res.stderr || res.stdout || "").trim().slice(0, 200);
+		throw new Error(`${what}失败（exit ${res.status ?? "?"}）${detail ? `: ${detail}` : ""}`);
+	}
+}
+
+/**
+ * 密钥/状态文件「仅属主可读」：POSIX chmod（现行为）；win32 icacls 切断继承并只授予当前用户。
+ * 失败 throw——调用方分级：安全关键路径（.env/auth.json/channels.json）log.error + doctor 呈现；
+ * 普通状态文件吞错（同现状 chmod 失败不致命）。
+ */
+export function restrictToOwner(p: string, opts?: {
+	dir?: boolean; platform?: PlatformId; run?: SyncRunner; sid?: string;
+}): void {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") {
+		fs.chmodSync(p, opts?.dir ? 0o700 : 0o600);
+		return;
+	}
+	const run = opts?.run ?? defaultSyncRunner;
+	const sid = opts?.sid ?? currentWindowsSid(run);
+	runOrThrow(run, "icacls", [p, "/inheritance:r"], `收紧 ACL（切断继承）: ${p}`);
+	runOrThrow(run, "icacls", [p, "/grant:r", `*${sid}:${opts?.dir ? "(OI)(CI)F" : "F"}`], `收紧 ACL（仅当前用户）: ${p}`);
+}
+
+/** icacls 输出中「任意同机用户可读」的标志（名称 + well-known SID 双口径）。 */
+const ACL_SHARED_HINTS = [
+	"everyone", "builtin\\users", "authenticated users",
+	"s-1-1-0", "s-1-5-11", "s-1-5-32-545",
+];
+
+/**
+ * isOwnerOnly 判定：POSIX 看剩余 mode 位（doctor 现口径）；win32 解析 icacls 输出——
+ * 无 Everyone/Users/Authenticated Users 授予即视为仅属主（近似：不逐一校验当前 SID，
+ * icacls 不可用/输出异常一律 false——fail-closed）。
+ */
+export function isOwnerOnly(p: string, opts?: {
+	platform?: PlatformId; readOut?: () => string; stat?: () => fs.Stats;
+}): boolean {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") {
+		try {
+			const st = opts?.stat ? opts.stat() : fs.statSync(p);
+			return (st.mode & 0o077) === 0;
+		} catch {
+			return false;
+		}
+	}
+	const out = opts?.readOut?.() ?? defaultSyncRunner("icacls", [p]).stdout;
+	if (!out.toLowerCase().includes("successfully processed")) return false;
+	const lowered = out.toLowerCase();
+	return !ACL_SHARED_HINTS.some((hint) => lowered.includes(hint));
+}
+
+/* ------------------------------------------------------------------ */
+/* nofollow 打开（BRD-013 R4）                                          */
+/* ------------------------------------------------------------------ */
+
+function errnoError(code: string, p: string, message: string): NodeJS.ErrnoException {
+	const err = new Error(`${message}: ${p}`) as NodeJS.ErrnoException;
+	err.code = code;
+	err.path = p;
+	return err;
+}
+
+/**
+ * 防软链逃逸打开：POSIX open(flags | O_NOFOLLOW)（task-trace 的 `?? 0` 兜底迁入单点）；
+ * Windows 无 O_NOFOLLOW——先 lstat 拒 symlink，再 realpathSync.native 比对拒 junction/挂载点
+ * （不等于原值即拒，fail-closed；调用方传入的应是已规范化的本方路径），最后普通打开。
+ */
+export function safeOpenNoFollow(p: string, flags: number, opts?: {
+	platform?: PlatformId; realpath?: (p: string) => string;
+}): number {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return fs.openSync(p, flags | (constants.O_NOFOLLOW ?? 0));
+	const st = fs.lstatSync(p);
+	if (st.isSymbolicLink()) throw errnoError("ELOOP", p, "路径包含符号链接/junction，拒绝打开");
+	const real = (opts?.realpath ?? ((q: string) => fs.realpathSync.native(q)))(p);
+	if (real !== p) throw errnoError("ELOOP", p, "路径经 realpath 解析后发生变化（链接/挂载点），拒绝打开");
+	return fs.openSync(p, flags);
+}
+
+/**
+ * safeOpenNoFollow 的 FileHandle 异步形态（pi-coding 的 read/write 工具用 fs.promises.open）。
+ * Windows：先 lstat 拒 symlink；存在文件再 realpathSync.native 比对拒 junction/挂载点/大小写变体
+ * （fail-closed）；带 O_CREAT 的打开在目标不存在时直接创建（lstat ENOENT 放行，残余 TOCTOU 与
+ * 改造前 Windows 无防护一致，属于收窄而非放宽）。
+ */
+export async function safeOpenAsyncNoFollow(p: string, flags: number, mode?: number, opts?: {
+	platform?: PlatformId; realpath?: (p: string) => string;
+}): Promise<FileHandle> {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return fsp.open(p, flags | (constants.O_NOFOLLOW ?? 0), mode);
+	const creates = (flags & constants.O_CREAT) !== 0;
+	let st: fs.Stats;
+	try {
+		st = fs.lstatSync(p);
+	} catch (err) {
+		if (creates && (err as NodeJS.ErrnoException).code === "ENOENT") return fsp.open(p, flags, mode);
+		throw err;
+	}
+	if (st.isSymbolicLink()) throw errnoError("ELOOP", p, "路径包含符号链接/junction，拒绝打开");
+	const real = (opts?.realpath ?? ((q: string) => fs.realpathSync.native(q)))(p);
+	if (real !== p) throw errnoError("ELOOP", p, "路径经 realpath 解析后发生变化（链接/挂载点/大小写差异），拒绝打开");
+	return fsp.open(p, flags, mode);
+}
+
+/* ------------------------------------------------------------------ */
+/* 原子替换（BRD-013 R4）                                               */
+/* ------------------------------------------------------------------ */
+
+/** Windows EPERM/EBUSY 重试退避（指数封顶，总预算 ~1.9s ≤ 2s——杀毒/索引器/log tail 占用窗口）。 */
+const WIN32_REPLACE_RETRY_DELAYS_MS = [10, 20, 40, 80, 160, 320, 320, 320, 320, 320];
+
+function toWin32LongPath(p: string): string {
+	if (p.length < 260 || p.startsWith("\\\\?\\")) return p;
+	const abs = path.resolve(p);
+	if (abs.startsWith("\\\\")) return `\\\\?\\UNC\\${abs.slice(2)}`;
+	return `\\\\?\\${abs}`;
+}
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * tmp+rename 原子替换：POSIX 单次 rename（与现状逐字节一致）；win32 遇 EPERM/EBUSY/EACCES
+ * （目标被其他句柄打开——杀毒软件/索引器/日志 tail 常见）有界重试，结构性错误（ENOENT 等）
+ * 立即抛；预算耗尽抛含目标路径的明确错误。
+ */
+export function atomicReplace(tmp: string, target: string, opts?: {
+	platform?: PlatformId; rename?: (a: string, b: string) => void; sleep?: (ms: number) => void;
+}): void {
+	const platform = opts?.platform ?? platformId();
+	const rename = opts?.rename ?? ((a: string, b: string) => fs.renameSync(a, b));
+	const sleep = opts?.sleep ?? sleepSync;
+	if (platform !== "win32") {
+		rename(tmp, target);
+		return;
+	}
+	const longTmp = toWin32LongPath(tmp);
+	const longTarget = toWin32LongPath(target);
+	let last: unknown;
+	for (const delay of WIN32_REPLACE_RETRY_DELAYS_MS) {
+		try {
+			rename(longTmp, longTarget);
+			return;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw err;
+			last = err;
+			sleep(delay);
+		}
+	}
+	throw new Error(`原子替换失败（目标被其他程序占用）: ${target}`, { cause: last });
+}
+
+/* ------------------------------------------------------------------ */
+/* shell 与编码环境（BRD-013 R3）                                        */
+/* ------------------------------------------------------------------ */
+
+/** LINUX_PATH（coding-exec.ts 原文迁入）。 */
+const LINUX_CODING_PATH = "/usr/bin:/bin:/usr/local/bin";
+/** MAC_PATH（coding-exec.ts 原文迁入）。 */
+const MAC_CODING_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
+
+/**
+ * 编码命令 PATH 白名单（不含 "."）：POSIX 与迁移前逐字节一致；
+ * win32 = SystemRoot 三段（system32 / 根 / Wbem）。
+ */
+export function codingPath(opts?: { platform?: PlatformId; systemRoot?: string }): string {
+	const platform = opts?.platform ?? platformId();
+	if (platform === "linux") return LINUX_CODING_PATH;
+	if (platform === "darwin") return MAC_CODING_PATH;
+	const systemRoot = opts?.systemRoot ?? "C:\\WINDOWS";
+	return [
+		path.win32.join(systemRoot, "System32"),
+		systemRoot,
+		path.win32.join(systemRoot, "System32", "Wbem"),
+	].join(";");
+}
+
+const WIN32_BASH_CANDIDATES = [
+	"C:\\Program Files\\Git\\bin\\bash.exe",
+	"C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+];
+
+interface ShellResolution {
+	bash: string;
+	/** <Git>\cmd（git.exe 所在目录；给编码 PATH 追加，npm/git 在最小 PATH 下可用）。 */
+	gitCmdDir?: string;
+}
+
+let shellCache: ShellResolution | undefined;
+
+function resolveWin32Shell(opts?: { pathEnv?: string; exists?: (p: string) => boolean }): ShellResolution {
+	const exists = opts?.exists ?? ((p: string) => fs.existsSync(p));
+	for (const candidate of WIN32_BASH_CANDIDATES) {
+		if (exists(candidate)) return { bash: candidate, gitCmdDir: gitCmdDirFromBash(candidate, exists) ?? undefined };
+	}
+	const pathEnv = opts?.pathEnv ?? process.env.PATH ?? "";
+	const dirs = pathEnv.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
+	for (const dir of dirs) {
+		const candidate = path.win32.join(dir, "bash.exe");
+		if (exists(candidate)) return { bash: candidate, gitCmdDir: gitCmdDirFromBash(candidate, exists) ?? undefined };
+	}
+	throw new Error("未找到 bash（需 git-bash）；请安装 Git for Windows，或把其 bin 目录加入 PATH");
+}
+
+function gitCmdDirFromBash(bash: string, exists: (p: string) => boolean): string | null {
+	// <Git>\bin\bash.exe → <Git>\cmd\git.exe；PATH 上的独立 bash（如 System32 的 WSL bash）无此推导。
+	const gitDir = path.win32.dirname(path.win32.dirname(bash));
+	const candidate = path.win32.join(gitDir, "cmd", "git.exe");
+	return exists(candidate) ? path.win32.join(gitDir, "cmd") : null;
+}
+
+/**
+ * 平台默认 shell：POSIX 固定 /bin/bash（与迁移前一致）；win32 解析 git-bash 绝对路径
+ * （显式候选 + PATH 扫描），不可用 throw（D5：首期不开放 PowerShell 方言，无回退）。
+ */
+export function defaultShell(opts?: { platform?: PlatformId; pathEnv?: string; exists?: (p: string) => boolean }): string {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return "/bin/bash";
+	if (!opts || (opts.pathEnv === undefined && opts.exists === undefined)) {
+		shellCache ??= resolveWin32Shell();
+		return shellCache.bash;
+	}
+	return resolveWin32Shell(opts).bash;
+}
+
+/** Windows 编码 PATH 的 git 追加段（<Git>\cmd；bash 不可用时 null）。 */
+export function windowsGitCmdDir(opts?: {
+	platform?: PlatformId; pathEnv?: string; exists?: (p: string) => boolean;
+}): string | null {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return null;
+	if (opts && (opts.pathEnv !== undefined || opts.exists !== undefined)) {
+		return resolveWin32Shell(opts).gitCmdDir ?? null;
+	}
+	shellCache ??= resolveWin32Shell();
+	return shellCache.gitCmdDir ?? null;
+}
+
+/** 运营者追加的编码 env 键（MINIPIBOT_CODING_ENV_ALLOW，union 只增不减）。 */
+function extraEnvKeys(raw: string | undefined): string[] {
+	return (raw ?? "").split(",").map((k) => k.trim()).filter(Boolean);
+}
+
+/**
+ * 编码命令环境。POSIX 与迁移前逐字节一致（固定白名单 PATH、HOME 钉工作区）；
+ * win32 不再继承宿主全部 env（密钥不再带入）——最小白名单 SystemRoot/ComSpec/PATHEXT/windir
+ * + 精简 PATH（白名单 + npm 全局 + git cmd + 工作区），TEMP/TMP/HOME 钉工作区。
+ * 追加通道：MINIPIBOT_CODING_ENV_ALLOW（逗号分隔键名，只增不减）。
+ */
+export function codingEnv(home: string, opts?: { platform?: PlatformId; env?: NodeJS.ProcessEnv }): NodeJS.ProcessEnv {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") {
+		const linux = platform === "linux";
+		return { PATH: linux ? LINUX_CODING_PATH : MAC_CODING_PATH, HOME: home, TMPDIR: home, LANG: "C.UTF-8", TERM: "dumb" };
+	}
+	const env = opts?.env ?? process.env;
+	const picked: NodeJS.ProcessEnv = {};
+	const allow = [
+		"SystemRoot", "ComSpec", "PATHEXT", "windir", "PROCESSOR_ARCHITECTURE",
+		"NUMBER_OF_PROCESSORS", "USERNAME", "COMPUTERNAME",
+		...extraEnvKeys(env.MINIPIBOT_CODING_ENV_ALLOW),
+	];
+	for (const key of allow) {
+		const value = env[key];
+		if (value !== undefined && value !== "") picked[key] = value;
+	}
+	const pathParts = [codingPath({ platform: "win32", systemRoot: env.SystemRoot })];
+	if (env.APPDATA) pathParts.push(path.win32.join(env.APPDATA, "npm"));
+	try {
+		const gitCmd = windowsGitCmdDir({ platform });
+		if (gitCmd) pathParts.push(gitCmd);
+	} catch {
+		/* bash 不可用时不追加 git 段 */
+	}
+	pathParts.push(home);
+	return {
+		...picked,
+		PATH: pathParts.join(";"),
+		TEMP: home,
+		TMP: home,
+		HOME: home,
+		TMPDIR: home,
+		LANG: "C.UTF-8",
+		TERM: "dumb",
+	};
+}
+
+/* ------------------------------------------------------------------ */
+/* 文件名与路径比较（BRD-013 R4）                                        */
+/* ------------------------------------------------------------------ */
+
+const WIN_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+/**
+ * Windows 落盘文件名兜底：非法字符替换为 _、去结尾点/空格、保留名（含扩展名形态
+ * CON.txt/NUL）加 _ 前缀。POSIX 上除非法字符替换外不改变正常文件名。
+ */
+export function sanitizeFilename(name: string): string {
+	let s = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/g, "");
+	if (s === "") s = "_";
+	if (WIN_RESERVED_NAME.test(s)) s = `_${s}`;
+	return s;
+}
+
+/** 目录符号链接类型：win32 用 junction（免特权），POSIX 用 dir。 */
+export function dirSymlinkType(platform: PlatformId = platformId()): "junction" | "dir" {
+	return platform === "win32" ? "junction" : "dir";
+}
+
+/**
+ * 文件系统大小写感知的包含判断（workspaces containsPath 语义 + 平台规则）：
+ * caseSensitive 默认取平台探测；不敏感时两侧 toLowerCase 后再 path.relative。
+ * 默认排他：root === file 不算包含（沙箱校验点已显式 === 短路，等值走专门分支）；
+ * inclusive: true 时相等也算包含（workspaces.containsPath 原语义，workspace===home 拒绝依赖它）。
+ */
+export function containsPathFs(
+	root: string,
+	file: string,
+	opts?: { caseSensitive?: boolean; inclusive?: boolean },
+): boolean {
+	const caseSensitive = opts?.caseSensitive ?? platformInfo().caseSensitiveFs;
+	const r = caseSensitive ? root : root.toLowerCase();
+	const f = caseSensitive ? file : file.toLowerCase();
+	const rel = path.relative(r, f);
+	if (opts?.inclusive) return !rel.startsWith("..") && !path.isAbsolute(rel);
+	return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/* ------------------------------------------------------------------ */
+/* 进程身份（BRD-013 R2，修 pid 复用误判）                               */
+/* ------------------------------------------------------------------ */
+
+export interface ProcessIdentityDeps {
+	platform?: PlatformId;
+	/** linux：/proc/<pid>/stat 注入。 */
+	readText?: (p: string) => string;
+	/** darwin：ps -o lstart= 注入。 */
+	ps?: (pid: number) => string | null;
+	/** win32：powershell StartTime.Ticks 注入。 */
+	powershell?: (pid: number) => string | null;
+}
+
+function psLstart(pid: number): string | null {
+	const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 3000 });
+	const out = (res.stdout ?? "").trim();
+	return (res.status === 0 && out) ? out : null;
+}
+
+function powershellTicks(pid: number): string | null {
+	const res = spawnSync("powershell", [
+		"-NoProfile", "-Command", `(Get-Process -Id ${pid}).StartTime.Ticks`,
+	], { encoding: "utf8", timeout: 3000, windowsHide: true });
+	const out = (res.stdout ?? "").trim();
+	return (res.status === 0 && out) ? out : null;
+}
+
+/**
+ * 进程身份指纹（启动时间戳口径，与 start.sh 的 ps lstart 同源）：null = 已死或无法确认
+ * ——**fail-closed：null 绝不当作本尊**，stop/kill 动作必须拒绝（修「pid 复用误判 live/盲杀」）。
+ * linux: /proc/<pid>/stat 最后 ')' 后第 19 token（starttime，第 22 字段）；
+ * darwin: ps lstart；win32: powershell StartTime.Ticks（3s 超时）。
+ */
+export function processIdentity(pid: number, opts?: ProcessIdentityDeps): string | null {
+	const platform = opts?.platform ?? platformId();
+	if (platform === "linux") {
+		const read = opts?.readText ?? ((p: string) => fs.readFileSync(p, "utf8"));
+		let raw: string;
+		try {
+			raw = read(`/proc/${pid}/stat`);
+		} catch {
+			return null;
+		}
+		const close = raw.lastIndexOf(")");
+		if (close < 0) return null;
+		const fields = raw.slice(close + 1).trim().split(/\s+/);
+		// fields[0] = state（第 3 字段），starttime = 第 22 字段 → 偏移 19。
+		return fields[19] ?? null;
+	}
+	if (platform === "darwin") return (opts?.ps ?? psLstart)(pid);
+	return (opts?.powershell ?? powershellTicks)(pid);
+}
+
+/* ------------------------------------------------------------------ */
+/* 控制台输出解码（BRD-013 R3.6）                                       */
+/* ------------------------------------------------------------------ */
+
+let consoleDecoder: TextDecoder | null | undefined;
+
+function probeConsoleDecoder(run: SyncRunner): TextDecoder | null {
+	try {
+		const res = run("cmd.exe", ["/d", "/c", "chcp"]);
+		const page = /(\d+)/.exec(res.stdout)?.[1];
+		if (!page || page === "65001") return null;
+		const enc = page === "936" ? "gbk" : page === "950" ? "big5" : null;
+		if (!enc) return null;
+		return new TextDecoder(enc); // full-ICU（官方 Windows 构建）支持 gbk/big5；不支持则抛错
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Windows 原生命令输出按活动代码页解码（chcp 探测一次缓存；936→gbk、950→big5、65001/未知→utf8；
+ * TextDecoder 不可用回退 utf8）。POSIX 恒 utf8。注入 run 时不读写缓存（测试隔离）。
+ */
+export function decodeConsoleOutput(buf: Buffer, opts?: { platform?: PlatformId; run?: SyncRunner }): string {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return buf.toString("utf8");
+	if (opts?.run) {
+		const decoder = probeConsoleDecoder(opts.run);
+		return decoder ? decoder.decode(buf) : buf.toString("utf8");
+	}
+	consoleDecoder ??= probeConsoleDecoder(defaultSyncRunner);
+	return consoleDecoder ? consoleDecoder.decode(buf) : buf.toString("utf8");
+}
+
+/* ------------------------------------------------------------------ */
+/* 脚本文本与杂项                                                       */
+/* ------------------------------------------------------------------ */
+
+/** CRLF → LF 归一（孤 \r 也归 \n）：Windows 提交的脚本进 bash 前必须先归一。 */
+export function normalizeScriptNewlines(text: string): string {
+	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+/** self-repair tsc 二进制名：win32 是 tsc.cmd。 */
+export function tscBinName(platform: PlatformId = platformId()): string {
+	return platform === "win32" ? "tsc.cmd" : "tsc";
+}
+
+/* ------------------------------------------------------------------ */
+/* 路径互转（BRD-013 R5：容器 /workspace 与 WSL 后端）                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Windows 路径 → WSL 路径：`C:\a\b` → `/mnt/c/a/b`；`\\wsl.localhost\<distro>\p`（或 `\\wsl$`）
+ * → 发行版内路径 `/p`。UNC（`\\server\share`）不支持——fail-closed 抛错。
+ */
+export function windowsToWslPath(win: string): string {
+	const wslRoot = /^\\\\wsl(?:\$|\.localhost)\\([^\\]+)(?:\\(.*))?$/i.exec(win);
+	if (wslRoot) {
+		const rest = (wslRoot[2] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+		return `/${rest}`;
+	}
+	const drive = /^([a-zA-Z]):(?:[\\/](.*))?$/.exec(win);
+	if (drive) {
+		const rest = (drive[2] ?? "").replace(/\/+/g, "/").replace(/\\+/g, "\\").replace(/\\/g, "/").replace(/\/+$/, "");
+		return `/mnt/${drive[1]!.toLowerCase()}${rest ? `/${rest}` : ""}`;
+	}
+	throw new Error(`无法把 Windows 路径转换为 WSL 路径: ${win}`);
+}
+
+/** WSL 路径 → Windows 路径：`/mnt/c/a` → `C:\a`；发行版内路径 → `\\wsl.localhost\<distro>\p`。 */
+export function wslToWindowsPath(wsl: string, opts?: { distro?: string }): string {
+	const m = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(wsl);
+	if (m) {
+		const rest = (m[2] ?? "").replace(/\//g, "\\");
+		return `${m[1]!.toUpperCase()}:\\${rest}`;
+	}
+	const distro = opts?.distro;
+	if (!distro) throw new Error("WSL 发行版内路径转 Windows 路径需要发行版名（MINIPIBOT_WSL_DISTRO）");
+	const rest = wsl.replace(/^\/+/, "").replace(/\//g, "\\");
+	return `\\\\wsl.localhost\\${distro}\\${rest}`;
+}
+
+/**
+ * 宿主工作区路径 → 容器内路径（docker 后端统一挂载点 /workspace，BRD-013 R5）：
+ * p 必须位于 root 内（p === root → /workspace）；win32 宿主路径先转 WSL 形态再算相对。
+ */
+export function hostToContainerPath(p: string, root: string): string {
+	const toPosix = (v: string): string =>
+		/^[a-zA-Z]:[\\/]/.test(v) || /^\\\\/.test(v) ? windowsToWslPath(v) : v;
+	const r = toPosix(root);
+	const f = toPosix(p);
+	const rel = path.posix.relative(r, f);
+	if (rel === "") return "/workspace";
+	if (rel.startsWith("..") || path.posix.isAbsolute(rel)) {
+		throw new Error(`路径 ${p} 不在工作区 ${root} 内`);
+	}
+	return `/workspace/${rel}`;
+}

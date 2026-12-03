@@ -214,7 +214,7 @@ interface SectionSpec { [key: string]: (v: unknown) => boolean }
  * 未知键**不报错**（前向兼容；doctor 提示），已知键类型错误一律抛错（fail-closed）。
  */
 const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
-	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL },
+	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT },
 	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23) },
@@ -228,6 +228,12 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	models: { enabled: STR_ARRAY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },
+	// BRD-015：Gateway 治理段（并发/限流/暴露名单/Origin/Prompts 投影）。
+	// token 不在白名单内：validateConfigJson 对 gateway 段任何 *token* 键显式报错（明文凭据禁写盘）。
+	gateway: {
+		maxConcurrency: INT_IN(1, 4), rateLimit: POSITIVE_INT, skills: STR_ARRAY,
+		a2aSkills: STR_ARRAY, mcpSkills: STR_ARRAY, allowedOrigins: STR_ARRAY, exposePrompts: BOOL,
+	},
 };
 
 /**
@@ -250,6 +256,12 @@ export function validateConfigJson(stateDir: string): string[] {
 			const entry = (value as Record<string, unknown>)[key];
 			if (entry === undefined) continue;
 			if (!check(entry)) errors.push(`${section}.${key} 类型非法：${JSON.stringify(entry)}`);
+		}
+		// BRD-015 R6：Gateway token 仅允许经环境变量/$ENV 提供，明文写 config.json 显式拒（fail-closed）。
+		if (section === "gateway") {
+			for (const key of Object.keys(value as Record<string, unknown>)) {
+				if (/token/i.test(key)) errors.push(`gateway.${key} 拒绝明文凭据：token 仅允许经环境变量（MINIPIBOT_GATEWAY_TOKEN / 协议独立 token）提供`);
+			}
 		}
 	}
 	return errors;

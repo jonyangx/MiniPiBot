@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import os from "node:os";
 import { parseLegacyYamlObject } from "../config/config-files.ts";
 import { readRecoveryStatus } from "./recovery.ts";
 import { createBotRuntime } from "../agent/session.ts";
@@ -9,7 +11,9 @@ import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.t
 import { loadProjects, readTransaction, validateProjectRepo } from "./self-repair-store.ts";
 import { readAppVersion } from "./ops.ts";
 import { MAX_LOG_BYTES } from "../infra/logger.ts";
-import { probeBwrap } from "../../tools/coding-sandbox.ts";
+import { defaultShell, isOwnerOnly, platformId, platformInfo, restrictToOwner, tscBinName } from "../infra/platform.ts";
+import { probeBwrap, sandboxCapabilities } from "../../tools/coding-sandbox.ts";
+import { gatewayDoctorChecks } from "../gateway/doctor.ts";
 import {
 	clearPidFile,
 	isPidAlive,
@@ -18,6 +22,7 @@ import {
 	SERVICE_NAME,
 	systemctlCapture,
 } from "./service.ts";
+import { LAUNCHD_LABEL, resolveServiceBackend, SCHTASKS_TASK } from "./service-install.ts";
 
 /**
  * minipibot doctor —— 环境与运行状态体检：
@@ -50,6 +55,8 @@ export interface DoctorContext {
 	readText: (p: string) => string;
 	/** systemctl is-active 的结果；null = systemd 上没有该 unit。 */
 	systemdActive: () => "active" | "inactive" | "failed" | null;
+	/** BRD-013 R8：平台探测命令转发（launchctl/schtasks/wsl/reg/chcp；默认真实 spawnSync，测试注入）。 */
+	run?: (cmd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
 	/** 深度模型探测（默认真实 createBotRuntime；测试注入 fake）。 */
 	modelProbe: (config: AppConfig, apiKey?: string) => Promise<{ provider: string; id: string }>;
 }
@@ -116,32 +123,39 @@ function permissionChecks(config: AppConfig): DoctorCheck {
 		{ p: path.join(config.stateDir, ".env"), want: 0o600, label: ".env 权限" },
 		{ p: path.join(config.agentDir, "auth.json"), want: 0o600, label: "auth.json 权限" },
 	];
-	const looseOf = () =>
-		items.filter((it) => {
-			const mode = fileMode(it.p);
-			// 700/600 的本质要求：group/other 无任何权限位。
-			return mode !== null && (mode & 0o077) !== 0;
-		});
+	// BRD-013 R4：判定按平台分派——POSIX mode 剩余位（现口径不变）；Windows 解析 icacls ACL
+	// （Everyone/Users/Authenticated Users 任一授予即视为过宽；icacls 不可用/输出异常 fail-closed 记宽）。
+	const win32 = platformId() === "win32";
+	const isLoose = (it: { p: string }): boolean => {
+		if (win32) return !isOwnerOnly(it.p);
+		const mode = fileMode(it.p);
+		return mode !== null && (mode & 0o077) !== 0; // 700/600 的本质要求：group/other 无任何权限位
+	};
+	const describe = (it: { p: string }): string =>
+		win32 ? `${it.p} (ACL 含共享授予)` : `${it.p} (${fileMode(it.p)!.toString(8)})`;
+	const looseOf = () => items.filter(isLoose);
 	const loose = looseOf();
+	const okDetail = win32 ? "state 目录与凭据文件 ACL 仅属主可访问（或尚不存在）" : "state 目录 700、凭据文件 600（或尚不存在）";
 	const check: DoctorCheck = loose.length === 0
-		? { id: "permissions", label: "敏感文件权限", status: "ok", detail: "state 目录 700、凭据文件 600（或尚不存在）" }
+		? { id: "permissions", label: "敏感文件权限", status: "ok", detail: okDetail }
 		: {
 			id: "permissions",
 			label: "敏感文件权限",
 			status: "warn",
-			detail: `权限过宽: ${loose.map((it) => `${it.p} (${fileMode(it.p)!.toString(8)})`).join(", ")}`,
-			suggestion: "执行 --fix 收紧权限，或手动 chmod",
+			detail: `权限过宽: ${loose.map(describe).join(", ")}`,
+			suggestion: "执行 --fix 收紧权限，或手动 chmod / icacls",
 		};
 	if (loose.length > 0) {
 		check.fix = () => {
 			const notes: string[] = [];
 			for (const it of looseOf()) {
-				fs.chmodSync(it.p, it.want);
-				notes.push(`chmod ${it.want.toString(8)} ${it.p}`);
+				// BRD-013 R4：收紧走平台单点（POSIX chmod 原口径；win32 icacls 切继承+仅当前用户）。
+				restrictToOwner(it.p, { dir: it.want === 0o700 });
+				notes.push(`restrictToOwner ${it.want.toString(8)} ${it.p}`);
 			}
 			if (looseOf().length === 0) {
 				check.status = "ok";
-				check.detail = "state 目录 700、凭据文件 600（已修复）";
+				check.detail = `${okDetail.replace("（或尚不存在）", "")}（已修复）`;
 				check.suggestion = undefined;
 			}
 			return notes.join("; ");
@@ -156,7 +170,7 @@ export async function runDoctor(
 ): Promise<DoctorCheck[]> {
 	const ctx: DoctorContext = {
 		env: process.env,
-		platform: process.platform,
+		platform: platformId(),
 		nodeVersion: process.versions.node,
 		now: new Date(),
 		pidAlive: isPidAlive,
@@ -167,7 +181,7 @@ export async function runDoctor(
 		},
 		readText: (p) => fs.readFileSync(p, "utf8"),
 		systemdActive: () => {
-			const r = systemctlCapture(["is-active", SERVICE_NAME], process.platform);
+			const r = systemctlCapture(["is-active", SERVICE_NAME], platformId());
 			if (r.status !== 0) return null;
 			const s = r.stdout.trim();
 			return s === "active" || s === "inactive" || s === "failed" ? s : null;
@@ -294,24 +308,112 @@ export async function runDoctor(
 		checks.push({ id: "wecom", label: "企业微信通道", status: "ok", detail: `已启用（botId=${botId}）` });
 	}
 
-	// ---- 编码沙箱（BRD-004 R6）----
-	// 探测 bwrap 可用性 + 内核非特权 userns（老系统需 kernel.unprivileged_userns_clone=1）。
-	if (ctx.platform === "linux") {
-		const probe = probeBwrap();
-		let userns = "（内核默认）";
-		try {
-			const clone = ctx.readText("/proc/sys/kernel/unprivileged_userns_clone").trim();
-			if (clone === "0") userns = "已禁用（sysctl kernel.unprivileged_userns_clone=0）";
-		} catch { /* 新内核无该开关即默认可用 */ }
-		const disabled = userns.includes("已禁用");
+	// ---- 编码沙箱（BRD-004 R6；BRD-013 R5.1/R5.4 探测增强 + 能力摘要）----
+	// probeBwrap 实际试跑最小沙箱（Ubuntu 23.10+ AppArmor 限制 userns 时按因降级 + 修复建议）。
+	{
+		const probe = probeBwrap(ctx.platform);
+		const caps = sandboxCapabilities(config);
+		const linuxUserns = ctx.platform === "linux"
+			? (() => {
+				try {
+					return ctx.readText("/proc/sys/kernel/unprivileged_userns_clone").trim() === "0"
+						? "（内核禁用非特权 userns）" : "（内核默认）";
+				} catch { return "（内核默认）"; }
+			})()
+			: "";
+		const degraded = !probe.available;
 		checks.push({
 			id: "coding-sandbox", label: "编码沙箱",
-			status: probe.available && !disabled ? "ok" : "info",
-			detail: probe.available ? `bubblewrap 可用，${userns}` : probe.reason,
-			suggestion: probe.available && !disabled ? undefined : "Pi 上建议 apt install bubblewrap 启用编码沙箱（MINIPIBOT_SANDBOX=auto；降级时 /status 显示 gate-only）",
+			status: degraded ? "info" : "ok",
+			detail: probe.available
+				? `bubblewrap 可用${linuxUserns}；${caps.summary}`
+				: `降级 gate-only：${probe.reason}；${caps.summary}`,
+			suggestion: probe.fix ?? (degraded && ctx.platform === "linux" ? "Pi 上建议 apt install bubblewrap 启用编码沙箱（MINIPIBOT_SANDBOX=auto；降级时 /status 显示 gate-only）" : undefined),
 		});
-	} else {
-		checks.push({ id: "coding-sandbox", label: "编码沙箱", status: "info", detail: `平台 ${ctx.platform} 降级 gate-only（macOS sandbox-exec 已弃用，实测不可用；门禁链直跑为开发形态默认）` });
+	}
+
+	// ---- 平台分组（BRD-013 R8）：服务后端 / 控制通道 / 大小写 / win32 专属 ----
+	const runProbe = ctx.run ?? ((cmd, args) => {
+		const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 10_000, windowsHide: true });
+		return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+	});
+	const safeRun = (cmd: string, args: string[]): { status: number | null; stdout: string; stderr: string } => {
+		try { return runProbe(cmd, args); } catch (err) { return { status: null, stdout: "", stderr: (err as Error).message }; }
+	};
+	// 服务后端（linux systemd 已由「服务状态」检查覆盖；此处覆盖 launchd / schtasks）。
+	if (ctx.platform === "darwin") {
+		const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+		const res = safeRun("launchctl", ["print", `gui/${uid}/${LAUNCHD_LABEL}`]);
+		const installed = ctx.exists(path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`));
+		checks.push({
+			id: "service-backend", label: "服务托管（launchd）",
+			status: res.status === 0 ? "ok" : installed ? "warn" : "info",
+			detail: res.status === 0 ? `LaunchAgent ${LAUNCHD_LABEL} 已加载` : installed ? "plist 已安装但未加载" : "未安装 LaunchAgent（常驻需 macOS 14+，Mac mini 场景建议安装）",
+			suggestion: res.status === 0 ? undefined : "minipibot service install",
+		});
+	} else if (ctx.platform === "win32") {
+		const res = safeRun("schtasks", ["/Query", `/TN`, SCHTASKS_TASK, "/FO", "LIST"]);
+		checks.push({
+			id: "service-backend", label: "服务托管（任务计划程序）",
+			status: res.status === 0 ? "ok" : "info",
+			detail: res.status === 0 ? `计划任务 ${SCHTASKS_TASK} 已注册` : "未注册计划任务（登录/开机自启需注册）",
+			suggestion: res.status === 0 ? undefined : "minipibot service install",
+		});
+	}
+	// 控制通道（BRD-013 R2）：凭据文件存在即具备优雅关停通道（连接性由运行时呈现）。
+	{
+		const tokenExists = ctx.exists(path.join(config.stateDir, "ctrl-token"));
+		checks.push({
+			id: "control-channel", label: "控制通道",
+			status: "ok",
+			detail: tokenExists
+				? "凭据就绪（stop/restart 优先走控制通道优雅关停）"
+				: "无凭据（服务从未启动或旧版本——下次启动自动创建，stop 走 SIGTERM 兜底）",
+		});
+	}
+	// 文件系统大小写敏感性（包含判断/敏感路径匹配按平台规则比较）。
+	{
+		const sensitive = platformInfo().caseSensitiveFs;
+		checks.push({
+			id: "fs-case", label: "文件系统大小写",
+			status: "ok",
+			detail: sensitive
+				? "大小写敏感（路径比较按原样）"
+				: "大小写不敏感（工作区包含判断/敏感路径匹配已按平台规则规范化比较）",
+		});
+	}
+	// win32 专属：git-bash / WSL / 代码页 / 长路径。
+	if (ctx.platform === "win32") {
+		try {
+			checks.push({ id: "win-shell", label: "git-bash", status: "ok", detail: `bash: ${defaultShell({ platform: "win32" })}` });
+		} catch (err) {
+			checks.push({
+				id: "win-shell", label: "git-bash", status: "warn", detail: (err as Error).message,
+				suggestion: "安装 Git for Windows（编码命令与脚本执行依赖 bash）",
+			});
+		}
+		const wsl = safeRun("wsl.exe", ["--status"]);
+		checks.push({
+			id: "win-wsl", label: "WSL", status: wsl.status === 0 ? "ok" : "info",
+			detail: wsl.status === 0
+				? "WSL 可用（推荐路线：MINIPIBOT_CODING_BACKEND=wsl 在发行版内运行编码命令，可获 Linux 语义）"
+				: "WSL 未安装（编码执行面默认关闭；推荐在 WSL 内按 Tier 1 运行本服务）",
+			suggestion: wsl.status === 0 ? undefined : "wsl --install 后可用 MINIPIBOT_CODING_BACKEND=wsl 开启编码（或显式 MINIPIBOT_CODING_NATIVE_CONFIRM=1 确认原生风险）",
+		});
+		const chcp = safeRun("cmd.exe", ["/d", "/c", "chcp"]);
+		const page = /(\d+)/.exec(chcp.stdout)?.[1];
+		if (page && page !== "65001") {
+			checks.push({
+				id: "win-codepage", label: "控制台代码页", status: "ok",
+				detail: `活动代码页 ${page}——原生命令输出已按对应编码解码（中文不乱码）`,
+			});
+		}
+		const longpath = safeRun("reg.exe", ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem", "/v", "LongPathsEnabled"]);
+		const enabled = /0x1/.test(longpath.stdout);
+		checks.push({
+			id: "win-longpath", label: "长路径", status: "ok",
+			detail: enabled ? "LongPathsEnabled 已开启" : "长路径支持未开启（>260 字符路径写入时自动使用 \\\\?\\ 前缀兜底）",
+		});
 	}
 
 	// ---- 服务运行状态 ----
@@ -481,6 +583,8 @@ export async function runDoctor(
 		detail: `approvalMode=${config.approvalMode}${config.approvalMode === "off" ? "（白名单外命令直接拒绝；run_shell_script 不注入）" : "（run_shell_script 脚本审批执行可用）"}`,
 	});
 	checks.push(...selfRepairChecks(config));
+	// BRD-015 R6：Gateway 体检（非 loopback 无 token / 端口冲突 / 名单内坏 skill 与哈希漂移）。
+	checks.push(...gatewayDoctorChecks(config));
 
 	// ---- 其余 fix（state-dirs 之外的，检查后执行） ----
 	if (opts.fix) {
@@ -511,7 +615,7 @@ function selfRepairChecks(config: AppConfig): DoctorCheck[] {
 		return out;
 	}
 	// D5：tsc 就绪检查（self 源码模式门禁需要 npm run build）
-	const tscBin = path.join(config.repoDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+	const tscBin = path.join(config.repoDir, "node_modules", ".bin", tscBinName());
 	const tscReady = fs.existsSync(tscBin);
 	out.push({
 		id: "self-repair", label: "自修闭环", status: tscReady ? "ok" : "warn",
@@ -549,4 +653,17 @@ function selfRepairChecks(config: AppConfig): DoctorCheck[] {
 
 export function doctorExitCode(checks: DoctorCheck[]): number {
 	return checks.some((c) => c.status === "error") ? 1 : 0;
+}
+
+/**
+ * /status Platform 行（BRD-013 R8）：os/arch + 服务后端 + 沙箱能力摘要——与 platformInfo()
+ * 同源，进程实际运行平台一目了然（跨平台部署自查「我到底跑在哪儿、有什么隔离能力」）。
+ */
+export function platformLine(config: AppConfig): string {
+	const info = platformInfo();
+	const osLabel = info.os === "darwin" ? "macOS" : info.os === "win32" ? "Windows" : info.os === "linux" ? "Linux" : info.os;
+	const wsl = info.isWSL ? "（WSL）" : "";
+	const container = info.isContainer ? "（容器内）" : "";
+	const service = resolveServiceBackend().id;
+	return `${osLabel} ${process.arch}${wsl}${container} · 服务: ${service} · 沙箱: ${sandboxCapabilities(config).summary}`;
 }

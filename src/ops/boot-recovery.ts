@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
+import { atomicReplace } from "../infra/platform.ts";
 import { bootReadyPath, readTransaction, type RepairTransaction } from "./self-repair-store.ts";
 
 /**
@@ -27,7 +28,7 @@ export function writeBootReady(config: AppConfig, opts: { repairId: string; pid:
 	const tmp = `${file}.tmp`;
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 	fs.writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
-	fs.renameSync(tmp, file);
+	atomicReplace(tmp, file);
 	log.info("[self-repair] boot-ready 握手完成", { repairId: opts.repairId, pid: opts.pid });
 }
 

@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { sanitizeId } from "../config/config.ts";
+import { atomicReplace, safeOpenNoFollow } from "../infra/platform.ts";
 
 const DAY = 86_400_000;
 const RETENTION = 30 * DAY;
@@ -151,7 +152,8 @@ function withSource<T>(source: Source, read: (fd: number) => T): T | undefined {
 	if (!directory(path.dirname(dir)) || !directory(dir)) return undefined;
 	let fd: number;
 	try {
-		fd = fs.openSync(source.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		// BRD-013 R4：nofollow 打开收口平台单点（POSIX O_NOFOLLOW 不变；win32 lstat+realpath 拒链接）。
+		fd = safeOpenNoFollow(source.file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 	} catch (error) {
 		if (isMissing(error) || errorCode(error) === "ELOOP") return undefined;
 		throw error;
@@ -379,9 +381,9 @@ export class MemoryHistory {
 					}
 					const retired = this.moveIndex("replaced");
 					try {
-						fs.renameSync(temporary, this.indexDir);
+						atomicReplace(temporary, this.indexDir); // BRD-013 R4
 					} catch (error) {
-						if (retired) fs.renameSync(retired, this.indexDir);
+						if (retired) atomicReplace(retired, this.indexDir);
 						throw error;
 					}
 					if (retired) fs.rmSync(retired, { recursive: true, force: true });
@@ -414,7 +416,8 @@ export class MemoryHistory {
 
 	private hasIndex(probeVersion = false): boolean {
 		try {
-			const fd = fs.openSync(this.dbPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+			// BRD-013 R4：nofollow 打开收口平台单点。
+			const fd = safeOpenNoFollow(this.dbPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 			try {
 				if (!fs.fstatSync(fd).isFile()) throw new HistoryFault("索引存储路径无效");
 				const prefix = readBytes(fd, 0, 64);
@@ -451,7 +454,7 @@ export class MemoryHistory {
 		if (!directory(this.indexDir)) return undefined;
 		const target = reason === "quarantine" && !directory(`${this.indexDir}.quarantine`)
 			? `${this.indexDir}.quarantine` : `${this.indexDir}.${reason}-${randomUUID()}`;
-		fs.renameSync(this.indexDir, target);
+		atomicReplace(this.indexDir, target); // BRD-013 R4：隔离/退役位移（win32 句柄占用经有界重试）
 		return target;
 	}
 
@@ -496,7 +499,7 @@ export class MemoryHistory {
 		const temporary = path.join(this.markerDir, randomUUID());
 		try {
 			fs.writeFileSync(temporary, String(at), { mode: 0o600, flag: "wx", flush: true });
-			fs.renameSync(temporary, path.join(this.markerDir, scope ?? "global"));
+			atomicReplace(temporary, path.join(this.markerDir, scope ?? "global")); // BRD-013 R4
 			this.lastClear = at;
 		} finally {
 			fs.rmSync(temporary, { force: true });

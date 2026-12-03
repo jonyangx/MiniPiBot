@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { log } from "../infra/logger.ts";
+import { atomicReplace } from "../infra/platform.ts";
 import type { AppConfig } from "../config/config.ts";
 import { installRuntime, npmInvocation, withRuntimeLock } from "./pi-runtime.ts";
 
@@ -172,7 +173,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 			step = "npm ci";
 			if (deps.stateDir) {
 				backup = fs.mkdtempSync(path.join(deps.repoDir, ".minipibot-update-"));
-				if (fs.existsSync(modules)) fs.renameSync(modules, path.join(backup, "node_modules"));
+				if (fs.existsSync(modules)) atomicReplace(modules, path.join(backup, "node_modules")); // BRD-013 R4
 				appModulesMoved = true;
 			}
 			const npmArgs = ["ci", "--omit=dev", "--no-audit", "--no-fund"];
@@ -198,7 +199,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 				manifest: path.join(deps.repoDir, "deploy/pi-runtime.json"),
 				beforeActivate: async () => {
 					if (executable && binaryStage) {
-						fs.renameSync(path.join(binaryStage, "minipibot"), executable);
+						atomicReplace(path.join(binaryStage, "minipibot"), executable); // BRD-013 R4：原子替换（win32 运行中 exe 锁定经重试后走回滚，不静默）
 						binaryActivated = true;
 					}
 				},
@@ -212,12 +213,12 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 		const text = [detail.stderr, detail.stdout, detail.message].filter(Boolean).join("\n");
 		let recovery = "";
 		try {
-			if (binaryActivated && binaryBackup && deps.compiledExecutable) fs.renameSync(binaryBackup, deps.compiledExecutable);
+			if (binaryActivated && binaryBackup && deps.compiledExecutable) atomicReplace(binaryBackup, deps.compiledExecutable); // BRD-013 R4
 			if (deps.stateDir && restoreHead) await git(["reset", "--hard", restoreHead]);
 			if (appModulesMoved && backup) {
 				fs.rmSync(modules, { recursive: true, force: true });
 				const previousModules = path.join(backup, "node_modules");
-				if (fs.existsSync(previousModules)) fs.renameSync(previousModules, modules);
+				if (fs.existsSync(previousModules)) atomicReplace(previousModules, modules); // BRD-013 R4
 			}
 		} catch (rollbackError) {
 			recovery = `\n回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}\n备份：${[backup, binaryStage].filter(Boolean).join("、")}`;

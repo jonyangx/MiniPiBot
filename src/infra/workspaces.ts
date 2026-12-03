@@ -4,10 +4,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import { log } from "./logger.ts";
+import { containsPathFs } from "./platform.ts";
 
+/** BRD-013 R4：包含判断升格为大小写感知的单点（platform.containsPathFs）。
+ * 语义保持「包含即含相等」（原实现 relative === "" → true）——workspace===home 拒绝、
+ * 自修项目注册表 HOME/stateDir 互斥、挂载重叠过滤都依赖相等被算作包含。 */
 export function containsPath(root: string, file: string): boolean {
-	const relative = path.relative(root, file);
-	return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
+	return containsPathFs(root, file, { inclusive: true });
 }
 
 /** 全部已配置工作区 root（realpath 解析后；BRD-004 沙箱挂载嵌套校验用）。 */

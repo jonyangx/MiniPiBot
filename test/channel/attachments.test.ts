@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { canSymlink, skipUnless } from "../helpers.ts";
 import { AttachmentInbox, parseSaveRequest, saveToKnowledge, type AttachmentMessage, type WeComAttachment } from "../../src/channel/attachments.ts";
 
 const message: AttachmentMessage = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
@@ -203,7 +204,7 @@ test("保存意图：触发 save 回调（含目录名/附加要求）；保存�
 	assert.equal(parseSaveRequest("总结一下").dir, null, "非保存请求不误判目录");
 });
 
-test("知识库目录拒绝符号链接，避免把流式归档写到目录外", { skip: process.platform === "win32" }, async (t) => {
+test("知识库目录拒绝符号链接，避免把流式归档写到目录外", { ...skipUnless(canSymlink, "需要 symlink 能力（Windows 无开发者模式时 EPERM）") }, async (t) => {
 	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-archive-"));
 	t.after(() => rm(stateDir, { recursive: true, force: true }));
 	const outside = path.join(stateDir, "outside");

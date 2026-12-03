@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
+import { atomicReplace } from "../infra/platform.ts";
 import { isPidAlive } from "./service.ts";
 
 /**
@@ -92,14 +93,14 @@ function readRecoveryFile(config: AppConfig): RunStateFile {
 	}
 }
 
-/** tmp + rename 原子写；环形截断；600 权限（含已存在文件的收紧）。失败仅记 stderr。 */
+/** tmp + rename 原子写（BRD-013 R4：Windows 占用时有界重试）；环形截断；600 权限（含已存在文件的收紧）。失败仅记 stderr。 */
 function writeRecoveryFile(config: AppConfig, state: RunStateFile): void {
 	const p = recoveryFilePath(config);
 	const tmp = `${p}.tmp`;
 	try {
 		fs.mkdirSync(config.stateDir, { recursive: true });
 		fs.writeFileSync(tmp, JSON.stringify({ runs: state.runs.slice(-MAX_RECOVERY_RECORDS) }, null, "\t"), { mode: 0o600 });
-		fs.renameSync(tmp, p);
+		atomicReplace(tmp, p);
 		try {
 			fs.chmodSync(p, 0o600);
 		} catch {
@@ -196,4 +197,21 @@ export function markCleanShutdown(config: AppConfig, detail?: string): RecoveryR
 /** self-report 显式异常标记（如主循环 catch 后主动退出；OOM 等被动死亡不会有任何标记）。 */
 export function markUncleanShutdown(config: AppConfig, detail: string): RecoveryRecord | null {
 	return markEnd("unclean", config, detail);
+}
+
+/**
+ * 强杀收尾（BRD-013 R2，CLI 侧调用）：优雅关停超时后 SIGKILL/taskkill 之前，
+ * 给被杀服务代的运行记录补 unclean 终结（reason 注明强杀）——「超时强杀记 unclean
+ * 并写明原因」。与 markEnd 不同：不要求 last.pid === process.pid（强杀者是另一进程）；
+ * 可传 pid 确认目标代，目标不符（pid 已复用/文件已轮转）不落记录。
+ */
+export function recordForcedStop(config: AppConfig, reason: string, opts: { pid?: number } = {}): RecoveryRecord | null {
+	const state = readRecoveryFile(config);
+	const last = state.runs.at(-1);
+	if (!last) return null;
+	if (opts.pid !== undefined && last.pid !== opts.pid) return null;
+	if (last.end) return last; // 已有终态不覆盖
+	last.end = { at: Date.now(), kind: "unclean", detail: `forced-stop: ${reason}` };
+	writeRecoveryFile(config, state);
+	return last;
 }

@@ -16,6 +16,8 @@ import {
 	sandboxAlias,
 	sandboxBlacklist,
 	sandboxStatusLine,
+	gateOnlyApprovalNote,
+	sandboxCapabilities,
 	validateMountHost,
 } from "../../tools/coding-sandbox.ts";
 import { fakeConfig } from "../helpers.ts";
@@ -352,4 +354,78 @@ test("R6: 平台降级可观测——probeBwrap/statusLine/off 模式", (t) => {
 	}
 	resetCodingSandboxCache();
 	void ext;
+});
+
+/* ---------------- BRD-013 R5.1/R5.4：试跑探测 + 统一能力报告 ---------------- */
+
+test("R5.1: probeBwrap 试跑通过 → available（注入 run）", () => {
+	resetCodingSandboxCache();
+	const probe = probeBwrap("linux", {
+		exists: () => true,
+		run: () => ({ status: 0, stderr: "" }),
+		readText: () => "0",
+	});
+	assert.equal(probe.available, true);
+	assert.match(probe.reason, /试跑通过/);
+	resetCodingSandboxCache();
+});
+
+test("R5.1: bwrap 试跑失败 + AppArmor 限制 userns → 归因 + 修复建议", () => {
+	resetCodingSandboxCache();
+	const probe = probeBwrap("linux", {
+		exists: () => true,
+		run: () => ({ status: 1, stderr: "bwrap: setting up uid map: Permission denied" }),
+		readText: (p) => p.endsWith("apparmor_restrict_unprivileged_userns") ? "1" : "",
+	});
+	assert.equal(probe.available, false);
+	assert.match(probe.reason, /AppArmor/);
+	assert.match(probe.fix ?? "", /apparmor_restrict_unprivileged_userns/);
+	resetCodingSandboxCache();
+});
+
+test("R5.1: bwrap 试跑失败 + userns_clone=0 → 归因 + sysctl 建议", () => {
+	resetCodingSandboxCache();
+	const probe = probeBwrap("linux", {
+		exists: () => true,
+		run: () => ({ status: 1, stderr: "" }),
+		readText: (p) => p.endsWith("unprivileged_userns_clone") ? "0" : "",
+	});
+	assert.equal(probe.available, false);
+	assert.match(probe.reason, /unprivileged_userns_clone=0/);
+	assert.match(probe.fix ?? "", /unprivileged_userns_clone=1/);
+	resetCodingSandboxCache();
+});
+
+test("R5.4: sandboxCapabilities——激活 = 文件围栏+进程隔离，net 关 = 网络隔离", (t) => {
+	resetCodingSandboxCache();
+	const { state } = fixture(t);
+	const config = fakeConfig(state);
+	if (process.platform === "linux") {
+		// Linux CI runner 可能无 bwrap：按探测结果断言（能力报告与探测一致即正确）。
+		const caps = sandboxCapabilities(config);
+		assert.equal(caps.filesystemView, caps.processIsolation);
+		assert.equal(caps.killTree, true);
+		resetCodingSandboxCache();
+		config.sandboxMode = "off";
+		const off = sandboxCapabilities(config);
+		assert.equal(off.filesystemView, false);
+		assert.match(off.summary, /off/);
+	} else {
+		const caps = sandboxCapabilities(config);
+		assert.equal(caps.filesystemView, false);
+		assert.equal(caps.processIsolation, false);
+		assert.equal(caps.killTree, true);
+		assert.match(caps.summary, /gate-only/);
+	}
+	resetCodingSandboxCache();
+});
+
+test("R5.4: gateOnlyApprovalNote——gate-only 出提示、激活返回 undefined", (t) => {
+	resetCodingSandboxCache();
+	const { state } = fixture(t);
+	const config = fakeConfig(state);
+	config.sandboxMode = "off";
+	assert.match(gateOnlyApprovalNote(config) ?? "", /无沙箱兜底/);
+	resetCodingSandboxCache();
+	void state;
 });

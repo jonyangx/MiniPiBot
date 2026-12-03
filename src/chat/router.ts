@@ -117,10 +117,16 @@ export interface RouterOptions {
 	 */
 	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见，不静默）。 */
 	sandboxStatus?: () => string;
+	/** BRD-013 R8：平台行文案（os/arch/服务后端/沙箱能力摘要）；注入后 /status 显示 Platform 行。 */
+	platformLine?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	taskStatus?: () => string;
 	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
 	selfRepairStatus?: () => string;
+	/** BRD-015：Gateway 行文案（各协议监听地址与暴露数）；未注入/未启用则该行省略。 */
+	gatewayStatus?: () => string;
+	/** BRD-014：审批形态行（待批/任务信封/放行规则摘要——Smart Approve 可见性）。 */
+	approvals?: (key: string) => string | undefined;
 	/** BRD-011 R4：历史检索（派生索引，运营者开关）；未注入时 /memory search 报未启用。 */
 	memoryHistory?: {
 		search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>;
@@ -141,6 +147,8 @@ export interface RouterOptions {
 	queueMax?: number;
 	/** 命中注册表命令时的回调（供 hooks 挂钩命令事件）；未注入则不回调。 */
 	onCommand?: (text: string, isGroup: boolean, key: string) => void;
+	/** BRD-014 R4：/stop 成功中止在途轮时回调（宿主作废该会话的任务信封）。 */
+	onStop?: (chatKey: string) => void;
 	now?: () => number;
 }
 
@@ -520,8 +528,11 @@ export class ChatRouter {
 				platformStatus: this.opts.platformStatus,
 				appVersion: this.opts.appVersion,
 				sandboxStatus: this.opts.sandboxStatus,
+				platformLine: this.opts.platformLine,
 				tasks: this.opts.taskStatus,
 				selfRepairStatus: this.opts.selfRepairStatus,
+				gatewayStatus: this.opts.gatewayStatus,
+				approvals: (k) => this.opts.approvals?.(k),
 				memoryAdmin: () => resource.memoryAdmin?.(),
 				history: this.opts.memoryHistory,
 				candidates: this.opts.memoryCandidates,
@@ -589,6 +600,8 @@ export class ChatRouter {
 		slot.pending -= queued.length;
 		for (const message of queued) message.resolve(`${ICON.stop} 已停止，该消息未处理。`);
 		slot.lastUsed = this.now();
+		// BRD-014 R4：/stop 作废该会话的任务信封（计划级自动放行随任务中止失效）。
+		if (stopped) this.opts.onStop?.(chatKey);
 		return stopped;
 	}
 

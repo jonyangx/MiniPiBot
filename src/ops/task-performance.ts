@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { isPosix } from "../infra/platform.ts";
 import { TaskTrace, type TaskTraceEvent, type TraceCheckpoint } from "./task-trace.ts";
 
 export type TaskFailure = "timeout" | "source-unavailable" | "output-missing" | "execution-error";
@@ -213,7 +214,7 @@ async function save(file: string, ledger: Ledger): Promise<void> {
 			await handle.close();
 		}
 		await rename(temporary, file);
-		if (process.platform !== "win32") {
+		if (isPosix()) {
 			const parent = await open(directory, "r");
 			try { await parent.sync(); }
 			finally { await parent.close(); }

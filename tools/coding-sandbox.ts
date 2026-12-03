@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readRuntimeSection, updateRuntimeSection } from "../src/config/runtime-config.ts";
 import type { AppConfig } from "../src/config/config.ts";
@@ -8,6 +9,7 @@ import { log } from "../src/infra/logger.ts";
 import { containsPath, workspaceRoots } from "../src/infra/workspaces.ts";
 import { globMatch, matchesSensitive } from "./bash.ts";
 import { runProcess } from "./coding-exec.ts";
+import { platformId } from "../src/infra/platform.ts";
 
 /**
  * BRD-004 编码沙箱：bwrap 三层挂载模型（Hermes 式外部目录授权）。
@@ -380,21 +382,78 @@ export interface CodingSandbox {
 	net: boolean;
 }
 
-let probedBwrap: { available: boolean; reason: string } | undefined;
+let probedBwrap: { available: boolean; reason: string; fix?: string } | undefined;
 
-/** bwrap 可用性探测（进程内一次）：Linux + /usr/bin/bwrap 可执行。macOS 实测不可用（弃用 + EPERM）。 */
-export function probeBwrap(platform = process.platform): { available: boolean; reason: string } {
+/** 内核 sysctl 读取（探测注入缝；非 linux/读取失败 → null）。 */
+type ReadTextFn = (p: string) => string;
+
+/**
+ * bwrap 可用性探测（BRD-013 R5.1，进程内一次）：Linux + /usr/bin/bwrap 可执行之外，
+ * 还要**实际试跑一次最小沙箱**（`bwrap --ro-bind / / -- /bin/true`）——Ubuntu 23.10+ 默认
+ * `kernel.apparmor_restrict_unprivileged_userns=1` 会拦掉非特权 userns，bwrap 装了也跑不起来；
+ * 探测按内核 sysctl 归因（AppArmor 限制 / userns_clone=0 / 其他），doctor 呈现对应修复建议，
+ * `/status` Sandbox 行写明降级原因（不静默）。macOS 实测不可用（弃用 + EPERM）。
+ */
+export function probeBwrap(platform: string = platformId(), deps?: {
+	run?: (cmd: string, args: string[]) => { status: number | null; stderr?: string };
+	readText?: ReadTextFn;
+	/** /usr/bin/bwrap 可执行探测（默认真实 fs.accessSync；测试注入）。 */
+	exists?: () => boolean;
+}): { available: boolean; reason: string; fix?: string } {
 	if (probedBwrap) return probedBwrap;
 	if (platform !== "linux") {
 		probedBwrap = { available: false, reason: `平台 ${platform}（macOS sandbox-exec 已弃用，Darwin 24+ 实测不可用）` };
 		return probedBwrap;
 	}
-	try {
-		fs.accessSync("/usr/bin/bwrap", fs.constants.X_OK);
-		probedBwrap = { available: true, reason: "bubblewrap 可用" };
-	} catch {
+	const exists = deps?.exists
+		? deps.exists()
+		: (() => {
+			try {
+				fs.accessSync("/usr/bin/bwrap", fs.constants.X_OK);
+				return true;
+			} catch {
+				return false;
+			}
+		})();
+	if (!exists) {
 		probedBwrap = { available: false, reason: "未安装 bubblewrap（apt install bubblewrap）；需内核非特权 userns 支持" };
+		return probedBwrap;
 	}
+	// 最小沙箱试跑（挂载视图探测，不落任何写路径）：exit 0 = 真可用。
+	const run = deps?.run ?? ((cmd, args) => {
+		const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 5_000 });
+		return { status: res.status, stderr: res.stderr };
+	});
+	const smoke = run("/usr/bin/bwrap", ["--ro-bind", "/", "/", "--", "/bin/true"]);
+	if ((smoke.status ?? 1) === 0) {
+		probedBwrap = { available: true, reason: "bubblewrap 可用（最小沙箱试跑通过）" };
+		return probedBwrap;
+	}
+	// 试跑失败：按内核 sysctl 归因（读不到按未限制处理，归因给通用失败）。
+	const readText = deps?.readText ?? ((p: string) => { try { return fs.readFileSync(p, "utf8").trim(); } catch { return ""; } });
+	const apparmorRestrict = readText("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") === "1";
+	const usernsClone = readText("/proc/sys/kernel/unprivileged_userns_clone") === "0";
+	if (apparmorRestrict) {
+		probedBwrap = {
+			available: false,
+			reason: `bwrap 试跑失败：非特权 user namespace 被 AppArmor 限制（kernel.apparmor_restrict_unprivileged_userns=1，Ubuntu 23.10+ 默认）`,
+			fix: "创建 AppArmor profile 放行 bwrap，或 sysctl -w kernel.apparmor_restrict_unprivileged_userns=0（处理后重启本服务自动重探）",
+		};
+		return probedBwrap;
+	}
+	if (usernsClone) {
+		probedBwrap = {
+			available: false,
+			reason: "bwrap 试跑失败：内核禁用非特权 user namespace（kernel.unprivileged_userns_clone=0）",
+			fix: "sysctl -w kernel.unprivileged_userns_clone=1（处理后重启本服务自动重探）",
+		};
+		return probedBwrap;
+	}
+	const detail = (smoke.stderr ?? "").trim().slice(0, 200);
+	probedBwrap = {
+		available: false,
+		reason: `bwrap 试跑失败（最小沙箱未通过${detail ? `：${detail}` : ""}）`,
+	};
 	return probedBwrap;
 }
 
@@ -439,6 +498,55 @@ export function sandboxStatusLine(config: AppConfig): string {
 	const sandbox = resolveCodingSandbox(config);
 	if (!sandbox.active) return `gate-only（degraded：${sandbox.reason}）`;
 	return `bwrap（grants: ${sandbox.authority.grantCount()}，net: ${sandbox.net ? "on" : "off"}）`;
+}
+
+/* ---------------- BRD-013 R5.4：统一能力报告 ---------------- */
+
+/** 平台沙箱实际能力四项（/status、doctor、审批卡按实际能力描述，不夸大）。 */
+export interface SandboxCapabilities {
+	/** 文件系统围栏：命令只见挂载视图（bwrap 激活；gate-only 平台 false）。 */
+	filesystemView: boolean;
+	/** 网络与宿主隔离（--unshare-net；share-net 时 false——编码需要包安装）。 */
+	networkIsolated: boolean;
+	/** 进程隔离（bwrap pid 空间；local 直跑宿主 false）。 */
+	processIsolation: boolean;
+	/** 进程树终止（platform.killTree 单点：POSIX 进程组 SIGKILL / win32 taskkill /T /F）。 */
+	killTree: boolean;
+	/** 单行摘要（/status Platform 行、doctor 沙箱项共用）。 */
+	summary: string;
+}
+
+/** 按沙箱激活状态输出实际能力（激活 = bwrap 全有；gate-only = 仅进程树终止）。 */
+export function sandboxCapabilities(config: AppConfig): SandboxCapabilities {
+	const active = resolveCodingSandbox(config).active;
+	const killTree = true; // 平台单点 killTree 三平台可用（POSIX 进程组 / win32 taskkill）
+	if (!active) {
+		const reason = probeBwrap().reason;
+		return {
+			filesystemView: false,
+			networkIsolated: false,
+			processIsolation: false,
+			killTree,
+			summary: `gate-only（无文件系统围栏；降级原因：${reason}）`,
+		};
+	}
+	const net = config.sandboxNet;
+	return {
+		filesystemView: true,
+		networkIsolated: !net,
+		processIsolation: true,
+		killTree,
+		summary: `bwrap（文件系统围栏 ✓ · 进程隔离 ✓ · 网络${net ? "共享宿主" : "隔离"}）`,
+	};
+}
+
+/**
+ * gate-only 平台审批卡加注（BRD-013 R5.4）：沙箱未激活时返回提示行——用户批准前必须
+ * 知道「批准 = 命令直接跑在宿主，无围栏兜底」；激活时 undefined（卡片不加噪音）。
+ */
+export function gateOnlyApprovalNote(config: AppConfig): string | undefined {
+	if (resolveCodingSandbox(config).active) return undefined;
+	return "本机无沙箱兜底：命令将在宿主直接执行（gate-only），审批前请仔细核对命令与路径。";
 }
 
 /* ---------------- R6：local 执行路径的沙箱后端 ---------------- */

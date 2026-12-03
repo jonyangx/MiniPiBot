@@ -2,13 +2,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { log } from "../src/infra/logger.ts";
+import { codingEnv, cmdExeCommandLine, decodeConsoleOutput, killTree, platformId, resolveExecutable } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
 import { matchesReadOnly } from "./bash.ts";
-import { localCodingBackend, type CodingExecutionBackend } from "./coding-backend.ts";
+import { assessRisk, parseCommandSegments } from "./risk.ts";
+import { localCodingBackend, type CodingExecutionBackend, type ExecutionSnapshot } from "./coding-backend.ts";
+
+// BRD-013 R1：编码环境构造迁入平台抽象层（codingEnv 唯一实现在 src/infra/platform.ts）；
+// 此处保留 re-export 兼容既有消费方（coding-backend / brd006 测试）。
+export { codingEnv } from "../src/infra/platform.ts";
 
 const LIMIT = 128 * 1024;
-const MAC_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
-const LINUX_PATH = "/usr/bin:/bin:/usr/local/bin";
+
+/** BRD-014 R2 同步等待结局（ApprovalGate.requestAndWait 的返回；此处只消费 approved/denied 分支语义）。 */
+type WaitOutcomeLike = { status: "approved"; output: string } | { status: "denied" } | { status: "expired" } | { status: "aborted" } | { status: "fallback"; receipt: string | null };
 
 export interface CodingCommandOptions {
 	/** 工作区（命令 cwd）。 */
@@ -25,13 +32,28 @@ export interface CodingCommandOptions {
 	/** 审批钩子：返回审批卡文本（等待用户 /approve，本轮不执行）或 null（已放行直接执行）；why = 审查理由（Hermes 式 Why it was flagged）。 */
 	requestApproval?: (command: string, why?: string) => Promise<string | null>;
 	/**
+	 * BRD-014 R2：同步等待审批（in-turn wait——子会话原地挂起，批准后 gate 按快照执行并回传真实输出）。
+	 * 返回 fallback 时调用方回退 requestApproval 异步路径；approved 且 output 非空 = gate 已按快照执行。
+	 */
+	requestApprovalAndWait?: (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) => Promise<WaitOutcomeLike>;
+	/**
+	 * BRD-014 R4/R7：信封/规则自动放行（门禁链中 reviewer 之前；删除类/网络外发类由本层再排除一次）。
+	 * 返回 undefined = 未命中；命中 = 免审免卡直接执行（写审计日志）。
+	 */
+	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" } | undefined;
+	/**
+	 * BRD-014 R1：请求审批时携带的执行上下文快照（工作区/后端/超时预算）——批准后由 gate
+	 * 按 executeCoding 快照执行；本层在同步等待 approved 时也据此保持语义一致。
+	 */
+	snapshot?: ExecutionSnapshot;
+	/**
 	 * BRD-006 R1：只读免审清单开关（默认开）。只读命令（与 chat 侧同一份 matchesReadOnly）
 	 * 直接放行，不付 reviewer 调用、不出卡——但敏感/硬拒/重定向判定仍先行。
 	 */
 	readOnlyBypass?: boolean;
 	/**
 	 * R6 执行后端（门禁链判定通过后接管执行段）：local（默认，bash -c 直跑宿主）/
-	 * docker 持久容器。后端不改变任何批准语义；docker 不可用时明确报错、不静默回退 local。
+	 * docker 持久容器 / wsl。后端不改变任何批准语义；不可用时明确报错、不静默回退 local。
 	 */
 	backend?: CodingExecutionBackend;
 }
@@ -73,7 +95,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	const emit = (text: string): void => { opts.onData?.(Buffer.from(`${text}\n`)); };
 	// ask 判决理由（Hermes 式 Why it was flagged）随审批卡；无 reviewer 时为 undefined。
 	let askReason: string | undefined;
-	// 1. 敏感/硬拒（命令文本尽力扫描；同 runShellScript 的纵深口径）
+	// 1. 敏感/硬拒（命令文本尽力扫描；同 runShellScript 的纵深口径）——永远先于任何智能判定。
 	const verdict = classifyScript(command, { sensitivePatterns: opts.sensitivePatterns, hardDeny: opts.hardDeny });
 	if (verdict === "reject-harddeny") {
 		emit("FORBIDDEN: 命令命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。");
@@ -95,6 +117,21 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 		const backend = opts.backend ?? localCodingBackend();
 		return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
 	}
+	// 1.5 BRD-014 R4/R7：信封/规则自动放行（用户明示来源：计划信封 / 确认过的规则）。
+	//     删除类与网络外发类在此再排除一次（纵深——实现层有同样判定）；
+	//     敏感/硬拒已在步骤 1 拒绝，永不到达这里。
+	if (opts.autoAllow) {
+		const segments = parseCommandSegments(command);
+		const risk = assessRisk(segments);
+		if (risk.category !== "delete" && risk.category !== "network") {
+			const auto = opts.autoAllow(command, opts.cwd);
+			if (auto?.allowed) {
+				log.info(`[coding-exec] auto-allow (${auto.source})`, { command: command.slice(0, 120), cwd: opts.cwd });
+				const backend = opts.backend ?? localCodingBackend();
+				return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
+			}
+		}
+	}
 	// 2. auto-reviewer（可用时）：deny 拒；ask 无审批钩子时 fail-closed 拒并提示
 	if (opts.review) {
 		const review = await opts.review(command);
@@ -103,14 +140,43 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 			return { exitCode: 1 };
 		}
 		askReason = review.verdict === "ask" ? review.reason : undefined;
-		if (review.verdict === "ask" && !opts.requestApproval) {
+		if (review.verdict === "ask" && !opts.requestApproval && !opts.requestApprovalAndWait) {
 			emit("DENIED: 该命令有副作用需人工确认，但当前无审批通道（终端形态或审批模式关闭）。请改用只读命令，或让用户开启审批模式后重试。");
 			return { exitCode: 1 };
 		}
 	}
-	// 3. 审批卡（requestApproval 内部先查 session/always 放行——null 即已放行；文本=卡，本轮不执行）。
-	//    顺序在 reviewer 之后：reviewer allow 低风险命令直接执行不出卡（降噪），ask/未配置才走卡。
-	if (opts.requestApproval) {
+	// 3. 审批：BRD-014 R2 同步等待优先（子会话原地挂起；批准后 gate 按快照执行并回传真实输出，
+	//    模型在同一推理链继续；fallback = 挂起上限已满，回退异步卡文本）。null = 作用域已放行，
+	//    落到步骤 4 在本会话内执行（视图与请求时一致）。
+	if (opts.requestApprovalAndWait && !opts.signal?.aborted) {
+		const outcome = await opts.requestApprovalAndWait(command, askReason, opts.snapshot, opts.signal);
+		switch (outcome.status) {
+			case "approved": {
+				if (outcome.output) {
+					// gate 已按快照执行（executeCoding）：真实输出经 onData 进 SDK 上下文。
+					emit(outcome.output);
+					return { exitCode: 0 };
+				}
+				break; // 作用域放行（session/always）：继续本会话执行段
+			}
+			case "denied":
+				emit(`DENIED: 用户取消了该命令的审批（/deny），未执行。可改用更安全的等价方案，或向用户说明后换方案。`);
+				return { exitCode: 1 };
+			case "expired":
+				emit(`DENIED: 审批等待超时自动取消，未执行。请告知用户该步骤未获批准，改用只读方案或等用户确认后重试。`);
+				return { exitCode: 1 };
+			case "aborted":
+				emit(`STOPPED: 审批等待被中止（/stop），未执行。`);
+				return { exitCode: 1 };
+			case "fallback": {
+				if (outcome.receipt !== null) {
+					emit(outcome.receipt);
+					return { exitCode: 1 };
+				}
+				break; // null = 作用域已放行
+			}
+		}
+	} else if (opts.requestApproval) {
 		const card = await opts.requestApproval(command, askReason);
 		if (card !== null) {
 			emit(card);
@@ -118,7 +184,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 		}
 	}
 	// 4. 执行：门禁判定已完成，后端只接管执行段（local = bash -c 直跑宿主：超时 SIGKILL 进程组、
-	// 输出截断、流式 onData；docker = exec 进工作区持久容器，环境即状态）。
+	// 输出截断、流式 onData；docker = exec 进工作区持久容器；wsl = Windows 发行版内执行）。
 	const backend = opts.backend ?? localCodingBackend();
 	return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
 }
@@ -135,7 +201,7 @@ export async function runExternalEngine(opts: {
 	/** BRD-004 R5：沙箱参数（Linux + bwrap 可用时由调用方传入）——引擎及其内部 Bash 同样只见基础层+workspace+授权目录。 */
 	sandbox?: { mounts: import("./coding-sandbox.ts").SandboxMountRule[]; maskPatterns: string[]; net: boolean };
 }): Promise<{ code: number | null; stdout: string; stderr: string }> {
-	if (opts.sandbox && process.platform === "linux") {
+	if (opts.sandbox && platformId() === "linux") {
 		// 沙箱模式：引擎二进制 ro-bind 为 /engine，凭据种子 HOME bind 为 /engine-home，网络策略与 bash 同轨。
 		const { bwrapInvocation } = await import("./coding-sandbox.ts");
 		const invocation = bwrapInvocation({
@@ -151,32 +217,46 @@ export async function runExternalEngine(opts: {
 	}
 	const env = codingEnv(opts.root);
 	env.HOME = opts.home;
-	return await runProcess(opts.executable, opts.args, {
+	// BRD-013 R5.5：Windows 引擎（claude/agy）多为 .cmd 包装——经平台层解析为 cmd.exe 安全引号行。
+	const spec = engineSpawnSpec(opts.executable, opts.args);
+	return await runProcess(spec.program, spec.args, {
 		cwd: opts.root, timeoutMs: opts.timeoutMs, signal: opts.signal, stdin: opts.input, env,
+		windowsVerbatimArguments: spec.windowsVerbatimArguments,
 	});
 }
 
-/** 编码命令环境：POSIX 固定白名单 PATH（不含 "."）+ HOME 钉工作区；Windows 继承宿主 env（PATH 上解析 git-bash）。 */
-export function codingEnv(home: string): NodeJS.ProcessEnv {
-	// Windows（开发形态）继承宿主 env（PATH 上解析 git-bash）；POSIX 平台用固定白名单 PATH（不含 "."）。
-	if (process.platform === "win32") {
-		return { ...process.env, HOME: home, TMPDIR: home, LANG: "C.UTF-8", TERM: "dumb" };
-	}
-	const linux = process.platform === "linux";
-	return { PATH: linux ? LINUX_PATH : MAC_PATH, HOME: home, TMPDIR: home, LANG: "C.UTF-8", TERM: "dumb" };
+/**
+ * 引擎 spawn 规格（BRD-013 R5.5，纯函数便于测试）：POSIX 原样；win32 按 PATHEXT 解析——
+ * .cmd/.bat 包装经 `cmd.exe /d /s /c`（参数逐个引号转义，windowsVerbatimArguments 直传），
+ * .exe/无扩展名解析后原样 argv 直跑。解析失败（PATH 上找不到）抛错——fail-closed 不静默。
+ */
+export function engineSpawnSpec(executable: string, args: string[], opts?: { platform?: import("../src/infra/platform.ts").PlatformId }): {
+	program: string; args: string[]; windowsVerbatimArguments: boolean;
+} {
+	const resolution = resolveExecutable(executable, { platform: opts?.platform });
+	if (!resolution.viaCmdExe) return { program: resolution.cmd, args, windowsVerbatimArguments: false };
+	return { program: resolution.cmd, args: cmdExeCommandLine(executable, args).slice(1), windowsVerbatimArguments: true };
 }
+
+/** 编码命令环境（BRD-013 R1 迁入 src/infra/platform.ts——POSIX 白名单 PATH 逐字节不变；win32 最小白名单不再继承宿主密钥）。 */
 
 /** 进程管理内核（原沙箱层保留部分）：detached 进程组、超时 SIGKILL 必杀、输出捕获 + onData 流式、128KB 截断。 */
 export async function runProcess(program: string, args: string[], opts: {
 	cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal;
 	onData?: (data: Buffer) => void; stdin?: string;
+	/** BRD-013 R5.5：cmd.exe /s /c 已构造好的引号行不再二次转义（win32 .cmd/.bat 引擎）。 */
+	windowsVerbatimArguments?: boolean;
 }): Promise<{ code: number | null; stdout: string; stderr: string }> {
-	const child = spawn(program, args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn(program, args, {
+		cwd: opts.cwd, env: opts.env, detached: true, stdio: ["pipe", "pipe", "pipe"],
+		windowsVerbatimArguments: opts.windowsVerbatimArguments,
+	});
 	return await new Promise((resolve, reject) => {
 		let failure: Error | undefined;
 		function terminateGroup(): void {
 			if (!child.pid) return;
-			try { process.kill(-child.pid, "SIGKILL"); } catch { /* The process group may have already exited. */ }
+			// BRD-013 R1：平台抽象层统一进程树终止（POSIX 进程组 SIGKILL；win32 taskkill /T /F）。
+			killTree(child.pid);
 		}
 		const stop = (error: Error) => {
 			failure ??= error;
@@ -212,7 +292,8 @@ export async function runProcess(program: string, args: string[], opts: {
 			clearTimeout(timeout);
 			opts.signal?.removeEventListener("abort", abort);
 			if (failure) reject(failure);
-			else resolve({ code, stdout: stdout.toString(), stderr: stderr.toString() });
+			// BRD-013 R3.6：Windows 原生命令输出按活动代码页解码（chcp 936→gbk 等）；POSIX 恒 utf8。
+			else resolve({ code, stdout: decodeConsoleOutput(stdout), stderr: decodeConsoleOutput(stderr) });
 		});
 	});
 }

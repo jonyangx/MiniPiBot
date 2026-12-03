@@ -212,15 +212,29 @@ test("sweep 清除过期 pending 后 /approve 给解释性文案（R6：取消 1
 	assert.match(late ?? "", /当前没有待批准/);
 });
 
-test("覆盖语义：新请求替换旧 pending（/approve 批到的是最新命令）", async (t) => {
+test("R3 多请求队列：新请求追加编号不替换；多待批 /approve 要求带编号；重复请求合并", async (t) => {
 	const { box, calls } = gate(t);
 	const first = await box.request(meta, "cat /var/log/first.log");
 	assert.match(first ?? "", /first/);
 	const second = await box.request(meta, "cat /var/log/second.log");
 	assert.match(second ?? "", /second/, "新请求返回自己的卡（不再被「已有待批准」拒）");
-	const reply = await box.handleText(meta, "/approve");
-	assert.match(reply ?? "", /out:cat/);
-	assert.deepEqual(calls, ["cat /var/log/second.log"], "批准执行的是最新命令，旧的被顶掉未执行");
+	// D3：多待批时无编号 /approve 要求带编号，避免误批
+	const ambiguous = await box.handleText(meta, "/approve");
+	assert.match(ambiguous ?? "", /请带编号/);
+	assert.deepEqual(calls, [], "未编号不执行");
+	// 编号批准：批 #2 执行的是第二请求，#1 保留
+	assert.match((await box.handleText(meta, "/approve 2")) ?? "", /out:cat/);
+	assert.deepEqual(calls, ["cat /var/log/second.log"]);
+	// #1 仍在队列
+	assert.match((await box.handleText(meta, "/approve 1")) ?? "", /out:cat/);
+	assert.deepEqual(calls, ["cat /var/log/second.log", "cat /var/log/first.log"]);
+	// 同命令去重：重复请求合并（刷新时限，不出新卡）
+	const dup = await box.request(meta, "cat /var/log/dupe.log");
+	assert.match(dup ?? "", /想执行以下命令/);
+	const merged = await box.request(meta, "cat /var/log/dupe.log");
+	assert.match(merged ?? "", /已在待批队列/, "相同请求合并并提示，不出新卡");
+	const list = (await box.handleText(meta, "/deny all")) ?? "";
+	assert.match(list, /已取消全部/);
 });
 
 test("clear()：丢弃全部 pending（/clear 联动），approvals always 保留", async (t) => {
@@ -257,12 +271,12 @@ test("R1 结局回注：approve/deny/超时/被替换四类结局都发 onOutcom
 	now += 300_001;
 	await box.sweep();
 	assert.ok(outcomes.some((e) => e.kind === "expired" && e.command === "df -h"), "expired 结局应回调");
-	// superseded（覆盖路径）
-	await box.request(meta, "cat a.log");
-	await box.request(meta, "cat b.log");
+	// superseded（替换语义仅保留给脚本修订——R3.4）
+	await box.request(meta, "echo one\necho two", { kind: "script" });
+	await box.request(meta, "echo three\necho four", { kind: "script" });
 	const superseded = outcomes.filter((e) => e.kind === "superseded");
 	assert.equal(superseded.length, 1);
-	assert.equal(superseded[0].command, "cat a.log");
+	assert.equal(superseded[0].command, "echo one\necho two");
 	// 脚本结局 pendingKind=script
 	const scriptDir = mkdtempSync(path.join(tmpdir(), "mpb-script-out-"));
 	t.after(() => rmSync(scriptDir, { recursive: true, force: true }));
@@ -291,11 +305,12 @@ test("R2 宿主直推：卡片经 push 送达、工具结果改回执；覆盖�
 	assert.equal(pushes[0].chatKey, meta.chatKey);
 	assert.match(pushes[0].text, /想执行以下命令，需要你的确认/, "卡片直推通道");
 	assert.match(pushes[0].text, /\/approve session/);
-	// 覆盖：先推「替换」说明，再推新卡（同一条推送内）
+	// R3 多请求队列：第二个请求入队（合并窗口内推送汇总卡），不再有「替换」说明
 	await box.request(meta, "cat /var/log/second.log");
 	assert.equal(pushes.length, 2);
-	assert.match(pushes[1].text, /已替换你之前的待批请求/, "覆盖说明随新卡推送");
-	assert.match(pushes[1].text, /second\.log/, "最后一张卡 == pending 内容");
+	assert.match(pushes[1].text, /second\.log/, "最后一张卡包含新请求");
+	assert.match(pushes[1].text, /app\.log/, "汇总卡同时列出既有待批（合并窗口）");
+	assert.match(pushes[1].text, /approve all|approve <编号>|逐条处理/, "汇总卡带批量决策指引");
 	// push 失败不影响审批流（pending 仍建立，卡丢失降级为模型转述）
 	const failing = gate(t, { push: async () => { throw new Error("channel down"); } });
 	const ack2 = await failing.box.request(meta, "echo ok");
@@ -334,6 +349,8 @@ test("R4 规范化作用域匹配：同图变体免批，语义性变化必出�
 	// 语义性变化：换文件、危险 flag —— 必出卡
 	assert.ok((await box.request(meta, "ls -la /etc"))!.includes("/approve"), "换目标目录必出卡");
 	assert.ok((await box.request(meta, "ls -la /tmp /etc"))!.includes("/approve"), "加位置参数必出卡");
+	// 清掉前面两项（多待批时 /approve 需带编号——R3/D3），再验证 grep 作用域
+	assert.match((await box.handleText(meta, "/deny all")) ?? "", /已取消全部/);
 	// 危险 flag 变体（对抗）：追加非信息类 flag 不放行
 	assert.ok((await box.request(meta, "grep -r foo /etc/nginx"))!.includes("/approve"));
 	assert.match((await box.handleText(meta, "/approve session")) ?? "", /out:grep/);
@@ -374,9 +391,10 @@ test("R6 落空文案永有解释：executed/denied/superseded/无历史 各有�
 	assert.match((await box.handleText(meta, "/deny")) ?? "", /已取消/);
 	assert.match((await box.handleText(meta, "/deny")) ?? "", /已被你取消/);
 	// superseded：旧请求被替换后，若再落空（新请求已处理），解释替换
-	await box.request(meta, "cat c.log");
-	await box.request(meta, "cat d.log");
-	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:cat d\.log/);
+	// （R3 起命令 pending 追加入队不再替换；替换语义仅保留给脚本修订/计划——R3.4）
+	await box.request(meta, "echo c\necho d", { kind: "script" });
+	await box.request(meta, "echo e\necho f", { kind: "script" });
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /echo e/);
 	assert.match((await box.handleText(meta, "/approve")) ?? "", /已被你批准并执行完成/);
 	// 相对时间出现在文案中（history 记录的是结局时刻：先推进到超时，再推进 5 分钟）
 	now += 120_000;
@@ -539,4 +557,32 @@ test("BRD-009 R4：审批回执文案随唤醒开关如实描述；结局 note �
 	// (b) expired：唤醒当轮直接告知用户超时取消
 	const expired = approvalOutcomeNote({ chatKey: meta.chatKey, kind: "expired", pendingKind: "command", command: "cat file.txt" });
 	assert.match(expired, /本轮直接告知用户/);
+});
+
+/* ---------------- BRD-013 R5.4：gate-only 审批卡加注 ---------------- */
+
+test("BRD-013 R5.4：sandboxNote 注入 → 命令卡与脚本卡加注「本机无沙箱兜底」；未注入不加注", async (t) => {
+	const notes: (string | undefined)[] = [];
+	const box = new ApprovalGate({
+		stateDir: mkdtempSync(path.join(tmpdir(), "mpb-approve-note-")),
+		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
+		execute: async (command) => `out:${command}`,
+		sandboxNote: () => notes.length ? undefined : "本机无沙箱兜底：命令将在宿主直接执行（gate-only），审批前请仔细核对命令与路径。",
+	});
+	t.after(() => { void box; });
+	const card = (await box.request(meta, "curl example.com", {})) ?? "";
+	assert.match(card, /无沙箱兜底/);
+	// 脚本卡同样加注
+	const scriptCard = (await box.request(meta, "echo done", { kind: "script" })) ?? "";
+	assert.match(scriptCard, /无沙箱兜底/);
+	// 挂载卡不加注（本就描述沙箱授权语义）
+	const mountCard = (await box.request(meta, "/tmp/outside", { kind: "mount", mode: "ro" })) ?? "";
+	assert.doesNotMatch(mountCard, /无沙箱兜底/);
+});
+
+test("BRD-013 R5.4：未注入 sandboxNote → 卡片保持原形态（Linux 激活沙箱部署零变化）", async (t) => {
+	const { box } = gate(t);
+	const card = (await box.request(meta, "curl example.com", {})) ?? "";
+	assert.doesNotMatch(card, /无沙箱兜底/);
+	assert.match(card, /标记原因/);
 });

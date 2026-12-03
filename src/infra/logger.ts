@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { platformId } from "./platform.ts";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -250,11 +251,23 @@ export class RotatingLogger {
 					/* 缺失的中间文件属正常（首次轮转），跳过 */
 				}
 			}
-			try {
-				fs.renameSync(basePath, path.join(dir, `${fileName}.1`));
-				cleared = true;
-			} catch {
-				/* rename 失败（目录只读/文件被占用）：走截断兜底 */
+			if (platformId() === "win32") {
+				// BRD-013 R4：win32 上 tailer/杀毒/索引器可持有日志句柄，rename 会 EPERM——
+				// 改走复制截断（copy → truncate 当前路径，自身 fd 继续 append，句柄不受影响）。
+				try {
+					fs.copyFileSync(basePath, path.join(dir, `${fileName}.1`));
+					fs.truncateSync(basePath, 0);
+					cleared = true;
+				} catch {
+					/* 复制/截断失败：走截断兜底 */
+				}
+			} else {
+				try {
+					fs.renameSync(basePath, path.join(dir, `${fileName}.1`));
+					cleared = true;
+				} catch {
+					/* rename 失败（目录只读/文件被占用）：走截断兜底 */
+				}
 			}
 		}
 		if (!cleared) {

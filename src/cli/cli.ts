@@ -3,13 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
+import { platformId } from "../infra/platform.ts";
 import { buildChatToolset, configuredModelList, createChatResource } from "../chat/assembly.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
-import { doctorExitCode, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
+import { doctorExitCode, platformLine, runDoctor, type DoctorCheck } from "../ops/doctor.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { readAppVersion, systemCommandReply, sourceUpdateDeps, type OpsDeps } from "../ops/ops.ts";
 import { runBootRollbackCli } from "../ops/self-repair-install.ts";
@@ -27,18 +28,22 @@ import { ensureSoul } from "../chat/soul.ts";
 import { serveFatal, serveMain } from "../ops/serve.ts";
 import { ICON } from "../chat/ui.ts";
 import {
+	daemonRestartDetached,
 	daemonStart,
 	daemonStatus,
 	daemonStop,
 	restartService,
-	triggerRestartScript,
 	resolveBackend,
 	runSystemctl,
+	spawnRestart,
 } from "../ops/service.ts";
+import { runServiceCommand, serviceBackendForTopLevel } from "../ops/service-install.ts";
+import type { ServiceBackendId } from "../ops/service-install.ts";
 import { runPiCommand } from "../ops/pi-runtime.ts";
 import { runSetupCommand } from "../config/setup-cli.ts";
+import { gatewaySummary } from "../gateway/describe.ts";
 
-const COMMANDS = ["start", "run", "stop", "restart", "status", "chat", "setup", "doctor", "pi", "help"] as const;
+const COMMANDS = ["start", "run", "stop", "restart", "status", "service", "chat", "setup", "doctor", "pi", "gateway", "help"] as const;
 type Command = (typeof COMMANDS)[number];
 
 // 打包入口由启动器交给 Node，start 保持前台运行。
@@ -51,11 +56,14 @@ const USAGE = `MiniPiBot CLI
 
   start            启动服务（有 systemd unit → systemctl；否则内置守护进程 + pid 文件；编译二进制回退前台运行）
   run              前台运行服务（二进制部署 / systemd ExecStart 用；SIGTERM/SIGINT 优雅退出）
-  stop             停止服务（SIGTERM 优雅退出，等在途会话/任务收尾）
+  stop             停止服务（控制通道优雅关停优先，SIGTERM 兜底，等在途会话/任务收尾）
   restart          重启服务（改 models.json / jobs.json / env / 代码后必须执行）
   status           查看运行状态
+  service          服务托管：service install | uninstall | start | stop | restart | status
+                    （按平台解析：linux systemd / macOS launchd / Windows 任务计划程序 / 其余内置守护进程）
   chat             本机终端与 bot 对话（持久会话，流式输出，/exit 退出）
   pi               私有 Pi 管理：install [npm:<包>[@<版本>] | <本地.tgz> | <本地目录>]... / remove <包名> / update [--extensions] / uninstall / list
+  gateway          对外服务网关：gateway status（监听/名单/接入示例）· gateway mcp-stdio（本机 stdio↔loopback MCP 转发薄壳，供 Claude Desktop/Cursor 拉起）
   setup            模型/通道/任务配置：setup 列出 / --set <provider> <modelId> / --add-provider <name> / --add-model <provider> <modelId> / --import-models <文件> / --remove <provider>
                     注：/models、/model 只显示生效列表（models.enabled.json）∪ 默认模型
                     setup channel wecom [--bot-id ID] [--secret SECRET] [--notify-chatid ID] [--enable | --disable]
@@ -73,7 +81,7 @@ export function parseCommand(argv: string[]): Command | null {
 }
 
 function backend(): "systemd" | "daemon" {
-	return resolveBackend((p) => fs.existsSync(p), process.platform);
+	return resolveBackend((p) => fs.existsSync(p), platformId());
 }
 
 /** 终端对话 REPL（router 可注入，便于测试）。 */
@@ -307,6 +315,8 @@ ${text}
 		commands: [...defaultCommands(), skillCommand(skillReflection, config), correctionCommand(corrections), commitmentCommand(commitments), evolutionCommand(config)],
 		// /status 的 Connected Platforms 行：终端形态即本机 REPL。
 		platformStatus: () => "终端（本机 REPL）",
+		// BRD-013 R8：/status Platform 行（os/arch/服务后端/沙箱能力摘要）。
+		platformLine: () => platformLine(config),
 		appVersion: () => appVersion,
 		memoryHistory: memoryHistory ? {
 			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
@@ -338,11 +348,11 @@ ${text}
 	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, COMPILED_EXECUTABLE),
-		// /restart 修复（2026-12）：优先 scripts/restart.sh（不依赖 systemd）；脚本不可用回退
-		// restartService（systemctl / 内置守护进程 stop+start）。
+		// /restart 依赖——BRD-013 R2：Node 重启器优先（零 shell 依赖，Windows 缺口闭合）；
+		// spawn 失败回退 restartService（systemctl / 守护进程 stop+start）。
 		restart: () => setTimeout(() => {
-			if (triggerRestartScript(config)) {
-				log.info("[ops] service restart via scripts/restart.sh");
+			if (spawnRestart(config)) {
+				log.info("[ops] service restart via Node restarter");
 				return;
 			}
 			void restartService(config, backend())
@@ -384,6 +394,27 @@ function serveForever(): Promise<number> {
 	return new Promise<number>(() => {});
 }
 
+/**
+ * BRD-015：`minipibot gateway <子命令>`。
+ *   status     —— 配置视图：各协议监听/名单/认证形态 + 客户端接入示例（gatewaySummary）。
+ *   mcp-stdio  —— 本机 stdio↔loopback MCP 转发薄壳（纯协议转发，不装配 Pi 运行时）；
+ *                 bin/minipibot.js 已在进程入口直接分派到 mcp-stdio.ts（不经过本函数），
+ *                 这里兜底直跑路径（如 node src/cli/cli.ts gateway mcp-stdio）。
+ */
+async function runGatewayCommand(config: AppConfig, argv: string[]): Promise<number> {
+	const [sub] = argv;
+	if (sub === "mcp-stdio") {
+		const { runMcpStdioBridge } = await import("../gateway/mcp-stdio.ts");
+		return runMcpStdioBridge(argv.slice(1));
+	}
+	if (sub && sub !== "status") {
+		console.error(`未知 gateway 子命令: ${sub}（支持 status、mcp-stdio）`);
+		return 1;
+	}
+	process.stdout.write(`${gatewaySummary(config)}\n`);
+	return 0;
+}
+
 export async function main(argv: string[]): Promise<number> {
 	// BRD-012 R6：self-repair 回滚命令必须在 safeLoadConfig 之前拦截——坏配置
 	// （恰可能由一次失败的自修引入）不能堵死回滚通道。实现零 SDK 依赖。
@@ -404,6 +435,8 @@ export async function main(argv: string[]): Promise<number> {
 			return runSetupCommand(config, argv.slice(1));
 		case "pi":
 			return runPiCommand(config.stateDir, argv.slice(1));
+		case "gateway":
+			return runGatewayCommand(config, argv.slice(1));
 		case "start":
 			// 打包入口的工作文件是临时文件，无法作为守护进程的源码入口。
 			if (COMPILED) return serveForever();
@@ -413,9 +446,14 @@ export async function main(argv: string[]): Promise<number> {
 		case "stop":
 			return backend() === "systemd" ? runSystemctl("stop") : daemonStop(config);
 		case "restart":
+			// BRD-013 R2：--detached = 重启器子进程模式（服务 /restart 与 spawnRestart 调用），
+			// stop 旧实例（控制通道/SIGTERM，≤130s）→ boot-guard → daemonStart。
+			if (argv.includes("--detached")) return daemonRestartDetached(config);
 			return restartService(config, backend());
 		case "status":
 			return backend() === "systemd" ? runSystemctl("status") : daemonStatus(config);
+		case "service":
+			return runServiceCommand(config, (argv[1] ?? "").trim().toLowerCase());
 		case "doctor":
 			return runDoctorCommand(config, argv.slice(1).includes("--fix"));
 		default:

@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { matchesHardDeny, matchesSensitive } from "./bash.ts";
 import { log } from "../src/infra/logger.ts";
+import { defaultShell, decodeConsoleOutput, normalizeScriptNewlines } from "../src/infra/platform.ts";
 
 const execFileP = promisify(execFile);
 
@@ -30,12 +31,13 @@ export const MAX_SCRIPT_CHARS = 16 * 1024;
 
 export type ScriptVerdict = "run" | "reject" | "reject-sensitive" | "reject-harddeny";
 
-/** 脚本文本尽力分类：空/超长 → reject；硬拒/敏感命中即拒（不可经审批放行）。 */
+/** 脚本文本尽力分类：空/超长 → reject；硬拒/敏感命中即拒（不可经审批放行）。
+ * BRD-013 R3：CRLF 先归一为 LF 再扫描——Windows 提交的脚本不再因 `\r` 误拒/误匹配。 */
 export function classifyScript(
 	script: string,
 	opts: { sensitivePatterns?: string[]; hardDeny?: string[] },
 ): ScriptVerdict {
-	const text = script.trim();
+	const text = normalizeScriptNewlines(script).trim();
 	if (!text || text.length > MAX_SCRIPT_CHARS) return "reject";
 	if (matchesHardDeny(text, opts.hardDeny ?? [])) return "reject-harddeny";
 	if (matchesSensitive(text, opts.sensitivePatterns ?? [])) return "reject-sensitive";
@@ -108,16 +110,19 @@ export async function executeShellScript(opts: ShellScriptOptions, script: strin
 	try {
 		fs.mkdirSync(dir, { recursive: true });
 		try { fs.chmodSync(dir, 0o700); } catch { /* chmod 失败不致命 */ }
-		fs.writeFileSync(file, `${script.trim()}\n`, { mode: 0o600, flag: "wx" });
+		fs.writeFileSync(file, `${normalizeScriptNewlines(script).trim()}\n`, { mode: 0o600, flag: "wx" });
 		log.info("[script] executing approved script", { bytes: script.length, timeoutMs });
-		const { stdout, stderr } = await execFileP("bash", [file], {
+		const { stdout, stderr } = await execFileP(defaultShell(), [file], { // BRD-013 R1：平台抽象层解析 bash（POSIX /bin/bash 不变；win32 git-bash）
 			cwd: opts.cwd,
 			timeout: timeoutMs,
 			killSignal: "SIGKILL",
 			maxBuffer: 4 * 1024 * 1024,
-			encoding: "utf8",
+			encoding: "buffer",
 		});
-		const output = [stdout, stderr].filter(Boolean).join("\n") || "(no output)";
+		// BRD-013 R3.6：Windows 原生命令输出按活动代码页解码（POSIX 恒 utf8）。
+		const stdoutText = decodeConsoleOutput(stdout as Buffer);
+		const stderrText = decodeConsoleOutput(stderr as Buffer);
+		const output = [stdoutText, stderrText].filter(Boolean).join("\n") || "(no output)";
 		return { status: "ok", text: `脚本已执行完成：\n${truncate(output, maxOutputChars)}` };
 	} catch (err) {
 		const e = err as { stdout?: string; stderr?: string; killed?: boolean; code?: string | number; message?: string };

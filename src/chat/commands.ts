@@ -69,10 +69,16 @@ export interface CommandContext {
 	appVersion?: () => string;
 	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见）。 */
 	sandboxStatus?: () => string;
+	/** BRD-013 R8：平台行文案（os/arch/服务后端/沙箱能力摘要）；注入后 /status 显示 Platform 行。 */
+	platformLine?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	tasks?: () => string;
 	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
 	selfRepairStatus?: () => string;
+	/** BRD-015：Gateway 行（各协议监听地址与暴露数）；未注入则该行省略。 */
+	gatewayStatus?: () => string;
+	/** BRD-014：审批形态行（待批数量/任务信封/放行规则摘要）；未注入或全空时不显示。 */
+	approvals?: (key: string) => string | undefined;
 	/** BRD-011：本会话私有记忆的管理入口（单聊/终端才有；群聊与 trust=none 不注入）。 */
 	memoryAdmin?: () => MemoryAdmin | undefined;
 	/** BRD-011 R4：历史检索访问（router 注入；未启用时 undefined）。 */
@@ -175,6 +181,9 @@ const statusCommand: BotCommand = {
 		if (ctx.platformStatus) {
 			lines.push("Connected Platforms:", `  ${ctx.platformStatus()}`);
 		}
+		if (ctx.platformLine) {
+			lines.push(`Platform:    ${ctx.platformLine()}`);
+		}
 		if (ctx.sandboxStatus) {
 			lines.push(`Sandbox:     ${ctx.sandboxStatus()}`);
 		}
@@ -183,6 +192,15 @@ const statusCommand: BotCommand = {
 		}
 		if (ctx.selfRepairStatus) {
 			lines.push(`Self-Repair: ${ctx.selfRepairStatus()}`);
+		}
+		// BRD-015：Gateway 对外服务网关（各协议监听地址与暴露数；未启用显示未启用）。
+		if (ctx.gatewayStatus) {
+			lines.push(`Gateway:     ${ctx.gatewayStatus()}`);
+		}
+		// BRD-014 R4/R7/R9：审批形态（待批/信封/规则——Smart Approve 可见性）。
+		if (ctx.approvals) {
+			const line = ctx.approvals(ctx.key);
+			if (line) lines.push(`Approvals:   ${line}`);
 		}
 		return lines.join("\n");
 	},

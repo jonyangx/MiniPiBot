@@ -4,7 +4,8 @@
  * 工具确实注入会话、系统提示确实带记忆快照、白名单在真会话工具上生效。
  */
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
@@ -23,11 +24,15 @@ import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand, type CommandContext } from "../src/chat/commands.ts";
 import type { TaskWorkOrders } from "../src/chat/task-workorder.ts";
 import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
+import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../src/gateway/catalog.ts";
+import { createGateway } from "../src/gateway/index.ts";
+import { GatewayConcurrency } from "../src/gateway/concurrency.ts";
+import { createA2ATool } from "../tools/agent-calls.ts";
 import { CorrectionLearning, correctionsPrompt } from "../src/chat/correction-learning.ts";
 import { listEvolution } from "../src/chat/evolution.ts";
 import { ensureSoul } from "../src/chat/soul.ts";
 import { sanitizeId } from "../src/config/config.ts";
-import { fakeConfig } from "./helpers.ts";
+import { canSymlink, fakeConfig, hasUnixShell, skipUnless } from "./helpers.ts";
 import { readConfigJson, writeConfigJson } from "../src/config/runtime-config.ts";
 
 /**
@@ -150,7 +155,7 @@ test("e2e: installed fetch skill is available with the real SDK only in trusted 
 	assert.equal(readFileSync(file, "utf8"), "locally edited skill");
 });
 
-test("e2e: trusted chats get Pi coding tools and external engines require a host command", async (t) => {
+test("e2e: trusted chats get Pi coding tools and external engines require a host command", { ...skipUnless(hasUnixShell && canSymlink, "fake 引擎是 /bin/sh 脚本且用例需要 symlink 能力（POSIX）") }, async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const project = path.join(dir, "project");
@@ -630,7 +635,15 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		stateDir: state,
 		isAllowed: (m) => trustFor(m, config) === "admin",
 		execute: async (command) => `ran:${command}`,
+		// BRD-014 R1：编码命令按请求时快照执行（本测试以真实工作区 cwd 验证路由）。
+		executeCoding: async (command, snapshot) => {
+			assert.equal(snapshot.workspaceRoot, realpathSync(project), "R1：快照工作区 == 请求时工作区（realpath 归一）");
+			const stdout = execFileSync("bash", ["-c", command], { cwd: snapshot.workspaceRoot, encoding: "utf8" });
+			return `out:${stdout.trim() || "executed-in-workspace"}`;
+		},
 	});
+	// BRD-014 R2：等待模式下 touch 的工具调用原地挂起，promise 由测试在批准后收尾。
+	let gatedPromise: Promise<unknown> | undefined;
 	// 子会话工厂注入（不触 LLM）：脚本在真装配编码 bash（门禁链）上驱动三类判决。
 	const script = async (tool: (name: string) => StubTool) => {
 		// 1) 敏感命令：文本扫描拒绝（输出含 DENIED，不执行）
@@ -639,17 +652,20 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		// 2) 硬拒命令：文本扫描拒绝
 		const hard = await tool("bash").execute("test", { command: "mkfs.ext4 /dev/sda" });
 		assert.match(JSON.stringify(hard), /FORBIDDEN/);
-		// 3) 普通命令（无 reviewer）：审批卡文本（本轮不执行）
 		// 3) BRD-006 R1：只读命令直接执行、不出卡、不付 reviewer（echo 在只读清单内）。
 		const readonly = await tool("bash").execute("test", { command: "echo coding-e2e-readonly" });
 		assert.match(JSON.stringify(readonly), /coding-e2e-readonly/, "只读命令放行并执行");
 		assert.doesNotMatch(JSON.stringify(readonly), /需要你的确认/, "只读命令不出审批卡");
-		// 4) 有副作用命令（无 reviewer）：审批卡文本（本轮不执行）
-		const card = await tool("bash").execute("test", { command: "touch coding-e2e-gated" });
-		assert.match(JSON.stringify(card), /想执行以下命令，需要你的确认/);
-		assert.match(JSON.stringify(card), /标记原因：/);
-		assert.match(JSON.stringify(card), /标记原因：/);
-		assert.doesNotMatch(JSON.stringify(card), /"exitCode":0/, "卡轮不执行命令");
+		// 4) 有副作用命令（无 reviewer）：R2 等待模式——工具调用原地挂起等 /approve，
+		//    不再以卡片文本作为工具结果返回；promise 由测试在批准后收尾。
+		gatedPromise = tool("bash").execute("test", { command: "touch coding-e2e-gated" });
+		// 等审批 pending 建立（requestAndWait 注册等待器），再结束本轮委派。
+		for (let i = 0; i < 200; i++) {
+			if (gate.describePending(key)) break;
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		assert.ok(gate.describePending(key), "等待模式下 pending 应已建立");
+		assert.ok(!existsSync(path.join(project, "coding-e2e-gated")), "等待期间不执行命令");
 		// 4) 技能正文只读放行：read 可按绝对路径读 <stateDir>/skills（loadSkills 子会话要能加载 SKILL.md）；write 仍拒。
 		const skillBody = await tool("read").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md") });
 		assert.match(JSON.stringify(skillBody), /gate-skill-body/, "read 只读放行技能正文");
@@ -683,9 +699,14 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		};
 		const delegated = await invoke("pi_code_agent", { task: "gated coding task" });
 		assert.match(JSON.stringify(delegated), /工作区/, "委派结果宿主标注工作区路径");
-		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
+		// 4) BRD-014 R1+R2：用户 /approve → gate 按请求时快照执行（工作区），等待器携输出解析，
+		//    原地挂起的工具调用以 exitCode 0 收尾——子会话同一推理链继续。
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
-		assert.match(reply ?? "", /ran:touch coding-e2e-gated/);
+		assert.match(reply ?? "", /out:executed-in-workspace/, "批准回执含快照执行输出");
+		const gated = JSON.stringify(await gatedPromise!);
+		assert.match(gated, /exit_code":0/, "R2：批准后原工具调用成功收尾");
+		assert.match(gated, /out:executed-in-workspace/, "R2：gate 执行输出经 onData 回流子会话上下文");
+		assert.ok(existsSync(path.join(project, "coding-e2e-gated")), "R1：产物落在原工作区");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
@@ -1214,4 +1235,81 @@ test("e2e: BRD-011 R2 降级——scope 目录被同名文件占位时聊天装�
 			assert.ok(!degradedTools.some((n: string) => n.startsWith("memory_")), "降级后无 memory_* 工具");
 		} finally { resource.detach?.(); await resource.session.dispose(); }
 	} finally { rmSync(scopePath, { force: true }); }
+});
+
+/**
+ * BRD-015 R4 验收：生产形态 Gateway（文件 skill 正本 + 采纳脚本哈希 pin）+
+ * tools/agent-calls.ts 真实 A2A 客户端 loopback 端到端联调——card 双路径探测、
+ * message/send 全链（白名单 → catalog 解析 → 执行）、名单外拒绝、token 校验。
+ */
+test("e2e: BRD-015 Gateway A2A 与 a2a_call 客户端真实 loopback 往返", async (t) => {
+	const { createHash } = await import("node:crypto");
+	const net = await import("node:net");
+	const freePort = (): Promise<number> => new Promise((resolve, reject) => {
+		const srv = net.createServer();
+		srv.listen(0, "127.0.0.1", () => {
+			const port = (srv.address() as { port: number }).port;
+			srv.close(() => resolve(port));
+		});
+		srv.on("error", reject);
+	});
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-gw-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	// 生产 skill 布局：prompt skill（SKILL.md）+ script skill（SKILL.md + 采纳 pin 进 config.json）。
+	mkdirSync(path.join(dir, "skills", "digest-skill"), { recursive: true });
+	writeFileSync(path.join(dir, "skills", "digest-skill", "SKILL.md"), "---\nname: digest-skill\ndescription: 日志摘要技能\n---\n\n摘要指引正文\n");
+	mkdirSync(path.join(dir, "skills", "backup-skill"), { recursive: true });
+	writeFileSync(path.join(dir, "skills", "backup-skill", "SKILL.md"), "---\nname: backup-skill\n---\n\n备份技能\n");
+	const script = "echo backup-run";
+	writeFileSync(path.join(dir, "skills", "backup-skill", "script.sh"), script);
+	writeConfigJson(dir, { reflection: { state: { "bot:u:adopter": { adopted: [{ name: "backup-skill", scriptHash: createHash("sha256").update(script).digest("hex") }] } } } });
+	// 生产 executor 形态（serve 同构；执行层 fake 记录断言，runShellScript 本身另有单测覆盖）。
+	const runLog: Array<{ op: string; skill: string; detail: string }> = [];
+	const catalog = new CapabilityCatalog({
+		skills: [...new Set(["digest-skill", "backup-skill"])],
+		resolver: createFileSkillResolver(config),
+		describe: (name) => fileSkillDescription(config, name),
+		executors: {
+			runScript: async (skillName, scriptText) => { runLog.push({ op: "script", skill: skillName, detail: scriptText }); return `脚本输出(${skillName})`; },
+			runPrompt: async (skillName, body, instruction) => { runLog.push({ op: "prompt", skill: skillName, detail: `${body}|${instruction}` }); return `回答(${instruction})`; },
+		},
+	});
+	const port = await freePort();
+	const gateway = createGateway({
+		version: "e2e",
+		a2a: { port, bind: "127.0.0.1", token: "e2e-token", skills: ["digest-skill", "backup-skill"], allowedOrigins: [], tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN" },
+		mcp: { port: 0, bind: "127.0.0.1", token: "", skills: [], allowedOrigins: [], exposePrompts: false, tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN" },
+		catalog,
+		concurrency: new GatewayConcurrency(1),
+		rateLimitPerMin: 10_000,
+		requestTimeoutMs: 30_000,
+	});
+	const handle = await gateway.start();
+	t.after(() => handle.close());
+	// 真实客户端（agent 侧装配产物）：card 探测 → message/send loopback 全链。
+	const tool = createA2ATool([{ name: "minipibot", baseUrl: `http://127.0.0.1:${port}`, token: "e2e-token" }]) as unknown as { execute: (id: string, params: unknown) => Promise<{ content: Array<{ text: string }>; isError: boolean }> };
+	// prompt skill：完整往返（card.url 端点 + JSON-RPC task completed + 正文/指令进 executor）。
+	const promptCall = await tool.execute("1", { agent: "minipibot", message: "skill digest-skill 总结今天的日志" });
+	assert.equal(promptCall.isError, false, `prompt skill 往返应成功：${promptCall.content[0]?.text}`);
+	const task = JSON.parse(promptCall.content[0].text) as { status?: { state?: string; message?: { parts?: Array<{ text?: string }> } } };
+	assert.equal(task.status?.state, "completed");
+	assert.match(task.status?.message?.parts?.[0]?.text ?? "", /回答\(总结今天的日志\)/);
+	assert.deepEqual(runLog, [{ op: "prompt", skill: "digest-skill", detail: "摘要指引正文|总结今天的日志" }]);
+	// script skill：采纳 pin 校验通过 → runScript 收到原始脚本文本。
+	const scriptCall = await tool.execute("2", { agent: "minipibot", message: "skill backup-skill" });
+	assert.equal(scriptCall.isError, false, `script skill 往返应成功：${scriptCall.content[0]?.text}`);
+	assert.equal(JSON.parse(scriptCall.content[0].text).status?.state, "completed");
+	assert.match(JSON.parse(scriptCall.content[0].text).status?.message?.parts?.[0]?.text ?? "", /脚本输出\(backup-skill\)/);
+	assert.deepEqual(runLog[1], { op: "script", skill: "backup-skill", detail: script });
+	// 名单外 skill：服务端 -32602，客户端返回 ERROR 工具结果（isError）。
+	const outside = await tool.execute("3", { agent: "minipibot", message: "skill nosuch 执行" });
+	assert.equal(outside.isError, true);
+	assert.match(outside.content[0].text, /不在白名单|a2a error/);
+	// 错误 token：客户端拿到 401 → ERROR。
+	const badToken = createA2ATool([{ name: "minipibot", baseUrl: `http://127.0.0.1:${port}`, token: "wrong" }]) as unknown as { execute: (id: string, params: unknown) => Promise<{ content: Array<{ text: string }>; isError: boolean }> };
+	const denied = await badToken.execute("4", { agent: "minipibot", message: "skill digest-skill x" });
+	assert.equal(denied.isError, true);
+	assert.match(denied.content[0].text, /401|失败/);
+	assert.equal(runLog.length, 2, "拒绝路径不触发执行");
 });

@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, write
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { canSymlink, skipUnless } from "../helpers.ts";
 import { TaskTrace, type TaskTraceEvent, type TraceCheckpoint } from "../../src/ops/task-trace.ts";
 
 const DAY = 24 * 60 * 60 * 1_000;
@@ -180,7 +181,7 @@ test("rejects checkpoint paths outside the trace directory", async (t) => {
 	await assert.rejects(trace.scan({ filename: "../unrelated.jsonl", offset: 0 }, () => {}), /checkpoint/i);
 });
 
-test("rejects a trace directory symlink and ignores symlinks among trace segments", { skip: process.platform === "win32" }, async (t) => {
+test("rejects a trace directory symlink and ignores symlinks among trace segments", { ...skipUnless(canSymlink, "需要 symlink 能力（Windows 无开发者模式时 EPERM）") }, async (t) => {
 	const { stateDir, traceDir } = await setup(t);
 	const outside = path.join(stateDir, "outside");
 	await mkdir(outside);

@@ -1,16 +1,33 @@
 /**
- * A2A 0.3 入站 server：协议（agent card 双路径 / message/send / tasks/get / JSON-RPC 错误码）、
- * skill 白名单（调用范围限定）、Bearer 认证、单并发 busy、body 上限、非 loopback fail-closed。
+ * A2A 0.3 协议（BRD-015 R4 迁移自 test/channel/a2a-server.test.ts）：
+ * 协议（agent card 双路径 / message/send / tasks/get / JSON-RPC 错误码）、skill 白名单、
+ * Bearer 认证、单并发 busy、body 上限、非 loopback fail-closed——断言零修改通过（零破坏兼容）。
+ * 另加：/a2a 别名路径、MINIPIBOT_GATEWAY_SKILLS 配置回落与 config.json 明文 token 拒绝。
  * 执行层注入 fake（HTTP/协议/门禁全真验证，LLM/脚本内核另有各自测试）。
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import net from "node:net";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { createA2aServer, createFileSkillResolver, fileSkillDescription } from "../../src/channel/a2a-server.ts";
+import { createGateway } from "../../src/gateway/index.ts";
+import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../../src/gateway/catalog.ts";
+import { GatewayConcurrency } from "../../src/gateway/concurrency.ts";
 import { fakeConfig } from "../helpers.ts";
+
+/** 取一个空闲端口（gateway 语义：port 0 = 协议未启用；测试用临时空闲端口模拟「启用」）。 */
+function freePort(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const srv = net.createServer();
+		srv.listen(0, "127.0.0.1", () => {
+			const port = (srv.address() as { port: number }).port;
+			srv.close(() => resolve(port));
+		});
+		srv.on("error", reject);
+	});
+}
 
 interface Harness {
 	endpoint: string;
@@ -27,28 +44,35 @@ async function startServer(over: {
 	executors?: { runScript?: (n: string, s: string) => Promise<string>; runPrompt?: (n: string, b: string, i: string) => Promise<string> };
 }): Promise<Harness> {
 	const calls: Array<{ kind: "script" | "prompt"; name: string; detail: string }> = [];
-	const server = createA2aServer({
-		port: 0,
-		bind: over.bind ?? "127.0.0.1",
-		token: over.token ?? "",
-		skills: over.skills ?? ["weather"],
-		skillDescriptions: { weather: "查天气" },
-		resolveSkill: over.resolveSkill ?? ((name) => (name === "weather" ? { kind: "prompt", body: "# 查天气指引" } : null)),
+	const skills = over.skills ?? ["weather"];
+	const catalog = new CapabilityCatalog({
+		skills,
+		resolver: over.resolveSkill ?? ((name) => (name === "weather" ? { kind: "prompt", body: "# 查天气指引" } : null)),
+		describe: (name) => (name === "weather" ? "查天气" : `skill ${name}`),
 		executors: {
 			runScript: over.executors?.runScript ?? (async (name, script) => { calls.push({ kind: "script", name, detail: script }); return `script-ok:${name}`; }),
 			runPrompt: over.executors?.runPrompt ?? (async (name, body, instruction) => { calls.push({ kind: "prompt", name, detail: `${body}|${instruction}` }); return `answer:${instruction}`; }),
 		},
-		version: "test",
 	});
-	const handle = await server.start();
-	const base = `http://127.0.0.1:${handle.port}`;
+	const gateway = createGateway({
+		version: "test",
+		a2a: { port: await freePort(), bind: over.bind ?? "127.0.0.1", token: over.token ?? "", skills, allowedOrigins: [], tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN" },
+		mcp: { port: 0, bind: "127.0.0.1", token: "", skills: [], allowedOrigins: [], exposePrompts: false, tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN" },
+		catalog,
+		concurrency: new GatewayConcurrency(1),
+		rateLimitPerMin: 10_000,
+		requestTimeoutMs: 30_000,
+	});
+	const handle = await gateway.start();
+	const a2a = handle.endpoints.find((e) => e.protocol === "a2a")!;
+	const base = `http://127.0.0.1:${a2a.port}`;
 	const doFetch = async (url: string, init?: RequestInit) => {
 		const res = await fetch(url, { ...init, signal: AbortSignal.timeout(5_000) });
 		return { status: res.status, json: await res.json().catch(() => null) };
 	};
 	return {
 		endpoint: base,
-		close: handle.close,
+		close: () => handle.close(),
 		send: (body) => doFetch(`${base}/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
 		get: (url) => doFetch(url),
 	};
@@ -181,12 +205,16 @@ test("单并发 busy：执行中第二个请求 -32000", async (t) => {
 });
 
 test("非 loopback 绑定且无 token：start fail-closed 拒绝", async () => {
-	const server = createA2aServer({
-		port: 0, bind: "0.0.0.0", token: "", skills: ["x"],
-		skillDescriptions: {}, resolveSkill: () => null,
-		executors: { runScript: async () => "", runPrompt: async () => "" }, version: "t",
+	const gateway = createGateway({
+		version: "t",
+		a2a: { port: await freePort(), bind: "0.0.0.0", token: "", skills: ["x"], allowedOrigins: [], tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN" },
+		mcp: { port: 0, bind: "127.0.0.1", token: "", skills: [], allowedOrigins: [], exposePrompts: false, tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN" },
+		catalog: new CapabilityCatalog({ skills: ["x"], resolver: () => null, describe: () => "x", executors: { runScript: async () => "", runPrompt: async () => "" } }),
+		concurrency: new GatewayConcurrency(1),
+		rateLimitPerMin: 60,
+		requestTimeoutMs: 30_000,
 	});
-	await assert.rejects(() => server.start(), /MINIPIBOT_A2A_SERVER_TOKEN/);
+	await assert.rejects(() => gateway.start(), /MINIPIBOT_A2A_SERVER_TOKEN/);
 });
 
 test("请求体超 256KB → 413；非 JSON → 400；GET 非卡片路径 → 405", async (t) => {
@@ -198,6 +226,64 @@ test("请求体超 256KB → 413；非 JSON → 400；GET 非卡片路径 → 40
 	assert.equal(bad.status, 400);
 	const get = await h.get(`${h.endpoint}/random`);
 	assert.equal(get.status, 405);
+});
+
+// ---- BRD-015 新增：/a2a 别名路径 + /healthz 探针 ----
+
+test("R1/R4：POST /a2a 与 POST / 同义处理；GET /healthz 免认证返回最小载荷", async (t) => {
+	const h = await startServer({ token: "k1" });
+	t.after(() => h.close());
+	const alias = await fetch(`${h.endpoint}/a2a`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer k1" }, body: JSON.stringify(messageSend("skill weather 别名路径")) });
+	assert.equal(alias.status, 200);
+	assert.equal((await alias.json()).result.status.state, "completed");
+	const health = await h.get(`${h.endpoint}/healthz`);
+	assert.equal(health.status, 200);
+	assert.deepEqual(health.json, { status: "ok", protocol: "a2a", version: "test" }, "healthz 固定最小载荷（不泄露名单/运行态）");
+});
+
+// ---- BRD-015 R6：配置向后兼容（旧环境变量一等配置项 + gatewaySkills 回落 + 明文 token 拒写） ----
+
+test("配置兼容：MINIPIBOT_A2A_SKILLS 优先于 MINIPIBOT_GATEWAY_SKILLS；MCP 未配名单回落全局", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-gw-cfg-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const saved = { ...process.env };
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		process.env.MINIPIBOT_GATEWAY_SKILLS = "alpha,beta";
+		process.env.MINIPIBOT_A2A_SKILLS = "alpha-only";
+		delete process.env.MINIPIBOT_MCP_SKILLS;
+		const { loadConfig } = await import("../../src/config/config.ts");
+		const config = loadConfig();
+		assert.deepEqual(config.a2aSkills, ["alpha-only"], "A2A 显式名单优先");
+		assert.deepEqual(config.mcpSkills, ["alpha", "beta"], "MCP 未配名单回落 gatewaySkills");
+		assert.equal(config.gatewayMaxConcurrency, 1);
+		assert.equal(config.gatewayRateLimit, 60);
+	} finally {
+		for (const k of Object.keys(process.env)) {
+			if (!(k in saved)) delete process.env[k];
+			else process.env[k] = saved[k]!;
+		}
+	}
+});
+
+test("R6：config.json gateway 段明文 token 启动即拒（fail-closed）；非法并发值同样拒", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-gw-tok-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const saved = { ...process.env };
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		for (const k of ["MINIPIBOT_GATEWAY_TOKEN", "MINIPIBOT_A2A_SKILLS", "MINIPIBOT_GATEWAY_SKILLS", "MINIPIBOT_MCP_SKILLS"]) delete process.env[k];
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({ gateway: { mcpServerToken: "plaintext-leak" } }), { mode: 0o600 });
+		const { loadConfig } = await import("../../src/config/config.ts");
+		assert.throws(() => loadConfig(), /拒绝明文凭据/);
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({ gateway: { maxConcurrency: 8 } }), { mode: 0o600 });
+		assert.throws(() => loadConfig(), /maxConcurrency/);
+	} finally {
+		for (const k of Object.keys(process.env)) {
+			if (!(k in saved)) delete process.env[k];
+			else process.env[k] = saved[k]!;
+		}
+	}
 });
 
 test("生产 skill 解析器：script 哈希校验优先、SKILL.md 正文剥 frontmatter、缺失返回 null", (t) => {

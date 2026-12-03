@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { atomicReplace } from "../infra/platform.ts";
 
 export type SkillScope = "chat" | "global";
 
@@ -174,7 +175,7 @@ async function writeState(file: string, state: SkillState): Promise<void> {
 	const temporary = `${file}.${randomUUID()}.tmp`;
 	try {
 		await fs.writeFile(temporary, text, { mode: 0o600, flag: "wx" });
-		await fs.rename(temporary, file);
+		atomicReplace(temporary, file); // BRD-013 R4：平台原子替换单点（POSIX 单次 rename 不变；win32 EPERM 有界重试）
 	} finally {
 		await fs.rm(temporary, { force: true });
 	}

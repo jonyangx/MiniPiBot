@@ -17,7 +17,11 @@ import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
 import { type CodingBashGate } from "../../tools/pi-coding.ts";
+import { type ExecutionSnapshot, windowsCodingFaceGate } from "../../tools/coding-backend.ts";
+import { assessRisk, parseCommandSegments } from "../../tools/risk.ts";
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
+import type { ApprovalEnvelopes } from "./approval-envelope.ts";
+import type { ApprovalRules } from "./approval-rules.ts";
 import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
@@ -152,25 +156,110 @@ function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: 
 /**
  * 编码 bash 门禁链（BRD-005 抽出共享：assembly 会话装配与 TaskWorkOrders 宿主编排器同款）。
  * privileged + 审批模式 → reviewer 缓存 + 审批通道；无审批通道 → reviewer ask fail-closed（终端 operator 语义）。
+ * BRD-014：smart 注入信封/规则自动放行（envelopes/rules）与同步等待（requestApprovalAndWait——
+ * 挂起上限内的子会话原地等待审批，批准后 gate 按快照执行）。
  */
 export function createCodingBashGate(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
 	approvalGate: ApprovalGate | undefined,
 	meta: { chatKey: string; fromUserid: string; isGroup: boolean },
+	smart?: { envelopes?: ApprovalEnvelopes; rules?: ApprovalRules },
 ): CodingBashGate | undefined {
+	const adminApproval = approvalGate && config.approvalMode === "admin";
 	return {
 		review: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
-		requestApproval: approvalGate && config.approvalMode === "admin"
-			? (command: string, why?: string) => approvalGate.request(meta, command, { why })
+		requestApproval: adminApproval
+			? (command: string, why?: string) => approvalGate!.request(meta, command, { why })
+			: undefined,
+		// BRD-014 R2：同步等待（挂起上限由 gate 内部裁决，超出返回 fallback——调用方回退异步）。
+		requestApprovalAndWait: adminApproval
+			? (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) =>
+				approvalGate!.requestAndWait(meta, command, { why, snapshot, signal })
+			: undefined,
+		// BRD-014 R4/R7：信封/规则自动放行（reviewer 之前；删除类/网络外发类双重排除——
+		// 此处与 coding-exec 各判一次，删除类命令即使匹配规则也不放行）。
+		autoAllow: smart?.envelopes || smart?.rules
+			? (command: string, cwd: string) => {
+				const risk = assessRisk(parseCommandSegments(command));
+				if (risk.category === "delete" || risk.category === "network") return undefined;
+				const envelope = smart!.envelopes?.allows(meta.chatKey, command, cwd, risk);
+				if (envelope) return { allowed: true, source: "envelope" as const };
+				const rule = smart!.rules?.match(meta.chatKey, command, cwd);
+				if (rule) return { allowed: true, source: "rule" as const };
+				return undefined;
+			}
 			: undefined,
 	};
+}
+
+/**
+ * BRD-014 R4：propose_plan 工具——模型在多步任务开始前提出计划（目标/步骤/预计命令/路径范围），
+ * 宿主确定性校验后转计划卡；批准后注册任务信封（executePlan 由 serve 接线 ApprovalEnvelopes.register）。
+ * 校验（fail-closed，不信任模型自述）：expectedCommands 逐条结构化风险判定——删除类/网络外发类
+ * 命令整体拒绝出卡（永不进入信封自动放行）；steps/paths 数量封顶防提示膨胀。
+ */
+export function createProposePlanTool(opts: {
+	workspaceRoot: () => string;
+	requestApproval: (plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] }) => Promise<string | null>;
+}): ToolDefinition {
+	const parameters = {
+		type: "object",
+		properties: {
+			goal: { type: "string", description: "The task goal, in one or two sentences." },
+			steps: { type: "array", items: { type: "string" }, description: "Ordered concrete steps (max 10)." },
+			expectedCommands: { type: "array", items: { type: "string" }, description: "Command families expected to run (e.g. 'npm test', 'npm run build', 'git commit'). Delete/network commands are rejected." },
+			paths: { type: "array", items: { type: "string" }, description: "Path prefixes the task will write to (workspace-relative, e.g. 'src/', 'tests/')." },
+		},
+		required: ["goal", "steps", "expectedCommands", "paths"],
+		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
+	} as never;
+	const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
+	return {
+		name: "propose_plan",
+		label: "Propose a task plan for approval",
+		description: "Propose a multi-step task plan (goal, steps, expected command families, path scope) for user approval before starting. On approval, commands inside the plan envelope (command family + path prefix + workspace) run without per-command approval cards; delete/network commands are never auto-approved. Use before tasks that will run several side-effecting commands.",
+		promptGuidelines: [
+			"多步编码任务开始前（预计会执行多条有副作用的命令）先调用 propose_plan 提出计划：goal 一句话、steps 有序步骤、expectedCommands 列命令族（如 npm test / npm run build / git commit）、paths 列写入路径范围。",
+			"计划获批后，信封内的命令自动放行；信封外或删除/网络类命令仍会逐条出审批卡。计划被拒时直接询问用户意见，不要重复提交相同计划。",
+		],
+		parameters,
+		async execute(_toolCallId: string, params: unknown) {
+			const p = (params && typeof params === "object" ? params : {}) as {
+				goal?: unknown; steps?: unknown; expectedCommands?: unknown; paths?: unknown;
+			};
+			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
+			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
+			const expectedCommands = Array.isArray(p.expectedCommands) ? p.expectedCommands.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10) : [];
+			const paths = Array.isArray(p.paths) ? p.paths.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 8) : [];
+			if (!goal || !expectedCommands.length) {
+				return textResult("REJECTED: 计划需要 goal（目标）与 expectedCommands（预计命令族）。");
+			}
+			// 宿主确定性校验：删除类/网络外发类命令永不入计划信封。
+			const rejected: string[] = [];
+			for (const command of expectedCommands) {
+				const risk = assessRisk(parseCommandSegments(command));
+				if (risk.category === "delete" || risk.category === "network") rejected.push(command);
+			}
+			if (rejected.length) {
+				return textResult(`REJECTED: 计划包含删除类/网络外发类命令（${rejected.map((c) => `\`${c.slice(0, 60)}\``).join("、")}）——这类命令永不进入自动放行，请从计划中移除（届时它们仍会逐条请求审批）。`);
+			}
+			try {
+				const card = await opts.requestApproval({ goal, steps, expectedCommands, paths });
+				if (card === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
+				return textResult(`任务计划卡已直接发送给用户等待批准。批准后信封内命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的有副作用命令。`);
+			} catch (error) {
+				return textResult(`计划提交失败：${(error as Error).message.slice(0, 160)}`);
+			}
+		},
+		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
+	} satisfies ToolDefinition;
 }
 
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -234,7 +323,16 @@ export async function createChatResource(
 		// 编码 bash 门禁（去沙箱后的统一信任模型）：privileged 会话接 auto-reviewer + 审批；
 		// 终端 operator/无审批模式无 requestApproval——reviewer ask fail-closed 拒（见 coding-exec）。
 		// 供 pi_code_agent 子会话与 /code pi 直委派（resource.coding.runPi）共用。
-		const codingBashGate: CodingBashGate | undefined = privileged ? createCodingBashGate(config, runtime, approvalGate, gateMeta) : undefined;
+		// BRD-014：smart 注入信封/规则自动放行与同步等待。
+		const codingBashGate: CodingBashGate | undefined = privileged
+			? createCodingBashGate(config, runtime, approvalGate, gateMeta, { envelopes: opts.envelopes, rules: opts.rules })
+			: undefined;
+		// BRD-013 R5：Windows 原生编码执行面闸门（Tier 3 兜底）——无沙箱兜底默认关闭，
+		// MINIPIBOT_CODING_BACKEND=wsl 或 MINIPIBOT_CODING_NATIVE_CONFIRM=1 显式开放；
+		// 关闭时撤 pi_code_agent 与 resource.coding（/code 全引擎）、系统提示退回边界应答。
+		const codingFace = windowsCodingFaceGate({ backend: config.codingBackend, confirm: process.env.MINIPIBOT_CODING_NATIVE_CONFIRM });
+		const codingAllowed = codingFace.allowed;
+		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
 		// （黑名单/嵌套校验在宿主，授权卡复用 approvalGate 三级作用域；敏感遮蔽不因授权失效）。
 		const codingSandbox = resolveCodingSandbox(config);
@@ -246,14 +344,29 @@ export async function createChatResource(
 				requestApproval: (host, mode, why) => approvalGate.request(gateMeta, host, { kind: "mount", mode, why }),
 			}));
 		}
-		if (workspace) {
+		if (workspace && codingAllowed) {
 			// BRD-003 R2 方案A（2026-12）：主会话不再直接持有编码工具，收敛为 pi_code_agent
 			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。
-			tools.push(createPiCodeAgentTool((task, signal) => runPiCodingAgent(
-				{ config, runtime, workspace, bashGate: codingBashGate },
-				task,
-				{ signal, createSession: opts.codingSessionFactory },
-			)));
+			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
+			tools.push(createPiCodeAgentTool(async (task, signal) => {
+				try {
+					return await runPiCodingAgent(
+						{ config, runtime, workspace, bashGate: codingBashGate },
+						task,
+						{ signal, createSession: opts.codingSessionFactory },
+					);
+				} finally {
+					opts.envelopes?.end(opts.key);
+				}
+			}));
+			// BRD-014 R4：意图级/计划级批准入口——模型多步任务开始前提出计划，
+			// 批准后注册任务信封（命令族+路径范围+工作区；删除类/网络外发类永不入信封）。
+			if (approvalGate && config.approvalMode === "admin" && (opts.envelopes || opts.rules)) {
+				tools.push(createProposePlanTool({
+					workspaceRoot: () => workspace.root(),
+					requestApproval: (plan) => approvalGate.request(gateMeta, plan.goal, { kind: "plan", plan }),
+				}));
+			}
 		}
 		const activeSkills = opts.meta.isGroup ? undefined : await opts.evolution?.prompt(opts.key);
 		const session = await createBotSession({
@@ -271,7 +384,7 @@ export async function createChatResource(
 			// 无 workspace（群聊/普通单聊）= 边界应答（不贴脚本、给思路、引导配对）。
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: tools,
 			memory: memory ? { ...memory, tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
 		});
@@ -297,7 +410,9 @@ export async function createChatResource(
 					read: (filePath, member) => workspace.run(() => readDocumentPath(filePath, { ...docOptions, member })),
 					pack: (source, output) => workspace.run(() => packArchivePath(source, output, docOptions)),
 				} : undefined,
-				coding: workspace && {
+				// BRD-013 R5：Windows 原生编码面关闭时 coding 资源不建（/code 直答 codingDenied，
+				// 原因由 doctor / /status Platform 行呈现——能力与认知一致）。
+				coding: workspace && codingAllowed ? {
 					workspace,
 					executeExternal: (engine, task) => workspace.run((root) => runExternalCoding(config, root, engine, task)),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
@@ -306,7 +421,7 @@ export async function createChatResource(
 						task,
 						{ onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory },
 					),
-				},
+				} : undefined,
 				detach,
 				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时
 				// serve sweeper retire 空闲会话，下一条消息重建注入新快照。

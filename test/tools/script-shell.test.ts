@@ -155,3 +155,41 @@ function callSkill(tool: ToolDefinition, params: { skillName: string }): Promise
 	return (tool.execute as unknown as (id: string, p: unknown) => Promise<SkillLoose>)("id", params)
 		.then((r) => r.content[0]?.text ?? "");
 }
+
+/* ---------------- BRD-013 R3：CRLF 归一（Windows 提交的脚本扫描/落盘/执行全链一致） ---------------- */
+
+test("classifyScript: CRLF 归一后扫描——硬拒/敏感命中不受 \\r 干扰", () => {
+	assert.equal(classifyScript("echo hi\r\ndd if=/dev/zero of=/dev/sda", { hardDeny: ["dd"] }), "reject-harddeny");
+	assert.equal(classifyScript("type ~/.ssh\r\n/id_rsa", { sensitivePatterns: [".ssh"] }), "reject-sensitive");
+	assert.equal(classifyScript("echo line1\r\necho line2", {}), "run");
+});
+
+test("runShellScript: CRLF 脚本逐行执行成功（未归一时 git-bash 对 \\r 报 command not found）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = await runShellScript(shellOpts(dir), "echo line1\r\necho line2");
+	assert.match(result, /line1/);
+	assert.match(result, /line2/);
+	assertScriptsEmpty(dir);
+});
+
+test("run_shell_script 工具: CRLF 脚本经放行后正常执行", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createScriptShellTool({ ...shellOpts(dir), onNeedsApproval: async () => null });
+	const out = await call(tool, { script: "echo crlf-ok\r\necho second" });
+	assert.match(text(out), /crlf-ok/);
+	assert.match(text(out), /second/);
+	assertScriptsEmpty(dir);
+});
+
+test("run_adopted_skill: CRLF 存储脚本同样归一执行", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo adopted1\r\necho adopted2",
+	});
+	assert.match(await callSkill(tool, { skillName: "crlf-skill" }), /adopted1/);
+	assert.match(await callSkill(tool, { skillName: "crlf-skill" }), /adopted2/);
+});
