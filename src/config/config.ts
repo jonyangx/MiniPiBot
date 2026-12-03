@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
@@ -256,7 +257,9 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 }
 
 export function loadConfig(): AppConfig {
-	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(process.env.HOME || ".", ".minipibot")));
+	// os.homedir()：POSIX 读 $HOME（行为与原先一致），Windows 读 USERPROFILE——原先的
+	// process.env.HOME 在 Windows 上几乎恒为空，状态目录会静默落到进程 cwd（./.minipibot）。
+	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(os.homedir(), ".minipibot")));
 	ensureGlobalHome(stateDir);
 	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
 	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则

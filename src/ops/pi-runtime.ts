@@ -147,6 +147,11 @@ export function listRuntime(stateDir: string): string {
 
 function runtimeEnv(stateDir: string): NodeJS.ProcessEnv {
 	const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(stateDir, ".pi") };
+	// npm 的 replace-registry-host 默认 npmjs：packument 取自 registry.npmjs.org（用户 scope
+	// 覆盖）时，tarball URL 的 npmjs host 会被改写为默认 registry 的 host——公司镜像没有
+	// 该包即 404（用户实测：@amaster.ai tarball 被改写到内网镜像后安装失败）。私有运行时
+	// 安装钉死 never：tarball 始终从 packument 声明的 host 直取，行为不随机器 npm 配置漂移。
+	(env as NodeJS.ProcessEnv).NPM_CONFIG_REPLACE_REGISTRY_HOST = "never";
 	delete (env as NodeJS.ProcessEnv).PI_PACKAGE_DIR;
 	return env;
 }
@@ -216,6 +221,62 @@ async function matchesInstalledRelease(stage: string, previous: string, env: Nod
 	}
 }
 
+/**
+ * npm 的可执行形态：Windows 上 npm 是 npm.cmd，execFile 不带 shell 无法启动（Node 自
+ * CVE-2024-27980 起禁止直启 .cmd/.bat，spawn "npm" 即 ENOENT）——改用当前 node 直跑随
+ * Node 发行版自带的 npm-cli.js，argv 语义不变、不经 shell。POSIX 维持 npm。
+ * 导出供 ops.ts 的 DEFAULT_RUN（/update 的 npm ci）与测试共享。
+ */
+export function npmInvocation(): { cmd: string; preArgs: string[] } {
+	if (process.platform !== "win32") return { cmd: "npm", preArgs: [] };
+	const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+	if (!fs.existsSync(cli)) {
+		throw new Error(`Windows 下未找到随 Node 安装的 npm-cli.js（${cli}）；请使用官方 Node.js 发行版（node.exe 所在目录含 node_modules/npm）`);
+	}
+	return { cmd: process.execPath, preArgs: [cli] };
+}
+
+/**
+ * 预建 current 指针（尚未激活）。POSIX 用相对符号链接（stateDir 整体迁移不失效）；
+ * Windows 无管理员/开发者模式时目录符号链接 EPERM，junction 免特权可创建（目标须
+ * 绝对路径，stage 本就是绝对路径）。导出供测试。
+ */
+export function stageRuntimePointer(root: string, stage: string, pointer: string): void {
+	if (process.platform === "win32") fs.symlinkSync(stage, pointer, "junction");
+	else fs.symlinkSync(path.relative(root, stage), pointer);
+}
+
+/**
+ * 激活 current 指针：rename 原子替换旧链接。Windows 的 junction 是目录重解析点，
+ * rename 覆盖已存在的 current 链接会 EPERM——退化为先移除旧链接再 rename：lstat
+ * 确认旧 current 是链接本身才 rmSync（对链接只删链接、绝不递归目标内容；真实目录
+ * 维持失败语义）。取舍：Windows 更新路径短暂非原子（窗口期进程崩溃则 current 缺失，
+ * 重跑 pi install 幂等恢复）；POSIX 保持单次 rename，行为与历史完全一致。
+ */
+export function activateRuntimePointer(root: string, pointer: string): void {
+	const current = path.join(root, "current");
+	try {
+		fs.renameSync(pointer, current);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// 仅 win32 的「覆盖已存在目录链接」类错误走兜底，其余照旧抛出。
+		if (process.platform !== "win32" || (code !== "EPERM" && code !== "EEXIST" && code !== "ENOTEMPTY")) throw error;
+		let stat: fs.Stats | undefined;
+		try {
+			stat = fs.lstatSync(current);
+		} catch (lstatError) {
+			if ((lstatError as NodeJS.ErrnoException).code !== "ENOENT") throw lstatError;
+		}
+		// lstat 对 junction 报 isSymbolicLink()=true；旧 current 是真实目录（或竞争消失）
+		// 时维持失败语义，绝不删除目录内容。
+		if (!stat?.isSymbolicLink()) {
+			throw new Error(`无法替换 Pi 运行时指针 ${current}：Windows rename EPERM 且目标不是可移除的目录链接`);
+		}
+		fs.rmSync(current, { force: true, recursive: true });
+		fs.renameSync(pointer, current);
+	}
+}
+
 /** 调用方持有安装锁。构建通过后只替换 current，运行中的会话继续使用旧目录。 */
 export async function installRuntime(
 	stateDir: string,
@@ -248,7 +309,8 @@ export async function installRuntime(
 		// node_modules，触发 runtimePackageDir 防逃逸拒绝），该开关改为打包解出真实副本。
 		const installArgs = ["install", "--global=false", "--cache", path.join(root, "cache"), "--no-audit", "--no-fund"];
 		if (localPaths.length) installArgs.push("--install-links", "--save", ...localPaths);
-		await exec("npm", installArgs, {
+		const npm = npmInvocation();
+		await exec(npm.cmd, [...npm.preArgs, ...installArgs], {
 			cwd: stage, env, timeout: 600_000, killSignal: "SIGKILL",
 		});
 		// R1 约束：本地包覆盖已装 registry 包名 = 同名不同源，fail-closed 以显式移除为先
@@ -268,9 +330,9 @@ export async function installRuntime(
 		await verifyExtensions(stage, Object.keys(staged).filter((name) => name !== SDK_PACKAGE && name !== MEMORY_PACKAGE), env);
 		await verifyRuntime(stage, env);
 		installBundledSkills(stateDir);
-		fs.symlinkSync(path.relative(root, stage), pointer);
+		stageRuntimePointer(root, stage, pointer);
 		await opts.beforeActivate?.();
-		fs.renameSync(pointer, path.join(root, "current"));
+		activateRuntimePointer(root, pointer);
 		activated = true;
 		// R5：激活成功后清空 npm cache——cache 不随安装次数无界增长（下次安装重新下载）。
 		fs.rmSync(path.join(root, "cache"), { recursive: true, force: true });

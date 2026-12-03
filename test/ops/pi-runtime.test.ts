@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { test, type TestContext } from "node:test";
-import { classifySources, localConflicts, resolveDependencies, runtimeReport, uninstallRuntime, verifyExtensions, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
+import { activateRuntimePointer, classifySources, localConflicts, npmInvocation, resolveDependencies, runtimeReport, stageRuntimePointer, uninstallRuntime, verifyExtensions, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
 import { currentRuntime, loadSdk, managedExtensionPaths, MEMORY_PACKAGE, pruneOldRuntimes, SDK_PACKAGE } from "../../src/infra/sdk.ts";
 
 function stateDir(t: TestContext): string {
@@ -233,4 +233,84 @@ test("更新或安装期间同状态目录拒绝另一项修改，失败后释�
 		throw new Error("update failed");
 	}), /update failed/);
 	assert.equal(await withRuntimeLock(dir, async () => "ok"), "ok");
+});
+
+// —— Windows 兼容修复：npmInvocation（不经 shell 直启 npm）与 current 指针（junction 暂存 + 激活兜底）——
+
+function pointerRoot(t: TestContext): string {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-pointer-test-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	return root;
+}
+
+function stageRelease(root: string, marker: string): string {
+	const releases = path.join(root, "releases");
+	fs.mkdirSync(releases, { recursive: true });
+	const stage = fs.mkdtempSync(path.join(releases, "release-"));
+	fs.writeFileSync(path.join(stage, "marker.txt"), marker);
+	return stage;
+}
+
+test("npmInvocation 平台形态：win32 经 node 直跑 npm-cli.js，POSIX 维持 npm", () => {
+	const npm = npmInvocation();
+	if (process.platform === "win32") {
+		// Node 自 CVE-2024-27980 起禁止无 shell 直启 .cmd/.bat（Windows 的 npm 即 npm.cmd），
+		// 必须以当前 node 直跑随发行版自带的 npm-cli.js，全程不经 shell。
+		assert.equal(npm.cmd, process.execPath);
+		assert.equal(npm.preArgs.length, 1);
+		assert.ok(path.isAbsolute(npm.preArgs[0]));
+		assert.ok(npm.preArgs[0].endsWith("npm-cli.js"));
+		assert.ok(fs.existsSync(npm.preArgs[0]));
+	} else {
+		assert.equal(npm.cmd, "npm");
+		assert.deepEqual(npm.preArgs, []);
+	}
+});
+
+test("current 指针首次激活：暂存链接 rename 为 current 且指向 stage", (t) => {
+	const root = pointerRoot(t);
+	const stage = stageRelease(root, "release-1");
+	const pointer = path.join(root, ".current-next-1");
+	stageRuntimePointer(root, stage, pointer);
+	assert.ok(fs.existsSync(pointer));
+	assert.equal(fs.lstatSync(pointer).isSymbolicLink(), true, "暂存指针必须是链接（win32 为 junction）");
+	activateRuntimePointer(root, pointer);
+	const current = path.join(root, "current");
+	assert.ok(fs.existsSync(current));
+	assert.equal(fs.realpathSync(current), fs.realpathSync(stage));
+	assert.equal(fs.existsSync(pointer), false, "激活后暂存指针应已就位为 current");
+});
+
+test("current 指针替换（更新路径）：新链接生效，旧 release 内容不被删除波及", (t) => {
+	const root = pointerRoot(t);
+	const stage1 = stageRelease(root, "release-1");
+	const stage2 = stageRelease(root, "release-2");
+	const current = path.join(root, "current");
+	const pointer1 = path.join(root, ".current-next-1");
+	stageRuntimePointer(root, stage1, pointer1);
+	activateRuntimePointer(root, pointer1);
+	assert.equal(fs.realpathSync(current), fs.realpathSync(stage1));
+	const pointer2 = path.join(root, ".current-next-2");
+	stageRuntimePointer(root, stage2, pointer2);
+	activateRuntimePointer(root, pointer2);
+	assert.equal(fs.realpathSync(current), fs.realpathSync(stage2));
+	// 链接替换只删链接本身，绝不递归旧 release 内容（Windows junction 移除安全性的关键断言）。
+	assert.equal(fs.readFileSync(path.join(stage1, "marker.txt"), "utf8"), "release-1");
+	assert.ok(fs.existsSync(stage1));
+});
+
+test("current 被真实目录占据时激活被拒：真实目录及其内容原样保留", (t) => {
+	const root = pointerRoot(t);
+	const stage = stageRelease(root, "next-release");
+	const current = path.join(root, "current");
+	fs.mkdirSync(current);
+	fs.writeFileSync(path.join(current, "real.txt"), "operator-data");
+	const pointer = path.join(root, ".current-next");
+	stageRuntimePointer(root, stage, pointer);
+	// win32：rename EPERM 后 lstat 发现旧 current 非链接 → 显式拒绝；POSIX：rename 覆盖
+	// 真实目录同样失败（ENOTDIR/EISDIR 一类）。两平台都不得删除真实目录内容。
+	assert.throws(() => activateRuntimePointer(root, pointer), /EPERM|EEXIST|ENOTEMPTY|EISDIR|ENOTDIR|无法替换|不是/);
+	assert.equal(fs.lstatSync(current).isDirectory(), true, "真实目录不得被删除");
+	assert.equal(fs.lstatSync(current).isSymbolicLink(), false, "真实目录不得被替换成链接");
+	assert.equal(fs.readFileSync(path.join(current, "real.txt"), "utf8"), "operator-data");
 });

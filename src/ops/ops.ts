@@ -4,7 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { log } from "../infra/logger.ts";
 import type { AppConfig } from "../config/config.ts";
-import { installRuntime, withRuntimeLock } from "./pi-runtime.ts";
+import { installRuntime, npmInvocation, withRuntimeLock } from "./pi-runtime.ts";
 
 const execFileP = promisify(execFile);
 
@@ -57,8 +57,17 @@ export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string)
 	return { repoDir: config.repoDir, updateRef: config.updateRef, stateDir: config.stateDir, compiledExecutable };
 }
 
-const DEFAULT_RUN = (cmd: string, args: string[], timeoutMs: number, cwd?: string) =>
-	execFileP(cmd, args, { cwd, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
+const DEFAULT_RUN = (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+	// run() 边界传逻辑命令 "npm"（注入 fake 与既有断言稳定）；真实执行翻译为平台形态——
+	// Windows 的 npm 是 npm.cmd（execFile 禁止无 shell 直启 .cmd/.bat），改经当前 node
+	// 直跑随 Node 安装的 npm-cli.js，argv 语义不变、不经 shell。其余命令原样执行。
+	if (cmd === "npm") {
+		const npm = npmInvocation();
+		cmd = npm.cmd;
+		args = [...npm.preArgs, ...args];
+	}
+	return execFileP(cmd, args, { cwd, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
+};
 
 const truncate = (s: string, n = 1500): string =>
 	s.length > n ? `${s.slice(0, n)}…(truncated, ${s.length} chars)` : s;
