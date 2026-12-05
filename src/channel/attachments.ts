@@ -7,6 +7,7 @@ import { ICON } from "../chat/ui.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_TTL_MS = 15 * 60_000;
 const SUMMARY_TTL_MS = 24 * 60 * 60_000;
 const MAX_PENDING = 8;
@@ -22,7 +23,18 @@ export interface AttachmentMessage {
 export interface WeComAttachment {
 	url: string;
 	aesKey?: string;
+	kind?: "image";
+	caption?: string;
 }
+
+export type AttachmentImageMime = "image/jpeg" | "image/png" | "image/webp" | "image/gif";
+
+export function isAttachmentImageMime(value: unknown): value is AttachmentImageMime {
+	return value === "image/jpeg" || value === "image/png" || value === "image/webp" || value === "image/gif";
+}
+
+/** Download failures with a fixed, user-facing description. */
+export class AttachmentInputError extends Error {}
 
 export interface ReceivedAttachment {
 	id: string;
@@ -31,13 +43,16 @@ export interface ReceivedAttachment {
 	name: string;
 	bytes: number;
 	sha256: string;
+	imageMime?: AttachmentImageMime;
 }
 
 interface InboxOptions {
 	tmpDir: string;
 	maxBytes?: number;
 	isAllowed: (message: AttachmentMessage) => boolean;
-	download: (attachment: WeComAttachment, destination: string, signal: AbortSignal) => Promise<{ bytes: number; sha256: string; filename?: string }>;
+	download: (attachment: WeComAttachment, destination: string, signal: AbortSignal) => Promise<{
+		bytes: number; sha256: string; filename?: string; imageMime?: AttachmentImageMime;
+	}>;
 	notify: (message: AttachmentMessage, text: string) => Promise<void>;
 	parse: (file: string, filename: string) => Promise<string>;
 	analyse: (markdown: string, request: string, signal: AbortSignal) => Promise<string>;
@@ -48,6 +63,11 @@ interface InboxOptions {
 		summarize: (file: ReceivedAttachment, signal: AbortSignal) => Promise<string>;
 		preview?: (file: ReceivedAttachment, signal: AbortSignal) => Promise<string>;
 		save?: (file: ReceivedAttachment, request: string, signal: AbortSignal) => Promise<string>;
+	};
+	image?: {
+		unavailable: (message: AttachmentMessage) => string | undefined;
+		answer: (file: ReceivedAttachment, request: string, message: AttachmentMessage, signal: AbortSignal) => Promise<string>;
+		save: (file: ReceivedAttachment, request: string, message: AttachmentMessage, signal: AbortSignal) => Promise<string>;
 	};
 	now?: () => number;
 }
@@ -169,6 +189,7 @@ export class AttachmentInbox {
 	private closed = false;
 	private downloading = 0;
 	private summarizing = false;
+	private readingImage = false;
 
 	constructor(options: InboxOptions) { this.options = options; }
 
@@ -244,23 +265,25 @@ export class AttachmentInbox {
 		if ((await stat(metadata)).size > 8_192) return;
 		const record = JSON.parse(await readFile(metadata, "utf8")) as {
 			name?: unknown; bytes?: unknown; sha256?: unknown; expires?: unknown; chatKey?: unknown; fromUserid?: unknown;
+			imageMime?: unknown;
 		};
-		const { name, bytes, sha256, expires, chatKey, fromUserid } = record;
+		const { name, bytes, sha256, expires, chatKey, fromUserid, imageMime } = record;
 		if (typeof chatKey !== "string" || typeof fromUserid !== "string" || typeof name !== "string" || safeName(name) !== name) return;
 		if (typeof expires !== "number" || expires <= this.now() || typeof bytes !== "number" || bytes <= 0 || bytes > this.maxBytes()) return;
 		if (typeof sha256 !== "string" || !/^[a-f\d]{64}$/.test(sha256)) return;
+		if (imageMime !== undefined && (!isAttachmentImageMime(imageMime) || bytes > MAX_IMAGE_BYTES)) return;
 		const message = { chatKey, fromUserid, isGroup: false };
 		if (!this.options.isAllowed(message)) return;
 		const file = payloadPath(dir, name);
 		const info = await stat(file);
 		if (!info.isFile() || info.size !== bytes) return;
-		return { id, dir, message, controller: new AbortController(), expires, ready: { id, dir, file, name, bytes, sha256 } };
+		return { id, dir, message, controller: new AbortController(), expires, ready: { id, dir, file, name, bytes, sha256, imageMime } };
 	}
 
 	private setExpiry(job: AttachmentJob, expires: number): void {
-		const { name, bytes, sha256 } = job.ready!;
+		const { name, bytes, sha256, imageMime } = job.ready!;
 		const { chatKey, fromUserid } = job.message;
-		writeJsonAtomic(path.join(job.dir, "attachment.json"), { name, bytes, sha256, expires, chatKey, fromUserid });
+		writeJsonAtomic(path.join(job.dir, "attachment.json"), { name, bytes, sha256, expires, chatKey, fromUserid, imageMime });
 		job.expires = expires;
 	}
 
@@ -279,42 +302,68 @@ export class AttachmentInbox {
 		}
 		if (prior) void this.retire(prior);
 		const id = randomUUID();
-		const job = { id, dir: path.join(this.root(), id), message, controller: new AbortController(), expires: this.now() + ATTACHMENT_TTL_MS };
+		const job: AttachmentJob = { id, dir: path.join(this.root(), id), message, controller: new AbortController(), expires: this.now() + ATTACHMENT_TTL_MS };
 		this.jobs.set(message.chatKey, job);
 		this.downloading++;
-		void this.track(job, nextTurn().then(() => this.download(job, attachment)));
-		return `${ICON.note} 正在后台下载附件。任务 ${jobLabel(job)}，完成后会通知你。回复「取消」可中止。`;
+		void this.track(job, nextTurn().then(async () => {
+			const file = await this.download(job, attachment);
+			if (!file || job.controller.signal.aborted || !this.options.isAllowed(job.message)) return;
+			const caption = file.imageMime && attachment.caption?.trim();
+			if (!caption) {
+				await this.notify(job, this.menu(job, file));
+				return;
+			}
+			const result = await this.processImage(job, file, caption);
+			await this.notify(job, `${ICON.note} 图片任务 ${jobLabel(job)}\n\n${result}\n\n可继续就这张图提问，或发 /attachment 查看选项。`);
+		}));
+		const label = attachment.kind === "image" ? "图片" : "附件";
+		return `${ICON.note} 正在后台下载${label}。任务 ${jobLabel(job)}，完成后会通知你。回复「取消」可中止。`;
 	}
 
-	private async download(job: AttachmentJob, attachment: WeComAttachment): Promise<void> {
+	private async download(job: AttachmentJob, attachment: WeComAttachment): Promise<ReceivedAttachment | undefined> {
 		const { dir, controller: { signal } } = job;
 		try {
 			signal.throwIfAborted();
 			await mkdir(this.root(), { recursive: true, mode: 0o700 });
 			await mkdir(dir, { mode: 0o700 });
 			const temporary = path.join(dir, "download.part");
-			const { bytes, filename, sha256 } = await this.options.download(attachment, temporary, signal);
+			const { bytes, filename, sha256, imageMime } = await this.options.download(attachment, temporary, signal);
 			signal.throwIfAborted();
 			if (bytes <= 0 || bytes > this.maxBytes()) throw new Error("invalid attachment size");
 			const name = safeName(filename);
 			const file = payloadPath(dir, name);
 			await rename(temporary, file);
 			signal.throwIfAborted();
-			job.ready = { id: job.id, dir, file, name, bytes, sha256 };
+			job.ready = { id: job.id, dir, file, name, bytes, sha256, imageMime };
 			this.setExpiry(job, this.now() + ATTACHMENT_TTL_MS);
-			await this.notify(job, this.menu(job.ready));
-		} catch {
+			return job.ready;
+		} catch (error) {
 			job.ready = undefined;
 			await this.clean(dir);
 			if (this.jobs.get(job.message.chatKey) === job) this.jobs.delete(job.message.chatKey);
-			await this.notify(job, `${ICON.warn} 任务 ${jobLabel(job)} 下载或保存失败。单文件上限 ${formatBytes(this.maxBytes())}，请检查文件或链接后重试。`);
+			const detail = error instanceof AttachmentInputError ? error.message : attachment.kind === "image"
+				? `图片下载或解密失败。请重新发送图片，大小不超过 ${formatBytes(Math.min(this.maxBytes(), MAX_IMAGE_BYTES))}。`
+				: `下载或保存失败。单文件上限 ${formatBytes(this.maxBytes())}，请检查文件或链接后重试。`;
+			await this.notify(job, `${ICON.warn} 任务 ${jobLabel(job)} ${detail}`);
 		} finally {
 			this.downloading--;
 		}
 	}
 
-	private menu(file: ReceivedAttachment): string {
+	private menu(job: AttachmentJob, file: ReceivedAttachment): string {
 		const { name, bytes } = file;
+		if (file.imageMime) {
+			const received = `${ICON.note} 已收到图片「${name}」（${formatBytes(bytes)}）。`;
+			const unavailable = this.options.image?.unavailable(job.message);
+			if (unavailable) return `${received}\n\n${unavailable} 回复「取消」可删除图片。`;
+			return `${received}\n\n`
+				+ "1️⃣ 📝 提取文字为 Markdown\n"
+				+ "2️⃣ 📋 总结图片\n"
+				+ "3️⃣ ❓ 直接提问（回复你的问题）\n"
+				+ "4️⃣ 💾 将识别结果保存到知识库（回复「保存」或「保存到 目录名」）\n"
+				+ "0️⃣ 🗑️ 取消并删除\n\n"
+				+ "回复编号或直接描述需求，15 分钟内有效。";
+		}
 		const ext = path.extname(name).toLowerCase();
 		return `${ICON.note} 已收到附件「${name}」（${formatBytes(bytes)}），请选择处理方式：\n\n`
 			+ (ext === ".md" || ext === ".markdown" ? "" : "1️⃣ 📝 转为 Markdown\n")
@@ -336,7 +385,7 @@ export class AttachmentInbox {
 		const status = command !== null;
 		if (!input || (input.startsWith("/") && !status) || this.closed || !this.options.isAllowed(message)) return null;
 		const job = this.jobs.get(message.chatKey);
-		if (!job || job.message.fromUserid !== message.fromUserid) return status ? `${ICON.info} 当前没有附件。可直接发送文件，或用 /attachment <HTTPS 下载链接>。` : null;
+		if (!job || job.message.fromUserid !== message.fromUserid) return status ? `${ICON.info} 当前没有附件。可直接发送图片或文件，也可用 /attachment <HTTPS 下载链接>。` : null;
 		if (!job.work && job.expires <= this.now()) {
 			await this.retire(job);
 			return status ? `${ICON.info} 附件已过期，请重新发送。` : null;
@@ -349,12 +398,43 @@ export class AttachmentInbox {
 		const file = job.ready;
 		if (!file) return `${ICON.info} 任务 ${jobLabel(job)} 正在后台下载。`;
 		if (job.work) return `${ICON.info} 任务 ${jobLabel(job)} 正在后台${job.summarizing ? "总结" : "处理"}附件。`;
-		if (status) return this.menu(file);
+		if (status) return this.menu(job, file);
+		if (file.imageMime) {
+			if (intent === "3") return `${ICON.info} ${this.options.image?.unavailable(message) ?? "请直接输入你的问题，我会根据当前图片回答。"}`;
+			return this.track(job, this.processImage(job, file, input, intent));
+		}
 		if (intent === "3") return `${ICON.info} 请直接输入你的问题，我会基于当前附件回答。`;
 		const reader = this.options.reader;
 		const indexed = reader?.supports(file.name) ? reader : undefined;
 		if (indexed && SUMMARY_WORDS.has(intent)) return this.startSummary(job, file, indexed.summarize);
 		return this.track(job, this.process(job, file, input, intent, indexed));
+	}
+
+	private async processImage(job: AttachmentJob, file: ReceivedAttachment, input: string, intent?: string): Promise<string> {
+		const image = this.options.image;
+		if (!image) return `${ICON.warn} 当前服务无法分析图片。`;
+		const unavailable = image.unavailable(job.message);
+		if (unavailable) return `${ICON.warn} ${unavailable}`;
+		if (this.readingImage) return `${ICON.queue} 正在处理另一张图片，请稍后重新发送你的问题。`;
+		const signal = job.controller.signal;
+		this.readingImage = true;
+		try {
+			this.setExpiry(job, Math.max(job.expires, this.now() + ATTACHMENT_TTL_MS));
+			let request = input;
+			// A caption can ask about the image. Saving requires a separate reply after receipt.
+			if (intent !== undefined) {
+				const saveInput = intent === "4" ? "保存" : input;
+				if (SAVE_RE.test(saveInput)) return await image.save(file, saveInput, job.message, signal);
+				if (SUMMARY_WORDS.has(intent)) request = "总结图片的主要内容和可辨认的文字。";
+				if (MARKDOWN_WORDS.has(intent)) request = "按阅读顺序提取图片中的可见文字，以 Markdown 输出，保持原文语言。";
+			}
+			return await image.answer(file, request, job.message, signal);
+		} catch (error) {
+			if (signal.aborted) return `${ICON.warn} 图片处理已取消。`;
+			return `${ICON.warn} 图片处理失败：${failureText(job, error)}\n可重试或回复「取消」放弃。`;
+		} finally {
+			this.readingImage = false;
+		}
 	}
 
 	private startSummary(job: AttachmentJob, file: ReceivedAttachment, summarize: NonNullable<InboxOptions["reader"]>["summarize"]): string {

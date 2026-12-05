@@ -3,7 +3,7 @@ import { createCipheriv } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { setImmediate as flush } from "node:timers/promises";
 import path from "node:path";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
@@ -37,6 +37,25 @@ function setup() {
 function frame(msgid = "m1", chattype = "single", chatid?: string) {
 	return { headers: { req_id: msgid }, body: { msgid, msgtype: "text", chattype, chatid,
 		from: { userid: "u1" }, text: { content: "你好" } } };
+}
+
+function encryptWeComAttachment(input: Buffer, key: Buffer): Buffer<ArrayBuffer> {
+	const padding = 32 - input.length % 32;
+	const cipher = createCipheriv("aes-256-cbc", key, key.subarray(0, 16)).setAutoPadding(false);
+	return Buffer.concat([cipher.update(input), cipher.update(Buffer.alloc(padding, padding)), cipher.final()]);
+}
+
+function sendAnthropicText(response: ServerResponse, text: string): void {
+	response.writeHead(200, { "content-type": "text/event-stream" });
+	for (const event of [
+		{ type: "message_start", message: { id: "msg_test", type: "message", role: "assistant", model: "claude-haiku-4-5", content: [], usage: { input_tokens: 123, output_tokens: 0 } } },
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
+		{ type: "message_stop" },
+	]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+	response.end();
 }
 
 test("text extraction uses user for single chats and chatid for groups", () => {
@@ -109,16 +128,7 @@ test("real Pi SDK sends the reusable attachment prefix before the changing quest
 		const pieces: Buffer[] = [];
 		for await (const piece of request) pieces.push(piece);
 		payloads.push(JSON.parse(Buffer.concat(pieces).toString()));
-		response.writeHead(200, { "content-type": "text/event-stream" });
-		for (const event of [
-			{ type: "message_start", message: { id: "msg_test", type: "message", role: "assistant", model: "claude-haiku-4-5", content: [], usage: { input_tokens: 123, output_tokens: 0 } } },
-			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "42 [片段 1]" } },
-			{ type: "content_block_stop", index: 0 },
-			{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
-			{ type: "message_stop" },
-		]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-		response.end();
+		sendAnthropicText(response, "42 [片段 1]");
 	});
 	t.after(() => { server.closeAllConnections(); server.close(); });
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -278,10 +288,7 @@ test("企微大附件通过事件进站，原会话收到就绪、带证据问�
 	const source = `# 开头\n${"其他背景信息。\n".repeat(4_000)}# 末章\n验收代码 TAILMARKER，金额 188 元。\n`;
 	const prompts: Array<{ prompt: string; stablePrefix?: string }> = [];
 	const aesKey = Buffer.alloc(32, 3);
-	const input = Buffer.from(source);
-	const padding = 32 - input.length % 32;
-	const cipher = createCipheriv("aes-256-cbc", aesKey, aesKey.subarray(0, 16)).setAutoPadding(false);
-	const encrypted = Buffer.concat([cipher.update(input), cipher.update(Buffer.alloc(padding, padding)), cipher.final()]);
+	const encrypted = encryptWeComAttachment(Buffer.from(source), aesKey);
 	const inbox = createAttachmentInbox(config, runtime, {
 		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
 		fetchOptions: {
@@ -319,6 +326,107 @@ test("企微大附件通过事件进站，原会话收到就绪、带证据问�
 	say("doc-archive", "4");
 	await waitForWecom(() => transport.replies.some(({ content }) => content.includes("已保存到知识库")));
 	assert.equal(await readFile(path.join(dir, "obsidian", "report.md"), "utf8"), source);
+});
+
+test("企微加密图片支持管理员单聊的后续提问和图文消息，Pi SDK 向模型发送图片且不带工具", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-wecom-image-e2e-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const payloads: Array<{
+		messages: Array<{ role: string; content: Array<{ type: string; text?: string; source?: unknown }> }>;
+		tools?: unknown[];
+	}> = [];
+	const server = createServer(async (request, response) => {
+		const pieces: Buffer[] = [];
+		for await (const piece of request) pieces.push(piece);
+		payloads.push(JSON.parse(Buffer.concat(pieces).toString()));
+		sendAnthropicText(response, `图片答复 ${payloads.length}`);
+	});
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	const config = fakeConfig(dir);
+	config.thinkingLevel = "off";
+	config.adminUserids = ["u1"];
+	await writeFile(config.modelsJsonPath, JSON.stringify({ providers: { anthropic: {
+		baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "local-test-credential",
+	} } }));
+	const runtime = await createBotRuntime(config, "local-test-credential");
+	assert.match(runtime.model.baseUrl, /127\.0\.0\.1/);
+	assert.ok(runtime.model.input.includes("image"));
+
+	const { client, transport } = setup();
+	// A valid 2x2 PNG, sent without a filename, extension or image Content-Type.
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
+	const aesKey = Buffer.alloc(32, 11);
+	const encrypted = encryptWeComAttachment(Buffer.from(png, "base64"), aesKey);
+	const image = { url: "https://example.com/download", aeskey: aesKey.toString("base64") };
+	let downloads = 0;
+	const inbox = createAttachmentInbox(config, runtime, {
+		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
+		fetchOptions: {
+			resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+			fetchImpl: async () => { downloads++; return new Response(encrypted); },
+		},
+	});
+	client.start(async (message) => (await inbox.handleText(message, message.text)) ?? "普通会话",
+		(message, attachment) => inbox.receive(message, attachment));
+	t.after(async () => { client.stop(); await inbox.close(); });
+	const reply = (msgid: string) => transport.replies.find(({ frame, finish }) => (
+		finish && (frame as { body: { msgid: string } }).body.msgid === msgid
+	))?.content;
+	const pushText = () => transport.pushes.map(({ body }) => (body.markdown as { content: string }).content).join("\n");
+	const sendMixed = (msgid: string, items: unknown[]) => transport.emit("message.mixed", {
+		body: { ...frame(msgid).body, msgtype: "mixed", mixed: { msg_item: items } },
+	});
+
+	transport.emit("message.image", { body: { ...frame("group-image", "group", "team").body, msgtype: "image", image } });
+	transport.emit("message.image", { body: { ...frame("member-image").body, from: { userid: "member" }, msgtype: "image", image } });
+	await waitForWecom(() => !!reply("group-image") && !!reply("member-image"));
+	assert.match(reply("group-image")!, /管理员单聊/);
+	assert.match(reply("member-image")!, /管理员单聊/);
+	assert.equal(downloads, 0);
+	assert.deepEqual(transport.pushes, []);
+
+	const direct = { body: { ...frame("direct-image").body, msgtype: "image", image } };
+	transport.emit("message.image", direct);
+	transport.emit("message.image", direct);
+	await waitForWecom(() => !!reply("direct-image") && pushText().includes("已收到图片"));
+	await inbox.waitForIdle();
+	assert.match(reply("direct-image")!, /后台下载.*任务/s);
+	assert.match(pushText(), /(?:提取|识别).*文字/s);
+	assert.match(pushText(), /总结.*提问.*取消/s);
+	assert.equal(downloads, 1);
+	assert.equal(payloads.length, 0);
+
+	transport.emit("message.text", { body: { ...frame("image-question").body, text: { content: "图片的主要颜色是什么？" } } });
+	await waitForWecom(() => reply("image-question")?.includes("图片答复 1") === true);
+
+	const imageItem = { msgtype: "image", image };
+	sendMixed("many-images", [imageItem, imageItem]);
+	await waitForWecom(() => !!reply("many-images"));
+	assert.match(reply("many-images")!, /一张|单张|逐张|分别/);
+	assert.equal(downloads, 1);
+	sendMixed("captioned-image", [
+		{ msgtype: "text", text: { content: "请看这张图片。" } },
+		imageItem,
+		{ msgtype: "text", text: { content: "有几个像素？" } },
+	]);
+	await waitForWecom(() => pushText().includes("图片答复 2"));
+	assert.equal(downloads, 2);
+	assert.ok(transport.pushes.every(({ chatid }) => chatid === "u1"));
+
+	assert.equal(payloads.length, 2);
+	for (const { messages, tools } of payloads) {
+		assert.equal(tools?.length ?? 0, 0);
+		const user = messages.find(({ role }) => role === "user");
+		assert.deepEqual(user?.content.filter(({ type }) => type === "image"), [
+			{ type: "image", source: { type: "base64", media_type: "image/png", data: png } },
+		]);
+	}
+	const userText = (index: number) => payloads[index].messages.find(({ role }) => role === "user")?.content[0].text ?? "";
+	assert.match(userText(0), /图片的主要颜色是什么/);
+	assert.match(userText(1), /请看这张图片.*有几个像素/s);
 });
 
 async function waitForWecom(done: () => boolean): Promise<void> {

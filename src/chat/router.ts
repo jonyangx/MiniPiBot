@@ -186,6 +186,11 @@ export class ChatRouter {
 
 	private readonly queueMax: number;
 
+	/** Chat model choice for isolated tasks triggered by this chat. */
+	selectedModel(key: string): BotModel | undefined {
+		return this.selectedModels.get(key);
+	}
+
 	/** 该 key 是否有 turn 在途（含缓冲合并轮）。供调用方在提交前展示排队反馈。 */
 	isBusy(key: string): boolean {
 		return this.slots.get(key)?.running ?? false;

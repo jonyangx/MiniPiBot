@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { findPackageJSON } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Api, Context, Model, ModelsApiStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, Context, ImageContent, Model, ModelsApiStreamOptions } from "@earendil-works/pi-ai";
 import type {
 	AgentSession,
 	ModelRuntime,
@@ -219,6 +219,8 @@ export async function createBotSession(opts: {
 	memory?: MemoryScope;
 	loadExtensions?: boolean;
 	loadSkills?: boolean;
+	/** Let a constrained caller pass size-limited image data through without local decoding. */
+	resizeImages?: boolean;
 	webAccess?: boolean;
 	/** Background sessions share the process model budget while leaving a slot for interactive requests. */
 	workload?: ModelWorkload;
@@ -249,6 +251,7 @@ export async function createBotSession(opts: {
 		cacheWarming: "off",
 		compaction: { enabled: true },
 		retry: { enabled: true, maxRetries: 3 },
+		...(opts.resizeImages === undefined ? {} : { images: { autoResize: opts.resizeImages } }),
 	});
 
 	const loader = new DefaultResourceLoader({
@@ -359,7 +362,14 @@ export type TurnSession = Pick<AgentSession,
 export async function runTurn(
 	session: TurnSession,
 	text: string,
-	opts: { timeoutMs?: number; onDelta?: (delta: string) => void; onProgress?: ProgressSink; signal?: AbortSignal; timeoutPause?: TimeoutPause } = {},
+	opts: {
+		timeoutMs?: number;
+		onDelta?: (delta: string) => void;
+		onProgress?: ProgressSink;
+		signal?: AbortSignal;
+		timeoutPause?: TimeoutPause;
+		images?: ImageContent[];
+	} = {},
 ): Promise<TurnResult> {
 	const signal = opts.signal ?? modelWorkContext.getStore()?.signal;
 	if (signal?.aborted) return { text: "", timedOut: false, stopped: true };
@@ -417,7 +427,8 @@ export async function runTurn(
 		},
 	});
 	try {
-		await modelWorkContext.run({ ...modelWorkContext.getStore(), signal: requestAbort.signal }, () => session.prompt(text));
+		await modelWorkContext.run({ ...modelWorkContext.getStore(), signal: requestAbort.signal }, () =>
+			opts.images?.length ? session.prompt(text, { images: opts.images, expandPromptTemplates: false }) : session.prompt(text));
 	} finally {
 		try {
 			await session.waitForIdle(); // 包括 SDK 自动重试/队列，agent_settled 才算本轮完成

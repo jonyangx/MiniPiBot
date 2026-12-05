@@ -88,10 +88,6 @@ export async function serveMain(): Promise<void> {
 	// 聊天工具集每进程一份（claude_code 的 busy 锁是进程级单并发语义，必须保持单例）。
 	const toolset = buildChatToolset(config);
 	const client = enabled ? new WeComBotClient({ botId, secret }) : null;
-	const inbox = client ? createAttachmentInbox(config, runtime, {
-		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
-	}) : undefined;
-	await inbox?.restore();
 	const scriptGuards = { sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny };
 	// 审批卡直推（R2）通道回调：chatKey → 单聊 userid（群聊无审批）。
 	const pushApprovalCard = client
@@ -579,6 +575,11 @@ ${instruction}`),
 		const pickup = surveyBootState(config);
 		if (pickup) void selfRepair?.handlePickup(pickup);
 	}
+	const inbox = client ? createAttachmentInbox(config, runtime, {
+		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
+		selectedModel: ({ chatKey }) => router.selectedModel(chatKey),
+	}) : undefined;
+	await inbox?.restore();
 	client?.start(async (m) => {
 		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		const started = Date.now();

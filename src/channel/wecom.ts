@@ -1,4 +1,4 @@
-import AiBot, { generateReqId as sdkGenerateReqId } from "@wecom/aibot-node-sdk";
+import AiBot, { generateReqId as sdkGenerateReqId, type BaseMessage, type FileContent, type ImageContent, type MixedContent } from "@wecom/aibot-node-sdk";
 import type { AttachmentMessage, WeComAttachment } from "./attachments.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "../chat/ui.ts";
@@ -12,6 +12,7 @@ import { ICON } from "../chat/ui.ts";
  * - 收信：message.text 事件 → frame.body（TextMessage：单聊 key=from.userid，
  *   群聊 key=chatid）→ 会话 key 统一加 botId 前缀（`<botId>:u:<userid>` /
  *   `<botId>:g:<chatid>`），多 bot/多维度互不串。
+ * - 附件：message.file、message.image、单图 message.mixed，图文消息的文字作为图片说明。
  * - 回信：replyStream（Markdown，单帧 ≤20480 字节，超限分多条流式消息）。
  * - 主动推送（定时任务）：sendMessage(chatid, markdown)。
  * - msgid 去重（进程内有界 LRU，防断线重连后的重复投递）。
@@ -61,7 +62,7 @@ export class WeComBotClient {
 	private registered = false;
 	private connectedState: "connecting" | "connected" | "reconnecting" = "connecting";
 	private onMessage?: (m: IncomingTextMessage, frame: unknown) => Promise<string>;
-	private onFile?: (meta: AttachmentMessage, file: WeComAttachment) => Promise<string>;
+	private onAttachment?: (meta: AttachmentMessage, attachment: WeComAttachment) => Promise<string>;
 	private readonly seenMsgIds = new Set<string>();
 	private readonly msgIdOrder: string[] = [];
 
@@ -96,11 +97,11 @@ export class WeComBotClient {
 
 	/** 连接并注册消息处理；幂等（运行中重复调用不重复注册）。 */
 	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>,
-		onFile?: (meta: AttachmentMessage, file: WeComAttachment) => Promise<string>): void {
+		onAttachment?: (meta: AttachmentMessage, attachment: WeComAttachment) => Promise<string>): void {
 		if (this.running) return;
 		this.running = true;
 		this.onMessage = onMessage;
-		this.onFile = onFile;
+		this.onAttachment = onAttachment;
 		if (this.registered) { this.transport.connect(); return; }
 		this.registered = true;
 
@@ -153,17 +154,9 @@ export class WeComBotClient {
 				}
 			})();
 		});
-		this.transport.on("message.file", (frame: unknown) => {
-			const handle = this.onFile;
-			if (!this.running || !handle) return;
-			const message = extractFileMessage(frame);
-			if (!message || this.isDuplicate(message.msgid)) return;
-			const { attachment, ...meta } = message;
-			void handle({ ...meta, chatKey: this.fullKey(meta) }, attachment)
-				.catch(() => `${ICON.warn} 附件处理失败，请重新发送。`)
-				.then((answer) => this.replyText(frame, answer))
-				.catch(() => log.warn("[wecom] attachment reply failed"));
-		});
+		for (const event of ["message.file", "message.image", "message.mixed"]) {
+			this.transport.on(event, (frame: unknown) => { void this.handleAttachmentEvent(frame); });
+		}
 		this.transport.on("event.enter_chat", (frame: unknown) => {
 			void this.transport
 				.replyWelcome(frame, {
@@ -173,6 +166,29 @@ export class WeComBotClient {
 				.catch((err: unknown) => log.error("[wecom] welcome failed:", err));
 		});
 		this.transport.connect();
+	}
+
+	private async handleAttachmentEvent(frame: unknown): Promise<void> {
+		const handle = this.onAttachment;
+		if (!this.running || !handle) return;
+		const message = extractAttachmentMessage(frame);
+		if (!message || this.isDuplicate(message.msgid)) return;
+		let answer: string;
+		if ("error" in message) {
+			answer = message.error;
+		} else {
+			const { attachment, ...meta } = message;
+			try {
+				answer = await handle({ ...meta, chatKey: this.fullKey(meta) }, attachment);
+			} catch {
+				answer = `${ICON.warn} 附件处理失败，请重新发送。`;
+			}
+		}
+		try {
+			await this.replyText(frame, answer);
+		} catch {
+			log.warn("[wecom] attachment reply failed");
+		}
 	}
 
 	stop(): void {
@@ -266,21 +282,57 @@ export function extractTextMessage(frame: unknown): Omit<IncomingTextMessage, "c
 	};
 }
 
-/** Only direct file events supply attachment URLs. Quoted text stays in the text path. */
-function extractFileMessage(frame: unknown): (AttachmentMessage & { msgid: string; attachment: WeComAttachment }) | null {
-	const body = (frame as { body?: {
-		msgtype?: string; msgid?: string; chattype?: string; chatid?: string;
-		from?: { userid?: string }; file?: { url?: string; aeskey?: string };
-	} } | null)?.body;
-	if (body?.msgtype !== "file" || typeof body.file?.url !== "string" || !body.file.url) return null;
+type AttachmentBody = Pick<BaseMessage, "msgtype" | "msgid" | "chattype" | "chatid" | "from"> & {
+	file?: FileContent;
+	image?: ImageContent;
+	mixed?: MixedContent;
+};
+
+type AttachmentEvent = AttachmentMessage & { msgid: string } & (
+	{ attachment: WeComAttachment } | { error: string }
+);
+
+function readMedia(media: ImageContent | FileContent | undefined): WeComAttachment | undefined {
+	if (typeof media?.url !== "string" || !media.url.trim()) return undefined;
+	if (media.aeskey !== undefined && typeof media.aeskey !== "string") return undefined;
+	return { url: media.url, aesKey: media.aeskey };
+}
+
+function extractAttachmentMessage(frame: unknown): AttachmentEvent | null {
+	const body = (frame as { body?: AttachmentBody } | null)?.body;
+	if (!body) return null;
 	if (body.chattype !== "single" && body.chattype !== "group") return null;
-	if (body.file.aeskey !== undefined && typeof body.file.aeskey !== "string") return null;
 	const isGroup = body.chattype === "group";
 	const fromUserid = body.from?.userid;
 	const chatKey = isGroup ? body.chatid : fromUserid;
 	if (typeof fromUserid !== "string" || !fromUserid || typeof chatKey !== "string" || !chatKey) return null;
-	return { msgid: typeof body.msgid === "string" ? body.msgid : "", chatKey, fromUserid, isGroup,
-		attachment: { url: body.file.url, aesKey: body.file.aeskey } };
+	const meta = { msgid: typeof body.msgid === "string" ? body.msgid : "", chatKey, fromUserid, isGroup };
+	if (body.msgtype === "file") {
+		const attachment = readMedia(body.file);
+		return attachment ? { ...meta, attachment } : null;
+	}
+
+	const invalidImage = `${ICON.warn} 未能读取图片信息，请重新发送图片。`;
+	if (body.msgtype === "image") {
+		const attachment = readMedia(body.image);
+		return attachment ? { ...meta, attachment: { ...attachment, kind: "image" } } : { ...meta, error: invalidImage };
+	}
+	if (body.msgtype !== "mixed") return null;
+	const items = body.mixed?.msg_item;
+	if (!Array.isArray(items)) return { ...meta, error: invalidImage };
+	const images = items.filter((item) => item?.msgtype === "image");
+	if (images.length === 0) return null;
+	if (images.length > 1) return { ...meta, error: `${ICON.info} 请每条消息只发送一张图片，再附上你的问题。` };
+	const attachment = readMedia(images[0].image);
+	if (!attachment) return { ...meta, error: invalidImage };
+	const captions: string[] = [];
+	for (const item of items) {
+		if (item?.msgtype !== "text" || typeof item.text?.content !== "string") continue;
+		const caption = item.text.content.trim();
+		if (caption) captions.push(caption);
+	}
+	const caption = captions.join("\n");
+	return { ...meta, attachment: { ...attachment, kind: "image", ...(caption ? { caption } : {}) } };
 }
 
 /** 按 UTF-8 code point 边界切分，保证不劈开多字节字符。 */
