@@ -1,5 +1,6 @@
 import path from "node:path";
 import { canonicalCommandParts } from "../../tools/bash.ts";
+import { parseCommandSegments } from "../../tools/risk.ts";
 import { readConfigObjectSafe } from "../config/config-files.ts";
 import { updateRuntimeSection } from "../config/runtime-config.ts";
 import { log } from "../infra/logger.ts";
@@ -109,27 +110,38 @@ export class ApprovalRules {
 	 * 规则命中判定（信封/规则免审层调用；命中即记录 hit 并审计）。
 	 * 族匹配：程序名 + 子命令（第一位置参数）+ flag 集全等——位置参数不参与
 	 * （`npm run <script>` 语义：script 名变化不换族）；flag 集必须全等（fail-closed 收窄）。
+	 * **全段匹配**：链式命令（&&/;//||）的每一段都必须命中某条规则——整条命令按空白
+	 * 规范化会让第二段成为首段位置参数、绕过族判定（评审修复 2026-12）。
 	 * 返回命中的规则；未命中 undefined。调用方必须先用 risk 排除删除类/网络外发类
 	 * （本方法不再重复判定——删除类命令即使匹配规则也由调用方拒绝）。
 	 */
 	match(chatKey: string, command: string, cwd: string): ApprovalRule | undefined {
 		const rules = this.load();
-		const candidate = canonicalCommandParts(command);
-		for (const rule of rules) {
-			if (rule.workspaceRoot !== cwd) continue;
-			const pattern = canonicalCommandParts(rule.pattern);
-			if (pattern.exec !== candidate.exec) continue;
-			if ((pattern.positional[0] ?? "") !== (candidate.positional[0] ?? "")) continue;
-			const pf = new Set(pattern.flags);
-			const cf = new Set(candidate.flags);
-			if (pf.size !== cf.size || ![...pf].every((f) => cf.has(f))) continue;
+		const segments = parseCommandSegments(command).filter((seg) => seg.exec);
+		if (!rules.length || !segments.length) return undefined;
+		const matched = new Set<ApprovalRule>();
+		for (const seg of segments) {
+			const candidate = canonicalCommandParts(seg.raw);
+			const hit = rules.find((rule) => {
+				if (rule.workspaceRoot !== cwd) return false;
+				const pattern = canonicalCommandParts(rule.pattern);
+				if (pattern.exec !== candidate.exec) return false;
+				if ((pattern.positional[0] ?? "") !== (candidate.positional[0] ?? "")) return false;
+				const pf = new Set(pattern.flags);
+				const cf = new Set(candidate.flags);
+				return pf.size === cf.size && [...pf].every((f) => cf.has(f));
+			});
+			if (!hit) return undefined;
+			matched.add(hit);
+		}
+		for (const rule of matched) {
 			rule.hits++;
 			rule.lastHit = this.now();
-			this.save();
-			log.info("[approval-rules] auto-allow by rule", { chatKey, id: rule.id, pattern: rule.pattern });
-			return rule;
 		}
-		return undefined;
+		this.save();
+		const first = [...matched][0]!;
+		log.info("[approval-rules] auto-allow by rule", { chatKey, id: first.id, pattern: first.pattern, segments: segments.length });
+		return first;
 	}
 
 	/** 建议阈值检查（决策记录后调用）：达标且无既有规则/冷却 → 返回建议（gate 推卡）。 */

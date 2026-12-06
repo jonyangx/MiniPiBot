@@ -1,6 +1,7 @@
 import { createOneShotAsk, type BotModel } from "../src/agent/session.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { canonicalCommandParts } from "./bash.ts";
+import { hasStructuredSideEffect, parseCommandSegments } from "./risk.ts";
 import { log } from "../src/infra/logger.ts";
 
 /** 自动审查判决（OpenClaw auto 模式的借鉴移植）：allow=本次放行 / deny=拒并给理由 / ask=交人工审批。 */
@@ -36,16 +37,22 @@ export function hasSideEffectPattern(command: string, extra: string[] = []): boo
 	return patterns.some((pattern) => lines.some((line) => line.includes(pattern)));
 }
 
-/** 侧效果后置校验：reviewer 判 allow 时调用——具副作用的 allow 降级为 ask（D2 裁定：不信任模型输出）。 */
+/**
+ * 侧效果后置校验：reviewer 判 allow 时调用——具副作用的 allow 降级为 ask（D2 裁定：不信任模型输出）。
+ * BRD-014 R5 起主判定为结构化解析（程序名精确匹配——`steep` 不误判 `tee`、GET curl 不误判）；
+ * env 追加清单（MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS）保持子串 fallback（运营者显式模式不受解析器限制）。
+ * 默认子串清单不再参与 allow 降级（评审修复 2026-12：裸 `tee`/`>` 子串误伤 grep committee 等只读查询）；
+ * hasSideEffectPattern 保留供运营者诊断与既有测试。
+ */
 export function downgradeAllowIfSideEffect(
 	verdict: ExecReviewVerdict,
 	command: string,
 	extra: string[] = [],
 ): ExecReviewVerdict {
 	if (verdict.verdict !== "allow") return verdict;
-	if (!hasSideEffectPattern(command, extra)) return verdict;
-	const reason = `模型判 allow 但命令文本含副作用模式（写/删/装包/提交/网络外发类），已升级人工确认。原判理由：${verdict.reason || "（无）"}`;
-	log.info("[exec-reviewer] allow downgraded to ask (side-effect pattern)", { command: command.slice(0, 120) });
+	if (!hasStructuredSideEffect(parseCommandSegments(command), extra)) return verdict;
+	const reason = `模型判 allow 但命令具副作用（写/删/装包/提交/网络外发类），已升级人工确认。原判理由：${verdict.reason || "（无）"}`;
+	log.info("[exec-reviewer] allow downgraded to ask (structured side-effect)", { command: command.slice(0, 120) });
 	return { verdict: "ask", reason };
 }
 

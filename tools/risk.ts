@@ -109,14 +109,16 @@ function parseSegment(raw: string): CommandSegment {
 		}
 		if (ch === '"' || ch === "'") { quote = ch; continue; }
 		if (/\s/.test(ch)) { pushBuf(); continue; }
-		// 重定向运算符（含紧贴写法 2>/dev/null、>>file）
+		// 重定向运算符（含紧贴写法 2>/dev/null、>>file）；4 字符 2>&1 必须先于短 op 匹配
+		// （"2>" 子串会抢先命中，剩余 "&1" 被误判为写盘目标——评审修复 2026-12）
+		const four = clipped.slice(i, i + 4);
 		const two = clipped.slice(i, i + 2);
 		const three = clipped.slice(i, i + 3);
-		if (REDIRECT_OPS.has(three) || REDIRECT_OPS.has(two) || ch === ">" || ch === "<") {
+		if (four === "2>&1" || REDIRECT_OPS.has(three) || REDIRECT_OPS.has(two) || ch === ">" || ch === "<") {
 			pushBuf();
 			// 2>&1 复制语义不算写盘目标
+			if (four === "2>&1") { i += 3; continue; }
 			const op = REDIRECT_OPS.has(three) ? three : REDIRECT_OPS.has(two) ? two : ch;
-			if (op === "2>&1") { i += 3; continue; }
 			i += op.length;
 			// 目标：跳过空白取下一个 token
 			while (i < clipped.length && /\s/.test(clipped[i]!)) i++;
@@ -130,7 +132,10 @@ function parseSegment(raw: string): CommandSegment {
 				if (/\s/.test(c)) break;
 				target += c;
 			}
-			if (target) redirects.push({ op, target });
+			if (target) {
+				// &1/&2 = fd 复制（含空格写法 `2> &1`），不是写盘目标
+				if (target !== "&1" && target !== "&2") redirects.push({ op, target });
+			}
 			continue;
 		}
 		buf += ch;
@@ -299,23 +304,24 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 		if (results.length >= IMPACT_MAX_ENTRIES) return;
 		const part = parts[idx]!;
 		if (part === "**") {
-			// ** 递归：当前层 + 所有子层（深度封顶 8）
-			const collect = (base: string, relBase: string, depth: number): void => {
+			// ** 递归：剩余模式在本层与所有子层匹配（深度封顶 8）。基路径统一用 cwd 相对
+			// rel 累积（旧实现内层以 e.name 重解析，二层以下误落 cwd 根）。
+			// 尾部 ** = 枚举前缀下全部条目（文件+目录，bash globstar 语义）——旧实现
+			// 两分支同码 + 越界 walk 抛 TypeError，影响预览与 /undo 快照全空（评审修复 2026-12）。
+			const trailing = idx + 1 >= parts.length;
+			const collect = (relBase: string, depth: number): void => {
 				if (depth > 8 || results.length >= IMPACT_MAX_ENTRIES) return;
-				if (idx + 1 >= parts.length) {
-					// **/file 形态在本层与子层找剩余模式
-					walk(base, idx + 1, relBase);
-				} else {
-					walk(base, idx + 1, relBase);
-				}
+				if (!trailing) walk(relBase, idx + 1, relBase);
 				let entries: fs.Dirent[] = [];
-				try { entries = fs.readdirSync(path.resolve(cwd, base), { withFileTypes: true }); } catch { return; }
+				try { entries = fs.readdirSync(path.resolve(cwd, relBase || "."), { withFileTypes: true }); } catch { return; }
 				for (const e of entries) {
 					if (results.length >= IMPACT_MAX_ENTRIES) return;
-					if (e.isDirectory()) collect(e.name, relBase ? `${relBase}/${e.name}` : e.name, depth + 1);
+					const childRel = relBase ? `${relBase}/${e.name}` : e.name;
+					if (trailing) results.push(childRel);
+					if (e.isDirectory()) collect(childRel, depth + 1);
 				}
 			};
-			collect(dir, rel, 0);
+			collect(rel, 0);
 			return;
 		}
 		let entries: fs.Dirent[] = [];

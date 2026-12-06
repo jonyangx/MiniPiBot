@@ -99,7 +99,27 @@ test("direct file events preserve URL and key, share deduplication and return a 
 	transport.emit("message.file", { body: { ...event.body, msgid: "bad", file: { url: 42 } } });
 	await flush();
 	assert.deepEqual(calls, [["bot1:u:u1", "u1", false, { url: file.url, aesKey: file.aeskey }]]);
-	assert.deepEqual(transport.replies.map(({ content }) => content), ["请确认附件操作"]);
+	// 无效 file 事件不再静默丢弃——回复错误提示（评审修复 2026-12，与图片路径行为一致；
+	// 错误提示同步直达，附件回执经 inbox 异步后到）
+	assert.deepEqual(transport.replies.map(({ content }) => content), ["⚠️ 未能读取文件信息，请重新发送文件。", "请确认附件操作"]);
+	client.stop();
+});
+
+test("纯文本 mixed 消息回退文本处理链路，不再静默丢弃（评审修复 2026-12）", async () => {
+	const { transport, client } = setup();
+	const texts: string[] = [];
+	client.start(async (m) => { texts.push(m.text); return `收到：${m.text}`; }, async () => "不应进入附件处理");
+	const mixedBody = { ...frame("mixed-text").body, msgtype: "mixed", mixed: { msg_item: [
+		{ msgtype: "text", text: { content: "第一段。" } },
+		{ msgtype: "text", text: { content: "第二段。" } },
+	] } };
+	transport.emit("message.mixed", { body: mixedBody });
+	// 无文本无图片：回复通用提示，不进文本链路
+	transport.emit("message.mixed", { body: { ...frame("mixed-empty").body, msgtype: "mixed", mixed: { msg_item: [] } } });
+	await flush();
+	assert.deepEqual(texts, ["第一段。\n第二段。"], "文本内容进文本处理器");
+	assert.match(transport.replies.find(({ frame: f }) => (f as { body: { msgid: string } }).body.msgid === "mixed-text")?.content ?? "", /收到：第一段/);
+	assert.match(transport.replies.find(({ frame: f }) => (f as { body: { msgid: string } }).body.msgid === "mixed-empty")?.content ?? "", /未能识别/);
 	client.stop();
 });
 
@@ -420,7 +440,8 @@ test("企微加密图片支持管理员单聊的后续提问和图文消息，Pi
 	for (const { messages, tools } of payloads) {
 		assert.equal(tools?.length ?? 0, 0);
 		const user = messages.find(({ role }) => role === "user");
-		assert.deepEqual(user?.content.filter(({ type }) => type === "image"), [
+		// cache_control 缓存断点是既有设计（证据前缀可复用）——比较时剥离再断言图片块形态
+		assert.deepEqual(user?.content.filter(({ type }) => type === "image").map(({ source }) => ({ type: "image", source })), [
 			{ type: "image", source: { type: "base64", media_type: "image/png", data: png } },
 		]);
 	}

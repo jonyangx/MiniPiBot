@@ -135,23 +135,7 @@ export class WeComBotClient {
 					log.warn("[wecom] duplicate msgid skipped:", msg.msgid);
 					return;
 				}
-				const chatKey = this.fullKey(msg);
-				// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
-				log.info("[wecom] message", { chatKey, msgid: msg.msgid });
-				// 一条消息一条流式气泡：进度提示与最终答复共用 streamId（内容覆写）。
-				const streamId = this.newReqId("stream");
-				let answer: string;
-				try {
-					answer = await this.onMessage!({ ...msg, chatKey, onProgress: (hint) => this.streamHint(frame, streamId, hint) }, frame);
-				} catch (err) {
-					log.error("[wecom] onMessage failed:", err);
-					answer = `${ICON.error} 处理消息时出错，请稍后重试。`;
-				}
-				try {
-					await this.replyText(frame, answer, streamId);
-				} catch (err) {
-					log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
-				}
+				await this.runTextFlow(frame, msg);
 			})();
 		});
 		for (const event of ["message.file", "message.image", "message.mixed"]) {
@@ -168,11 +152,45 @@ export class WeComBotClient {
 		this.transport.connect();
 	}
 
+	/** 文本流（message.text 与纯文本 mixed 共用）：一条消息一条流式气泡——进度提示与最终答复共用 streamId（内容覆写）。 */
+	private async runTextFlow(frame: unknown, msg: { msgid: string; chatKey: string; chatid?: string; isGroup: boolean; fromUserid: string; text: string }): Promise<void> {
+		const chatKey = this.fullKey(msg);
+		// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
+		log.info("[wecom] message", { chatKey, msgid: msg.msgid });
+		const streamId = this.newReqId("stream");
+		let answer: string;
+		try {
+			answer = await this.onMessage!({ ...msg, chatKey, onProgress: (hint) => this.streamHint(frame, streamId, hint) }, frame);
+		} catch (err) {
+			log.error("[wecom] onMessage failed:", err);
+			answer = `${ICON.error} 处理消息时出错，请稍后重试。`;
+		}
+		try {
+			await this.replyText(frame, answer, streamId);
+		} catch (err) {
+			log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
+		}
+	}
+
 	private async handleAttachmentEvent(frame: unknown): Promise<void> {
 		const handle = this.onAttachment;
 		if (!this.running || !handle) return;
 		const message = extractAttachmentMessage(frame);
 		if (!message || this.isDuplicate(message.msgid)) return;
+		if ("textOnly" in message) {
+			// 纯文本 mixed（无图片项）：回退文本处理链路（去重在上方已完成）
+			if (this.onMessage) {
+				await this.runTextFlow(frame, {
+					msgid: message.msgid,
+					chatKey: message.chatKey,
+					chatid: message.isGroup ? message.chatKey : undefined,
+					isGroup: message.isGroup,
+					fromUserid: message.fromUserid,
+					text: message.textOnly,
+				});
+			}
+			return;
+		}
 		let answer: string;
 		if ("error" in message) {
 			answer = message.error;
@@ -289,7 +307,7 @@ type AttachmentBody = Pick<BaseMessage, "msgtype" | "msgid" | "chattype" | "chat
 };
 
 type AttachmentEvent = AttachmentMessage & { msgid: string } & (
-	{ attachment: WeComAttachment } | { error: string }
+	{ attachment: WeComAttachment } | { error: string } | { textOnly: string }
 );
 
 function readMedia(media: ImageContent | FileContent | undefined): WeComAttachment | undefined {
@@ -309,7 +327,8 @@ function extractAttachmentMessage(frame: unknown): AttachmentEvent | null {
 	const meta = { msgid: typeof body.msgid === "string" ? body.msgid : "", chatKey, fromUserid, isGroup };
 	if (body.msgtype === "file") {
 		const attachment = readMedia(body.file);
-		return attachment ? { ...meta, attachment } : null;
+		// 文件信息无效同样回错误提示——与图片路径一致，不静默丢弃（评审修复 2026-12）
+		return attachment ? { ...meta, attachment } : { ...meta, error: `${ICON.warn} 未能读取文件信息，请重新发送文件。` };
 	}
 
 	const invalidImage = `${ICON.warn} 未能读取图片信息，请重新发送图片。`;
@@ -321,7 +340,17 @@ function extractAttachmentMessage(frame: unknown): AttachmentEvent | null {
 	const items = body.mixed?.msg_item;
 	if (!Array.isArray(items)) return { ...meta, error: invalidImage };
 	const images = items.filter((item) => item?.msgtype === "image");
-	if (images.length === 0) return null;
+	if (images.length === 0) {
+		// 纯文本 mixed（无图片项）：提取文本回退文本处理链路——不再静默丢弃（评审修复 2026-12）
+		const texts: string[] = [];
+		for (const item of items) {
+			if (item?.msgtype !== "text" || typeof item.text?.content !== "string") continue;
+			const content = item.text.content.trim();
+			if (content) texts.push(content);
+		}
+		if (texts.length) return { ...meta, textOnly: texts.join("\n") };
+		return { ...meta, error: `${ICON.info} 未能识别消息中的图片或文本，请重新发送。` };
+	}
 	if (images.length > 1) return { ...meta, error: `${ICON.info} 请每条消息只发送一张图片，再附上你的问题。` };
 	const attachment = readMedia(images[0].image);
 	if (!attachment) return { ...meta, error: invalidImage };

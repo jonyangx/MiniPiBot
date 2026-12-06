@@ -74,7 +74,7 @@ test("副作用模式：写/删/装包/提交/网络外发命中；只读命令�
 test("downgradeAllowIfSideEffect：allow+副作用 → ask（附降级理由）；allow+只读 → 保持；deny/ask 原样透传", () => {
 	const downgraded = downgradeAllowIfSideEffect({ verdict: "allow", reason: "只读命令" }, "npm install left-pad");
 	assert.equal(downgraded.verdict, "ask");
-	assert.match(downgraded.reason, /副作用模式/);
+	assert.match(downgraded.reason, /副作用/, "降级理由含副作用说明");
 	assert.match(downgraded.reason, /只读命令/, "原判理由保留在降级说明");
 	const kept = downgradeAllowIfSideEffect({ verdict: "allow", reason: "ok" }, "git status");
 	assert.equal(kept.verdict, "allow");
@@ -82,6 +82,16 @@ test("downgradeAllowIfSideEffect：allow+副作用 → ask（附降级理由）�
 	assert.equal(denied.verdict, "deny", "deny 原样");
 	const asked = downgradeAllowIfSideEffect({ verdict: "ask", reason: "r" }, "mv a b");
 	assert.equal(asked.verdict, "ask", "ask 原样");
+	// BRD-014 R5 结构化判定（评审修复 2026-12）：裸 "tee"/">" 子串不再误伤只读查询
+	const falsePositive = downgradeAllowIfSideEffect({ verdict: "allow", reason: "只读" }, "grep committee roster.txt");
+	assert.equal(falsePositive.verdict, "allow", "含 tee 子串的只读查询不再误降级");
+	const falsePositiveGt = downgradeAllowIfSideEffect({ verdict: "allow", reason: "只读" }, "git log --oneline -5");
+	assert.equal(falsePositiveGt.verdict, "allow", "无副作用命令不再因清单子串误降级");
+	const keptDup = downgradeAllowIfSideEffect({ verdict: "allow", reason: "只读" }, "npm test 2>&1 | head -20");
+	assert.equal(keptDup.verdict, "allow", "2>&1 fd 复制不算写（结构化判定）");
+	// env 追加清单保持子串 fallback（运营者显式模式不受解析器限制）
+	const envExtra = downgradeAllowIfSideEffect({ verdict: "allow", reason: "r" }, "mytool run", ["mytool"]);
+	assert.equal(envExtra.verdict, "ask", "env 追加模式仍命中");
 });
 
 test("R2 全链：exec-reviewer 判 allow 的副作用命令被降级（fake ask 注入）", async () => {

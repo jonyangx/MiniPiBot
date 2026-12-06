@@ -5,14 +5,14 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { ApprovalEnvelopes, type TaskPlan } from "../../src/chat/approval-envelope.ts";
 import { ApprovalRules } from "../../src/chat/approval-rules.ts";
 import { ApprovalStats, familyKey } from "../../src/chat/approval-stats.ts";
-import { ApprovalUndoStore } from "../../src/chat/approval-undo.ts";
+import { ApprovalUndoStore, listWorkspaceFilesUnder } from "../../src/chat/approval-undo.ts";
 import { assessRisk, parseCommandSegments } from "../../tools/risk.ts";
 import { writeJsonAtomic } from "../../src/config/config-files.ts";
 
@@ -82,6 +82,19 @@ test("信封 describe 与 hits 计数（R9 审计）", () => {
 	rmSync(ws, { recursive: true, force: true });
 });
 
+test("信封：链式命令全段校验——第二段族不在信封内即不命中（评审修复 2026-12）", () => {
+	const ws = tmp("env-chain");
+	const envelopes = new ApprovalEnvelopes({ now: () => 1_000_000 });
+	envelopes.register("bot:u:e", { goal: "跑测试", steps: [], expectedCommands: ["npm test", "ls src"], paths: [] }, ws);
+	const riskOf = (c: string) => assessRisk(parseCommandSegments(c));
+	// 第二段越权（write 类不在 delete/network 排除内，靠全段族校验拦截）
+	assert.equal(envelopes.allows("bot:u:e", "npm test && chmod -R 777 ~", ws, riskOf("npm test && chmod -R 777 ~")), undefined, "链式第二段越权不放行");
+	assert.equal(envelopes.allows("bot:u:e", "npm test; pkill -f sshd", ws, riskOf("npm test; pkill -f sshd")), undefined, "分号链第二段越权不放行");
+	// 两段都在信封族内 → 命中
+	assert.ok(envelopes.allows("bot:u:e", "npm test && ls src", ws, riskOf("npm test && ls src")), "全段命中放行");
+	rmSync(ws, { recursive: true, force: true });
+});
+
 /* ---------------- R7 规则学习 ---------------- */
 
 function seedConfig(stateDir: string, approval?: Record<string, unknown>): void {
@@ -145,6 +158,28 @@ test("规则：建议忽略进冷却、/deny 落在建议上走 dismiss（R7）"
 	assert.equal(rules.dismissSuggestion("bot:u:a"), false);
 	now += 8 * 86_400_000;
 	assert.ok(rules.maybeSuggest("bot:u:a", "cargo build", ws, 4, 0), "冷却过期重新建议");
+	rmSync(state, { recursive: true, force: true });
+	rmSync(ws, { recursive: true, force: true });
+});
+
+test("规则：链式命令全段匹配——每段都命中规则才放行（评审修复 2026-12）", () => {
+	const now = 1_770_000_000_000;
+	const state = tmp("rules-chain-state");
+	const ws = tmp("rules-chain-ws");
+	seedConfig(state, { rules: [
+		{ id: "r1", pattern: "npm test", workspaceRoot: ws, createdAt: now, hits: 0, lastHit: 0 },
+		{ id: "r2", pattern: "git commit", workspaceRoot: ws, createdAt: now, hits: 0, lastHit: 0 },
+	] });
+	const rules = new ApprovalRules({ stateDir: state, now: () => now });
+	// 第二段无规则 → 整条不放行（旧实现按空白切分整条命令，第二段混进位置参数绕过族判定）
+	assert.equal(rules.match("bot:u:a", "npm test && pkill -f sshd", ws), undefined, "链式第二段越权不放行");
+	// 两段各有规则 → 放行（flag 集全等语义：无 flag 命中；命中两条规则各计 1 次）
+	const hit = rules.match("bot:u:a", "git commit && npm test", ws);
+	assert.ok(hit, "全段命中放行");
+	const doc = JSON.parse(readFileSync(path.join(state, "config.json"), "utf8"));
+	const hits = Object.fromEntries(doc.approval.rules.map((r: { id: string; hits: number }) => [r.id, r.hits]));
+	assert.equal(hits.r1, 1, "npm test 规则计数");
+	assert.equal(hits.r2, 1, "git commit 规则计数");
 	rmSync(state, { recursive: true, force: true });
 	rmSync(ws, { recursive: true, force: true });
 });
@@ -236,4 +271,42 @@ test("撤销：越出工作区的路径不快照（D7 工作区文件操作承�
 	assert.equal(entry!.files.length, 0, "越出工作区不快照文件内容");
 	rmSync(ws, { recursive: true, force: true });
 	rmSync(state, { recursive: true, force: true });
+});
+
+test("撤销：执行后补记新建文件（recordCreated 接线 + mv/cp 目标差集，评审修复 2026-12）", () => {
+	const ws = tmp("undo-created-ws");
+	const state = tmp("undo-created-state");
+	mkdirSync(path.join(ws, "src"), { recursive: true });
+	writeFileSync(path.join(ws, "src", "a.txt"), "a");
+	writeFileSync(path.join(ws, "src", "b.txt"), "b");
+	const undo = new ApprovalUndoStore({ stateDir: state, now: () => 1_000_000, ttlMs: 60_000 });
+	// 快照：受影响清单只含源（目的地不计——既有定案），src/a.txt、src/b.txt 备份
+	const id = undo.snapshot("bot:u:a", 7, "cp -r src build", ws, ["src"]);
+	assert.ok(id);
+	// 执行后补记：目标 build/ 此前不存在 → 其下全部为新建（recordCreated 由 approval.ts 接线）
+	undo.recordCreated(id!, ["build/src/a.txt", "build/src/b.txt"]);
+	// 模拟执行：复制产生 build/src/*
+	mkdirSync(path.join(ws, "build", "src"), { recursive: true });
+	writeFileSync(path.join(ws, "build", "src", "a.txt"), "a");
+	writeFileSync(path.join(ws, "build", "src", "b.txt"), "b");
+	// 撤销：恢复源 + 删除全部复制产物
+	const receipt = undo.undo(id!);
+	assert.match(receipt, /删除 2 个本次新建文件/, "补记的复制产物进撤销清单");
+	assert.equal(existsSync(path.join(ws, "build/src/a.txt")), false, "复制的文件已删除");
+	assert.equal(existsSync(path.join(ws, "build/src/b.txt")), false, "复制的文件已删除");
+	assert.equal(readFileSync(path.join(ws, "src/a.txt"), "utf8"), "a", "源文件恢复");
+	rmSync(ws, { recursive: true, force: true });
+	rmSync(state, { recursive: true, force: true });
+});
+
+test("listWorkspaceFilesUnder：有界枚举 + symlink 不跟随（recordCreated 辅助）", () => {
+	const ws = tmp("undo-list-ws");
+	mkdirSync(path.join(ws, "dir", "nested"), { recursive: true });
+	writeFileSync(path.join(ws, "dir", "f1.txt"), "1");
+	writeFileSync(path.join(ws, "dir", "nested", "f2.txt"), "2");
+	symlinkSync(path.join(ws, "dir", "f1.txt"), path.join(ws, "dir", "link.txt"));
+	const files = listWorkspaceFilesUnder(ws, "dir");
+	assert.deepEqual(files.sort(), ["dir/f1.txt", "dir/nested/f2.txt"], "常规文件枚举、symlink 跳过");
+	assert.equal(listWorkspaceFilesUnder(ws, "missing").length, 0, "目录不存在返回空");
+	rmSync(ws, { recursive: true, force: true });
 });

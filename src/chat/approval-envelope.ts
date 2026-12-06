@@ -101,7 +101,8 @@ export class ApprovalEnvelopes {
 	 * 信封命中判定（门禁链在 reviewer 之前调用）：
 	 * - chatKey 活信封存在且未过期；
 	 * - cwd 必须等于信封工作区（换工作区不命中）；
-	 * - 首段命令族命中；位置参数中的路径形态 token 必须落在信封路径前缀内；
+	 * - **每一段**命令族命中（链式命令 &&/;//|| 只查首段会让第二段起绕过 reviewer
+	 *   与审批卡——评审修复 2026-12）；位置参数中的路径形态 token 必须落在信封路径前缀内；
 	 * - risk.category 为 delete/network → 永不命中（调用方传入 assessRisk 结果）。
 	 * 命中返回信封（调用方审计/计数），否则 undefined。
 	 */
@@ -111,20 +112,22 @@ export class ApprovalEnvelopes {
 		if (risk.category === "delete" || risk.category === "network") return undefined;
 		if (path.resolve(cwd) !== path.resolve(envelope.workspaceRoot)) return undefined;
 		const segments = parseCommandSegments(command);
-		const seg = segments[0];
-		if (!seg?.exec) return undefined;
-		const family = [seg.exec, seg.subcommand ?? ""].filter(Boolean).join(" ");
-		if (!envelope.families.includes(family)) return undefined;
-		// 路径约束：位置参数中「路径形态」的 token（含 / 或 \ 或以 ./ ../ 开头）必须落在前缀内
-		for (const token of seg.tokens.slice(0, MAX_PATH_TOKENS)) {
-			if (!isPathLike(token)) continue;
-			if (!envelope.pathPrefixes.length) return undefined; // 信封未声明路径 → 路径形态命令不放行
-			const abs = path.isAbsolute(token) ? token : path.resolve(envelope.workspaceRoot, token);
-			const real = safeReal(abs);
-			if (!envelope.pathPrefixes.some((prefix) => real === prefix || real.startsWith(`${prefix}${path.sep}`))) return undefined;
+		if (!segments.length) return undefined;
+		for (const seg of segments) {
+			if (!seg.exec) return undefined;
+			const family = [seg.exec, seg.subcommand ?? ""].filter(Boolean).join(" ");
+			if (!envelope.families.includes(family)) return undefined;
+			// 路径约束：位置参数中「路径形态」的 token（含 / 或 \ 或以 ./ ../ 开头）必须落在前缀内
+			for (const token of seg.tokens.slice(0, MAX_PATH_TOKENS)) {
+				if (!isPathLike(token)) continue;
+				if (!envelope.pathPrefixes.length) return undefined; // 信封未声明路径 → 路径形态命令不放行
+				const abs = path.isAbsolute(token) ? token : path.resolve(envelope.workspaceRoot, token);
+				const real = safeReal(abs);
+				if (!envelope.pathPrefixes.some((prefix) => real === prefix || real.startsWith(`${prefix}${path.sep}`))) return undefined;
+			}
 		}
 		envelope.hits++;
-		log.info("[approval-envelope] auto-allow", { chatKey, command: command.slice(0, 120), family, hits: envelope.hits });
+		log.info("[approval-envelope] auto-allow", { chatKey, command: command.slice(0, 120), segments: segments.length, hits: envelope.hits });
 		return envelope;
 	}
 

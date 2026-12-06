@@ -57,6 +57,29 @@ export function undoEntryId(chatKey: string, seq: number): string {
 	return `${safe}-${seq}-${Date.now().toString(36)}`;
 }
 
+/**
+ * 有界枚举目录下的常规文件（相对 root 的 POSIX 路径；封顶 cap、深度封顶 8）。
+ * 供执行前后的「新建文件」差集扫描使用（recordCreated 接线，评审修复 2026-12）；
+ * symlink 不跟随（防循环/越界）。
+ */
+export function listWorkspaceFilesUnder(root: string, relDir: string, cap = 200): string[] {
+	const results: string[] = [];
+	const walk = (rel: string, depth: number): void => {
+		if (results.length >= cap || depth > 8) return;
+		let entries: fs.Dirent[] = [];
+		try { entries = fs.readdirSync(path.resolve(root, rel || "."), { withFileTypes: true }); } catch { return; }
+		for (const e of entries) {
+			if (results.length >= cap) return;
+			if (e.isSymbolicLink()) continue;
+			const childRel = rel ? `${rel}/${e.name}` : e.name;
+			if (e.isFile()) { results.push(childRel); continue; }
+			if (e.isDirectory()) walk(childRel, depth + 1);
+		}
+	};
+	walk(relDir, 0);
+	return results;
+}
+
 export class ApprovalUndoStore {
 	private readonly now: () => number;
 	private readonly ttlMs: number;
@@ -169,11 +192,12 @@ export class ApprovalUndoStore {
 		return best;
 	}
 
-	/** 记录「本次新建」文件（快照时不存在的受影响路径）：撤销时删除。 */
+	/** 记录「本次新建」文件（快照时不存在的受影响路径 + 执行后补记的新建文件）：撤销时删除。 */
 	recordCreated(id: string, createdRelPaths: string[]): void {
 		const entry = this.entries.get(id);
 		if (!entry) return;
-		for (const rel of createdRelPaths.slice(0, this.maxFilesPerEntry)) {
+		const capacity = Math.max(0, this.maxFilesPerEntry - entry.files.length);
+		for (const rel of createdRelPaths.slice(0, capacity)) {
 			entry.files.push({ rel, backup: "", existed: false });
 		}
 	}

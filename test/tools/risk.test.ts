@@ -3,10 +3,15 @@
  * 纯函数矩阵：分段解析 / 风险分级 / 影响预览 / 误判防护（tee /dev/null、steep）。
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import {
 	assessRisk,
 	collectAffectedPaths,
+	expandGlob,
 	hasStructuredSideEffect,
 	impactPreview,
 	isDeletionClass,
@@ -65,6 +70,12 @@ test("hasStructuredSideEffect：tee 仅按程序名判定、>/dev/null 不算、
 	assert.equal(hasStructuredSideEffect(parseCommandSegments("sed 's/a/b/' f.txt")), false, "无 -i 的 sed 是只读");
 	// env 追加清单走子串 fallback（运营者显式模式不受解析器限制）
 	assert.equal(hasStructuredSideEffect(parseCommandSegments("mytool publish"), ["publish"]), true);
+	// 2>&1 fd 复制不算写盘目标（评审修复 2026-12：4 字符 op 先于 "2>" 子串匹配）
+	assert.equal(hasStructuredSideEffect(parseCommandSegments("npm test 2>&1 | head -20")), false, "2>&1 不是写");
+	assert.equal(hasStructuredSideEffect(parseCommandSegments("make all 2>&1")), false, "紧贴 2>&1 不是写");
+	assert.equal(assessRisk(parseCommandSegments("npm test 2>&1 | head")).risk, "low", "2>&1 不升级风险分级");
+	assert.equal(hasStructuredSideEffect(parseCommandSegments("cat a.txt 2> &1")), false, "空格写法 2> &1 是 fd 复制");
+	assert.equal(hasStructuredSideEffect(parseCommandSegments("cat a.txt 2>err.log")), true, "2> 真实落盘仍算写");
 });
 
 test("collectAffectedPaths：删除/移动目标展开（expand 注入）", () => {
@@ -100,4 +111,26 @@ test("isDeletionClass/isNetworkExfilClass/riskBadge：自动放行硬排除分�
 	assert.match(riskBadge({ risk: "low", reversible: true }), /🟢/);
 	assert.match(riskBadge({ risk: "medium", reversible: true }), /🟡/);
 	assert.match(riskBadge({ risk: "high", reversible: false }), /🔴.*不可逆/);
+});
+
+test("expandGlob：尾部 ** 枚举全部条目、中段 ** 跨层匹配（评审修复 2026-12）", () => {
+	const ws = fs.mkdtempSync(path.join(tmpdir(), "mpb-glob-"));
+	try {
+		mkdirSync(path.join(ws, "build", "sub"), { recursive: true });
+		writeFileSync(path.join(ws, "build", "a.log"), "a");
+		writeFileSync(path.join(ws, "build", "sub", "b.log"), "b");
+		// 尾部 **：前缀下文件+目录全部枚举（旧实现抛 TypeError → 影响预览/undo 全空）
+		const trailing = expandGlob("build/**", ws);
+		assert.ok(trailing.includes("build/a.log"), "文件枚举");
+		assert.ok(trailing.includes("build/sub"), "目录枚举");
+		assert.ok(trailing.includes("build/sub/b.log"), "递归枚举");
+		// 中段 **：二层以下基路径不再误落 cwd 根
+		const mid = expandGlob("build/**/*.log", ws);
+		assert.deepEqual(mid.sort(), ["build/a.log", "build/sub/b.log"], "中段 ** 跨层匹配 .log");
+		// 无通配符：存在性判定不变
+		assert.deepEqual(expandGlob("build/a.log", ws), ["build/a.log"]);
+		assert.deepEqual(expandGlob("build/missing", ws), []);
+	} finally {
+		rmSync(ws, { recursive: true, force: true });
+	}
 });
