@@ -96,6 +96,18 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	});
 	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); memoryCandidates.sweep(); }, 60_000);
 	sweeper.unref();
+	// BRD-008 §4.7：终端本地工作流管理（诊断 + 无投递草稿/试跑；本地 stdout 回执）。
+	const { WorkflowManager } = await import("../../ops/cronjob-manage.ts");
+	const { createWorkflowRunner } = await import("../../ops/workflow-runner.ts");
+	const terminalWorkflowManager = new WorkflowManager({
+		stateDir: config.stateDir,
+		timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		botId: "terminal",
+		run: createWorkflowRunner(config, { modelRuntime, model }),
+		notify: async (_owner, text) => { process.stdout.write(`\n${text}\n`); },
+		isAllowed: () => true,
+		isTerminalScope: () => true,
+	});
 	const backend = resolveBackend((p) => fs.existsSync(p), platformId());
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
@@ -133,6 +145,8 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			skillReflection,
 			correctionLearning: corrections,
 			commitments,
+			// BRD-008 §4.7：终端真会话的本地草稿/试跑（local_stdout；无外部推送）。
+			workflowManager: terminalWorkflowManager ? { manage: (scope, input) => terminalWorkflowManager.manage(scope, input as never) } : undefined,
 		}),
 	});
 	// R5.1 预设：等价会话内 /model <provider/id> 与 /thinking <档位>——经命令注册表执行，

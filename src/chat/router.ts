@@ -119,6 +119,8 @@ export interface RouterOptions {
 	sandboxStatus?: () => string;
 	/** BRD-013 R8：平台行文案（os/arch/服务后端/沙箱能力摘要）；注入后 /status 显示 Platform 行。 */
 	platformLine?: () => string;
+	/** BRD-008 B（FR-8）：执行后端三元组（/status Backend 行）。 */
+	backendStatus?: () => Promise<string>;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	taskStatus?: () => string;
 	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
@@ -534,6 +536,7 @@ export class ChatRouter {
 				appVersion: this.opts.appVersion,
 				sandboxStatus: this.opts.sandboxStatus,
 				platformLine: this.opts.platformLine,
+				backendStatus: this.opts.backendStatus,
 				tasks: this.opts.taskStatus,
 				selfRepairStatus: this.opts.selfRepairStatus,
 				gatewayStatus: this.opts.gatewayStatus,

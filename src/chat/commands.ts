@@ -87,6 +87,8 @@ export interface CommandContext {
 	candidates?: { list(chatKey: string): string; accept(chatKey: string, idOrIndex: string, editedText?: string): Promise<string>; reject(chatKey: string, idOrIndex: string): string; invalidateChat(chatKey: string): number } | undefined;
 	/** BRD-011 R6：清除本范围派生历史（墓碑 + 派生索引；正本 JSONL 由 SDK 生命周期管理）。 */
 	clearHistory?: () => Promise<string>;
+	/** BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因）；注入后 /status 显示 Backend 行。 */
+	backendStatus?: () => Promise<string>;
 }
 
 export interface BotCommand {
@@ -201,6 +203,14 @@ const statusCommand: BotCommand = {
 		if (ctx.approvals) {
 			const line = ctx.approvals(ctx.key);
 			if (line) lines.push(`Approvals:   ${line}`);
+		}
+		// BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因）。
+		if (ctx.backendStatus) {
+			try {
+				lines.push(`Backend:     ${await ctx.backendStatus()}`);
+			} catch {
+				lines.push("Backend:     未知（探测失败）");
+			}
 		}
 		return lines.join("\n");
 	},

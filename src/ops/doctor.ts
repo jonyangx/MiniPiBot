@@ -4,6 +4,9 @@ import { spawnSync } from "node:child_process";
 import os from "node:os";
 import { parseLegacyYamlObject } from "../config/config-files.ts";
 import { readRecoveryStatus } from "./recovery.ts";
+// BRD-008 AC-1：工具目录诊断（轻模块，静态导入安全）；createBotRuntime 走 defaultModelProbe
+// 内动态 import（BRD-016 懒加载不变量——doctor 是轻命令，绝不静态拉起 session.ts 重链）。
+import { sharedToolCatalog } from "../agent/tool-catalog.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.ts";
@@ -13,6 +16,10 @@ import { MAX_LOG_BYTES } from "../infra/logger.ts";
 import { defaultShell, isOwnerOnly, platformId, platformInfo, restrictToOwner, tscBinName } from "../infra/platform.ts";
 import { probeBwrap, sandboxCapabilities } from "../../tools/coding-sandbox.ts";
 import { gatewayDoctorChecks } from "../gateway/doctor.ts";
+import { backendCapabilities, probeBackend } from "../../tools/coding-backend.ts";
+import { mcpServerErrors, readMcpSection } from "../chat/mcp-assembly.ts";
+import { redactText } from "../infra/redact.ts";
+import { ToolAuditStore, type AuditEvent } from "../infra/tool-audit.ts";
 import {
 	clearPidFile,
 	isPidAlive,
@@ -167,7 +174,7 @@ function permissionChecks(config: AppConfig): DoctorCheck {
 
 export async function runDoctor(
 	config: AppConfig,
-	opts: { fix?: boolean; ctx?: Partial<DoctorContext> } = {},
+	opts: { fix?: boolean; ctx?: Partial<DoctorContext>; /** BRD-008 AC-1：--tools 输出工具目录状态矩阵。 */ tools?: boolean } = {},
 ): Promise<DoctorCheck[]> {
 	const ctx: DoctorContext = {
 		env: process.env,
@@ -191,6 +198,55 @@ export async function runDoctor(
 		...opts.ctx,
 	};
 	const checks: DoctorCheck[] = [];
+
+	// ---- 工具目录（BRD-008 AC-1：--tools 输出 ID/名称/组/来源/状态/缺失依赖；诊断不构造模型、
+	// 不连外部账户、不起子进程；故障与冲突只有相应项目失效）----
+	if (opts.tools) {
+		const catalog = sharedToolCatalog();
+		const rows = catalog.diagnostics({ entry: "doctor", subject: "operator", botId: "local" });
+		const unavailable = rows.filter((row) => row.status !== "available" && row.status !== "factory_only");
+		const lines = rows.map((row) =>
+			`- ${row.id} · ${row.group} · ${row.source} · ${row.status}${row.reason ? `（${row.reason}）` : ""}${row.missingDependency ? ` · 缺依赖：${row.missingDependency}` : ""}`);
+		checks.push({
+			id: "tools-catalog",
+			label: "工具目录",
+			status: unavailable.length ? "warn" : "ok",
+			detail: lines.length
+				? `${rows.length} 项（${unavailable.length} 项不可用）：\n${lines.join("\n")}`
+				: "目录为空（未注册任何受管工具）。",
+			suggestion: unavailable.length ? "按状态逐项处理（disabled=组配置、restricted=入口授权、missing_dependency=补依赖、conflict=来源冲突）。" : undefined,
+		});
+		// BRD-008 B（FR-8）：执行后端披露（可用后端/当前生效/降级原因三元组；probe 只读）。
+		const probe = await probeBackend(config);
+		const caps = backendCapabilities(config.codingBackend);
+		const backendLines = [
+			`- 生效后端：${config.codingBackend}${probe.available ? "（可用）" : `（不可用：${probe.reason ?? "?"}）`}`,
+			`- ${caps.name}：执行=${caps.commandExecution} · 持久化=${caps.filePersistence}`,
+			`- 进程=${caps.processLifecycle} · 网络=${caps.network} · 状态=${caps.stateSemantics}`,
+			...(probe.degradations.length ? probe.degradations.map((entry) => `- 降级：${entry.code}（${entry.detail}）`) : []),
+			"- 未启用连接/实例零创建（BR-001）；显式 docker 失败不回退 local（BR-005）。",
+		];
+		checks.push({
+			id: "backend-disclosure",
+			label: "执行后端",
+			status: probe.available ? "ok" : "warn",
+			detail: backendLines.join("\n"),
+			suggestion: probe.available ? undefined : "按降级原因处理（镜像未配置补 MINIPIBOT_CODING_DOCKER_IMAGE；daemon 不可用检查 docker 服务）。",
+		});
+		// BRD-008 B（FR-5）：MCP 段诊断（OBSP-6 定案口径提示：结构变更经会话 retire 重建生效）。
+		const mcpErrors = mcpServerErrors(config.stateDir);
+		const mcpSection = readMcpSection(config.stateDir);
+		const serverCount = Object.keys(mcpSection.servers).length;
+		checks.push({
+			id: "mcp-config",
+			label: "MCP 服务",
+			status: !mcpSection.enabled || serverCount === 0 ? "ok" : mcpErrors.length ? "warn" : "ok",
+			detail: mcpSection.enabled && serverCount > 0
+				? `${serverCount} 个 server（启用 ${Object.values(mcpSection.servers).filter((spec) => spec.enabled).length} 个）${mcpErrors.length ? `；非法项：${mcpErrors.map((entry) => `${entry.server}（${entry.error}）`).join("、")}` : ""}\n结构变更（增删 server/改传输）经会话 retire 重建生效（≤60s sweeper + 下一条消息），无需重启进程。`
+				: "未启用（mcp.enabled=false 或 servers 为空）：零连接零子进程（BR-001）。",
+			suggestion: mcpErrors.length ? "修正非法 server 配置（exposure 缺省 deferred；codemode/oauth/sse 不支持）。" : undefined,
+		});
+	}
 
 	// ---- Node 版本 ----
 	if (cmpVersion(ctx.nodeVersion, 22, 19) < 0) {
@@ -667,4 +723,42 @@ export function platformLine(config: AppConfig): string {
 	const container = info.isContainer ? "（容器内）" : "";
 	const service = resolveServiceBackend().id;
 	return `${osLabel} ${process.arch}${wsl}${container} · 服务: ${service} · 沙箱: ${sandboxCapabilities(config).summary}`;
+}
+
+/* ---------------- BRD-008 B（OBSP-2）：doctor --tool-audit <callId> ---------------- */
+
+export interface ToolAuditQueryResult {
+	found: boolean;
+	/** 脱敏后的固定字段投影（无原始参数——审计事件本身只存固定字段）。 */
+	lines: string[];
+	/** 审计事件数（含 started/settled 等）。 */
+	events: number;
+	corrupt: boolean;
+}
+
+/**
+ * A 02 §4.3 原设计的薄封装：ToolAuditStore 按 callId 查询 + 脱敏投影。
+ * 保留范围外（轮转淘汰/无效 ID）→ found=false「保留范围内无记录」；读取 0 执行。
+ * AC-1～3/5/6/7 的受管管道对账入口（审计三门前置于执行；终态唯一）。
+ */
+export function runToolAuditQuery(config: AppConfig, callId: string): ToolAuditQueryResult {
+	const audit = new ToolAuditStore({ stateDir: config.stateDir });
+	const query = audit.queryByCallId(callId);
+	if (!query.events.length) {
+		return {
+			found: false,
+			lines: [query.corrupt
+				? `审计存储损坏（${callId.slice(0, 12)}…）：无法确认该调用（fail-closed，不臆造终态）。`
+				: `保留范围内无记录（${callId.slice(0, 12)}…）：审计按代际轮转，超出保留期的调用不可查。`],
+			events: 0,
+			corrupt: query.corrupt,
+		};
+	}
+	const lines = query.events.map((event: AuditEvent & { generation: number }) => {
+		const base = `${event.kind.padEnd(20)} decision=${event.decision.padEnd(14)} backend=${event.backend} started=${String(event.executionStarted)}`;
+		const status = event.status !== undefined ? ` status=${event.status}${event.reasonCode ? `（${event.reasonCode}）` : ""}` : "";
+		const duration = event.durationMs !== undefined ? ` duration=${event.durationMs}ms` : "";
+		return `[${new Date(event.at).toISOString()}] ${base}${status}${duration} tool=${event.toolId} verb=${event.verb} entry=${event.entry} subject=${redactText(event.subjectRef).slice(0, 8)}…`;
+	});
+	return { found: true, lines, events: query.events.length, corrupt: query.corrupt };
 }

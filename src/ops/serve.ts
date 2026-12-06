@@ -15,6 +15,7 @@ import { createGateway, type GatewayHandle } from "../gateway/index.ts";
 import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../gateway/catalog.ts";
 import { GatewayConcurrency } from "../gateway/concurrency.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
+import { runDueTaskPanelActions } from "../chat/task-panel.ts";
 import { reloadHotConfig } from "../config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { spawnRestart } from "./service.ts";
@@ -49,11 +50,13 @@ import { ensureSoul } from "../chat/soul.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler } from "./workflow-scheduler.ts";
+import { WorkflowManager } from "./cronjob-manage.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
 import { createCodingContainerPruner, resolveCodingBackend } from "../../tools/coding-backend.ts";
 import { gateOnlyApprovalNote, resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
+import { backendStatusLine } from "../../tools/coding-backend.ts";
 import { logEvolution } from "../chat/evolution.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
 const execP = promisify(exec);
@@ -418,6 +421,8 @@ export async function serveMain(): Promise<void> {
 		platformLine: () => platformLine(config),
 		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
 		sandboxStatus: () => sandboxStatusLine(config),
+		// BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因；probe 只读 docker version）。
+		backendStatus: () => backendStatusLine(config),
 		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
 		// BRD-012 R7：自修流水线状态（/status Self-Repair 行）。
@@ -469,6 +474,13 @@ export async function serveMain(): Promise<void> {
 				skillReflection,
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
+				// BRD-008 §4.7：模型侧定时工作流管理器（仅企微管理员单聊注入 cronjob_manage）。
+				workflowManager: workflowManager ? { manage: (scope, input) => workflowManager.manage(scope, input as never) } : undefined,
+				// BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊）。
+				panelPush: client ? (chatKey, text) => {
+					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+					return undefined;
+				} : undefined,
 			});
 		},
 	});
@@ -485,6 +497,36 @@ export async function serveMain(): Promise<void> {
 			void pushApprovalCard?.(v.chatKey, `${ICON.warn} 服务重启导致待批请求失效（voided-by-restart，未执行）：${v.kind === "plan" ? "任务计划" : v.kind} \`${v.command.slice(0, 80)}\`。请让 bot 重新发起。`);
 		}
 	}
+	// BRD-008 §4.7/4.8：模型侧定时工作流管理（managedJobs + 运行/投递持久化）。
+	// 启动恢复：遗留 claimed/running → unknown；遗留 sending → unconfirmed（不新增传输）。
+	// （createResource 闭包在消息到达时才解引用 workflowManager——构造顺序在后是安全的。）
+	const workflowManager = new WorkflowManager({
+		stateDir: config.stateDir,
+		timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		botId,
+		run: createWorkflowRunner(config, runtime),
+		notify: async (owner, text) => {
+			if (client) await client.pushMarkdown(owner, text);
+			else log.info("[workflow]", text);
+		},
+		isAllowed: (scope) => trustFor({ isGroup: false, fromUserid: scope.owner }, config) === "admin",
+		deliveryGuard: (run) => {
+			// 投递前资格复查：原所有者管理员资格 + 任务仍启用 + 原授权目标（original_dm）。
+			if (trustFor({ isGroup: false, fromUserid: run.owner }, config) !== "admin") return { ok: false, reasonCode: "owner_not_admin" };
+			const managed = workflowManager.runStore.load().managedJobs?.find((job) => (job as { id?: unknown }).id === run.jobId) as { status?: string } | undefined;
+			if (run.phase === "scheduled" && managed?.status !== "active") return { ok: false, reasonCode: "workflow_inactive" };
+			return { ok: true, targetRef: run.delivery.targetRef ?? `dm:${run.owner}`, authorizationRef: "original_dm" };
+		},
+		deliver: async (run, sendKey) => {
+			if (!client) return { ack: "unconfirmed", reasonCode: "no_channel" };
+			const target = run.delivery.targetRef ?? `dm:${run.owner}`;
+			await client.pushMarkdown(target, run.summary ? `${ICON.job} 定时任务 ${run.jobId}\n\n${run.summary}` : `${ICON.job} 定时任务 ${run.jobId} 执行完成`);
+			void sendKey;
+			return { ack: "delivered", ackRef: `wecom:${target}` };
+		},
+	});
+	void workflowManager.runStore.recoverOnStart();
+
 	const jobsInFlight = new Set<Promise<void>>();
 	const scheduler = new Scheduler((job) => {
 		const work = (async () => {
@@ -686,11 +728,26 @@ ${instruction}`),
 		void tempCleaner.maybeRun();
 		void codingBackend.sweep?.();
 		void containerPruner.maybeRun();
+		// 失败复盘（Postmortem.maybeRun：小时门控 + ≥2 失败会话门控——同 daily 节流模式；
+		// A 基线实例未接线，随 B 批 sweeper 阻塞修复顺路补齐挂点）。
+		void postmortem.maybeRun().catch((err: unknown) => log.warn("[postmortem] run failed:", err));
 		void workflows?.tick();
 		// BRD-012：自修流水线 tick（每日反思 + 验收超时看护）；未启用时维持 postmortem
 		// behavior 车道（修复 serve 形态此前缺失的每日复盘接线——仅 cli 形态有）。
 		if (config.selfRepair.enabled) { void selfRepair?.tick(); }
 		else { void postmortem.maybeRun(); }
+		// BRD-008：模型侧 managed 工作流的到期触发与投递恢复（同一 60s sweeper）。
+		void workflowManager.tick().catch((err: unknown) => log.warn("[workflow] tick failed:", err));
+		void workflowManager.deliverPendingAll().catch((err: unknown) => log.warn("[workflow] delivery sweep failed:", err));
+		// BRD-008 B（R07）：任务面板到期动作（sweeper 挂点 + 持久化一次性触发；先写 firedAt 后推——
+		// 重复到期 0 重放，推送失败不重置，OBSP-3 口径）。
+		void runDueTaskPanelActions({
+			stateDir: config.stateDir,
+			push: client ? (chatKey, text) => {
+				if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+				return undefined;
+			} : undefined,
+		}).catch((err: unknown) => log.warn("[task-panel] due sweep failed:", err));
 	}, 60_000);
 	// BRD-013 R2：本机控制通道（win32 命名管道 / POSIX unix socket + 共享 token）——
 	// `minipibot stop`/重启器优先经它下发 shutdown（走既有优雅关停链，run-state 记 clean）。
@@ -723,6 +780,7 @@ ${instruction}`),
 			workOrders?.close(),
 			selfRepair?.close(),
 			workflows?.close(),
+			workflowManager.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
 		]).then(() => {

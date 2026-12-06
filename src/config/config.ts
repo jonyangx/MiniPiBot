@@ -59,8 +59,8 @@ export interface AppConfig {
 	turnTimeoutMs: number;
 	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
 	codingTimeoutMs: number;
-	/** 编码命令执行后端（BRD-003 R6 + BRD-013 R5.3）：local = bash -c 直跑宿主；docker = 每工作区持久容器；wsl = Windows 经 WSL 发行版执行（fail-closed） */
-	codingBackend: "local" | "docker" | "wsl";
+	/** 编码命令执行后端（BRD-003 R6 + BRD-013 R5.3 + BRD-008）：local = bash -c 直跑宿主；docker = 每工作区持久容器；wsl = Windows 经 WSL 发行版执行（fail-closed）；ssh = 远程后端 */
+	codingBackend: "local" | "docker" | "wsl" | "ssh";
 	/** docker 后端基础镜像（arm64，用户自备）；docker 后端必配，缺失启动失败 */
 	codingDockerImage: string;
 	/** WSL 发行版名（BRD-013 R5.3，wsl 后端）；缺省 = 默认发行版 */
@@ -176,6 +176,40 @@ export interface AppConfig {
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
 	codingCli?: { claude: string; agy: string };
+	/** BRD-008 B（R04）：网页搜索提供方（none = 未配置：工具不声明、零外呼）。 */
+	webSearchProvider: "none" | "searxng";
+	/** R04：searxng JSON API 端点（运营者 config.json 明示的集成端点；URL 禁内嵌凭据）。 */
+	webSearchBaseUrl: string;
+	/** R04：凭据环境变量名（header 注入 ${ENV} 值；空 = 无凭据）。 */
+	webSearchApiKeyEnv: string;
+	/** R04：搜索结果缺省条数（1..10）。 */
+	webSearchMaxResults: number;
+	/** R04：单次 web_extract URL 上限（1..5，缺省 3）。 */
+	webExtractMaxUrls: number;
+	/** R03 FR-2：后台作业并发上限（1..16，缺省 4）。 */
+	jobsMaxActive: number;
+	/** R03 FR-2：作业运行时限（1000..7200000ms，OBS-3；缺省 600s）。 */
+	jobsTimeoutMs: number;
+	/** R03 FR-2：作业输出环形缓冲（64KiB..2MiB，缺省 512KiB）。 */
+	jobsRingBufferBytes: number;
+	/** R03 FR-2：作业输出溢出落盘开关。 */
+	jobsSpillEnabled: boolean;
+	/** R03 FR-1：检查点开关（关闭时受管写入仍允许但无回退能力）。 */
+	checkpointEnabled: boolean;
+	/** R03 FR-1：每工作区检查点保留份数（1..100，缺省 20，先到先淘汰）。 */
+	checkpointMaxFiles: number;
+	/** R03 FR-1：检查点总量上限（1..256MiB，缺省 64MiB）。 */
+	checkpointMaxTotalBytes: number;
+	/** R07 FR-7：每主体活跃面板任务上限（1..500，缺省 100）。 */
+	panelMaxActiveTasks: number;
+	/** R07 FR-7：终态任务保留天数（1..365，缺省 30）。 */
+	panelRetentionDays: number;
+	/** R07 FR-7：到期动作开关。 */
+	panelDueActions: boolean;
+	/** R07 FR-6：委派并行子任务上限（1..4，缺省 2）。 */
+	maxParallelSubtasks: number;
+	/** R06 FR-5：MCP 每 server 在途调用上限（1..8，缺省 4）。 */
+	mcpMaxInFlight: number;
 	wecom: WecomConfig;
 }
 
@@ -351,13 +385,7 @@ export function loadConfig(): AppConfig {
 	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
 	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
 	const configDoc = readConfigJson(stateDir);
-	const fromJson = (section: string, key: string): string | boolean | number | string[] | undefined => {
-		const value = operatorValue(configDoc, section, key);
-		// 边界解析：分层取值只接受三类标量与字符串数组（bash.allowlist 等 ALLOW 清单）；其余按缺失处理。
-		if (typeof value === "string" || typeof value === "boolean" || typeof value === "number") return value;
-		if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value as string[];
-		return undefined;
-	};
+	const fromJson = (section: string, key: string): import("./runtime-config.ts").OperatorKeyValue | undefined => operatorValue(configDoc, section, key);
 	const envKey = (name: string): string | undefined => {
 		const v = process.env[name];
 		return v === undefined || v === "" ? undefined : v;
@@ -405,8 +433,8 @@ export function loadConfig(): AppConfig {
 		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
 		codingBackend: (() => {
 			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
-			if (raw === "local" || raw === "docker" || raw === "wsl") return raw;
-			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "docker" or "wsl": ${raw}`);
+			if (raw === "local" || raw === "docker" || raw === "wsl" || raw === "ssh") return raw;
+			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "docker", "wsl" or "ssh": ${raw}`);
 		})(),
 		codingDockerImage: envf("MINIPIBOT_CODING_DOCKER_IMAGE", "").trim(),
 		// BRD-013 R5.3：WSL 发行版（wsl 后端；缺省 = 默认发行版）。
@@ -513,6 +541,8 @@ export function loadConfig(): AppConfig {
 			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
 		mcpSkills: normalizeSkillNames(layeredList("MINIPIBOT_MCP_SKILLS", "gateway", "mcpSkills",
 			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
+		// BRD-008：受控 MCP 并发上限（config.json mcp.maxInFlight 分层）。
+		mcpMaxInFlight: layeredIntInRange("MINIPIBOT_MCP_MAX_IN_FLIGHT", "mcp", "maxInFlight", 4, 1, 8),
 		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
 			.split(",")
 			.map((s) => s.trim())
@@ -526,6 +556,37 @@ export function loadConfig(): AppConfig {
 			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),
 			agy: envf("MINIPIBOT_CODING_AGY_BIN", ""),
 		},
+		// ---- BRD-008 B 批新增段（02 §5.2/§5.3；分层 env > .env > config.json > 默认）----
+		// R04 网页搜索提供方（未配置 = none：工具不声明、零外呼）。
+		webSearchProvider: (() => {
+			const raw = envKey("MINIPIBOT_WEB_SEARCH_PROVIDER")
+				?? (fromJson("web", "searchProvider") === "none" || fromJson("web", "searchProvider") === "searxng" ? String(fromJson("web", "searchProvider")) : undefined)
+				?? "none";
+			if (raw === "none" || raw === "searxng") return raw;
+			throw new Error(`MINIPIBOT_WEB_SEARCH_PROVIDER must be "none" or "searxng": ${raw}`);
+		})(),
+		webSearchBaseUrl: (envKey("MINIPIBOT_WEB_SEARCH_BASE_URL")
+			?? (typeof fromJson("web", "searchBaseUrl") === "string" ? String(fromJson("web", "searchBaseUrl")) : "")).trim(),
+		webSearchApiKeyEnv: (envKey("MINIPIBOT_WEB_SEARCH_API_KEY_ENV")
+			?? (typeof fromJson("web", "searchApiKeyEnv") === "string" ? String(fromJson("web", "searchApiKeyEnv")) : "")).trim(),
+		webSearchMaxResults: layeredIntInRange("MINIPIBOT_WEB_SEARCH_MAX_RESULTS", "web", "searchMaxResults", 5, 1, 10),
+		webExtractMaxUrls: layeredIntInRange("MINIPIBOT_WEB_EXTRACT_MAX_URLS", "web", "extractMaxUrls", 3, 1, 5),
+		// R03 FR-2 后台作业（timeoutMs 上限 7200000 = OBS-3；缺省沿用 codingTimeoutMs 初值 600s）。
+		jobsMaxActive: layeredIntInRange("MINIPIBOT_JOBS_MAX_ACTIVE", "jobs", "maxActive", 4, 1, 16),
+		jobsTimeoutMs: layeredIntInRange("MINIPIBOT_JOBS_TIMEOUT_MS", "jobs", "timeoutMs", 600_000, 1000, 7_200_000),
+		jobsRingBufferBytes: layeredIntInRange("MINIPIBOT_JOBS_RING_BYTES", "jobs", "ringBufferBytes", 512 * 1024, 64 * 1024, 2 * 1024 * 1024),
+		jobsSpillEnabled: layeredBool("MINIPIBOT_JOBS_SPILL", "jobs", "spillEnabled", true),
+		// R03 FR-1 检查点（Q-8 裁决初值：20 份/64MiB，可逆）。
+		checkpointEnabled: layeredBool("MINIPIBOT_CHECKPOINTS", "checkpoints", "enabled", true),
+		checkpointMaxFiles: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_FILES", "checkpoints", "maxFiles", 20, 1, 100),
+		checkpointMaxTotalBytes: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_BYTES", "checkpoints", "maxTotalBytes", 64 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
+		// R07 FR-7 任务面板。
+		panelMaxActiveTasks: layeredIntInRange("MINIPIBOT_PANEL_MAX_ACTIVE", "panel", "maxActiveTasks", 100, 1, 500),
+		panelRetentionDays: layeredIntInRange("MINIPIBOT_PANEL_RETENTION_DAYS", "panel", "retentionDays", 30, 1, 365),
+		panelDueActions: layeredBool("MINIPIBOT_PANEL_DUE_ACTIONS", "panel", "dueActions", true),
+		// R07 FR-6 委派并行度。
+		maxParallelSubtasks: layeredIntInRange("MINIPIBOT_MAX_PARALLEL_SUBTASKS", "agents", "maxParallelSubtasks", 2, 1, 4),
+		// R06 FR-5 MCP 在途并发（server 级）。
 		wecom: (() => {
 			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
 			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");

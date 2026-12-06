@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
 import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 import { spillResult } from "../infra/spillover.ts";
@@ -26,8 +27,8 @@ export interface ApprovalMessage {
 export interface ApprovalOutcomeEvent {
 	chatKey: string;
 	kind: "executed" | "denied" | "expired" | "superseded";
-	/** 待批内容形态（命令/脚本/挂载授权/任务工作单/计划卡）。 */
-	pendingKind: "command" | "script" | "mount" | "task" | "plan";
+	/** 待批内容形态（命令/脚本/挂载授权/任务工作单/计划卡/受管操作）。 */
+	pendingKind: "command" | "script" | "mount" | "task" | "plan" | "managed";
 	/** 待批内容摘要（命令文本或脚本首段，截断）。 */
 	command: string;
 	/** executed 时：执行回执摘要（截断）。 */
@@ -100,8 +101,8 @@ export interface ApprovalGateOptions {
 	maxAlways?: number;
 }
 
-/** 待批内容形态（command/script/mount/task/plan）。 */
-type PendingKind = "command" | "script" | "mount" | "task" | "plan";
+/** 待批内容形态（command/script/mount/task/plan 为 BRD-014 基线；managed 为 BRD-008 受管卡）。 */
+type PendingKind = "command" | "script" | "mount" | "task" | "plan" | "managed";
 
 interface PendingCommand {
 	chatKey: string;
@@ -139,6 +140,12 @@ interface PendingCommand {
 	/** BRD-014 R4：计划卡数据（kind=plan）。 */
 	plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] };
 	test?: (result: ShellScriptResult) => Promise<string>;
+	/** BRD-008：卡内嵌宿主生成的一次性审批 ID（显式 ID 才结算受管卡）。 */
+	approvalId?: string;
+	/** managed：受管执行闭包（只供本进程使用；显式批准后调用，scope 为批准作用域；不可持久化）。 */
+	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
+	/** managed：作用域限制（binding.allowedScopes；缺省仅 once）。 */
+	allowedScopes?: Array<"once" | "session" | "always">;
 }
 
 interface Waiter {
@@ -221,6 +228,10 @@ function normalizeScript(script: string): string {
 
 /** 审批历史容量上限（每 chatKey 一条，LRU 式覆盖最旧）。 */
 const MAX_HISTORY = 256;
+/** BRD-008：已结算审批 ID 保留上限（容量/替换边界；淘汰后回统一失效提示）。 */
+const MAX_SETTLED_IDS = 128;
+/** BRD-008：卡内嵌审批 ID 形态（UUID；显式 ID 结算受管卡）。 */
+const APPROVAL_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** BRD-009 R3：审批执行回执双形态——用户直答与模型侧回执分离（溢出落盘时模型侧换桩）。 */
 export interface ExecutedReply {
@@ -268,14 +279,15 @@ export function formatExecutedReply(opts: {
 
 /** R2：卡片直推后的工具结果回执——模型知情但不再转述卡片内容，也不重复提交。 */
 function approvalAck(command: string, kind: PendingKind, wakeup: boolean, seq?: number): string {
-	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : kind === "task" ? "任务工作单" : kind === "plan" ? "任务计划" : "命令";
+	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : kind === "task" ? "任务工作单" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令";
 	const display = command.replaceAll("`", "'").slice(0, 120);
 	const num = seq !== undefined ? `#${seq} ` : "";
 	const sync = wakeup
 		? `处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话，并在通知到达时自动唤醒你一轮——届时请当轮直接给出执行结论（成功/失败/输出要点），不要等待用户催促，也不要先处理无关话题。`
 		: `处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话（随下一条用户消息生效），届时请直接给出执行结论。`;
+	const managedNote = kind === "managed" ? `该操作需用户显式回复 /approve <审批 ID>（卡内嵌 ID）才会执行；裸 /approve 不结算。` : "";
 	return `${ICON.queue} 审批卡已直接发送给用户，等待处理：${label} ${num}\`${display}\`。` +
-		`用户会回复 /approve（或 /approve <编号>）、/approve all（批量，不含高风险）、/approve session、/approve always 或 /deny；${sync}` +
+		`用户会回复 /approve（或 /approve <编号>）、/approve all（批量，不含高风险）、/approve session、/approve always 或 /deny；${sync}${managedNote}` +
 		`在收到结果前请勿重复提交该请求，也不要在回复中重复完整审批卡内容；用户问到其他事可正常处理。`;
 }
 
@@ -295,7 +307,7 @@ function relativeTime(deltaMs: number): string {
  * BRD-009 R3：回执含溢出落盘路径时附 cat 提示（chat 会话无 read 工具）。
  */
 export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
-	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : event.pendingKind === "task" ? "任务工作单" : event.pendingKind === "plan" ? "任务计划" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
+	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : event.pendingKind === "task" ? "任务工作单" : event.pendingKind === "plan" ? "任务计划" : event.pendingKind === "managed" ? "受管操作" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
 	switch (event.kind) {
 		case "executed": {
 			const detail = (event.result ?? "（无输出）").replaceAll("`", "'");
@@ -345,17 +357,19 @@ function summaryCard(pendings: PendingCommand[], ttlMs: number, extraNote?: stri
 	const lines = pendings.map((p) => {
 		const icon = p.risk?.risk === "high" ? "🔴" : p.risk?.risk === "medium" ? "🟡" : p.risk?.risk === "low" ? "🟢" : "💻";
 		const display = p.command.replaceAll("`", "'").slice(0, 160);
-		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "挂载" : p.kind === "task" ? "工作单" : p.kind === "plan" ? "计划" : "";
-		return `#${p.seq} ${icon} ${kindLabel ? `${kindLabel} ` : ""}\`${display}\``;
+		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "挂载" : p.kind === "task" ? "工作单" : p.kind === "plan" ? "计划" : p.kind === "managed" ? "受管" : "";
+		const idSuffix = p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : "";
+		return `#${p.seq} ${icon} ${kindLabel ? `${kindLabel} ` : ""}\`${display}\`${idSuffix}`;
 	});
-	const highCount = pendings.filter((p) => p.risk?.risk === "high" || p.kind === "script" || p.kind === "task" || p.kind === "plan").length;
+	const highCount = pendings.filter((p) => p.risk?.risk === "high" || p.kind === "script" || p.kind === "task" || p.kind === "plan" || p.kind === "managed").length;
 	return `${ICON.warn} MiniPiBot 有 ${pendings.length} 项请求等待你的确认：\n\n${lines.join("\n")}\n`
 		+ `${sandboxNote ? `\n⚠️ ${sandboxNote}\n` : ""}\n`
 		+ `✅ 批量批准（不含高风险/计划/工作单）：/approve all\n`
 		+ `逐条处理：/approve <编号> · /approve session <编号> · /approve always <编号> · /deny <编号>\n`
+		+ `受管操作：/approve <审批 ID>（见对应卡片末尾 ID）\n`
 		+ `稍后处理：/approve later 30m（最多延期 2 次、总窗口 2 小时）\n`
 		+ `🚫 全部取消：/deny all\n`
-		+ `${highCount ? `\n⚠️ ${highCount} 项为高风险/计划类，需逐条确认（/approve <编号>），/approve all 不会包含它们。\n` : ""}`
+		+ `${highCount ? `\n⚠️ ${highCount} 项为高风险/计划/受管类，需逐条确认，/approve all 不会包含它们。\n` : ""}`
 		+ `${extraNote ? `\n${extraNote}\n` : ""}`
 		+ `\n⏱ 各项将按各自期限自动取消（默认 ${Math.round(ttlMs / 1000)} 秒），未批准不会执行。`;
 }
@@ -373,6 +387,23 @@ function mountApprovalCard(host: string, mode: "ro" | "rw", why?: string, ttlMs 
 		+ `3️⃣ ♾️ 永久授权（sandbox-grants.json）：/approve always\n`
 		+ `0️⃣ 🚫 取消：/deny\n\n`
 		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会挂载。`;
+}
+
+/** BRD-008：卡内嵌审批 ID 行（每张卡都有——显式 ID 可跨替换/超时回查结局；老路径裸命令仍有效）。 */
+function approvalIdLine(approvalId?: string): string {
+	return approvalId ? `\n🆔 审批 ID：\`${approvalId}\`（也可显式回复 /approve ${approvalId} 或 /deny ${approvalId}）` : "";
+}
+
+/** 受管卡（BRD-008 managed）：动作摘要 + 标记原因 + 显式 ID 批准指引（裸 /approve 不结算）。 */
+function managedApprovalCard(action: string, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, approvalId?: string): string {
+	const display = action.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
+	const reason = why ?? "受管操作需要确认（白名单/授权策略）";
+	const header = supersededNote ? `${supersededNote}\n\n` : "";
+	return `${header}${ICON.warn} MiniPiBot 想执行以下受管操作，需要你的确认：\n\n⚙️ ${display}\n\n${ICON.warn} 标记原因：${reason}\n\n`
+		+ `1️⃣ ✅ 仅本次执行：/approve ${approvalId ?? "<审批 ID>"}\n`
+		+ `0️⃣ 🚫 取消：/deny ${approvalId ?? "<审批 ID>"}\n\n`
+		+ `${approvalIdLine(approvalId)}\n`
+		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
 /** 脚本审批卡：bash 围栏展示脚本主体（截断）+ Hermes 式风险理由；审批后由宿主创建脚本文件执行。 */
@@ -473,6 +504,8 @@ export class ApprovalGate {
 	private always: string[] | undefined;
 	/** 进程内同步挂起数（R2.3：上限默认 1）。 */
 	private activeWaiters = 0;
+	/** BRD-008：已结算审批 ID 有限历史（含卡内嵌 ID），key = `${chatKey}:${id}`——显式 ID 落空时回原结局。 */
+	private readonly settledIds = new Map<string, { kind: "executed" | "denied" | "expired" | "superseded"; at: number }>();
 
 	constructor(options: ApprovalGateOptions) { this.options = options; }
 
@@ -537,6 +570,7 @@ export class ApprovalGate {
 		this.history.delete(chatKey);
 		this.history.set(chatKey, { kind, command: pending.command, at: this.now() });
 		while (this.history.size > MAX_HISTORY) this.history.delete(this.history.keys().next().value!);
+		this.rememberSettledId(chatKey, pending, kind);
 		if (pending.quiet) return;
 		try {
 			this.options.onOutcome?.({
@@ -553,10 +587,48 @@ export class ApprovalGate {
 		catch (err) { log.warn("[approval] push card failed:", (err as Error).message); }
 	}
 
+	/** BRD-008：记录已结算审批 ID（进程内有限历史，容量边界内可回结局）。 */
+	private rememberSettledId(chatKey: string, pending: PendingCommand, kind: "executed" | "denied" | "expired" | "superseded"): void {
+		if (!pending.approvalId) return;
+		this.settledIds.set(`${chatKey}:${pending.approvalId.toLowerCase()}`, { kind, at: this.now() });
+		while (this.settledIds.size > MAX_SETTLED_IDS) {
+			this.settledIds.delete(this.settledIds.keys().next().value!);
+		}
+	}
+
+	/** BRD-008：显式 ID 落空回执——有限历史内回原结局；淘汰/他方 ID 回统一失效提示（不泄露存在性）。 */
+	private settledIdReply(chatKey: string, id: string): string {
+		const record = this.settledIds.get(`${chatKey}:${id}`);
+		if (record) {
+			const reason = ({
+				executed: "已被批准并执行完成",
+				denied: "已被你取消（/deny），未执行",
+				expired: "已超时自动取消，未执行",
+				superseded: "已被更新的审批请求替换，未执行",
+			} as const)[record.kind];
+			return `${ICON.warn} 该审批 ID（${id.slice(0, 8)}…）${reason}（${relativeTime(this.now() - record.at)}）。`;
+		}
+		return `${ICON.warn} 该审批 ID 无效或已不在保留范围内；请按当前审批卡上的 ID 操作（或让 bot 重新发起请求）。`;
+	}
+
+	/** BRD-008：受管卡裸命令查询回执——安全摘要 + 剩余期限 + 含 ID 用法指引（0 执行/0 作用域写入/0 TTL 刷新）。 */
+	private managedQueryReply(pending: PendingCommand, isDeny = false): string {
+		const remaining = Math.max(0, Math.round((pending.expires - this.now()) / 1000));
+		const display = pending.command.replaceAll("`", "'").slice(0, 200);
+		const id = pending.approvalId ?? "";
+		return `${ICON.queue} 当前有一条待批操作等待确认：${display}\n` +
+			`⏱ 约 ${remaining} 秒后自动取消。\n` +
+			`✅ 批准请回复：/approve${id ? `（显式带上审批 ID：/approve ${id}）` : ""}\n` +
+			`0️⃣ 取消请回复：/deny${id ? ` ${id}` : ""}\n` +
+			`（裸 ${isDeny ? "/deny" : "/approve"} 不结算该受管操作；本回复不改变待批状态与期限。）`;
+	}
+
 	/** 作用域匹配（R4）：命令走规范化匹配（同意图微变体不重复出卡），脚本仍精确匹配。 */
 	private scopeGranted(chatKey: string, kind: PendingKind, normalized: string): boolean {
 		// BRD-005：工作单不可作用域化（一次性计划批准，无 session/always 语义）。计划卡同。
-		if (kind === "task" || kind === "plan") return false;
+		// BRD-008：受管卡不短路——allowedScopes 由绑定限制，显式 ID 结算（进 always 共享存储会
+		// 把受管命令文本泄漏进普通命令作用域匹配，绝不共享）。
+		if (kind === "task" || kind === "plan" || kind === "managed") return false;
 		const always = this.loadAlways();
 		if (always.includes(normalized)) return true;
 		// approvals.json 无 kind 字段：多行条目是脚本（只精确匹配），单行条目是命令（可规范化匹配）。
@@ -655,12 +727,17 @@ export class ApprovalGate {
 		kind?: PendingKind; goal?: string; why?: string; mode?: "ro" | "rw"; card?: string; ttlMs?: number;
 		snapshot?: ExecutionSnapshot; verdict?: "allow" | "deny" | "ask";
 		plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] };
+		/** BRD-008 managed：宿主生成的一次性审批 ID 与执行闭包（卡内嵌 ID，显式 /approve <ID> 结算）。 */
+		approvalId?: string;
+		executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
+		allowedScopes?: Array<"once" | "session" | "always">;
 	}): Promise<string | null> {
 		if (!this.options.isAllowed(meta)) return `${ICON.deny} 仅管理员可使用命令审批。`;
 		const kind = opts?.kind ?? "command";
 		const normalized = kind === "script" ? normalizeScript(command) : normalizeCommand(command);
 		if (!normalized) return null;
 		// BRD-004 R3：挂载请求先查宿主授权表（静态 sandbox.json + 动态/持久授权）——已覆盖即放行不出卡。
+		// BRD-008 managed：受管请求不短路（scopeGranted 跳过；显式 ID 结算）。
 		if (kind === "mount") {
 			if (this.options.mountGranted?.(normalized)) return null;
 		} else if (this.scopeGranted(meta.chatKey, kind, normalized)) return null;
@@ -680,7 +757,10 @@ export class ApprovalGate {
 			}
 		} else {
 			// R3.1 同命令去重：同一 pending 重复请求 → 刷新时限、返回合并提示（不出新卡）。
-			const duplicate = this.pendingsOf(meta.chatKey).find((p) => p.kind === kind && p.command === normalized);
+			// BRD-008 managed：按 approvalId 去重（同 ID 重复请求 = 同一绑定刷新时限）。
+			const duplicate = kind === "managed"
+				? this.pendingsOf(meta.chatKey).find((p) => p.kind === "managed" && !!opts?.approvalId && p.approvalId === opts.approvalId)
+				: this.pendingsOf(meta.chatKey).find((p) => p.kind === kind && p.command === normalized);
 			if (duplicate) {
 				duplicate.expires = now + ttlMs;
 				this.persistPendings();
@@ -712,6 +792,11 @@ export class ApprovalGate {
 			goal: opts?.goal, extensions: 0,
 			risk, impact, snapshot: opts?.snapshot, verdict: opts?.verdict,
 			plan: opts?.plan,
+			// BRD-008：每张卡都内嵌审批 ID（双轨结算——显式 ID 对老路径/受管卡均有效；
+			// 替换/超时后 ID 查询回原结局。调用方可传入 invoke 生成的 ID 以对齐绑定）。
+			approvalId: opts?.approvalId ?? randomUUID(),
+			executeManaged: opts?.executeManaged,
+			allowedScopes: opts?.allowedScopes,
 		};
 		this.insertPending(pending);
 
@@ -723,15 +808,18 @@ export class ApprovalGate {
 			const mergeWindow = this.pendingsOf(meta.chatKey).some((p) => p !== pending && p.pushedAt !== undefined && now - p.pushedAt < SUMMARY_MERGE_WINDOW_MS);
 			pending.pushedAt = now;
 			this.options.telemetry?.recordCardIssued();
+			const idLine = approvalIdLine(pending.approvalId);
 			const card = opts?.card
-				? `${supersededNote ? `${supersededNote}\n\n` : ""}${opts.card}\n\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`
+				? `${supersededNote ? `${supersededNote}\n\n` : ""}${opts.card}${idLine}\n\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`
 				: kind === "script"
-					? scriptApprovalCard(normalized, false, opts?.why, ttlMs, supersededNote, note)
+					? `${scriptApprovalCard(normalized, false, opts?.why, ttlMs, supersededNote, note)}${idLine}`
 					: kind === "mount"
-						? mountApprovalCard(normalized, opts?.mode ?? "ro", opts?.why, ttlMs, supersededNote)
+						? `${mountApprovalCard(normalized, opts?.mode ?? "ro", opts?.why, ttlMs, supersededNote)}${idLine}`
 						: kind === "plan" && pending.plan
-							? `${supersededNote ? `${supersededNote}\n\n` : ""}${planApprovalCard(pending.plan)}\n\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`
-							: approvalCard(normalized, opts?.why, ttlMs, supersededNote, note, risk, impact);
+							? `${supersededNote ? `${supersededNote}\n\n` : ""}${planApprovalCard(pending.plan)}${idLine}\n\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`
+							: kind === "managed"
+								? managedApprovalCard(normalized, opts?.why, ttlMs, supersededNote, pending.approvalId)
+								: `${approvalCard(normalized, opts?.why, ttlMs, supersededNote, note, risk, impact)}${idLine}`;
 			// R3.3 汇总卡：合并窗口内的新请求 / R9 限流触发 → 一张汇总卡覆盖全部待批。
 			if ((rateLimited || mergeWindow) && kind !== "task" && kind !== "plan") {
 				const others = this.pendingsOf(meta.chatKey).filter((p) => p !== pending);
@@ -744,14 +832,16 @@ export class ApprovalGate {
 			return approvalAck(normalized, kind, this.options.resumeNotify?.() ?? true, pending.seq);
 		}
 		this.persistPendings();
-		if (opts?.card) return `${supersededNote ? `${supersededNote}\n\n` : ""}${opts.card}\n\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
+		if (opts?.card) return `${supersededNote ? `${supersededNote}\n\n` : ""}${opts.card}${approvalIdLine(pending.approvalId)}\n\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 		return kind === "script"
-			? scriptApprovalCard(normalized, false, opts?.why, ttlMs, supersededNote, note)
+			? `${scriptApprovalCard(normalized, false, opts?.why, ttlMs, supersededNote, note)}${approvalIdLine(pending.approvalId)}`
 			: kind === "mount"
-				? mountApprovalCard(normalized, opts?.mode ?? "ro", opts?.why, ttlMs, supersededNote)
+				? `${mountApprovalCard(normalized, opts?.mode ?? "ro", opts?.why, ttlMs, supersededNote)}${approvalIdLine(pending.approvalId)}`
 				: kind === "plan" && pending.plan
-					? `${supersededNote ? `${supersededNote}\n\n` : ""}${planApprovalCard(pending.plan)}`
-					: approvalCard(normalized, opts?.why, ttlMs, supersededNote, note, risk, impact);
+					? `${supersededNote ? `${supersededNote}\n\n` : ""}${planApprovalCard(pending.plan)}${approvalIdLine(pending.approvalId)}`
+					: kind === "managed"
+						? managedApprovalCard(normalized, opts?.why, ttlMs, supersededNote, pending.approvalId)
+						: `${approvalCard(normalized, opts?.why, ttlMs, supersededNote, note, risk, impact)}${approvalIdLine(pending.approvalId)}`;
 	}
 
 	/**
@@ -842,17 +932,23 @@ export class ApprovalGate {
 
 	/* ---------------- 决策命令（BRD-014 R3/R8/R6） ---------------- */
 
-	/** 处理 /approve /deny /undo /approvals 与数字快捷回复（1/2/0）；其余返回 null 走正常路由。 */
+	/** 处理 /approve /deny /undo /approvals 与数字快捷回复（1/2/0）；其余返回 null 走正常路由。
+	 *  BRD-008：引用正文 + 命令（quote 卡片再发 /approve）——宿主只取末条斜杠命令行解析，
+	 *  quote 正文与新 msgid 均不作归属证据（归属只依据编号/审批 ID/pendingKind 路由）。 */
 	async handleText(meta: ApprovalMessage, text: string): Promise<string | null> {
-		const input = text.trim();
+		const lines = text.trim().split("\n").map((line) => line.trim()).filter(Boolean);
+		const commandLine = [...lines].reverse().find((line) => /^\/(approve|deny|approvals|undo)\b/i.test(line));
+		const input = commandLine ?? text.trim();
 		if (!this.options.isAllowed(meta)) return null;
 		// BRD-014 R6.4/D6：数字快捷回复——有且只有一个待批时生效（多待批提示带编号）。
+		// BRD-008：受管卡只认显式审批 ID——数字快捷对其只回查询回执（不结算）。
 		if (/^[120]$/.test(input)) {
 			const list = this.pendingsOf(meta.chatKey);
 			if (!list.length) return null;
 			if (list.length > 1) {
 				return `${ICON.info} 当前有 ${list.length} 项待批（${list.map((p) => `#${p.seq}`).join("、")}）——请带编号回复（如 /approve ${list[0]!.seq}）或 /approve all。`;
 			}
+			if (list[0]!.kind === "managed") return this.managedQueryReply(list[0]!, input === "0");
 			if (input === "1") return this.decideSingle(meta, list[0]!, "once");
 			if (input === "2") return this.decideSingle(meta, list[0]!, "session");
 			return this.decideDeny(meta, list[0]!);
@@ -885,13 +981,18 @@ export class ApprovalGate {
 		}
 		let scope: "once" | "session" | "always" = "once";
 		let number: number | undefined;
+		let approvalId: string | undefined;
 		for (const token of tokens) {
 			const t = token.toLowerCase();
 			if (t === "session") { scope = "session"; continue; }
 			if (t === "always") { scope = "always"; continue; }
 			if (/^\d+$/.test(t)) { number = Number(t); continue; }
-			return `${ICON.info} 用法：/approve [编号] [session|always]、/approve all、/approve later [30m]、/approve rule。`;
+			// BRD-008：显式审批 ID（UUID）——对受管卡结算（也兼容老路径卡）。
+			if (APPROVAL_ID_RE.test(t)) { approvalId = t; continue; }
+			return `${ICON.info} 用法：/approve [编号] [session|always]、/approve <审批 ID>、/approve all、/approve later [30m]、/approve rule。`;
 		}
+		// BRD-008：显式 ID 优先——只操作 ID 对应的原卡片（当前待批 → 结算；已结算 → 回结局）。
+		if (approvalId) return this.decideById(meta, approvalId, scope, false);
 		const list = this.pendingsOf(meta.chatKey);
 		if (number !== undefined) {
 			const pending = list.find((p) => p.seq === number);
@@ -900,19 +1001,25 @@ export class ApprovalGate {
 		}
 		if (list.length === 1) return this.decideSingle(meta, list[0]!, scope);
 		if (!list.length) return this.missReply(meta.chatKey);
-		// R3.2/D3：多待批时无编号 /approve 要求带编号，避免误批。
-		const lines = list.map((p) => `#${p.seq} ${p.risk?.risk === "high" ? "🔴" : p.risk?.risk === "medium" ? "🟡" : "🟢"} \`${p.command.replaceAll("`", "'").slice(0, 100)}\``).join("\n");
-		return `${ICON.info} 当前有 ${list.length} 项待批：\n${lines}\n请带编号回复（如 /approve ${list[0]!.seq}），或 /approve all（批量批准，不含高风险项）、/deny all（全部取消）。`;
+		// R3.2/D3：多待批时无编号 /approve 要求带编号，避免误批（受管项附显式 ID 指引）。
+		const lines = list.map((p) => `#${p.seq} ${p.risk?.risk === "high" ? "🔴" : p.risk?.risk === "medium" ? "🟡" : "🟢"} \`${p.command.replaceAll("`", "'").slice(0, 100)}\`${p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : ""}`).join("\n");
+		const managedNote = list.some((p) => p.kind === "managed") ? `\n受管操作只认显式审批 ID（裸 /approve 与编号均不结算）。` : "";
+		return `${ICON.info} 当前有 ${list.length} 项待批：\n${lines}\n请带编号回复（如 /approve ${list[0]!.seq}），或 /approve all（批量批准，不含高风险项）、/deny all（全部取消）。${managedNote}`;
 	}
 
 	private async handleDeny(meta: ApprovalMessage, args: string): Promise<string | null> {
 		const tokens = args.split(/\s+/).filter(Boolean);
 		if (tokens[0]?.toLowerCase() === "all") return this.denyAll(meta);
 		let number: number | undefined;
+		let approvalId: string | undefined;
 		for (const token of tokens) {
 			if (/^\d+$/.test(token)) { number = Number(token); continue; }
-			return `${ICON.info} 用法：/deny [编号]、/deny all。`;
+			// BRD-008：显式审批 ID（UUID）——取消只操作 ID 对应的原卡片。
+			if (APPROVAL_ID_RE.test(token.toLowerCase())) { approvalId = token.toLowerCase(); continue; }
+			return `${ICON.info} 用法：/deny [编号]、/deny <审批 ID>、/deny all。`;
 		}
+		// BRD-008：显式 ID 优先（取消方向 fail-closed——仅移除 pending，不执行任何闭包）。
+		if (approvalId) return this.decideById(meta, approvalId, "once", true);
 		const list = this.pendingsOf(meta.chatKey);
 		if (number !== undefined) {
 			const pending = list.find((p) => p.seq === number);
@@ -930,8 +1037,18 @@ export class ApprovalGate {
 		return `${ICON.info} 当前有 ${list.length} 项待批：请带编号回复（如 /deny ${list[0]!.seq}），或 /deny all 全部取消。`;
 	}
 
-	/** 单项决策（approve [scope]）：过期先结算，脚本作用域精确匹配，工作单/计划不可作用域化。 */
-	private async decideSingle(meta: ApprovalMessage, pending: PendingCommand, scope: "once" | "session" | "always"): Promise<string> {
+	/** BRD-008：显式审批 ID 结算——当前待批按 ID 结算（受管卡只认此路径）；已结算 ID 回原结局。 */
+	private async decideById(meta: ApprovalMessage, id: string, scope: "once" | "session" | "always", isDeny: boolean): Promise<string> {
+		const pending = this.pendingsOf(meta.chatKey).find((p) => (p.approvalId ?? "").toLowerCase() === id);
+		if (!pending) return this.settledIdReply(meta.chatKey, id);
+		if (isDeny) return this.decideDeny(meta, pending, true);
+		return this.decideSingle(meta, pending, scope, true);
+	}
+
+	/** 单项决策（approve [scope]）：过期先结算，脚本作用域精确匹配，工作单/计划不可作用域化。
+	 *  BRD-008：受管卡只认显式审批 ID（viaId）——裸/编号路径一律回查询回执不结算。 */
+	private async decideSingle(meta: ApprovalMessage, pending: PendingCommand, scope: "once" | "session" | "always", viaId = false): Promise<string> {
+		if (pending.kind === "managed" && !viaId) return this.managedQueryReply(pending);
 		if (this.now() >= pending.expires) {
 			this.settleExpired(pending);
 			return `${ICON.warn} 批准已超时（#${pending.seq}），命令未执行。请重新发起命令后再批准。`;
@@ -940,15 +1057,23 @@ export class ApprovalGate {
 		if ((pending.kind === "task" || pending.kind === "plan") && scope !== "once") {
 			return `${ICON.info} 任务工作单是一次性计划批准：请直接回复 /approve（批准整单并开始执行）或 /deny（取消）。`;
 		}
+		// BRD-008：受管卡作用域受 binding.allowedScopes 限制（缺省仅 once）；越限保留 pending。
+		if (pending.kind === "managed" && scope !== "once" && !(pending.allowedScopes ?? ["once"]).includes(scope)) {
+			const id = pending.approvalId ? ` /approve ${pending.approvalId}` : "";
+			this.persistPendings();
+			return `${ICON.info} 该操作仅支持一次性批准：请直接回复${id || " /approve"}（或 /deny 取消）。`;
+		}
 		const latencyMs = pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1;
 		this.removePending(pending);
 		// R9 盲批检测（批准节奏过快提示，冷却期内只提示一次）。
 		const blind = this.options.telemetry?.noteApprove(meta.chatKey, latencyMs) ?? false;
-		if (scope === "session") {
+		// BRD-008：受管卡不写 session/always 共享存储——作用域经执行闭包传给绑定层自管持久化
+		// （进 always/sessionOk 会把受管命令文本泄漏进普通命令作用域匹配，绝不共享）。
+		if (scope === "session" && pending.kind !== "managed") {
 			const map = this.sessionOk.get(meta.chatKey) ?? new Map<string, { expires: number; kind: PendingKind }>();
 			map.set(pending.command, { expires: this.now() + (this.options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS), kind: pending.kind });
 			this.sessionOk.set(meta.chatKey, map);
-		} else if (scope === "always" && pending.kind !== "mount" && pending.kind !== "task" && pending.kind !== "plan") {
+		} else if (scope === "always" && pending.kind !== "mount" && pending.kind !== "task" && pending.kind !== "plan" && pending.kind !== "managed") {
 			const list = this.loadAlways();
 			if (!list.includes(pending.command)) {
 				list.push(pending.command);
@@ -964,7 +1089,9 @@ export class ApprovalGate {
 		return `${reply}${suggestNote ?? ""}${blindNote}`;
 	}
 
-	private async decideDeny(meta: ApprovalMessage, pending: PendingCommand): Promise<string> {
+	private async decideDeny(meta: ApprovalMessage, pending: PendingCommand, viaId = false): Promise<string> {
+		// BRD-008：受管卡只认显式审批 ID——裸/编号路径一律回查询回执（不消费 pending）。
+		if (pending.kind === "managed" && !viaId) return this.managedQueryReply(pending, true);
 		this.removePending(pending);
 		this.settleWithoutRun(pending, "denied");
 		this.options.telemetry?.recordDecision("denied", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
@@ -1162,7 +1289,12 @@ export class ApprovalGate {
 		let undoId: string | undefined;
 		try {
 			let reply: string;
-			if (kind === "task") {
+			if (kind === "managed") {
+				// BRD-008：受管执行闭包——scope 为批准作用域（allowedScopes 在 decideSingle 已把守）；
+				// 闭包只存在于本进程（不持久化），重启后 pending 不含闭包即报错 fail-closed。
+				if (!pending.executeManaged) throw new Error("受管操作未启用执行闭包。");
+				reply = await pending.executeManaged((pending.scope as "once" | "session" | "always") ?? "once");
+			} else if (kind === "task") {
 				// BRD-005 R1：工作单批准——宿主编排器启动整单（异步编排，回执立即返回）。
 				if (!this.options.executeTask) throw new Error("任务工作单未启用（需审批模式 + 通道形态）。");
 				reply = await this.options.executeTask(command);
@@ -1235,7 +1367,7 @@ export class ApprovalGate {
 			if (pending.verdict) this.options.telemetry?.recordReviewerAgreement(pending.verdict !== "deny");
 			return reply;
 		} catch (error) {
-			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "plan" ? "任务计划" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
+			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
 			if (pending.waiter && !pending.waiter.settled) {
 				pending.waiter.settled = true;
 				if (pending.waiter.timer) clearTimeout(pending.waiter.timer);
@@ -1369,8 +1501,9 @@ export class ApprovalGate {
 		const render = (p: PendingCommand): string => {
 			const remaining = Math.max(0, Math.round((p.expires - this.now()) / 1000));
 			const display = p.command.replaceAll("`", "'").slice(0, 100);
-			const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "plan" ? "任务计划" : "命令";
-			return `#${p.seq} ${kindLabel} \`${display}\`（约 ${remaining} 秒后自动取消）`;
+			const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "plan" ? "任务计划" : p.kind === "managed" ? "受管操作" : "命令";
+			const idSuffix = p.kind === "managed" && p.approvalId ? `；批准/取消需显式回复 /approve ${p.approvalId}（裸 /approve 不结算）` : "";
+			return `#${p.seq} ${kindLabel} \`${display}\`（约 ${remaining} 秒后自动取消）${idSuffix}`;
 		};
 		if (list.length === 1) {
 			const p = list[0]!;
@@ -1417,6 +1550,7 @@ export class ApprovalGate {
 		this.pending.clear();
 		this.seqCounters.clear();
 		this.history.clear();
+		this.settledIds.clear();
 		this.options.rules?.clearAll();
 		this.options.undo?.clear();
 		try { fs.rmSync(this.pendingStorePath(), { force: true }); } catch { /* 忽略 */ }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -7,6 +8,13 @@ import { safeOpenAsyncNoFollow } from "../src/infra/platform.ts";
 import { resolveCodingBackend } from "./coding-backend.ts";
 import { createSandboxCodingBackend, resolveCodingSandbox, type CodingExecutionBackendLike } from "./coding-sandbox.ts";
 import { runCodingCommand } from "./coding-exec.ts";
+import { applyPatchAllOrNothing, parseUnifiedDiff } from "./workspace-patch.ts";
+import { WorkspaceStateManager, isSensitivePath } from "./workspace-state.ts";
+import { JobRegistry } from "./job-process.ts";
+import { executeCodeScript } from "./execute-code.ts";
+import { ManagedInvocation, type Effect, type InvocationScope } from "../src/agent/tool-invocation.ts";
+import { scopeRefOf } from "../src/infra/redact.ts";
+import type { ToolResultStore } from "../src/infra/tool-results.ts";
 
 /**
  * 编码执行后端选路（BRD-003 R6 + BRD-004 R2）：
@@ -21,7 +29,16 @@ function resolveEffectiveBackend(config: import("../src/config/config.ts").AppCo
 }
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+/** 统一 diff 上限（02 §4.1）。 */
+const MAX_PATCH_BYTES = 256 * 1024;
+const MAX_SCRIPT_BYTES = 64 * 1024;
 type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
+/** 工具结果（SDK AgentToolResult 兼容形状：details 必填）。 */
+type ToolResult = { content: Array<{ type: "text"; text: string }>; details: unknown; isError?: boolean };
+
+function textResult(text: string, isError = false, details?: unknown): ToolResult {
+	return { content: [{ type: "text" as const, text }], details: details ?? undefined, ...(isError ? { isError: true } : {}) };
+}
 
 function checkedPath(root: string, name: string, allowMissing = false, readRoots: string[] = []): string {
 	if (name.includes("\0") || name.startsWith("~")) throw new Error("请使用工作区内的路径。");
@@ -64,30 +81,19 @@ async function writeFile(root: string, name: string, content: string): Promise<v
 	} finally { await file.close(); }
 }
 
-function fileTools(sdk: PiSdk, root: string, readRoots: string[]): NativeTool[] {
-	const read = (name: string) => readFile(root, name, readRoots);
-	const write = (name: string, content: string) => writeFile(root, name, content);
-	const access = (name: string) => fs.promises.access(checkedPath(root, name, false, readRoots), fs.constants.R_OK);
-	return [
-		sdk.createReadTool(root, { operations: { readFile: read, access } }),
-		sdk.createWriteTool(root, { operations: {
-			writeFile: write, mkdir: async (name) => { await fs.promises.mkdir(checkedPath(root, name, true), { recursive: true }); },
-		} }),
-		sdk.createEditTool(root, { operations: { readFile: read, writeFile: write, access } }),
-		sdk.createLsTool(root),
-		sdk.createFindTool(root, { operations: { exists: (name) => fs.existsSync(checkedPath(root, name)),
-			glob: async (pattern, cwd, { ignore, limit }) => {
-				if (path.isAbsolute(pattern) || pattern.includes("..")) throw new Error("查找模式必须在工作区内。");
-				const matches: string[] = [];
-				for await (const match of fs.promises.glob(pattern, { cwd: checkedPath(root, cwd), exclude: ignore })) {
-					matches.push(match);
-					if (matches.length >= limit) break;
-				}
-				return matches;
-			},
-		} }),
-		sdk.createGrepTool(root, { operations: { isDirectory: async (name) => (await fs.promises.stat(checkedPath(root, name))).isDirectory() } }),
-	];
+function shaSync(data: Buffer | string): string {
+	// 会话内版本比对摘要（读跟踪/检查点窗口判定；非安全边界）。
+	return createHash("sha256").update(data).digest("hex");
+}
+
+const READ_TOOLS = new Set(["read", "ls", "find", "grep"]);
+
+/** 编码子会话受管管道接线（D8：写族/读族包 invoke、bash 维持原链；OBSP-4 不双扣熔断）。 */
+export interface PiCodingInvocation {
+	invocation: ManagedInvocation;
+	scope: InvocationScope;
+	/** 授权产物回读（scopeRef 与 invocation scope 一致）。 */
+	results?: ToolResultStore;
 }
 
 /** 编码 bash 门禁（admin 单聊 + 审批模式时由 assembly 注入；终端 operator 无——用户在场自己负责）。 */
@@ -101,62 +107,469 @@ export interface CodingBashGate {
 	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" } | undefined;
 }
 
-function definitions(sdk: PiSdk, root: string, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): NativeTool[] {
-	// 技能目录只读放行（与 coding-agent 的 loadSkills: true 配套：SDK 技能段指示模型
-	// 用 read 按绝对路径读 SKILL.md；write/edit/ls/find/grep/bash 仍限工作区）。
-	const readRoots = [path.join(config.stateDir, "skills")];
-	const tools = fileTools(sdk, root, readRoots);
-	// 2026-12 去沙箱（用户拍板）：编码 bash 不再 bwrap 隔离，改门禁链（同聊天信任模型）——
-	// 敏感/硬拒文本扫描 → 信封/规则自动放行（BRD-014）→ auto-reviewer（allow 一次放行/deny 带理由/ask 转审批卡）；
-	// 编码命令是 shell 串（管道/重定向合法），不适用白名单 bash 的元字符拒绝。
-	tools.push(sdk.createBashTool(root, {
-		exposeSessionEnvironment: false,
-		operations: { async exec(command, _cwd, { signal, timeout, onData }) {
-			const effectiveTimeout = timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs;
-			// BRD-014 R1：执行上下文快照（请求时记录；批准后 gate 按快照执行——工作区/后端/编码超时预算）。
-			const snapshot = {
-				workspaceRoot: root, cwd: root,
-				backend: config.codingBackend, timeoutMs: effectiveTimeout,
-			};
-			const result = await runCodingCommand(command, {
-				cwd: root, signal, onData,
-				timeoutMs: effectiveTimeout,
-				sensitivePatterns: config.sensitivePatterns,
-				hardDeny: config.shellHardDeny,
-				review: bashGate?.review,
-				requestApproval: bashGate?.requestApproval
-					? (cmd, why) => bashGate!.requestApproval!(cmd, why)
-					: undefined,
-				requestApprovalAndWait: bashGate?.requestApprovalAndWait
-					? (cmd, why, snap, sig) => bashGate!.requestApprovalAndWait!(cmd, why, snap ?? snapshot, sig)
-					: undefined,
-				autoAllow: bashGate?.autoAllow,
-				snapshot,
-				// R6：门禁链之后的执行段（local 直跑宿主 / docker 工作区持久容器 / wsl）；进程级单例。
-				backend: resolveEffectiveBackend(config),
-			});
-			return { exitCode: result.exitCode };
-		} },
-	}));
-	return tools;
+interface ExtendedDeps {
+	config: import("../src/config/config.ts").AppConfig;
+	timeoutMs: number;
+	bashGate?: CodingBashGate;
+	state: WorkspaceStateManager;
+	registry: JobRegistry;
+	coding?: PiCodingInvocation;
+	/** 当前 workspace root（外层 execute 每次调用注入——per-call root 语义）。 */
+	rootBox: { value: string };
+	/** 受管调用包装（无 invocation 时直跑 actual）。 */
+	runManaged: (input: { toolName: string; effect: Effect; verb: string; args: Record<string, unknown>; target?: string; signal?: AbortSignal; actual: () => Promise<ToolResult> }) => Promise<ToolResult>;
 }
 
-export function createPiCodingTools(sdk: PiSdk, workspace: WorkspaceLike, config: import("../src/config/config.ts").AppConfig, timeoutMs: number, bashGate?: CodingBashGate): ToolDefinition[] {
-	return definitions(sdk, process.cwd(), config, timeoutMs, bashGate).map(({ name, label, description, parameters }, index) => ({
+/** B 批自定义工具（patch/checkpoint_rollback/process_manage/execute_code/tool_result_read）。 */
+function assembleExtended(deps: ExtendedDeps): NativeTool[] {
+	const { config, state, registry, coding } = deps;
+	const inv = coding?.invocation;
+	const scope = coding?.scope;
+	const withRoot = async (actual: (root: string) => Promise<ToolResult>): Promise<ToolResult> => {
+		if (!deps.rootBox.value) throw new Error("编码执行环境不可用。");
+		return await actual(deps.rootBox.value);
+	};
+	const patch: NativeTool = {
+		name: "patch",
+		label: "Apply unified diff patch",
+		description: "Apply a unified diff patch to a workspace file. All hunks must match exactly; any mismatch applies nothing and reports the first mismatch (hunk index + line). A checkpoint is captured before writing; externally modified files are refused (re-read first).",
+		parameters: {
+			type: "object",
+			properties: {
+				path: { type: "string", description: "Workspace-relative file path" },
+				diff: { type: "string", description: "Unified diff for that single file (<=256KiB)" },
+			},
+			required: ["path", "diff"],
+			additionalProperties: false,
+		},
+		async execute(_id, rawInput, signal) {
+			const input = (rawInput ?? {}) as { path?: unknown; diff?: unknown };
+			const requested = typeof input.path === "string" ? input.path : "";
+			const diff = typeof input.diff === "string" ? input.diff : "";
+			return await deps.runManaged({
+				toolName: "patch", effect: "write", verb: "patch",
+				args: { path: requested, diffBytes: Buffer.byteLength(diff, "utf8") }, target: requested, signal,
+				actual: () => withRoot(async (root) => {
+					if (!requested || !diff.trim()) return textResult("参数无效：需要 path 与 diff。", true);
+					if (Buffer.byteLength(diff, "utf8") > MAX_PATCH_BYTES) return textResult(`diff 超过 ${MAX_PATCH_BYTES} 字节上限。`, true);
+					const destination = checkedPath(root, requested, false);
+					const rel = path.relative(root, destination);
+					if (isSensitivePath(requested, config.sensitivePatterns) || isSensitivePath(rel, config.sensitivePatterns)) {
+						return textResult("sensitive_target：目标路径命中敏感清单，拒绝（0 执行）。", true);
+					}
+					const current = state.currentSha(root, rel);
+					const gate = state.beforeManagedWrite(root, rel, current);
+					if (!gate.ok) return textResult(`拒绝应用补丁：${gate.reason}`, true);
+					const parsed = parseUnifiedDiff(diff);
+					if ("error" in parsed) return textResult(`补丁解析失败：${parsed.error}`, true);
+					let content: string;
+					try {
+						content = (await readFile(root, requested)).toString("utf8");
+					} catch (err) {
+						return textResult(`读取目标失败：${(err as Error).message}`, true);
+					}
+					const applied = applyPatchAllOrNothing(content, parsed);
+					if (!applied.ok) {
+						const m = applied.firstMismatch;
+						return textResult(`补丁未应用（零部分应用）：hunk ${m.hunkIndex + 1} 在目标第 ${m.line} 行失配。\n期望：${m.expected.slice(0, 200)}\n实际：${m.actual.slice(0, 200)}`, true);
+					}
+					const captured = state.capture(root, [rel]);
+					if ("error" in captured) return textResult(`检查点创建失败，本次补丁已拒绝（不出现已写无快照）：${captured.error}`, true);
+					await writeFile(root, requested, applied.content);
+					state.recordWrite(root, rel, shaSync(applied.content), state.enabled ? captured.checkpointId : undefined);
+					return textResult(`补丁已应用（${applied.appliedHunks} 个 hunk）→ ${rel}${state.enabled ? `（检查点 ${captured.checkpointId}）` : "（检查点关闭：无回退能力）"}`);
+				}),
+			});
+		},
+	};
+	const rollback: NativeTool = {
+		name: "checkpoint_rollback",
+		label: "Roll back to checkpoint",
+		description: "Roll back files managed-written in this session to a checkpoint version. Files modified externally after the checkpoint keep the user version and are listed. Defaults to the most recent checkpoint.",
+		parameters: {
+			type: "object",
+			properties: {
+				checkpointId: { type: "string", description: "Optional checkpoint id (default: latest)" },
+			},
+			required: [],
+			additionalProperties: false,
+		},
+		async execute(_id, rawInput, signal) {
+			const input = (rawInput ?? {}) as { checkpointId?: unknown };
+			const checkpointId = typeof input.checkpointId === "string" ? input.checkpointId : undefined;
+			return await deps.runManaged({
+				toolName: "checkpoint_rollback", effect: "write", verb: "rollback",
+				args: { checkpointId: checkpointId ?? null }, signal,
+				actual: () => withRoot(async (root) => {
+					if (!state.enabled) return textResult("检查点已关闭（checkpoints.enabled=false）：无法回退。", true);
+					const outcome = await state.rollback(root, checkpointId);
+					const lines = [
+						outcome.restored.length
+							? `已恢复 ${outcome.restored.length} 个文件到检查点 ${outcome.checkpointId}：\n${outcome.restored.map((entry) => `- ${entry.path}`).join("\n")}`
+							: `没有文件被恢复（检查点 ${outcome.checkpointId ?? "?"}）。`,
+						...(outcome.keptUserVersion.length
+							? [`保留用户版本（未恢复）：\n${outcome.keptUserVersion.map((entry) => `- ${entry.path}（${entry.reason}）`).join("\n")}`]
+							: []),
+					];
+					return textResult(lines.join("\n\n"));
+				}),
+			});
+		},
+	};
+	const processManage: NativeTool = {
+		name: "process_manage",
+		label: "Manage background jobs",
+		description: "Background jobs for long coding commands: submit (gated like coding bash; approval card when needed), list/poll/log/wait/write/stop/close. Jobs are bound to the creating subject; other subjects get a uniform safe reply with zero data.",
+		parameters: {
+			type: "object",
+			properties: {
+				op: { type: "string", description: "submit | list | poll | log | wait | write | stop | close" },
+				jobId: { type: "string", description: "Required except submit/list" },
+				command: { type: "string", description: "submit: command line" },
+				cursor: { type: "string", description: "log: continuation cursor" },
+				stdin: { type: "string", description: "write: input (<=8KiB)" },
+				waitMs: { type: "number", description: "wait: <=60000" },
+			},
+			required: ["op"],
+			additionalProperties: false,
+		},
+		async execute(_id, rawInput, signal) {
+			const input = (rawInput ?? {}) as { op?: unknown; jobId?: unknown; command?: unknown; cursor?: unknown; stdin?: unknown; waitMs?: unknown };
+			const op = typeof input.op === "string" ? input.op : "";
+			const jobId = typeof input.jobId === "string" ? input.jobId : "";
+			const effScope = scope ?? { botId: "local", subject: "operator", entry: "terminal", chatKey: "terminal-coding" };
+			const ownerScope = registry.ownerScopeOf(effScope);
+			const effect: Effect = op === "submit" || op === "stop" || op === "close" || op === "write" ? "write" : "read";
+			return await deps.runManaged({
+				toolName: "process_manage", effect, verb: op || "unknown",
+				args: { op, ...(jobId ? { jobId } : {}), ...(op === "submit" ? { commandBytes: Buffer.byteLength(String(input.command ?? ""), "utf8") } : {}), ...(typeof input.cursor === "string" ? { cursor: input.cursor } : {}) },
+				target: jobId || undefined, signal,
+				actual: () => withRoot(async (root) => {
+					switch (op) {
+						case "submit": {
+							const command = typeof input.command === "string" ? input.command : "";
+							if (!command.trim()) return textResult("参数无效：submit 需要 command。", true);
+							const result = await registry.submit({
+								command,
+								scope: effScope,
+								workspaceRoot: root,
+								invokeSubmit: inv
+									? async ({ needsApproval, why, execute, planArgs }) => {
+										const receipt = await inv.invoke(
+											{ toolId: "minipibot/process_manage", verb: "submit", effectiveArgs: planArgs, target: String(planArgs.workspaceRoot ?? root), backend: registry.backendName(), effect: "write" },
+											effScope,
+											{ needsApproval, why: why ?? "后台作业启动", signal, execute },
+										);
+										return { callId: receipt.callId, status: receipt.status === "succeeded" ? "succeeded" : receipt.reasonCode ?? receipt.status, reasonCode: receipt.reasonCode, summary: receipt.summary };
+									}
+									: undefined,
+							});
+							if (!result.ok) return textResult(result.reason, true);
+							return textResult(`作业 ${result.jobId} 已提交（${result.status}）。用 op=poll/log/wait/stop/close 管理。`);
+						}
+						case "list":
+							return textResult(registry.list(ownerScope));
+						case "poll": {
+							if (!jobId) return textResult("参数无效：需要 jobId。", true);
+							return textResult(registry.status(jobId, ownerScope));
+						}
+						case "log": {
+							if (!jobId) return textResult("参数无效：需要 jobId。", true);
+							const page = registry.log(jobId, ownerScope, typeof input.cursor === "string" ? input.cursor : undefined);
+							if ("error" in page) return textResult(page.error, true);
+							return textResult(page.text);
+						}
+						case "wait": {
+							if (!jobId) return textResult("参数无效：需要 jobId。", true);
+							return textResult(await registry.wait(jobId, ownerScope, typeof input.waitMs === "number" ? input.waitMs : 10_000));
+						}
+						case "write": {
+							if (!jobId) return textResult("参数无效：需要 jobId。", true);
+							const stdin = typeof input.stdin === "string" ? input.stdin : "";
+							if (!stdin) return textResult("参数无效：write 需要 stdin（≤8KiB）。", true);
+							return textResult(registry.write(jobId, ownerScope, stdin));
+						}
+						case "stop": {
+							if (!jobId) return textResult("参数无效：需要 jobId。", true);
+							return textResult(registry.stop(jobId, ownerScope));
+						}
+						case "close": {
+							if (!jobId) return textResult("参数无效：需要 jobId。", true);
+							const publish = (content: Buffer, ref: string): string | undefined => {
+								const store = coding?.results;
+								if (!store) return undefined;
+								const stored = store.store({ callId: `${ref}-${Date.now()}`, scopeRef: ownerScope, content });
+								return stored.ok && stored.artifactId ? stored.artifactId : undefined;
+							};
+							return textResult(registry.close(jobId, ownerScope, publish));
+						}
+						default:
+							return textResult("参数无效：op 需要 submit | list | poll | log | wait | write | stop | close。", true);
+					}
+				}),
+			});
+		},
+	};
+	const executeCode: NativeTool = {
+		name: "execute_code",
+		label: "Execute code script",
+		description: "Run a data-processing bash script (<=64KiB) in the selected backend with the same gate chain, budgets and cancellation as coding bash. Returns a structured result (exit_code/status/backend header + output).",
+		parameters: {
+			type: "object",
+			properties: {
+				script: { type: "string", description: "bash script body (<=64KiB)" },
+				language: { type: "string", description: "bash (only; B batch)" },
+				timeoutMs: { type: "number", description: "optional per-run timeout (clamped)" },
+			},
+			required: ["script"],
+			additionalProperties: false,
+		},
+		async execute(_id, rawInput, signal) {
+			const input = (rawInput ?? {}) as { script?: unknown; language?: unknown; timeoutMs?: unknown };
+			const script = typeof input.script === "string" ? input.script : "";
+			return await deps.runManaged({
+				toolName: "execute_code", effect: "write", verb: "execute",
+				args: { scriptBytes: Buffer.byteLength(script, "utf8"), ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}) },
+				signal,
+				actual: () => withRoot(async () => {
+					if (!script.trim()) return textResult("参数无效：script 为空。", true);
+					if (Buffer.byteLength(script, "utf8") > MAX_SCRIPT_BYTES) return textResult("脚本超过 64KiB 上限。", true);
+					const output = await executeCodeScript(
+						{ config, backend: resolveEffectiveBackend(config) as never, bashGate: deps.bashGate, timeoutMs: Math.min(deps.timeoutMs, config.jobsTimeoutMs) },
+						{ script, language: input.language === "bash" ? "bash" : undefined, timeoutMs: typeof input.timeoutMs === "number" ? input.timeoutMs : undefined },
+						signal,
+					);
+					return textResult(output);
+				}),
+			});
+		},
+	};
+	const toolResultRead: NativeTool = {
+		name: "tool_result_read",
+		label: "Read stored tool result",
+		description: "Read pages of an authorized stored tool result (8KiB pages, signed cursors). Only the original subject/bot/entry can read; reading never re-executes.",
+		parameters: {
+			type: "object",
+			properties: {
+				artifactId: { type: "string" },
+				cursor: { type: "string" },
+			},
+			required: ["artifactId"],
+			additionalProperties: false,
+		},
+		async execute(_id, rawInput) {
+			const input = (rawInput ?? {}) as { artifactId?: unknown; cursor?: unknown };
+			const store = coding?.results;
+			if (!store) return textResult("产物存储未接线（当前会话无受管管道）。", true);
+			const artifactId = typeof input.artifactId === "string" ? input.artifactId : "";
+			if (!artifactId) return textResult("参数无效：需要 artifactId。", true);
+			const page = store.readPage(artifactId, { scopeRef: scopeRefOf(config.stateDir, [scope?.botId, scope?.subject, scope?.entry, scope?.chatKey, scope?.taskId]), cursor: typeof input.cursor === "string" ? input.cursor : null });
+			if (!page.ok) {
+				const reason = page.reason === "unauthorized" ? "该产物不属于当前主体（越权读取返回零数据）" : page.reason === "expired" ? "产物已过期" : page.reason === "not_found" ? "产物不存在或已清理" : page.reason === "invalid_cursor" ? "引用或游标无效" : "读取失败";
+				return textResult(`读取失败：${reason}`, true);
+			}
+			const next = page.nextCursor ? `\n…（下一页 cursor=${page.nextCursor}）` : "\n（已到末页）";
+			return textResult(`${page.page}${next}`);
+		},
+	};
+	return [patch, rollback, processManage, executeCode, toolResultRead];
+}
+
+/**
+ * 组装编码子会话工具集：SDK 七工具 + B 增补（patch/checkpoint_rollback/process_manage/
+ * execute_code/tool_result_read）。
+ *
+ * B 增量（02 §4.1）：
+ * - 受管写入前置门：write/edit/patch 统一走 敏感检查 → 版本检查 → capture → 写（顺序固定，
+ *   capture 失败拒绝写入——不出现「已写无快照」）；read 对敏感目标拒绝（0 执行 0 读取）。
+ * - 受管管道接线（可选 coding.invocation）：写族/读族工具包 ManagedInvocation（write 免审全
+ *   审计、read 记固定字段）；bash 保持 runCodingCommand 门禁链原路径（不双扣熔断——OBSP-4）。
+ * - 无 invocation（缺省）时执行行为不变；检查点/版本检查由 config 驱动仍生效。
+ */
+export function createPiCodingTools(
+	sdk: PiSdk,
+	workspace: WorkspaceLike,
+	config: import("../src/config/config.ts").AppConfig,
+	timeoutMs: number,
+	bashGate?: CodingBashGate,
+	coding?: PiCodingInvocation,
+): ToolDefinition[] {
+	const state = new WorkspaceStateManager({ config });
+	const registry = new JobRegistry({
+		config,
+		codingTimeoutMs: timeoutMs,
+		backend: { name: resolveCodingBackend(config).name ?? "local" },
+		review: bashGate?.review,
+		requestApproval: bashGate?.requestApproval,
+		scopeRefOf: (parts) => scopeRefOf(config.stateDir, parts),
+		sensitivePatterns: config.sensitivePatterns,
+		hardDeny: config.shellHardDeny,
+	});
+	/** 受管写入核心：敏感检查 → 版本检查 → capture → 实际写 → recordWrite（fail-closed 顺序）。 */
+	const managedWrite = async (root: string, requested: string, content: string): Promise<void> => {
+		const destination = checkedPath(root, requested, true);
+		const rel = path.relative(root, destination);
+		if (isSensitivePath(requested, config.sensitivePatterns) || isSensitivePath(rel, config.sensitivePatterns)) {
+			throw new Error("sensitive_target：目标路径命中敏感清单（密钥/凭据），拒绝写入（0 执行）。");
+		}
+		const current = state.currentSha(root, rel);
+		const gate = state.beforeManagedWrite(root, rel, current);
+		if (!gate.ok) throw new Error(gate.reason);
+		const captured = state.capture(root, [rel]);
+		if ("error" in captured) throw new Error(`检查点创建失败，本次写入已拒绝（不出现已写无快照）：${captured.error}`);
+		await writeFile(root, requested, content);
+		state.recordWrite(root, rel, shaSync(content), state.enabled ? captured.checkpointId : undefined);
+	};
+	const rootBox = { value: "" };
+	const deps: ExtendedDeps = {
+		config, timeoutMs, bashGate, state, registry, coding, rootBox,
+		runManaged: async ({ toolName, effect, verb, args, target, signal, actual }) => {
+			const inv = coding?.invocation;
+			const scope = coding?.scope;
+			if (!inv || !scope) return await actual(); // 无管道：行为与 A 一致
+			let captured: ToolResult | undefined;
+			const receipt = await inv.invoke(
+				{ toolId: `minipibot/coding_${toolName}`, verb, effectiveArgs: args, target, backend: resolveCodingBackend(config).name ?? "local", effect },
+				scope,
+				{
+					// D8：写族免审全审计（审批由 bash 门禁链/工具内边界承担）；read 记固定字段。
+					needsApproval: false,
+					signal,
+					execute: async () => {
+						captured = await actual();
+						return { text: "" };
+					},
+				},
+			);
+			if (receipt.status === "succeeded") {
+				if (captured) return captured;
+				return textResult(receipt.summary || "完成。", false, { callId: receipt.callId });
+			}
+			return textResult(`${receipt.reasonCode ?? receipt.status}：${receipt.summary}`, true, { callId: receipt.callId });
+		},
+	};
+	const readRoots = [path.join(config.stateDir, "skills")];
+	/** SDK 文件工具的操作层（版本检查/检查点/敏感检查在操作层生效——write/edit 共用）。 */
+	function fileTools(root: string): NativeTool[] {
+		const write = (name: string, content: string): Promise<void> => managedWrite(root, name, content);
+		const access = (name: string) => fs.promises.access(checkedPath(root, name, false, readRoots), fs.constants.R_OK);
+		const sensitiveRead = async (name: string): Promise<Buffer> => {
+			const destination = checkedPath(root, name, false, readRoots);
+			const rel = containsPath(root, destination) ? path.relative(root, destination) : destination;
+			if (isSensitivePath(name, config.sensitivePatterns) || isSensitivePath(rel, config.sensitivePatterns)) {
+				throw new Error("sensitive_target：目标路径命中敏感清单（密钥/凭据），拒绝读取（0 读取）。");
+			}
+			const content = await readFile(root, destination, readRoots);
+			if (containsPath(root, destination)) state.trackRead(root, rel, shaSync(content));
+			return content;
+		};
+		return [
+			sdk.createReadTool(root, { operations: { readFile: sensitiveRead, access } }),
+			sdk.createWriteTool(root, { operations: {
+				writeFile: write, mkdir: async (name) => { await fs.promises.mkdir(checkedPath(root, name, true), { recursive: true }); },
+			} }),
+			sdk.createEditTool(root, { operations: { readFile: sensitiveRead, writeFile: write, access } }),
+			sdk.createLsTool(root),
+			sdk.createFindTool(root, { operations: { exists: (name) => fs.existsSync(checkedPath(root, name)),
+				glob: async (pattern, cwd, { ignore, limit }) => {
+					if (path.isAbsolute(pattern) || pattern.includes("..")) throw new Error("查找模式必须在工作区内。");
+					const matches: string[] = [];
+					for await (const match of fs.promises.glob(pattern, { cwd: checkedPath(root, cwd), exclude: ignore })) {
+						matches.push(match);
+						if (matches.length >= limit) break;
+					}
+					return matches;
+				},
+			} }),
+			sdk.createGrepTool(root, { operations: { isDirectory: async (name) => (await fs.promises.stat(checkedPath(root, name))).isDirectory() } }),
+		];
+	}
+
+	function definitions(root: string): NativeTool[] {
+		const tools = fileTools(root);
+		// 2026-12 去沙箱（用户拍板）：编码 bash 不再 bwrap 隔离，改门禁链（同聊天信任模型）——
+		// 敏感/硬拒文本扫描 → 信封/规则自动放行（BRD-014）→ auto-reviewer（allow 一次放行/deny 带理由/ask 转审批卡）；
+		// 编码命令是 shell 串（管道/重定向合法），不适用白名单 bash 的元字符拒绝。
+		tools.push(sdk.createBashTool(root, {
+			exposeSessionEnvironment: false,
+			operations: { async exec(command, _cwd, { signal, timeout, onData }) {
+				const effectiveTimeout = timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs;
+				// BRD-014 R1：执行上下文快照（请求时记录；批准后 gate 按快照执行——工作区/后端/编码超时预算）。
+				const snapshot = {
+					workspaceRoot: root, cwd: root,
+					backend: config.codingBackend, timeoutMs: effectiveTimeout,
+				};
+				const result = await runCodingCommand(command, {
+					cwd: root, signal, onData,
+					timeoutMs: effectiveTimeout,
+					sensitivePatterns: config.sensitivePatterns,
+					hardDeny: config.shellHardDeny,
+					review: bashGate?.review,
+					requestApproval: bashGate?.requestApproval
+						? (cmd, why) => bashGate!.requestApproval!(cmd, why)
+						: undefined,
+					requestApprovalAndWait: bashGate?.requestApprovalAndWait
+						? (cmd, why, snap, sig) => bashGate!.requestApprovalAndWait!(cmd, why, snap ?? snapshot, sig)
+						: undefined,
+					autoAllow: bashGate?.autoAllow,
+					snapshot,
+					// R6：门禁链之后的执行段（local 直跑宿主 / docker 工作区持久容器 / wsl）；进程级单例。
+					backend: resolveEffectiveBackend(config),
+				});
+				return { exitCode: result.exitCode };
+			} },
+		}));
+		// B 增补：patch/checkpoint_rollback/process_manage/execute_code/tool_result_read。
+		// root 注入：extended 工具经 rootBox 读取 per-call workspace root。
+		for (const tool of assembleExtended(deps)) {
+			const original = tool.execute.bind(tool);
+			tools.push({
+				...tool,
+				execute: async (id: string, input: unknown, signal?: AbortSignal, onUpdate?: unknown) => {
+					rootBox.value = root;
+					return await original(id, input as never, signal, onUpdate as never);
+				},
+			});
+		}
+		return tools;
+	}
+
+	return definitions(process.cwd()).map(({ name, label, description, parameters }, index) => ({
 		name, label, description: `${description} Paths are relative to the selected MiniPiBot workspace.`, parameters,
-		promptGuidelines: name === "bash" ? ["Bash 执行异常时，结合退出码与输出定位原因，确认已产生的副作用，修正命令或脚本后验证重跑结果。需要审批时等待用户确认。"] : undefined,
+		promptGuidelines: name === "bash"
+			? ["Bash 执行异常时，结合退出码与输出定位原因，确认已产生的副作用，修正命令或脚本后验证重跑结果。需要审批时等待用户确认。"]
+			: name === "patch"
+				? ["补丁全部 hunk 精确匹配才应用；失配会报告首个失配位置，请先 read 目标文件核对上下文再重试。"]
+				: name === "process_manage"
+					? ["长命令转后台作业（submit 需审批时先出卡）；输出用 op=log 分页读取；离开前用 close 归档输出。"]
+					: undefined,
 		executionMode: "sequential",
 		async execute(id, input, signal, onUpdate) {
 			const root = workspace.root();
-			const tool = definitions(sdk, root, config, timeoutMs, bashGate)[index];
+			const tool = definitions(root)[index];
 			if (!tool) throw new Error("编码执行环境不可用。");
-			if (name === "bash") return tool.execute(id, input, signal, onUpdate);
+			if (name === "bash" || (EXTENDED_TOOL_NAMES as ReadonlySet<string>).has(name)) return await tool.execute(id, input, signal, onUpdate);
 			const params = input && typeof input === "object" ? input : {};
 			const requested = "path" in params ? params.path : ".";
 			if (typeof requested !== "string") throw new Error("工作区路径必须是文本。");
-			// 仅 read 放行 skills 目录（只读）；其余工具维持工作区边界。
-			const checked = checkedPath(root, requested, name === "write", name === "read" ? [path.join(config.stateDir, "skills")] : []);
-			return tool.execute(id, { ...params, path: checked }, signal, onUpdate);
+			// 受管包装（D8）：read/ls/find/grep effect=read；write/edit effect=write（免审全审计）。
+			// 越界/敏感拒绝在 execute 内发生（有调用 ID 与审计终态；0 执行）。
+			const effect: Effect = READ_TOOLS.has(name) ? "read" : "write";
+			return await deps.runManaged({
+				toolName: name, effect, verb: effect === "read" ? "read" : "write",
+				args: {
+					path: requested,
+					...(name === "write" && typeof (params as { content?: unknown }).content === "string"
+						? { bytes: Buffer.byteLength((params as { content: string }).content, "utf8") } : {}),
+				},
+				target: requested, signal,
+				actual: async () => {
+					const checked = checkedPath(root, requested, name === "write", name === "read" ? readRoots : []);
+					return await tool.execute(id, { ...(params as Record<string, unknown>), path: checked }, signal, onUpdate) as ToolResult;
+				},
+			});
 		},
 	}));
 }
+
+const EXTENDED_TOOL_NAMES = new Set(["patch", "checkpoint_rollback", "process_manage", "execute_code", "tool_result_read"]);

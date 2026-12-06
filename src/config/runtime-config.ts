@@ -92,8 +92,14 @@ export function updateRuntimeSection(stateDir: string, section: string, mutator:
 
 /* ---------------- 一次性迁移（旧文件 → config.json / run-state 逆向迁出） ---------------- */
 
-function readLegacyJson(stateDir: string, name: string): unknown {
-	try { return JSON.parse(fs.readFileSync(path.join(stateDir, name), "utf8")); }
+/** 旧配置文件的边界域类型（调用方按各文件 schema 以对象形状收窄；非对象值调用方自行拒绝）。 */
+type LegacyConfigDocument = Record<string, unknown>;
+
+function readLegacyJson(stateDir: string, name: string): LegacyConfigDocument | undefined {
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(stateDir, name), "utf8"));
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as LegacyConfigDocument) : undefined;
+	}
 	catch { return undefined; }
 }
 
@@ -234,6 +240,79 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		maxConcurrency: INT_IN(1, 4), rateLimit: POSITIVE_INT, skills: STR_ARRAY,
 		a2aSkills: STR_ARRAY, mcpSkills: STR_ARRAY, allowedOrigins: STR_ARRAY, exposePrompts: BOOL,
 	},
+	runtime: {},
+	// ---- BRD-008 B 批六段（02 §5.2；fail-closed：已知键类型非法拒启）----
+	// mcp.servers 结构校验单点在 loadMcpConfigForBot（src/chat/mcp-assembly.ts）——
+	// 这里只校验形状级键：enabled/maxInFlight/servers 必须是对象/数组；server 级非法
+	// （codemode/oauth/sse/timeout>120/非法 group）在启动装配时记入 errors 并跳过（0 连接）。
+	mcp: { enabled: BOOL, maxInFlight: INT_IN(1, 8), servers: (v) => v !== null && typeof v === "object" && !Array.isArray(v),
+		// C 批受控放宽开关（缺省 false = B 拒绝语义逐字保留；TC-52 回归钉）。
+		sseAdapter: BOOL, oauthEntry: BOOL },
+	web: {
+		searchProvider: (v) => v === "none" || v === "searxng",
+		searchBaseUrl: (v) => typeof v === "string" && /^https?:\/\//.test(v) && !v.includes("@"),
+		searchApiKeyEnv: (v) => typeof v === "string" && v.length <= 64,
+		searchMaxResults: INT_IN(1, 10),
+		extractMaxUrls: INT_IN(1, 5),
+	},
+	jobs: { maxActive: INT_IN(1, 16), timeoutMs: INT_IN(1000, 7_200_000), ringBufferBytes: INT_IN(64 * 1024, 2 * 1024 * 1024), spillEnabled: BOOL },
+	checkpoints: { enabled: BOOL, maxFiles: INT_IN(1, 100), maxTotalBytes: INT_IN(1024 * 1024, 256 * 1024 * 1024) },
+	panel: { maxActiveTasks: INT_IN(1, 500), retentionDays: INT_IN(1, 365), dueActions: BOOL },
+	agents: { maxParallelSubtasks: INT_IN(1, 4) },
+	// ---- BRD-008 C 批新段（02 §5.1；fail-closed；开关缺省 false = B 缺省面逐字回归）----
+	browser: {
+		enabled: BOOL,
+		endpoint: (v) => typeof v === "string" && /^(https?|wss?):\/\//.test(v) && !v.includes("@"),
+		tokenEnv: (v) => typeof v === "string" && v.length <= 64,
+		maxSessions: INT_IN(1, 4),
+		sessionTimeoutMs: INT_IN(60_000, 1_800_000),
+		idleTtlMs: INT_IN(60_000, 3_600_000),
+		allowOrigins: STR_ARRAY,
+	},
+	desktop: {
+		enabled: BOOL,
+		endpoint: (v) => typeof v === "string" && /^(https?|wss?):\/\//.test(v) && !v.includes("@"),
+		tokenEnv: (v) => typeof v === "string" && v.length <= 64,
+		sessionTimeoutMs: INT_IN(60_000, 1_800_000),
+		allowedWindows: STR_ARRAY,
+	},
+	connectors: {
+		servers: (v) => v !== null && typeof v === "object" && !Array.isArray(v),
+	},
+	remote: {
+		host: (v) => typeof v === "string" && v.length <= 253,
+		port: INT_IN(1, 65535),
+		user: (v) => typeof v === "string" && v.length <= 64,
+		identityFileEnv: (v) => typeof v === "string" && v.length <= 64,
+		authorizedDir: (v) => typeof v === "string" && v.startsWith("/") && !v.includes(".."),
+		connectTimeoutMs: INT_IN(3000, 30000),
+		idleTtlMs: INT_IN(60_000, 3_600_000),
+	},
+	media: {
+		enabled: BOOL,
+		provider: (v) => v === "fake" || (typeof v === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(v)),
+		apiKeyEnv: (v) => typeof v === "string" && v.length <= 64,
+		timeoutMs: INT_IN(60_000, 1_800_000),
+		maxConcurrentPerProvider: INT_IN(1, 4),
+		maxCostPerActionUsd: (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100,
+		maxActionsPerDay: INT_IN(1, 1000),
+		maxUploadBytes: INT_IN(1024 * 1024, 100 * 1024 * 1024),
+		voiceTranscribe: BOOL,
+	},
+	platform: {
+		reactionSupported: BOOL,
+		discordEnabled: BOOL,
+		discordEndpoint: (v) => typeof v === "string" && /^(https?|wss?):\/\//.test(v),
+		discordTokenEnv: (v) => typeof v === "string" && v.length <= 64,
+		discordAllowActions: STR_ARRAY,
+		messageAgentTimeoutMs: INT_IN(5_000, 600_000),
+	},
+	schedule: {
+		provider: (v) => v === "local" || v === "chronos",
+		chronosEndpoint: (v) => typeof v === "string" && /^https?:\/\//.test(v),
+		chronosTokenEnv: (v) => typeof v === "string" && v.length <= 64,
+		chronosPollIntervalMs: POSITIVE_INT,
+	},
 };
 
 /**
@@ -267,11 +346,14 @@ export function validateConfigJson(stateDir: string): string[] {
 	return errors;
 }
 
+/** 运营段键值的边界域类型（读取方按键 schema 以 typeof/Array.isArray 收窄到具体域）。 */
+export type OperatorKeyValue = string | number | boolean | readonly string[] | Record<string, unknown>;
+
 /** 读取运营段某键（config.json 视角，供分层合并）。 */
-export function operatorValue(doc: Record<string, unknown>, section: string, key: string): unknown {
+export function operatorValue(doc: Record<string, unknown>, section: string, key: string): OperatorKeyValue | undefined {
 	const sec = doc[section];
 	if (!sec || typeof sec !== "object" || Array.isArray(sec)) return undefined;
-	return (sec as Record<string, unknown>)[key];
+	return (sec as Record<string, unknown>)[key] as OperatorKeyValue | undefined;
 }
 
 /* ---------------- 热加载（D6：bash.allowlist / tmp.* / limits.* / reflection.*） ---------------- */
@@ -287,6 +369,19 @@ const HOT_ENV: Record<string, string> = {
 	"reflection.enabled": "MINIPIBOT_SKILL_REFLECTION",
 	"reflection.turns": "MINIPIBOT_SKILL_REFLECTION_TURNS",
 	"approval.resume": "MINIPIBOT_APPROVAL_RESUME",
+	// BRD-008 B：新段热键（60s sweeper + retire 重建生效；mcp 结构变更经会话 retire 重建生效——
+	// 工厂列表按会话装配，无需进程重启；OBSP-6 口径写入 mcp-assembly 与 doctor 提示）。
+	"web.searchMaxResults": "MINIPIBOT_WEB_SEARCH_MAX_RESULTS",
+	"web.extractMaxUrls": "MINIPIBOT_WEB_EXTRACT_MAX_URLS",
+	"jobs.maxActive": "MINIPIBOT_JOBS_MAX_ACTIVE",
+	"jobs.timeoutMs": "MINIPIBOT_JOBS_TIMEOUT_MS",
+	"jobs.ringBufferBytes": "MINIPIBOT_JOBS_RING_BYTES",
+	"checkpoints.maxFiles": "MINIPIBOT_CHECKPOINT_MAX_FILES",
+	"checkpoints.maxTotalBytes": "MINIPIBOT_CHECKPOINT_MAX_BYTES",
+	"panel.maxActiveTasks": "MINIPIBOT_PANEL_MAX_ACTIVE",
+	"panel.retentionDays": "MINIPIBOT_PANEL_RETENTION_DAYS",
+	"agents.maxParallelSubtasks": "MINIPIBOT_MAX_PARALLEL_SUBTASKS",
+	"mcp.maxInFlight": "MINIPIBOT_MCP_MAX_IN_FLIGHT",
 };
 
 /**
@@ -302,6 +397,17 @@ export function reloadHotConfig(stateDir: string, config: {
 	skillReflection: boolean;
 	skillReflectionTurns: number;
 	approvalResume: boolean;
+	webSearchMaxResults: number;
+	webExtractMaxUrls: number;
+	jobsMaxActive: number;
+	jobsTimeoutMs: number;
+	jobsRingBufferBytes: number;
+	checkpointMaxFiles: number;
+	checkpointMaxTotalBytes: number;
+	panelMaxActiveTasks: number;
+	panelRetentionDays: number;
+	maxParallelSubtasks: number;
+	mcpMaxInFlight: number;
 }): string[] {
 	let doc: Record<string, unknown>;
 	try { doc = readConfigJson(stateDir); } catch (err) {
@@ -378,6 +484,26 @@ export function reloadHotConfig(stateDir: string, config: {
 		config.approvalResume = resume;
 		changed.push("approval.resume");
 	}
+	// BRD-008 B 热键：web.* / jobs.* / checkpoints.* / panel.* / agents.* / mcp.maxInFlight。
+	const hotInt = (envKey: string, section: string, field: string, current: number, mutate: (v: number) => void): void => {
+		if (envSet(envKey)) return;
+		const v = num(section, field);
+		if (v !== undefined && v > 0 && v !== current) {
+			mutate(v);
+			changed.push(`${section}.${field}`);
+		}
+	};
+	hotInt("web.searchMaxResults", "web", "searchMaxResults", config.webSearchMaxResults, (v) => { config.webSearchMaxResults = v; });
+	hotInt("web.extractMaxUrls", "web", "extractMaxUrls", config.webExtractMaxUrls, (v) => { config.webExtractMaxUrls = v; });
+	hotInt("jobs.maxActive", "jobs", "maxActive", config.jobsMaxActive, (v) => { config.jobsMaxActive = v; });
+	hotInt("jobs.timeoutMs", "jobs", "timeoutMs", config.jobsTimeoutMs, (v) => { config.jobsTimeoutMs = v; });
+	hotInt("jobs.ringBufferBytes", "jobs", "ringBufferBytes", config.jobsRingBufferBytes, (v) => { config.jobsRingBufferBytes = v; });
+	hotInt("checkpoints.maxFiles", "checkpoints", "maxFiles", config.checkpointMaxFiles, (v) => { config.checkpointMaxFiles = v; });
+	hotInt("checkpoints.maxTotalBytes", "checkpoints", "maxTotalBytes", config.checkpointMaxTotalBytes, (v) => { config.checkpointMaxTotalBytes = v; });
+	hotInt("panel.maxActiveTasks", "panel", "maxActiveTasks", config.panelMaxActiveTasks, (v) => { config.panelMaxActiveTasks = v; });
+	hotInt("panel.retentionDays", "panel", "retentionDays", config.panelRetentionDays, (v) => { config.panelRetentionDays = v; });
+	hotInt("agents.maxParallelSubtasks", "agents", "maxParallelSubtasks", config.maxParallelSubtasks, (v) => { config.maxParallelSubtasks = v; });
+	hotInt("mcp.maxInFlight", "mcp", "maxInFlight", config.mcpMaxInFlight, (v) => { config.mcpMaxInFlight = v; });
 	if (changed.length) log.info("[config] 热加载生效", { keys: changed.join(",") });
 	return changed;
 }

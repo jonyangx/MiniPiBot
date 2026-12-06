@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { Api, Context, ImageContent, Model, ModelsApiStreamOptions } from "@earendil-works/pi-ai";
 import type {
 	AgentSession,
+	InlineExtension,
 	ModelRuntime,
 	SessionManager,
 	ToolDefinition,
@@ -19,6 +20,9 @@ import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
 import { ModelWorkBudget, type ModelWorkload } from "./model-work-budget.ts";
 import { TurnToolBreaker } from "./tool-breaker.ts";
+import { buildLoadedMcpConfig } from "../chat/mcp-assembly.ts";
+import { createMcpTransportFactory } from "../../tools/mcp-sse-transport.ts";
+import { createDiscoveryFactory, type DiscoveryHostOptions } from "./tool-discovery.ts";
 
 /**
  * pi SDK 经 loadSdk() 动态加载（<stateDir>/runtime，见 src/sdk.ts）。
@@ -228,9 +232,59 @@ export async function createBotSession(opts: {
 	hint?: string;
 	/** 宿主额外系统提示段（如已采纳 skills 正文，供无 read/bash 的会话复用）；由 assembly 注入。 */
 	extraPrompt?: string;
+	/** BRD-008 §4.1：显式挂载的扩展工厂（宿主受限包装后传入）。 */
+	extensionFactories?: InlineExtension[];
+	/** BRD-008 B（FR-5）：MCP 守卫工厂（与 SDK createMcpExtension 同批挂载；共享闭包接线）。 */
+	mcp?: { factory: InlineExtension };
+	/** BRD-008 §4.1：发现工厂宿主侧选项（SDK tool_search 在 loadSdk 后接线）。 */
+	discovery?: DiscoveryHostOptions;
+	/** BRD-008 §4.1：会话构造后收窄活动集合（宿主过滤后的 direct ∪ tool_search）。 */
+	afterCreate?: (session: AgentSession) => void;
 }): Promise<AgentSession> {
 	const { config } = opts;
 	const sdk = await loadSdk(config.stateDir);
+	// BRD-008 §4.1：发现工厂仅在有 deferred 候选时挂载（SDK createToolSearchExtension + 宿主受限 API）。
+	const discoveryHandle = opts.discovery
+		? createDiscoveryFactory({ ...opts.discovery, createToolSearchExtension: () => sdk.createToolSearchExtension() })
+		: undefined;
+	// BRD-008 B（FR-5 / BUG-TAE-1）：02 §4.5 挂载门——SDK createMcpExtension 独占传输生命周期
+	//（连接/命名/曝光声明/重连/停机回收），与宿主守卫工厂（opts.mcp.factory）同批挂载。
+	// loadConfig 显式单源 = config.json mcp.servers（buildLoadedMcpConfig：堵住 SDK 缺省读
+	// agent 目录与受信项目 mcp.json 的回退面——TC-19；exposure 缺省 deferred 覆写 SDK 缺省
+	// codemode——OBS-1）；startupWaitMs 沿用 SDK 缺省 10s（NFR-2）。仅在守卫挂载时创建
+	//（挂载门在 assembly：privileged && mcp.enabled && servers 非空；未启用零工厂零连接——BR-001）。
+	const sdkMcpFactory = opts.mcp
+		? (() => {
+			// SAFETY: 经 unknown 双段转换——LoadedMcpConfigLike 与 SDK LoadedMcpConfig 结构兼容
+			//（servers 条目 = McpServerEntry 形状对齐，GATE2 §3.1 对 config.d.ts 实核）；duck-type
+			// createTransport 的运行时产物 = pi-mcp McpTransport（SseLegacyTransport 实现五方法
+			// 接口 + Stdio/StreamableHttp 官方传输直建）；TA 真装配红测取证。
+			const create = sdk.createMcpExtension as unknown as (options: {
+				loadConfig: () => unknown;
+				startupWaitMs: number;
+				createTransport: (entry: { name: string; config: Record<string, unknown> }, cwd: string, authProvider: unknown) => unknown;
+				/** C 批（FR-3②）：OAuth headless——openUrl no-op + updateConfig no-op。 */
+				openUrl: (url: string) => void;
+				updateConfig: () => void;
+			}) => InlineExtension;
+			// agentDir 可能尚不存在（MCP 扩展缺省写 mcp.log / mcp-auth.json 到该目录）。
+			try { fs.mkdirSync(config.agentDir, { recursive: true }); } catch { /* 已存在/无权限时由 SDK 兑底 */ }
+			return create({
+				loadConfig: () => buildLoadedMcpConfig(config.stateDir),
+				startupWaitMs: 10_000,
+				createTransport: createMcpTransportFactory(),
+				// C 批（FR-3②/C4）：OAuth headless 三接线——openUrl no-op（绝不打开平台浏览器）；
+				// updateConfig no-op（配置单源，防 SDK 缺省写散落 mcp.json）；credentials 走 SDK 缺省
+				// agentDir（mcp-auth.json 落 Bot 自有目录 0600——B 已 mkdir，02 §4.3②）。
+				openUrl: () => {
+					log.debug("[mcp] openUrl suppressed（headless——授权 URL 经宿主投递）");
+				},
+				updateConfig: () => {
+					log.debug("[mcp] updateConfig suppressed（配置单源 config.json）");
+				},
+			});
+		})()
+		: undefined;
 	const { createAgentSession, DefaultResourceLoader, SettingsManager, SessionManager, loadSkillsFromDir, formatSkillsForPrompt } = sdk;
 	// BRD-003 R2 方案 A：privileged 主会话不再持有 read/bash（编码收敛为 pi_code_agent 委派），
 	// 而 SDK 仅在有 read/bash 工具时渲染 skill 段——宿主按同款格式自行渲染，保住技能感知
@@ -270,6 +324,15 @@ export async function createBotSession(opts: {
 		],
 		// Explicit skill mount: <stateDir>/skills is the only skill source exposed to the bot.
 		additionalSkillPaths: opts.loadSkills === false ? [] : [path.join(config.stateDir, "skills")],
+		// BRD-008 §4.1：tool_search 发现工厂（宿主受限 API 包装）；B（FR-5 / BUG-TAE-1）：
+		// MCP 双工厂挂载（02 §4.5）：[sdk.createMcpExtension(传输层), 宿主守卫工厂（R02 收口）]。
+		// 连接式列表（02 §2/§4.5）：修复 A 现码 discovery 存在时丢弃 opts.extensionFactories 的形态。
+		extensionFactories: [
+			discoveryHandle?.factory,
+			sdkMcpFactory,
+			opts.mcp?.factory,
+			...(opts.extensionFactories ?? []),
+		].filter((factory): factory is InlineExtension => Boolean(factory)),
 		skillsOverride: opts.webAccess ? undefined : (base) => ({
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
@@ -297,8 +360,51 @@ export async function createBotSession(opts: {
 	const prompt = session.prompt.bind(session);
 	const workload = opts.workload ?? "interactive";
 	session.prompt = (...args) => modelWorkContext.run({ ...modelWorkContext.getStore(), workload }, prompt, ...args);
+	// BUG-TAE-2（FR-5「关闭回收 0 残留」判据）：session.dispose() 不触发 session_shutdown →
+	// MCP stdio 子进程泄漏（SDK mcp/index.js 仅监听 session_shutdown 关闭连接；
+	// agent-session.js dispose() 不 emit）。宿主改用 SDK 导出的 AgentSessionRuntime 包装：
+	// 其 dispose() = abort（在途轮）→ session_shutdown（MCP 扩展杀 stdio 进程组）→
+	// session.dispose → settleCredentialWrites——与 SDK 自身退出路径同序，回收语义只强不弱。
+	// - services 仅喂给 dispose 链（createRuntime 永不调用——minipibot 无 /new//resume 替换流）；
+	// - 首次 dispose 走 runtime 链；重复 dispose 保持 A 语义（直接 session.dispose，幂等）；
+	// - 签名兼容：TurnSession.dispose 声明 () => void，赋 async 函数——await 调用方拿到
+	//   完整完成语义（router 淘汰/编码子会话/one-shot/终端退出全部 await），
+	//   fire-and-forget 调用方（workflow-runner）行为不变（链在后台完成）。
+	const botRuntime = new sdk.AgentSessionRuntime(session, {
+		cwd: opts.cwd ?? config.stateDir,
+		agentDir: config.agentDir,
+		modelRuntime: opts.modelRuntime,
+		settingsManager: settings,
+		resourceLoader: loader,
+		diagnostics: [],
+	}, async () => {
+		throw new Error("session replacement is not supported by minipibot createBotSession");
+	});
+	const baseDispose = session.dispose.bind(session);
+	let runtimeDisposed = false;
+	session.dispose = async () => {
+		if (runtimeDisposed) {
+			baseDispose(); // 重复 dispose：与 A 语义一致（SDK dispose 幂等）
+			return;
+		}
+		runtimeDisposed = true;
+		await botRuntime.dispose();
+	};
 	// per-session 熔断器登记：runTurn 开始时重置计数（单轮语义）。
 	if (breaker) toolBreakers.set(session, breaker);
+	// BRD-008 B（FR-5）：MCP 工厂挂载时显式绑定扩展——session_start 仅由 bindExtensions 触发
+	//（D3 探针 H4 实证），不绑定则 SDK MCP 扩展永远不连接 server。stdio/HTTP 传输生命周期由
+	// SDK 承担（停机回收在其 session_shutdown 处理；宿主不重复实现）。
+	if (opts.mcp) {
+		// SAFETY: SDK 1.7.0 AgentSession 必有 bindExtensions（agent-session.d.ts:801）；
+		// TurnSession Pick 类型未收录，仅为本文件内部调用收窄。
+		await (session as unknown as { bindExtensions: (bindings?: unknown) => Promise<void> }).bindExtensions({});
+	}
+	// BRD-008 §4.1：收窄活动集合（宿主过滤后的 direct ∪ tool_search）。在 bindExtensions 之后：
+	// MCP server 异步连接，此刻尚未注册工具——整集替换不会触及后续注册的 MCP direct 工具
+	//（SDK 注册即自激活）；deferred 经 tool_search 按需激活（守卫激活过滤见 discovery）。
+	discoveryHandle?.narrowAfterCreate(session);
+	opts.afterCreate?.(session);
 	return session;
 }
 
