@@ -34,6 +34,8 @@ export interface OpsDeps {
 	updateRef: string;
 	/** 触发服务重启。注入侧负责延迟执行（先让回复送达再重启），ops 不持有进程副作用。 */
 	restart: () => void;
+	/** 重启方式说明（注入侧按部署形态解析，如「将执行 restart.sh」）；缺省用通用文案。 */
+	restartLabel?: string;
 	/** 更新已安装的私有运行时，读取当前检出的应用版本所需依赖。 */
 	refreshRuntime?: () => Promise<string>;
 	stateDir?: string;
@@ -76,6 +78,38 @@ const truncate = (s: string, n = 1500): string =>
 const GIT_TIMEOUT_MS = 120_000;
 const NPM_TIMEOUT_MS = 600_000;
 
+/** 运维脚本随二进制分发（docs/INSTALL.md「更新应用」：复制新编译的 minipibot 和脚本到安装目录）。 */
+const OPS_SCRIPTS = ["start.sh", "stop.sh", "restart.sh", "boot-guard.sh"];
+
+/**
+ * 复制运维脚本到二进制安装目录（~/.minipibot/bin）并保持 755。
+ * best-effort：单文件失败 warn 跳过（旧脚本与新二进制兼容，不因脚本复制中断更新）；
+ * boot-guard.sh 一并分发，start.sh 的自修看门狗检测（相邻目录）才能对脚本部署生效。
+ */
+export function copyOpsScripts(repoDir: string, installDir: string): { copied: string[]; failed: string[] } {
+	const copied: string[] = [];
+	const failed: string[] = [];
+	fs.mkdirSync(installDir, { recursive: true });
+	for (const name of OPS_SCRIPTS) {
+		const dest = path.join(installDir, name);
+		const src = path.join(repoDir, "scripts", name);
+		try {
+			if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue; // 仓库无该脚本 → 跳过，不算失败
+		} catch {
+			continue;
+		}
+		try {
+			fs.copyFileSync(src, dest);
+			fs.chmodSync(dest, 0o755);
+			copied.push(name);
+		} catch (err) {
+			log.warn("[ops] 运维脚本复制失败（跳过）", name, err);
+			failed.push(name);
+		}
+	}
+	return { copied, failed };
+}
+
 /**
  * 门禁 + 分发：命中系统命令返回回复文案（调用方直接回复，不再进路由）；
  * 未命中或群聊返回 null（穿透给 router——群聊无工具，模型自然无法执行）。
@@ -100,7 +134,8 @@ export async function systemCommandReply(
 /** /restart：立即触发注入的 restart（注入侧延迟退出，保证回复先送达）。 */
 export function runRestart(deps: OpsDeps): string {
 	deps.restart();
-	return "🔄 重启指令已接受，服务将在数秒内重启（Pi 上约 5 秒后恢复）。";
+	const via = deps.restartLabel ? `，${deps.restartLabel}` : "";
+	return `🔄 重启指令已接受${via}，服务将在数秒内重启（Pi 上约 5 秒后恢复）。`;
 }
 
 /**
@@ -201,6 +236,12 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 					if (executable && binaryStage) {
 						atomicReplace(path.join(binaryStage, "minipibot"), executable); // BRD-013 R4：原子替换（win32 运行中 exe 锁定经重试后走回滚，不静默）
 						binaryActivated = true;
+						// 运维脚本随二进制分发（INSTALL.md 更新流程）；在二进制落位后执行，
+						// 安装目录可写性已被 atomicReplace 验证过。
+						const installDir = path.dirname(executable);
+						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir);
+						if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
+						if (failed.length) steps.push(`⚠️ 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
 					}
 				},
 			}));
@@ -236,5 +277,6 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 	}
 	log.info("[ops] updated, restarting", { ref: deps.updateRef, steps: steps.join(" | ") });
 	deps.restart();
-	return `✅ 更新完成：\n${steps.join("\n")}\n🔄 重启中，服务将在数秒内重启。`;
+	const via = deps.restartLabel ? `，${deps.restartLabel}` : "";
+	return `✅ 更新完成：\n${steps.join("\n")}\n🔄 重启中${via}，服务将在数秒内重启。`;
 }

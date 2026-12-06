@@ -53,7 +53,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { CommitmentTracker } = await import("../../chat/commitments.ts");
 	const { Postmortem, recordFailure } = await import("../../chat/postmortem.ts");
 	const { ensureSoul } = await import("../../chat/soul.ts");
-	const { spawnRestart, restartService, resolveBackend } = await import("../../ops/service.ts");
+	const { spawnRestart, restartService, resolveBackend, resolveRestartStrategy, spawnRestartScript } = await import("../../ops/service.ts");
 	const { platformLine } = await import("../../ops/doctor.ts");
 
 	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
@@ -156,9 +156,24 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	if (opts.thinking) await router.handle(chatKey, `/thinking ${opts.thinking}`, meta);
 	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
 	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
+	// 终端 /restart 与 serve 同源：按部署形态分发（脚本托管 → restart.sh；systemd →
+	// systemctl restart；其余 → Node 重启器）。终端是独立进程，三种形态都无需自退出。
+	const restartStrategy = resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
+		restartLabel: restartStrategy.mode === "launcher-script"
+			? "将执行 restart.sh"
+			: restartStrategy.mode === "systemd" ? "将由 systemd 重启" : undefined,
 		restart: () => setTimeout(() => {
+			if (restartStrategy.mode === "launcher-script" && restartStrategy.script && spawnRestartScript(config, restartStrategy.script)) {
+				log.info("[ops] service restart via restart.sh", { script: restartStrategy.script });
+				return;
+			}
+			if (restartStrategy.mode === "systemd") {
+				log.info("[ops] service restart via systemd");
+				void restartService(config, "systemd").catch((err: unknown) => log.error("[ops] service restart failed:", err));
+				return;
+			}
 			if (spawnRestart(config)) {
 				log.info("[ops] service restart via Node restarter");
 				return;

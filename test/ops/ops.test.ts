@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { parseSystemCommand, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
+import { copyOpsScripts, parseSystemCommand, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
 
 /** 计数型依赖构造：restart 调用计数 + 临时目录清理。 */
 function makeDeps(overrides: Partial<OpsDeps> = {}): { deps: OpsDeps; state: { restarts: number }; cleanup: () => void } {
@@ -81,11 +81,71 @@ test("runRestart: 返回 ack 并触发注入的 restart", () => {
 	const { deps, state, cleanup } = makeDeps();
 	try {
 		const reply = runRestart(deps);
-		assert.match(reply, /重启/);
+		assert.match(reply, /重启指令已接受，服务将在数秒内重启/);
 		assert.equal(state.restarts, 1);
 	} finally {
 		cleanup();
 	}
+});
+
+test("runRestart: 注入 restartLabel 时 ack 如实说明重启方式", () => {
+	const { deps, state, cleanup } = makeDeps({ restartLabel: "将执行 restart.sh" });
+	try {
+		const reply = runRestart(deps);
+		assert.match(reply, /将执行 restart\.sh/);
+		assert.equal(state.restarts, 1);
+	} finally {
+		cleanup();
+	}
+});
+
+test("copyOpsScripts: 存在的脚本复制到安装目录并保持 755，缺失的跳过", (t) => {
+	const repo = mkdtempSync(path.join(tmpdir(), "mpb-ops-repo-"));
+	const install = mkdtempSync(path.join(tmpdir(), "mpb-ops-install-"));
+	t.after(() => { rmSync(repo, { recursive: true, force: true }); rmSync(install, { recursive: true, force: true }); });
+	const scripts = path.join(repo, "scripts");
+	mkdirSync(scripts, { recursive: true });
+	for (const name of ["start.sh", "stop.sh", "restart.sh"]) writeFileSync(path.join(scripts, name), "#!/bin/sh\nexit 0\n");
+	// boot-guard.sh 故意不创建：缺失跳过不算失败
+	const { copied, failed } = copyOpsScripts(repo, install);
+	assert.deepEqual(copied.sort(), ["restart.sh", "start.sh", "stop.sh"]);
+	assert.deepEqual(failed, []);
+	for (const name of ["start.sh", "stop.sh", "restart.sh"]) {
+		const dest = path.join(install, name);
+		assert.equal(existsSync(dest), true, `${name} 应落位安装目录`);
+		assert.equal(statSync(dest).mode & 0o777, 0o755, `${name} 权限应为 755`);
+	}
+	assert.equal(existsSync(path.join(install, "boot-guard.sh")), false);
+});
+
+test("copyOpsScripts: 单文件复制失败 best-effort——计入 failed 不抛出", (t) => {
+	const repo = mkdtempSync(path.join(tmpdir(), "mpb-ops-repo-"));
+	const install = mkdtempSync(path.join(tmpdir(), "mpb-ops-install-"));
+	t.after(() => { rmSync(repo, { recursive: true, force: true }); rmSync(install, { recursive: true, force: true }); });
+	const scripts = path.join(repo, "scripts");
+	mkdirSync(scripts, { recursive: true });
+	writeFileSync(path.join(scripts, "restart.sh"), "#!/bin/sh\nexit 0\n");
+	writeFileSync(path.join(scripts, "stop.sh"), "#!/bin/sh\nexit 0\n");
+	mkdirSync(path.join(install, "restart.sh")); // 目标位置被目录占用 → copyFileSync 失败
+	const { copied, failed } = copyOpsScripts(repo, install);
+	assert.deepEqual(copied, ["stop.sh"]);
+	assert.deepEqual(failed, ["restart.sh"]);
+});
+
+test("runUpdate: 注入 restartLabel 时完成回复带重启方式说明", async (t) => {
+	const calls: string[] = [];
+	const { deps, cleanup } = makeDeps({
+		run: fakeRun({ head: "aaa", remote: "aaa" }),
+		restartLabel: "将执行 restart.sh",
+		refreshRuntime: async () => { calls.push("runtime"); return "Pi 1.6.1"; },
+		restart: () => { calls.push("restart"); },
+	});
+	t.after(cleanup);
+	mkdirSync(path.join(deps.repoDir, ".git"));
+	const reply = await runUpdate(deps);
+	assert.match(reply, /更新完成/);
+	assert.match(reply, /将执行 restart\.sh/);
+	assert.deepEqual(calls, ["runtime", "restart"]);
 });
 
 test("runUpdate: 非 git 仓库直接拒绝", async () => {

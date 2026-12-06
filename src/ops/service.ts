@@ -39,6 +39,11 @@ export function pidFilePath(config: AppConfig): string {
 	return path.join(config.stateDir, `${SERVICE_NAME}.pid`);
 }
 
+/** launcher 脚本托管（scripts/start.sh）的 pid 记录路径。 */
+export function launcherPidPath(config: AppConfig): string {
+	return path.join(config.stateDir, "launcher.pid");
+}
+
 /** pid 文件条目：`<pid>`（旧格式）或 `<pid> <identity>`（BRD-013 R2 身份防复用）。 */
 export interface PidEntry {
 	pid: number;
@@ -46,9 +51,13 @@ export interface PidEntry {
 	identity?: string;
 }
 
-export function readPidEntry(config: AppConfig): PidEntry | null {
+/**
+ * pid 文件条目：`<pid>`（旧格式）或 `<pid> <identity>`（BRD-013 R2 身份防复用）。
+ * `file` 缺省读服务 pid 文件；launcher 托管判定传 launcherPidPath(config)。
+ */
+export function readPidEntry(config: AppConfig, file: string = pidFilePath(config)): PidEntry | null {
 	try {
-		const raw = fs.readFileSync(pidFilePath(config), "utf8").trim();
+		const raw = fs.readFileSync(file, "utf8").trim();
 		const [pidPart, identity] = raw.split(/\s+/);
 		const pid = Number(pidPart);
 		if (!Number.isSafeInteger(pid) || pid <= 0) return null;
@@ -299,4 +308,78 @@ export async function daemonRestartDetached(config: AppConfig): Promise<number> 
 	}
 	spawnBootGuardIfNeeded(config);
 	return daemonStart(config); // 残留 stale pid 文件（含身份不匹配）由 daemonStart 清理
+}
+
+/**
+ * launcher 脚本托管判定：launcher.pid 记录的 pid == process.ppid——本进程就是
+ * scripts/start.sh 派生的启动器直接拉起的实例。用亲子关系而非身份指纹比对：
+ * start.sh 的身份格式（ps lstart+comm）与 platform.processIdentity（linux /proc
+ * starttime、darwin lstart）跨平台不一致，身份比对在 Pi 上必然失配；pid 复用场景下
+ * launcher.pid 指向的进程不可能是我们的父进程（ppid 是事实关系，不是猜测）。
+ */
+export function isLauncherManaged(config: AppConfig): boolean {
+	const pid = readPidEntry(config, launcherPidPath(config))?.pid;
+	return pid !== undefined && pid === process.ppid && isPidAlive(pid);
+}
+
+/** /restart 与 /update 末尾的重启策略（按部署形态自动选择）。 */
+export interface RestartStrategy {
+	mode: "launcher-script" | "systemd" | "daemon";
+	/** launcher-script 时执行的 restart.sh 绝对路径；script 缺失回退 daemon。 */
+	script?: string;
+}
+
+/**
+ * 重启策略解析（进程装配时解析一次，生命周期内部署形态固定）：
+ * - systemd 托管 → systemd：优雅退出交 Restart=always 拉起（执行 restart.sh 会脱离
+ *   systemd 产生双实例）；
+ * - launcher 脚本托管（scripts/start.sh）→ launcher-script：执行 restart.sh（Node
+ *   重启器只管 minipibot.pid，读不到 launcher.pid——旧实例靠兜底退出、新实例脱离脚本管理，
+ *   stop.sh/restart.sh 从此失联）；POSIX only，脚本缺失回退 daemon 并 warn；
+ * - 其余（Node 守护进程 / 前台裸跑 / Windows）→ daemon：Node 重启器 restart --detached。
+ */
+export function resolveRestartStrategy(
+	config: AppConfig,
+	compiledExecutable?: string,
+	deps: { exists?: (p: string) => boolean; platform?: string } = {},
+): RestartStrategy {
+	const exists = deps.exists ?? ((p: string) => fs.existsSync(p));
+	const platform = deps.platform ?? platformId();
+	if (resolveBackend(exists, platform) === "systemd") return { mode: "systemd" };
+	if (platform !== "win32" && isLauncherManaged(config)) {
+		const candidates = [
+			compiledExecutable ? path.join(path.dirname(compiledExecutable), "restart.sh") : undefined,
+			path.join(config.repoDir, "scripts", "restart.sh"),
+		].filter((p): p is string => !!p);
+		const script = candidates.find((p) => {
+			try { return fs.statSync(p).isFile(); } catch { return false; }
+		});
+		if (script) return { mode: "launcher-script", script };
+		log.warn("[service] launcher 托管但找不到 restart.sh（安装目录与仓库 scripts/ 均无）——回退 Node 重启器，建议重新部署运维脚本");
+	}
+	return { mode: "daemon" };
+}
+
+/**
+ * 执行 restart.sh（detached——脚本要在本进程被 stop 之后存活去完成 start）。
+ * 输出并入 logs/restart.log（与 Node 重启器同一日志）；spawn 同步异常返回 false，
+ * 异步失败（如 /bin/sh 缺失）由调用方的兜底关停计时器收尾。
+ */
+export function spawnRestartScript(config: AppConfig, script: string): boolean {
+	try {
+		fs.mkdirSync(path.join(config.stateDir, "logs"), { recursive: true });
+		const out = fs.openSync(path.join(config.stateDir, "logs", "restart.log"), "a");
+		const child = spawn("/bin/sh", [script], {
+			detached: true,
+			stdio: ["ignore", out, out],
+			cwd: path.dirname(script),
+			env: process.env,
+		});
+		child.unref();
+		fs.closeSync(out);
+		return true;
+	} catch (err) {
+		log.warn("[service] spawnRestartScript failed:", (err as Error).message);
+		return false;
+	}
 }
