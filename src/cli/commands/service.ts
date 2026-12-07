@@ -7,6 +7,7 @@ import path from "node:path";
 import { EXIT, type CliCommand, type CliContext } from "../framework.ts";
 import { Out, renderRows } from "../output.ts";
 import {
+	checkPidIdentity,
 	daemonRestartDetached,
 	daemonStart,
 	daemonStop,
@@ -15,6 +16,7 @@ import {
 	resolveBackend,
 	restartService,
 	runSystemctl,
+	SERVICE_NAME,
 	systemctlCapture,
 } from "../../ops/service.ts";
 import { platformId } from "../../infra/platform.ts";
@@ -38,16 +40,17 @@ async function serveForever(): Promise<never> {
 	return new Promise<never>(() => {});
 }
 
-/** 运行判定：systemd → systemctl is-active；daemon → pid 文件 + 存活校验。 */
+/** 运行判定：systemd → systemctl is-active minipibot；daemon → pid 文件 + 存活与身份校验。 */
 function serviceRunning(config: AppConfig): { running: boolean; pid?: number; backend: "systemd" | "daemon" } {
 	const backend = backendOf(config);
 	if (backend === "systemd") {
-		const cap = systemctlCapture(["is-active", "--quiet"], platformId());
+		const cap = systemctlCapture(["is-active", "--quiet", SERVICE_NAME], platformId());
 		return { running: cap.status === 0, backend };
 	}
 	const entry = readPidEntry(config);
 	const pid = entry?.pid ?? null;
-	return { running: pid !== null && isPidAlive(pid), pid: pid ?? undefined, backend };
+	const alive = pid !== null && isPidAlive(pid) && checkPidIdentity(config, pid) !== "mismatch";
+	return { running: alive, pid: alive ? pid : undefined, backend };
 }
 
 /** R3.1：聚合状态视图（文本与 --json 同源；无明文凭据）。 */
@@ -191,6 +194,7 @@ async function cmdUpdate(ctx: CliContext): Promise<number> {
 	}
 	const { installRuntime } = await import("../../ops/pi-runtime.ts");
 	const steps: string[] = [];
+	let shouldRestart = false;
 	const reply = await runUpdate({
 		...sourceUpdateDeps(ctx.config, COMPILED_EXECUTABLE),
 		restart: () => {
@@ -198,17 +202,18 @@ async function cmdUpdate(ctx: CliContext): Promise<number> {
 				steps.push("（--no-restart：跳过自动重启，改动需手动 minipibot restart 生效）");
 				return;
 			}
-			steps.push("重启指令已接受（服务将自动重启加载新版本）");
-			void import("../../ops/service.ts").then(({ spawnRestart, restartService }) => {
-				if (spawnRestart(ctx.config)) return;
-				void restartService(ctx.config, backendOf(ctx.config));
-			});
+			shouldRestart = true;
 		},
 		refreshRuntime: () => installRuntime(ctx.config.stateDir, {
 			update: true,
 			manifest: path.join(ctx.config.repoDir, "deploy/pi-runtime.json"),
 		}),
 	});
+	if (shouldRestart) {
+		const { restartService } = await import("../../ops/service.ts");
+		const code = await restartService(ctx.config, backendOf(ctx.config));
+		steps.push(code === 0 ? "服务已触发重启加载新版本" : `⚠️ 自动重启退出码 ${code}，请手动执行 minipibot restart`);
+	}
 	if (ctx.flags.json) return out.json({ reply, steps });
 	out.line(reply);
 	for (const s of steps) out.line(s);

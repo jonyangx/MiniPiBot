@@ -115,7 +115,7 @@ test("R5.5: engineSpawnSpec——POSIX 原样直跑；win32 .cmd 经 cmd.exe 引
 	assert.deepEqual(posix, { program: "/usr/local/bin/claude", args: ["-p", "hi"], windowsVerbatimArguments: false });
 	// win32 .cmd → cmd.exe /d /s /c + windowsVerbatimArguments（Node 禁止无 shell 直启 .cmd）
 	const cmd = engineSpawnSpec("C:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd", ["-p", "hi there"], { platform: "win32" });
-	assert.equal(cmd.program, "C:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd");
+	assert.equal(cmd.program, "cmd.exe");
 	assert.equal(cmd.windowsVerbatimArguments, true);
 	assert.deepEqual(cmd.args.slice(0, 3), ["/d", "/s", "/c"]);
 	// 单条已引号命令行（windowsVerbatimArguments 直传，Node 不再二次转义）

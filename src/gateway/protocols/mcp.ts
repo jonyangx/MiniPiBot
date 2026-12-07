@@ -30,7 +30,12 @@ export function mcpSdkLoaded(): boolean {
 }
 
 function loadSdk(): ReturnType<typeof loadSdkInternal> {
-	sdkPromise ??= loadSdkInternal();
+	if (!sdkPromise) {
+		sdkPromise = loadSdkInternal().catch((err) => {
+			sdkPromise = null;
+			throw err;
+		});
+	}
 	return sdkPromise;
 }
 
@@ -71,6 +76,16 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 				respondJson(ctx, 404, { error: { code: -32601, message: "not found：MCP 端点为 /mcp（另有 GET /healthz）" } });
 				return;
 			}
+			// 在加载 SDK / 构建 McpServer / 读盘前先校验 POST JSON 体，避免坏请求浪费 CPU 与 SD I/O。
+			let parsedBody: unknown;
+			if (ctx.req.method === "POST") {
+				try {
+					parsedBody = JSON.parse(ctx.body.toString("utf8"));
+				} catch {
+					respondJson(ctx, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON 解析失败或非 JSON-RPC 请求" } });
+					return;
+				}
+			}
 			const { McpServer, StreamableHTTPServerTransport, McpError, z } = await loadSdk();
 			// 无状态模式：每请求一个 McpServer + transport（官方 stateless 形态；注册时即读盘，
 			// 名单内 skill 更新免重启生效——BRD-015 R3.1 变更感知）。
@@ -79,40 +94,49 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 				{ capabilities: { tools: {}, ...(opts.exposePrompts ? { prompts: {} } : {}) } },
 			);
 			for (const name of opts.skills) {
-				const kind = opts.catalog.resolve(name)?.kind;
+				const initial = opts.catalog.resolve(name);
+				const kind = initial?.kind;
 				// 名单内但本地不可解析（SKILL.md 缺失/脚本漂移）：注册为占位工具，
 				// 调用时给清晰错误（tools/list 与 card 仍如实呈现暴露面）。
 				const description = opts.catalog.describe(name);
 				const inputSchema: Record<string, ReturnType<typeof z.string>> = kind === "prompt" ? { instruction: z.string().max(MAX_INSTRUCTION_CHARS) } : {};
 				server.registerTool(`skill_${name}`, { description, inputSchema }, async (args: Record<string, unknown>) => {
-					const instruction = kind === "prompt" ? String((args as { instruction?: unknown })?.instruction ?? "") : "";
-					if (kind === "prompt" && !instruction.trim()) {
-						throw new McpError(-32602, `prompt skill「${name}」需要 instruction 参数（≤ ${MAX_INSTRUCTION_CHARS} 字符）`);
-					}
 					const resolution = opts.catalog.resolve(name);
 					if (resolution === null) {
 						throw new McpError(-32602, `skill「${name}」在名单内但本地不可解析（SKILL.md 缺失或脚本哈希漂移）`);
+					}
+					const instruction = resolution.kind === "prompt" ? String((args as { instruction?: unknown })?.instruction ?? "") : "";
+					if (resolution.kind === "prompt" && !instruction.trim()) {
+						throw new McpError(-32602, `prompt skill「${name}」需要 instruction 参数（≤ ${MAX_INSTRUCTION_CHARS} 字符）`);
+					}
+					if (ctx.signal.aborted) {
+						throw new McpError(-32000, "server busy：请求已中止");
 					}
 					// 跨协议共享并发槽（与 A2A 同一护栏；槽满立即拒绝）。
 					if (!opts.concurrency.tryAcquire()) {
 						throw new McpError(-32000, "server busy：另一 Gateway 任务正在执行（跨协议共享并发槽），请稍后重试");
 					}
 					ctx.capability = `tools/call:skill_${name}`;
+					const execPromise = opts.catalog.execute(name, resolution, instruction, ctx.signal);
+					void execPromise.then(() => {}, () => {}).finally(() => { opts.concurrency.release(); });
 					try {
-						const text = await opts.catalog.execute(name, resolution, instruction);
+						const abortWait = new Promise<never>((_, reject) => {
+							if (ctx.signal.aborted) { reject(new Error("aborted")); return; }
+							ctx.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+						});
+						const text = await Promise.race([execPromise, abortWait]);
 						return { content: [{ type: "text" as const, text: text.slice(0, 20_000) }], isError: false };
 					} catch (error) {
+						if (ctx.signal.aborted) throw new McpError(-32000, "server busy：请求超时或连接中断");
 						return {
-							content: [{ type: "text" as const, text: `skill 执行失败：${((error as Error).message ?? String(error)).slice(0, 500)}` }],
+							content: [{ type: "text" as const, text: `skill 执行失败：${String((error as { message?: unknown })?.message ?? error).slice(0, 500)}` }],
 							isError: true,
 						};
-					} finally {
-						opts.concurrency.release();
 					}
 				});
 				// P1 Prompts 投影：prompt 类 skill 的 SKILL.md 正文作为只读模板（不触发 LLM）。
-				if (opts.exposePrompts && kind === "prompt") {
-					const body = opts.catalog.resolve(name)?.body ?? "";
+				if (opts.exposePrompts && initial?.kind === "prompt") {
+					const body = initial.body ?? "";
 					server.registerPrompt(
 						`skill_${name}`,
 						{ description: `${description}（只读模板）` },
@@ -127,16 +151,12 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 				void transport.close().catch(() => undefined);
 			});
 			await server.connect(transport);
-			let parsedBody: unknown;
-			if (ctx.req.method === "POST") {
-				try {
-					parsedBody = JSON.parse(ctx.body.toString("utf8"));
-				} catch {
-					respondJson(ctx, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON 解析失败或非 JSON-RPC 请求" } });
-					return;
-				}
+			try {
+				await transport.handleRequest(ctx.req, ctx.res, parsedBody);
+			} finally {
+				await transport.close().catch(() => undefined);
+				await server.close().catch(() => undefined);
 			}
-			await transport.handleRequest(ctx.req, ctx.res, parsedBody);
 		},
 	};
 	return adapter;

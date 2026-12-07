@@ -84,7 +84,39 @@ export function parseCommandSegments(command: string): CommandSegment[] {
 	return segments;
 }
 
-const REDIRECT_OPS = new Set([">>", "2>>", "&>>", "2>&1", "&>", "2>", ">", "<"]);
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const TRANSPARENT_WRAPPERS = new Set(["env", "command", "nohup", "nice", "time", "sudo", "timeout"]);
+
+/** 剥离前置环境变量赋值与透明包装器（env/command/nohup/nice/time/sudo/timeout），暴露真实程序名。 */
+function unwrapArgv(argv: string[]): string[] {
+	const out = [...argv];
+	for (let guard = 0; guard < 16 && out.length > 0; guard++) {
+		while (out.length > 0 && ENV_ASSIGN_RE.test(out[0]!)) out.shift();
+		if (!out.length) break;
+		const head = (out[0] ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+		if (!TRANSPARENT_WRAPPERS.has(head)) break;
+		out.shift();
+		// 跳过包装器自身 flag 及常见带参选项（如 timeout 10s / nice -n 5 / sudo -u root / env -u FOO）。
+		while (out.length > 0) {
+			const tok = out[0]!;
+			if (tok === "--") { out.shift(); break; }
+			if (head === "env" && ENV_ASSIGN_RE.test(tok)) { out.shift(); continue; }
+			if (tok.startsWith("-")) {
+				out.shift();
+				if (out.length > 0 && (
+					(head === "sudo" && ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t"].includes(tok))
+					|| (head === "nice" && tok === "-n")
+					|| (head === "env" && ["-u", "-C", "-S"].includes(tok))
+					|| (head === "timeout" && ["-k", "-s", "--kill-after", "--signal"].includes(tok))
+				)) out.shift();
+				continue;
+			}
+			if (head === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/i.test(tok)) { out.shift(); continue; }
+			break;
+		}
+	}
+	return out;
+}
 
 /** 段内解析：tokenize（引号剥离）→ exec/tokens/subcommand/flags/redirects。 */
 function parseSegment(raw: string): CommandSegment {
@@ -141,7 +173,7 @@ function parseSegment(raw: string): CommandSegment {
 		buf += ch;
 	}
 	pushBuf();
-	const argv = tokens.slice(0, MAX_TOKENS);
+	const argv = unwrapArgv(tokens.slice(0, MAX_TOKENS));
 	const exec = (argv.shift() ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
 	const flags: string[] = [];
 	let subcommand: string | undefined;
@@ -180,10 +212,37 @@ const SERVICE_SUBCOMMANDS = new Set(["start", "stop", "restart", "enable", "disa
 const GIT_MUTATING = new Set(["push", "reset", "checkout", "clean", "commit", "rebase", "merge", "revert", "cherry-pick", "stash", "tag", "rm", "mv", "apply", "am"]);
 /** 进程/系统管理（medium，通常不可逆）。 */
 const SYSTEM_PROGRAMS = new Set(["kill", "pkill", "killall", "crontab", "useradd", "usermod", "userdel", "groupadd", "passwd", "mount", "umount", "swapon", "swapoff", "sysctl", "modprobe", "rmmod", "reboot", "shutdown", "halt", "poweroff", "mkfs", "fdisk", "parted"]);
-/** sed 原地编辑。 */
+const REDIRECT_OPS = new Set([">>", "2>>", "&>>", "2>&1", "&>", "2>", ">", "<"]);
+/** shell 解释器与任意命令执行包装（保守视为高风险/不可逆，禁止自动放行）。 */
+const SHELL_EXEC_PROGRAMS = new Set(["sh", "bash", "zsh", "dash", "ksh", "eval", "exec", "xargs"]);
+
+/** 类别优先级：同级风险或多个段共存时，delete/network 永不被 git/write/process 掩盖。 */
+const CATEGORY_PRIORITY: Record<RiskCategory, number> = {
+	delete: 8,
+	network: 7,
+	process: 6,
+	service: 5,
+	package: 4,
+	git: 3,
+	write: 2,
+	read: 1,
+};
+
+/** 展开组合短选项（如 -uf -> -u, -f；-i.bak 视为含 -i）。 */
+function hasShortFlag(flags: string[], letter: string): boolean {
+	return flags.some((f) => f.length >= 2 && f[0] === "-" && f[1] !== "-" && f.slice(1).includes(letter));
+}
+
+/** sed 原地编辑（兼容 -i、-i.bak、-Ei、--in-place）。 */
 function isSedInPlace(seg: CommandSegment): boolean {
 	if (seg.exec !== "sed") return false;
-	return seg.flags.some((f) => f === "-i" || f.startsWith("--in-place"));
+	return seg.flags.some((f) => f.startsWith("--in-place")) || hasShortFlag(seg.flags, "i");
+}
+
+/** find 含 -delete / -exec / -execdir / -ok。 */
+function isFindMutating(seg: CommandSegment): boolean {
+	if (seg.exec !== "find") return false;
+	return seg.flags.some((f) => ["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(f));
 }
 
 /** 段级副作用判定（结构化：程序名/子命令/flag/重定向目标）。 */
@@ -200,6 +259,8 @@ function segmentHasSideEffect(seg: CommandSegment): boolean {
 		return targets.length > 0 && targets.some((t) => t.toLowerCase() !== "/dev/null");
 	}
 	if (isSedInPlace(seg)) return true;
+	if (isFindMutating(seg)) return true;
+	if (SHELL_EXEC_PROGRAMS.has(seg.exec)) return true;
 	if (DELETE_PROGRAMS.has(seg.exec)) return true;
 	if (WRITE_PROGRAMS.has(seg.exec)) return true;
 	if (NETWORK_PROGRAMS.has(seg.exec)) {
@@ -239,19 +300,34 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 	let worst: RiskLevel = "low";
 	let category: RiskCategory = "read";
 	let reversible = true;
+	const order: RiskLevel[] = ["low", "medium", "high"];
 	const consider = (level: RiskLevel, cat: RiskCategory, rev: boolean): void => {
-		const order: RiskLevel[] = ["low", "medium", "high"];
-		if (order.indexOf(level) > order.indexOf(worst)) { worst = level; category = cat; reversible = rev; }
-		else if (worst === level && !rev) reversible = false;
+		const lv = order.indexOf(level);
+		const wv = order.indexOf(worst);
+		if (lv > wv) {
+			worst = level;
+			// 保护 delete / network 类别不被更高风险的 process/git（如 curl ... | sh）掩盖。
+			if (category !== "delete" && category !== "network") category = cat;
+			else if (CATEGORY_PRIORITY[cat] > CATEGORY_PRIORITY[category]) category = cat;
+			if (!rev) reversible = false;
+			else if (wv === 0) reversible = rev;
+		} else if (lv === wv) {
+			if (CATEGORY_PRIORITY[cat] > CATEGORY_PRIORITY[category]) category = cat;
+			if (!rev) reversible = false;
+		} else if (cat === "delete" || cat === "network") {
+			if (CATEGORY_PRIORITY[cat] > CATEGORY_PRIORITY[category]) category = cat;
+			if (!rev) reversible = false;
+		}
 	};
 	for (const seg of segments) {
 		if (!seg.exec) continue;
-		if (DELETE_PROGRAMS.has(seg.exec)) { consider("high", "delete", false); continue; }
+		if (DELETE_PROGRAMS.has(seg.exec) || isFindMutating(seg)) { consider("high", "delete", false); continue; }
+		if (SHELL_EXEC_PROGRAMS.has(seg.exec)) { consider("high", "process", false); continue; }
 		if (seg.exec === "git" && seg.subcommand) {
-			const flags = seg.flags.join(" ");
-			if (seg.subcommand === "push" && /(-f|--force)/.test(flags)) { consider("high", "git", false); continue; }
-			if (seg.subcommand === "reset" && /(--hard)/.test(flags)) { consider("high", "git", false); continue; }
-			if (seg.subcommand === "clean" && /(-f|--force|-d|-x)/.test(flags)) { consider("high", "git", false); continue; }
+			const force = seg.flags.some((f) => f === "--force" || f.startsWith("--force-with-lease")) || hasShortFlag(seg.flags, "f");
+			if (seg.subcommand === "push" && force) { consider("high", "git", false); continue; }
+			if (seg.subcommand === "reset" && seg.flags.includes("--hard")) { consider("high", "git", false); continue; }
+			if (seg.subcommand === "clean" && (force || hasShortFlag(seg.flags, "d") || hasShortFlag(seg.flags, "x"))) { consider("high", "git", false); continue; }
 			if (GIT_MUTATING.has(seg.subcommand)) { consider("medium", "git", true); continue; }
 			continue;
 		}

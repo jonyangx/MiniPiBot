@@ -1,0 +1,203 @@
+import path from "node:path";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createBotSession, createOneShotAsk, runTurn, type BotModel } from "../agent/session.ts";
+import type { WeComBotClient } from "../channel/wecom.ts";
+import type { ApprovalGate } from "../chat/approval.ts";
+import { SHELL_OUTPUT_REPORT_RULE, trustFor, type ChatToolset } from "../chat/assembly.ts";
+import type { MemoryCandidates } from "../chat/memory-candidates.ts";
+import type { Postmortem } from "../chat/postmortem.ts";
+import { createGlobalMemoryWatch } from "../chat/refresh.ts";
+import type { ChatRouter } from "../chat/router.ts";
+import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
+import { runDueTaskPanelActions } from "../chat/task-panel.ts";
+import { ICON } from "../chat/ui.ts";
+import type { AppConfig } from "../config/config.ts";
+import { reloadHotConfig } from "../config/runtime-config.ts";
+import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../gateway/catalog.ts";
+import { GatewayConcurrency } from "../gateway/concurrency.ts";
+import { createGateway, type GatewayHandle } from "../gateway/index.ts";
+import { log } from "../infra/logger.ts";
+import { resolveCodingBackend } from "../../tools/coding-backend.ts";
+import { runShellScript } from "../../tools/script-shell.ts";
+import { WorkflowManager } from "./cronjob-manage.ts";
+import { loadJobs, Scheduler } from "./scheduler.ts";
+import { createTempCleaner } from "./tmp-cleanup.ts";
+import { createWorkflowRunner } from "./workflow-runner.ts";
+import { WorkflowScheduler } from "./workflow-scheduler.ts";
+
+/** 去掉 WorkflowManager 目标前缀 "dm:"，还原企微 pushMarkdown 需要的原始 userid。 */
+function stripDmPrefix(target: string): string {
+	return target.startsWith("dm:") ? target.slice(3) : target;
+}
+
+export interface BackgroundDeps {
+	config: AppConfig;
+	appVersion: string;
+	runtime: { modelRuntime: ModelRuntime; model: BotModel };
+	toolset: ChatToolset;
+	client: WeComBotClient | null;
+	scriptGuards: { sensitivePatterns: string[]; hardDeny: string[] };
+}
+
+export interface BackgroundServices {
+	workflowManager: WorkflowManager;
+	scheduler: Scheduler;
+	workflows?: WorkflowScheduler;
+	jobsInFlight: Set<Promise<void>>;
+	startGateway: () => Promise<GatewayHandle | undefined>;
+}
+
+/** 装配后台常驻服务：WorkflowManager / Scheduler / WorkflowScheduler / Gateway。 */
+export function buildBackgroundServices(deps: BackgroundDeps): BackgroundServices {
+	const { config, appVersion, runtime, toolset, client, scriptGuards } = deps;
+	const { botId, notifyChatid } = config.wecom;
+
+	const workflowManager = new WorkflowManager({
+		stateDir: config.stateDir,
+		timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		botId,
+		run: createWorkflowRunner(config, runtime),
+		notify: async (owner, text) => {
+			if (client) await client.pushMarkdown(stripDmPrefix(owner), text);
+			else log.info("[workflow]", text);
+		},
+		isAllowed: (scope) => trustFor({ isGroup: false, fromUserid: scope.owner }, config) === "admin",
+		deliveryGuard: (run) => {
+			if (trustFor({ isGroup: false, fromUserid: run.owner }, config) !== "admin") return { ok: false, reasonCode: "owner_not_admin" };
+			const managed = workflowManager.runStore.load().managedJobs?.find((job) => (job as { id?: unknown }).id === run.jobId) as { status?: string } | undefined;
+			if (run.phase === "scheduled" && managed?.status !== "active") return { ok: false, reasonCode: "workflow_inactive" };
+			return { ok: true, targetRef: run.delivery.targetRef ?? `dm:${run.owner}`, authorizationRef: "original_dm" };
+		},
+		deliver: async (run, sendKey) => {
+			if (!client) return { ack: "unconfirmed", reasonCode: "no_channel" };
+			const target = stripDmPrefix(run.delivery.targetRef ?? run.owner);
+			await client.pushMarkdown(target, run.summary ? `${ICON.job} 定时任务 ${run.jobId}\n\n${run.summary}` : `${ICON.job} 定时任务 ${run.jobId} 执行完成`);
+			void sendKey;
+			return { ack: "delivered", ackRef: `wecom:${target}` };
+		},
+	});
+	void workflowManager.runStore.recoverOnStart();
+
+	const jobsInFlight = new Set<Promise<void>>();
+	const scheduler = new Scheduler((job) => {
+		const work = (async () => {
+			const session = await createBotSession({
+				config, ...runtime,
+				loadExtensions: false, customTools: [toolset.bashTool], extraPrompt: SHELL_OUTPUT_REPORT_RULE,
+			});
+			try {
+				const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });
+				const text = result.text || (result.timedOut ? "任务超时" : "未得到有效回复");
+				if (client && notifyChatid) await client.pushMarkdown(notifyChatid, `${ICON.job} **${job.name}**\n\n${text}`);
+				else log.info(`[job:${job.name}]`, text);
+			} finally { await session.dispose(); }
+		})();
+		jobsInFlight.add(work);
+		void work.then(() => jobsInFlight.delete(work), () => jobsInFlight.delete(work));
+		return work;
+	}, (job, err) => log.error(`[scheduler] ${job.name} failed:`, err));
+	scheduler.start(loadJobs(path.join(config.stateDir, "jobs.json")));
+
+	const workflows = client ? new WorkflowScheduler({
+		stateDir: config.stateDir, botId, timezone: config.workflowTimezone ?? "Asia/Shanghai",
+		isAllowed: (message) => trustFor(message, config) === "admin",
+		run: createWorkflowRunner(config, runtime),
+		notify: (owner, text) => client.pushMarkdown(owner, text),
+	}) : undefined;
+
+	const startGateway = async (): Promise<GatewayHandle | undefined> => {
+		if (!(config.a2aServerPort > 0 || config.mcpServerPort > 0)) return undefined;
+		const oneShot = createOneShotAsk(config, runtime);
+		const scriptOpts = { tmpDir: config.tmpDir, cwd: config.stateDir, timeoutMs: config.turnTimeoutMs, ...scriptGuards };
+		const catalog = new CapabilityCatalog({
+			skills: [...new Set([...config.a2aSkills, ...config.mcpSkills])],
+			resolver: createFileSkillResolver(config),
+			describe: (name) => fileSkillDescription(config, name),
+			executors: {
+				runScript: (_skillName, script, signal) => runShellScript(scriptOpts, script, signal),
+				runPrompt: (skillName, body, instruction, signal) => oneShot(
+					`你是 MiniPiBot 的 skill「${skillName}」执行器（Gateway 远端调用，无工具、纯文本应答）。\n\n` +
+					`严格按以下 skill 指引处理用户指令，不得执行任何系统命令、不得编造能力：\n\n${body}\n\n用户指令：\n${instruction}`,
+					signal,
+				),
+			},
+		});
+		const gateway = createGateway({
+			version: appVersion,
+			rateLimitPerMin: config.gatewayRateLimit,
+			requestTimeoutMs: config.turnTimeoutMs,
+			concurrency: new GatewayConcurrency(config.gatewayMaxConcurrency),
+			catalog,
+			a2a: {
+				port: config.a2aServerPort, bind: config.a2aServerBind,
+				token: config.a2aServerToken || config.gatewayToken,
+				skills: config.a2aSkills, allowedOrigins: config.gatewayAllowedOrigins,
+				tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN",
+			},
+			mcp: {
+				port: config.mcpServerPort, bind: config.mcpServerBind,
+				token: config.mcpServerToken || config.gatewayToken,
+				skills: config.mcpSkills, allowedOrigins: config.gatewayAllowedOrigins,
+				exposePrompts: config.mcpExposePrompts,
+				tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN",
+			},
+		});
+		const handle = await gateway.start();
+		log.info("[gateway] inbound servers on", handle.statusLine());
+		return handle;
+	};
+
+	return { workflowManager, scheduler, workflows, jobsInFlight, startGateway };
+}
+
+/** 启动 60s 周期巡检器（统一单源执行 postmortem / selfRepair，并捕齐异步异常）。 */
+export function startSweeper(opts: {
+	config: AppConfig;
+	router: ChatRouter;
+	client: WeComBotClient | null;
+	inbox?: { sweep: () => Promise<void> | void };
+	approvalGate?: ApprovalGate;
+	memoryCandidates: MemoryCandidates;
+	postmortem: Postmortem;
+	workflows?: WorkflowScheduler;
+	selfRepair?: SelfRepairManager;
+	workflowManager: WorkflowManager;
+}): ReturnType<typeof setInterval> {
+	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, workflowManager } = opts;
+	const tempCleaner = createTempCleaner(config);
+	const codingBackend = resolveCodingBackend(config);
+	const globalMemoryChanged = createGlobalMemoryWatch(config);
+
+	return setInterval(() => {
+		router.sweep();
+		try {
+			const hotKeys = reloadHotConfig(config.stateDir, config);
+			const changed = hotKeys.length ? router.retireAllIdle() : 0;
+			const memoryChanged = globalMemoryChanged() ? router.retireAllIdle() : 0;
+			void router.refreshExternalMemory()
+				.then((n) => { if (n + changed + memoryChanged) log.info("[refresh] retired idle sessions", { hot: changed, global: memoryChanged, perScope: n }); })
+				.catch((err: unknown) => log.warn("[refresh] external memory refresh failed:", err));
+		} catch (err) { log.error("[refresh] memory check failed:", err); }
+		void Promise.resolve(inbox?.sweep()).catch((err: unknown) => log.warn("[inbox] sweep failed:", err));
+		void Promise.resolve(approvalGate?.sweep()).catch((err: unknown) => log.warn("[approval] sweep failed:", err));
+		memoryCandidates.sweep();
+		void Promise.resolve(tempCleaner.maybeRun()).catch((err: unknown) => log.warn("[tmp-cleanup] run failed:", err));
+		void Promise.resolve(codingBackend.sweep?.()).catch((err: unknown) => log.warn("[coding-backend] sweep failed:", err));
+		void Promise.resolve(workflows?.tick()).catch((err: unknown) => log.warn("[workflows] tick failed:", err));
+		// BRD-012：开启自修时由 selfRepair 接管反思车道，关闭时仅运行 postmortem（不再重复触发）。
+		if (config.selfRepair.enabled) {
+			void selfRepair?.tick().catch((err: unknown) => log.warn("[self-repair] tick failed:", err));
+		} else {
+			void postmortem.maybeRun().catch((err: unknown) => log.warn("[postmortem] run failed:", err));
+		}
+		void workflowManager.tick().catch((err: unknown) => log.warn("[workflow] tick failed:", err));
+		void workflowManager.deliverPendingAll().catch((err: unknown) => log.warn("[workflow] delivery sweep failed:", err));
+		void runDueTaskPanelActions({
+			stateDir: config.stateDir,
+			push: client ? (chatKey, text) => {
+				if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+				return undefined;
+			} : undefined,
+		}).catch((err: unknown) => log.warn("[task-panel] due sweep failed:", err));
+	}, 60_000);
+}

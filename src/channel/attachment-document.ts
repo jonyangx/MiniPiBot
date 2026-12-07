@@ -40,7 +40,8 @@ const MAX_CHUNK_CHARS = 64 * 1024;
 const READ_BYTES = 64 * 1024;
 const LINE_FRAGMENT_CHARS = 16 * 1024;
 const MAX_CHUNKS = 100_000;
-const MAX_INDEX_BYTES = 256 * 1024 * 1024;
+const MAX_INDEX_BYTES = 128 * 1024 * 1024;
+const PDFTOTEXT_TIMEOUT_MS = 60_000;
 const MAX_QUERY_CHARS = 1024;
 const MAX_WARNING_PAGES = 12;
 const ASCII = /^[\x00-\x7f]*$/;
@@ -227,8 +228,9 @@ class Chunker {
 }
 
 async function* pdfText(file: string, signal: AbortSignal, warnings: string[]): AsyncGenerator<string> {
+	const combined = AbortSignal.any([signal, AbortSignal.timeout(PDFTOTEXT_TIMEOUT_MS)]);
 	const child = spawn("pdftotext", ["-enc", "UTF-8", "-eol", "unix", file, "-"], {
-		stdio: ["ignore", "pipe", "pipe"], windowsHide: true, signal, killSignal: "SIGKILL",
+		stdio: ["ignore", "pipe", "pipe"], windowsHide: true, signal: combined, killSignal: "SIGKILL",
 	});
 	let error: NodeJS.ErrnoException | undefined;
 	let hasDiagnostics = false;
@@ -459,7 +461,8 @@ export async function prepareAttachmentDocument(options: PrepareAttachmentDocume
 		signal.throwIfAborted();
 		try { await rename(working, target); }
 		catch (error) {
-			if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST") throw error;
+			const code = errorCode(error);
+			if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "EPERM" && code !== "EACCES") throw error;
 			const winner = await loadIndex(target, signal);
 			if (!winner) throw error;
 			signal.throwIfAborted();

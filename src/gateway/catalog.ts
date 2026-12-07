@@ -8,7 +8,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { readAdoptedScript, stripFrontmatter } from "../chat/skill-reflection.ts";
+import { hasAdoptedScriptPin, readAdoptedScript, stripFrontmatter } from "../chat/skill-reflection.ts";
 import type { AppConfig } from "../config/config.ts";
 
 /** A2A/MCP skill 名约定（与 skill-reflection 的 SKILL_NAME_RE 一致）。 */
@@ -28,40 +28,51 @@ export type CapabilityResolver = (name: string) => CapabilityResolution | null;
 
 /** skill 执行层（生产：runShellScript / createOneShotAsk；测试注入 fake）。 */
 export interface CapabilityExecutors {
-	runScript: (skillName: string, script: string) => Promise<string>;
-	runPrompt: (skillName: string, body: string, instruction: string) => Promise<string>;
+	runScript: (skillName: string, script: string, signal?: AbortSignal) => Promise<string>;
+	runPrompt: (skillName: string, body: string, instruction: string, signal?: AbortSignal) => Promise<string>;
+}
+
+/** 安全读取技能 SKILL.md（拒绝符号链接，防经无认证 Agent Card / MCP Prompts 泄漏宿主机文件）。 */
+function readSkillMdNoFollow(config: AppConfig, name: string): string | null {
+	const dir = path.join(config.stateDir, "skills", name);
+	const file = path.join(dir, "SKILL.md");
+	try {
+		if (fs.lstatSync(dir).isSymbolicLink()) return null;
+		const st = fs.lstatSync(file);
+		if (st.isSymbolicLink() || !st.isFile()) return null;
+		return fs.readFileSync(file, "utf8").trim();
+	} catch {
+		return null;
+	}
 }
 
 /**
- * 生产 skill 解析器：先读已采纳固定脚本（readAdoptedScript 含 sha256 哈希校验，
- * 内容漂移即 null——回落 prompt 形态），否则读 SKILL.md 正文（剥 frontmatter）。
+ * 生产 skill 解析器：先读已采纳固定脚本（readAdoptedScript 含 sha256 哈希校验）。
+ * 若存在已采纳脚本哈希 pin 但校验失败（漂移/缺失/符号链接），fail-closed 返回 null（绝不降级到 prompt）；
+ * 未绑定脚本 pin 的普通 skill 读 SKILL.md 正文（剥 frontmatter）。
  */
 export function createFileSkillResolver(config: AppConfig): CapabilityResolver {
 	return (name) => {
 		if (!SKILL_NAME_RE.test(name)) return null;
 		const script = readAdoptedScript(config, name);
 		if (script !== null) return { kind: "script", script };
-		try {
-			const raw = fs.readFileSync(path.join(config.stateDir, "skills", name, "SKILL.md"), "utf8").trim();
-			const body = stripFrontmatter(raw).slice(0, MAX_SKILL_MD_CHARS);
-			if (body) return { kind: "prompt", body };
-		} catch { /* 文件缺失：null */ }
-		return null;
+		if (hasAdoptedScriptPin(config, name)) return null;
+		const raw = readSkillMdNoFollow(config, name);
+		if (!raw) return null;
+		const body = stripFrontmatter(raw).slice(0, MAX_SKILL_MD_CHARS);
+		return body ? { kind: "prompt", body } : null;
 	};
 }
 
 /** 生产 skill 描述（agent card / MCP tools list 共用）：frontmatter description，否则正文首行截断。 */
 export function fileSkillDescription(config: AppConfig, name: string): string {
-	try {
-		const raw = fs.readFileSync(path.join(config.stateDir, "skills", name, "SKILL.md"), "utf8").trim();
-		const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
-		const desc = fm?.[1]?.split("\n").find((l) => l.startsWith("description:"))?.slice(12).trim();
-		if (desc) return desc.slice(0, 200);
-		const firstLine = stripFrontmatter(raw).split("\n").find((l) => l.trim()) ?? "";
-		return firstLine.trim().slice(0, 200);
-	} catch {
-		return `skill ${name}`;
-	}
+	const raw = SKILL_NAME_RE.test(name) ? readSkillMdNoFollow(config, name) : null;
+	if (!raw) return `skill ${name}`;
+	const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
+	const desc = fm?.[1]?.split("\n").find((l) => l.startsWith("description:"))?.slice(12).trim();
+	if (desc) return desc.slice(0, 200);
+	const firstLine = stripFrontmatter(raw).split("\n").find((l) => l.trim()) ?? "";
+	return firstLine.trim().slice(0, 200);
 }
 
 export interface CapabilityCatalogOptions {
@@ -108,11 +119,11 @@ export class CapabilityCatalog {
 	 * 执行已解析的 capability（调用方须先经白名单 + resolve；本层不再重复鉴权——
 	 * 鉴权在 gateway 门禁与各协议适配器，纵深防御在 runShellScript/oneShot 内部）。
 	 */
-	async execute(name: string, resolution: CapabilityResolution, instruction: string): Promise<string> {
+	async execute(name: string, resolution: CapabilityResolution, instruction: string, signal?: AbortSignal): Promise<string> {
 		if (resolution.kind === "script") {
-			return this.executors.runScript(name, resolution.script ?? "");
+			return this.executors.runScript(name, resolution.script ?? "", signal);
 		}
-		return this.executors.runPrompt(name, resolution.body ?? "", instruction);
+		return this.executors.runPrompt(name, resolution.body ?? "", instruction, signal);
 	}
 }
 

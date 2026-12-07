@@ -115,18 +115,41 @@ export async function installSelfSource(deps: InstallDeps, tx: RepairTransaction
 	});
 }
 
-/** self 二进制模式：build-bin → 冒烟 → 备份旧可执行 → 原子替换。 */
+/** 同目录暂存 + 原子替换（防跨挂载点 EXDEV 导致 rename 失败或损坏目标）。 */
+function copyAndAtomicReplace(src: string, dest: string, mode = 0o755): void {
+	const stage = `${dest}.stage.${process.pid}.${Date.now()}`;
+	try {
+		fs.copyFileSync(src, stage);
+		try { fs.chmodSync(stage, mode); } catch { /* Windows 无 chmod 语义 */ }
+		atomicReplace(stage, dest);
+	} catch (err) {
+		try { fs.rmSync(stage, { force: true }); } catch { /* ignore */ }
+		throw err;
+	}
+}
+
+/** self 二进制模式：worktree 提交 → 在 worktree 构建二进制 → 冒烟 → 备份旧可执行 → 同目录原子替换。 */
 export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction): Promise<RepairTransaction> {
 	const run = deps.run ?? hostExec;
 	const config = deps.config;
 	return withRuntimeLock(config.stateDir, async () => {
 		const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 		if (!executable) return fail(config, tx, "未配置 MINIPIBOT_COMPILED_EXECUTABLE，无法进行二进制安装。");
+		// 先在 worktree 规范化提交并从 worktreeDir 编译（而非未修改的 tx.repoDir）。
+		const buildCwd = tx.worktreeDir && fs.existsSync(tx.worktreeDir) ? tx.worktreeDir : tx.repoDir;
+		let toCommit = tx.toCommit;
+		if (tx.worktreeDir && fs.existsSync(tx.worktreeDir)) {
+			try {
+				toCommit = (await ensureWorktreeCommit(run, tx.worktreeDir, tx.issueId ? `fix(${tx.issueId}): self-repair ${tx.repairId}` : `fix: self-repair ${tx.repairId}`)) ?? toCommit;
+			} catch (err) {
+				return fail(config, tx, `worktree 提交失败：${(err as Error).message}`);
+			}
+		}
 		const stage = selfRepairPath(config.stateDir, "tmp-stage", `${tx.repairId}.bin`);
 		fs.mkdirSync(path.dirname(stage), { recursive: true, mode: 0o700 });
 		fs.rmSync(stage, { force: true });
 		try {
-			await run("bash", ["scripts/build-bin.sh", `--outfile=${stage}`], NPM_TIMEOUT_MS, tx.repoDir);
+			await run("bash", ["scripts/build-bin.sh", `--outfile=${stage}`], NPM_TIMEOUT_MS, buildCwd);
 			await run(stage, ["help"], 30_000, config.stateDir); // 冒烟
 		} catch (err) {
 			fs.rmSync(stage, { force: true });
@@ -135,10 +158,14 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 		const backup = selfRepairPath(config.stateDir, "backups", tx.repairId, "minipibot.prev");
 		fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
 		fs.copyFileSync(executable, backup, fs.constants.COPYFILE_EXCL);
-		const next: RepairTransaction = { ...tx, backupBinary: backup, phase: "installing" };
+		const next: RepairTransaction = { ...tx, toCommit, backupBinary: backup, phase: "installing" };
 		writeTransaction(config.stateDir, next);
-		atomicReplace(stage, executable); // 原子替换（BRD-013 R4：win32 EPERM/EBUSY 有界重试）
-		return { ...next, toCommit: next.toCommit ?? tx.toCommit };
+		try {
+			copyAndAtomicReplace(stage, executable);
+		} finally {
+			try { fs.rmSync(stage, { force: true }); } catch { /* ignore */ }
+		}
+		return next;
 	});
 }
 
@@ -213,16 +240,15 @@ export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: s
 		if (target.deployMode === "binary") {
 			const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 			if (target.backupBinary && executable && fs.existsSync(target.backupBinary)) {
-				fs.rmSync(executable, { force: true });
-				atomicReplace(target.backupBinary, executable); // BRD-013 R4
+				// 绝不先删 executable 再移动：同目录拷贝暂存 + 原子替换，且保留 backupBinary 供重试。
+				copyAndAtomicReplace(target.backupBinary, executable);
 			}
 		} else if (target.fromCommit) {
 			await assertGitRepo(run, target.repoDir);
 			if (!(await isClean(run, target.repoDir))) {
-				log.warn("[self-repair] 回滚时工作树不干净，跳过 git reset（仅恢复备份）");
-			} else {
-				await resetTo(run, target.repoDir, target.fromCommit);
+				log.warn("[self-repair] 回滚时工作树不干净，仍强制重置到基线 commit 以防停留在损坏版本");
 			}
+			await resetTo(run, target.repoDir, target.fromCommit);
 			restoreNodeModules(target);
 		}
 		// 外部项目：优先 rollbackCmd
@@ -306,16 +332,16 @@ export function pruneBackups(stateDir: string, keep = 5): string[] {
 
 /** 项目命令解析：空白切分（运营者配置信任级 = 等同 systemd unit），拒绝 shell 元字符。 */
 export function splitCommand(cmd: string): string[] {
-	if (/[;&|<>()\\\n"$`]/.test(cmd)) {
+	if (/[;&|<>()\\\r\n"$`]/.test(cmd)) {
 		throw new Error(`项目命令包含 shell 元字符，拒绝执行：${cmd}`);
 	}
 	return cmd.trim().split(/\s+/).filter(Boolean);
 }
 
 /** boot-rollback CLI 入口（零 SDK 依赖路径：仅 store + git + config-files）。 */
-export async function runBootRollbackCli(stateDir: string, repoDir: string, reason: string): Promise<number> {
+export async function runBootRollbackCli(stateDir: string, repoDir: string, reason: string, repairId?: string): Promise<number> {
 	const config = { stateDir, repoDir } as AppConfig;
-	const tx = await rollbackToBaseline({ config }, { reason });
+	const tx = await rollbackToBaseline({ config }, { repairId: repairId || undefined, reason });
 	if (!tx) {
 		console.error("未找到可回滚的自修事务（active.json 或历史记录）。");
 		return 1;

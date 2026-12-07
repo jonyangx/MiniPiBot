@@ -132,6 +132,8 @@ export class WorkflowManager {
 	private readonly runs: WorkflowRunStore;
 	private readonly drafts = new Map<string, ManagedWorkflowDraft>();
 	private readonly controller = new AbortController();
+	/** 每次在途运行独立的 AbortController（cancel_run 只中止目标 runId，绝不损坏共享 shutdown controller）。 */
+	private readonly runControllers = new Map<string, AbortController>();
 	private inFlight?: Promise<void>;
 	/** 试跑运行的发生键序号（同刻多试跑唯一；避免撞已认领发生被幂等拒）。 */
 	private trialSeq = 0;
@@ -280,15 +282,45 @@ export class WorkflowManager {
 		const draft = existing && existing.owner === scope.owner && existing.botId === scope.botId ? existing : undefined;
 		if (!draft) return `${ICON.info} 请先创建草稿（create）。`;
 		if (draft.revision !== input.expectedRevision) return `${ICON.warn} 修订已变化（当前 ${draft.revision}），请重新读取后再修改。`;
+		const nextRequest = input.patch.request ?? draft.request;
+		if (!isValidScheduleRequest(nextRequest)) {
+			return `${ICON.warn} 调度频率/时间配置无效。`;
+		}
+		const nextPrompt = (input.patch.prompt ?? draft.prompt).trim();
+		if (!nextPrompt || nextPrompt.length > MAX_WORKFLOW_TEXT) {
+			return `${ICON.warn} 任务内容需 1~${MAX_WORKFLOW_TEXT} 字。`;
+		}
+		let nextChecks = draft.checks;
+		if (input.patch.checks !== undefined) {
+			try {
+				nextChecks = validateResultChecks(input.patch.checks);
+			} catch (err) {
+				return `${ICON.warn} 验收规则无效：${(err as Error).message}`;
+			}
+		}
+		const nextTimezone = input.patch.timezone ?? draft.timezone;
+		try {
+			new Intl.DateTimeFormat("en", { timeZone: nextTimezone });
+		} catch {
+			return `${ICON.warn} 时区无效：${nextTimezone}`;
+		}
+		const nextExecutionScope = input.patch.executionScope ?? draft.executionScope;
+		if (nextExecutionScope !== "text_only" && nextExecutionScope !== "fetch_or_text") {
+			return `${ICON.warn} 执行范围无效：${String(nextExecutionScope)}`;
+		}
+		let nextTarget = input.patch.target ?? draft.target;
+		if (nextTarget !== "original_dm" && nextTarget !== "local_stdout") {
+			return `${ICON.warn} 投递目标无效：${String(nextTarget)}`;
+		}
+		if (this.isTerminal(scope) && nextTarget === "original_dm") nextTarget = "local_stdout";
 		const merged = {
-			request: input.patch.request ?? draft.request,
-			prompt: (input.patch.prompt ?? draft.prompt).trim(),
-			checks: input.patch.checks ?? draft.checks,
-			timezone: input.patch.timezone ?? draft.timezone,
-			executionScope: input.patch.executionScope ?? draft.executionScope,
-			target: input.patch.target ?? draft.target,
+			request: nextRequest,
+			prompt: nextPrompt,
+			checks: nextChecks,
+			timezone: nextTimezone,
+			executionScope: nextExecutionScope,
+			target: nextTarget,
 		};
-		if (merged.prompt && merged.prompt.length > MAX_WORKFLOW_TEXT) return `${ICON.warn} 任务内容超长。`;
 		const digest = this.digestOfDraft(merged);
 		const keyChanged = digest !== draft.digest;
 		// 关键字段变更：新修订 + 清除旧试跑/确认（enable 失效）。
@@ -313,9 +345,11 @@ export class WorkflowManager {
 		if (!claim.committed || !claim.run) return `${ICON.warn} 试跑记录无法持久化，请稍后重试。`;
 		const run = claim.run;
 		this.runs.setExecution(run.id, "running");
+		const runCtrl = new AbortController();
+		this.runControllers.set(run.id, runCtrl);
 		const work = (async () => {
 			try {
-				const { signal } = this.controller;
+				const signal = AbortSignal.any([this.controller.signal, runCtrl.signal]);
 				signal.throwIfAborted();
 				const result = await this.deps.run(draft.prompt, signal, {
 					id: draft.id,
@@ -341,6 +375,7 @@ export class WorkflowManager {
 				this.runs.settleRunWithDelivery({ runId: run.id, execution: "failed", summary: message, failureFacts: { exitConfirmed: true, effects: "none", messageSubmitted: "no" }, retryable: false, retryReason: "trial_failure" });
 				await this.deps.notify(scope.owner, `${ICON.warn} 试跑失败：${message}`).catch(() => {});
 			} finally {
+				this.runControllers.delete(run.id);
 				this.inFlight = undefined;
 			}
 		})();
@@ -351,7 +386,7 @@ export class WorkflowManager {
 	/** request_enable：模型返回候选 + 一次性确认；未通过试跑无法启用。 */
 	private requestEnable(scope: WorkflowManageScope, input: Extract<WorkflowManageInput, { op: "request_enable" }>): string {
 		this.pruneDrafts();
-		const draft = [...this.drafts.values()].find((candidate) => candidate.id === input.draftId && candidate.owner === scope.owner);
+		const draft = [...this.drafts.values()].find((candidate) => candidate.id === input.draftId && candidate.owner === scope.owner && candidate.botId === scope.botId);
 		if (!draft) return `${ICON.info} 未找到该草稿。`;
 		if (draft.revision !== input.revision) return `${ICON.warn} 修订不匹配（当前 ${draft.revision}）。`;
 		if (!draft.tested || draft.trialRunId !== input.trialRunId) {
@@ -441,7 +476,7 @@ export class WorkflowManager {
 
 	private cancelDraft(scope: WorkflowManageScope, input: Extract<WorkflowManageInput, { op: "cancel_draft" }>): string {
 		this.pruneDrafts();
-		const draft = [...this.drafts.values()].find((candidate) => candidate.id === input.draftId && candidate.owner === scope.owner);
+		const draft = [...this.drafts.values()].find((candidate) => candidate.id === input.draftId && candidate.owner === scope.owner && candidate.botId === scope.botId);
 		if (!draft) return `${ICON.info} 未找到该草稿。`;
 		if (draft.revision !== input.revision) return `${ICON.warn} 修订不匹配（当前 ${draft.revision}）。`;
 		this.drafts.delete(draft.id);
@@ -455,7 +490,8 @@ export class WorkflowManager {
 		if (!run.execution || ["succeeded", "failed", "cancelled", "timed_out", "unknown"].includes(run.execution)) {
 			return `${ICON.info} 该运行已结束（${run.execution}），无需取消。`;
 		}
-		this.controller.abort();
+		// 仅中止目标运行专属 controller（绝不触发共享 shutdown controller，避免瘫痪后续全部工作流）。
+		this.runControllers.get(input.runId)?.abort();
 		const settle = this.runs.setExecution(input.runId, "cancelled", { finish: true, summary: "用户取消" });
 		if (!settle.committed) return `${ICON.warn} 取消持久化失败（运行可能已结束）。`;
 		// 指定运行取消：下一次计划仍有效（只结算本实例）。
@@ -477,8 +513,9 @@ export class WorkflowManager {
 
 	/** 手动重试（RQ-02）：准入判定在 RunStore.requestRetry；确认后执行恰 1 次。 */
 	private async requestRetry(scope: WorkflowManageScope, input: Extract<WorkflowManageInput, { op: "request_retry" }>): Promise<string> {
+		if (this.inFlight) return `${ICON.queue} 有工作流正在执行，请稍后再试。`;
 		const failed = this.runs.getRun(input.runId);
-		if (!failed || failed.owner !== scope.owner) return `${ICON.info} 未找到该运行。`;
+		if (!failed || failed.owner !== scope.owner || failed.botId !== scope.botId) return `${ICON.info} 未找到该运行。`;
 		// 重试按当前有效修订与原授权目标执行：工作流已移除/修订失效则拒绝。
 		const job = this.activeWorkflows(scope).find((candidate) => candidate.id === failed.jobId);
 		if (!job) return `${ICON.warn} 该运行所属定时任务已不存在或修订失效，无法重试。`;
@@ -496,26 +533,46 @@ export class WorkflowManager {
 			return `${ICON.warn} 无法重试：${reasonText[outcome.reason ?? ""] ?? outcome.reason}`;
 		}
 		const run = outcome.run!;
-		// 执行恰 1 次（入槽后再查资格与批准已由准入保证；此处直接跑）。
-		this.runs.setExecution(run.id, "running");
-		try {
-			const { signal } = this.controller;
-			const result = await this.deps.run(job.prompt, signal, {
-				id: job.id,
-				chatKey: scope.chatKey,
-				phase: "retry",
-				checks: job.checks,
-				revision: job.revision,
-				setRunId: () => {},
-			});
-			this.runs.settleRunWithDelivery({ runId: run.id, execution: "succeeded", summary: result.slice(0, 200), targetRef: job.target === "original_dm" ? `dm:${scope.owner}` : undefined, authorizationRef: job.target === "original_dm" ? "original_dm" : undefined });
-			if (job.target !== "local_stdout") await this.deps.notify(scope.owner, `${ICON.job} 重试成功（原运行 ${failed.id.slice(0, 8)}）\n\n${result}`);
-		} catch (error) {
-			const message = error instanceof Error ? error.message.slice(0, 200) : "重试执行失败";
-			this.runs.settleRunWithDelivery({ runId: run.id, execution: "failed", summary: message, failureFacts: { exitConfirmed: true, effects: "unknown", messageSubmitted: "unknown" }, retryable: false, retryReason: "retry_failure_unverified" });
-			return `${ICON.warn} 重试执行失败：${message}`;
-		}
-		return `${ICON.ok} 已创建关联重试运行 ${run.id.slice(0, 8)}（原运行 ${failed.id.slice(0, 8)}）并执行 1 次；重复确认不新增执行。`;
+		// 执行恰 1 次（受 inFlight 串行保护，并通过 deliverRun 统一走投递状态机防重复投递）。
+		const runCtrl = new AbortController();
+		this.runControllers.set(run.id, runCtrl);
+		let reply = `${ICON.ok} 已创建关联重试运行 ${run.id.slice(0, 8)}（原运行 ${failed.id.slice(0, 8)}）并执行 1 次；重复确认不新增执行。`;
+		const work = (async () => {
+			this.runs.setExecution(run.id, "running");
+			try {
+				const signal = AbortSignal.any([this.controller.signal, runCtrl.signal]);
+				const result = await this.deps.run(job.prompt, signal, {
+					id: job.id,
+					chatKey: scope.chatKey,
+					phase: "retry",
+					checks: job.checks,
+					revision: job.revision,
+					setRunId: () => {},
+				});
+				const settle = this.runs.settleRunWithDelivery({
+					runId: run.id,
+					execution: "succeeded",
+					summary: result.slice(0, 500),
+					targetRef: job.target === "original_dm" ? `dm:${scope.owner}` : undefined,
+					authorizationRef: job.target === "original_dm" ? "original_dm" : undefined,
+				});
+				if (job.target === "original_dm" && settle.committed) {
+					await this.deliverRun(run.id, scope);
+				} else if (job.target !== "local_stdout") {
+					await this.deps.notify(scope.owner, `${ICON.job} 重试成功（原运行 ${failed.id.slice(0, 8)}）\n\n${result}`);
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message.slice(0, 200) : "重试执行失败";
+				this.runs.settleRunWithDelivery({ runId: run.id, execution: "failed", summary: message, failureFacts: { exitConfirmed: true, effects: "unknown", messageSubmitted: "unknown" }, retryable: false, retryReason: "retry_failure_unverified" });
+				reply = `${ICON.warn} 重试执行失败：${message}`;
+			} finally {
+				this.runControllers.delete(run.id);
+				this.inFlight = undefined;
+			}
+		})();
+		this.inFlight = work;
+		await work;
+		return reply;
 	}
 
 	/**
@@ -524,6 +581,7 @@ export class WorkflowManager {
 	 */
 	async tick(): Promise<void> {
 		if (this.controller.signal.aborted || this.inFlight) return;
+		this.runs.pruneRuns();
 		const now = this.now();
 		// SAFETY: managedJobs 仅由本模块写入（ManagedWorkflow JSON 投影）；到期过滤在宿主权威状态上。
 		const workflows = (this.runs.load().managedJobs ?? []).map((raw) => raw as unknown as ManagedWorkflow);
@@ -561,7 +619,9 @@ export class WorkflowManager {
 
 	/** 单次运行执行 + 结算 + 投递（trial/正式/重试共用；§4.8 执行段）。 */
 	async executeRun(run: WorkflowRun, scope: WorkflowManageScope, job: Pick<ManagedWorkflow, "prompt" | "checks" | "executionScope" | "target" | "timezone">): Promise<void> {
-		const { signal } = this.controller;
+		const runCtrl = new AbortController();
+		this.runControllers.set(run.id, runCtrl);
+		const signal = AbortSignal.any([this.controller.signal, runCtrl.signal]);
 		this.runs.setExecution(run.id, "running");
 		try {
 			signal.throwIfAborted();
@@ -595,7 +655,7 @@ export class WorkflowManager {
 			const message = error instanceof Error ? error.message.slice(0, 300) : "任务执行出错";
 			// 确定失败事实（RQ-02）：受控数据源失败且执行确认退出才可重试；网络/进程未知按待核实。
 			const retryable = false;
-			this.runs.settleRunWithDelivery({
+			const settle = this.runs.settleRunWithDelivery({
 				runId: run.id,
 				execution: "failed",
 				summary: message,
@@ -605,13 +665,11 @@ export class WorkflowManager {
 				retryable,
 				retryReason: "effects_unverified",
 			});
-			try {
-				if (job.target === "original_dm") {
-					await this.deps.notify(scope.owner, `${ICON.warn} 定时任务 ${run.jobId} 本次执行失败：${message}`);
-				}
-			} catch (notifyError) {
-				log.warn("[workflow] failure notify failed:", (notifyError as Error).message);
+			if (job.target === "original_dm" && settle.committed) {
+				await this.deliverRun(run.id, scope);
 			}
+		} finally {
+			this.runControllers.delete(run.id);
 		}
 	}
 
@@ -705,6 +763,25 @@ function advanceManaged(job: ManagedWorkflow, now: number): { occurrence: number
 	}
 	const occurrence = nextWorkflowRun(job.request, Math.max(job.nextAt - 1, now - CATCHUP_GRACE_MS), job.timezone);
 	return { occurrence, nextAt: occurrence <= now ? nextWorkflowRun(job.request, now, job.timezone) : occurrence };
+}
+
+/** 校验调度结构（供 update() 复查，防非法 intervalMs/hour/minute/weekday）。 */
+function isValidScheduleRequest(req: unknown): req is ManagedWorkflowDraft["request"] {
+	if (!req || typeof req !== "object") return false;
+	const r = req as Record<string, unknown>;
+	if (r.kind === "interval") {
+		return typeof r.intervalMs === "number" && Number.isFinite(r.intervalMs) && r.intervalMs >= 10 * MINUTE && r.intervalMs <= 30 * DAY;
+	}
+	if (r.kind === "daily") {
+		return typeof r.hour === "number" && Number.isInteger(r.hour) && r.hour >= 0 && r.hour <= 23
+			&& typeof r.minute === "number" && Number.isInteger(r.minute) && r.minute >= 0 && r.minute <= 59;
+	}
+	if (r.kind === "weekly") {
+		return typeof r.weekday === "number" && Number.isInteger(r.weekday) && r.weekday >= 0 && r.weekday <= 6
+			&& typeof r.hour === "number" && Number.isInteger(r.hour) && r.hour >= 0 && r.hour <= 23
+			&& typeof r.minute === "number" && Number.isInteger(r.minute) && r.minute >= 0 && r.minute <= 59;
+	}
+	return false;
 }
 
 export { DAY };

@@ -7,8 +7,9 @@
 import { createA2aAdapter } from "./protocols/a2a.ts";
 import { createMcpAdapter } from "./protocols/mcp.ts";
 import type { GatewayProtocolAdapter } from "./protocols/types.ts";
-import { createGatewayListener, type GatewayListener } from "./server.ts";
+import { createGatewayListener, type GatewayAuditEntry, type GatewayListener } from "./server.ts";
 import { isLoopback } from "./middleware.ts";
+import { log } from "../infra/logger.ts";
 import type { CapabilityCatalog } from "./catalog.ts";
 import type { GatewayConcurrency } from "./concurrency.ts";
 
@@ -32,6 +33,8 @@ export interface GatewayDeps {
 	rateLimitPerMin: number;
 	/** 单请求处理预算（abort 透传给适配器，超时回 504） */
 	requestTimeoutMs: number;
+	/** 结构化审计接收器（缺省写标准结构化日志，绝不含 token 原文或参数）。 */
+	audit?: (entry: GatewayAuditEntry) => void;
 }
 
 export interface GatewayEndpoint {
@@ -48,10 +51,19 @@ export interface GatewayHandle {
 	close(): Promise<void>;
 }
 
-/** 绑定地址重叠判定：相等，或任一为通配（0.0.0.0 / :: / 空）——同端口即冲突。 */
-function bindsOverlap(a: string, b: string): boolean {
-	const wild = (h: string) => h === "" || h === "0.0.0.0" || h === "::" || h === "[::]";
-	return a === b || wild(a) || wild(b);
+/** 绑定地址归一与重叠判定：localhost↔127.0.0.1、[::1]↔::1 视为等价；任一通配即冲突。 */
+export function bindsOverlap(a: string, b: string): boolean {
+	const norm = (h: string): string => {
+		const s = h.trim().toLowerCase();
+		if (s === "localhost") return "127.0.0.1";
+		if (s === "[::1]") return "::1";
+		if (s === "[::]") return "::";
+		return s;
+	};
+	const na = norm(a);
+	const nb = norm(b);
+	const wild = (h: string) => h === "" || h === "0.0.0.0" || h === "::";
+	return na === nb || wild(na) || wild(nb);
 }
 
 export function createGateway(deps: GatewayDeps): { start(): Promise<GatewayHandle> } {
@@ -86,6 +98,9 @@ export function createGateway(deps: GatewayDeps): { start(): Promise<GatewayHand
 				}
 			}
 		}
+		const auditSink = deps.audit ?? ((entry: GatewayAuditEntry) => {
+			log.info("[gateway] audit", entry);
+		});
 		const listeners: Array<{ protocol: string; cfg: (typeof enabled)[number]["cfg"]; listener: GatewayListener; port: number }> = [];
 		try {
 			for (const { protocol, cfg, adapter } of enabled) {
@@ -100,6 +115,7 @@ export function createGateway(deps: GatewayDeps): { start(): Promise<GatewayHand
 					requestTimeoutMs: deps.requestTimeoutMs,
 					isPublicRoute: (method, pathname) => adapter.isPublicRoute(method, pathname),
 					handle: (ctx) => adapter.handle(ctx),
+					audit: auditSink,
 				});
 				const { port } = await listener.start();
 				listeners.push({ protocol, cfg, listener, port });

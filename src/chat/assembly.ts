@@ -472,17 +472,24 @@ export async function createChatResource(
 			});
 			tools.push(createDelegateTaskTool({ registry: delegateRegistry, chatKey: opts.key, subject: opts.meta.fromUserid }));
 		}
+		const botId = opts.key.includes(":") ? opts.key.slice(0, opts.key.indexOf(":")) : "minipibot";
+		const cScope: import("../agent/tool-invocation.ts").InvocationScope = {
+			botId,
+			subject: opts.meta.fromUserid,
+			entry: opts.trust === "operator" ? "terminal" : "wecom",
+			chatKey: opts.key,
+		};
 		if (privileged) {
 			const panelStore = new TaskPanelStore({
 				config,
 				chatKey: opts.key,
-				ownerScope: managedScopeRef(config.stateDir, opts.key),
+				ownerScope: managedScopeRef(config.stateDir, cScope),
 				push: opts.panelPush ? (text) => opts.panelPush!(opts.key, text) : undefined,
 				fileExists: workspace ? (relativePath) => {
 					try { return fs.existsSync(path.join(workspace.root(), relativePath)); } catch { return false; }
 				} : undefined,
 				artifactExists: (artifactId) => {
-					const page = toolAssemblyFor(config).results.readPage(artifactId, { scopeRef: managedScopeRef(config.stateDir, opts.key) });
+					const page = toolAssemblyFor(config).results.readPage(artifactId, { scopeRef: managedScopeRef(config.stateDir, cScope) });
 					return page.ok ? "ok" : page.reason === "expired" ? "expired" : "missing";
 				},
 			});
@@ -491,14 +498,7 @@ export async function createChatResource(
 		// BRD-008 C：六族适配器工具面装配接线（GATE3 REWORK QA-1）——privileged + readiness 门
 		// 缺省 disabled 三 0（BR-001：未启用零声明零连接零进程）；全部经受管管道 begin/settle。
 		if (privileged) {
-			const cBotId = opts.key.includes(":") ? opts.key.slice(0, opts.key.indexOf(":")) : "minipibot";
 			const cApproval = Boolean(approvalGate) && config.approvalMode === "admin";
-			const cScope: import("../agent/tool-invocation.ts").InvocationScope = {
-				botId: cBotId,
-				subject: opts.meta.fromUserid,
-				entry: opts.trust === "operator" ? "terminal" : "wecom",
-				chatKey: opts.key,
-			};
 			const cInvocation = new ManagedInvocation({
 				config: { stateDir: config.stateDir },
 				audit: toolAssemblyFor(config).audit,
@@ -515,6 +515,7 @@ export async function createChatResource(
 							const receipt = await req.approve(approvedScope);
 							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
 						},
+						denyManaged: () => req.deny(),
 					})
 					: undefined,
 			});
@@ -533,6 +534,7 @@ export async function createChatResource(
 							const receipt = await req.approve(approvedScope);
 							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
 						},
+						denyManaged: () => req.deny(),
 					})
 					: undefined,
 				pushMarkdown: opts.panelPush,
@@ -560,7 +562,7 @@ export async function createChatResource(
 			if (imagesProvider) mediaProviders[imagesProvider.id] = imagesProvider;
 			const mediaConfig = effectiveMediaConfig(config);
 			if (mediaReadiness(mediaConfig, mediaProviders).ready) {
-				tools.push(createMediaTool({ ...cDeps, mediaProviders }));
+				tools.push(createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) }));
 			}
 			// connectors（readiness 门：servers 非空）。
 			if (connectorsReadiness(readConnectorsSection(config.stateDir)).ready) {
@@ -568,7 +570,6 @@ export async function createChatResource(
 			}
 			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界）。
 			const platformConfig = readPlatformConfig(config.stateDir);
-			void platformConfig;
 			if (config.a2aAgents.length > 0) {
 				const msgRegistry = new MessageAgentRegistry();
 				tools.push(createMessageAgentTool({
@@ -577,6 +578,7 @@ export async function createChatResource(
 					invocation: cInvocation,
 					a2aAgents: config.a2aAgents,
 					registry: msgRegistry,
+					timeoutMs: platformConfig.messageAgentTimeoutMs,
 					a2aSend: async (target, message, signal) => {
 						// 传输复用 a2a_call 管道（agent-calls.ts 同形态——A2A 0.3 JSON-RPC POST）。
 						const agent = config.a2aAgents.find((a) => a.name === target);
@@ -602,7 +604,6 @@ export async function createChatResource(
 		}
 		// BRD-008 A：受管工具集（privileged 会话；tool_result_read/session_search/skills_list/
 		// skill_view/skill_manage/clarify/todo_list[/cronjob_manage]）+ 发现工厂（deferred 候选）。
-		const botId = opts.key.includes(":") ? opts.key.slice(0, opts.key.indexOf(":")) : "minipibot";
 		const managed = privileged
 			? buildManagedTools({
 				config,
@@ -620,12 +621,14 @@ export async function createChatResource(
 						kind: "managed",
 						why: req.why,
 						approvalId: req.binding.approvalId,
+						allowedScopes: req.binding.allowedScopes,
 						executeManaged: async (scope) => {
 							const receipt = await req.approve(scope);
 							return receipt.status === "succeeded"
 								? receipt.summary
 								: `${receipt.status}${receipt.reasonCode ? `（${receipt.reasonCode}）` : ""}：${receipt.summary}`;
 						},
+						denyManaged: () => req.deny(),
 					})
 					: undefined,
 				cronjob: opts.workflowManager ? { manage: opts.workflowManager.manage } : undefined,
@@ -667,6 +670,7 @@ export async function createChatResource(
 							const receipt = await req.approve(approvedScope);
 							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
 						},
+						denyManaged: () => req.deny(),
 					})
 					: undefined,
 				maxInFlight: config.mcpMaxInFlight,
@@ -705,7 +709,7 @@ export async function createChatResource(
 			// BRD-011 R3：模型侧仅持 memory_read（写工具全撤——写路径由宿主独占，注入防线）。
 			memory: memory ? { ...memory, tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
 			discovery: discoveryOptions,
-			...(mcpHandle ? { mcp: { factory: mcpHandle.factory } } : {}),
+			...(mcpHandle ? { mcp: { factory: mcpHandle.factory, attachBreaker: mcpHandle.attachBreaker } } : {}),
 		});
 		try {
 			// 生命周期退订：完整对话结束时触发的 skill 反思（BRD-011：后台抽取已由宿主候选流程承接）。

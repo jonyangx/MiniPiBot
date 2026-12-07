@@ -272,6 +272,8 @@ export interface McpGuardHandle {
 	activeToolNames: () => string[];
 	/** 诊断：server 状态快照（doctor --tools / 目录聚合项 check 用）。 */
 	serversStatus: () => Array<{ server: string; declared: boolean; enabled: boolean; observedTools: number }>;
+	/** 绑定会话级工具循环熔断器（createBotSession 构造后注入）。 */
+	attachBreaker: (breaker: TurnToolBreaker) => void;
 }
 
 /** server/tool 解析（mcp__<server>__<tool>；伪造前缀 0 执行）。 */
@@ -318,6 +320,7 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 	const calls = new Map<string, InFlightCall>(); // SDK toolCallId → 受管调用上下文
 	/** 观察到的工具（首次调用登记进目录；R5 兜底）。 */
 	const observed = new Map<string, { tool: string; group: ToolGroup }>();
+	let breaker = deps.breaker;
 
 	const section = (): McpSection => readMcpSection(deps.stateDir);
 
@@ -400,11 +403,9 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 			if ("block" in qualified) return { block: true, reason: qualified.block };
 			const { server, tool, spec } = qualified;
 			// 熔断（NFR-2：与其他工具同语义；第 21 次不启动返引导）。
-			if (deps.breaker && deps.breaker.consume(event.toolName)) {
-				return { block: true, reason: breakerReply(event.toolName, deps.breaker.limit) };
+			if (breaker && breaker.consume(event.toolName)) {
+				return { block: true, reason: breakerReply(event.toolName, breaker.limit) };
 			}
-			// 并发（per-server 在途 ≥ maxInFlight → busy 回执）。
-			const currentInFlight = inFlight.get(server) ?? 0;
 			const input = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
 			const plan = planFor(toolName, server, tool, spec, input);
 			const effect = plan.effect;
@@ -486,34 +487,51 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 				armed.delete(armedKey);
 				return { block: true, reason: "该操作的批准已超时失效，请重新发起（将重新出卡）。" };
 			}
+			// 同步抢占 per-server 并发槽（在任何 await 之前计数，防并行 tool_call TOCTOU 绕过 maxInFlight）。
+			const currentInFlight = inFlight.get(server) ?? 0;
 			if (currentInFlight >= maxInFlight) {
 				return { block: true, reason: `busy：server「${server}」在途调用已达 ${maxInFlight}，请稍后重试。` };
 			}
+			inFlight.set(server, currentInFlight + 1);
+			const releaseSlot = (): void => {
+				const left = (inFlight.get(server) ?? 1) - 1;
+				if (left <= 0) inFlight.delete(server);
+				else inFlight.set(server, left);
+			};
 			if (!armedEntry) {
 				// read/write 直调（免审/直调效果）：begin（requested 审计+检查点）→ markDispatched → 放行。
-				const begun = await deps.invocation.beginInvocation(plan, deps.scope);
-				if (!begun.ok) return { block: true, reason: `${begun.receipt.reasonCode ?? begun.receipt.status}：${begun.receipt.summary}` };
-				const dispatched = await deps.invocation.markDispatched(begun.callId, plan, deps.scope);
-				if (!dispatched.ok) return { block: true, reason: `${dispatched.receipt.reasonCode ?? dispatched.receipt.status}：${dispatched.receipt.summary}` };
-				inFlight.set(server, (inFlight.get(server) ?? 0) + 1);
-				calls.set(event.toolCallId ?? "", { callId: begun.callId, plan, server });
-				observed.set(`${server}\u0000${tool}`, { tool, group: spec.group });
-				registerCatalogEntries();
-				return undefined; // 放行
+				try {
+					const begun = await deps.invocation.beginInvocation(plan, deps.scope);
+					if (!begun.ok) { releaseSlot(); return { block: true, reason: `${begun.receipt.reasonCode ?? begun.receipt.status}：${begun.receipt.summary}` }; }
+					const dispatched = await deps.invocation.markDispatched(begun.callId, plan, deps.scope);
+					if (!dispatched.ok) { releaseSlot(); return { block: true, reason: `${dispatched.receipt.reasonCode ?? dispatched.receipt.status}：${dispatched.receipt.summary}` }; }
+					calls.set(event.toolCallId ?? "", { callId: begun.callId, plan, server });
+					observed.set(`${server}\u0000${tool}`, { tool, group: spec.group });
+					registerCatalogEntries();
+					return undefined; // 放行
+				} catch (err) {
+					releaseSlot();
+					throw err;
+				}
 			}
 			// armed 重发（write，批准后恰一次）：markDispatched（approval_decided 已落）→ 放行 → tool_result 结算。
-			const dispatched = await deps.invocation.markDispatched(armedEntry.callId, plan, deps.scope,
-				{ approvalId: armedEntry.approvalId, approvedScope: armedEntry.approvedScope });
-			if (!dispatched.ok) {
+			try {
+				const dispatched = await deps.invocation.markDispatched(armedEntry.callId, plan, deps.scope,
+					{ approvalId: armedEntry.approvalId, approvedScope: armedEntry.approvedScope });
+				if (!dispatched.ok) {
+					armed.delete(armedKey);
+					releaseSlot();
+					return { block: true, reason: `${dispatched.receipt.reasonCode ?? dispatched.receipt.status}：${dispatched.receipt.summary}` };
+				}
 				armed.delete(armedKey);
-				return { block: true, reason: `${dispatched.receipt.reasonCode ?? dispatched.receipt.status}：${dispatched.receipt.summary}` };
+				calls.set(event.toolCallId ?? "", { callId: armedEntry.callId, plan, server, armed: { approvalId: armedEntry.approvalId, approvedScope: armedEntry.approvedScope } });
+				observed.set(`${server}\u0000${tool}`, { tool, group: spec.group });
+				registerCatalogEntries();
+				return undefined; // 放行（恰一次）
+			} catch (err) {
+				releaseSlot();
+				throw err;
 			}
-			armed.delete(armedKey);
-			inFlight.set(server, (inFlight.get(server) ?? 0) + 1);
-			calls.set(event.toolCallId ?? "", { callId: armedEntry.callId, plan, server, armed: { approvalId: armedEntry.approvalId, approvedScope: armedEntry.approvedScope } });
-			observed.set(`${server}\u0000${tool}`, { tool, group: spec.group });
-			registerCatalogEntries();
-			return undefined; // 放行（恰一次）
 		});
 		// tool_result：脱敏/溢出产物/结算（唯一终态）/在途递减。
 		api.on("tool_result", async (rawEvent) => {
@@ -591,5 +609,6 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 				observedTools: [...observed.keys()].filter((key) => key.startsWith(`${server}\u0000`)).length,
 			}));
 		},
+		attachBreaker: (b: TurnToolBreaker) => { breaker = b; },
 	};
 }

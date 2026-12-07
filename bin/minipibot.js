@@ -19,15 +19,19 @@ function launch(args) {
 			try { child.kill(sig); } catch { /* child 已退出 */ }
 		});
 	}
+	child.on("error", (err) => {
+		console.error("[minipibot] spawn failed:", err.message);
+		process.exit(1);
+	});
 	child.on("exit", (code, signal) => {
 		if (signal) {
 			// child 被信号杀死 → shim 复刻同一信号死法：先摘掉转发处理器恢复默认 disposition，
 			// 再对自身重发同一信号（否则 handler 会把重发又转投给已死的 child，shim 变僵尸）。
 			for (const sig of FORWARDED_SIGNALS) process.removeAllListeners(sig);
 			process.kill(process.pid, signal);
-			// 兜底：个别平台信号被吞（如 Windows 模拟信号）——按 128+n 约定退出码收场。
+			// 兜底：个别平台信号被吞（如 Windows 模拟信号或 SIG_IGN 继承）——按 128+n 约定退出码收场（不 unref，避免事件循环立刻以 0 退出）。
 			const fallback = signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : signal === "SIGBREAK" ? 149 : 143;
-			setTimeout(() => process.exit(fallback), 1000).unref();
+			setTimeout(() => process.exit(fallback), 50);
 			return;
 		}
 		process.exit(code ?? 0);

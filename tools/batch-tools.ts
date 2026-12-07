@@ -1,6 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readDesktopConfig, desktopReadiness, ControlledDesktopAdapter, type DesktopAdapter } from "./desktop-adapter.ts";
-import { readMediaConfig, mediaReadiness, readDailyUsage, incrementDailyUsage, defaultMediaProviders, deliverMedia, type MediaProvider, type MediaActionKind } from "./media.ts";
+import { readMediaConfig, mediaReadiness, readDailyUsage, incrementDailyUsage, defaultMediaProviders, deliverMedia, confineMediaArtifact, type MediaConfig, type MediaProvider, type MediaActionKind } from "./media.ts";
 import { readConnectorsSection, grantSubject, revokeSubject, subjectHasGrant } from "./connectors.ts";
 import { ManagedInvocation, type InvocationScope } from "../src/agent/tool-invocation.ts";
 import { ToolResultStore } from "../src/infra/tool-results.ts";
@@ -20,6 +20,8 @@ export interface BatchToolDeps {
 	requestApproval?: (req: { binding: import("../src/agent/tool-invocation.ts").ApprovalBinding; display: string; why?: string; approve: (scope: "once" | "session" | "always") => Promise<import("../src/agent/tool-invocation.ts").InvocationReceipt>; deny: () => void }) => Promise<string | null> | string | null;
 	/** 注入（测试 fake；缺省受控实现/真实待环境签收）。 */
 	mediaProviders?: Record<string, MediaProvider>;
+	/** 解析生效 media 配置（assembly 注入 effectiveMediaConfig，使 imageGen 角色键生效；缺省退回 readMediaConfig）。 */
+	readMediaSettings?: () => MediaConfig;
 	pushMarkdown?: (chatKey: string, text: string) => Promise<void> | void;
 	/**
 	 * 企微媒体投递通道（serve 注入 WSClient 真实 uploadMedia/sendMediaMessage）。
@@ -42,8 +44,6 @@ function managed(deps: BatchToolDeps, input: {
 	toolName: string; verb: string; effect: "read" | "write"; args: Record<string, unknown>; target?: string;
 	signal?: AbortSignal; needsApproval?: boolean; actual: () => Promise<string>;
 }): Promise<{ content: Array<{ type: "text"; text: string }>; details: unknown; isError?: boolean }> {
-	let resultText: string | undefined;
-	let resultError: string | undefined;
 	return deps.invocation.invoke(
 		{ toolId: `minipibot/${input.toolName}`, verb: input.verb, effectiveArgs: input.args, target: input.target, backend: `host:${input.toolName}`, effect: input.effect },
 		deps.scope,
@@ -52,20 +52,18 @@ function managed(deps: BatchToolDeps, input: {
 			signal: input.signal,
 			execute: async () => {
 				try {
-					resultText = await input.actual();
-					return { text: "" };
+					const text = await input.actual();
+					return { text };
 				} catch (err) {
-					resultError = (err as Error).message;
-					return { text: "", error: resultError };
+					return { text: "", error: (err as Error).message };
 				}
 			},
 		},
 	).then((receipt) => {
 		if (receipt.status === "succeeded") {
-			return { content: [{ type: "text", text: resultText ?? (receipt.summary || "完成。") }], details: { callId: receipt.callId } };
+			return { content: [{ type: "text", text: receipt.summary || "完成。" }], details: { callId: receipt.callId } };
 		}
-		return { content: [{ type: "text", text: `${receipt.reasonCode ?? receipt.status}：${resultError ?? receipt.summary}` }], details: { callId: receipt.callId }, isError: true };
-
+		return { content: [{ type: "text", text: `${receipt.reasonCode ?? receipt.status}：${receipt.summary}` }], details: { callId: receipt.callId }, isError: true };
 	});
 }
 
@@ -147,10 +145,13 @@ export function createDesktopTool(deps: BatchToolDeps): ToolDefinition {
 	};
 }
 
+/** 进程级 per-provider 媒体并发计数（强制 maxConcurrentPerProvider）。 */
+const mediaInFlightByProvider = new Map<string, number>();
+
 /** media 工具（op 联合：analyze_image|analyze_video|transcribe|speak|generate_image|generate_video|deliver）。 */
 export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 	const providers = deps.mediaProviders ?? defaultMediaProviders(deps.stateDir);
-	const settings = () => readMediaConfig(deps.stateDir);
+	const settings = () => deps.readMediaSettings?.() ?? readMediaConfig(deps.stateDir);
 	return {
 		name: "media",
 		label: "Media (vision/voice/generation)",
@@ -177,33 +178,31 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 			// = true 时改回逐次审批卡）；speak/generate_video 维持逐次审批（不可逆费用动作）。
 			const approvalOps = new Set(["speak", "generate_video", ...(config.generateApproval ? ["generate_image"] : [])]);
 			const isGen = op === "speak" || op === "generate_image" || op === "generate_video";
+			const effect = isGen || op === "deliver" ? "write" as const : "read" as const;
 			return await managed(deps, {
-				toolName: "media", verb: op || "unknown", effect: isGen ? "write" : "read",
+				toolName: "media", verb: op || "unknown", effect,
 				args: { op, ...(typeof input.prompt === "string" ? { promptBytes: Buffer.byteLength(input.prompt) } : {}) },
 				signal, needsApproval: approvalOps.has(op), // armed-retry（费用动作；generate_image 缺省额度内免审批）
 				actual: async () => {
 					const provider = providers[config.provider];
 					if (!provider) return `provider「${config.provider}」不存在。`;
-					const actionKind = op === "speak" ? "tts" : op === "analyze_image" ? "analyze_image" : op === "analyze_video" ? "analyze_video" : op === "transcribe" ? "transcribe" : op === "generate_image" ? "generate_image" : op === "generate_video" ? "generate_video" : "analyze_image";
-					// 额度检查（日计数 + 费用上限）。
-					const dateKey = new Date().toISOString().slice(0, 10);
-					const todayCount = readDailyUsage(deps.stateDir, dateKey);
-					if (todayCount >= config.maxActionsPerDay) return `REJECTED: quota_exceeded——当日动作数 ${todayCount} 已达上限 ${config.maxActionsPerDay}。`;
-					const action = { kind: actionKind as MediaActionKind, prompt: typeof input.prompt === "string" ? input.prompt : undefined, inputArtifactId: typeof input.artifactPath === "string" ? input.artifactPath : undefined };
-					const cost = provider.estimatedCostUsd(action);
-					if (cost > config.maxCostPerActionUsd) return `REJECTED: cost_cap_exceeded——预估费用 $${cost.toFixed(2)} 超过单次上限 $${config.maxCostPerActionUsd.toFixed(2)}（不降级其他 provider）。`;
-					// 执行 + 计数。
-					const outcome = await provider.run(action, { signal: signal ?? AbortSignal.timeout(config.timeoutMs), timeoutMs: config.timeoutMs });
-					incrementDailyUsage(deps.stateDir, dateKey);
+					// deliver 不消耗生成额度、不调用 provider.run；目标由宿主强制映射且产物严格收口到 <stateDir>/tmp/media。
 					if (op === "deliver") {
 						const artifactPath = typeof input.artifactPath === "string" ? input.artifactPath : "";
-						const targetChatid = typeof input.targetChatid === "string" ? input.targetChatid : "";
-						if (!artifactPath || !targetChatid) return "参数无效：deliver 需要 artifactPath 与 targetChatid（宿主授权映射）。";
+						if (!artifactPath) return "参数无效：deliver 需要 artifactPath（位于媒体产物目录内）。";
 						if (!deps.mediaTransport) return `REJECTED: 投递通道未接入（终端形态无企微通道）——产物在本地 ${artifactPath}。`;
+						const resolvedTarget = deps.mediaTransport.resolveTarget(deps.scope.chatKey);
+						if (!resolvedTarget) return "REJECTED: 无法映射当前会话投递目标（模型不可指定任意目标）。";
+						const requestedTarget = typeof input.targetChatid === "string" ? input.targetChatid.trim() : "";
+						if (requestedTarget && requestedTarget !== resolvedTarget) {
+							return "REJECTED: targetChatid 与当前会话宿主映射目标不匹配——模型不可指定任意目标。";
+						}
+						const confined = confineMediaArtifact(deps.stateDir, artifactPath);
+						if (!confined.ok) return `REJECTED: ${confined.reason}`;
 						const delivery = await deliverMedia({
 							stateDir: deps.stateDir,
-							artifactPath,
-							targetChatid,
+							artifactPath: confined.realPath,
+							targetChatid: resolvedTarget,
 							providerId: provider.id,
 							maxUploadBytes: config.maxUploadBytes,
 							guard: deps.deliveryGuard ?? (() => true),
@@ -212,6 +211,34 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 						});
 						return delivery.text;
 					}
+					const actionKind = op === "speak" ? "tts" : op === "analyze_image" ? "analyze_image" : op === "analyze_video" ? "analyze_video" : op === "transcribe" ? "transcribe" : op === "generate_image" ? "generate_image" : op === "generate_video" ? "generate_video" : undefined;
+					if (!actionKind) return `参数无效：不支持的 op「${op}」。`;
+					// 额度检查（日计数 + 费用上限）。
+					const dateKey = new Date().toISOString().slice(0, 10);
+					const todayCount = readDailyUsage(deps.stateDir, dateKey);
+					if (todayCount >= config.maxActionsPerDay) return `REJECTED: quota_exceeded——当日动作数 ${todayCount} 已达上限 ${config.maxActionsPerDay}。`;
+					const action = { kind: actionKind as MediaActionKind, prompt: typeof input.prompt === "string" ? input.prompt : undefined, inputArtifactId: typeof input.artifactPath === "string" ? input.artifactPath : undefined };
+					const cost = provider.estimatedCostUsd(action);
+					if (cost > config.maxCostPerActionUsd) return `REJECTED: cost_cap_exceeded——预估费用 $${cost.toFixed(2)} 超过单次上限 $${config.maxCostPerActionUsd.toFixed(2)}（不降级其他 provider）。`;
+					// 并发限流（maxConcurrentPerProvider）。
+					const active = mediaInFlightByProvider.get(provider.id) ?? 0;
+					if (active >= config.maxConcurrentPerProvider) {
+						return `REJECTED: busy——provider「${provider.id}」并发已达上限 ${config.maxConcurrentPerProvider}，请稍后重试。`;
+					}
+					mediaInFlightByProvider.set(provider.id, active + 1);
+					let outcome;
+					try {
+						const runSignal = signal
+							? AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)])
+							: AbortSignal.timeout(config.timeoutMs);
+						outcome = await provider.run(action, { signal: runSignal, timeoutMs: config.timeoutMs });
+					} finally {
+						const left = (mediaInFlightByProvider.get(provider.id) ?? 1) - 1;
+						if (left <= 0) mediaInFlightByProvider.delete(provider.id);
+						else mediaInFlightByProvider.set(provider.id, left);
+					}
+					if (outcome.ok || outcome.costUsd > 0) incrementDailyUsage(deps.stateDir, dateKey);
+					if (!outcome.ok) throw new Error(outcome.text);
 					// generate_image 成功后自动投递当前聊天（目标宿主映射，模型不可指定任意目标）；
 					// 投递失败不否定生成（执行终态与投递终态独立）。
 					if (isGen && outcome.artifactPath && deps.mediaTransport) {

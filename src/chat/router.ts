@@ -79,6 +79,8 @@ const MAX_NOTES_PER_KEY = 4;
 const MAX_NOTE_CHARS = 1500;
 /** 全局通知键数上限（不再发言的 chatKey 不永久占用）。 */
 const MAX_NOTE_KEYS = 512;
+/** 连续审批唤醒上限（无真实用户发言穿插时止损，防 expired → resume → 重新出卡无限循环）。 */
+const MAX_CONSECUTIVE_RESUMES = 3;
 
 interface Slot {
 	ready: Promise<ChatResource>;
@@ -95,6 +97,10 @@ interface Slot {
 	running: boolean;
 	/** 在途轮的 abort 控制器（/stop 用） */
 	abort?: AbortController;
+	/** 视觉模型恢复失败标记：下次空闲回收或在下一普通轮强制重建/恢复，防黏在视觉模型。 */
+	modelDirty?: boolean;
+	/** 连续宿主 resume 计数（每次用户主动 handle 重置）。 */
+	consecutiveResumes: number;
 }
 export interface RouterOptions {
 	/** Shared catalog; commands never create another SDK runtime. */
@@ -286,6 +292,11 @@ export class ChatRouter {
 			log.info("[router] resume skipped (no-note)", { key: sanitizeId(key) });
 			return Promise.resolve(null);
 		}
+		if (slot.consecutiveResumes >= MAX_CONSECUTIVE_RESUMES) {
+			log.warn("[router] resume skipped (consecutive limit reached)", { key: sanitizeId(key), limit: MAX_CONSECUTIVE_RESUMES });
+			return Promise.resolve(null);
+		}
+		slot.consecutiveResumes++;
 		return this.startResume(key, slot);
 	}
 
@@ -306,6 +317,8 @@ export class ChatRouter {
 					this.settleBatch(next, reply);
 				} catch (err) {
 					this.settleBatch(next, err as Error);
+				} finally {
+					slot.pending = Math.max(0, slot.pending - next.length);
 				}
 				slot.lastUsed = this.now();
 			}
@@ -315,6 +328,7 @@ export class ChatRouter {
 			// resume 期间到达的迟到缓冲消息（handle 入队与排空循环退出的竞速窗口）兜底。
 			const late = this.nextBatch(slot);
 			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late, late[0].images);
+			else if (slot.modelDirty && slot.pending === 0) this.retire(key, slot);
 		});
 		return result;
 	}
@@ -351,7 +365,7 @@ export class ChatRouter {
 				}
 				return resource;
 			});
-			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false };
+			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false, consecutiveResumes: 0 };
 			this.slots.set(key, created);
 			slot = created;
 			// create 完成后回填 transcriptFile；sweep 据此检查活跃会话 JSONL 增长。
@@ -359,6 +373,7 @@ export class ChatRouter {
 		}
 		const current = slot;
 		const callbacks = { onDelta: options.onDelta, onProgress: meta.onProgress };
+		current.consecutiveResumes = 0;
 		current.pending++;
 		current.lastUsed = this.now();
 
@@ -431,17 +446,20 @@ export class ChatRouter {
 					this.settleBatch(next, reply);
 				} catch (err) {
 					this.settleBatch(next, err as Error);
+				} finally {
+					slot.pending = Math.max(0, slot.pending - next.length);
 				}
-			slot.lastUsed = this.now();
+				slot.lastUsed = this.now();
 			}
 		}).then(() => {}, () => {}).finally(() => {
 			slot.running = false;
-			if (!batch) slot.pending--; // 发起轮的那条消息；兜底批已在上方续体结算
+			if (!batch) slot.pending = Math.max(0, slot.pending - 1); // 发起轮的那条消息；兜底批已在上方续体结算
 			slot.lastUsed = this.now();
 			// 兑底：清空循环退出后迟到的缓冲消息（handle 入队与循环退出的竞速窗口），
 			// 开新链处理，避免其 Promise 永不 settle。
 			const late = this.nextBatch(slot);
 			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late, late[0].images);
+			else if (slot.modelDirty && slot.pending === 0) this.retire(key, slot);
 		});
 		// 创建失败的 slot 不留在缓存中，后续消息可重建。
 		void slot.ready.catch(() => {
@@ -521,7 +539,8 @@ export class ChatRouter {
 	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks, inputLabel?: string, images?: ImageContent[]): Promise<string> {
 		const resource = await slot.ready;
 		const { session } = resource;
-		const command = this.findCommand(input);
+		// 带图消息仅在 caption 以 / 开头命中斜杠命令时直答（防问候直答「你好」等非斜杠命令误吞附带图片）。
+		const command = images?.length && !input.trimStart().startsWith("/") ? undefined : this.findCommand(input);
 		if (command) {
 			this.opts.onCommand?.(input, slot.meta.isGroup, key);
 			return command.execute({
@@ -570,9 +589,9 @@ export class ChatRouter {
 		try {
 			if (!slot.meta.isGroup && inputLabel === undefined && resource.memoryAdmin?.() && !input.startsWith("/")) {
 				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;
-				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images);
+				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images, slot);
 			}
-			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, undefined, images);
+			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, undefined, images, slot);
 		} finally {
 			if (slot.abort === abort) slot.abort = undefined;
 		}
@@ -597,7 +616,7 @@ export class ChatRouter {
 	 * - 切换失败不中止轮：继续用当前模型（其 input 无 image 时 SDK 把图片降级为占位文本，caption 仍按文字回答——可观测的降级而非失败）；
 	 * - finally 恢复覆盖超时/abort/异常全路径；persist:false 不写 selectedModels，TTL 重建逻辑零交互。
 	 */
-	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void, images?: ImageContent[]): Promise<string> {
+	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void, images?: ImageContent[], slot?: Slot): Promise<string> {
 		const timeoutMs = resource.coding ? this.opts.codingTimeoutMs ?? this.opts.timeoutMs : this.opts.timeoutMs;
 		const session = resource.session;
 		const baseline = (session as TurnSession & Partial<Pick<AgentSession, "model">>).model as BotModel | undefined;
@@ -624,7 +643,10 @@ export class ChatRouter {
 		} finally {
 			if (switched && baseline) {
 				try { await this.switchModel(session, baseline); }
-				catch (err) { log.warn("[router] vision model restore failed:", err); }
+				catch (err) {
+					log.warn("[router] vision model restore failed; marking slot for retirement:", err);
+					if (slot) slot.modelDirty = true;
+				}
 			}
 		}
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;

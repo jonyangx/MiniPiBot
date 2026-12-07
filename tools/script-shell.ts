@@ -92,13 +92,14 @@ export function createScriptRepair(
 	};
 }
 
-export async function runShellScript(opts: ShellScriptOptions, script: string): Promise<string> {
-	const { text } = await executeShellScript(opts, script);
+export async function runShellScript(opts: ShellScriptOptions, script: string, signal?: AbortSignal): Promise<string> {
+	const { text } = await executeShellScript(opts, script, signal);
 	return text;
 }
 
 /** 工具和审批共用的执行入口，运行前再次扫描脚本，保留状态用于失败诊断。 */
-export async function executeShellScript(opts: ShellScriptOptions, script: string): Promise<ShellScriptResult> {
+export async function executeShellScript(opts: ShellScriptOptions, script: string, signal?: AbortSignal): Promise<ShellScriptResult> {
+	if (signal?.aborted) return { status: "timeout", text: "脚本执行已中止。" };
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
 	const verdict = classifyScript(script, opts);
@@ -115,6 +116,7 @@ export async function executeShellScript(opts: ShellScriptOptions, script: strin
 		const { stdout, stderr } = await execFileP(defaultShell(), [file], { // BRD-013 R1：平台抽象层解析 bash（POSIX /bin/bash 不变；win32 git-bash）
 			cwd: opts.cwd,
 			timeout: timeoutMs,
+			signal,
 			killSignal: "SIGKILL",
 			maxBuffer: 4 * 1024 * 1024,
 			encoding: "buffer",

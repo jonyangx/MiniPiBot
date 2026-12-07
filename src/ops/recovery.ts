@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../config/config.ts";
-import { atomicReplace } from "../infra/platform.ts";
+import { atomicReplace, restrictToOwner } from "../infra/platform.ts";
 import { isPidAlive } from "./service.ts";
 
 /**
@@ -96,17 +97,18 @@ function readRecoveryFile(config: AppConfig): RunStateFile {
 /** tmp + rename 原子写（BRD-013 R4：Windows 占用时有界重试）；环形截断；600 权限（含已存在文件的收紧）。失败仅记 stderr。 */
 function writeRecoveryFile(config: AppConfig, state: RunStateFile): void {
 	const p = recoveryFilePath(config);
-	const tmp = `${p}.tmp`;
+	const tmp = `${p}.${randomUUID()}.tmp`;
 	try {
 		fs.mkdirSync(config.stateDir, { recursive: true });
-		fs.writeFileSync(tmp, JSON.stringify({ runs: state.runs.slice(-MAX_RECOVERY_RECORDS) }, null, "\t"), { mode: 0o600 });
+		fs.writeFileSync(tmp, JSON.stringify({ runs: state.runs.slice(-MAX_RECOVERY_RECORDS) }, null, "\t"), { mode: 0o600, flag: "wx" });
 		atomicReplace(tmp, p);
 		try {
-			fs.chmodSync(p, 0o600);
+			restrictToOwner(p);
 		} catch {
-			/* chmod 失败不致命 */
+			/* 权限收紧失败不致命 */
 		}
 	} catch (err) {
+		try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
 		console.error(`[recovery] run-state.json 写入失败 (non-fatal): ${(err as Error).message}`);
 	}
 }

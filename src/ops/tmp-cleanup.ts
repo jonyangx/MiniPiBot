@@ -31,7 +31,10 @@ async function subtreeBytes(dir: string): Promise<number> {
  * - 老目录：整树删除（树内的年轻文件也一并删除——目录本身已停用）。
  * - 年轻目录：递归清理老孩子；清空后移除该目录（removeEmpty，tmpDir 根除外）。
  */
-async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, removeEmpty: boolean): Promise<void> {
+/** tmp 下的长期结构化容器目录：即使容器自身 mtime 较旧，也只递归清理内部过期子项，绝不整树删除活跃子目录。 */
+const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts"]);
+
+async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, removeEmpty: boolean, preserveSelf = false): Promise<void> {
 	const info = await lstat(target).catch(() => undefined);
 	if (!info) return;
 	const old = info.mtimeMs < cutoff;
@@ -45,7 +48,7 @@ async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, r
 		} catch { /* 单个条目失败不阻断本轮 */ }
 		return;
 	}
-	if (old) {
+	if (old && !preserveSelf) {
 		stats.bytes += await subtreeBytes(target);
 		try {
 			await rm(target, { recursive: true, force: true });
@@ -54,9 +57,9 @@ async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, r
 		return;
 	}
 	for (const child of await readdir(target).catch(() => [])) {
-		await cleanEntry(path.join(target, child), cutoff, stats, true);
+		await cleanEntry(path.join(target, child), cutoff, stats, true, false);
 	}
-	if (!removeEmpty) return;
+	if (!removeEmpty || preserveSelf) return;
 	const remaining = await readdir(target).catch(() => ["keep"]);
 	if (!remaining.length) {
 		try {
@@ -66,11 +69,11 @@ async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, r
 	}
 }
 
-/** 递归清理 tmpDir 下 mtime 早于 cutoff 的条目；tmpDir 根自身永不删除。 */
+/** 递归清理 tmpDir 下 mtime 早于 cutoff 的条目；tmpDir 根及结构化容器自身永不整树删除。 */
 export async function cleanTempDir(tmpDir: string, cutoff: number): Promise<CleanupStats> {
 	const stats: CleanupStats = { removed: 0, bytes: 0 };
 	for (const child of await readdir(tmpDir).catch(() => [])) {
-		await cleanEntry(path.join(tmpDir, child), cutoff, stats, true);
+		await cleanEntry(path.join(tmpDir, child), cutoff, stats, true, STRUCTURAL_ROOTS.has(child));
 	}
 	return stats;
 }

@@ -32,8 +32,8 @@ import {
 import { loadJobs } from "../../ops/scheduler.ts";
 import { containsPath } from "../../infra/workspaces.ts";
 import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../../ops/hooks.ts";
-import { completePairing, pairedAdmins } from "../../config/pairing.ts";
-import { readConfigJson, writeConfigJson } from "../../config/runtime-config.ts";
+import { completePairing, pairedAdmins, removePairedAdmin } from "../../config/pairing.ts";
+import { readConfigJson, validateConfigObject, writeConfigJson } from "../../config/runtime-config.ts";
 import { loadSandboxConfig, sandboxCapabilities, sandboxStatusLine } from "../../../tools/coding-sandbox.ts";
 import { setupProject } from "../../config/setup-project.ts";
 import { gatewaySummary } from "../../gateway/describe.ts";
@@ -260,7 +260,10 @@ export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, limits
 export function parseConfigValue(raw: string): unknown {
 	const text = raw.trim();
 	if (text === "true" || text === "false") return text === "true";
-	if (/^-?\d+$/.test(text)) return Number(text);
+	if (/^-?\d+(?:\.\d+)?$/.test(text)) {
+		const n = Number(text);
+		if (Number.isFinite(n)) return n;
+	}
 	if (text.startsWith("[") || text.startsWith("{")) {
 		try { return JSON.parse(text); } catch { /* 保留原文 */ }
 	}
@@ -276,8 +279,12 @@ export function setConfigKey(config: AppConfig, dotted: string, value: unknown):
 	const current = (doc[section] && typeof doc[section] === "object" && !Array.isArray(doc[section])
 		? { ...(doc[section] as Record<string, unknown>) } : {});
 	current[key] = value;
-	doc[section] = current;
-	writeConfigJson(config.stateDir, doc);
+	const candidate = { ...doc, [section]: current };
+	const errors = validateConfigObject(candidate);
+	if (errors.length) {
+		throw new Error(`配置值校验失败：${errors.join("；")}`);
+	}
+	writeConfigJson(config.stateDir, candidate);
 	return { summary: `已设置 ${dotted} = ${JSON.stringify(value)}（写入 config.json；热键 60s 内生效，其余需重启）。` };
 }
 
@@ -324,7 +331,7 @@ function setupConfig(config: AppConfig, rest: string[]): SetupOutcome {
 	const [mode, key, value] = rest;
 	if (!mode || mode === "--show") return showRuntimeConfig(config);
 	if (mode === "--set") {
-		if (!key) throw new Error("用法: minipibot config set <k> <v>（点路径键如 bash.allowlist）");
+		if (!key || rest.length < 3) throw new Error("用法: minipibot config set <k> <v>（点路径键如 bash.allowlist）");
 		const parsed = parseConfigValue(rest.slice(2).join(" "));
 		return setConfigKey(config, key, parsed);
 	}
@@ -438,20 +445,11 @@ export function adminList(config: AppConfig): Array<{ userid: string; source: st
 	return [...merged.entries()].map(([userid, sources]) => ({ userid, source: [...sources].join(" + ") }));
 }
 
-/** 从 pairings.json 移除已配对管理员（env 配置的不可移除——改 MINIPIBOT_ADMIN_USERIDS）。 */
+/** 从 config.json pairing.admins 移除已配对管理员（env 配置的不可移除——改 MINIPIBOT_ADMIN_USERIDS）。 */
 export function adminRemove(stateDir: string, userid: string): string {
-	const file = path.join(stateDir, "pairings.json");
-	let doc: { admins?: string[]; pending?: unknown };
-	try {
-		doc = JSON.parse(fs.readFileSync(file, "utf8"));
-	} catch {
-		throw new Error(`pairings.json 中没有 ${userid}（env 配置的管理员请改 MINIPIBOT_ADMIN_USERIDS）`);
-	}
-	const admins = Array.isArray(doc.admins) ? doc.admins : [];
-	if (!admins.includes(userid)) throw new Error(`pairings.json 中没有 ${userid}（env 配置的管理员请改 MINIPIBOT_ADMIN_USERIDS）`);
-	doc.admins = admins.filter((a) => a !== userid);
-	fs.writeFileSync(file, `${JSON.stringify(doc, null, "	")}\n`, { mode: 0o600 });
-	return `已从 pairings.json 移除管理员 ${userid}（动态生效，无需重启）。`;
+	const removed = removePairedAdmin(stateDir, userid);
+	if (!removed) throw new Error(`已配对管理员中没有 ${userid}（env 配置的管理员请改 MINIPIBOT_ADMIN_USERIDS）`);
+	return `已移除已配对管理员 ${userid}（动态生效，无需重启）。`;
 }
 
 /* ================= 命令对象 ================= */
@@ -546,7 +544,7 @@ export const commands: CliCommand[] = [
 				return { summary: value === undefined ? `（${key} 未在 config.json 设置——当前为 env/内置默认值）` : `${key} = ${JSON.stringify(value)}` };
 			}
 			if (verb === "set") {
-				if (!key) throw new Error("用法: minipibot config set <k> <v>");
+				if (!key || !valueRest.length) throw new Error("用法: minipibot config set <k> <v>");
 				return setupConfig(config, ["--set", key, ...valueRest]);
 			}
 			if (verb === "unset") {

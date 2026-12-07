@@ -109,21 +109,40 @@ export class ApprovalEnvelopes {
 	allows(chatKey: string, command: string, cwd: string, risk: RiskAssessment): TaskEnvelope | undefined {
 		const envelope = this.envelopes.get(chatKey);
 		if (!envelope || envelope.expires <= this.now()) return undefined;
-		if (risk.category === "delete" || risk.category === "network") return undefined;
+		if (risk.category === "delete" || risk.category === "network" || risk.risk === "high") return undefined;
 		if (path.resolve(cwd) !== path.resolve(envelope.workspaceRoot)) return undefined;
 		const segments = parseCommandSegments(command);
 		if (!segments.length) return undefined;
+		const pathAllowed = (token: string): boolean => {
+			if (!envelope.pathPrefixes.length) return false;
+			if (token === "~" || token.startsWith("~/")) return false;
+			const abs = path.isAbsolute(token) ? token : path.resolve(envelope.workspaceRoot, token);
+			const real = safeReal(abs);
+			return envelope.pathPrefixes.some((prefix) => real === prefix || real.startsWith(`${prefix}${path.sep}`));
+		};
 		for (const seg of segments) {
-			if (!seg.exec) return undefined;
+			if (!seg.exec || seg.hasSubshell) return undefined;
+			if (seg.tokens.length > MAX_PATH_TOKENS) return undefined;
 			const family = [seg.exec, seg.subcommand ?? ""].filter(Boolean).join(" ");
 			if (!envelope.families.includes(family)) return undefined;
-			// 路径约束：位置参数中「路径形态」的 token（含 / 或 \ 或以 ./ ../ 开头）必须落在前缀内
-			for (const token of seg.tokens.slice(0, MAX_PATH_TOKENS)) {
+			// 写重定向目标同样受路径前缀约束（/dev/null 放行）。
+			for (const r of seg.redirects) {
+				if (r.op === "<") continue;
+				if (r.target.toLowerCase() === "/dev/null") continue;
+				if (!pathAllowed(r.target)) return undefined;
+			}
+			// 检查 --flag=path 形式中的路径值。
+			for (const flag of seg.flags) {
+				const eq = flag.indexOf("=");
+				if (eq > 0) {
+					const val = flag.slice(eq + 1);
+					if (isPathLike(val) && !pathAllowed(val)) return undefined;
+				}
+			}
+			// 路径约束：位置参数中「路径形态」的 token（含 / \ .. ~ 等）必须落在前缀内
+			for (const token of seg.tokens) {
 				if (!isPathLike(token)) continue;
-				if (!envelope.pathPrefixes.length) return undefined; // 信封未声明路径 → 路径形态命令不放行
-				const abs = path.isAbsolute(token) ? token : path.resolve(envelope.workspaceRoot, token);
-				const real = safeReal(abs);
-				if (!envelope.pathPrefixes.some((prefix) => real === prefix || real.startsWith(`${prefix}${path.sep}`))) return undefined;
+				if (!pathAllowed(token)) return undefined;
 			}
 		}
 		envelope.hits++;
@@ -159,12 +178,25 @@ export class ApprovalEnvelopes {
 	}
 }
 
-/** 路径形态 token（信封路径约束用）：含 / \ 或以 . 开头且非纯 flag。 */
+/** 路径形态 token（信封路径约束用）：含 / \ 或 .. / ~ 且非纯 flag。 */
 function isPathLike(token: string): boolean {
 	if (!token || token.startsWith("-")) return false;
-	return token.includes("/") || token.includes("\\") || token.startsWith("./") || token.startsWith("../") || /^[a-zA-Z]:\\/.test(token);
+	return token === ".." || token === "~" || token.startsWith("~/") || token.includes("/") || token.includes("\\") || token.startsWith("./") || token.startsWith("../") || /^[a-zA-Z]:\\/.test(token);
 }
 
+/** 向上回溯最近存在祖先的 realpath，防止不存在的新建文件路径经中间 symlink 逃逸。 */
 function safeReal(abs: string): string {
-	try { return fs.realpathSync(abs); } catch { return path.normalize(abs); }
+	try { return fs.realpathSync(abs); } catch { /* 路径尚不存在，解析最近存在祖先 */ }
+	const trailing: string[] = [];
+	let cursor = path.resolve(abs);
+	for (let i = 0; i < 64; i++) {
+		const parent = path.dirname(cursor);
+		if (parent === cursor) break;
+		trailing.unshift(path.basename(cursor));
+		cursor = parent;
+		try {
+			return path.join(fs.realpathSync(cursor), ...trailing);
+		} catch { /* 继续向上 */ }
+	}
+	return path.normalize(abs);
 }

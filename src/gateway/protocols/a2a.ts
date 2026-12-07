@@ -18,6 +18,8 @@ const SKILL_MSG_RE = /^skill\s+([a-z0-9-]+)\s*([\s\S]*)$/;
 const MAX_TASK_HISTORY = 64;
 const TASK_TTL_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 20_000;
+const MAX_INSTRUCTION_CHARS = 16 * 1024;
+const SAFE_HOST_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
 
 export interface A2aAdapterOptions {
 	/** 暴露名单（协议子集；由 gateway 配置解析） */
@@ -146,6 +148,15 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 				`prompt skill「${name}」需要指令：'skill ${name} <指令>'（固定脚本 skill 才可省略指令）`));
 			return;
 		}
+		if (instruction.length > MAX_INSTRUCTION_CHARS) {
+			respondJson(ctx, 200, rpcError(rpcId, -32602,
+				`指令长度超上限（${instruction.length} > ${MAX_INSTRUCTION_CHARS} 字符）`));
+			return;
+		}
+		if (ctx.signal.aborted) {
+			respondJson(ctx, 200, rpcError(rpcId, -32000, "server busy：请求已中止"));
+			return;
+		}
 		// 跨协议共享并发槽：槽满立即拒绝（Pi 低资源保护；另一请求可能是 MCP 打入的）。
 		if (!opts.concurrency.tryAcquire()) {
 			respondJson(ctx, 200, rpcError(rpcId, -32000, "server busy：另一 Gateway 任务正在执行（跨协议共享并发槽），请稍后重试"));
@@ -154,22 +165,23 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 		const taskId = randomUUID();
 		const contextId = randomUUID();
 		ctx.capability = `message/send:${name}`;
+		// abort 信号透传至底层执行；并发槽仅在底层执行真正 settle 后释放（防断连提前释槽引发僵尸并发）。
+		const execPromise = catalog.execute(name, resolution, instruction, ctx.signal);
+		void execPromise.then(() => {}, () => {}).finally(() => { opts.concurrency.release(); });
 		try {
-			// 单请求超时/客户端断连（宿主 abort 透传）：执行中断即失败结算，槽随 finally 释放。
 			const abortWait = new Promise<never>((_, reject) => {
+				if (ctx.signal.aborted) { reject(new Error("aborted")); return; }
 				ctx.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
 			});
-			const reply = await Promise.race([catalog.execute(name, resolution, instruction), abortWait]);
+			const reply = await Promise.race([execPromise, abortWait]);
 			respondJson(ctx, 200, JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: saveTask(taskId, contextId, "completed", reply) }));
 		} catch (error) {
 			if (ctx.signal.aborted) {
 				respondJson(ctx, 200, rpcError(rpcId, -32000, "server busy：请求超时或连接中断，执行未完成"));
 				return;
 			}
-			const message = (error as Error).message ?? String(error);
+			const message = String((error as { message?: unknown })?.message ?? error);
 			respondJson(ctx, 200, JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: saveTask(taskId, contextId, "failed", `skill 执行失败：${message.slice(0, 500)}`) }));
-		} finally {
-			opts.concurrency.release();
 		}
 	};
 
@@ -181,7 +193,9 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 			const url = ctx.pathname;
 			// agent card：两个 well-known 路径同卡（0.3 agent-card.json / 0.2 agent.json——客户端探测两路径）。
 			if (ctx.req.method === "GET" && (url === "/.well-known/agent-card.json" || url === "/.well-known/agent.json")) {
-				const endpoint = `http://${ctx.req.headers.host ?? `${opts.bind}:${opts.port}`}`;
+				const rawHost = ctx.req.headers.host?.trim();
+				const safeHost = rawHost && SAFE_HOST_RE.test(rawHost) ? rawHost : `${opts.bind}:${opts.port}`;
+				const endpoint = `http://${safeHost}`;
 				respondJson(ctx, 200, JSON.stringify(agentCard(endpoint)));
 				return;
 			}
@@ -206,7 +220,8 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 			} else if (method === "tasks/get") {
 				const id = typeof params.id === "string" ? params.id : "";
 				const rec = tasks.get(id);
-				if (!rec) {
+				if (!rec || rec.expiresAt <= Date.now()) {
+					if (rec) tasks.delete(id);
 					respondJson(ctx, 200, rpcError(rpcId, -32602, `未知任务 id（仅保留最近 ${MAX_TASK_HISTORY} 个、1 小时内）`));
 				} else {
 					respondJson(ctx, 200, JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: rec.task }));

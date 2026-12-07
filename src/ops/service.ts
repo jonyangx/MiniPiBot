@@ -123,6 +123,7 @@ export function systemctlCapture(args: string[], platform: string = platformId()
 }
 
 const daemonEntry = (): string => fileURLToPath(new URL("../index.ts", import.meta.url));
+const cliEntry = (): string => fileURLToPath(new URL("../cli/index.ts", import.meta.url));
 
 /** 后台启动主进程（detached + pid 文件）；1.2s 内即退视为失败并提示看日志。 */
 export async function daemonStart(config: AppConfig): Promise<number> {
@@ -265,7 +266,7 @@ function spawnBootGuardIfNeeded(config: AppConfig): void {
 export function spawnRestart(config: AppConfig): boolean {
 	try {
 		const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
-		const args = executable ? ["restart", "--detached"] : ["--experimental-strip-types", daemonEntry(), "restart", "--detached"];
+		const args = executable ? ["restart", "--detached"] : ["--experimental-strip-types", cliEntry(), "restart", "--detached"];
 		fs.mkdirSync(path.join(config.stateDir, "logs"), { recursive: true });
 		const out = fs.openSync(path.join(config.stateDir, "logs", "restart.log"), "a");
 		const child = spawn(executable ?? process.execPath, args, {

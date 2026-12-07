@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readRuntimeSection } from "../src/config/runtime-config.ts";
+import { writeJsonAtomic } from "../src/config/config-files.ts";
 import { readModelsJson } from "../src/config/setup.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { guardDelivery, settleDelivery } from "../src/ops/delivery-receipt.ts";
+import { validateUrlTarget } from "./fetch-url.ts";
 import { createMinimaxImageProvider } from "./media-minimax.ts";
 
 /**
@@ -108,7 +110,7 @@ export function incrementDailyUsage(stateDir: string, dateKey: string): void {
 	const dir = path.join(stateDir, "media");
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const current = readDailyUsage(stateDir, dateKey);
-	fs.writeFileSync(path.join(dir, `usage-${dateKey}.json`), JSON.stringify({ count: current + 1, date: dateKey }), { mode: 0o600 });
+	writeJsonAtomic(path.join(dir, `usage-${dateKey}.json`), { count: current + 1, date: dateKey });
 }
 
 /** fake provider（测试装配注册面——真实云 provider 按接口逐家签收待环境）。 */
@@ -154,6 +156,138 @@ export function mediaTypeFromMime(mime: string): "file" | "image" | "voice" | "v
 	return "file";
 }
 
+/** 产物路径收口（模型传入 deliver 的 artifactPath 必须落在 <stateDir>/tmp/media 内且无符号链接）。 */
+export function confineMediaArtifact(stateDir: string, artifactPath: string): { ok: true; realPath: string } | { ok: false; reason: string } {
+	if (!artifactPath || !artifactPath.trim()) return { ok: false, reason: "产物路径为空" };
+	const root = path.resolve(stateDir, "tmp", "media");
+	let realRoot: string;
+	try {
+		realRoot = fs.realpathSync(root);
+	} catch {
+		return { ok: false, reason: "媒体产物目录不存在（仅允许投递 <stateDir>/tmp/media 内已生成产物）" };
+	}
+	const resolved = path.resolve(artifactPath);
+	const relFromRoot = path.relative(root, resolved);
+	const relFromReal = path.relative(realRoot, resolved);
+	const insideRoot = Boolean(relFromRoot && !relFromRoot.startsWith("..") && !path.isAbsolute(relFromRoot));
+	const insideReal = Boolean(relFromReal && !relFromReal.startsWith("..") && !path.isAbsolute(relFromReal));
+	const rel = insideReal ? relFromReal : insideRoot ? relFromRoot : "";
+	if (!rel) {
+		return { ok: false, reason: "产物路径超出媒体产物目录（仅允许投递 <stateDir>/tmp/media 内产物）" };
+	}
+	// 逐段 lstat 拒绝符号链接（防目录/叶子 symlink 逃逸）。
+	let cursor = realRoot;
+	for (const part of rel.split(path.sep)) {
+		cursor = path.join(cursor, part);
+		let st: fs.Stats;
+		try {
+			st = fs.lstatSync(cursor);
+		} catch {
+			return { ok: false, reason: `产物文件不存在：${path.basename(artifactPath)}` };
+		}
+		if (st.isSymbolicLink()) return { ok: false, reason: "拒绝投递符号链接路径" };
+	}
+	try {
+		const realFile = fs.realpathSync(cursor);
+		const realRel = path.relative(realRoot, realFile);
+		if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+			return { ok: false, reason: "产物真实路径超出媒体产物目录" };
+		}
+		const st = fs.lstatSync(realFile);
+		if (!st.isFile()) return { ok: false, reason: "产物路径不是常规文件" };
+		return { ok: true, realPath: realFile };
+	} catch {
+		return { ok: false, reason: `产物文件不可读：${path.basename(artifactPath)}` };
+	}
+}
+
+/** 扩展名 → MIME 映射（覆盖 png/jpg/jpeg/webp/gif/mp4/mp3/wav/ogg/amr）。 */
+export function mimeFromArtifactPath(filePath: string): string {
+	const ext = path.extname(filePath).toLowerCase();
+	switch (ext) {
+		case ".png": return "image/png";
+		case ".jpg":
+		case ".jpeg": return "image/jpeg";
+		case ".webp": return "image/webp";
+		case ".gif": return "image/gif";
+		case ".mp4": return "video/mp4";
+		case ".mp3": return "audio/mpeg";
+		case ".wav": return "audio/wav";
+		case ".ogg":
+		case ".amr": return "audio/ogg";
+		default: return "application/octet-stream";
+	}
+}
+
+/** 受限媒体 URL 流式下载：默认 fetch 强制 HTTPS + 逐跳 SSRF 校验；全程流式计字节超限即中止（防 OOM）。 */
+export async function downloadBoundedMedia(opts: {
+	url: string;
+	maxBytes: number;
+	signal: AbortSignal;
+	fetchFn: typeof fetch;
+	validatePublic: boolean;
+}): Promise<{ ok: true; buffer: Buffer } | { ok: false; error: string }> {
+	let currentUrl = opts.url;
+	let response: Response | undefined;
+	for (let hop = 0; hop <= 5; hop++) {
+		let parsed: URL;
+		try { parsed = new URL(currentUrl); } catch { return { ok: false, error: "图片 URL 非法" }; }
+		if (parsed.protocol !== "https:" && (opts.validatePublic || parsed.protocol !== "http:")) {
+			return { ok: false, error: `拒绝非 HTTPS 图片下载协议：${parsed.protocol}` };
+		}
+		if (opts.validatePublic) {
+			try { await validateUrlTarget(parsed.href); } catch (err) {
+				return { ok: false, error: `图片下载目标被安全策略拒绝：${(err as Error).message}` };
+			}
+		}
+		response = await opts.fetchFn(parsed.href, {
+			signal: opts.signal,
+			redirect: opts.validatePublic ? "manual" : "follow",
+		});
+		if (opts.validatePublic && response.status >= 300 && response.status < 400) {
+			const loc = response.headers.get("location");
+			if (!loc) return { ok: false, error: `图片下载重定向缺少 location（HTTP ${response.status}）` };
+			currentUrl = new URL(loc, parsed).href;
+			if (hop === 5) return { ok: false, error: "图片下载重定向超过 5 次上限" };
+			continue;
+		}
+		break;
+	}
+	if (!response || !response.ok) {
+		return { ok: false, error: `图片下载失败（HTTP ${response?.status ?? 0}）。` };
+	}
+	const contentLen = Number(response.headers.get("content-length"));
+	if (Number.isFinite(contentLen) && contentLen > opts.maxBytes) {
+		return { ok: false, error: `图片 ${contentLen}B 超过下载上限 ${opts.maxBytes}B。` };
+	}
+	const reader = response.body?.getReader();
+	if (!reader) {
+		const buffer = Buffer.from(await response.arrayBuffer());
+		if (buffer.byteLength > opts.maxBytes) {
+			return { ok: false, error: `图片 ${buffer.byteLength}B 超过下载上限 ${opts.maxBytes}B。` };
+		}
+		return { ok: true, buffer };
+	}
+	const chunks: Buffer[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > opts.maxBytes) {
+				await reader.cancel().catch(() => {});
+				return { ok: false, error: `图片 ${total}B 超过下载上限 ${opts.maxBytes}B。` };
+			}
+			chunks.push(Buffer.from(value));
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return { ok: true, buffer: Buffer.concat(chunks, total) };
+}
+
 /** 投递执行（uploadMedia + sendMediaMessage——guardDelivery 撤权前置 + DeliveryReceipt 回执）。
  * uploadMedia 回调收到 filename（产物 basename）——企微 SDK upload_media_init 必需字段，
  * 缺失会被服务端以 errcode=40058 拒绝（2026-12 生图投递实测）。 */
@@ -170,7 +304,7 @@ export async function deliverMedia(opts: {
 	const oversize = validateUploadSize(opts.artifactPath, opts.maxUploadBytes);
 	if (oversize) return { ok: false, text: `REJECTED: ${oversize}` };
 	const buffer = fs.readFileSync(opts.artifactPath);
-	const mime = opts.artifactPath.endsWith(".png") ? "image/png" : opts.artifactPath.endsWith(".mp4") ? "video/mp4" : opts.artifactPath.endsWith(".mp3") ? "audio/mpeg" : "application/octet-stream";
+	const mime = mimeFromArtifactPath(opts.artifactPath);
 	const mediaType = mediaTypeFromMime(mime);
 	const { allowed, sendKey } = guardDelivery(opts.stateDir, "media/deliveries.json", {
 		kind: "media_deliver",
@@ -245,7 +379,14 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 	const timeoutMs = opts.timeoutMs ?? 600_000;
 	const save = (data: Buffer): string => {
 		fs.mkdirSync(opts.tmpDir, { recursive: true, mode: 0o700 });
-		const file = path.join(opts.tmpDir, `${randomUUID()}.png`);
+		const ext = data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff
+			? ".jpg"
+			: data.length >= 12 && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP"
+				? ".webp"
+				: data.length >= 4 && data.subarray(0, 4).toString("ascii") === "GIF8"
+					? ".gif"
+					: ".png";
+		const file = path.join(opts.tmpDir, `${randomUUID()}${ext}`);
 		fs.writeFileSync(file, data, { mode: 0o600 });
 		return file;
 	};
@@ -279,17 +420,27 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 			const item = payload.data?.[0];
 			try {
 				if (item?.b64_json) {
-					const file = save(Buffer.from(item.b64_json, "base64"));
-					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
-				}
-				if (item?.url) {
-					const downloaded = await doFetch(item.url, { signal });
-					if (!downloaded.ok) return { ok: false, text: `图片下载失败（HTTP ${downloaded.status}）。`, costUsd: 0 };
-					const buffer = Buffer.from(await downloaded.arrayBuffer());
+					const maxB64 = Math.ceil((maxDownload * 4) / 3) + 64;
+					if (item.b64_json.length > maxB64) {
+						return { ok: false, text: `图片 b64 数据超过下载上限 ${maxDownload}B。`, costUsd: 0 };
+					}
+					const buffer = Buffer.from(item.b64_json, "base64");
 					if (buffer.byteLength > maxDownload) {
 						return { ok: false, text: `图片 ${buffer.byteLength}B 超过下载上限 ${maxDownload}B。`, costUsd: 0 };
 					}
 					const file = save(buffer);
+					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
+				}
+				if (item?.url) {
+					const dl = await downloadBoundedMedia({
+						url: item.url,
+						maxBytes: maxDownload,
+						signal,
+						fetchFn: doFetch,
+						validatePublic: !opts.fetchImpl,
+					});
+					if (!dl.ok) return { ok: false, text: dl.error, costUsd: 0 };
+					const file = save(dl.buffer);
 					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
 				}
 				return { ok: false, text: "图片生成响应不含可用数据（b64_json/url 均缺失）。", costUsd: 0 };

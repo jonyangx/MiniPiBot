@@ -65,7 +65,7 @@ export const COMMANDS: CliCommand[] = [
 	lazy("chat", { name: "chat", heavy: true, summary: "本机终端与 bot 对话（持久会话、流式输出、/exit 退出）", usage: "[--fresh] [--model <provider/id>] [--thinking <档位>]" }),
 	lazy("chat", { name: "ask", aliases: [], heavy: true, summary: "非交互单轮问答（默认无工具纯问答；管道友好，退出码 0/1）", usage: "[提问] [--tools|--no-tools] [--session <名称>] [--timeout <秒>] [--json]" }),
 	// config / setup 域
-	lazy("config", { name: "model", summary: "模型目录管理（models.json + 生效列表）", usage: "[list | set <p> <m> | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]" }),
+	lazy("config", { name: "model", summary: "模型目录管理（models.json + 生效列表 + 角色键）", usage: "[list | set <p> <m> | set-vision <p>/<m> | set-image <p>/<m> | clear-vision | clear-image | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]" }),
 	lazy("config", { name: "channel", summary: "通道配置（企微智能机器人凭据/开关/配对）", usage: "<wecom> [pair <配对码> | --bot-id ID | --secret SECRET | --notify-chatid ID | --enable | --disable]" }),
 	lazy("config", { name: "job", summary: "定时任务管理（run 手动试跑会加载模型运行时）", usage: "[list | add <name> --every <间隔> --prompt <文本> | remove <name> | run <name> [--notify]]" }),
 	lazy("config", { name: "hook", summary: "钩子管理（hooks.json；改完即生效）", usage: "[list | add <id> --event <事件> (--cmd <程序> | --url <https://…>) | remove <id>]" }),
@@ -123,9 +123,11 @@ export async function main(argv: string[], io: CliIo = defaultIo()): Promise<num
 		io.stdout.write(`${renderVersion()}\n`);
 		return EXIT.ok;
 	}
+	// --state-dir 临时覆写（在 self-repair 拦截前生效，确保 self-repair 也遵守 --state-dir）。
+	if (flags.stateDir) process.env.MINIPIBOT_STATE_DIR = flags.stateDir;
 	// BRD-012：self-repair 在配置加载前拦截（坏配置不堵死回滚通道；零 SDK 依赖）。
 	if ((rest[0] ?? "").trim().toLowerCase() === "self-repair") {
-		return runSelfRepairCli(rest.slice(1), io);
+		return await runSelfRepairCli(rest.slice(1), io);
 	}
 	// help（顶层或任何 --help 无命令时）。
 	if (!rest.length || (rest[0] === "help" && rest.length === 1)) {
@@ -140,13 +142,24 @@ export async function main(argv: string[], io: CliIo = defaultIo()): Promise<num
 		if (flags.json) io.stdout.write(`${JSON.stringify({ ok: false, error: hint }, null, 2)}\n`);
 		return EXIT.usage;
 	}
+	// 提取命令动词之后的已知全局 flag（如 `minipibot status --json`、`minipibot admin remove u1 --yes`）。
+	const commandArgs: string[] = [];
+	for (let i = 0; i < matched.rest.length; i++) {
+		const a = matched.rest[i]!;
+		if (a === "--") { commandArgs.push(...matched.rest.slice(i + 1)); break; }
+		if (a === "--json") { flags.json = true; continue; }
+		if (a === "-q" || a === "--quiet") { flags.quiet = true; continue; }
+		if (a === "--yes" || a === "-y") { flags.yes = true; continue; }
+		if (a === "--state-dir") { flags.stateDir = matched.rest[++i] ?? ""; continue; }
+		if (a.startsWith("--state-dir=")) { flags.stateDir = a.slice("--state-dir=".length); continue; }
+		commandArgs.push(a);
+	}
+	if (flags.stateDir) process.env.MINIPIBOT_STATE_DIR = flags.stateDir;
 	// 子命令级 --help：渲染该命令用法，退出码 0（R1.3）。
-	if (flags.help || matched.rest.some((a) => a === "--help" || a === "-h")) {
+	if (flags.help || commandArgs.some((a) => a === "--help" || a === "-h")) {
 		io.stdout.write(`${renderHelp(matched.command, matched.trail.slice(0, -1))}\n`);
 		return EXIT.ok;
 	}
-	// --state-dir 临时覆写（优先级高于环境变量，R1.3）。
-	if (flags.stateDir) process.env.MINIPIBOT_STATE_DIR = flags.stateDir;
 	let config;
 	try {
 		config = loadConfig();
@@ -158,7 +171,7 @@ export async function main(argv: string[], io: CliIo = defaultIo()): Promise<num
 	try {
 		return await matched.command.run({
 			io,
-			args: matched.rest,
+			args: commandArgs,
 			flags,
 			config,
 			path: matched.trail,
@@ -185,27 +198,28 @@ function readPkgVersion(): string {
 }
 
 /** BRD-012：self-repair 子命令（boot-rollback 零 SDK 负载 / status）。自 cli.ts 原样迁入。 */
-function runSelfRepairCli(argv: string[], io: CliIo): number {
+async function runSelfRepairCli(argv: string[], io: CliIo): Promise<number> {
 	const verb = (argv[0] ?? "").trim().toLowerCase();
 	const stateDir = process.env.MINIPIBOT_STATE_DIR || path.join(os.homedir(), ".minipibot");
 	const repoDir = process.env.MINIPIBOT_REPO_DIR || process.cwd();
 	if (verb === "boot-rollback") {
-		const reason = argv.slice(1).filter((a) => !a.startsWith("--")).join(" ") || "boot watchdog rollback";
-		const repairId = /--repair-id[= ](\S+)/.exec(argv.join(" "))?.[1];
-		void import("../ops/self-repair-install.ts").then(({ runBootRollbackCli }) =>
-			runBootRollbackCli(stateDir, repoDir, repairId ? `${reason}（${repairId}）` : reason)
-				.then((code) => process.exit(code))
-				.catch((err) => {
-					io.stderr.write(`[self-repair] ${err}\n`);
-					process.exit(1);
-				}));
-		return 0; // 实际退出码由 process.exit 决定
+		const posArgs = argv.slice(1).filter((a) => !a.startsWith("--"));
+		const flagRepairId = /--repair-id[= ](\S+)/.exec(argv.join(" "))?.[1];
+		const repairId = flagRepairId ?? (posArgs[0]?.startsWith("rep-") ? posArgs[0] : undefined);
+		const reasonArgs = flagRepairId ? posArgs : (repairId ? posArgs.slice(1) : posArgs);
+		const reason = reasonArgs.join(" ") || "boot watchdog rollback";
+		try {
+			const { runBootRollbackCli } = await import("../ops/self-repair-install.ts");
+			return await runBootRollbackCli(stateDir, repoDir, reason, repairId);
+		} catch (err) {
+			io.stderr.write(`[self-repair] ${err}\n`);
+			return 1;
+		}
 	}
 	if (verb === "status") {
-		void import("../ops/self-repair-store.ts").then(({ readTransaction }) => {
-			const tx = readTransaction(stateDir);
-			io.stdout.write(tx ? `${JSON.stringify(tx, null, 2)}\n` : "无活动自修事务。\n");
-		});
+		const { readTransaction } = await import("../ops/self-repair-store.ts");
+		const tx = readTransaction(stateDir);
+		io.stdout.write(tx ? `${JSON.stringify(tx, null, 2)}\n` : "无活动自修事务。\n");
 		return 0;
 	}
 	io.stderr.write("用法：minipibot self-repair boot-rollback [repairId] | status\n");

@@ -5,7 +5,7 @@ import { log } from "../infra/logger.ts";
 import { scopeRefOf } from "../infra/redact.ts";
 import { ToolResultStore } from "../infra/tool-results.ts";
 import { ToolAuditStore } from "../infra/tool-audit.ts";
-import { ManagedInvocation } from "../agent/tool-invocation.ts";
+import { ManagedInvocation, type InvocationScope } from "../agent/tool-invocation.ts";
 import { wrapWithExecutionGuard, type DiscoveryHostOptions } from "../agent/tool-discovery.ts";
 import { sharedToolCatalog, type ToolCatalog, type ToolScope } from "../agent/tool-catalog.ts";
 import { TaskInteractionStore } from "./task-interaction.ts";
@@ -148,21 +148,23 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 	});
 	const direct: ToolDefinition[] = [];
 	const deferred: ToolDefinition[] = [];
+	const invocationScope: InvocationScope = {
+		botId: options.scope.botId,
+		subject: options.scope.subject,
+		entry: options.scope.entry,
+		chatKey: options.chatKey,
+	};
+	const scopeRef = managedScopeRef(scopeRefBase, invocationScope);
 	try {
-		direct.push(createToolResultReadTool({ results: assembled.results, scopeRef: managedScopeRef(scopeRefBase, options.chatKey) }));
+		direct.push(createToolResultReadTool({ results: assembled.results, scopeRef }));
 		deferred.push(createSessionSearchTool({ stateDir: options.config.stateDir, chatKey: options.chatKey }));
 		const [skillsList, skillView] = createSkillViewTools({ catalog: assembled.skillCatalog, scope: skillScope });
 		direct.push(skillsList);
 		deferred.push(skillView);
 		direct.push(createSkillManageTool({
 			invocation,
-			scope: {
-				botId: options.scope.botId,
-				subject: options.scope.subject,
-				entry: options.scope.entry,
-				chatKey: options.chatKey,
-			},
-			scopeRef: managedScopeRef(options.config.stateDir, options.chatKey),
+			scope: invocationScope,
+			scopeRef,
 			catalog: assembled.skillCatalog,
 			skillScope,
 			hasApprovalChannel: options.hasApprovalChannel,
@@ -203,9 +205,10 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 	return { direct: guardedDirect, deferred: guardedDeferred, discovery };
 }
 
-/** 受管作用域摘要（产物授权比对；同 stateDir 稳定）。 */
-export function managedScopeRef(stateDir: string, chatKey: string): string {
-	return scopeRefOf(stateDir, [chatKey]);
+/** 受管作用域摘要（与 ManagedInvocation.scopeRef 完全一致，产物授权比对同 stateDir 稳定）。 */
+export function managedScopeRef(stateDir: string, scope: string | InvocationScope): string {
+	if (typeof scope === "string") return scopeRefOf(stateDir, [scope]);
+	return scopeRefOf(stateDir, [scope.botId, scope.subject, scope.entry, scope.chatKey, scope.taskId]);
 }
 
 /** 结果产物目录纳入既有 tmp 清理范围（3 天过期由 ToolResultStore TTL 与 tmp-cleanup 双保险）。 */

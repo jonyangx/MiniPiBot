@@ -255,7 +255,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 		let recovery = "";
 		try {
 			if (binaryActivated && binaryBackup && deps.compiledExecutable) atomicReplace(binaryBackup, deps.compiledExecutable); // BRD-013 R4
-			if (deps.stateDir && restoreHead) await git(["reset", "--hard", restoreHead]);
+			if (restoreHead) await git(["reset", "--hard", restoreHead]);
 			if (appModulesMoved && backup) {
 				fs.rmSync(modules, { recursive: true, force: true });
 				const previousModules = path.join(backup, "node_modules");

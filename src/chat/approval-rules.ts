@@ -1,6 +1,6 @@
 import path from "node:path";
 import { canonicalCommandParts } from "../../tools/bash.ts";
-import { parseCommandSegments } from "../../tools/risk.ts";
+import { parseCommandSegments, assessRisk, isDeletionClass, isNetworkExfilClass } from "../../tools/risk.ts";
 import { readConfigObjectSafe } from "../config/config-files.ts";
 import { updateRuntimeSection } from "../config/runtime-config.ts";
 import { log } from "../infra/logger.ts";
@@ -119,8 +119,13 @@ export class ApprovalRules {
 		const rules = this.load();
 		const segments = parseCommandSegments(command).filter((seg) => seg.exec);
 		if (!rules.length || !segments.length) return undefined;
+		// 安全不变量：含子 shell、命令替换或非 /dev/null 写重定向的命令一律不命中自动放行规则。
+		const risk = assessRisk(segments);
+		if (isDeletionClass(risk) || isNetworkExfilClass(risk) || risk.risk === "high") return undefined;
 		const matched = new Set<ApprovalRule>();
 		for (const seg of segments) {
+			if (seg.hasSubshell) return undefined;
+			if (seg.redirects.some((r) => r.op !== "<" && r.target.toLowerCase() !== "/dev/null")) return undefined;
 			const candidate = canonicalCommandParts(seg.raw);
 			const hit = rules.find((rule) => {
 				if (rule.workspaceRoot !== cwd) return false;
@@ -147,6 +152,11 @@ export class ApprovalRules {
 	/** 建议阈值检查（决策记录后调用）：达标且无既有规则/冷却 → 返回建议（gate 推卡）。 */
 	maybeSuggest(chatKey: string, family: string, workspaceRoot: string, approvalsInWindow: number, deniesInWindow: number): RuleSuggestion | undefined {
 		if (deniesInWindow > 0 || approvalsInWindow < this.suggestMin) return undefined;
+		// 删除类、网络外发类、高风险、多段或含子 shell 的族绝不产生规则建议。
+		const segs = parseCommandSegments(family);
+		if (segs.length !== 1 || segs[0]!.hasSubshell) return undefined;
+		const risk = assessRisk(segs);
+		if (isDeletionClass(risk) || isNetworkExfilClass(risk) || risk.risk === "high") return undefined;
 		// 已有同族规则不再建议
 		const rules = this.load();
 		if (rules.some((r) => r.pattern === family && r.workspaceRoot === workspaceRoot)) return undefined;

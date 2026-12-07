@@ -113,28 +113,41 @@ export class ApprovalUndoStore {
 			log.warn("[approval-undo] mkdir failed:", (err as Error).message);
 			return undefined;
 		}
+		// 展开目录目标为工作区内常规文件清单（rm -rf subdir 可恢复子文件）。
+		const expanded: string[] = [];
+		const seen = new Set<string>();
+		const pushRel = (r: string): void => { if (!seen.has(r)) { seen.add(r); expanded.push(r); } };
+		for (const rel of affectedRelPaths) {
+			const safe = resolveSafeWorkspacePath(workspaceRoot, rel);
+			if (!safe) continue;
+			let st: fs.Stats | undefined;
+			try { st = fs.lstatSync(safe.abs); } catch { /* 不存在 */ }
+			if (st?.isDirectory()) {
+				for (const child of listWorkspaceFilesUnder(workspaceRoot, safe.relInside, this.maxFilesPerEntry)) pushRel(child);
+			} else {
+				pushRel(safe.relInside);
+			}
+		}
 		const files: UndoFileRecord[] = [];
 		let bytes = 0;
-		for (const rel of affectedRelPaths) {
+		for (const rel of expanded) {
 			if (files.length >= this.maxFilesPerEntry || bytes >= this.maxBytesPerEntry) break;
-			const abs = path.resolve(workspaceRoot, rel);
-			// 只快照工作区内的常规文件（目录本身不复制——撤销时只处理文件）
+			const safe = resolveSafeWorkspacePath(workspaceRoot, rel);
+			if (!safe) continue;
 			let st: fs.Stats | undefined;
-			try { st = fs.lstatSync(abs); } catch { /* 不存在 = 本次新建：记录 created，撤销时删除 */ }
+			try { st = fs.lstatSync(safe.abs); } catch { /* 不存在 = 本次新建：记录 created，撤销时删除 */ }
 			if (st && !st.isFile()) continue;
-			const relInside = path.relative(workspaceRoot, abs);
-			if (relInside.startsWith("..") || path.isAbsolute(relInside)) continue; // 越出工作区不快照
 			if (!st) {
-				files.push({ rel: relInside, backup: "", existed: false });
+				files.push({ rel: safe.relInside, backup: "", existed: false });
 				continue;
 			}
 			const backup = `${files.filter((f) => f.existed).length}.bin`;
 			try {
-				fs.copyFileSync(abs, path.join(dir, backup));
-				files.push({ rel: relInside, backup, existed: true });
+				fs.copyFileSync(safe.abs, path.join(dir, backup));
+				files.push({ rel: safe.relInside, backup, existed: true });
 				bytes += st.size;
 			} catch (err) {
-				log.warn("[approval-undo] copy failed:", relInside, (err as Error).message);
+				log.warn("[approval-undo] copy failed:", safe.relInside, (err as Error).message);
 			}
 		}
 		if (!files.length) {
@@ -165,12 +178,12 @@ export class ApprovalUndoStore {
 		try {
 			for (const file of entry.files) {
 				if (!file.existed) continue; // 本次新建：deleteCreated 处理，无备份可回写
-				const abs = path.resolve(entry.workspaceRoot, file.rel);
-				fs.copyFileSync(path.join(dir, file.backup), abs);
+				const safe = resolveSafeWorkspacePath(entry.workspaceRoot, file.rel);
+				if (!safe) throw new Error(`拒绝恢复越界或符号链接路径：${file.rel}`);
+				if (!ensureSafeParentDir(entry.workspaceRoot, safe.abs)) throw new Error(`拒绝创建不安全父目录：${file.rel}`);
+				fs.copyFileSync(path.join(dir, file.backup), safe.abs);
 				restored++;
 			}
-			// 本次新建文件：无备份记录即删除——用执行命令的受影响清单减去已恢复清单不可靠，
-			// 改为快照时记录的 created 清单（existed=false 由调用方在执行后补记）。
 			deleted = this.deleteCreated(entry);
 			fs.rmSync(dir, { recursive: true, force: true });
 		} catch (err) {
@@ -219,10 +232,14 @@ export class ApprovalUndoStore {
 		let deleted = 0;
 		for (const file of entry.files) {
 			if (file.existed || !file.rel) continue;
+			const safe = resolveSafeWorkspacePath(entry.workspaceRoot, file.rel);
+			if (!safe) continue;
 			try {
-				fs.rmSync(path.resolve(entry.workspaceRoot, file.rel), { force: true });
+				const st = fs.lstatSync(safe.abs);
+				if (st.isSymbolicLink() || !st.isFile()) continue;
+				fs.rmSync(safe.abs, { force: true });
 				deleted++;
-			} catch { /* 忽略单个失败 */ }
+			} catch { /* 文件不存在或删除失败忽略 */ }
 		}
 		return deleted;
 	}
@@ -244,4 +261,44 @@ export class ApprovalUndoStore {
 			this.discard(oldest.id);
 		}
 	}
+}
+
+/** 校验路径严格位于 workspaceRoot 内且沿途无任何符号链接（防 symlink 覆盖/删除工作区外文件）。 */
+function resolveSafeWorkspacePath(workspaceRoot: string, rel: string): { abs: string; relInside: string } | undefined {
+	let realRoot: string;
+	try { realRoot = fs.realpathSync(workspaceRoot); } catch { return undefined; }
+	const abs = path.resolve(realRoot, rel);
+	const relInside = path.relative(realRoot, abs);
+	if (!relInside || relInside.startsWith("..") || path.isAbsolute(relInside)) return undefined;
+	let cursor = realRoot;
+	for (const part of relInside.split(path.sep)) {
+		cursor = path.join(cursor, part);
+		try {
+			if (fs.lstatSync(cursor).isSymbolicLink()) return undefined;
+		} catch {
+			// 尚不存在的后缀路径允许（待创建/待恢复），已验证存在的祖先均非 symlink。
+			break;
+		}
+	}
+	return { abs, relInside };
+}
+
+/** 逐层安全创建父目录（不跟随任何 symlink）。 */
+function ensureSafeParentDir(workspaceRoot: string, absFile: string): boolean {
+	let realRoot: string;
+	try { realRoot = fs.realpathSync(workspaceRoot); } catch { return false; }
+	const relParent = path.relative(realRoot, path.dirname(absFile));
+	if (relParent.startsWith("..") || path.isAbsolute(relParent)) return false;
+	if (!relParent) return true;
+	let cursor = realRoot;
+	for (const part of relParent.split(path.sep)) {
+		cursor = path.join(cursor, part);
+		try {
+			const st = fs.lstatSync(cursor);
+			if (st.isSymbolicLink() || !st.isDirectory()) return false;
+		} catch {
+			fs.mkdirSync(cursor);
+		}
+	}
+	return true;
 }

@@ -3,9 +3,8 @@ import type { BotCommand, CommandContext } from "./commands.ts";
 import { MemoryAdmin } from "./memory-admin.ts";
 import { ICON } from "./ui.ts";
 
-// 显式记忆指令：消息开头或常见引导语后的「记住/更正/忘掉」（R3：宿主独占写路径，
-// 模型侧无写工具——中段显式请求如「帮我记住这个」也必须命中，否则用户以为存了实际没存）。
-const DIRECT = /(?:^|(?:请|帮我?|麻烦|记得|先)\s*)(记住|更正|忘掉)(?:\s+|[：:]\s*|(?=[\p{Script=Han}]))([^\r\n]+)$/u;
+// 显式记忆指令：消息开头（允许常见礼貌前缀）的「记住/更正/忘掉」（锚定行首，避免误劫持普通句子中出现的“帮我记住状态/请忘掉那个方向”）。
+const DIRECT = /^(?:(?:请|帮我?|麻烦|记得|先)\s*)?(记住|更正|忘掉)(?:\s+|[：:]\s*|(?=[\p{Script=Han}]))([^\r\n]+)$/u;
 const SEARCH = /^(?:search|查历史)(?:\s+|[：:]\s*|$)/iu;
 const HELP = "/memory status · list · search <关键词> · candidates · accept <编号> [修改内容] · reject <编号> · clear <entries|history|all>。\n直接说「记住 回答先给结论」「更正 先给结论 为 先列步骤」「忘掉 先列步骤」。可在内容前加「画像：」或「记忆：」。";
 const UNAVAILABLE = `${ICON.warn} 长期记忆暂不可用，你仍可继续对话。`;

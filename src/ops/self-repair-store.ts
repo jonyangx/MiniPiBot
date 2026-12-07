@@ -203,8 +203,10 @@ export const PROJECT_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
 /** BRD R3.3：self 默认受保护路径（红线扫描基线）。 */
 export const SELF_PROTECTED_DEFAULTS: readonly string[] = [
-	"src/chat/approval.ts", "src/chat/assembly.ts", "src/config/pairing.ts", "src/ops/ops.ts",
-	"tools/bash.ts", "tools/coding-exec.ts", "tools/coding-sandbox.ts",
+	"src/chat/approval.ts", "src/chat/approval-", "src/chat/assembly.ts", "src/chat/self-repair/",
+	"src/ops/self-repair-", "src/gateway/", "src/config/pairing.ts", "src/ops/ops.ts",
+	"tools/bash.ts", "tools/coding-exec.ts", "tools/coding-sandbox.ts", "tools/risk.ts",
+	"package.json", "package-lock.json",
 	"deploy/", "scripts/", ".env",
 ];
 

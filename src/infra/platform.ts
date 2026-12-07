@@ -164,7 +164,8 @@ function resolveWin32Executable(name: string, opts: {
 		for (const ext of exts) {
 			const candidate = `${name}${ext}`;
 			if (exists(candidate)) {
-				return ext === ".cmd" || ext === ".bat"
+				const extLower = ext.toLowerCase();
+				return extLower === ".cmd" || extLower === ".bat"
 					? { cmd: candidate, preArgs: [], viaCmdExe: true }
 					: { cmd: candidate, preArgs: [], viaCmdExe: false };
 			}
@@ -214,7 +215,7 @@ export function resolveExecutable(name: string, opts?: {
 export function cmdExeQuoteArg(arg: string): string {
 	if (/[\r\n]/.test(arg)) throw new Error("cmd.exe 参数不能包含换行符");
 	if (arg.includes("%")) throw new Error(`cmd.exe 参数不能包含 %（环境变量展开无法安全转义）: ${arg.slice(0, 60)}`);
-	const needsQuoting = arg === "" || /[\s"]/.test(arg);
+	const needsQuoting = arg === "" || /[\s"&|<>^()!]/.test(arg);
 	if (!needsQuoting) return arg;
 	let out = '"';
 	let run = 0;
@@ -244,6 +245,7 @@ export function cmdExeCommandLine(program: string, args: string[]): string[] {
 
 /** POSIX 进程组 SIGKILL（负 pid，ESRCH 吞掉，同 coding-exec 原语义）；win32 taskkill 树杀。 */
 export function killTree(pid: number, opts?: { platform?: PlatformId; spawnSync?: typeof spawnSync }): void {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return;
 	const platform = opts?.platform ?? platformId();
 	if (platform === "win32") {
 		const run = opts?.spawnSync ?? spawnSync;
@@ -252,8 +254,10 @@ export function killTree(pid: number, opts?: { platform?: PlatformId; spawnSync?
 	}
 	try {
 		process.kill(-pid, "SIGKILL");
-	} catch {
-		/* 进程组可能已退出 */
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+			try { process.kill(pid, "SIGKILL"); } catch { /* 进程已退出 */ }
+		}
 	}
 }
 
@@ -324,8 +328,16 @@ export function isOwnerOnly(p: string, opts?: {
 			return false;
 		}
 	}
-	const out = opts?.readOut?.() ?? defaultSyncRunner("icacls", [p]).stdout;
-	if (!out.toLowerCase().includes("successfully processed")) return false;
+	let out: string;
+	if (opts?.readOut) {
+		out = opts.readOut();
+		if (!out.toLowerCase().includes("successfully processed")) return false;
+	} else {
+		const res = defaultSyncRunner("icacls", [p]);
+		// 退出码 0 跨系统语言可靠（中文/日文 Windows 不输出英文 "successfully processed"）。
+		if (res.status !== 0 || !res.stdout.trim()) return false;
+		out = res.stdout;
+	}
 	const lowered = out.toLowerCase();
 	return !ACL_SHARED_HINTS.some((hint) => lowered.includes(hint));
 }
@@ -644,6 +656,7 @@ function powershellTicks(pid: number): string | null {
  * darwin: ps lstart；win32: powershell StartTime.Ticks（3s 超时）。
  */
 export function processIdentity(pid: number, opts?: ProcessIdentityDeps): string | null {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return null;
 	const platform = opts?.platform ?? platformId();
 	if (platform === "linux") {
 		const read = opts?.readText ?? ((p: string) => fs.readFileSync(p, "utf8"));
@@ -660,7 +673,8 @@ export function processIdentity(pid: number, opts?: ProcessIdentityDeps): string
 		return fields[19] ?? null;
 	}
 	if (platform === "darwin") return (opts?.ps ?? psLstart)(pid);
-	return (opts?.powershell ?? powershellTicks)(pid);
+	if (platform === "win32") return (opts?.powershell ?? powershellTicks)(pid);
+	return null;
 }
 
 /* ------------------------------------------------------------------ */

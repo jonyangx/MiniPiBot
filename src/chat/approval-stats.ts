@@ -86,8 +86,10 @@ export class ApprovalStats {
 	private doc: StatsDoc = { version: 1, days: {}, families: {} };
 	private loaded = false;
 	private dirty = 0;
-	/** 出卡时间戳（chatKey → times，盲批/限流检测）。 */
+	/** 出卡时间戳（chatKey → times，限流检测）。 */
 	private cardTimes = new Map<string, number[]>();
+	/** 批准时间戳（chatKey → times，盲批爆发检测）。 */
+	private approveTimes = new Map<string, number[]>();
 	/** 推卡后快速批准的连续计数（chatKey → 连续次数）。 */
 	private fastApproveStreak = new Map<string, number>();
 	private lastBlindWarn = new Map<string, number>();
@@ -181,8 +183,10 @@ export class ApprovalStats {
 		const streak = (this.fastApproveStreak.get(chatKey) ?? 0);
 		const fast = latencyMs >= 0 && latencyMs < BLIND_FAST_MS;
 		this.fastApproveStreak.set(chatKey, fast ? streak + 1 : 0);
-		// 1 分钟批准 ≥10 张
-		const times = (this.cardTimes.get(chatKey) ?? []).filter((t) => now - t < BLIND_BURST_MS);
+		// 1 分钟批准 ≥10 张（独立记录批准时间线，不复用推卡时间线 cardTimes）。
+		const times = (this.approveTimes.get(chatKey) ?? []).filter((t) => now - t < BLIND_BURST_MS);
+		times.push(now);
+		this.approveTimes.set(chatKey, times);
 		const burst = times.length >= BLIND_BURST_COUNT;
 		const trigger = (fast && streak + 1 >= BLIND_CONSECUTIVE_FAST) || burst;
 		if (!trigger) return false;
@@ -203,7 +207,9 @@ export class ApprovalStats {
 			rec = { key, approvals: [], denies: [] };
 			this.doc.families[key] = rec;
 			while (Object.keys(this.doc.families).length > MAX_FAMILIES) {
-				const oldest = Object.values(this.doc.families).sort((a, b) => lastOf(a.approvals) - lastOf(b.approvals))[0];
+				const oldest = Object.values(this.doc.families).sort((a, b) =>
+					Math.max(lastOf(a.approvals), lastOf(a.denies)) - Math.max(lastOf(b.approvals), lastOf(b.denies)),
+				)[0];
 				if (!oldest) break;
 				delete this.doc.families[oldest.key];
 			}

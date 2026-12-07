@@ -189,7 +189,10 @@ export class WorkflowScheduler {
 	private now(): number { return (this.options.now ?? Date.now)(); }
 
 	private persist(jobs: Job[]): void {
-		writeJsonAtomic(this.file, { jobs });
+		// 合并保留 scheduled-workflows.json 的 v2 字段（schemaVersion / managedJobs / runs），
+		// 防止 WorkflowScheduler 落盘覆盖 WorkflowManager 管理的任务与运行历史。
+		const existing = readConfigObject(this.file) ?? {};
+		writeJsonAtomic(this.file, { ...existing, jobs });
 		this.jobs = jobs;
 	}
 

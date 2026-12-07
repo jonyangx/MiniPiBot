@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import type { MediaAction, MediaOutcome, MediaProvider } from "./media.ts";
+import { DEFAULT_IMAGE_DOWNLOAD_BYTES, downloadBoundedMedia, type MediaProvider } from "./media.ts";
 
 /**
  * MiniMax 图片生成 provider（BRD-008 FR-5 首个真实云 provider——MiniMax-H3-Image）。
@@ -51,13 +51,16 @@ export function createMinimaxImageProvider(opts?: MinimaxImageProviderOptions): 
 			}
 			const prompt = (action.prompt ?? "").trim();
 			if (!prompt) return { ok: false, text: "缺少 prompt——请描述要生成的图片内容。", costUsd: 0 };
+			const signal = runOpts.timeoutMs > 0
+				? AbortSignal.any([runOpts.signal, AbortSignal.timeout(runOpts.timeoutMs)])
+				: runOpts.signal;
 			let payload: { data?: Array<{ b64_json?: string; url?: string; size?: string; error?: { message?: string } }>; output_format?: string };
 			try {
 				const res = await fetchFn(`${baseUrl}/images/generations`, {
 					method: "POST",
 					headers: { "Authorization": `Bearer ${key}`, "Content-Type": "application/json" },
 					body: JSON.stringify({ model, prompt, n: 1, area: MINIMAX_IMAGE_AREA, response_format: "b64_json" }),
-					signal: runOpts.signal,
+					signal,
 				});
 				const bodyText = await res.text();
 				if (!res.ok) {
@@ -66,6 +69,7 @@ export function createMinimaxImageProvider(opts?: MinimaxImageProviderOptions): 
 				payload = JSON.parse(bodyText) as typeof payload;
 			} catch (err) {
 				if (runOpts.signal.aborted) throw err;
+				if (signal.aborted) return { ok: false, text: "MiniMax 图片生成超时。", costUsd: 0 };
 				return { ok: false, text: `MiniMax 图片生成请求异常：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
 			}
 			const item = payload.data?.[0];
@@ -73,16 +77,16 @@ export function createMinimaxImageProvider(opts?: MinimaxImageProviderOptions): 
 				return { ok: false, text: `MiniMax 图片生成失败：${item?.error?.message?.slice(0, 200) ?? "响应缺少 data[0]"}`, costUsd: 0 };
 			}
 			const ext = payload.output_format === "png" ? "png" : payload.output_format === "webp" ? "webp" : "jpg";
-			const bytes = await imageBytes(item, fetchFn, runOpts.signal);
-			if (!bytes) return { ok: false, text: "MiniMax 响应缺少 b64_json/url 图片数据。", costUsd: 0 };
+			const bytes = await imageBytes(item, fetchFn, signal, !opts?.fetchFn);
+			if (!bytes.ok) return { ok: false, text: bytes.error, costUsd: 0 };
 			const dir = opts?.artifactDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-media-"));
 			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 			const file = path.join(dir, `h3img-${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}.${ext}`);
-			fs.writeFileSync(file, bytes, { mode: 0o600 });
+			fs.writeFileSync(file, bytes.buffer, { mode: 0o600 });
 			const sizeNote = item.size ? `尺寸 ${item.size}` : `面积档 ${MINIMAX_IMAGE_AREA}`;
 			return {
 				ok: true,
-				text: `🖼 MiniMax ${model} 已生成（${sizeNote}，${(bytes.length / 1024).toFixed(0)}KB）：${file}`,
+				text: `🖼 MiniMax ${model} 已生成（${sizeNote}，${(bytes.buffer.length / 1024).toFixed(0)}KB）：${file}`,
 				artifactPath: file,
 				costUsd: MINIMAX_IMAGE_COST_USD,
 			};
@@ -90,13 +94,32 @@ export function createMinimaxImageProvider(opts?: MinimaxImageProviderOptions): 
 	};
 }
 
-/** 图片字节：优先 b64_json（单请求原子），缺失时回退下载 url（链接 24h 有效）。 */
-async function imageBytes(item: { b64_json?: string; url?: string }, fetchFn: typeof fetch, signal: AbortSignal): Promise<Buffer | undefined> {
-	if (item.b64_json) return Buffer.from(item.b64_json, "base64");
-	if (item.url) {
-		const res = await fetchFn(item.url, { signal });
-		if (!res.ok) return undefined;
-		return Buffer.from(await res.arrayBuffer());
+/** 图片字节：优先 b64_json（单请求原子），缺失时回退受限流式下载 url（SSRF + 字节上限）。 */
+async function imageBytes(
+	item: { b64_json?: string; url?: string },
+	fetchFn: typeof fetch,
+	signal: AbortSignal,
+	validatePublic: boolean,
+): Promise<{ ok: true; buffer: Buffer } | { ok: false; error: string }> {
+	if (item.b64_json) {
+		const maxB64 = Math.ceil((DEFAULT_IMAGE_DOWNLOAD_BYTES * 4) / 3) + 64;
+		if (item.b64_json.length > maxB64) {
+			return { ok: false, error: `MiniMax 图片数据超过下载上限 ${DEFAULT_IMAGE_DOWNLOAD_BYTES}B。` };
+		}
+		const buf = Buffer.from(item.b64_json, "base64");
+		if (buf.byteLength > DEFAULT_IMAGE_DOWNLOAD_BYTES) {
+			return { ok: false, error: `MiniMax 图片 ${buf.byteLength}B 超过下载上限 ${DEFAULT_IMAGE_DOWNLOAD_BYTES}B。` };
+		}
+		return { ok: true, buffer: buf };
 	}
-	return undefined;
+	if (item.url) {
+		return await downloadBoundedMedia({
+			url: item.url,
+			maxBytes: DEFAULT_IMAGE_DOWNLOAD_BYTES,
+			signal,
+			fetchFn,
+			validatePublic,
+		});
+	}
+	return { ok: false, error: "MiniMax 响应缺少 b64_json/url 图片数据。" };
 }

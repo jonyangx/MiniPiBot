@@ -194,14 +194,19 @@ export async function extractZip(
 			const nameLen = local.readUInt16LE(26);
 			const extraLen = local.readUInt16LE(28);
 			const start = entry.localOffset + 30 + nameLen + extraLen;
+			const remainingBudget = Math.max(0, limits.maxTotalUncompressed - bytes);
+			const memberLimit = Math.min(limits.maxMemberUncompressed, remainingBudget);
 			const source = fd.createReadStream({ start, end: start + entry.compressedSize - 1, autoClose: false });
-			const counter = limitCounter(limits.maxMemberUncompressed, `成员 ${entry.name} 解压后`);
+			const counter = limitCounter(memberLimit, `成员 ${entry.name} 解压后`);
 			const dest = fs.createWriteStream(target, { mode: 0o600 });
 			if (entry.method === 8) await pipeline(source, createInflateRaw(), counter, dest);
 			else if (entry.method === 0) await pipeline(source, counter, dest);
 			else throw new Error(`不支持的 zip 压缩方法：${entry.method}`);
 			files++;
 			bytes += (await fsp.stat(target)).size;
+			if (bytes > limits.maxTotalUncompressed) {
+				throw new Error(`解压总量超过 ${(limits.maxTotalUncompressed / 1024 / 1024) | 0} MiB 上限。`);
+			}
 			} finally { await fd.close(); }
 	}
 	return { files, bytes, skipped };
@@ -392,6 +397,10 @@ async function* tarEntries(file: string, limits: ArchiveLimits): AsyncGenerator<
 			count++;
 			if (count > limits.maxMembers) throw new Error(`tar 成员数超过 ${limits.maxMembers} 上限。`);
 			if (type === "L") {
+				// GNU LongName 长度硬上限 64 KiB 且不可越过归档实际长度（防恶意 8GiB size 触发 Buffer.alloc OOM）。
+				if (size <= 0 || size > 64 * 1024 || dataOffset + size > stat.size) {
+					throw new Error(`tar 长文件名段大小异常（${size}B），拒绝解析。`);
+				}
 				const data = Buffer.alloc(size);
 				await fd.read(data, 0, size, dataOffset);
 				pendingLongName = data.toString("utf8").replace(/\0.*$/, "");
@@ -428,6 +437,11 @@ export async function extractTar(file: string, destDir: string, limits = DEFAULT
 		const lower = header.name.toLowerCase();
 		if (sensitive.some((pat) => pat !== "" && lower.includes(pat.toLowerCase()))) { skipped.push(header.name); continue; }
 		await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+		if (header.size === 0) {
+			await fsp.writeFile(target, "", { mode: 0o600 });
+			files++;
+			continue;
+		}
 		const fd = await fsp.open(file, "r");
 		try {
 			const source = fd.createReadStream({ start: dataOffset, end: dataOffset + header.size - 1, autoClose: false });

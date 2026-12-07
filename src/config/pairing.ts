@@ -104,6 +104,15 @@ export function completePairing(stateDir: string, code: string, opts?: { now?: n
 	return { userid: hit.userid };
 }
 
+/** 从 config.json pairing.admins 移除已配对管理员（返回 true=已移除，false=不存在）。 */
+export function removePairedAdmin(stateDir: string, userid: string): boolean {
+	const data = readPairings(stateDir);
+	if (!data.admins.includes(userid)) return false;
+	data.admins = data.admins.filter((a) => a !== userid);
+	writePairings(stateDir, data);
+	return true;
+}
+
 function writePairings(stateDir: string, data: Pairings): void {
 	// BRD-006 R6：写 config.json pairing 段（保留运营者键）；旧 pairings.json 不再写。
 	updateRuntimeSection(stateDir, "pairing", () => ({ admins: data.admins, pending: data.pending }));

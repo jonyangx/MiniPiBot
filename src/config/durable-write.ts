@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { log } from "../infra/logger.ts";
+import { atomicReplace } from "../infra/platform.ts";
 
 /**
  * BRD-008 §5.1：持久原子写的提交契约（writeJsonDurable）。
@@ -76,7 +77,7 @@ export function writeJsonDurable(file: string, value: unknown): DurableWriteResu
 		return { kind: "failed", reason: `temp write/fsync: ${(err as Error).message}` };
 	}
 	try {
-		fs.renameSync(temporary, file);
+		atomicReplace(temporary, file);
 	} catch (err) {
 		try { fs.rmSync(temporary, { force: true }); } catch { /* 尽力清理 */ }
 		return { kind: "failed", reason: `rename: ${(err as Error).message}` };

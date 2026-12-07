@@ -235,7 +235,7 @@ export async function createBotSession(opts: {
 	/** BRD-008 §4.1：显式挂载的扩展工厂（宿主受限包装后传入）。 */
 	extensionFactories?: InlineExtension[];
 	/** BRD-008 B（FR-5）：MCP 守卫工厂（与 SDK createMcpExtension 同批挂载；共享闭包接线）。 */
-	mcp?: { factory: InlineExtension };
+	mcp?: { factory: InlineExtension; attachBreaker?: (breaker: TurnToolBreaker) => void };
 	/** BRD-008 §4.1：发现工厂宿主侧选项（SDK tool_search 在 loadSdk 后接线）。 */
 	discovery?: DiscoveryHostOptions;
 	/** BRD-008 §4.1：会话构造后收窄活动集合（宿主过滤后的 direct ∪ tool_search）。 */
@@ -344,7 +344,8 @@ export async function createBotSession(opts: {
 	// 工具统一收口：caller 工具 + memory 工具合并后包 host 层熔断（SDK 无内建工具循环
 	// 熔断：模型对同一工具反复调用时按单轮计数熔断，返回引导信息强制文字收尾）。
 	const customTools = [...(opts.customTools ?? []), ...(opts.memory ? opts.memory.tools : [])];
-	const breaker = customTools.length ? new TurnToolBreaker(config.toolCallLimit) : undefined;
+	const breaker = customTools.length || opts.mcp ? new TurnToolBreaker(config.toolCallLimit) : undefined;
+	if (breaker && opts.mcp?.attachBreaker) opts.mcp.attachBreaker(breaker);
 	const { session } = await createAgentSession({
 		cwd: opts.cwd ?? config.stateDir,
 		agentDir: config.agentDir,
@@ -569,14 +570,16 @@ export function createOneShotAsk(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
 	opts?: { timeoutMs?: number; workload?: ModelWorkload },
-): (prompt: string) => Promise<string> {
-	return async (prompt) => {
+): (prompt: string, signal?: AbortSignal) => Promise<string> {
+	return async (prompt, signal) => {
+		if (signal?.aborted) throw new Error("一次性调用已中止。");
 		const session = await createBotSession({
 			config, modelRuntime: runtime.modelRuntime, model: runtime.model,
 			loadExtensions: false, loadSkills: false, workload: opts?.workload ?? "background",
 		});
 		try {
-			const answer = await runTurn(session, prompt, { timeoutMs: opts?.timeoutMs ?? config.turnTimeoutMs });
+			const answer = await runTurn(session, prompt, { timeoutMs: opts?.timeoutMs ?? config.turnTimeoutMs, signal });
+			if (answer.stopped) throw new Error("一次性调用已中止。");
 			if (!answer.text) throw new Error(answer.timedOut ? "一次性调用超时。" : "未返回结果。");
 			return answer.text;
 		} finally { await session.dispose(); }

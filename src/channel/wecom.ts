@@ -177,12 +177,11 @@ export class WeComBotClient {
 	}
 
 	private async handleAttachmentEvent(frame: unknown): Promise<void> {
-		const handle = this.onAttachment;
-		if (!this.running || !handle) return;
+		if (!this.running) return;
 		const message = extractAttachmentMessage(frame);
 		if (!message || this.isDuplicate(message.msgid)) return;
 		if ("textOnly" in message) {
-			// 纯文本 mixed（无图片项）：回退文本处理链路（去重在上方已完成）
+			// 纯文本 mixed（无图片项）：回退文本处理链路（去重在上方已完成，即使未注册 onAttachment 也不丢失纯文本）。
 			if (this.onMessage) {
 				await this.runTextFlow(frame, {
 					msgid: message.msgid,
@@ -195,6 +194,8 @@ export class WeComBotClient {
 			}
 			return;
 		}
+		const handle = this.onAttachment;
+		if (!handle) return;
 		let answer: string;
 		if ("error" in message) {
 			answer = message.error;
@@ -277,10 +278,11 @@ export class WeComBotClient {
 
 	/** chatKey → 企微投递目标（单聊 userid / 群聊 chatid）；非本 bot chatKey 形态返回 undefined。 */
 	resolveDeliveryTarget(chatKey: string): string | undefined {
-		const u = chatKey.indexOf(":u:");
-		if (u >= 0) return chatKey.slice(u + 3) || undefined;
-		const g = chatKey.indexOf(":g:");
-		if (g >= 0) return chatKey.slice(g + 3) || undefined;
+		const prefix = `${this.botId}:`;
+		if (!chatKey.startsWith(prefix)) return undefined;
+		const rest = chatKey.slice(prefix.length);
+		if (rest.startsWith("u:")) return rest.slice(2) || undefined;
+		if (rest.startsWith("g:")) return rest.slice(2) || undefined;
 		return undefined;
 	}
 

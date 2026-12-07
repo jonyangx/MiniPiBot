@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/config.ts";
+import { platformId } from "../../infra/platform.ts";
 import { redactText } from "../../infra/diagnostics.ts";
 import type { ResolvedProject } from "../../ops/self-repair-store.ts";
 import { SELF_PROTECTED_DEFAULTS } from "../../ops/self-repair-store.ts";
@@ -50,6 +52,7 @@ export async function runGateChecks(deps: GateDeps, opts: { project: ResolvedPro
 		let output = "";
 		try {
 			const argv = splitCommand(cmd);
+			if (!argv.length) throw new Error(`命令为空：${cmd}`);
 			const result = await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, opts.cwd);
 			output = `${result.stdout}\n${result.stderr}`;
 		} catch (err) {
@@ -82,8 +85,11 @@ export interface RedlineResult {
 }
 
 function matchPattern(file: string, pattern: string): boolean {
-	const p = pattern.endsWith("/") ? pattern : pattern;
-	return file === p || file.startsWith(p) || (p.startsWith("*") && file.endsWith(p.slice(1)));
+	const plat = platformId();
+	const ci = plat === "darwin" || plat === "win32";
+	const f = ci ? file.toLowerCase() : file;
+	const p = ci ? pattern.toLowerCase() : pattern;
+	return f === p || f.startsWith(p) || (p.startsWith("*") && f.endsWith(p.slice(1)));
 }
 
 /** 依赖清单变更（D5 安装行为 + 卡片风险提示）。 */
@@ -95,7 +101,19 @@ export async function redlineScan(deps: GateDeps & { run?: HostRun }, opts: {
 	project: ResolvedProject; repoDir: string; fromCommit: string;
 }): Promise<RedlineResult> {
 	const run = deps.run ?? hostExec;
-	const files = await diffNameStatus(run, opts.repoDir, opts.fromCommit).catch(() => []);
+	// fail-closed：git diff 异常绝不静默返回空列表放行。
+	let files: Array<{ status: string; file: string }>;
+	try {
+		files = await diffNameStatus(run, opts.repoDir, opts.fromCommit);
+	} catch (err) {
+		return {
+			blocked: true,
+			blockedFiles: [`<git-diff-error:${(err as Error).message.slice(0, 80)}>`],
+			highRisk: [],
+			sensitiveHits: [],
+			files: [],
+		};
+	}
 	const protectedList = [
 		...(opts.project.isSelf ? SELF_PROTECTED_DEFAULTS : []),
 		...(opts.project.protectedPaths ?? []),
@@ -104,11 +122,17 @@ export async function redlineScan(deps: GateDeps & { run?: HostRun }, opts: {
 	const highRisk: string[] = [];
 	const sensitiveHits: string[] = [];
 	for (const { file } of files) {
-		// 越界判定：diff 出现绝对路径 / 越出仓库的相对跳转 → fail-closed
+		// 越界判定：diff 出现绝对路径 / 越出仓库的相对跳转 / 符号链接 → fail-closed
 		if (file.startsWith("/") || file.split("/").includes("..")) {
 			blockedFiles.push(file);
 			continue;
 		}
+		try {
+			if (fs.lstatSync(path.join(opts.repoDir, file)).isSymbolicLink()) {
+				blockedFiles.push(file);
+				continue;
+			}
+		} catch { /* 删除的文件或 fake run 路径不存在，跳过 lstat */ }
 		if (protectedList.some((p) => matchPattern(file, p))) highRisk.push(file);
 		if (deps.config.sensitivePatterns.some((p) => p && file.toLowerCase().includes(p.toLowerCase()))) sensitiveHits.push(file);
 	}

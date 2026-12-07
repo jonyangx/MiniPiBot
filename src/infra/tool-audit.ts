@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { log } from "./logger.ts";
 import { isPidAlive } from "../ops/service.ts";
 
@@ -114,16 +114,28 @@ export function acquireExclusiveLock(lockFile: string, instance: string): (() =>
 	} catch {
 		return undefined; // 目录不可创建 = 存储不可用（fail-closed，按忙/不可用处理）
 	}
-	// 已有锁：读取持有者；可证明已退出（同机 PID 不存在）→ 抢占清理；否则按忙处理。
+	// 已有锁：读取持有者；可证明已退出（同机 PID 不存在）或损坏/空锁超过宽限期 → 抢占清理；否则按忙处理。
 	let info: LockInfo | undefined;
+	let lockExists = false;
 	try {
-		info = JSON.parse(fs.readFileSync(lockFile, "utf8")) as LockInfo;
-	} catch {
-		info = undefined; // 损坏/空锁文件视同无主，可清理
+		const raw = fs.readFileSync(lockFile, "utf8");
+		lockExists = true;
+		info = JSON.parse(raw) as LockInfo;
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code !== "ENOENT") lockExists = true;
+		info = undefined;
 	}
 	if (info) {
 		if (typeof info.pid === "number" && isPidAlive(info.pid)) return undefined;
 		removeQuiet(lockFile, "stale lock");
+	} else if (lockExists) {
+		// 0 字节或半写损坏锁文件：超过 5s 宽限期（给并发创建者写完 JSON 的窗口）即判定僵死清理，防止永久死锁。
+		try {
+			const st = fs.statSync(lockFile);
+			if (Date.now() - st.mtimeMs >= 5_000) removeQuiet(lockFile, "corrupt stale lock");
+			else return undefined;
+		} catch { /* 已消失，继续 wx 抢锁 */ }
 	}
 	let fd: number;
 	try {
@@ -131,8 +143,9 @@ export function acquireExclusiveLock(lockFile: string, instance: string): (() =>
 	} catch {
 		return undefined; // 竞态抢锁失败 = 忙
 	}
+	const lockToken = `${instance}:${randomUUID()}`;
 	try {
-		const record: LockInfo = { pid: process.pid, instance, at: Date.now() };
+		const record: LockInfo = { pid: process.pid, instance: lockToken, at: Date.now() };
 		let written = 0;
 		const data = Buffer.from(JSON.stringify(record), "utf8");
 		while (written < data.length) {
@@ -152,6 +165,11 @@ export function acquireExclusiveLock(lockFile: string, instance: string): (() =>
 	return () => {
 		if (released) return;
 		released = true;
+		// 仅删除属于自己的锁（防过期清理后误删新持有者的活跃锁）。
+		try {
+			const current = JSON.parse(fs.readFileSync(lockFile, "utf8")) as LockInfo;
+			if (current?.instance !== lockToken) return;
+		} catch { /* 文件已不存在或已换主 */ return; }
 		removeQuiet(lockFile, "lock release");
 	};
 }

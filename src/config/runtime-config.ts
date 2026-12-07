@@ -321,14 +321,8 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	},
 };
 
-/**
- * 校验 config.json 的运营段：已知段必须是对象、已知键类型必须匹配。
- * 返回错误列表（空 = 通过）；loadConfig 在启动时遇错即抛（fail-closed）。
- */
-export function validateConfigJson(stateDir: string): string[] {
-	let doc: Record<string, unknown>;
-	try { doc = readConfigJson(stateDir); }
-	catch (err) { return [(err as Error).message]; }
+/** 纯对象级运营段校验（写入前预检 + 启动 fail-closed 复用同一套 OPERATOR_SCHEMA）。 */
+export function validateConfigObject(doc: Record<string, unknown>): string[] {
 	const errors: string[] = [];
 	for (const [section, spec] of Object.entries(OPERATOR_SCHEMA)) {
 		const value = doc[section];
@@ -350,6 +344,17 @@ export function validateConfigJson(stateDir: string): string[] {
 		}
 	}
 	return errors;
+}
+
+/**
+ * 校验 config.json 的运营段：已知段必须是对象、已知键类型必须匹配。
+ * 返回错误列表（空 = 通过）；loadConfig 在启动时遇错即抛（fail-closed）。
+ */
+export function validateConfigJson(stateDir: string): string[] {
+	let doc: Record<string, unknown>;
+	try { doc = readConfigJson(stateDir); }
+	catch (err) { return [(err as Error).message]; }
+	return validateConfigObject(doc);
 }
 
 /** 运营段键值的边界域类型（读取方按键 schema 以 typeof/Array.isArray 收窄到具体域）。 */
@@ -463,13 +468,17 @@ export function reloadHotConfig(stateDir: string, config: {
 		changed.push("tmp.hour");
 	}
 	// limits.*
+	const checkField = (section: string, field: string, value: unknown): boolean => {
+		const validator = OPERATOR_SCHEMA[section]?.[field];
+		return validator ? validator(value) : true;
+	};
 	const limit = num("limits", "toolCallLimit");
-	if (!envSet("limits.toolCallLimit") && limit !== undefined && limit > 0 && limit !== config.toolCallLimit) {
+	if (!envSet("limits.toolCallLimit") && limit !== undefined && checkField("limits", "toolCallLimit", limit) && limit !== config.toolCallLimit) {
 		config.toolCallLimit = limit;
 		changed.push("limits.toolCallLimit");
 	}
 	const maxChars = num("limits", "toolResultMaxChars");
-	if (!envSet("limits.toolResultMaxChars") && maxChars !== undefined && maxChars > 0 && maxChars !== config.toolResultMaxChars) {
+	if (!envSet("limits.toolResultMaxChars") && maxChars !== undefined && checkField("limits", "toolResultMaxChars", maxChars) && maxChars !== config.toolResultMaxChars) {
 		config.toolResultMaxChars = maxChars;
 		changed.push("limits.toolResultMaxChars");
 	}
@@ -480,7 +489,7 @@ export function reloadHotConfig(stateDir: string, config: {
 		changed.push("reflection.enabled");
 	}
 	const turns = num("reflection", "turns");
-	if (!envSet("reflection.turns") && turns !== undefined && turns > 0 && turns !== config.skillReflectionTurns) {
+	if (!envSet("reflection.turns") && turns !== undefined && checkField("reflection", "turns", turns) && turns !== config.skillReflectionTurns) {
 		config.skillReflectionTurns = turns;
 		changed.push("reflection.turns");
 	}
@@ -490,11 +499,11 @@ export function reloadHotConfig(stateDir: string, config: {
 		config.approvalResume = resume;
 		changed.push("approval.resume");
 	}
-	// BRD-008 B 热键：web.* / jobs.* / checkpoints.* / panel.* / agents.* / mcp.maxInFlight。
+	// BRD-008 B 热键：web.* / jobs.* / checkpoints.* / panel.* / agents.* / mcp.maxInFlight（严守 OPERATOR_SCHEMA 范围校验）。
 	const hotInt = (envKey: string, section: string, field: string, current: number, mutate: (v: number) => void): void => {
 		if (envSet(envKey)) return;
 		const v = num(section, field);
-		if (v !== undefined && v > 0 && v !== current) {
+		if (v !== undefined && checkField(section, field, v) && v !== current) {
 			mutate(v);
 			changed.push(`${section}.${field}`);
 		}

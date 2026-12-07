@@ -72,9 +72,25 @@ export function isAdoptedSkill(config: AppConfig, name: string): boolean {
 	return adoptedSkillNames(config).includes(name);
 }
 
+/** 该 name 是否存在已采纳脚本哈希绑定（用于区分「未采纳普通 skill」与「已采纳但脚本漂移/缺失」）。 */
+export function hasAdoptedScriptPin(config: AppConfig, name: string): boolean {
+	if (!SKILL_NAME_RE.test(name)) return false;
+	try {
+		const doc = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
+		for (const state of Object.values(doc?.state ?? {})) {
+			for (const entry of state?.adopted ?? []) {
+				if ((typeof entry === "string" ? entry : entry?.name) === name && typeof entry === "object" && entry?.scriptHash) {
+					return true;
+				}
+			}
+		}
+	} catch { /* ignore */ }
+	return false;
+}
+
 /**
- * 读取已采纳 skill 的固定脚本：哈希校验采纳时记录值，内容漂移（文件被改）即拒。
- * 返回 null 表示：未采纳 / 文件缺失 / 哈希不匹配。
+ * 读取已采纳 skill 的固定脚本：哈希校验采纳时记录值，内容漂移（文件被改）或符号链接即拒。
+ * 返回 null 表示：未采纳 / 文件缺失 / 符号链接 / 哈希不匹配。
  */
 export function readAdoptedScript(config: AppConfig, name: string): string | null {
 	if (!SKILL_NAME_RE.test(name)) return null;
@@ -89,7 +105,9 @@ export function readAdoptedScript(config: AppConfig, name: string): string | nul
 			}
 		}
 		if (!pin) return null;
-		const file = path.join(config.stateDir, "skills", name, "script.sh");
+		const skillDir = path.join(config.stateDir, "skills", name);
+		const file = path.join(skillDir, "script.sh");
+		if (fs.lstatSync(skillDir).isSymbolicLink() || fs.lstatSync(file).isSymbolicLink()) return null;
 		const script = fs.readFileSync(file, "utf8");
 		// 哈希双算（BRD-013 R3）：新 pin = 归一化文本哈希；旧部署 raw 哈希仍接受——漂移拒绝语义不变。
 		const canon = createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex");

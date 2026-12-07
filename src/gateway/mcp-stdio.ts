@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 const PROTOCOL_VERSION = "2025-06-18";
 const FORWARD_TIMEOUT_MS = 30 * 60 * 1000; // prompt skill 一次 LLM 会话可能较慢；兜底上限防永久悬挂
 
-interface BridgeConfig { port: number; token: string }
+interface BridgeConfig { host: string; port: number; token: string }
 
 /** 读取 dotenv 文件（KEY=VALUE，引号与行内注释；与 config.ts 口径一致的最小子集）。 */
 function readEnvFileAt(p: string): Record<string, string> {
@@ -46,34 +46,39 @@ export function resolveBridgeConfig(argv: string[]): BridgeConfig {
 	const lookup = (name: string): string | undefined => env(name) ?? dotenv[name] ?? fileEnv[name];
 	// --port 显式参数优先（测试/高级用法），否则走分层配置。
 	const portArg = argv.includes("--port") ? Number(argv[argv.indexOf("--port") + 1]) : NaN;
-	let port = Number.isSafeInteger(portArg) && portArg > 0 ? portArg : 0;
+	let port = Number.isSafeInteger(portArg) && portArg > 0 && portArg <= 65535 ? portArg : 0;
 	if (!port) {
 		port = Number(lookup("MINIPIBOT_MCP_SERVER_PORT") ?? "");
 	}
 	// config.json gateway.mcpServerPort 兜底（gateway 未在 env 配置时的分层来源）。
-	if (!Number.isSafeInteger(port) || port <= 0) {
+	if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
 		try {
 			const doc = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as { gateway?: { mcpServerPort?: unknown } };
 			const v = Number((doc.gateway as Record<string, unknown> | undefined)?.mcpServerPort ?? 0);
-			if (Number.isSafeInteger(v) && v > 0) port = v;
+			if (Number.isSafeInteger(v) && v > 0 && v <= 65535) port = v;
 		} catch { /* 无 config.json：保持 0 */ }
 	}
+	const rawBind = (lookup("MINIPIBOT_MCP_SERVER_BIND") ?? "127.0.0.1").trim();
+	const host = rawBind === "::1" || rawBind === "[::1]" || rawBind === "::" || rawBind === "[::]" ? "[::1]" : "127.0.0.1";
 	const token = lookup("MINIPIBOT_MCP_SERVER_TOKEN") ?? lookup("MINIPIBOT_GATEWAY_TOKEN") ?? "";
-	return { port: Number.isSafeInteger(port) && port > 0 ? port : 0, token };
+	return { host, port: Number.isSafeInteger(port) && port > 0 && port <= 65535 ? port : 0, token };
 }
 
 /** 单条 JSON-RPC 转发：POST /mcp，响应（JSON 或 SSE data 帧）逐行写回 stdout。 */
 async function forward(cfg: BridgeConfig, line: string, write: (s: string) => void): Promise<void> {
 	let id: unknown = null;
+	let isNotification = false;
 	const payloadText = line;
 	try {
-		const parsed = JSON.parse(line) as { id?: unknown };
+		const parsed = JSON.parse(line) as Record<string, unknown>;
+		isNotification = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && !Object.hasOwn(parsed, "id"));
 		id = parsed?.id ?? null;
 	} catch {
 		write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "mcp-stdio：stdin 行不是合法 JSON" } }));
 		return;
 	}
 	const rpcError = (code: number, message: string): void => {
+		if (isNotification) return; // JSON-RPC 2.0 规定 notification 绝不回写响应
 		write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
 	};
 	if (!cfg.port) {
@@ -88,12 +93,12 @@ async function forward(cfg: BridgeConfig, line: string, write: (s: string) => vo
 	if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
 	let res: Response;
 	try {
-		res = await fetch(`http://127.0.0.1:${cfg.port}${"/mcp"}`, {
+		res = await fetch(`http://${cfg.host}:${cfg.port}${"/mcp"}`, {
 			method: "POST", headers, body: payloadText,
 			signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS), redirect: "error",
 		});
 	} catch (error) {
-		rpcError(-32603, `MiniPiBot Gateway MCP 端口不可达（127.0.0.1:${cfg.port}/mcp）：${(error as Error).message.slice(0, 200)}`);
+		rpcError(-32603, `MiniPiBot Gateway MCP 端口不可达（${cfg.host}:${cfg.port}/mcp）：${(error as Error).message.slice(0, 200)}`);
 		return;
 	}
 	const contentType = res.headers.get("content-type") ?? "";
@@ -117,13 +122,13 @@ async function forward(cfg: BridgeConfig, line: string, write: (s: string) => vo
 /** 桥接主循环：stdin 逐行 → 转发 → stdout；stdout 关闭（客户端退出）即结束。 */
 export async function runMcpStdioBridge(argv: string[]): Promise<number> {
 	const cfg = resolveBridgeConfig(argv);
-	const chunks: string[] = [];
 	let closed = false;
 	const write = (s: string): void => {
 		if (closed) return;
 		process.stdout.write(`${s.trim()}\n`);
 	};
 	process.stdout.on("close", () => { closed = true; });
+	process.stdout.on("error", () => { closed = true; });
 	const lines = createLineReader();
 	for await (const line of lines) {
 		const trimmed = line.trim();

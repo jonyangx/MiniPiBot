@@ -83,11 +83,25 @@ export async function removeWorktree(run: HostRun, repoDir: string, worktreeDir:
 }
 
 export async function diffNameStatus(run: HostRun, repoDir: string, from: string): Promise<Array<{ status: string; file: string }>> {
-	const out = await git(run, ["diff", "--name-status", from], repoDir);
-	return out.split("\n").filter((l) => l.trim()).map((l) => {
-		const [status, ...rest] = l.trim().split(/\t+/);
-		return { status: status ?? "M", file: rest.join("\t") };
+	// --no-renames：防 R100\told\tnew 拼接破坏红线前缀匹配；同时纳入未跟踪文件（防新建文件绕过红线并在 normalizeCommit 的 git add -A 落库）。
+	const out = await git(run, ["diff", "--name-status", "--no-renames", from], repoDir);
+	const tracked = out.split("\n").filter((l) => l.trim()).flatMap((l) => {
+		const parts = l.trim().split(/\t+/);
+		const status = parts[0] ?? "M";
+		const files = parts.slice(1).filter(Boolean);
+		return files.map((file) => ({ status, file }));
 	});
+	const seen = new Set(tracked.map((e) => e.file));
+	try {
+		const untracked = await git(run, ["ls-files", "--others", "--exclude-standard"], repoDir);
+		for (const raw of untracked.split("\n")) {
+			const file = raw.trim();
+			if (!file || seen.has(file)) continue;
+			seen.add(file);
+			tracked.push({ status: "A", file });
+		}
+	} catch { /* 非关键或 fake run 未实现 ls-files 时保留 diff 结果 */ }
+	return tracked;
 }
 
 export async function diffStat(run: HostRun, repoDir: string, from: string): Promise<string> {

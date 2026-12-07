@@ -8,9 +8,27 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import http from "node:http";
-import { callerIdOf, FixedWindowRateLimiter, originAllowed, timingSafeBearerMatch } from "./middleware.ts";
+import { callerIdOf, FixedWindowRateLimiter, isLoopback, originAllowed, timingSafeBearerMatch } from "./middleware.ts";
+import { log } from "../infra/logger.ts";
 
 export const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024;
+
+/** 校验 loopback 监听时的 Host 头（防 DNS Rebinding 同源 GET 绕过 Origin 检查）。 */
+function hostAllowedForLoopback(hostHeader: string | undefined): boolean {
+	if (!hostHeader) return true;
+	const trimmed = hostHeader.trim().toLowerCase();
+	if (!trimmed) return true;
+	let hostname = trimmed;
+	if (trimmed.startsWith("[")) {
+		const end = trimmed.indexOf("]");
+		if (end < 0) return false;
+		hostname = trimmed.slice(0, end + 1);
+	} else {
+		const colon = trimmed.indexOf(":");
+		hostname = colon >= 0 ? trimmed.slice(0, colon) : trimmed;
+	}
+	return isLoopback(hostname);
+}
 
 export interface GatewayRequestContext {
 	req: IncomingMessage;
@@ -97,9 +115,9 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 			rpcJson(200, res, { status: "ok", protocol: opts.protocol, version: opts.version });
 			return;
 		}
-		// 限流：固定窗口计数，超限 429 立即拒绝。
-		if (!limiter.allow()) {
-			rpcJson(429, res, { error: { code: -32000, message: `rate limited：超过每分钟 ${opts.rateLimitPerMin} 次请求上限` } });
+		// DNS Rebinding 防护：loopback 监听拒绝非 loopback Host 头（拦截同源 GET 绕过 Origin）。
+		if (isLoopback(opts.bind) && !hostAllowedForLoopback(req.headers.host)) {
+			rpcJson(403, res, { error: { code: -32001, message: "host not allowed" } });
 			return;
 		}
 		// Origin / DNS Rebinding 防护：恶意网页向 loopback 监听发起跨域请求 → 403。
@@ -107,24 +125,39 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 			rpcJson(403, res, { error: { code: -32001, message: "origin not allowed" } });
 			return;
 		}
-		// 认证：token 配置后必须恒定时间 Bearer 匹配（公开只读路由豁免）。
+		// 认证：token 配置后必须恒定时间 Bearer 匹配（公开只读路由豁免）；先于主限流防未认证请求耗尽全局配额。
 		const isPublic = opts.isPublicRoute?.(req.method ?? "", pathname) ?? false;
 		if (opts.token && !isPublic && !timingSafeBearerMatch(authHeader, opts.token)) {
 			res.setHeader("www-authenticate", "Bearer");
 			rpcJson(401, res, { error: { code: -32001, message: "unauthorized：缺少或错误的 Bearer token" } });
 			return;
 		}
+		// 限流：固定窗口计数，超限 429 立即拒绝。
+		if (!limiter.allow()) {
+			rpcJson(429, res, { error: { code: -32000, message: `rate limited：超过每分钟 ${opts.rateLimitPerMin} 次请求上限` } });
+			return;
+		}
 
-		// body 读取（上限 413 + destroy）；客户端断连 / 单请求超时 → abort 透传。
+		// body 读取（上限 413 + destroy）；客户端断连 / 单请求超时（覆盖慢速 body 上传）→ abort 透传。
 		const abort = new AbortController();
 		const chunks: Buffer[] = [];
 		let size = 0;
 		let aborted = false;
+		const timer = setTimeout(() => {
+			aborted = true;
+			abort.abort();
+			rpcJson(504, res, { error: { code: -32000, message: `gateway timeout：请求处理超过 ${opts.requestTimeoutMs}ms 预算` } });
+			req.destroy();
+		}, opts.requestTimeoutMs);
+		timer.unref?.();
+		const clearTimer = (): void => { clearTimeout(timer); };
+		res.on("finish", clearTimer);
 		req.on("data", (chunk: Buffer) => {
 			size += chunk.length;
 			if (size > bodyLimit) {
 				aborted = true;
 				abort.abort();
+				clearTimer();
 				rpcJson(413, res, { error: { code: -32602, message: `请求体超过上限 ${bodyLimit} 字节` } });
 				req.destroy();
 				return;
@@ -134,19 +167,16 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 		req.on("error", () => {
 			aborted = true;
 			abort.abort();
+			clearTimer();
 		});
 		// 客户端断连检测必须挂在 res（连接级）而非 req——Node ≥16 的 req 'close' 在 body 读完
 		// 即触发（执行还在进行），会在正常处理中途误杀（abort）请求。
 		res.on("close", () => {
+			clearTimer();
 			if (!res.writableEnded) abort.abort();
 		});
 		req.on("end", () => {
 			if (aborted || res.writableEnded) return;
-			const timer = setTimeout(() => {
-				abort.abort();
-				rpcJson(504, res, { error: { code: -32000, message: `gateway timeout：请求处理超过 ${opts.requestTimeoutMs}ms 预算` } });
-			}, opts.requestTimeoutMs);
-			timer.unref?.();
 			const ctx: GatewayRequestContext = {
 				req, res, pathname, requestId,
 				callerId: callerIdOf(authHeader),
@@ -154,18 +184,26 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 				signal: abort.signal,
 			};
 			ctxRef = ctx;
-			void opts.handle(ctx).catch((error) => {
+			void opts.handle(ctx).catch((error: unknown) => {
 				if (!res.writableEnded) {
-					rpcJson(500, res, { error: { code: -32603, message: `internal: ${(error as Error).message.slice(0, 200)}` } });
+					const msg = String((error as { message?: unknown })?.message ?? error).slice(0, 200);
+					rpcJson(500, res, { error: { code: -32603, message: `internal: ${msg}` } });
 				}
-			}).finally(() => clearTimeout(timer));
+			}).finally(clearTimer);
 		});
 	});
+	server.headersTimeout = 10_000;
+	server.keepAliveTimeout = 15_000;
 
 	return {
 		start: () => new Promise((resolve, reject) => {
-			server.once("error", reject);
+			const onStartError = (err: Error) => reject(err);
+			server.once("error", onStartError);
 			server.listen(opts.port, opts.bind, () => {
+				server.off("error", onStartError);
+				server.on("error", (err) => {
+					log.error("[gateway] listener runtime error:", err.message);
+				});
 				const port = (server.address() as { port: number } | null)?.port ?? opts.port;
 				resolve({ port });
 			});

@@ -26,8 +26,13 @@ log_file="$state_dir/logs/boot-guard.log"
 log() { printf '%s [boot-guard] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >> "$log_file" 2>/dev/null || true; }
 
 field() {
-    # 无 jq 的扁平 JSON 字段提取（事务单字段保持单行扁平，key 匹配第一个字符串值）
+    # 无 jq 的扁平 JSON 字符串字段提取
     sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" 2>/dev/null | head -n 1
+}
+
+num_field() {
+    # 无 jq 的扁平 JSON 数字字段提取（如 boot-ready.json 的 "pid":12345）
+    sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$2" 2>/dev/null | head -n 1
 }
 
 pid_alive() {
@@ -51,7 +56,8 @@ elapsed=0
 while [ "$elapsed" -lt "$timeout_s" ]; do
     if [ -f "$ready" ]; then
         ready_id=$(field repairId "$ready")
-        ready_pid=$(field pid "$ready")
+        ready_pid=$(num_field pid "$ready")
+        if [ -z "$ready_pid" ]; then ready_pid=$(field pid "$ready"); fi
         if [ "$ready_id" = "$repair_id" ] && pid_alive "$ready_pid"; then
             log "boot-ready OK (pid=$ready_pid); verify handed to new process"
             exit 0
@@ -71,22 +77,31 @@ if [ "$elapsed" -ge "$timeout_s" ]; then
 fi
 
 # —— 启动失败，回滚 ——
-if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "${MINIPIBOT_COMPILED_EXECUTABLE:-}" ] && [ -f "${MINIPIBOT_COMPILED_EXECUTABLE}" ]; then
-    log "restoring backup binary via mv (shell-level)"
-    rm -f "$MINIPIBOT_COMPILED_EXECUTABLE"
-    mv -f "$backup_binary" "$MINIPIBOT_COMPILED_EXECUTABLE" || log "binary mv restore FAILED"
+if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "${MINIPIBOT_COMPILED_EXECUTABLE:-}" ]; then
+    log "restoring backup binary via same-dir staging + atomic mv (shell-level)"
+    tmp_restore="${MINIPIBOT_COMPILED_EXECUTABLE}.rollback.$$"
+    if cp -f "$backup_binary" "$tmp_restore" && chmod 0755 "$tmp_restore" && mv -f "$tmp_restore" "$MINIPIBOT_COMPILED_EXECUTABLE"; then
+        log "binary restore OK"
+    else
+        rm -f "$tmp_restore" 2>/dev/null || true
+        log "binary restore FAILED"
+    fi
 fi
 
 log "invoking self-repair boot-rollback (TS side)"
 if [ -x "$bin" ]; then
-    MINIPIBOT_STATE_DIR="$state_dir" "$bin" self-repair boot-rollback >> "$log_file" 2>&1 || log "boot-rollback CLI FAILED (exit $?)"
+    MINIPIBOT_STATE_DIR="$state_dir" "$bin" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || log "boot-rollback CLI FAILED (exit $?)"
+elif [ -n "${MINIPIBOT_REPO_DIR:-}" ] && [ -f "$MINIPIBOT_REPO_DIR/src/cli/index.ts" ] && command -v node >/dev/null 2>&1; then
+    MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$MINIPIBOT_REPO_DIR" node --experimental-strip-types "$MINIPIBOT_REPO_DIR/src/cli/index.ts" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || log "boot-rollback node fallback FAILED (exit $?)"
 else
     log "binary $bin not executable; git-side rollback skipped"
 fi
 
-# 重新拉起旧版本
-log "relaunching previous version"
-if [ -x "$script_dir/start.sh" ]; then
-    "$script_dir/start.sh" start >> "$log_file" 2>&1 || true
+# 重新拉起旧版本（systemd 环境下由 exit 1 触发 Restart=always，不重复拉起 start.sh）
+if [ -z "${INVOCATION_ID:-}" ]; then
+    log "relaunching previous version"
+    if [ -x "$script_dir/start.sh" ]; then
+        "$script_dir/start.sh" start >> "$log_file" 2>&1 || true
+    fi
 fi
 exit 1

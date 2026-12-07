@@ -86,6 +86,8 @@ interface AttachmentJob {
 	work?: Promise<unknown>;
 	ready?: ReceivedAttachment;
 	summarizing?: boolean;
+	/** 已交接至主会话（onVisionHandoff 成功）：后续普通文本交回主会话，仅 /attachment / 取消 / 保存走附件流。 */
+	handedOffToMain?: boolean;
 	markdown?: string;
 	expires: number;
 }
@@ -128,6 +130,10 @@ export async function saveToKnowledge(opts: {
 			opts.signal?.throwIfAborted();
 			const name = index === 1 ? `${safeName(base)}.md` : `${safeName(base)}-${index}.md`;
 			const file = path.join(target, name);
+			const fileLower = file.toLowerCase();
+			for (const pattern of opts.sensitivePatterns ?? []) {
+				if (pattern && fileLower.includes(pattern.toLowerCase())) throw new Error(`保存路径命中敏感目标（${pattern}）。`);
+			}
 			try {
 				await link(temporary, file);
 				return path.relative(opts.stateDir, file);
@@ -320,16 +326,24 @@ export class AttachmentInbox {
 				return;
 			}
 			// 主会话带图轮交接：视觉模型已配置时 caption 消息路由进主会话（视觉模型整轮处理，
-			// 保留聊天上下文）；交接失败/未注入回退附件流程（caption 永远有出口）。
+			// 保留聊天上下文）；交接失败/未注入回退附件流程（caption 永远有出口；若已 abort 则不再二次触发）。
 			let result: string | undefined;
+			let handedOff = false;
 			if (this.options.onVisionHandoff) {
 				try {
-					result = await this.options.onVisionHandoff({ message: job.message, file, caption, signal: job.controller.signal }) ?? undefined;
+					const handoffReply = await this.options.onVisionHandoff({ message: job.message, file, caption, signal: job.controller.signal });
+					if (handoffReply !== null && handoffReply !== undefined) {
+						result = handoffReply;
+						handedOff = true;
+					}
 				} catch (error) {
+					if (job.controller.signal.aborted) return;
 					log.warn("[attachment] vision handoff failed; falling back to attachment flow:", (error as Error).message);
 				}
 			}
+			if (job.controller.signal.aborted) return;
 			if (result === undefined) result = await this.processImage(job, file, caption);
+			if (handedOff) job.handedOffToMain = true;
 			await this.notify(job, `${ICON.note} 图片任务 ${jobLabel(job)}\n\n${result}\n\n可继续就这张图提问，或发 /attachment 查看选项。`);
 		}));
 		const label = attachment.kind === "image" ? "图片" : "附件";
@@ -416,6 +430,9 @@ export class AttachmentInbox {
 		if (job.work) return `${ICON.info} 任务 ${jobLabel(job)} 正在后台${job.summarizing ? "总结" : "处理"}附件。`;
 		if (status) return this.menu(job, file);
 		if (file.imageMime) {
+			// 已交接给主会话的带图轮：普通后续文本放回主会话（主会话已持有图片上下文与全部工具），
+			// 仅明确保存请求（parseSaveRequest）或 /attachment 菜单由附件模块接管。
+			if (job.handedOffToMain && !parseSaveRequest(input)) return null;
 			if (intent === "3") return `${ICON.info} ${this.options.image?.unavailable(message) ?? "请直接输入你的问题，我会根据当前图片回答。"}`;
 			return this.track(job, this.processImage(job, file, input, intent));
 		}

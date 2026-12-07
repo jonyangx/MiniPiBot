@@ -235,7 +235,8 @@ export function engineSpawnSpec(executable: string, args: string[], opts?: { pla
 } {
 	const resolution = resolveExecutable(executable, { platform: opts?.platform });
 	if (!resolution.viaCmdExe) return { program: resolution.cmd, args, windowsVerbatimArguments: false };
-	return { program: resolution.cmd, args: cmdExeCommandLine(executable, args).slice(1), windowsVerbatimArguments: true };
+	const line = cmdExeCommandLine(resolution.cmd, args);
+	return { program: line[0]!, args: line.slice(1), windowsVerbatimArguments: true };
 }
 
 /** 编码命令环境（BRD-013 R1 迁入 src/infra/platform.ts——POSIX 白名单 PATH 逐字节不变；win32 最小白名单不再继承宿主密钥）。 */

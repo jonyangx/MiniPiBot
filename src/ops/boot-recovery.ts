@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
-import { atomicReplace } from "../infra/platform.ts";
+import { atomicReplace, restrictToOwner } from "../infra/platform.ts";
 import { bootReadyPath, readTransaction, type RepairTransaction } from "./self-repair-store.ts";
 
 /**
@@ -25,10 +26,11 @@ export interface BootReady {
 export function writeBootReady(config: AppConfig, opts: { repairId: string; pid: number; commit: string }): void {
 	const payload: BootReady = { ...opts, at: Date.now() };
 	const file = bootReadyPath(config.stateDir);
-	const tmp = `${file}.tmp`;
+	const tmp = `${file}.${randomUUID()}.tmp`;
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	fs.writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+	fs.writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600, flag: "wx" });
 	atomicReplace(tmp, file);
+	try { restrictToOwner(file); } catch { /* best effort */ }
 	log.info("[self-repair] boot-ready 握手完成", { repairId: opts.repairId, pid: opts.pid });
 }
 
