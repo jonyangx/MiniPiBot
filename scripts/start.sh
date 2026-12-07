@@ -47,11 +47,17 @@ start() {
     fi
     nohup "$bin" run >> "$log_file" 2>&1 </dev/null &
     pid=$!
-    sleep 1
-    if ! identity=$(process_identity "$pid"); then
-        printf 'MiniPiBot 启动失败，请查看 %s。\n' "$log_file" >&2
-        return 1
-    fi
+    # 稳定窗口（约 3 秒）：进程在窗口内退出（配置/模型目录致命错误等）即判启动失败。
+    remaining=6
+    while :; do
+        sleep 0.5
+        if ! identity=$(process_identity "$pid"); then
+            printf 'MiniPiBot 启动失败（进程已退出），请查看 %s。\n' "$log_file" >&2
+            return 1
+        fi
+        remaining=$((remaining - 1))
+        [ "$remaining" -gt 0 ] || break
+    done
     printf '%s %s\n' "$pid" "$identity" > "$lock_dir/pid"
     mv -f "$lock_dir/pid" "$pid_file"
     # BRD-012 R6/D4：自修事务处于 restarting 时拉起启动看门狗（就绪窗口内无握手即回滚）。
@@ -88,6 +94,8 @@ stop() {
 case "${1:-start}" in
     start) start ;;
     stop) stop ;;
-    restart) stop && start ;;
+    restart)
+        stop && start && printf '✅ MiniPiBot 重启成功（PID %s）。\n' "$pid"
+        ;;
     *) printf '用法：%s [start|stop|restart]\n' "$0" >&2; exit 2 ;;
 esac
