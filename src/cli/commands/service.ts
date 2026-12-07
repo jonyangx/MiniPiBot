@@ -11,6 +11,7 @@ import {
 	daemonStart,
 	daemonStop,
 	isPidAlive,
+	launcherPidPath,
 	readPidEntry,
 	resolveBackend,
 	restartService,
@@ -45,9 +46,13 @@ function serviceRunning(config: AppConfig): { running: boolean; pid?: number; ba
 		const cap = systemctlCapture(["is-active", "--quiet"], platformId());
 		return { running: cap.status === 0, backend };
 	}
+	// 存活判定：服务 pid 文件（内置守护进程）优先；无存活记录再查 launcher.pid
+	// （start.sh 脚本托管形态——其进程只写 launcher.pid，不查会误报「已停止」）。
 	const entry = readPidEntry(config);
-	const pid = entry?.pid ?? null;
-	return { running: pid !== null && isPidAlive(pid), pid: pid ?? undefined, backend };
+	if (entry && isPidAlive(entry.pid)) return { running: true, pid: entry.pid, backend };
+	const launcher = readPidEntry(config, launcherPidPath(config));
+	if (launcher && isPidAlive(launcher.pid)) return { running: true, pid: launcher.pid, backend };
+	return { running: false, backend };
 }
 
 /** R3.1：聚合状态视图（文本与 --json 同源；无明文凭据）。 */

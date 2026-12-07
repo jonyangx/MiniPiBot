@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -434,4 +435,33 @@ test("session clear --scope：按真实 sanitizeId(chatKey) 定位并清理对�
 	const res = await run(["--yes", "session", "clear", "--scope", chatKey]);
 	assert.equal(res.code, EXIT.ok);
 	assert.ok(!fs.existsSync(realDir));
+});
+
+test("status：launcher.pid（start.sh 脚本托管）存活进程应报运行中，无存活 pid 记录才报已停止", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	// 无任何 pid 记录 → 已停止（LSB 退出码 3）
+	const stopped = await run(["status"]);
+	assert.equal(stopped.code, EXIT.notRunning);
+	assert.match(stopped.stdout, /已停止/);
+
+	// 脚本托管形态：launcher.pid 指向存活进程（用测试进程自身）→ 运行中（退出码 0）
+	fs.writeFileSync(path.join(stateDir, "launcher.pid"), `${process.pid} Mon_Dec_7_21:11:58_2026_test`);
+	const live = await runJson(["status"]);
+	assert.equal(live.code, EXIT.ok);
+	assert.equal(live.json.ok, true);
+	const data = live.json.data as { running: boolean; pid?: number; backend: string };
+	assert.equal(data.running, true);
+	assert.equal(data.pid, process.pid);
+	const liveText = await run(["status"]);
+	assert.match(liveText.stdout, /运行中/);
+
+	// 服务 pid 文件（死 pid）不遮蔽 launcher 判定：minipibot.pid 失效仍回退 launcher.pid
+	const exited = spawnSync(process.execPath, ["-e", ""]);
+	const deadPid = exited.pid ?? 0;
+	assert.ok(deadPid > 0);
+	fs.writeFileSync(path.join(stateDir, "minipibot.pid"), String(deadPid));
+	const fallback = await runJson(["status"]);
+	assert.equal(fallback.code, EXIT.ok);
+	assert.equal((fallback.json.data as { running: boolean; pid?: number }).pid, process.pid);
 });
