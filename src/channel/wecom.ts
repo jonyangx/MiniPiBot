@@ -255,11 +255,18 @@ export class WeComBotClient {
 		}
 	}
 
-	/** 媒体上传 → media_id（图片生成投递链路；SDK/transport 不支持时明确报错，不静默）。 */
+	/** 媒体上传 → media_id（图片生成投递链路；SDK/transport 不支持时明确报错，不静默）。
+	 * filename 为 SDK upload_media_init 必需字段（服务端 errcode=40058 拒绝缺失请求），
+	 * 缺失时本地 fail-fast，不做注定失败的服务端往返。 */
 	async uploadMedia(fileBuffer: Buffer, mediaType: string, filename?: string): Promise<string> {
 		if (!this.transport.uploadMedia) throw new Error("当前企微通道不支持媒体上传（uploadMedia 缺失）。");
+		if (!filename) throw new Error("企微媒体上传缺少 filename（upload_media_init 必需字段——调用方须传产物文件名）。");
 		const result = await this.transport.uploadMedia(fileBuffer, { type: mediaType, filename });
-		return result.media_id;
+		const mediaId = (result as { media_id?: unknown } | undefined)?.media_id;
+		if (typeof mediaId !== "string" || !mediaId) {
+			throw new Error(`企微媒体上传响应缺少 media_id：${JSON.stringify(result)?.slice(0, 200) ?? "undefined"}`);
+		}
+		return mediaId;
 	}
 
 	/** 主动推送媒体消息（chatid + mediaType + media_id）。 */

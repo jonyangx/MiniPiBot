@@ -208,7 +208,7 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 							maxUploadBytes: config.maxUploadBytes,
 							guard: deps.deliveryGuard ?? (() => true),
 							sendMedia: deps.mediaTransport.sendMedia,
-							uploadMedia: (buffer, mediaType) => deps.mediaTransport!.uploadMedia(buffer, mediaType),
+							uploadMedia: (buffer, mediaType, filename) => deps.mediaTransport!.uploadMedia(buffer, mediaType, filename),
 						});
 						return delivery.text;
 					}
@@ -225,9 +225,10 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 								maxUploadBytes: config.maxUploadBytes,
 								guard: deps.deliveryGuard ?? (() => true),
 								sendMedia: deps.mediaTransport.sendMedia,
-								uploadMedia: (buffer, mediaType) => deps.mediaTransport!.uploadMedia(buffer, mediaType),
+								uploadMedia: (buffer, mediaType, filename) => deps.mediaTransport!.uploadMedia(buffer, mediaType, filename),
 							});
-							return delivery.ok ? `${outcome.text}\n${delivery.text}` : `${outcome.text}\n投递失败：${delivery.text}`;
+							// delivery.text 自带结论前缀（已投递/投递失败/投递被拒/REJECTED）——不再叠「投递失败：」。
+							return `${outcome.text}\n${delivery.text}`;
 						}
 					}
 					return outcome.text;

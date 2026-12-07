@@ -293,13 +293,13 @@ test("generate 成功自动投递当前聊天（宿主映射目标，模型不�
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-auto-"));
 	try {
 		mediaConfig(dir, { enabled: true, provider: "fakegen", maxActionsPerDay: 5 });
-		const uploads: Array<{ type: string; bytes: number }> = [];
+		const uploads: Array<{ type: string; bytes: number; filename?: string }> = [];
 		const sends: Array<{ chatid: string; mediaType: string; mediaId: string }> = [];
 		const { tool } = mediaHarness(dir, {
 			deliveryGuard: () => true,
 			mediaTransport: {
-				uploadMedia: async (buffer, type) => {
-					uploads.push({ type, bytes: buffer.length });
+				uploadMedia: async (buffer, type, filename) => {
+					uploads.push({ type, bytes: buffer.length, filename });
 					return "MEDIA_ID_1234567890";
 				},
 				sendMedia: async (chatid, mediaType, mediaId) => { sends.push({ chatid, mediaType, mediaId }); },
@@ -310,9 +310,42 @@ test("generate 成功自动投递当前聊天（宿主映射目标，模型不�
 			const result = await call(tool, { op: "generate_image", prompt: "一只猫" });
 			assert.match(result.content[0]!.text, /已生成图片/);
 			assert.match(result.content[0]!.text, /已投递 image 到 admin/, "自动投递当前聊天");
-			assert.deepEqual(uploads, [{ type: "image", bytes: 8 }]);
+			assert.equal(uploads.length, 1);
+			assert.equal(uploads[0]!.type, "image");
+			assert.equal(uploads[0]!.bytes, 8);
+			assert.match(uploads[0]!.filename ?? "", /^gen-.*\.png$/, "uploadMedia 收到产物 basename 作 filename（企微 upload_media_init 必需）");
 			assert.deepEqual(sends, [{ chatid: "admin", mediaType: "image", mediaId: "MEDIA_ID_1234567890" }], "调用序 uploadMedia→sendMedia");
 			assert.equal(readDailyUsage(dir, new Date().toISOString().slice(0, 10)), 1, "额度仅 generate 计 1，投递不计");
+		})().finally(() => rmSync(dir, { recursive: true, force: true }));
+	} catch (err) {
+		rmSync(dir, { recursive: true, force: true });
+		throw err;
+	}
+});
+
+test("投递错误提取：SDK ack 帧对象（errcode/errmsg，非 Error 实例）→ 清晰文案不抛 TypeError", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-frame-"));
+	try {
+		mediaConfig(dir, { enabled: true, provider: "fakegen", maxActionsPerDay: 5 });
+		return (async () => {
+			const seen: Array<{ type: string; filename?: string }> = [];
+			const { tool } = mediaHarness(dir, {
+				deliveryGuard: () => true,
+				mediaTransport: {
+					uploadMedia: async (_buffer, type, filename) => {
+						seen.push({ type, filename });
+						// 复现企微 SDK 形态：upload_media_init 被拒时 reject 原始帧对象（非 Error 实例）
+						throw { errcode: 40058, errmsg: "missing field `body.filename`. invalid Request Parameter" };
+					},
+					sendMedia: async () => {},
+					resolveTarget: () => "admin",
+				},
+			});
+			const result = await call(tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(result.content[0]!.text, /已生成图片/, "生成终态不被投递失败否定");
+			assert.match(result.content[0]!.text, /投递失败.*errcode=40058.*body\.filename/, "帧对象错误提取为可读文案");
+			assert.doesNotMatch(result.content[0]!.text, /Cannot read properties/, "不再泄漏 TypeError");
+			assert.match(seen[0]!.filename ?? "", /^gen-.*\.png$/, "uploadMedia 收到产物 basename 作 filename");
 		})().finally(() => rmSync(dir, { recursive: true, force: true }));
 	} catch (err) {
 		rmSync(dir, { recursive: true, force: true });

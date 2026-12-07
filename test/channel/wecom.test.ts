@@ -548,6 +548,19 @@ test("transport 缺 uploadMedia/sendMediaMessage → 明确报错不静默；具
 	assert.deepEqual(sends, [{ chatid: "chat-abc", mediaType: "image", mediaId: "MEDIA_ID_ABC" }]);
 });
 
+test("uploadMedia fail-fast：缺 filename 拒（upload_media_init 必需，40058 根因）；响应缺 media_id 明确报错", async () => {
+	const { client, transport } = setup();
+	let called = 0;
+	(transport as unknown as { uploadMedia: unknown }).uploadMedia = async () => {
+		called += 1;
+		return { media_id: "M" };
+	};
+	await assert.rejects(client.uploadMedia(Buffer.from("x"), "image"), /缺少 filename/);
+	assert.equal(called, 0, "缺 filename 本地 fail-fast，不做注定失败的服务端往返");
+	(transport as unknown as { uploadMedia: unknown }).uploadMedia = async () => ({});
+	await assert.rejects(client.uploadMedia(Buffer.from("x"), "image", "pic.png"), /缺少 media_id/);
+});
+
 test("resolveDeliveryTarget：单聊 userid / 群聊 chatid / 非 chatKey 形态 undefined", () => {
 	const { client } = setup();
 	assert.equal(client.resolveDeliveryTarget("bot1:u:zhang"), "zhang");

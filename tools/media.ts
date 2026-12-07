@@ -154,7 +154,9 @@ export function mediaTypeFromMime(mime: string): "file" | "image" | "voice" | "v
 	return "file";
 }
 
-/** 投递执行（uploadMedia + sendMediaMessage——guardDelivery 撤权前置 + DeliveryReceipt 回执）。 */
+/** 投递执行（uploadMedia + sendMediaMessage——guardDelivery 撤权前置 + DeliveryReceipt 回执）。
+ * uploadMedia 回调收到 filename（产物 basename）——企微 SDK upload_media_init 必需字段，
+ * 缺失会被服务端以 errcode=40058 拒绝（2026-12 生图投递实测）。 */
 export async function deliverMedia(opts: {
 	stateDir: string;
 	artifactPath: string;
@@ -163,7 +165,7 @@ export async function deliverMedia(opts: {
 	maxUploadBytes: number;
 	guard: () => boolean;
 	sendMedia: (chatid: string, mediaType: "file" | "image" | "voice" | "video", mediaId: string) => Promise<void>;
-	uploadMedia: (fileBuffer: Buffer, mediaType: string) => Promise<string>;
+	uploadMedia: (fileBuffer: Buffer, mediaType: string, filename: string) => Promise<string>;
 }): Promise<{ ok: boolean; text: string }> {
 	const oversize = validateUploadSize(opts.artifactPath, opts.maxUploadBytes);
 	if (oversize) return { ok: false, text: `REJECTED: ${oversize}` };
@@ -177,14 +179,34 @@ export async function deliverMedia(opts: {
 	}, opts.guard);
 	if (!allowed) return { ok: false, text: "投递被拒：目标撤权复查不通过（not_sent，0 发送）。" };
 	try {
-		const mediaId = await opts.uploadMedia(buffer, mediaType);
+		const mediaId = await opts.uploadMedia(buffer, mediaType, path.basename(opts.artifactPath));
 		await opts.sendMedia(opts.targetChatid, mediaType, mediaId);
 		settleDelivery(opts.stateDir, "media/deliveries.json", sendKey, "delivered");
 		return { ok: true, text: `已投递 ${mediaType} 到 ${opts.targetChatid}（mediaId=${mediaId.slice(0, 12)}…）。` };
 	} catch (err) {
-		settleDelivery(opts.stateDir, "media/deliveries.json", sendKey, "failed", (err as Error).message);
-		return { ok: false, text: `投递失败：${(err as Error).message.slice(0, 200)}（执行终态与投递终态独立——可经 deliver 重投恰 1 次）。` };
+		const detail = mediaErrorMessage(err);
+		settleDelivery(opts.stateDir, "media/deliveries.json", sendKey, "failed", detail);
+		return { ok: false, text: `投递失败：${detail.slice(0, 200)}（执行终态与投递终态独立——可经 deliver 重投恰 1 次）。` };
 	}
+}
+
+/** 投递链错误消息提取：企微 SDK 对 ack 错误 reject 的是原始帧对象（errcode/errmsg，非 Error 实例），
+ * 直接 (err as Error).message 会得 undefined 再 .slice 抛 TypeError 掩盖真实原因（2026-12 实测）。 */
+export function mediaErrorMessage(err: unknown): string {
+	if (err instanceof Error && err.message) return err.message;
+	if (typeof err === "object" && err !== null) {
+		const e = err as { errmsg?: unknown; errcode?: unknown; message?: unknown };
+		if (typeof e.errmsg === "string" && e.errmsg) {
+			return typeof e.errcode === "number" ? `errcode=${e.errcode} ${e.errmsg}` : e.errmsg;
+		}
+		if (typeof e.message === "string" && e.message) return e.message;
+		try {
+			return JSON.stringify(err);
+		} catch {
+			return String(err);
+		}
+	}
+	return String(err);
 }
 
 /* ---------------- openai-images provider（图片生成，多模型自适应切换 2026-12） ---------------- */
