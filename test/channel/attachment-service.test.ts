@@ -24,8 +24,13 @@ function modelOf(provider: string, id: string, input: string[]): BotModel {
 const TEXT_ONLY = modelOf("anthropic", "haiku", ["text"]);
 const VISION = modelOf("minimax", "vision-1", ["text", "image"]);
 
-function harness(dir: string, model: BotModel, deps: Partial<Parameters<typeof createAttachmentInbox>[2]> = {}) {
-	const config = { ...fakeConfig(dir), adminUserids: ["admin"] };
+function harness(
+	dir: string,
+	model: BotModel,
+	deps: Partial<Parameters<typeof createAttachmentInbox>[2]> = {},
+	configOverrides: Record<string, unknown> = {},
+) {
+	const config = { ...fakeConfig(dir), adminUserids: ["admin"], ...configOverrides };
 	const notified: Array<{ text: string }> = [];
 	const inbox = createAttachmentInbox(config, { modelRuntime: {}, model } as never, {
 		notify: async (_m, text) => { notified.push({ text }); },
@@ -102,6 +107,22 @@ test("imageModel 全部回退到默认模型且不支持图片 → IMAGE_MODEL_H
 		assert.match(reply!, /当前模型不支持图片/);
 		assert.match(reply!, /minipibot model set-vision <provider>\/<模型ID>/, "文案指到角色化配置入口");
 		assert.match(reply!, /input.*text.*image|\"input\"/, "文案提示 models.json 能力声明");
+	})();
+});
+
+test("帮助文案按根因分档：vision 已配置但解析失败 → 专项文案直指条目声明（非通用指引）", (t) => {
+	const dir = stateDir(t);
+	seedImageJob(dir);
+	// 角色键已配置（config.visionModel）但 resolveVisionModel fail-open 返回 undefined
+	//（条目缺 "input":["text","image"] 或目录无此模型）→ 三级链全灭，此时给专项文案而非通用指引，
+	// 避免「照提示 set-vision 做了还是同一条提示」的死循环。
+	const { inbox } = harness(dir, TEXT_ONLY, { visionModel: () => undefined }, { visionModel: "minimax/vision-1" });
+	return (async () => {
+		await inbox.restore();
+		const reply = await inbox.handleText(message, "3");
+		assert.match(reply!, /视觉模型已配置为 minimax\/vision-1/, "专项文案点出已配置的角色键");
+		assert.match(reply!, /"input": \["text","image"\]/, "专项文案直指条目声明缺失");
+		assert.doesNotMatch(reply!, /当前模型不支持图片/, "不再给通用指引（已配置场景）");
 	})();
 });
 

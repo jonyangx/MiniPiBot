@@ -456,12 +456,24 @@ export function adminRemove(stateDir: string, userid: string): string {
 
 /* ================= 命令对象 ================= */
 
-/** setup 兼容入口（R2.4：旧语法 100% 保留）。 */
+/** setup 兼容入口（R2.4：旧语法 100% 保留）。交互终端（TTY）下无参数或 `wizard` 子命令
+ *  进入分步配置向导（provider/模型/角色键）；非 TTY / --json 保持一次性命令行为（脚本兼容）。 */
 export const setupCommand: CliCommand = {
 	name: "setup",
-	summary: "兼容入口：模型/通道/任务/钩子/项目/config 配置（新脚本建议用一级名词命令）",
-	usage: "[--set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway ...]",
-	run: async (ctx) => runDomain(ctx, "setup", (config, args) => dispatchSetup(config, args)),
+	summary: "兼容入口：模型/通道/任务/钩子/项目/config 配置（TTY 直接运行进入分步向导）",
+	usage: "[wizard | --set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway ...]",
+	run: async (ctx) => {
+		const interactive = ctx.io.isTTY && !ctx.flags.json && (ctx.args.length === 0 || ctx.args[0] === "wizard");
+		if (interactive) {
+			const { runSetupWizard } = await import("../setup-wizard.ts");
+			return runSetupWizard(ctx);
+		}
+		if (ctx.args[0] === "wizard") {
+			const out = new Out(ctx.io, ctx.flags);
+			return out.error("setup wizard 需要交互终端（TTY）；非交互环境请用 --set / --add-provider / --add-model / --import-models 或一级名词命令", EXIT.usage);
+		}
+		return runDomain(ctx, "setup", (config, args) => dispatchSetup(config, args));
+	},
 };
 
 /** 「名词 动词」域命令的统一包装：文本/JSON 双输出、用法错误映射退出码 2。 */

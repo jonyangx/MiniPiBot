@@ -74,7 +74,7 @@ export const COMMANDS: CliCommand[] = [
 	lazy("config", { name: "workspace", summary: "编码工作区管理（workspaces.json；全量安全校验）", usage: "[list | add <别名> <绝对路径> | remove <别名>]" }),
 	lazy("config", { name: "sandbox", summary: "编码沙箱查看与永久授权撤销（BRD-004）", usage: "[status | mounts | revoke <路径>]" }),
 	lazy("config", { name: "admin", summary: "管理员查看/配对/移除（env ∪ pairings.json 动态并集）", usage: "[list | pair <配对码> | remove <userid>]" }),
-	lazy("config", { name: "setup", summary: "兼容入口：模型/通道/任务/钩子/项目/config 配置（新脚本建议用一级名词命令）", usage: "[--set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway ...]" }),
+	lazy("config", { name: "setup", summary: "兼容入口：模型/通道/任务/钩子/项目/config 配置（交互终端直接运行进入分步模型配置向导）", usage: "[wizard | --set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway ...]" }),
 	// skill / memory / ops-state / evolution / gateway / doctor / pi
 	lazy("skill", { name: "skill", summary: "skill 管理：list/install/show/remove/versions/rollback", usage: "skill <list | install <目录|gitURL> | show <name> | remove <name> | versions [name] | rollback <name>>" }),
 	lazy("memory", { name: "memory", summary: "长期记忆运维：status/list/search/clear/reindex（BRD-011 同源）", usage: "memory <status | list --scope <chatKey> | search <关键词> [--scope <chatKey>] | clear --scope <chatKey> | reindex>" }),

@@ -33,7 +33,7 @@
             "text",
             "image"
           ],
-          "_role": "视觉/图片生成两用示例：input 必须显式声明 image，否则 MINIPIBOT_VISION_MODEL 解析会拒绝该条目；建议再配 inputLimits.images.resize 控制带图轮的 JSONL 体积（如 { \"maxPixels\": 2000000, \"maxBytes\": 524288 }，字段以 pi SDK schema 为准）"
+          "_role": "视觉示例（pi 官方口径：models.json 条目 input 声明 (\"text\"|\"image\")[]，缺省 [\"text\"]，必须显式声明 image，否则 MINIPIBOT_VISION_MODEL 解析会拒绝该条目）。建议再配 inputLimits.images.resize 控制带图轮的 JSONL 体积，真实字段为 maxWidth/maxHeight/maxBytes/jpegQuality（如 { \"maxWidth\": 1568, \"maxHeight\": 1568, \"maxBytes\": 524288, \"jpegQuality\": 75 }；maxBytes 限 base64 编码后负载，缺省 2000x2000px / 4.5MiB / JPEG q80）"
         }
       ]
     }

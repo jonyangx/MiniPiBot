@@ -121,6 +121,12 @@ export function createAttachmentInbox(config: AppConfig, runtime: AttachmentRunt
 	const maxImageBytes = Math.min(MAX_IMAGE_BYTES, maxBytes);
 	// 图片理解模型三级优先：角色视觉模型（config models.vision）→ 该会话已选模型 → 默认模型。
 	const imageModel = (message: AttachmentMessage) => deps.visionModel?.() ?? deps.selectedModel?.(message) ?? runtime.model;
+	// 图片帮助文案按根因分档（2026-12 反思）：运营者已配置视觉角色键但解析失败（条目缺 image 声明/
+	// 目录无此模型）时，通用指引会让 set-vision 陷入「照做了还是不行」的死循环——专项文案直指条目
+	// 声明缺失；未配置角色键才走通用指引（fail-open 回退语义不变）。
+	const imageHelp = () => config.visionModel && !deps.visionModel?.()
+		? `视觉模型已配置为 ${config.visionModel}，但 models.json 中该条目未声明 "input": ["text","image"]（或目录中不存在该模型），图片处理不可用。请为该条目补上图片输入声明，或用 minipibot model set-vision <provider>/<模型ID> 改指向已声明的模型，重启服务后生效。`
+		: IMAGE_MODEL_HELP;
 	const maxInputTokens = Math.min(8_000, Math.floor(runtime.model.contextWindow / 2));
 	const modelKey = `${runtime.model.provider}/${runtime.model.id}`;
 	const fallbackResolveHost = createFallbackDnsResolver(config.fetchDnsServers ?? []);
@@ -146,7 +152,7 @@ export function createAttachmentInbox(config: AppConfig, runtime: AttachmentRunt
 	};
 	const askImage = async (file: ReceivedAttachment, prompt: string, message: AttachmentMessage, signal: AbortSignal) => {
 		const model = imageModel(message);
-		if (!model.input.includes("image")) throw new Error(IMAGE_MODEL_HELP);
+		if (!model.input.includes("image")) throw new Error(imageHelp());
 		if (!file.imageMime || file.bytes > maxImageBytes) throw new Error("图片大小或类型不符合要求，请压缩图片后重新发送。");
 		if (Buffer.byteLength(prompt) > Math.min(16_000, model.contextWindow * 0.5)) {
 			throw new Error("问题太长，请缩短后重试。");
@@ -193,7 +199,7 @@ export function createAttachmentInbox(config: AppConfig, runtime: AttachmentRunt
 		analyse: (markdown, request, signal) => legacyAsk(JSON.stringify({ markdown, request }), signal),
 		save,
 		image: {
-			unavailable: (message) => imageModel(message).input.includes("image") ? undefined : IMAGE_MODEL_HELP,
+			unavailable: (message) => imageModel(message).input.includes("image") ? undefined : imageHelp(),
 			answer: askImage,
 			save: async (file, request, message, signal) => {
 				const { dir, extra } = parseSaveRequest(request);

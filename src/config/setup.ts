@@ -14,8 +14,14 @@ export interface ProviderEntry {
 	baseUrl?: string;
 	api?: string;
 	apiKey?: string;
-	models?: Array<{ id: string } | string>;
+	models?: Array<{ id: string; input?: string[] } | string>;
 	[name: string]: unknown;
+}
+
+/** 模型条目规格（setup 向导/CLI 逐项输入）：id + 可选 pi 原生 input 能力声明（如 ["text","image"]）。 */
+export interface ModelSpec {
+	id: string;
+	input?: string[];
 }
 
 /** pi 原生 models.json 结构（宽松解析，允许未知字段）。 */
@@ -220,6 +226,40 @@ function assertValidIdentifier(kind: string, value: string): void {
 	}
 }
 
+/** provider 名校验（setup 向导逐字段校验复用）；合法返回 null，否则返回错误文案。 */
+export function validateProviderName(name: string): string | null {
+	try {
+		assertValidIdentifier("provider", name);
+		return null;
+	} catch (err) {
+		return (err as Error).message;
+	}
+}
+
+/** model id 校验（宽松规则，允许 : / 等路由字符）；合法返回 null，否则返回错误文案。 */
+export function validateModelId(id: string): string | null {
+	try {
+		assertValidIdentifier("model", id);
+		return null;
+	} catch (err) {
+		return (err as Error).message;
+	}
+}
+
+/** baseUrl 校验（http/https 绝对地址）；合法返回 null，否则返回错误文案。 */
+export function validateBaseUrl(url: string): string | null {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return `baseUrl 非法："${url}"（需 http(s):// 开头的绝对地址，如 https://api.example.com/v1）`;
+	}
+	if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname) {
+		return `baseUrl 非法："${url}"（需 http(s):// 开头的绝对地址，如 https://api.example.com/v1）`;
+	}
+	return null;
+}
+
 /**
 /**
  * 生效模型列表（BRD-006 R6：config.json models.enabled；旧 models.enabled.json 已迁移）：
@@ -315,9 +355,8 @@ export function clearRoleModel(stateDir: string, role: "vision" | "imageGen"): S
 /** 校验可选 baseUrl / apiKey / api：非法值抛错（不静默丢弃）。 */
 function sanitizeOptionalFields(opts?: { baseUrl?: string; apiKey?: string; api?: string }): void {
 	if (opts?.baseUrl !== undefined) {
-		let url: URL;
-		try { url = new URL(opts.baseUrl); } catch { throw new Error("baseUrl 非法"); }
-		if (!["http:", "https:"].includes(url.protocol) || !url.hostname) throw new Error("baseUrl 非法");
+		const err = validateBaseUrl(opts.baseUrl);
+		if (err) throw new Error(err);
 	}
 	if (opts?.apiKey !== undefined && (typeof opts.apiKey !== "string" || !opts.apiKey.trim())) {
 		throw new Error("apiKey 非法：不能为空字符串（省略即不写）");
@@ -328,14 +367,23 @@ function sanitizeOptionalFields(opts?: { baseUrl?: string; apiKey?: string; api?
 }
 
 /**
+ * 归一化模型条目：string → {id}；ModelSpec → {id, input?}（仅当 input 非空数组时写入，
+ * pi 默认 ["text"] 不落冗余字段）。
+ */
+function normalizeModelSpec(m: string | ModelSpec): { id: string; input?: string[] } {
+	if (typeof m === "string") return { id: m };
+	return m.input?.length ? { id: m.id, input: [...m.input] } : { id: m.id };
+}
+
+/**
  * 添加或合并一个 provider 条目：只写给出的字段，保留既有 provider 的全部字段
- * （含未知字段）；models 列表在原基础上追加去重。已存在且无任何新字段时报错提示
- * （用 addModel 加模型）。返回写入后的 SetupResult。
+ * （含未知字段）；models 列表在原基础上追加去重（条目支持 string 或 {id, input}）。
+ * 已存在且无任何新字段时报错提示（用 addModel 加模型）。返回写入后的 SetupResult。
  */
 export function addProvider(
 	modelsPath: string,
 	name: string,
-	opts?: { baseUrl?: string; apiKey?: string; api?: string; models?: string[] },
+	opts?: { baseUrl?: string; apiKey?: string; api?: string; models?: Array<string | ModelSpec> },
 ): SetupResult {
 	assertValidIdentifier("provider", name);
 	sanitizeOptionalFields(opts);
@@ -358,11 +406,17 @@ export function addProvider(
 	if (!Array.isArray(modelIds)) throw new Error("models 必须是数组");
 	if (entry.models !== undefined && !Array.isArray(entry.models)) throw new Error("已有 models 非法，拒绝覆盖");
 	if (modelIds.length) {
-		for (const id of modelIds) assertValidIdentifier("model", id);
+		for (const m of modelIds) assertValidIdentifier("model", typeof m === "string" ? m : m?.id);
 		const list = [...(entry.models ?? [])];
 		const ids = new Set(providerModelIds(entry));
 		let added = 0;
-		for (const id of modelIds) if (!ids.has(id)) { list.push({ id }); ids.add(id); added++; }
+		for (const m of modelIds) {
+			const id = typeof m === "string" ? m : m.id;
+			if (ids.has(id)) continue;
+			list.push(normalizeModelSpec(m));
+			ids.add(id);
+			added++;
+		}
 		entry.models = list;
 		updates.push(`models(${added} 新增)`);
 	}
@@ -386,8 +440,9 @@ export function addProvider(
 /**
  * 向指定 provider 追加一个模型（保留 models 列表其余形态与 provider 全部字段）；
  * provider 不存在时报错（先 addProvider）。重复 id 抛错，避免静默覆盖。
+ * opts.input 可选：写入 pi 原生 input 能力声明（如 ["text","image"]，视觉模型）。
  */
-export function addModel(modelsPath: string, providerName: string, modelId: string, opts?: { baseUrl?: string; apiKey?: string; api?: string }): SetupResult {
+export function addModel(modelsPath: string, providerName: string, modelId: string, opts?: { baseUrl?: string; apiKey?: string; api?: string; input?: string[] }): SetupResult {
 	assertValidIdentifier("provider", providerName);
 	assertValidIdentifier("model", modelId);
 	sanitizeOptionalFields(opts);
@@ -402,7 +457,7 @@ export function addModel(modelsPath: string, providerName: string, modelId: stri
 	const current = providerModelIds(entry);
 	if (current.includes(modelId)) throw new Error(`模型 "${modelId}" 已存在于 provider "${providerName}"（无需重复添加）`);
 	const list = Array.isArray(entry.models) ? [...entry.models] : [];
-	list.push({ id: modelId });
+	list.push(normalizeModelSpec({ id: modelId, input: opts?.input }));
 	const next: ProviderEntry = { ...entry, models: list };
 	if (opts?.baseUrl !== undefined) next.baseUrl = opts.baseUrl;
 	if (opts?.apiKey !== undefined) next.apiKey = opts.apiKey;
@@ -423,9 +478,9 @@ export function addModel(modelsPath: string, providerName: string, modelId: stri
  * 否则 copy-global 复制的条目永远无法经 --add-model 启用）并启用进 /models 生效列表
  * （cli 侧紧随 enableModel）。目录没有则新增。
  */
-export function ensureModel(modelsPath: string, providerName: string, modelId: string): SetupResult {
+export function ensureModel(modelsPath: string, providerName: string, modelId: string, opts?: { input?: string[] }): SetupResult {
 	try {
-		return addModel(modelsPath, providerName, modelId);
+		return addModel(modelsPath, providerName, modelId, opts);
 	} catch (err) {
 		if (!/已存在于 provider/.test((err as Error).message)) throw err;
 		return {
