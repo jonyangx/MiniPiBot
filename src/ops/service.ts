@@ -76,6 +76,24 @@ export function clearPidFile(config: AppConfig): void {
 	fs.rmSync(pidFilePath(config), { force: true });
 }
 
+/**
+ * launcher.pid 专用条目读取：start.sh 写入的身份是原始 ps 输出（`<pid> <lstart…> <comm>`，
+ * 含空格、未 canonical 化）——`readPidEntry` 按空白切分只会取到第一个 token，故这里
+ * 首个空白后的整体视为身份（与 writePidFile 的 canonical 单 token 形态同样兼容）。
+ */
+export function readLauncherPidEntry(config: AppConfig): PidEntry | null {
+	try {
+		const raw = fs.readFileSync(launcherPidPath(config), "utf8").trim();
+		const match = /^(\d+)(?:\s+(.+))?$/.exec(raw);
+		if (!match) return null;
+		const pid = Number(match[1]);
+		if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+		return match[2] ? { pid, identity: match[2] } : { pid };
+	} catch {
+		return null;
+	}
+}
+
 /** pid 文件身份规范形态：darwin lstart 含空格（"Mon Dec  3 …"）——空格折叠为 `_`，
  * 写入与比对两侧同函数（信息有损但稳定性/唯一性保持，防复用判定不受影响）。 */
 function canonicalIdentity(identity: string): string {
@@ -284,13 +302,47 @@ export function spawnRestart(config: AppConfig): boolean {
 }
 
 /**
+ * daemonRestartDetached 的停机目标选择：minipibot.pid 优先（身份校验，防 pid 复用盲杀），
+ * launcher 托管旧实例兜底（isLauncherManaged 身份已验——Node 重启器误派发到脚本托管部署
+ * 时不再跳过等待直启，那会让 serveMain 守卫 fatal、旧实例兜底退出后全灭，2026-12-07）。
+ * 返回 undefined = 对端不在或无法确认，直接 daemonStart。
+ */
+export function resolveRestartStopTarget(deps: {
+	daemonEntry: PidEntry | null;
+	launcherEntry: PidEntry | null;
+	selfPid: number;
+	isAlive(pid: number): boolean;
+	identityCheck(pid: number): "match" | "mismatch" | "unknown" | "gone";
+	launcherManaged(): boolean;
+}): number | undefined {
+	const daemonPid = deps.daemonEntry?.pid;
+	if (
+		daemonPid !== undefined && daemonPid !== deps.selfPid && deps.isAlive(daemonPid)
+		&& deps.identityCheck(daemonPid) !== "mismatch"
+	) {
+		return daemonPid;
+	}
+	if (deps.launcherManaged()) {
+		const launcherPid = deps.launcherEntry?.pid;
+		if (launcherPid !== undefined && launcherPid !== deps.selfPid && deps.isAlive(launcherPid)) return launcherPid;
+	}
+	return undefined;
+}
+
+/**
  * restart --detached 子进程主体：等旧 pid 退出（控制通道/SIGTERM 优雅关停，≤130s，
  * 超时 killTree + recordForcedStop）→ self-repair restarting 时拉 boot-guard → daemonStart。
  */
 export async function daemonRestartDetached(config: AppConfig): Promise<number> {
-	const entry = readPidEntry(config);
-	const pid = entry?.pid;
-	if (pid && pid !== process.pid && isPidAlive(pid) && checkPidIdentity(config, pid) !== "mismatch") {
+	const pid = resolveRestartStopTarget({
+		daemonEntry: readPidEntry(config),
+		launcherEntry: readLauncherPidEntry(config),
+		selfPid: process.pid,
+		isAlive: isPidAlive,
+		identityCheck: (p) => checkPidIdentity(config, p),
+		launcherManaged: () => isLauncherManaged(config),
+	});
+	if (pid) {
 		const viaChannel = (await sendControlCommand(config, "shutdown", { reason: "restart" }).catch(() => ({ ok: false, detail: "通道异常" }))).ok;
 		if (viaChannel) log.info("[service] restart stop via control channel");
 		else {
@@ -311,15 +363,46 @@ export async function daemonRestartDetached(config: AppConfig): Promise<number> 
 }
 
 /**
- * launcher 脚本托管判定：launcher.pid 记录的 pid == process.ppid——本进程就是
- * scripts/start.sh 派生的启动器直接拉起的实例。用亲子关系而非身份指纹比对：
- * start.sh 的身份格式（ps lstart+comm）与 platform.processIdentity（linux /proc
- * starttime、darwin lstart）跨平台不一致，身份比对在 Pi 上必然失配；pid 复用场景下
- * launcher.pid 指向的进程不可能是我们的父进程（ppid 是事实关系，不是猜测）。
+ * start.sh 同源进程身份读取（LC_ALL=C ps -p <pid> -o stat= -o lstart= -o comm=，与
+ * scripts/start.sh 的 process_identity 逐字段同口径）。返回 null = 进程不存在或僵尸。
+ * launcher.pid 的记录方与比对方都用这个格式——不存在 minipibot.pid 那种跨平台指纹
+ * 不一致问题（platform.processIdentity 是 /proc/lstart 两套格式，这里两侧都是 ps）。
  */
-export function isLauncherManaged(config: AppConfig): boolean {
-	const pid = readPidEntry(config, launcherPidPath(config))?.pid;
-	return pid !== undefined && pid === process.ppid && isPidAlive(pid);
+export function launcherProcessIdentity(pid: number): string | null {
+	if (platformId() === "win32") return null;
+	try {
+		const res = spawnSync("ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart=", "-o", "comm="], {
+			encoding: "utf8",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const out = res.stdout?.trim();
+		if (res.status !== 0 || !out) return null;
+		const [stat, ...rest] = out.split(/\s+/);
+		if (!stat || stat.startsWith("Z")) return null; // 僵尸/空：与 start.sh read_running_pid 同口径
+		const identity = rest.join(" ");
+		return identity ? canonicalIdentity(identity) : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * launcher 脚本托管判定（scripts/start.sh 拉起的实例 / 部署处于脚本托管形态）：
+ * launcher.pid 记录的 pid 指向存活进程、且身份与记录一致（start.sh `$!` = serve 进程
+ * 自身——不是父 shell，旧实现误比 process.ppid 恒假导致 /update 重启全灭，2026-12-07）。
+ * 身份用 start.sh 同源 ps 格式比对：pid 复用（陈旧 launcher.pid 恰好命中新进程）会被
+ * 身份不匹配拦下，绝不误判；serve 进程自指（pid == process.pid）同样过身份校验。
+ * 旧单数格式（无身份）仅认自指；身份无法确认（非自指 + 无身份/比对失败）一律不算。
+ */
+export function isLauncherManaged(
+	config: AppConfig,
+	deps: { identityOf?: (pid: number) => string | null } = {},
+): boolean {
+	const entry = readLauncherPidEntry(config);
+	if (!entry) return false;
+	if (!entry.identity) return entry.pid === process.pid; // 旧单数格式：无身份可比，仅认自指
+	const current = (deps.identityOf ?? launcherProcessIdentity)(entry.pid);
+	return current !== null && current === canonicalIdentity(entry.identity);
 }
 
 /** /restart 与 /update 末尾的重启策略（按部署形态自动选择）。 */
@@ -330,7 +413,8 @@ export interface RestartStrategy {
 }
 
 /**
- * 重启策略解析（进程装配时解析一次，生命周期内部署形态固定）：
+ * 重启策略解析（/restart //update 触发时懒解析——start.sh 在 ~3s 稳定窗口后才写
+ * launcher.pid，装配期读不到文件会把脚本托管部署误判成 daemon，2026-12-07）：
  * - systemd 托管 → systemd：优雅退出交 Restart=always 拉起（执行 restart.sh 会脱离
  *   systemd 产生双实例）；
  * - launcher 脚本托管（scripts/start.sh）→ launcher-script：执行 restart.sh（Node
@@ -341,12 +425,12 @@ export interface RestartStrategy {
 export function resolveRestartStrategy(
 	config: AppConfig,
 	compiledExecutable?: string,
-	deps: { exists?: (p: string) => boolean; platform?: string } = {},
+	deps: { exists?: (p: string) => boolean; platform?: string; identityOf?: (pid: number) => string | null } = {},
 ): RestartStrategy {
 	const exists = deps.exists ?? ((p: string) => fs.existsSync(p));
 	const platform = deps.platform ?? platformId();
 	if (resolveBackend(exists, platform) === "systemd") return { mode: "systemd" };
-	if (platform !== "win32" && isLauncherManaged(config)) {
+	if (platform !== "win32" && isLauncherManaged(config, { identityOf: deps.identityOf })) {
 		const candidates = [
 			compiledExecutable ? path.join(path.dirname(compiledExecutable), "restart.sh") : undefined,
 			path.join(config.repoDir, "scripts", "restart.sh"),

@@ -158,18 +158,28 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
 	// 终端 /restart 与 serve 同源：按部署形态分发（脚本托管 → restart.sh；systemd →
 	// systemctl restart；其余 → Node 重启器）。终端是独立进程，三种形态都无需自退出。
-	const restartStrategy = resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
+	// 策略触发时懒解析（memoize 一次）——launcher.pid 写入晚于进程装配，装配期解析
+	// 会把脚本托管部署误判成 daemon（2026-12-07 /update 重启全灭根因之一）。
+	let restartStrategyCache: ReturnType<typeof resolveRestartStrategy> | undefined;
+	const restartStrategy = () => {
+		restartStrategyCache ??= resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
+		return restartStrategyCache;
+	};
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
-		restartLabel: restartStrategy.mode === "launcher-script"
-			? "将执行 restart.sh"
-			: restartStrategy.mode === "systemd" ? "将由 systemd 重启" : undefined,
+		restartLabel: () => {
+			const strategy = restartStrategy();
+			return strategy.mode === "launcher-script"
+				? "将执行 restart.sh"
+				: strategy.mode === "systemd" ? "将由 systemd 重启" : undefined;
+		},
 		restart: () => setTimeout(() => {
-			if (restartStrategy.mode === "launcher-script" && restartStrategy.script && spawnRestartScript(config, restartStrategy.script)) {
-				log.info("[ops] service restart via restart.sh", { script: restartStrategy.script });
+			const strategy = restartStrategy();
+			if (strategy.mode === "launcher-script" && strategy.script && spawnRestartScript(config, strategy.script)) {
+				log.info("[ops] service restart via restart.sh", { script: strategy.script });
 				return;
 			}
-			if (restartStrategy.mode === "systemd") {
+			if (strategy.mode === "systemd") {
 				log.info("[ops] service restart via systemd");
 				void restartService(config, "systemd").catch((err: unknown) => log.error("[ops] service restart failed:", err));
 				return;

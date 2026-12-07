@@ -34,8 +34,12 @@ export interface OpsDeps {
 	updateRef: string;
 	/** 触发服务重启。注入侧负责延迟执行（先让回复送达再重启），ops 不持有进程副作用。 */
 	restart: () => void;
-	/** 重启方式说明（注入侧按部署形态解析，如「将执行 restart.sh」）；缺省用通用文案。 */
-	restartLabel?: string;
+	/**
+	 * 重启方式说明（注入侧按部署形态解析，如「将执行 restart.sh」）；缺省用通用文案。
+	 * 可传惰性函数：解析依赖 launcher.pid（start.sh 在进程稳定窗口后才写），装配期解析
+	 * 会把脚本托管部署误判成 daemon——调度时取值才准确（2026-12-07）。
+	 */
+	restartLabel?: string | (() => string | undefined);
 	/** 更新已安装的私有运行时，读取当前检出的应用版本所需依赖。 */
 	refreshRuntime?: () => Promise<string>;
 	stateDir?: string;
@@ -134,7 +138,8 @@ export async function systemCommandReply(
 /** /restart：立即触发注入的 restart（注入侧延迟退出，保证回复先送达）。 */
 export function runRestart(deps: OpsDeps): string {
 	deps.restart();
-	const via = deps.restartLabel ? `，${deps.restartLabel}` : "";
+	const label = typeof deps.restartLabel === "function" ? deps.restartLabel() : deps.restartLabel;
+	const via = label ? `，${label}` : "";
 	return `🔄 重启指令已接受${via}，服务将在数秒内重启（Pi 上约 5 秒后恢复）。`;
 }
 
@@ -277,6 +282,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 	}
 	log.info("[ops] updated, restarting", { ref: deps.updateRef, steps: steps.join(" | ") });
 	deps.restart();
-	const via = deps.restartLabel ? `，${deps.restartLabel}` : "";
+	const label = typeof deps.restartLabel === "function" ? deps.restartLabel() : deps.restartLabel;
+	const via = label ? `，${label}` : "";
 	return `✅ 更新完成：\n${steps.join("\n")}\n🔄 重启中${via}，服务将在数秒内重启。`;
 }

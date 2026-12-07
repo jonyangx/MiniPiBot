@@ -285,23 +285,33 @@ export async function serveMain(): Promise<void> {
 	};
 	// 系统 slash 命令（/update、/restart）依赖：restart 延迟 2s 触发——先让回复经
 	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）。
-	// 重启按部署形态分发（进程装配时解析一次）：脚本托管（launcher.pid 的 pid == ppid）
-	// → 执行 restart.sh；systemd 托管 → 优雅退出交 Restart=always 拉起（脚本会脱离
-	// systemd 产生双实例）；其余 → BRD-013 R2 Node 重启器（spawnRestart，零 shell 依赖）。
-	const restartStrategy = resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
+	// 重启按部署形态分发（触发时懒解析，memoize 一次：start.sh 在 ~3s 稳定窗口后才写
+	// launcher.pid，装配期解析会把脚本托管部署误判成 daemon——2026-12-07 /update 重启
+	// 全灭根因之一）：脚本托管（launcher.pid 指向存活且身份匹配的本进程）→ 执行
+	// restart.sh；systemd 托管 → 优雅退出交 Restart=always 拉起（脚本会脱离 systemd
+	// 产生双实例）；其余 → BRD-013 R2 Node 重启器（spawnRestart，零 shell 依赖）。
+	let restartStrategyCache: ReturnType<typeof resolveRestartStrategy> | undefined;
+	const restartStrategy = () => {
+		restartStrategyCache ??= resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
+		return restartStrategyCache;
+	};
 	const opsDeps: OpsDeps = {
 		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
-		restartLabel: restartStrategy.mode === "launcher-script"
-			? "将执行 restart.sh"
-			: restartStrategy.mode === "systemd" ? "将由 systemd 拉起新实例" : undefined,
+		restartLabel: () => {
+			const strategy = restartStrategy();
+			return strategy.mode === "launcher-script"
+				? "将执行 restart.sh"
+				: strategy.mode === "systemd" ? "将由 systemd 拉起新实例" : undefined;
+		},
 		restart: () => setTimeout(() => {
-			if (restartStrategy.mode === "launcher-script" && restartStrategy.script && spawnRestartScript(config, restartStrategy.script)) {
-				log.info("[ops] restart via restart.sh（stop 旧实例 → start 新二进制）", { script: restartStrategy.script });
+			const strategy = restartStrategy();
+			if (strategy.mode === "launcher-script" && strategy.script && spawnRestartScript(config, strategy.script)) {
+				log.info("[ops] restart via restart.sh（stop 旧实例 → start 新二进制）", { script: strategy.script });
 				// 兜底：脚本异常未能在 8s 内触发关停时自行退出，避免重启悬挂。
 				setTimeout(() => { if (!stopping) shutdown("restart"); }, 8_000);
 				return;
 			}
-			if (restartStrategy.mode === "systemd") {
+			if (strategy.mode === "systemd") {
 				log.info("[ops] restart via systemd（优雅退出，Restart=always 拉起）");
 				shutdown("restart");
 				return;
