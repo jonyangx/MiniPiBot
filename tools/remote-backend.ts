@@ -6,13 +6,13 @@ import type { CodingExecutionBackend, CodingExecutionRunOptions } from "./coding
 /**
  * BRD-008 C（FR-4/C6）：远端执行后端——ssh 同 CodingExecutionBackend 接缝（02 §4.4）。
  *
- * 门禁链在前（B docker 同款正交性复用）：命令经 runCodingCommand 全链后进 backend.run——
+ * 门禁链在前（与既有执行后端正交性一致）：命令经 runCodingCommand 全链后进 backend.run——
  * 远端不改变任何批准语义。命令执行形态 = `ssh <host> "cd <authorizedDir> && <command>"`
  * （argv 组装不经本地 shell 解释；远端 shell 元字符按编码命令语义放行——门禁在前）。
  * 文件路由经 RemoteWorkspaceTransport（readFile/writeFile/list/stat——pi-coding.ts 注入点）。
  * 取消传播 = abort → 终止本地 ssh 客户端进程组（runProcess 内核）+ 远端命令 timeout 包装兜底。
  * 凭据零明文：identityFileEnv 只存 env 名引用（私钥文件由 ssh 进程自行读取）。
- * BR-005：连接失败/断连 → 该后端明确失败，local/Docker 0 次回退。
+ * BR-005：连接失败/断连 → 该后端明确失败，local/wsl 0 次回退。
  */
 
 export interface RemoteConfig {

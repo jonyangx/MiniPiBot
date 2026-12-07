@@ -94,11 +94,11 @@ test("R1 快照透传：requestApprovalAndWait 收到请求时快照（工作区
 			received = snap;
 			return { status: "approved", output: "gate 已在原工作区执行" };
 		},
-		snapshot: { workspaceRoot: dir, cwd: dir, backend: "docker", timeoutMs: 123_456 },
+		snapshot: { workspaceRoot: dir, cwd: dir, backend: "wsl", timeoutMs: 123_456 },
 	});
 	assert.equal(r.exitCode, 0);
 	assert.equal(receivedCommand, "touch build.txt");
-	assert.deepEqual(received, { workspaceRoot: dir, cwd: dir, backend: "docker", timeoutMs: 123_456 }, "快照原样透传");
+	assert.deepEqual(received, { workspaceRoot: dir, cwd: dir, backend: "wsl", timeoutMs: 123_456 }, "快照原样透传");
 	// gate 已执行的输出经 onData 进上下文
 	assert.match(out.chunks.join(""), /gate 已在原工作区执行/);
 });

@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { readRuntimeSection } from "../src/config/runtime-config.ts";
+import { readModelsJson } from "../src/config/setup.ts";
+import type { AppConfig } from "../src/config/config.ts";
 import { guardDelivery, settleDelivery } from "../src/ops/delivery-receipt.ts";
 
 /**
@@ -21,7 +24,8 @@ export interface MediaAction {
 export interface MediaOutcome {
 	ok: boolean;
 	text: string;
-	artifactId?: string;
+	/** 产物落盘路径（generate_image 真实 provider 返回；自动投递与终端「报本地路径」依赖它）。 */
+	artifactPath?: string;
 	costUsd: number;
 }
 
@@ -42,6 +46,8 @@ export interface MediaConfig {
 	maxActionsPerDay: number;
 	maxUploadBytes: number;
 	voiceTranscribe: boolean;
+	/** 图片生成审批开关（缺省 false = 额度内免审批；true = 每次出审批卡）。 */
+	generateApproval: boolean;
 }
 
 export function readMediaConfig(stateDir: string): MediaConfig {
@@ -60,7 +66,24 @@ export function readMediaConfig(stateDir: string): MediaConfig {
 		maxActionsPerDay: num("maxActionsPerDay", 50, 1, 1000),
 		maxUploadBytes: num("maxUploadBytes", 10 * 1024 * 1024, 1024 * 1024, 100 * 1024 * 1024),
 		voiceTranscribe: section.voiceTranscribe === true,
+		generateApproval: section.generateApproval === true,
 	};
+}
+
+/**
+ * 生效 media 配置（多模型自适应切换 2026-12）：readMediaConfig 纯读取之上做 provider 缺省决策——
+ * `media.provider` 显式配置优先；未显式配置（缺省 fake）且 openai-images provider 可解析
+ * （models.imageGen 角色键 + models.json provider 条目）时指向 "openai-images"。
+ * `media.enabled` 仍是独立计费门（缺省 false——费用动作默认关闭不变）。
+ */
+export function effectiveMediaConfig(config: AppConfig): MediaConfig {
+	const base = readMediaConfig(config.stateDir);
+	// 显式配置优先：readMediaConfig 把缺失/非法 provider 归一为缺省 fake，无法区分「显式配置 fake」——
+	// 这里回读原始段判断运营者是否显式配置过 provider（显式即尊重，不做缺省决策覆盖）。
+	const raw = readRuntimeSection<Record<string, unknown>>(config.stateDir, "media", {});
+	const explicitProvider = typeof raw.provider === "string" && /^[a-z][a-z0-9-]{0,39}$/u.test(raw.provider);
+	if (explicitProvider) return base;
+	return resolveImagesMediaProvider(config) ? { ...base, provider: OPENAI_IMAGES_PROVIDER_ID } : base;
 }
 
 export function mediaReadiness(config: MediaConfig, providers: Record<string, MediaProvider>): { ready: boolean; reason?: string } {
@@ -155,4 +178,117 @@ export async function deliverMedia(opts: {
 		settleDelivery(opts.stateDir, "media/deliveries.json", sendKey, "failed", (err as Error).message);
 		return { ok: false, text: `投递失败：${(err as Error).message.slice(0, 200)}（执行终态与投递终态独立——可经 deliver 重投恰 1 次）。` };
 	}
+}
+
+/* ---------------- openai-images provider（图片生成，多模型自适应切换 2026-12） ---------------- */
+
+/** openai-images provider 的注册 id（effectiveMediaConfig 缺省指向它）。 */
+export const OPENAI_IMAGES_PROVIDER_ID = "openai-images";
+
+export interface OpenAIImagesProviderOptions {
+	/** models.json provider 条目 baseUrl（如 https://api.openai.com/v1），POST {baseUrl}/images/generations。 */
+	baseUrl: string;
+	/** 已解析凭据（$ENV 插值后）。 */
+	apiKey: string;
+	/** 角色键 id 段（images API 的 body.model）。 */
+	model: string;
+	/** 产物目录（<stateDir>/tmp/media，0700；tmp-cleanup 3 天自动清）。 */
+	tmpDir: string;
+	/** 测试注入。 */
+	fetchImpl?: typeof fetch;
+	/** url 形态响应的下载上限（字节）；缺省 10 MiB。 */
+	maxDownloadBytes?: number;
+	timeoutMs?: number;
+}
+
+export const DEFAULT_IMAGE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+
+/**
+ * 通用 OpenAI 兼容图片生成 provider：POST {baseUrl}/images/generations，
+ * 解析 data[0].b64_json（直落盘）或 data[0].url（流式下载，限大小）。
+ * 不传 response_format（gpt-image-1 恒返 b64_json、dall-e 系缺省可解析——兼容面最大）。
+ * MiniMax 等提供 OpenAI 兼容端点的服务商均适用；端点不兼容时在 models.json
+ * 另建 provider 条目把 baseUrl 指到兼容网关即可，无需改代码。
+ */
+export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOptions): MediaProvider {
+	const doFetch = opts.fetchImpl ?? fetch;
+	const maxDownload = opts.maxDownloadBytes ?? DEFAULT_IMAGE_DOWNLOAD_BYTES;
+	const timeoutMs = opts.timeoutMs ?? 600_000;
+	const save = (data: Buffer): string => {
+		fs.mkdirSync(opts.tmpDir, { recursive: true, mode: 0o700 });
+		const file = path.join(opts.tmpDir, `${randomUUID()}.png`);
+		fs.writeFileSync(file, data, { mode: 0o600 });
+		return file;
+	};
+	return {
+		id: OPENAI_IMAGES_PROVIDER_ID,
+		capabilities: ["generate_image"],
+		estimatedCostUsd: () => 0.04,
+		async run(action, runOpts) {
+			runOpts.signal.throwIfAborted();
+			if (action.kind !== "generate_image" || !action.prompt) {
+				return { ok: false, text: "openai-images provider 仅支持 generate_image（需要 prompt）。", costUsd: 0 };
+			}
+			const signal = AbortSignal.any([runOpts.signal, AbortSignal.timeout(runOpts.timeoutMs || timeoutMs)]);
+			let payload: { data?: Array<{ b64_json?: string; url?: string }> };
+			try {
+				const response = await doFetch(`${opts.baseUrl.replace(/\/+$/u, "")}/images/generations`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.apiKey}` },
+					body: JSON.stringify({ model: opts.model, prompt: action.prompt, n: 1, size: "1024x1024" }),
+					signal,
+				});
+				if (!response.ok) {
+					const detail = (await response.text().catch(() => "")).slice(0, 200);
+					return { ok: false, text: `图片生成失败（HTTP ${response.status}）：${detail}`, costUsd: 0 };
+				}
+				payload = await response.json() as typeof payload;
+			} catch (err) {
+				if (signal.aborted) return { ok: false, text: runOpts.signal.aborted ? "图片生成已中止。" : "图片生成超时。", costUsd: 0 };
+				return { ok: false, text: `图片生成请求失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+			}
+			const item = payload.data?.[0];
+			try {
+				if (item?.b64_json) {
+					const file = save(Buffer.from(item.b64_json, "base64"));
+					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
+				}
+				if (item?.url) {
+					const downloaded = await doFetch(item.url, { signal });
+					if (!downloaded.ok) return { ok: false, text: `图片下载失败（HTTP ${downloaded.status}）。`, costUsd: 0 };
+					const buffer = Buffer.from(await downloaded.arrayBuffer());
+					if (buffer.byteLength > maxDownload) {
+						return { ok: false, text: `图片 ${buffer.byteLength}B 超过下载上限 ${maxDownload}B。`, costUsd: 0 };
+					}
+					const file = save(buffer);
+					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
+				}
+				return { ok: false, text: "图片生成响应不含可用数据（b64_json/url 均缺失）。", costUsd: 0 };
+			} catch (err) {
+				return { ok: false, text: `图片保存失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+			}
+		},
+	};
+}
+
+/**
+ * imageGen 角色键 + models.json provider 条目 → openai-images provider。
+ * 任一前提缺失（键未配 / models.json 不可读 / 条目缺 baseUrl / apiKey 解析为空）返回 undefined。
+ * apiKey 支持 "$ENV_NAME" 插值（与 models.json 其余凭据同语义）；字面量直用。
+ */
+export function resolveImagesMediaProvider(config: AppConfig): MediaProvider | undefined {
+	const roleKey = config.imageGenModel;
+	if (!roleKey) return undefined;
+	const sep = roleKey.indexOf("/");
+	if (sep <= 0) return undefined;
+	const provider = roleKey.slice(0, sep);
+	const model = roleKey.slice(sep + 1);
+	const entry = readModelsJson(config.modelsJsonPath)?.providers[provider];
+	if (!entry) return undefined;
+	const baseUrl = typeof entry.baseUrl === "string" && entry.baseUrl ? entry.baseUrl : undefined;
+	if (!baseUrl) return undefined;
+	const rawKey = typeof entry.apiKey === "string" ? entry.apiKey : "";
+	const apiKey = rawKey.startsWith("$") ? process.env[rawKey.slice(1)] ?? "" : rawKey;
+	if (!apiKey) return undefined;
+	return createOpenAIImagesMediaProvider({ baseUrl, apiKey, model, tmpDir: path.join(config.tmpDir, "media"), timeoutMs: readMediaConfig(config.stateDir).timeoutMs });
 }

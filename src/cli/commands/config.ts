@@ -14,6 +14,7 @@ import type { AppConfig } from "../../config/config.ts";
 import {
 	addJob,
 	addProvider,
+	clearRoleModel,
 	copyModelsJson,
 	enableModel,
 	ensureModel,
@@ -24,6 +25,7 @@ import {
 	removeProvider,
 	setChannel,
 	setModel,
+	setRoleModel,
 	showChannel,
 	SUPPORTED_CHANNELS,
 } from "../../config/setup.ts";
@@ -490,14 +492,25 @@ async function runJobRun(ctx: CliContext): Promise<number> {
 export const commands: CliCommand[] = [
 	{
 		name: "model",
-		summary: "模型目录管理（models.json + 生效列表）",
-		usage: "[list | set <p> <m> | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]",
+		summary: "模型目录管理（models.json + 生效列表 + 角色键）",
+		usage: "[list | set <p> <m> | set-vision <p>/<m> | set-image <p>/<m> | clear-vision | clear-image | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]",
 		run: (ctx) => runDomain(ctx, "model", (config, args) => {
 			const [verb, ...rest] = args;
 			const map: Record<string, string> = { set: "--set", "add-provider": "--add-provider", "add-model": "--add-model", import: "--import-models", remove: "--remove" };
 			if (!verb || verb === "list") return listModels(config.modelsJsonPath);
+			// 角色化模型键（多模型自适应切换）：vision=图片理解 / imageGen=图片生成；写 config.json models 段，重启生效。
+			if (verb === "set-vision" || verb === "set-image") {
+				const [key] = rest.filter((s) => !s.startsWith("--"));
+				if (!key) throw new Error(`用法: minipibot model ${verb} <provider>/<modelId>`);
+				const sep = key.indexOf("/");
+				if (sep <= 0) throw new Error(`用法: minipibot model ${verb} <provider>/<modelId>（键必须是 provider/modelId 形式，收到: ${key}）`);
+				return setRoleModel(config.stateDir, verb === "set-vision" ? "vision" : "imageGen", config.modelsJsonPath, key.slice(0, sep), key.slice(sep + 1));
+			}
+			if (verb === "clear-vision" || verb === "clear-image") {
+				return clearRoleModel(config.stateDir, verb === "clear-vision" ? "vision" : "imageGen");
+			}
 			const mode = map[verb];
-			if (!mode) throw new Error(`未知 model 子命令: ${verb}（list | set | add-provider | add-model | import | remove）`);
+			if (!mode) throw new Error(`未知 model 子命令: ${verb}（list | set | set-vision | set-image | clear-vision | clear-image | add-provider | add-model | import | remove）`);
 			return setupModel(config, rest, mode);
 		}),
 	},

@@ -21,6 +21,20 @@ export interface BatchToolDeps {
 	/** 注入（测试 fake；缺省受控实现/真实待环境签收）。 */
 	mediaProviders?: Record<string, MediaProvider>;
 	pushMarkdown?: (chatKey: string, text: string) => Promise<void> | void;
+	/**
+	 * 企微媒体投递通道（serve 注入 WSClient 真实 uploadMedia/sendMediaMessage）。
+	 * 缺省（终端形态/fake transport）= 不投递：deliver 明确拒绝、generate_image 报产物本地路径。
+	 */
+	mediaTransport?: {
+		/** 上传媒体 → media_id（企微 3 天有效）。 */
+		uploadMedia: (buffer: Buffer, mediaType: string, filename?: string) => Promise<string>;
+		/** 主动推送媒体消息到 chatid。 */
+		sendMedia: (chatid: string, mediaType: "file" | "image" | "voice" | "video", mediaId: string) => Promise<void>;
+		/** chatKey → 企微投递目标（:u: → userid / :g: → chatid）；不可映射返回 undefined。 */
+		resolveTarget: (chatKey: string) => string | undefined;
+	};
+	/** 投递前撤权复查（serve 注入 trustFor 复查；缺省放行——终端形态无通道本就不投递）。 */
+	deliveryGuard?: () => boolean;
 }
 
 /** 受管包装公共函数（OBSP-1：无 invocation 包装的 execute 即驳回）。 */
@@ -140,8 +154,8 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 	return {
 		name: "media",
 		label: "Media (vision/voice/generation)",
-		description: "Analyze images/videos, transcribe, TTS, generate images/videos (via configured provider). Generation actions require approval and count against daily/cost quotas. Deliver sends artifacts to the authorized chat.",
-		promptGuidelines: ["媒体生成类需审批（不可逆费用动作）；额度日计数+费用上限；投递走企微 sendMedia。"],
+		description: "Analyze images/videos, transcribe, TTS, generate images/videos (via configured provider). Generation runs within daily/cost quotas; generated images are delivered back to the current chat automatically when the channel supports media. Deliver re-sends a previous artifact to the authorized chat.",
+		promptGuidelines: ["生成类动作受额度管控（日次数+单次费用上限）；投递走企微 sendMedia，目标由宿主映射、模型不可指定任意目标。"],
 		parameters: {
 			type: "object",
 			properties: {
@@ -159,12 +173,14 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 			const config = settings();
 			const readiness = mediaReadiness(config, providers);
 			if (!readiness.ready) return { content: [{ type: "text", text: `媒体不可用：${readiness.reason}` }], details: undefined };
-			const genOps = new Set(["speak", "generate_image", "generate_video"]);
-			const isGen = genOps.has(op);
+			// 审批策略（多模型自适应切换 2026-12）：generate_image 额度内免审批（media.generateApproval
+			// = true 时改回逐次审批卡）；speak/generate_video 维持逐次审批（不可逆费用动作）。
+			const approvalOps = new Set(["speak", "generate_video", ...(config.generateApproval ? ["generate_image"] : [])]);
+			const isGen = op === "speak" || op === "generate_image" || op === "generate_video";
 			return await managed(deps, {
 				toolName: "media", verb: op || "unknown", effect: isGen ? "write" : "read",
 				args: { op, ...(typeof input.prompt === "string" ? { promptBytes: Buffer.byteLength(input.prompt) } : {}) },
-				signal, needsApproval: isGen, // armed-retry（不可逆费用动作）
+				signal, needsApproval: approvalOps.has(op), // armed-retry（费用动作；generate_image 缺省额度内免审批）
 				actual: async () => {
 					const provider = providers[config.provider];
 					if (!provider) return `provider「${config.provider}」不存在。`;
@@ -183,19 +199,36 @@ export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
 						const artifactPath = typeof input.artifactPath === "string" ? input.artifactPath : "";
 						const targetChatid = typeof input.targetChatid === "string" ? input.targetChatid : "";
 						if (!artifactPath || !targetChatid) return "参数无效：deliver 需要 artifactPath 与 targetChatid（宿主授权映射）。";
+						if (!deps.mediaTransport) return `REJECTED: 投递通道未接入（终端形态无企微通道）——产物在本地 ${artifactPath}。`;
 						const delivery = await deliverMedia({
 							stateDir: deps.stateDir,
 							artifactPath,
 							targetChatid,
 							providerId: provider.id,
 							maxUploadBytes: config.maxUploadBytes,
-							guard: () => true, // 撤权复查由宿主注入（serve 接线）
-							sendMedia: async (chatid, mediaType, mediaId) => {
-								deps.pushMarkdown?.(chatid, `📎 媒体投递（${mediaType}，mediaId=${mediaId.slice(0, 12)}…）`);
-							},
-							uploadMedia: async (buffer, mediaType) => `fake-media-${mediaType}-${buffer.byteLength}`,
+							guard: deps.deliveryGuard ?? (() => true),
+							sendMedia: deps.mediaTransport.sendMedia,
+							uploadMedia: (buffer, mediaType) => deps.mediaTransport!.uploadMedia(buffer, mediaType),
 						});
 						return delivery.text;
+					}
+					// generate_image 成功后自动投递当前聊天（目标宿主映射，模型不可指定任意目标）；
+					// 投递失败不否定生成（执行终态与投递终态独立）。
+					if (isGen && outcome.artifactPath && deps.mediaTransport) {
+						const target = deps.mediaTransport.resolveTarget(deps.scope.chatKey);
+						if (target) {
+							const delivery = await deliverMedia({
+								stateDir: deps.stateDir,
+								artifactPath: outcome.artifactPath,
+								targetChatid: target,
+								providerId: provider.id,
+								maxUploadBytes: config.maxUploadBytes,
+								guard: deps.deliveryGuard ?? (() => true),
+								sendMedia: deps.mediaTransport.sendMedia,
+								uploadMedia: (buffer, mediaType) => deps.mediaTransport!.uploadMedia(buffer, mediaType),
+							});
+							return delivery.ok ? `${outcome.text}\n${delivery.text}` : `${outcome.text}\n投递失败：${delivery.text}`;
+						}
 					}
 					return outcome.text;
 				},

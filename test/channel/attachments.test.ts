@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { canSymlink, skipUnless } from "../helpers.ts";
-import { AttachmentInbox, parseSaveRequest, saveToKnowledge, type AttachmentMessage, type WeComAttachment } from "../../src/channel/attachments.ts";
+import { AttachmentInbox, parseSaveRequest, saveToKnowledge, type AttachmentImageMime, type AttachmentMessage, type WeComAttachment } from "../../src/channel/attachments.ts";
 
 const message: AttachmentMessage = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 const file: WeComAttachment = { url: "https://example.com/file", aesKey: "example" };
+const imageFile: WeComAttachment = { url: "https://example.com/pic.png", aesKey: "example", kind: "image", caption: "图里是什么？" };
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -17,7 +18,7 @@ function deferred<T>() {
 }
 
 type TestInboxOptions = Partial<Omit<ConstructorParameters<typeof AttachmentInbox>[0], "download" | "notify">> & {
-	download?: (file: WeComAttachment, signal: AbortSignal) => Promise<{ buffer: Buffer; filename?: string }>;
+	download?: (file: WeComAttachment, signal: AbortSignal) => Promise<{ buffer: Buffer; filename?: string; imageMime?: AttachmentImageMime }>;
 };
 
 function inbox(t: TestContext, { download, ...over }: TestInboxOptions) {
@@ -28,11 +29,11 @@ function inbox(t: TestContext, { download, ...over }: TestInboxOptions) {
 		tmpDir: dir,
 		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
 		download: async (attachment, destination, signal) => {
-			const { buffer, filename } = download
+			const { buffer, filename, imageMime } = download
 				? await download(attachment, signal)
-				: { filename: "报告.txt", buffer: Buffer.from("文档正文") };
+				: { filename: "报告.txt", buffer: Buffer.from("文档正文"), imageMime: undefined };
 			await writeFile(destination, buffer, { flag: "wx" });
-			return { filename, bytes: buffer.length, sha256: "a".repeat(64) };
+			return { filename, bytes: buffer.length, sha256: "a".repeat(64), imageMime };
 		},
 		notify: async (_message, text) => { notices.push(text); },
 		parse: async (_file, filename) => `# ${filename.replace(/\.txt$/, "")}\n\n文档正文`,
@@ -239,4 +240,89 @@ test("saveToKnowledge：目录净化/冲突序号/权限/敏感拒；parseSaveRe
 	// 6) 目录名不合法字符净化为 _
 	const cleaned = await saveToKnowledge({ stateDir: dir, markdown: "x", name: "a.md", dir: "架构?目录" });
 	assert.ok(cleaned === path.join("obsidian", "架构_目录", "a.md"), `实际: ${cleaned}`);
+});
+
+// ---- 多模型自适应切换：mixed 图文消息主会话带图轮交接（onVisionHandoff）----
+
+const pngDownload = { filename: "pic.png", buffer: Buffer.from("fake-png"), imageMime: "image/png" as const };
+
+const imageInboxOptions = (over: TestInboxOptions): TestInboxOptions => ({
+	tmpDir: over.tmpDir!,
+	download: async () => pngDownload,
+	image: {
+		unavailable: () => undefined,
+		answer: async (_file, request) => `图片回答:${request}`,
+		save: async () => "图片已保存",
+	},
+	...over,
+});
+
+test("带图 caption 消息经 onVisionHandoff 交接主会话，结果经 notify 包装送达", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-"));
+	const handoffs: Array<{ caption: string; imageMime?: string; fromUserid: string }> = [];
+	const { ready } = inbox(t, imageInboxOptions({
+		tmpDir: dir,
+		onVisionHandoff: async (job) => {
+			handoffs.push({ caption: job.caption, imageMime: job.file.imageMime, fromUserid: job.message.fromUserid });
+			return "视觉模型回答：一只橘猫。";
+		},
+	}));
+	const reply = await ready(imageFile);
+	assert.deepEqual(handoffs, [{ caption: "图里是什么？", imageMime: "image/png", fromUserid: "admin" }]);
+	assert.match(reply, /图片任务/, "notify 包装头");
+	assert.match(reply, /视觉模型回答：一只橘猫。/, "handoff 结果原文");
+	assert.match(reply, /可继续就这张图提问/, "notify 包装尾");
+});
+
+test("handoff 返回 null 或抛错 → 回退附件图片流程（caption 永远有出口）", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-"));
+	const answered: string[] = [];
+	const { ready } = inbox(t, imageInboxOptions({
+		tmpDir: dir,
+		onVisionHandoff: async () => null,
+		image: {
+			unavailable: () => undefined,
+			answer: async (_file, request) => { answered.push(request); return `图片回答:${request}`; },
+			save: async () => "图片已保存",
+		},
+	}));
+	const fallback = await ready(imageFile);
+	assert.deepEqual(answered, ["图里是什么？"], "caption 作为图片问题走 processImage");
+	assert.match(fallback, /图片回答:图里是什么？/);
+
+	const dir2 = await mkdtemp(path.join(tmpdir(), "mpb-inbox-"));
+	const answered2: string[] = [];
+	const { ready: ready2 } = inbox(t, imageInboxOptions({
+		tmpDir: dir2,
+		onVisionHandoff: async () => { throw new Error("handoff crashed"); },
+		image: {
+			unavailable: () => undefined,
+			answer: async (_file, request) => { answered2.push(request); return `图片回答:${request}`; },
+			save: async () => "图片已保存",
+		},
+	}));
+	const fallback2 = await ready2(imageFile);
+	assert.deepEqual(answered2, ["图里是什么？"], "抛错同样回退");
+	assert.match(fallback2, /图片回答:图里是什么？/);
+});
+
+test("纯图（无 caption）与文档附件不走 handoff", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-"));
+	let handoffs = 0;
+	const { ready } = inbox(t, imageInboxOptions({
+		tmpDir: dir,
+		download: async (attachment) => attachment.kind === "image"
+			? pngDownload
+			: { filename: "报告.txt", buffer: Buffer.from("文档正文") },
+		onVisionHandoff: async () => { handoffs++; return "不该出现"; },
+	}));
+	const pureImage: WeComAttachment = { url: "https://example.com/pic.png", aesKey: "example", kind: "image" };
+	const menu = await ready(pureImage);
+	assert.equal(handoffs, 0, "无 caption 不交接");
+	assert.match(menu, /已收到图片「pic.png」/);
+	assert.match(menu, /提取文字为 Markdown/, "回菜单流");
+
+	const doc = await ready();
+	assert.equal(handoffs, 0, "非图片附件不交接");
+	assert.match(doc, /已收到附件「报告.txt」/);
 });

@@ -521,3 +521,37 @@ test("UTF8 chunking handles boundaries and rejects limits that cannot advance", 
 	assert.throws(() => chunkUtf8("中", 1));
 	assert.throws(() => chunkUtf8("a", 0));
 });
+
+// ---- 媒体投递透传（多模型自适应切换 2026-12）----
+
+test("transport 缺 uploadMedia/sendMediaMessage → 明确报错不静默；具备时形状对齐（media_id / 参数透传）", async () => {
+	const { client, transport } = setup();
+	// fake transport 未声明两方法 → 明确报错（终端 fake 形态零破坏）
+	await assert.rejects(client.uploadMedia(Buffer.from("x"), "image"), /不支持媒体上传/);
+	await assert.rejects(client.sendMediaMessage("chat1", "image", "MEDIA_ID"), /不支持媒体消息/);
+
+	// 具备方法的 transport：参数透传 + media_id 提取
+	const uploads: Array<{ buffer: Buffer; options: { type: string; filename?: string } }> = [];
+	const sends: Array<{ chatid: string; mediaType: string; mediaId: string }> = [];
+	(transport as unknown as { uploadMedia: unknown }).uploadMedia = async (fileBuffer: Buffer, options: { type: string; filename?: string }) => {
+		uploads.push({ buffer: fileBuffer, options });
+		return { media_id: "MEDIA_ID_ABC" };
+	};
+	(transport as unknown as { sendMediaMessage: unknown }).sendMediaMessage = async (chatid: string, mediaType: string, mediaId: string) => {
+		sends.push({ chatid, mediaType, mediaId });
+	};
+	const mediaId = await client.uploadMedia(Buffer.from("png-bytes"), "image", "pic.png");
+	assert.equal(mediaId, "MEDIA_ID_ABC");
+	assert.equal(uploads[0]!.buffer.toString(), "png-bytes");
+	assert.deepEqual(uploads[0]!.options, { type: "image", filename: "pic.png" });
+	await client.sendMediaMessage("chat-abc", "image", "MEDIA_ID_ABC");
+	assert.deepEqual(sends, [{ chatid: "chat-abc", mediaType: "image", mediaId: "MEDIA_ID_ABC" }]);
+});
+
+test("resolveDeliveryTarget：单聊 userid / 群聊 chatid / 非 chatKey 形态 undefined", () => {
+	const { client } = setup();
+	assert.equal(client.resolveDeliveryTarget("bot1:u:zhang"), "zhang");
+	assert.equal(client.resolveDeliveryTarget("bot1:g:wr_demo_group"), "wr_demo_group");
+	assert.equal(client.resolveDeliveryTarget("bot1:u:"), undefined, "空段 → undefined");
+	assert.equal(client.resolveDeliveryTarget("terminal-plain-key"), undefined);
+});

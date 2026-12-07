@@ -89,6 +89,8 @@ export interface CommandContext {
 	clearHistory?: () => Promise<string>;
 	/** BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因）；注入后 /status 显示 Backend 行。 */
 	backendStatus?: () => Promise<string>;
+	/** 角色化模型状态（多模型自适应切换）；注入后 /status 显示 Model-Roles 行。 */
+	roleModels?: () => { vision?: string; imageGen?: string; visionValid: boolean; imageGenReady: boolean };
 }
 
 export interface BotCommand {
@@ -163,6 +165,13 @@ const statusCommand: BotCommand = {
 			`Last Activity: ${lastActivity}`,
 			`Model:       ${model ? `${model.provider}/${model.id}` : "未选择"}`,
 		];
+		// 角色化模型（多模型自适应切换）：图片理解走视觉模型、图片生成走生图模型。
+		const roles = ctx.roleModels?.();
+		if (roles) {
+			const vision = roles.vision ? `${roles.vision}${roles.visionValid ? "" : "（无效：不在模型目录或未声明 image 输入，回退默认模型）"}` : "未配置（图片走附件流程）";
+			const imageGen = roles.imageGen ? `${roles.imageGen}${roles.imageGenReady ? "" : "（未生效：需 media.enabled=true 且 provider 条目 baseUrl/apiKey 有效）"}` : "未配置";
+			lines.push(`Model-Roles: vision=${vision} · imageGen=${imageGen}`);
+		}
 		if (ctx.trust) {
 			lines.push(`Trust:       ${ctx.trust === "none" ? "none（仅对话与记忆；发送「配对」可申请管理员）" : ctx.trust}`);
 		}

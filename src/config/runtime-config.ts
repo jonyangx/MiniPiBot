@@ -212,6 +212,8 @@ const BOOL = (v: unknown): boolean => typeof v === "boolean";
 const STR_ARRAY = (v: unknown): boolean => Array.isArray(v) && v.every((s) => typeof s === "string");
 const INT_IN = (min: number, max: number) => (v: unknown): boolean =>
 	typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
+/** 角色化模型键（"provider/id"，与 models.enabled 条目同格式；多模型自适应切换 2026-12）。 */
+const ROLE_KEY = (v: unknown): boolean => typeof v === "string" && /^[^/\s]+\/\S+$/.test(v);
 
 interface SectionSpec { [key: string]: (v: unknown) => boolean }
 
@@ -231,7 +233,9 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		dailyQuota: POSITIVE_INT, cooldownDays: POSITIVE_INT, maxPerFingerprint: POSITIVE_INT, verifyTimeoutS: INT_IN(10, 600),
 		strictProtectedDeny: BOOL,
 	},
-	models: { enabled: STR_ARRAY },
+	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
+	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
+	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },
 	// BRD-015：Gateway 治理段（并发/限流/暴露名单/Origin/Prompts 投影）。
@@ -298,6 +302,8 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		maxActionsPerDay: INT_IN(1, 1000),
 		maxUploadBytes: INT_IN(1024 * 1024, 100 * 1024 * 1024),
 		voiceTranscribe: BOOL,
+		// 图片生成审批开关（缺省 false = 额度内免审批；true = 逐次审批卡）。
+		generateApproval: BOOL,
 	},
 	platform: {
 		reactionSupported: BOOL,

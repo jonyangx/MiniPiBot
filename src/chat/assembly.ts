@@ -36,7 +36,7 @@ import { createBrowserTools } from "../../tools/browser.ts";
 import { createDesktopTool, createMediaTool, createConnectorsTool, type BatchToolDeps } from "../../tools/batch-tools.ts";
 import { browserReadiness, readBrowserConfig } from "../../tools/browser-adapter.ts";
 import { desktopReadiness, readDesktopConfig } from "../../tools/desktop-adapter.ts";
-import { mediaReadiness, readMediaConfig, defaultMediaProviders } from "../../tools/media.ts";
+import { mediaReadiness, effectiveMediaConfig, resolveImagesMediaProvider, defaultMediaProviders, type MediaProvider } from "../../tools/media.ts";
 import { connectorsReadiness, readConnectorsSection } from "../../tools/connectors.ts";
 import { MessageAgentRegistry, createMessageAgentTool, readPlatformConfig } from "./platform.ts";
 import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from "../../tools/web-search.ts";
@@ -106,7 +106,13 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "direct", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
 				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
 			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（视觉/语音/生成——计费缺省 disabled 三 0）",
-				check: () => mediaReadiness(readMediaConfig(config.stateDir), defaultMediaProviders()).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: mediaReadiness(readMediaConfig(config.stateDir), defaultMediaProviders()).reason, missingDependency: "media.enabled=true" } },
+				check: () => {
+					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders() };
+					const images = resolveImagesMediaProvider(config);
+					if (images) providers[images.id] = images;
+					const cfg = effectiveMediaConfig(config);
+					return mediaReadiness(cfg, providers).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: mediaReadiness(cfg, providers).reason, missingDependency: "media.enabled=true" };
+				} },
 			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "direct", summary: "连接器（服务目录+主体授权层—— grants 分账）",
 				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
 			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "direct", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
@@ -348,7 +354,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -530,6 +536,8 @@ export async function createChatResource(
 					})
 					: undefined,
 				pushMarkdown: opts.panelPush,
+				mediaTransport: opts.mediaTransport,
+				deliveryGuard: opts.deliveryGuard,
 			};
 			// browser 组（readiness 门：enabled + endpoint + tokenEnv）。
 			if (browserReadiness(readBrowserConfig(config.stateDir)).ready) {
@@ -543,9 +551,14 @@ export async function createChatResource(
 			if (desktopReadiness(readDesktopConfig(config.stateDir)).ready) {
 				tools.push(createDesktopTool(cDeps));
 			}
-			// media（readiness 门：enabled + provider）。
-			if (mediaReadiness(readMediaConfig(config.stateDir), defaultMediaProviders()).ready) {
-				tools.push(createMediaTool(cDeps));
+			// media（readiness 门：enabled + provider）。openai-images provider 按 models.imageGen
+			// 角色键解析注册（多模型自适应切换）；provider 缺省经 effectiveMediaConfig 指向它。
+			const mediaProviders: Record<string, MediaProvider> = { ...defaultMediaProviders() };
+			const imagesProvider = resolveImagesMediaProvider(config);
+			if (imagesProvider) mediaProviders[imagesProvider.id] = imagesProvider;
+			const mediaConfig = effectiveMediaConfig(config);
+			if (mediaReadiness(mediaConfig, mediaProviders).ready) {
+				tools.push(createMediaTool({ ...cDeps, mediaProviders }));
 			}
 			// connectors（readiness 门：servers 非空）。
 			if (connectorsReadiness(readConnectorsSection(config.stateDir)).ready) {

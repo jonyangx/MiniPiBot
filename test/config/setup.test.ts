@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeJsonAtomic } from "../../src/config/config-files.ts";
+import { readConfigJson } from "../../src/config/runtime-config.ts";
 import { test } from "node:test";
 import { ensureGlobalHome, loadConfig } from "../../src/config/config.ts";
 import {
@@ -14,6 +15,7 @@ import {
 	expandEnvRef,
 	listJobs,
 	listModels,
+	modelInputCapabilities,
 	parseChannelsJson,
 	parseInterval,
 	parseModelsJson,
@@ -26,6 +28,8 @@ import {
 	resolveChannelEnv,
 	setChannel,
 	setModel,
+	setRoleModel,
+	clearRoleModel,
 	showChannel,
 	validateSelection,
 } from "../../src/config/setup.ts";
@@ -44,6 +48,12 @@ const GLOBAL_SAMPLE = JSON.stringify({
 
 function tmpDir(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-setup-"));
+}
+
+/** 读 config.json models 段（角色键写入断言用）。 */
+function readModelsSection(stateDir: string): Record<string, unknown> {
+	const doc = readConfigJson(stateDir);
+	return (doc.models ?? {}) as Record<string, unknown>;
 }
 
 function envIn(kv: Record<string, string>): string {
@@ -533,4 +543,83 @@ test("ensureModel: 目录已有条目不报错（--add-model = 确保存在 + �
 
 	// 其他错误（provider 缺失等）照常抛出
 	assert.throws(() => ensureModel(modelsPath, "ghost", "x"), /不存在或类型异常/);
+});
+
+/* ---------------- 角色化模型键（多模型自适应切换 2026-12） ---------------- */
+
+const VISION_SAMPLE = JSON.stringify({
+	providers: {
+		minimax: {
+			baseUrl: "https://api.minimaxi.com/v1",
+			api: "openai-completions",
+			apiKey: "sk-mm",
+			models: [
+				{ id: "MiniMax-H3-Image", input: ["text", "image"] },
+				{ id: "text-only", input: ["text"] },
+				{ id: "undeclared" },
+			],
+		},
+	},
+});
+
+test("modelInputCapabilities：对象条目读 input 声明；字符串条目/缺声明 → undefined", () => {
+	const models = parseModelsJson(VISION_SAMPLE)!;
+	assert.deepEqual(modelInputCapabilities(models, "minimax", "MiniMax-H3-Image"), ["text", "image"]);
+	assert.deepEqual(modelInputCapabilities(models, "minimax", "text-only"), ["text"]);
+	assert.equal(modelInputCapabilities(models, "minimax", "undeclared"), undefined, "未声明 input → undefined（提示语义而非硬拒）");
+	assert.equal(modelInputCapabilities(models, "minimax", "missing"), undefined);
+	// 字符串形态条目（ollama 样式）→ undefined
+	const legacy = parseModelsJson(GLOBAL_SAMPLE)!;
+	assert.equal(modelInputCapabilities(legacy, "ollama", "qwen2.5-coder:7b"), undefined);
+});
+
+test("setRoleModel vision：声明含 image 通过并写段；声明不含 image 硬拒；未声明放行带提示", () => {
+	const dir = tmpDir();
+	const modelsPath = path.join(dir, "models.json");
+	fs.writeFileSync(modelsPath, VISION_SAMPLE);
+	try {
+		// 合法：声明含 image → 写入 config.json models.vision
+		const ok = setRoleModel(dir, "vision", modelsPath, "minimax", "MiniMax-H3-Image");
+		assert.equal(ok.action, "set");
+		assert.match(ok.summary, /vision/);
+		assert.equal(readModelsSection(dir).vision, "minimax/MiniMax-H3-Image");
+		// 硬拒：声明为 ["text"] 不含 image
+		assert.throws(() => setRoleModel(dir, "vision", modelsPath, "minimax", "text-only"), /不含 "image"/);
+		// 未声明 → 放行但带提示（fail-open：pi 缺省 ["text"]，运营者可能漏配）
+		const hinted = setRoleModel(dir, "vision", modelsPath, "minimax", "undeclared");
+		assert.match(hinted.summary, /提示.*input|input.*\["text","image"\]/, "带补声明提示");
+		// 目录不存在 / provider 或模型不存在 → 报错
+		assert.throws(() => setRoleModel(dir, "vision", path.join(dir, "missing.json"), "minimax", "x"), /models\.json 不存在/);
+		assert.throws(() => setRoleModel(dir, "vision", modelsPath, "ghost", "x"), /不存在/);
+		assert.throws(() => setRoleModel(dir, "vision", modelsPath, "minimax", "missing"), /不在 provider/);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("setRoleModel imageGen + clearRoleModel：写段/清段幂等；provider/id 覆盖旧值", () => {
+	const dir = tmpDir();
+	const modelsPath = path.join(dir, "models.json");
+	fs.writeFileSync(modelsPath, VISION_SAMPLE);
+	try {
+		const r = setRoleModel(dir, "imageGen", modelsPath, "minimax", "undeclared");
+		assert.equal(r.action, "set");
+		assert.equal(readModelsSection(dir).imageGen, "minimax/undeclared");
+		// 覆盖旧值
+		setRoleModel(dir, "imageGen", modelsPath, "minimax", "MiniMax-H3-Image");
+		assert.equal(readModelsSection(dir).imageGen, "minimax/MiniMax-H3-Image");
+		// clear 幂等
+		clearRoleModel(dir, "imageGen");
+		assert.equal(readModelsSection(dir).imageGen, undefined);
+		clearRoleModel(dir, "imageGen");
+		assert.equal(readModelsSection(dir).imageGen, undefined, "重复清除不抛");
+		// 清 vision 不动 imageGen 兄弟键
+		setRoleModel(dir, "imageGen", modelsPath, "minimax", "MiniMax-H3-Image");
+		setRoleModel(dir, "vision", modelsPath, "minimax", "MiniMax-H3-Image");
+		clearRoleModel(dir, "vision");
+		assert.equal(readModelsSection(dir).imageGen, "minimax/MiniMax-H3-Image", "兄弟键保留");
+		assert.equal(readModelsSection(dir).vision, undefined);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

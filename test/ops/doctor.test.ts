@@ -287,3 +287,55 @@ test("BRD-013 R8: 沙箱能力检查——probe 归因进 detail（gate-only 降
 	}
 	resetCodingSandboxCache();
 });
+
+test("doctor model-roles：vision 声明矩阵 + imageGen 生效联动 + 未配置 info（多模型自适应切换）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-roles-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const modelsJson = JSON.stringify({
+		providers: {
+			minimax: { baseUrl: "https://api.minimaxi.com/v1", apiKey: "$DOC_ROLE_KEY", api: "openai-completions", models: [
+				{ id: "MiniMax-H3-Image", input: ["text", "image"] },
+				{ id: "text-only", input: ["text"] },
+			] },
+		},
+	});
+	writeFileSync(path.join(dir, "models.json"), modelsJson);
+
+	// 未配置角色键 → ok，detail 提示未配置
+	const base = { ...fakeConfig(dir), visionModel: undefined, imageGenModel: undefined };
+	let checks = await runDoctor(base, { ctx: ctx(dir, { env: { DOC_ROLE_KEY: "k" } }) });
+	const unset = byId(checks, "model-roles");
+	assert.equal(unset.status, "ok");
+	assert.match(unset.detail, /未配置角色模型键/);
+
+	// vision 合法（声明 image）+ imageGen 条目齐全但 media.enabled=false → warn 联动提示
+	const config = { ...fakeConfig(dir), visionModel: "minimax/MiniMax-H3-Image", imageGenModel: "minimax/MiniMax-H3-Image" };
+	checks = await runDoctor(config, { ctx: ctx(dir, { env: { DOC_ROLE_KEY: "k" } }) });
+	const roles = byId(checks, "model-roles");
+	assert.equal(roles.status, "warn");
+	assert.match(roles.detail, /vision=minimax\/MiniMax-H3-Image（图片理解）/);
+	assert.match(roles.detail, /media\.enabled=false/);
+	assert.match(roles.suggestion ?? "", /media 段/);
+
+	// media.enabled=true → 全 ok
+	writeFileSync(path.join(dir, "config.json"), JSON.stringify({ media: { enabled: true } }));
+	checks = await runDoctor(config, { ctx: ctx(dir, { env: { DOC_ROLE_KEY: "k" } }) });
+	const healthy = byId(checks, "model-roles");
+	assert.equal(healthy.status, "ok");
+	assert.match(healthy.detail, /imageGen=minimax\/MiniMax-H3-Image（图片生成，额度内免审批）/);
+
+	// vision 条目未声明 image → warn 补声明建议；imageGen 缺 $ENV 凭据 → warn
+	const degraded = { ...fakeConfig(dir), visionModel: "minimax/text-only", imageGenModel: "minimax/MiniMax-H3-Image" };
+	writeFileSync(path.join(dir, "config.json"), JSON.stringify({ media: { enabled: true } }));
+	checks = await runDoctor(degraded, { ctx: ctx(dir, { env: {} }) });
+	const warns = byId(checks, "model-roles");
+	assert.equal(warns.status, "warn");
+	assert.match(warns.detail, /未声明 image 输入（input=\[text\]）/);
+	assert.match(warns.detail, /DOC_ROLE_KEY|可解析的 apiKey/, "缺凭据提示");
+	assert.match(warns.suggestion ?? "", /"input": \["text","image"\]/);
+
+	// vision 键指向目录外模型 → warn 无效回退
+	const invalid = { ...fakeConfig(dir), visionModel: "ghost/missing", imageGenModel: undefined };
+	checks = await runDoctor(invalid, { ctx: ctx(dir, { env: {} }) });
+	assert.match(byId(checks, "model-roles").detail, /vision=ghost\/missing 无效/);
+});

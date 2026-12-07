@@ -240,7 +240,7 @@ export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) 
 			try {
 				return textResult(await run(task, signal));
 			} catch (error) {
-				// 工作区锁互斥（同 workspace 第二笔委派）、docker 后端不可用等：友好文本进工具结果，
+				// 工作区锁互斥（同 workspace 第二笔委派）、编码后端不可用等：友好文本进工具结果，
 				// 模型可向用户转述并稍后重试，不让整轮以异常收场。
 				return textResult(`${ICON.warn} ${(error as Error).message}`);
 			}

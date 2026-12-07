@@ -746,19 +746,3 @@ export function wslToWindowsPath(wsl: string, opts?: { distro?: string }): strin
 	return `\\\\wsl.localhost\\${distro}\\${rest}`;
 }
 
-/**
- * 宿主工作区路径 → 容器内路径（docker 后端统一挂载点 /workspace，BRD-013 R5）：
- * p 必须位于 root 内（p === root → /workspace）；win32 宿主路径先转 WSL 形态再算相对。
- */
-export function hostToContainerPath(p: string, root: string): string {
-	const toPosix = (v: string): string =>
-		/^[a-zA-Z]:[\\/]/.test(v) || /^\\\\/.test(v) ? windowsToWslPath(v) : v;
-	const r = toPosix(root);
-	const f = toPosix(p);
-	const rel = path.posix.relative(r, f);
-	if (rel === "") return "/workspace";
-	if (rel.startsWith("..") || path.posix.isAbsolute(rel)) {
-		throw new Error(`路径 ${p} 不在工作区 ${root} 内`);
-	}
-	return `/workspace/${rel}`;
-}

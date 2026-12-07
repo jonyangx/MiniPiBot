@@ -51,6 +51,10 @@ export interface TransportLike {
 	): Promise<unknown>;
 	sendMessage(chatid: string, body: Record<string, unknown>): Promise<unknown>;
 	replyWelcome(frame: unknown, body: Record<string, unknown>): Promise<unknown>;
+	/** 媒体上传（分片 ≤512KB×100，media_id 3 天有效）；缺省 = fake transport / 旧 SDK 不支持（媒体投递链路明确报错，不静默）。 */
+	uploadMedia?(fileBuffer: Buffer, options: { type: string; filename?: string }): Promise<{ media_id: string }>;
+	/** 主动推送媒体消息（image/file/voice/video）。 */
+	sendMediaMessage?(chatid: string, mediaType: string, mediaId: string): Promise<unknown>;
 }
 
 export class WeComBotClient {
@@ -249,6 +253,28 @@ export class WeComBotClient {
 				markdown: { content: chunk },
 			});
 		}
+	}
+
+	/** 媒体上传 → media_id（图片生成投递链路；SDK/transport 不支持时明确报错，不静默）。 */
+	async uploadMedia(fileBuffer: Buffer, mediaType: string, filename?: string): Promise<string> {
+		if (!this.transport.uploadMedia) throw new Error("当前企微通道不支持媒体上传（uploadMedia 缺失）。");
+		const result = await this.transport.uploadMedia(fileBuffer, { type: mediaType, filename });
+		return result.media_id;
+	}
+
+	/** 主动推送媒体消息（chatid + mediaType + media_id）。 */
+	async sendMediaMessage(chatid: string, mediaType: "file" | "image" | "voice" | "video", mediaId: string): Promise<void> {
+		if (!this.transport.sendMediaMessage) throw new Error("当前企微通道不支持媒体消息（sendMediaMessage 缺失）。");
+		await this.transport.sendMediaMessage(chatid, mediaType, mediaId);
+	}
+
+	/** chatKey → 企微投递目标（单聊 userid / 群聊 chatid）；非本 bot chatKey 形态返回 undefined。 */
+	resolveDeliveryTarget(chatKey: string): string | undefined {
+		const u = chatKey.indexOf(":u:");
+		if (u >= 0) return chatKey.slice(u + 3) || undefined;
+		const g = chatKey.indexOf(":g:");
+		if (g >= 0) return chatKey.slice(g + 3) || undefined;
+		return undefined;
 	}
 
 	/** `<botId>:u:<userid>` / `<botId>:g:<chatid>` */

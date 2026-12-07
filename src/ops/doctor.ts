@@ -10,6 +10,8 @@ import { sharedToolCatalog } from "../agent/tool-catalog.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.ts";
+import { parseModelsJson, validateSelection, modelInputCapabilities } from "../config/setup.ts";
+import { readMediaConfig } from "../../tools/media.ts";
 import { loadProjects, readTransaction, validateProjectRepo } from "./self-repair-store.ts";
 import { readAppVersion } from "./ops.ts";
 import { MAX_LOG_BYTES } from "../infra/logger.ts";
@@ -224,14 +226,14 @@ export async function runDoctor(
 			`- ${caps.name}：执行=${caps.commandExecution} · 持久化=${caps.filePersistence}`,
 			`- 进程=${caps.processLifecycle} · 网络=${caps.network} · 状态=${caps.stateSemantics}`,
 			...(probe.degradations.length ? probe.degradations.map((entry) => `- 降级：${entry.code}（${entry.detail}）`) : []),
-			"- 未启用连接/实例零创建（BR-001）；显式 docker 失败不回退 local（BR-005）。",
+			"- 未启用连接/实例零创建（BR-001）。",
 		];
 		checks.push({
 			id: "backend-disclosure",
 			label: "执行后端",
 			status: probe.available ? "ok" : "warn",
 			detail: backendLines.join("\n"),
-			suggestion: probe.available ? undefined : "按降级原因处理（镜像未配置补 MINIPIBOT_CODING_DOCKER_IMAGE；daemon 不可用检查 docker 服务）。",
+			suggestion: probe.available ? undefined : "按降级原因处理（沙箱 gate-only 属预期降级——见 /status Sandbox 行；需要围栏可启用 bwrap）。",
 		});
 		// BRD-008 B（FR-5）：MCP 段诊断（OBSP-6 定案口径提示：结构变更经会话 retire 重建生效）。
 		const mcpErrors = mcpServerErrors(config.stateDir);
@@ -329,6 +331,59 @@ export async function runDoctor(
 			detail: `模型解析失败: ${(err as Error).message}`,
 			suggestion: "检查凭据 / MINIPIBOT_MODEL_PROVIDER+MODEL_ID / models.json 后重启",
 		});
+	}
+
+	// ---- 角色化模型键（多模型自适应切换）：vision（图片理解）/ imageGen（图片生成）配置体检 ----
+	{
+		const roleDetails: string[] = [];
+		let roleStatus: "ok" | "warn" = "ok";
+		let roleSuggestion: string | undefined;
+		const parsed = modelsJsonExists ? (() => {
+			try { return parseModelsJson(ctx.readText(config.modelsJsonPath)); } catch { return null; }
+		})() : null;
+		if (config.visionModel) {
+			const sep = config.visionModel.indexOf("/");
+			const provider = sep > 0 ? config.visionModel.slice(0, sep) : "";
+			const id = sep > 0 ? config.visionModel.slice(sep + 1) : "";
+			const err = !parsed ? "models.json 不可读" : validateSelection(parsed, provider, id);
+			if (err) {
+				roleStatus = "warn";
+				roleDetails.push(`vision=${config.visionModel} 无效（${err}）——图片理解回退当前模型`);
+			} else {
+				const caps = modelInputCapabilities(parsed!, provider, id);
+				if (!caps || !caps.includes("image")) {
+					roleStatus = "warn";
+					roleDetails.push(`vision=${config.visionModel} 条目未声明 image 输入${caps ? `（input=[${caps.join(",")}]）` : ""}——请在 models.json 补 "input": ["text","image"]`);
+					roleSuggestion = roleSuggestion ?? `编辑 ${config.modelsJsonPath}，给 ${provider} 的 ${id} 条目加 "input": ["text","image"]`;
+				} else {
+					roleDetails.push(`vision=${config.visionModel}（图片理解）`);
+				}
+			}
+		}
+		if (config.imageGenModel) {
+			const sep = config.imageGenModel.indexOf("/");
+			const provider = sep > 0 ? config.imageGenModel.slice(0, sep) : "";
+			const entry = parsed?.providers[provider];
+			const baseUrl = typeof entry?.baseUrl === "string" && entry.baseUrl ? entry.baseUrl : undefined;
+			const rawKey = typeof entry?.apiKey === "string" ? entry.apiKey : "";
+			const apiKey = rawKey.startsWith("$") ? ctx.env[rawKey.slice(1)] : rawKey;
+			if (!entry || !baseUrl || !apiKey) {
+				roleStatus = "warn";
+				roleDetails.push(`imageGen=${config.imageGenModel} 不生效（provider 条目需 baseUrl 与可解析的 apiKey）`);
+				roleSuggestion = roleSuggestion ?? `编辑 ${config.modelsJsonPath}，给 ${provider} 条目补 baseUrl/apiKey（apiKey 支持 "$ENV_NAME"）`;
+			} else {
+				const mediaEnabled = readMediaConfig(config.stateDir).enabled;
+				if (!mediaEnabled) {
+					roleStatus = "warn";
+					roleDetails.push(`imageGen=${config.imageGenModel} 已配但 media.enabled=false——generate_image 不生效（计费缺省 disabled）`);
+					roleSuggestion = roleSuggestion ?? "在 config.json media 段设 \"enabled\": true 开启图片生成";
+				} else {
+					roleDetails.push(`imageGen=${config.imageGenModel}（图片生成，额度内免审批）`);
+				}
+			}
+		}
+		if (!roleDetails.length) roleDetails.push("未配置角色模型键（vision/imageGen）——文字与图片均走默认模型");
+		checks.push({ id: "model-roles", label: "角色模型", status: roleStatus, detail: roleDetails.join("；"), suggestion: roleSuggestion });
 	}
 
 	// ---- config.json（BRD-006 R6）：schema 校验 + 迁移陈旧副本提示 ----

@@ -13,17 +13,23 @@ import { fakeConfig } from "../helpers.ts";
 class FakeSession {
 	listeners = new Set<Parameters<TurnSession["subscribe"]>[0]>();
 	calls: string[] = [];
+	/** 每轮 prompt 收到的 images（多模型自适应切换：带图轮图片应达 SDK）。 */
+	promptImages: Array<unknown> = [];
 	disposed = false;
 	aborted = false;
 	setModelCalls: unknown[] = [];
+	setModelOpts: unknown[] = [];
+	/** 会话基线模型（router 带图轮切换/恢复的快照来源）。 */
+	model: unknown = { provider: "anthropic", id: "base" };
 	private release?: () => void;
 	// TurnSession 只读面（/status 聚合用）：最小实现。
 	sessionManager = { getSessionId: () => "test-session", getSessionFile: () => undefined } as never;
 	getContextUsage(): undefined { return undefined; }
 	messages: never[] = [];
 	subscribe: TurnSession["subscribe"] = (handler) => { this.listeners.add(handler); return () => { this.listeners.delete(handler); }; };
-	async prompt(text: string) {
+	async prompt(text: string, opts?: { images?: unknown[] }) {
 		this.calls.push(text);
+		this.promptImages.push(opts?.images);
 		await new Promise<void>((resolve) => { this.release = resolve; });
 		if (!this.aborted) for (const handler of this.listeners) handler({ type: "message_end", message: {
 			role: "assistant", content: [{ type: "text", text: `answer:${text}` }],
@@ -34,7 +40,7 @@ class FakeSession {
 	async waitForIdle() {}
 	dispose() { this.disposed = true; }
 	// biome-ignore lint: 测试桩，签名宽松即可
-	async setModel(model: unknown, _opts?: unknown) { this.setModelCalls.push(model); }
+	async setModel(model: unknown, opts?: unknown) { this.setModelCalls.push(model); this.setModelOpts.push(opts); }
 	thinkingLevel = "medium";
 	thinkingCalls: string[] = [];
 	setThinkingLevel(level: string) { this.thinkingCalls.push(level); this.thinkingLevel = level; }
@@ -697,5 +703,148 @@ test("BRD-012 R1：runTurn 抛错计入 onTurnResult error 车道并原样上抛
 		await assert.rejects(router.handle("a", "boom", meta), /retry exhausted/);
 		await flush();
 		assert.deepEqual(reasons, [["a", "boom", "error"]]);
+	} finally { await router.disposeAll(); }
+});
+
+// ---- 多模型自适应切换：带图轮视觉模型切换/恢复（2026-12）----
+
+const pngImage = [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }];
+
+test("带图轮 prompt 前切视觉模型、settle 后恢复基线，图片达 SDK", async () => {
+	const session = new FakeSession();
+	const vision = { provider: "minimax", id: "vision-1", input: ["text", "image"] };
+	let resolveCalls = 0;
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		resolveVisionModel: () => { resolveCalls++; return vision as never; },
+		create: async () => ({ session }) });
+	try {
+		const turn = router.handle("a", "图里是什么？", meta, { images: pngImage as never });
+		await flush();
+		assert.equal(resolveCalls, 1);
+		assert.deepEqual(session.setModelCalls, [vision], "runTurn 前切视觉模型");
+		assert.deepEqual(session.setModelOpts[0], { persist: false }, "不写 selectedModels（TTL 重建零交互）");
+		assert.equal((session.promptImages[0] as unknown[]).length, 1, "图片随 prompt 传入 SDK");
+		session.finish();
+		assert.match(await turn, /answer:图里是什么？/);
+		assert.deepEqual(session.setModelCalls[1], { provider: "anthropic", id: "base" }, "settle 后恢复基线");
+	} finally { await router.disposeAll(); }
+});
+
+test("视觉模型与基线相同或未注入解析器时不切换；文本轮照旧", async () => {
+	const session = new FakeSession();
+	session.model = { provider: "minimax", id: "vision-1" };
+	let resolveCalls = 0;
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		resolveVisionModel: () => { resolveCalls++; return { provider: "minimax", id: "vision-1" } as never; },
+		create: async () => ({ session }) });
+	try {
+		const withImages = router.handle("a", "图里是什么？", meta, { images: pngImage as never });
+		await flush();
+		session.finish();
+		assert.match(await withImages, /answer:图里是什么？/);
+		assert.equal(resolveCalls, 1, "解析器被调用");
+		assert.equal(session.setModelCalls.length, 0, "vision==基线不切");
+		const textOnly = router.handle("a", "纯文本", meta);
+		await flush();
+		session.finish();
+		assert.match(await textOnly, /answer:纯文本/);
+		assert.equal(resolveCalls, 1, "无图轮不调解析器");
+		assert.equal(session.setModelCalls.length, 0);
+	} finally { await router.disposeAll(); }
+});
+
+test("未注入 resolveVisionModel 时带图轮按当前模型处理（回归钉：与旧行为一致）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000, create: async () => ({ session }) });
+	try {
+		const turn = router.handle("a", "图里是什么？", meta, { images: pngImage as never });
+		await flush();
+		session.finish();
+		assert.match(await turn, /answer:图里是什么？/);
+		assert.equal(session.setModelCalls.length, 0);
+		assert.equal((session.promptImages[0] as unknown[]).length, 1, "图片仍随 prompt 传入");
+	} finally { await router.disposeAll(); }
+});
+
+test("视觉切换失败不中止轮（降级为当前模型答 caption）；runTurn 抛错仍恢复基线", async () => {
+	// 场景 1：切换抛错 → 轮继续（SDK 把图片降级为占位文本，caption 按文字回答）
+	const session = new FakeSession();
+	let attempts = 0;
+	session.setModel = async () => { attempts++; if (attempts === 1) throw new Error("switch failed"); };
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		resolveVisionModel: () => ({ provider: "minimax", id: "vision-1" }) as never,
+		create: async () => ({ session }) });
+	try {
+		const degraded = router.handle("a", "图里是什么？", meta, { images: pngImage as never });
+		await flush();
+		session.finish();
+		assert.match(await degraded, /answer:图里是什么？/, "切换失败轮继续");
+		assert.equal(attempts, 1, "恢复阶段不再尝试（switched 未置位）");
+	} finally { await router.disposeAll(); }
+
+	// 场景 2：runTurn 抛错 → finally 恢复基线仍执行
+	const session2 = new FakeSession();
+	session2.prompt = async () => { throw new Error("retry exhausted"); };
+	const router2 = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		resolveVisionModel: () => ({ provider: "minimax", id: "vision-1" }) as never,
+		create: async () => ({ session: session2 }) });
+	try {
+		await assert.rejects(router2.handle("a", "boom", meta, { images: pngImage as never }), /retry exhausted/);
+		await flush();
+		assert.deepEqual(session2.setModelCalls, [
+			{ provider: "minimax", id: "vision-1" },
+			{ provider: "anthropic", id: "base" },
+		], "异常路径仍恢复基线");
+	} finally { await router2.disposeAll(); }
+});
+
+test("忙时排队合并：图片只随批内第一条生效，其余丢弃（文字保留）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		resolveVisionModel: () => ({ provider: "minimax", id: "vision-1" }) as never,
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "first", meta);
+		await flush();
+		// q1 无图 + q2 带图 → 合并轮以 batch[0]（无图）为准，不切换
+		const q1 = router.handle("a", "问题一", meta);
+		const q2 = router.handle("a", "问题二", meta, { images: pngImage as never });
+		session.finish();
+		assert.match(await first, /answer:first/);
+		await flush();
+		assert.deepEqual(session.calls[1], "[第 1 条] 问题一\n[第 2 条] 问题二");
+		assert.equal(session.promptImages[1], undefined, "batch[0] 无图 → 合并轮无图");
+		assert.equal(session.setModelCalls.length, 0);
+		session.finish();
+		assert.match(await q1, /answer:/);
+		assert.match(await q2, /合并处理/);
+		await flush();
+		// q3 带图（单独排队，批内第一条）→ 合并轮切换视觉模型
+		const q3 = router.handle("a", "问题三", meta, { images: pngImage as never });
+		await flush();
+		assert.deepEqual(session.calls[2], "问题三");
+		assert.equal((session.promptImages[2] as unknown[]).length, 1);
+		assert.deepEqual(session.setModelCalls[0], { provider: "minimax", id: "vision-1" }, "带图合并轮切视觉模型");
+		session.finish();
+		await q3;
+		assert.deepEqual(session.setModelCalls, [
+			{ provider: "minimax", id: "vision-1" },
+			{ provider: "anthropic", id: "base" },
+		]);
+	} finally { await router.disposeAll(); }
+});
+
+test("命令命中直答：带图命令轮不切模型、图片不入 LLM", async () => {
+	const session = new FakeSession();
+	let resolveCalls = 0;
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		resolveVisionModel: () => { resolveCalls++; return { provider: "minimax", id: "vision-1" } as never; },
+		create: async () => ({ session }) });
+	try {
+		const reply = await router.handle("a", "/thinking", meta, { images: pngImage as never });
+		assert.match(reply, /思考档位/);
+		assert.equal(resolveCalls, 0, "命令直答不调视觉解析");
+		assert.equal(session.setModelCalls.length, 0);
+		assert.deepEqual(session.calls, [], "命令轮不进 LLM");
 	} finally { await router.disposeAll(); }
 });

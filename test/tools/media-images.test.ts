@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setImmediate as nextTick } from "node:timers/promises";
+import { test } from "node:test";
+import { writeJsonAtomic } from "../../src/config/config-files.ts";
+import { updateRuntimeSection } from "../../src/config/runtime-config.ts";
+import {
+	createOpenAIImagesMediaProvider,
+	effectiveMediaConfig,
+	readMediaConfig,
+	resolveImagesMediaProvider,
+	OPENAI_IMAGES_PROVIDER_ID,
+	type MediaAction,
+} from "../../tools/media.ts";
+import { fakeConfig } from "../helpers.ts";
+
+function pngBody(b64: string) {
+	return JSON.stringify({ data: [{ b64_json: b64 }] });
+}
+
+const genAction = (prompt = "一只戴帽子的橘猫"): MediaAction => ({ kind: "generate_image", prompt });
+
+function tmpState(t: { after: (fn: () => void) => void }) {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-img-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+test("openai-images provider：请求形状 pin（URL/方法/头/body，不传 response_format）", async (t) => {
+	const dir = tmpState(t);
+	const requests: Array<{ url: string; init: RequestInit }> = [];
+	const provider = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.minimaxi.com/v1/",
+		apiKey: "sk-test",
+		model: "MiniMax-H3-Image",
+		tmpDir: path.join(dir, "media"),
+		fetchImpl: async (url, init) => {
+			requests.push({ url: String(url), init: init ?? {} });
+			return new Response(pngBody(Buffer.from("png-bytes").toString("base64")), { status: 200 });
+		},
+	});
+	const outcome = await provider.run(genAction(), { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(outcome.ok, true);
+	assert.equal(requests.length, 1);
+	assert.equal(requests[0]!.url, "https://api.minimaxi.com/v1/images/generations", "尾斜杠归一");
+	assert.equal(requests[0]!.init.method, "POST");
+	const headers = requests[0]!.init.headers as Record<string, string>;
+	assert.equal(headers.Authorization, "Bearer sk-test");
+	const body = JSON.parse(String(requests[0]!.init.body)) as Record<string, unknown>;
+	assert.deepEqual(body, { model: "MiniMax-H3-Image", prompt: "一只戴帽子的橘猫", n: 1, size: "1024x1024" }, "固定四键，不传 response_format");
+	assert.ok(provider.capabilities.includes("generate_image"));
+	assert.match(outcome.text, /已生成图片/);
+	assert.ok(outcome.artifactPath && outcome.artifactPath.endsWith(".png"));
+	assert.equal(readFileSync(outcome.artifactPath!, "utf8"), "png-bytes");
+	assert.equal(outcome.costUsd, provider.estimatedCostUsd(genAction()));
+});
+
+test("b64_json 直落盘；url 下载落盘与超上限拒绝", async (t) => {
+	const dir = tmpState(t);
+	const mediaDir = path.join(dir, "media");
+	const bigBytes = Buffer.alloc(64, 7);
+	const downloadJson = JSON.stringify({ data: [{ url: "https://cdn.example.com/pic.bin" }] });
+	const fetchWith = (max: number) => createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.example.com/v1",
+		apiKey: "k",
+		model: "m",
+		tmpDir: mediaDir,
+		maxDownloadBytes: max,
+		fetchImpl: async (url) => String(url).includes("/images/generations")
+			? new Response(downloadJson, { status: 200 })
+			: new Response(new Uint8Array(bigBytes), { status: 200 }),
+	});
+	const oversize = await fetchWith(32).run(genAction(), { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(oversize.ok, false);
+	assert.match(oversize.text, /超过下载上限/);
+
+	const ok = await fetchWith(128).run(genAction(), { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(ok.ok, true);
+	assert.deepEqual(readFileSync(ok.artifactPath!), bigBytes, "url 形态产物字节一致");
+	assert.equal(readdirSync(mediaDir).length, 1, "超限产物不落盘，仅成功产物一份");
+});
+
+test("HTTP 500 / 非法 action / 缺数据 → ok:false 带摘要；abort 贯通", async (t) => {
+	const dir = tmpState(t);
+	const mediaDir = path.join(dir, "media");
+	const failProvider = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.example.com/v1",
+		apiKey: "k",
+		model: "m",
+		tmpDir: mediaDir,
+		fetchImpl: async () => new Response("boom", { status: 500 }),
+	});
+	const failed = await failProvider.run(genAction(), { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(failed.ok, false);
+	assert.match(failed.text, /HTTP 500/);
+	assert.match(failed.text, /boom/, "错误摘要回显（限 200 字符）");
+	assert.equal(failed.costUsd, 0);
+
+	const wrongAction = await failProvider.run({ kind: "tts" }, { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(wrongAction.ok, false);
+	assert.match(wrongAction.text, /仅支持 generate_image/);
+
+	const empty = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.example.com/v1",
+		apiKey: "k",
+		model: "m",
+		tmpDir: mediaDir,
+		fetchImpl: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+	});
+	const none = await empty.run(genAction(), { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(none.ok, false);
+	assert.match(none.text, /不含可用数据/);
+
+	// abort：外部 signal 触发 → 组合 signal 中止 → 请求拒绝 → 报「已中止」（真实 fetch 行为：reject）
+	const abortController = new AbortController();
+	const hanging = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.example.com/v1",
+		apiKey: "k",
+		model: "m",
+		tmpDir: mediaDir,
+		fetchImpl: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+			init?.signal?.addEventListener("abort", () => reject(new Error("This operation was aborted")));
+		}),
+	});
+	const pending = hanging.run(genAction(), { signal: abortController.signal, timeoutMs: 5000 });
+	await nextTick();
+	abortController.abort();
+	const aborted = await pending;
+	assert.equal(aborted.ok, false);
+	assert.match(aborted.text, /已中止/);
+	assert.ok(!existsSync(mediaDir) || readdirSync(mediaDir).length === 0, "失败路径不落盘");
+});
+
+test("resolveImagesMediaProvider：角色键 + models.json provider 条目解析；缺 baseUrl/apiKey → undefined", (t) => {
+	const dir = tmpState(t);
+	writeJsonAtomic(path.join(dir, "models.json"), {
+		providers: {
+			minimax: { baseUrl: "https://api.minimaxi.com/v1", apiKey: "$MINIPIBOT_TEST_IMAGEGEN_KEY", api: "openai-completions", models: [{ id: "MiniMax-H3-Image" }] },
+			literal: { baseUrl: "https://lit.example.com/v1", apiKey: "lit-key" },
+			nobase: { apiKey: "k" },
+			nokey: { baseUrl: "https://x.example.com/v1" },
+		},
+	});
+	const config = fakeConfig(dir);
+	const envKey = "MINIPIBOT_TEST_IMAGEGEN_KEY";
+	const prior = process.env[envKey];
+	t.after(() => { if (prior === undefined) delete process.env[envKey]; else process.env[envKey] = prior; });
+	process.env[envKey] = "resolved-secret";
+
+	// 未配角色键 → undefined
+	assert.equal(resolveImagesMediaProvider(config), undefined);
+	// 角色键 + 条目齐全 → provider（apiKey 经 $ENV 插值）
+	config.imageGenModel = "minimax/MiniMax-H3-Image";
+	const provider = resolveImagesMediaProvider(config);
+	assert.ok(provider);
+	assert.equal(provider!.id, OPENAI_IMAGES_PROVIDER_ID);
+	assert.deepEqual([...provider!.capabilities], ["generate_image"]);
+	// $ENV 指向的 env 不存在 → undefined（凭据解析为空 fail-closed）
+	delete process.env[envKey];
+	assert.equal(resolveImagesMediaProvider(config), undefined);
+	process.env[envKey] = "resolved-secret";
+	// 字面量 apiKey 直用
+	config.imageGenModel = "literal/any";
+	assert.ok(resolveImagesMediaProvider(config));
+	// 条目缺 baseUrl / 缺 apiKey / provider 不存在 → undefined
+	config.imageGenModel = "nobase/x";
+	assert.equal(resolveImagesMediaProvider(config), undefined);
+	config.imageGenModel = "nokey/x";
+	assert.equal(resolveImagesMediaProvider(config), undefined);
+	config.imageGenModel = "missing-provider/x";
+	assert.equal(resolveImagesMediaProvider(config), undefined);
+});
+
+test("effectiveMediaConfig：显式 provider 优先；缺省 fake + openai-images 可解析 → openai-images；generateApproval 双态", (t) => {
+	const dir = tmpState(t);
+	const config = fakeConfig(dir);
+	// 无角色键 → 缺省 fake 原样
+	assert.equal(effectiveMediaConfig(config).provider, "fake");
+	assert.equal(effectiveMediaConfig(config).generateApproval, false, "缺省免审批");
+
+	writeJsonAtomic(path.join(dir, "models.json"), {
+		providers: { minimax: { baseUrl: "https://api.minimaxi.com/v1", apiKey: "$MINIPIBOT_TEST_IMAGEGEN_KEY", api: "openai-completions", models: [{ id: "MiniMax-H3-Image" }] } },
+	});
+	config.imageGenModel = "minimax/MiniMax-H3-Image";
+	process.env.MINIPIBOT_TEST_IMAGEGEN_KEY = "resolved-secret";
+	t.after(() => { delete process.env.MINIPIBOT_TEST_IMAGEGEN_KEY; });
+	assert.equal(effectiveMediaConfig(config).provider, OPENAI_IMAGES_PROVIDER_ID, "imageGen 可解析 → 缺省指向 openai-images");
+
+	// 显式 provider 配置优先，不被缺省决策覆盖
+	updateRuntimeSection(dir, "media", () => ({ provider: "fake", generateApproval: true }));
+	assert.equal(effectiveMediaConfig(config).provider, "fake");
+	const strict = readMediaConfig(dir);
+	assert.equal(strict.generateApproval, true, "generateApproval=true = 每次出审批卡");
+	// 显式指向 openai-images 也尊重配置
+	updateRuntimeSection(dir, "media", () => ({ provider: OPENAI_IMAGES_PROVIDER_ID }));
+	assert.equal(effectiveMediaConfig(config).provider, OPENAI_IMAGES_PROVIDER_ID);
+});

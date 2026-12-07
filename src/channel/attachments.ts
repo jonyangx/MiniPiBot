@@ -69,6 +69,12 @@ interface InboxOptions {
 		answer: (file: ReceivedAttachment, request: string, message: AttachmentMessage, signal: AbortSignal) => Promise<string>;
 		save: (file: ReceivedAttachment, request: string, message: AttachmentMessage, signal: AbortSignal) => Promise<string>;
 	};
+	/**
+	 * mixed 图文消息主会话带图轮交接（多模型自适应切换 2026-12）：
+	 * 视觉模型已配置时，caption 消息由宿主路由进主会话（视觉模型整轮处理，保留聊天上下文）。
+	 * 返回 null 或抛错 → 回退 processImage 原流程（caption 永远有出口）；纯图（无 caption）不走此钩子。
+	 */
+	onVisionHandoff?: (job: { message: AttachmentMessage; file: ReceivedAttachment; caption: string; signal: AbortSignal }) => Promise<string | null>;
 	now?: () => number;
 }
 
@@ -313,7 +319,17 @@ export class AttachmentInbox {
 				await this.notify(job, this.menu(job, file));
 				return;
 			}
-			const result = await this.processImage(job, file, caption);
+			// 主会话带图轮交接：视觉模型已配置时 caption 消息路由进主会话（视觉模型整轮处理，
+			// 保留聊天上下文）；交接失败/未注入回退附件流程（caption 永远有出口）。
+			let result: string | undefined;
+			if (this.options.onVisionHandoff) {
+				try {
+					result = await this.options.onVisionHandoff({ message: job.message, file, caption, signal: job.controller.signal }) ?? undefined;
+				} catch (error) {
+					log.warn("[attachment] vision handoff failed; falling back to attachment flow:", (error as Error).message);
+				}
+			}
+			if (result === undefined) result = await this.processImage(job, file, caption);
 			await this.notify(job, `${ICON.note} 图片任务 ${jobLabel(job)}\n\n${result}\n\n可继续就这张图提问，或发 /attachment 查看选项。`);
 		}));
 		const label = attachment.kind === "image" ? "图片" : "附件";

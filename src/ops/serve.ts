@@ -9,6 +9,8 @@ import { ApprovalRules } from "../chat/approval-rules.ts";
 import { ApprovalStats } from "../chat/approval-stats.ts";
 import { ApprovalUndoStore } from "../chat/approval-undo.ts";
 import { buildChatToolset, configuredModelList, createChatResource, SHELL_OUTPUT_REPORT_RULE, trustFor } from "../chat/assembly.ts";
+import { resolveVisionModel } from "../chat/model-roles.ts";
+import { resolveImagesMediaProvider } from "../../tools/media.ts";
 import { createBotRuntime, createBotSession, createOneShotAsk, runTurn } from "../agent/session.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { createGateway, type GatewayHandle } from "../gateway/index.ts";
@@ -54,7 +56,7 @@ import { WorkflowManager } from "./cronjob-manage.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import { createScriptRepair, executeShellScript, runShellScript } from "../../tools/script-shell.ts";
-import { createCodingContainerPruner, resolveCodingBackend } from "../../tools/coding-backend.ts";
+import { resolveCodingBackend } from "../../tools/coding-backend.ts";
 import { gateOnlyApprovalNote, resolveCodingSandbox, sandboxStatusLine } from "../../tools/coding-sandbox.ts";
 import { backendStatusLine } from "../../tools/coding-backend.ts";
 import { logEvolution } from "../chat/evolution.ts";
@@ -414,6 +416,15 @@ export async function serveMain(): Promise<void> {
 		codingTimeoutMs: config.codingTimeoutMs,
 		modelRuntime: runtime.modelRuntime,
 		configuredModels: () => configuredModelList(config),
+		// 带图轮视觉模型（多模型自适应切换）：caption/附件消息整轮切视觉模型、settle 后恢复。
+		resolveVisionModel: () => resolveVisionModel(config, runtime.modelRuntime),
+		// /status Model-Roles 行：角色键配置与生效状态只读聚合。
+		roleModels: () => ({
+			vision: config.visionModel,
+			imageGen: config.imageGenModel,
+			visionValid: Boolean(resolveVisionModel(config, runtime.modelRuntime)),
+			imageGenReady: Boolean(resolveImagesMediaProvider(config)),
+		}),
 		// 命令注册表：默认命令 + WeCom 配对指令 + skill 反思处理（配对仅通道形态注入）。
 		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : [])],
 		// 活跃会话 JSONL 增长护栏（永不闲置的群聊靠 sweep 超限 retire，重开时轮转）。
@@ -436,7 +447,7 @@ export async function serveMain(): Promise<void> {
 		platformLine: () => platformLine(config),
 		// BRD-004 R6：编码沙箱形态（/status Sandbox 行——降级原因可见，不静默）。
 		sandboxStatus: () => sandboxStatusLine(config),
-		// BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因；probe 只读 docker version）。
+		// BRD-008 B（FR-8）：执行后端状态行（当前生效后端 + 降级原因——诊断只读）。
 		backendStatus: () => backendStatusLine(config),
 		// BRD-005 R6：任务工作单状态（/status Tasks 行）。
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
@@ -496,6 +507,14 @@ export async function serveMain(): Promise<void> {
 					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
 					return undefined;
 				} : undefined,
+				// 图片生成投递通道（多模型自适应切换）：WSClient 真实 uploadMedia/sendMediaMessage
+				// + chatKey→企微目标映射；投递前撤权复查（管理员资格）。
+				mediaTransport: client ? {
+					uploadMedia: (buffer, mediaType, filename) => client.uploadMedia(buffer, mediaType, filename),
+					sendMedia: (chatid, mediaType, mediaId) => client.sendMediaMessage(chatid, mediaType, mediaId),
+					resolveTarget: (chatKey) => client.resolveDeliveryTarget(chatKey),
+				} : undefined,
+				deliveryGuard: () => trustFor({ isGroup: false, fromUserid: meta.fromUserid }, config) === "admin",
 			});
 		},
 	});
@@ -635,6 +654,20 @@ ${instruction}`),
 	const inbox = client ? createAttachmentInbox(config, runtime, {
 		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
 		selectedModel: ({ chatKey }) => router.selectedModel(chatKey),
+		// 图片理解模型三级优先的第一级（多模型自适应切换）：角色视觉模型。
+		visionModel: () => resolveVisionModel(config, runtime.modelRuntime),
+		// mixed 图文消息主会话带图轮：视觉模型已配置时 caption 消息路由进主会话
+		//（视觉模型整轮处理、保留聊天上下文）；未配置返回 null 走附件流程（向后兼容）。
+		visionTurn: async ({ message, file, caption, signal }) => {
+			if (message.isGroup) return null;
+			const vision = resolveVisionModel(config, runtime.modelRuntime);
+			if (!vision || !file.imageMime) return null;
+			const data = await fs.promises.readFile(file.file, { signal, encoding: "base64" });
+			// 答复经 router 正常返回，由 inbox notify 统一送达（不双发；无流式进度与附件任务现有 UX 一致）。
+			return await router.handle(message.chatKey, caption, { isGroup: false, fromUserid: message.fromUserid }, {
+				images: [{ type: "image", mimeType: file.imageMime, data }],
+			});
+		},
 	}) : undefined;
 	await inbox?.restore();
 	client?.start(async (m) => {
@@ -718,10 +751,7 @@ ${instruction}`),
 		: inbox.receive(meta, file) : undefined);
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 	const tempCleaner = createTempCleaner(config);
-	// R6 docker 后端维护：容器闲置停机（60s 检查）+ 每日清理 workspace 已消失的容器
-	// （label 记 root；容器删除不丢文件——workspace 在宿主卷）。local 后端两者皆空操作。
 	const codingBackend = resolveCodingBackend(config);
-	const containerPruner = createCodingContainerPruner({});
 	// 记忆文件定时刷新（2026-12）：SOUL/corrections 全局变更 → retire 全部空闲会话；
 	// per-scope MEMORY/USER.md → resource.pollExternalMemory 自检（变更且空闲 retire）。
 	// 下一条消息重建会话，系统提示重新读盘（SDK 无运行时 updateSystemPrompt——retire 重建即刷新）。
@@ -742,7 +772,6 @@ ${instruction}`),
 		memoryCandidates.sweep();
 		void tempCleaner.maybeRun();
 		void codingBackend.sweep?.();
-		void containerPruner.maybeRun();
 		// 失败复盘（Postmortem.maybeRun：小时门控 + ≥2 失败会话门控——同 daily 节流模式；
 		// A 基线实例未接线，随 B 批 sweeper 阻塞修复顺路补齐挂点）。
 		void postmortem.maybeRun().catch((err: unknown) => log.warn("[postmortem] run failed:", err));

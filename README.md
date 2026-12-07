@@ -93,6 +93,8 @@ Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送
 | `~/.minipibot/scheduled-workflows.json` | 已启用的企微定时工作流，由 Bot 管理 |
 | `~/.minipibot/hooks.json` | 消息、轮次结束和命令事件的 hooks |
 | `MINIPIBOT_ADMIN_USERIDS` | 逗号分隔的企微管理员 ID，可在单聊使用运维工具 |
+| `MINIPIBOT_VISION_MODEL` | 视觉模型角色键（`provider/id`，如 `minimax/MiniMax-H3-Image`）：管理员单聊带图消息整轮切该模型识图；models.json 条目须声明 `"input": ["text","image"]`；未配置时图片走附件问答流程（现状） |
+| `MINIPIBOT_IMAGEGEN_MODEL` | 图片生成模型角色键（`provider/id`）：配好且 `media.enabled=true` 后 admin 会话获得 `media` 工具，`generate_image` 额度内免审批、产物自动发回当前聊天；也可用 `minipibot model set-vision/set-image` 写入 config.json |
 | `MINIPIBOT_APPROVAL_MODE` | `admin`（默认）：管理员单聊白名单外命令转三级审批卡；`off` = 纯白名单拒绝 |
 | `MINIPIBOT_LOG_MAX_BYTES` / `MINIPIBOT_LOG_FILES` | 日志轮转：默认单文件 100 MiB、保留 3 个，最旧覆盖 |
 | `MINIPIBOT_TMP_CLEANUP` / `_DAYS` / `_HOUR` | 每天默认 4 点清理 3 天前的 `tmp` 临时文件；`MINIPIBOT_TMP_CLEANUP=0` 关闭 |

@@ -54,15 +54,17 @@ export interface AppConfig {
 	modelsJsonPath: string;
 	modelProvider: string;
 	modelId: string;
+	/** 角色化模型键 "provider/id"（多模型自适应切换）：图片理解视觉模型；undefined = 未配置（全部回退现行为）。env MINIPIBOT_VISION_MODEL > config.json models.vision。需重启生效 */
+	visionModel?: string;
+	/** 角色化模型键 "provider/id"：图片生成模型（models.json provider 条目提供 baseUrl/apiKey）。env MINIPIBOT_IMAGEGEN_MODEL > config.json models.imageGen。需重启生效 */
+	imageGenModel?: string;
 	sessionIdleTtlMs: number;
 	/** 单轮对话超时：超时 abort，队列等 prompt 真正结束后才放行下一条 */
 	turnTimeoutMs: number;
 	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
 	codingTimeoutMs: number;
-	/** 编码命令执行后端（BRD-003 R6 + BRD-013 R5.3 + BRD-008）：local = bash -c 直跑宿主；docker = 每工作区持久容器；wsl = Windows 经 WSL 发行版执行（fail-closed）；ssh = 远程后端 */
-	codingBackend: "local" | "docker" | "wsl" | "ssh";
-	/** docker 后端基础镜像（arm64，用户自备）；docker 后端必配，缺失启动失败 */
-	codingDockerImage: string;
+	/** 编码命令执行后端（BRD-003 R6 + BRD-013 R5.3 + BRD-008）：local = bash -c 直跑宿主；wsl = Windows 经 WSL 发行版执行（fail-closed）；ssh = 远程后端（docker 容器后端已于 2026-12 移除） */
+	codingBackend: "local" | "wsl" | "ssh";
 	/** WSL 发行版名（BRD-013 R5.3，wsl 后端）；缺省 = 默认发行版 */
 	wslDistro: string;
 	/** 编码沙箱（BRD-004）：auto = Linux+bwrap 可用即开；on = 强制（不可用降级并记 error）；off = 门禁直跑（与历史行为逐字节一致） */
@@ -415,6 +417,13 @@ export function loadConfig(): AppConfig {
 		const fromConfig = fromJson(section, key);
 		return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? fromConfig as string[] : fallback;
 	};
+	/** 角色化模型键分层（env > config.json > 未配置；格式非法 fail-closed 拒启）。 */
+	const layeredRoleKey = (envName: string, section: string, key: string): string | undefined => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
+		if (raw === undefined) return undefined;
+		if (!/^[^/\s]+\/\S+$/.test(raw)) throw new Error(`${envName}/${section}.${key} 必须是 "provider/id" 形式：${raw}`);
+		return raw;
+	};
 	const workflowTimezone = envf("MINIPIBOT_WORKFLOW_TIMEZONE", "Asia/Shanghai");
 	try { new Intl.DateTimeFormat("en", { timeZone: workflowTimezone }); }
 	catch { throw new Error("MINIPIBOT_WORKFLOW_TIMEZONE must be a valid time zone (e.g. Asia/Shanghai)"); }
@@ -428,15 +437,16 @@ export function loadConfig(): AppConfig {
 		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
 		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
+		visionModel: layeredRoleKey("MINIPIBOT_VISION_MODEL", "models", "vision"),
+		imageGenModel: layeredRoleKey("MINIPIBOT_IMAGEGEN_MODEL", "models", "imageGen"),
 		sessionIdleTtlMs: layeredInt("MINIPIBOT_SESSION_IDLE_TTL_MS", "session", "idleTtlMs", 900000),
 		turnTimeoutMs: layeredInt("MINIPIBOT_TURN_TIMEOUT_MS", "session", "turnTimeoutMs", 120000),
 		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
 		codingBackend: (() => {
 			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
-			if (raw === "local" || raw === "docker" || raw === "wsl" || raw === "ssh") return raw;
-			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "docker", "wsl" or "ssh": ${raw}`);
+			if (raw === "local" || raw === "wsl" || raw === "ssh") return raw;
+			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "wsl" or "ssh"（docker 后端已移除）: ${raw}`);
 		})(),
-		codingDockerImage: envf("MINIPIBOT_CODING_DOCKER_IMAGE", "").trim(),
 		// BRD-013 R5.3：WSL 发行版（wsl 后端；缺省 = 默认发行版）。
 		wslDistro: envf("MINIPIBOT_WSL_DISTRO", "").trim(),
 		sandboxMode: (() => {
@@ -603,9 +613,5 @@ export function loadConfig(): AppConfig {
 			};
 		})(),
 	};
-	// R6 fail-fast：docker 后端必配镜像（运行期缺失会让首次编码命令才报错，启动即发现）。
-	if (config.codingBackend === "docker" && !config.codingDockerImage) {
-		throw new Error("MINIPIBOT_CODING_BACKEND=docker 需要 MINIPIBOT_CODING_DOCKER_IMAGE（arm64 基础镜像）");
-	}
 	return config;
 }

@@ -14,7 +14,6 @@ import {
 	decodeConsoleOutput,
 	defaultShell,
 	dirSymlinkType,
-	hostToContainerPath,
 	isOwnerOnly,
 	isPosix,
 	killTree,
@@ -470,13 +469,6 @@ test("wslToWindowsPath: /mnt 反向与发行版内路径", () => {
 	assert.equal(wslToWindowsPath("/mnt/d"), "D:\\");
 	assert.equal(wslToWindowsPath("/home/u", { distro: "Ubuntu" }), "\\\\wsl.localhost\\Ubuntu\\home\\u");
 	assert.throws(() => wslToWindowsPath("/home/u"), /发行版/);
-});
-
-test("hostToContainerPath: /workspace 统一挂载点", () => {
-	assert.equal(hostToContainerPath("/home/w", "/home/w"), "/workspace");
-	assert.equal(hostToContainerPath("/home/w/sub/f.ts", "/home/w"), "/workspace/sub/f.ts");
-	assert.equal(hostToContainerPath("C:\\w\\a.txt", "C:\\w"), "/workspace/a.txt");
-	assert.throws(() => hostToContainerPath("/etc/passwd", "/home/w"), /不在工作区/);
 });
 
 /* ---------------- 缓存复位 ---------------- */

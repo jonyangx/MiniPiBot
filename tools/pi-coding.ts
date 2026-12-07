@@ -18,8 +18,8 @@ import type { ToolResultStore } from "../src/infra/tool-results.ts";
 
 /**
  * 编码执行后端选路（BRD-003 R6 + BRD-004 R2）：
- * docker 后端自带隔离边界（容器即围栏），不套 bwrap；local 后端在沙箱可用时收进
- * bwrap 挂载视图（门禁链照旧在前），否则维持宿主直跑。
+ * local 后端在沙箱可用时收进 bwrap 挂载视图（门禁链照旧在前），否则维持宿主直跑；
+ * wsl/ssh 后端在宿主外的执行面执行，不套 bwrap（docker 容器后端已于 2026-12 移除）。
  */
 function resolveEffectiveBackend(config: import("../src/config/config.ts").AppConfig): CodingExecutionBackendLike {
 	const resolved = resolveCodingBackend(config);
@@ -513,7 +513,7 @@ export function createPiCodingTools(
 						: undefined,
 					autoAllow: bashGate?.autoAllow,
 					snapshot,
-					// R6：门禁链之后的执行段（local 直跑宿主 / docker 工作区持久容器 / wsl）；进程级单例。
+					// R6：门禁链之后的执行段（local 直跑宿主 / wsl / ssh）；进程级单例。
 					backend: resolveEffectiveBackend(config),
 				});
 				return { exitCode: result.exitCode };

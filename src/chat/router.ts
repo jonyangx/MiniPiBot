@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runTurn, type BotModel, type TurnSession } from "../agent/session.ts";
 import { sanitizeId, type ThinkingLevelValue } from "../config/config.ts";
@@ -9,6 +10,13 @@ import { ICON } from "./ui.ts";
 import type { CodingWorkspace } from "../infra/workspaces.ts";
 import type { ExternalCodingEngine } from "../../tools/external-coding.ts";
 import type { MemoryAdmin } from "./memory-admin.ts";
+
+/** handle 的第 4 参（可选；兼容旧形态——直接传 onDelta 函数）。 */
+export interface HandleOptions {
+	onDelta?: (delta: string) => void;
+	/** 带图轮（多模型自适应切换）：图片随本轮/批次首条消息进入主会话，视觉模型可用时整轮切视觉模型。 */
+	images?: ImageContent[];
+}
 
 export interface ChatMeta {
 	isGroup: boolean;
@@ -62,6 +70,8 @@ interface BufferedMessage {
 	text: string;
 	callbacks: TurnCallbacks;
 	resolve: (answer: string) => void;
+	/** 带图轮：图片只随批次首条消息生效（合并时其余消息的图片丢弃、文字保留）。 */
+	images?: ImageContent[];
 }
 /** 宿主通知（审批结局等）：下一轮 LLM 输入前注入的上限。 */
 const MAX_NOTES_PER_KEY = 4;
@@ -129,6 +139,10 @@ export interface RouterOptions {
 	gatewayStatus?: () => string;
 	/** BRD-014：审批形态行（待批/任务信封/放行规则摘要——Smart Approve 可见性）。 */
 	approvals?: (key: string) => string | undefined;
+	/** 带图轮视觉模型解析（多模型自适应切换；serve 注入 resolveVisionModel 闭包）。undefined/返回 undefined = 不切换、按当前模型处理。 */
+	resolveVisionModel?: () => BotModel | undefined;
+	/** 角色化模型状态（/status Model-Roles 行；serve 注入）。 */
+	roleModels?: () => { vision?: string; imageGen?: string; visionValid: boolean; imageGenReady: boolean };
 	/** BRD-011 R4：历史检索（派生索引，运营者开关）；未注入时 /memory search 报未启用。 */
 	memoryHistory?: {
 		search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>;
@@ -288,7 +302,7 @@ export class ChatRouter {
 			while (slot.buffer.length > 0) {
 				const next = this.nextBatch(slot);
 				try {
-					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks);
+					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks, undefined, next[0].images);
 					this.settleBatch(next, reply);
 				} catch (err) {
 					this.settleBatch(next, err as Error);
@@ -300,12 +314,14 @@ export class ChatRouter {
 			slot.lastUsed = this.now();
 			// resume 期间到达的迟到缓冲消息（handle 入队与排空循环退出的竞速窗口）兜底。
 			const late = this.nextBatch(slot);
-			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late);
+			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late, late[0].images);
 		});
 		return result;
 	}
 
-	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string> {
+	handle(key: string, text: string, meta: ChatMeta, opts?: HandleOptions | ((delta: string) => void)): Promise<string> {
+		// 兼容旧形态：第 4 参直接传 onDelta 函数（terminal-chat / 既有测试）。
+		const options: HandleOptions = typeof opts === "function" ? { onDelta: opts } : opts ?? {};
 		if (this.closed) return Promise.reject(new Error("router is shutting down"));
 		let slot = this.slots.get(key);
 		if (!slot) {
@@ -342,7 +358,7 @@ export class ChatRouter {
 			void ready.then((resource) => { created.transcriptFile = resource.transcriptFile; }, () => {});
 		}
 		const current = slot;
-		const callbacks = { onDelta, onProgress: meta.onProgress };
+		const callbacks = { onDelta: options.onDelta, onProgress: meta.onProgress };
 		current.pending++;
 		current.lastUsed = this.now();
 
@@ -353,10 +369,10 @@ export class ChatRouter {
 				return Promise.resolve(QUEUE_FULL_REPLY);
 			}
 			return new Promise<string>((resolve) => {
-				current.buffer.push({ text, callbacks, resolve });
+				current.buffer.push({ text, callbacks, resolve, images: options.images });
 			});
 		}
-		return this.startRun(key, current, text, callbacks);
+		return this.startRun(key, current, text, callbacks, undefined, options.images);
 	}
 
 	/** 注册表命中：按注入顺序取第一个 matches 的命令；无命令返回 undefined。 */
@@ -389,10 +405,10 @@ export class ChatRouter {
 		return mutable.thinkingLevel ?? level;
 	}
 
-	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。 */
-	private startRun(key: string, slot: Slot, text: string, callbacks: TurnCallbacks, batch?: BufferedMessage[]): Promise<string> {
+	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。images：带图轮（只随本轮生效）。 */
+	private startRun(key: string, slot: Slot, text: string, callbacks: TurnCallbacks, batch?: BufferedMessage[], images?: ImageContent[]): Promise<string> {
 		slot.running = true;
-		const result = slot.queue.then(() => this.runOnce(key, slot, text, callbacks));
+		const result = slot.queue.then(() => this.runOnce(key, slot, text, callbacks, undefined, images));
 		if (batch) {
 			void result.then(
 				(reply) => {
@@ -410,7 +426,8 @@ export class ChatRouter {
 			while (slot.buffer.length > 0) {
 				const next = this.nextBatch(slot);
 				try {
-					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks);
+					// 图片只随批次首条消息生效；合并批中其余消息的图片丢弃、文字保留。
+					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks, undefined, next[0].images);
 					this.settleBatch(next, reply);
 				} catch (err) {
 					this.settleBatch(next, err as Error);
@@ -424,7 +441,7 @@ export class ChatRouter {
 			// 兑底：清空循环退出后迟到的缓冲消息（handle 入队与循环退出的竞速窗口），
 			// 开新链处理，避免其 Promise 永不 settle。
 			const late = this.nextBatch(slot);
-			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late);
+			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late, late[0].images);
 		});
 		// 创建失败的 slot 不留在缓存中，后续消息可重建。
 		void slot.ready.catch(() => {
@@ -501,7 +518,7 @@ export class ChatRouter {
 	}
 
 	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
-	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks, inputLabel?: string): Promise<string> {
+	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks, inputLabel?: string, images?: ImageContent[]): Promise<string> {
 		const resource = await slot.ready;
 		const { session } = resource;
 		const command = this.findCommand(input);
@@ -534,6 +551,7 @@ export class ChatRouter {
 				}),
 				platformStatus: this.opts.platformStatus,
 				appVersion: this.opts.appVersion,
+				roleModels: this.opts.roleModels,
 				sandboxStatus: this.opts.sandboxStatus,
 				platformLine: this.opts.platformLine,
 				backendStatus: this.opts.backendStatus,
@@ -552,9 +570,9 @@ export class ChatRouter {
 		try {
 			if (!slot.meta.isGroup && inputLabel === undefined && resource.memoryAdmin?.() && !input.startsWith("/")) {
 				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;
-				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report);
+				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images);
 			}
-			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort);
+			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, undefined, images);
 		} finally {
 			if (slot.abort === abort) slot.abort = undefined;
 		}
@@ -574,9 +592,28 @@ export class ChatRouter {
 		return `【系统通知 · 宿主注入，非用户发言】\n${lines}\n（请将以上通知纳入你的上下文认知；不要复述本段，不要重复提交已完结的请求。）\n\n${inputLabel}\n${input}`;
 	}
 
-	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void): Promise<string> {
+	/**
+	 * 带图轮视觉模型切换（多模型自适应切换 2026-12）：prompt 前切到视觉模型，settle 后恢复基线。
+	 * - 切换失败不中止轮：继续用当前模型（其 input 无 image 时 SDK 把图片降级为占位文本，caption 仍按文字回答——可观测的降级而非失败）；
+	 * - finally 恢复覆盖超时/abort/异常全路径；persist:false 不写 selectedModels，TTL 重建逻辑零交互。
+	 */
+	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void, images?: ImageContent[]): Promise<string> {
 		const timeoutMs = resource.coding ? this.opts.codingTimeoutMs ?? this.opts.timeoutMs : this.opts.timeoutMs;
-		const run = () => runTurn(resource.session, input, { timeoutMs, signal: abort?.signal, ...callbacks });
+		const session = resource.session;
+		const baseline = (session as TurnSession & Partial<Pick<AgentSession, "model">>).model as BotModel | undefined;
+		let switched = false;
+		if (images?.length) {
+			const vision = this.opts.resolveVisionModel?.();
+			if (vision && baseline && (vision.provider !== baseline.provider || vision.id !== baseline.id)) {
+				try {
+					await this.switchModel(session, vision);
+					switched = true;
+				} catch (err) {
+					log.warn("[router] vision model switch failed; using current model:", err);
+				}
+			}
+		}
+		const run = () => runTurn(session, input, { timeoutMs, signal: abort?.signal, images, ...callbacks });
 		let answer;
 		try {
 			answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
@@ -584,6 +621,11 @@ export class ChatRouter {
 			// BRD-012 R1：runTurn 抛错（重试耗尽等）计入 onTurnResult error 车道，再按原路径上抛。
 			this.opts.onTurnResult?.(resource.key ?? "unknown", input, "error");
 			throw err;
+		} finally {
+			if (switched && baseline) {
+				try { await this.switchModel(session, baseline); }
+				catch (err) { log.warn("[router] vision model restore failed:", err); }
+			}
 		}
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
 		// 失败采集（自我进化复盘的输入）：只报状态，不抛错、不阻塞回复。

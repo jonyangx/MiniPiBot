@@ -85,6 +85,21 @@ export function validateSelection(models: ModelsJson, provider: string, modelId:
 	return null;
 }
 
+/**
+ * 读 models.json 中某模型条目的 input 能力声明（pi 原生字段，视觉 = 含 "image"）。
+ * 条目为字符串形态 / 未声明 input / 声明非法 → undefined（pi 默认 ["text"]，即无视觉）。
+ */
+export function modelInputCapabilities(models: ModelsJson, provider: string, modelId: string): string[] | undefined {
+	const entry = models.providers[provider];
+	if (!entry || !Array.isArray(entry.models)) return undefined;
+	for (const m of entry.models) {
+		if (typeof m !== "object" || !m || String((m as { id: unknown }).id) !== modelId) continue;
+		const input = (m as { input?: unknown }).input;
+		return Array.isArray(input) && input.every((s) => typeof s === "string") ? (input as string[]) : undefined;
+	}
+	return undefined;
+}
+
 /* ---------------- 写入 ---------------- */
 
 function writeFileAtomic(p: string, content: string): void {
@@ -236,6 +251,65 @@ export function enableModel(stateDir: string, provider: string, modelId: string)
 		base.enabled = [...current].sort();
 		return base;
 	});
+}
+
+/* ---------------- 角色化模型键（多模型自适应切换 2026-12） ---------------- */
+
+/**
+ * 设置角色化模型键（config.json models.vision / models.imageGen，值 "provider/id"）。
+ * 校验组合存在于 models.json；vision 另要求条目声明含 "image" 的 input（已声明但无 image
+ * 直接拒绝；未声明（未知）给提示不拦——pi 默认 ["text"]，运营者需自查）。
+ * 需重启生效（models.* 口径）。
+ */
+export function setRoleModel(
+	stateDir: string,
+	role: "vision" | "imageGen",
+	modelsPath: string,
+	provider: string,
+	modelId: string,
+): SetupResult {
+	assertValidIdentifier("provider", provider);
+	const id = String(modelId).trim();
+	if (!id) throw new Error(`模型 id 非法："${modelId}"`);
+	const models = readModelsJson(modelsPath);
+	const err = models ? validateSelection(models, provider, id) : `models.json 不存在或不可解析（${modelsPath}）`;
+	if (err) throw new Error(err);
+	let hint = "";
+	if (role === "vision" && models) {
+		const caps = modelInputCapabilities(models, provider, id);
+		if (caps && !caps.includes("image")) {
+			throw new Error(`模型 ${provider}/${id} 的 input 声明为 [${caps.join(",")}]，不含 "image"——请在 models.json 该条目补 "input": ["text","image"] 后重试`);
+		}
+		if (!caps) hint = `\n  提示：该条目未声明 input（pi 默认 ["text"]，无视觉）——请在 models.json 写 "input": ["text","image"]，否则图片理解不可用`;
+	}
+	updateRuntimeSection(stateDir, "models", (cur) => {
+		const base = (cur && typeof cur === "object" && !Array.isArray(cur)
+			? { ...(cur as Record<string, unknown>) } : {});
+		base[role] = `${provider}/${id}`;
+		return base;
+	});
+	return {
+		action: "set",
+		targetPath: path.join(stateDir, "config.json"),
+		provider,
+		modelId: id,
+		summary: `${role === "vision" ? "视觉模型（图片理解）" : "图片生成模型"}已设为 ${provider}/${id}（config.json models.${role}）${hint}\n  重启服务生效（models.* 需重启）`,
+	};
+}
+
+/** 清除角色化模型键（config.json models.<role>；段/键不存在时幂等）。 */
+export function clearRoleModel(stateDir: string, role: "vision" | "imageGen"): SetupResult {
+	updateRuntimeSection(stateDir, "models", (cur) => {
+		if (!cur || typeof cur !== "object" || Array.isArray(cur)) return cur;
+		const base = { ...(cur as Record<string, unknown>) };
+		delete base[role];
+		return base;
+	});
+	return {
+		action: "set",
+		targetPath: path.join(stateDir, "config.json"),
+		summary: `已清除 models.${role} 角色键（重启服务生效；相关场景回退默认模型）`,
+	};
 }
 
 /** 校验可选 baseUrl / apiKey / api：非法值抛错（不静默丢弃）。 */

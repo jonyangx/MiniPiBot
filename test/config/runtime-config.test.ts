@@ -203,6 +203,23 @@ test("validateConfigJson：类型错误报错；未知键不报错（前向兼�
 	assert.deepEqual(validateConfigJson(dir), []);
 });
 
+test("validateConfigJson：models.vision / models.imageGen 角色键（provider/id 格式，多模型自适应切换）", (t) => {
+	const dir = tmp(t);
+	// 合法：provider/id 格式通过
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { vision: "minimax/MiniMax-H3-Image", imageGen: "openai/gpt-image-1" } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+	// 非法：缺 id 段 / 缺 provider 段 / 非字符串
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { vision: "nosep" } }));
+	assert.match(validateConfigJson(dir).join(""), /models\.vision/);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { vision: "/no-provider" } }));
+	assert.match(validateConfigJson(dir).join(""), /models\.vision/);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { imageGen: 42 } }));
+	assert.match(validateConfigJson(dir).join(""), /models\.imageGen/);
+	// models.enabled 仍为数组语义
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { enabled: ["minimax/MiniMax-H3-Image"], vision: "minimax/MiniMax-H3-Image" } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+});
+
 test("validateConfigJson：BRD-008 B 六新段（mcp/web/jobs/checkpoints/panel/agents）fail-closed 边界", (t) => {
 	const dir = tmp(t);
 	// 合法：全部新段合法值。

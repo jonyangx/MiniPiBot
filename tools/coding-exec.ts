@@ -53,7 +53,7 @@ export interface CodingCommandOptions {
 	readOnlyBypass?: boolean;
 	/**
 	 * R6 执行后端（门禁链判定通过后接管执行段）：local（默认，bash -c 直跑宿主）/
-	 * docker 持久容器 / wsl。后端不改变任何批准语义；不可用时明确报错、不静默回退 local。
+	 * wsl / ssh。后端不改变任何批准语义；不可用时明确报错、不静默回退 local。
 	 */
 	backend?: CodingExecutionBackend;
 }
@@ -184,7 +184,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 		}
 	}
 	// 4. 执行：门禁判定已完成，后端只接管执行段（local = bash -c 直跑宿主：超时 SIGKILL 进程组、
-	// 输出截断、流式 onData；docker = exec 进工作区持久容器；wsl = Windows 发行版内执行）。
+	// 输出截断、流式 onData；wsl = Windows 发行版内执行；ssh = 远端主机执行）。
 	const backend = opts.backend ?? localCodingBackend();
 	return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
 }

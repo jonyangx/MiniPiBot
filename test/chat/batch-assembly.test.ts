@@ -148,8 +148,8 @@ test("C 矩阵：QA-2 codingBackend=ssh 枚举接受（schema fail-closed 扩展
 		assert.equal(remoteReadiness(remote).ready, true, "远端配置就绪（fake/注入 runner 口径——真实主机待环境）");
 		// schema fail-closed：codingBackend 不接受 "invalid"。
 		assert.throws(() => {
-			// loadConfig 枚举校验（config.ts 中 codingBackend 只接受 local/docker/ssh）。
-			const valid = ["local", "docker", "ssh"] as const;
+			// loadConfig 枚举校验（config.ts 中 codingBackend 只接受 local/wsl/ssh）。
+			const valid = ["local", "wsl", "ssh"] as const;
 			const test: string = "invalid";
 			if (!(valid as readonly string[]).includes(test)) throw new Error("invalid codingBackend");
 		}, /invalid codingBackend/);

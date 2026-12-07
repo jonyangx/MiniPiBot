@@ -6,13 +6,37 @@
       "baseUrl": "http://localhost:11434/v1",
       "api": "openai-completions",
       "apiKey": "ollama",
-      "models": [{ "id": "qwen2.5-coder:7b" }]
+      "models": [
+        {
+          "id": "qwen2.5-coder:7b"
+        }
+      ]
     },
     "custom-proxy": {
       "baseUrl": "https://proxy.example.com/v1",
       "api": "openai-completions",
       "apiKey": "$MY_PROXY_KEY",
-      "models": [{ "id": "deepseek-chat" }]
+      "models": [
+        {
+          "id": "deepseek-chat"
+        }
+      ]
+    },
+    "minimax": {
+      "baseUrl": "https://api.minimaxi.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MINIMAX_API_KEY",
+      "models": [
+        {
+          "id": "MiniMax-H3-Image",
+          "input": [
+            "text",
+            "image"
+          ],
+          "_role": "视觉/图片生成两用示例：input 必须显式声明 image，否则 MINIPIBOT_VISION_MODEL 解析会拒绝该条目；建议再配 inputLimits.images.resize 控制带图轮的 JSONL 体积（如 { \"maxPixels\": 2000000, \"maxBytes\": 524288 }，字段以 pi SDK schema 为准）"
+        }
+      ]
     }
-  }
+  },
+  "_imagegen": "图片生成：在 config.json 配 models.imageGen（或 env MINIPIBOT_IMAGEGEN_MODEL=minimax/MiniMax-H3-Image）并在 config.json media 段 enabled=true 后，admin 单聊获得 media 工具（generate_image 走该 provider 的 OpenAI 兼容 /images/generations 端点，额度内免审批、产物自动发回当前聊天）。"
 }

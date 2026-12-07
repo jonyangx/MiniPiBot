@@ -556,7 +556,7 @@ export function mountsForRoot(mounts: SandboxMountRule[], root: string): Sandbox
 	return mounts.filter((mount) => !containsPath(mount.host, root) && !containsPath(root, mount.host));
 }
 
-/** local 执行路径的 bwrap 后端（门禁链之后的执行段；docker 后端自带边界，不走本后端）。 */
+/** local 执行路径的 bwrap 后端（门禁链之后的执行段；wsl/ssh 后端在宿主外执行，不走本后端）。 */
 export function createSandboxCodingBackend(authority: MountAuthority, opts: { net: boolean; maskPatterns?: string[] }): CodingExecutionBackendLike {
 	return {
 		name: "sandbox",

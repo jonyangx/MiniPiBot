@@ -34,6 +34,8 @@ import { ensureSoul } from "../src/chat/soul.ts";
 import { sanitizeId } from "../src/config/config.ts";
 import { canSymlink, fakeConfig, hasUnixShell, skipUnless } from "./helpers.ts";
 import { readConfigJson, writeConfigJson } from "../src/config/runtime-config.ts";
+import { resolveVisionModel } from "../src/chat/model-roles.ts";
+import { effectiveMediaConfig } from "../tools/media.ts";
 
 /**
  * R2 子会话注入（fake TurnSession）：prompt 内用真实编码工具（customTools，工厂侧由
@@ -1319,4 +1321,64 @@ test("e2e: BRD-015 Gateway A2A 与 a2a_call 客户端真实 loopback 往返", as
 	assert.equal(denied.isError, true);
 	assert.match(denied.content[0].text, /401|失败/);
 	assert.equal(runLog.length, 2, "拒绝路径不触发执行");
+});
+
+
+test("e2e: 多模型角色键装配面——vision 解析走真目录、media 工具可见性与未配回归钉", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-roles-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(path.join(dir, "models.json"), JSON.stringify({
+		providers: { minimax: { baseUrl: "https://api.minimaxi.com/v1", api: "openai-completions", apiKey: "sk-e2e-no-network", models: [
+			{ id: "MiniMax-H3-Image", input: ["text", "image"] },
+			{ id: "text-only", input: ["text"] },
+		] } },
+	}));
+	writeConfigJson(dir, { media: { enabled: true } });
+	const config = fakeConfig(dir);
+	config.imageGenModel = "minimax/MiniMax-H3-Image";
+	config.visionModel = "minimax/MiniMax-H3-Image";
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+
+	// vision：角色键 → 真目录 BotModel（input 声明 image）；条目未声明 / 未配置 → fail-open undefined。
+	const vision = resolveVisionModel(config, runtime.modelRuntime);
+	assert.ok(vision, "vision 角色键应解析出目录模型");
+	assert.equal(vision!.provider, "minimax");
+	assert.ok(vision!.input.includes("image"), "解析出的模型必须声明 input 含 image");
+	const undeclared = resolveVisionModel({ ...config, visionModel: "minimax/text-only" }, runtime.modelRuntime);
+	assert.equal(undeclared, undefined, "条目未声明 input 含 image → fail-open undefined（回退现状）");
+	const unconfigured = resolveVisionModel({ ...config, visionModel: undefined }, runtime.modelRuntime);
+	assert.equal(unconfigured, undefined, "未配置角色键 → undefined（回归钉：行为与现状一致）");
+
+	// media 工具：imageGen 角色键 + models.json provider 条目 + media.enabled → admin 单聊可见。
+	const toolset = buildChatToolset(config);
+	const admin = await createChatResource(config, runtime, {
+		key: "roles:u:admin", meta: { fromUserid: "admin", isGroup: false }, trust: "admin", toolset,
+	});
+	try {
+		const names = (admin.session as AgentSession).getActiveToolNames();
+		assert.ok(names.includes("media"), `imageGen 就绪时 admin 单聊应有 media 工具: ${names.join(",")}`);
+	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
+
+	// 回归钉（provider 决策）：未配角色键 → openai-images 不注册，provider 维持缺省 fake；
+	// 角色键就绪 → provider 指向 openai-images。media.enabled 是独立计费门（缺省 false）。
+	const bare = { ...config };
+	delete bare.imageGenModel;
+	delete bare.visionModel;
+	assert.equal(effectiveMediaConfig(bare).provider, "fake", "未配 imageGen 角色键 → provider 维持缺省 fake");
+	assert.equal(effectiveMediaConfig(config).provider, "openai-images", "imageGen 就绪 → provider 指向 openai-images");
+
+	// 回归钉（装配面）：未启用 media（现状缺省）时 admin 单聊无 media 工具——费用动作默认关闭不变。
+	// bare 需独立 stateDir（effectiveMediaConfig 从盘上 config.json 读 media 段，不能与上面共享）。
+	const bareDir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-roles-bare-"));
+	t.after(() => rmSync(bareDir, { recursive: true, force: true }));
+	bare.stateDir = bareDir;
+	bare.tmpDir = path.join(bareDir, "tmp");
+	const bareToolset = buildChatToolset(bare);
+	const bareResource = await createChatResource(bare, runtime, {
+		key: "roles:u:bare", meta: { fromUserid: "admin", isGroup: false }, trust: "admin", toolset: bareToolset,
+	});
+	try {
+		const names = (bareResource.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("media"), "media.enabled 缺省 false 时不应注入 media 工具（现状不变）");
+	} finally { bareResource.detach?.(); await bareResource.session.dispose(); bareResource.shutdown?.(); }
 });

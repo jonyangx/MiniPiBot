@@ -94,6 +94,47 @@ test("model：--json model 返回 {ok:true} 且 data.summary 为字符串", asyn
 	assert.ok((data.summary as string).length > 0);
 });
 
+test("model 角色键：set-vision/set-image 写 config.json models 段；clear 幂等；校验失败退出码 1", async (t) => {
+	const { stateDir, run } = createHarness(t);
+	// models.json 提供合法目录（vision 条目声明 image）
+	fs.writeFileSync(path.join(stateDir, "models.json"), JSON.stringify({
+		providers: { minimax: { baseUrl: "https://api.minimaxi.com/v1", api: "openai-completions", apiKey: "sk-x", models: [
+			{ id: "MiniMax-H3-Image", input: ["text", "image"] },
+			{ id: "text-only", input: ["text"] },
+		] } },
+	}));
+	const setVision = await run(["model", "set-vision", "minimax/MiniMax-H3-Image"]);
+	assert.equal(setVision.code, EXIT.ok);
+	const config1 = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as { models?: Record<string, string> };
+	assert.equal(config1.models?.vision, "minimax/MiniMax-H3-Image");
+
+	const setImage = await run(["model", "set-image", "minimax/MiniMax-H3-Image"]);
+	assert.equal(setImage.code, EXIT.ok);
+	const config2 = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as { models?: Record<string, string> };
+	assert.equal(config2.models?.imageGen, "minimax/MiniMax-H3-Image");
+	assert.equal(config2.models?.vision, "minimax/MiniMax-H3-Image", "兄弟键保留");
+
+	// vision 硬拒：声明不含 image → 运行时错误退出码 1，段不写入
+	const badVision = await run(["model", "set-vision", "minimax/text-only"]);
+	assert.equal(badVision.code, EXIT.error);
+	assert.match(badVision.stderr + badVision.stdout, /不含 "image"/);
+
+	// 用法错误：缺 provider/id → 退出码 2
+	const badUsage = await run(["model", "set-vision", "nosep"]);
+	assert.equal(badUsage.code, EXIT.usage);
+
+	// clear 幂等
+	const clearVision = await run(["model", "clear-vision"]);
+	assert.equal(clearVision.code, EXIT.ok);
+	const again = await run(["model", "clear-vision"]);
+	assert.equal(again.code, EXIT.ok);
+	const config3 = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as { models?: Record<string, string> };
+	assert.equal(config3.models?.vision, undefined);
+	assert.equal(config3.models?.imageGen, "minimax/MiniMax-H3-Image", "clear-vision 不动 imageGen");
+	const clearImage = await run(["model", "clear-image"]);
+	assert.equal(clearImage.code, EXIT.ok);
+});
+
 test("job 生命周期：add 落盘 jobs.json → --json list 含任务 → remove 后清空", async (t) => {
 	const { stateDir, run, runJson } = createHarness(t);
 

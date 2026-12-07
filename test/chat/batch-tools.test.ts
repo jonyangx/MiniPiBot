@@ -11,9 +11,9 @@ import { test } from "node:test";
 import { createBrowserTools } from "../../tools/browser.ts";
 import { ControlledBrowserAdapter, browserReadiness, readBrowserConfig } from "../../tools/browser-adapter.ts";
 import { desktopReadiness, readDesktopConfig } from "../../tools/desktop-adapter.ts";
-import { mediaReadiness, readMediaConfig, createFakeMediaProvider, readDailyUsage, incrementDailyUsage, validateUploadSize } from "../../tools/media.ts";
+import { mediaReadiness, readMediaConfig, createFakeMediaProvider, readDailyUsage, incrementDailyUsage, validateUploadSize, type MediaProvider } from "../../tools/media.ts";
 import { subjectHasGrant, grantSubject, revokeSubject } from "../../tools/connectors.ts";
-import { createDesktopTool, createMediaTool, createConnectorsTool } from "../../tools/batch-tools.ts";
+import { createDesktopTool, createMediaTool, createConnectorsTool, type BatchToolDeps } from "../../tools/batch-tools.ts";
 import { ManagedInvocation } from "../../src/agent/tool-invocation.ts";
 import { ToolAuditStore } from "../../src/infra/tool-audit.ts";
 import { ToolResultStore } from "../../src/infra/tool-results.ts";
@@ -217,5 +217,159 @@ test("C 批旧记录向后兼容：panel 旧记录缺 repeat 字段按 once 读�
 		assert.ok(detail.includes("remind"), "旧格式 scheduleDue 正常（repeat 缺省 once）");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---- 多模型自适应切换：media generate_image 免审批 + 产物自动投递（2026-12）----
+
+/** 生成类 fake provider：产物真实落盘（artifactPath 驱动自动投递链路）。 */
+function fakeImageGenProvider(dir: string): MediaProvider {
+	return {
+		id: "fakegen",
+		capabilities: ["generate_image"],
+		estimatedCostUsd: () => 0.04,
+		async run(action, opts) {
+			opts.signal.throwIfAborted();
+			const file = path.join(dir, `gen-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
+			writeFileSync(file, Buffer.from("png-data"));
+			return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: 0.04 };
+		},
+	};
+}
+
+function mediaHarness(dir: string, extraDeps: Partial<BatchToolDeps> = {}) {
+	const scope = { botId: "demo", subject: "u-admin", entry: "wecom", chatKey: "demo:u:admin" };
+	const approvals: Array<{ display: string; approve: (scope: "once" | "session" | "always") => Promise<unknown> }> = [];
+	const invocation = new ManagedInvocation({
+		config: { stateDir: dir },
+		audit: new ToolAuditStore({ stateDir: dir }),
+		results: new ToolResultStore({ stateDir: dir }),
+		authorize: () => ({ ok: true }),
+		execute: async () => ({ text: "" }),
+		requestApproval: (req) => {
+			approvals.push(req as never);
+			return "审批卡（armed-retry）：请 /approve。";
+		},
+	});
+	const tool = createMediaTool({
+		stateDir: dir,
+		scope,
+		invocation,
+		results: new ToolResultStore({ stateDir: dir }),
+		mediaProviders: { fake: createFakeMediaProvider(), fakegen: fakeImageGenProvider(dir) },
+		...extraDeps,
+	});
+	return { tool, approvals };
+}
+
+function mediaConfig(dir: string, section: Record<string, unknown>) {
+	writeFileSync(path.join(dir, "config.json"), JSON.stringify({ media: section }), { mode: 0o600 });
+}
+
+test("generate_image 额度内免审批（缺省 generateApproval=false）；generateApproval=true 改回逐次审批卡", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-gen-"));
+	try {
+		mediaConfig(dir, { enabled: true, provider: "fakegen", maxActionsPerDay: 5 });
+		const free = mediaHarness(dir);
+		return (async () => {
+			const result = await call(free.tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(result.content[0]!.text, /已生成图片/);
+			assert.equal(free.approvals.length, 0, "额度内免审批：不出卡");
+			assert.equal(readDailyUsage(dir, new Date().toISOString().slice(0, 10)), 1, "额度计 1");
+
+			mediaConfig(dir, { enabled: true, provider: "fakegen", generateApproval: true });
+			const strict = mediaHarness(dir);
+			const gated = await call(strict.tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(gated.content[0]!.text, /审批卡/, "generateApproval=true → 出卡");
+			assert.equal(strict.approvals.length, 1);
+		})().finally(() => rmSync(dir, { recursive: true, force: true }));
+	} catch (err) {
+		rmSync(dir, { recursive: true, force: true });
+		throw err;
+	}
+});
+
+test("generate 成功自动投递当前聊天（宿主映射目标，模型不可指定）；投递不计额度", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-auto-"));
+	try {
+		mediaConfig(dir, { enabled: true, provider: "fakegen", maxActionsPerDay: 5 });
+		const uploads: Array<{ type: string; bytes: number }> = [];
+		const sends: Array<{ chatid: string; mediaType: string; mediaId: string }> = [];
+		const { tool } = mediaHarness(dir, {
+			deliveryGuard: () => true,
+			mediaTransport: {
+				uploadMedia: async (buffer, type) => {
+					uploads.push({ type, bytes: buffer.length });
+					return "MEDIA_ID_1234567890";
+				},
+				sendMedia: async (chatid, mediaType, mediaId) => { sends.push({ chatid, mediaType, mediaId }); },
+				resolveTarget: (chatKey) => (chatKey.includes(":u:") ? chatKey.split(":u:")[1] : chatKey.includes(":g:") ? chatKey.split(":g:")[1] : undefined),
+			},
+		});
+		return (async () => {
+			const result = await call(tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(result.content[0]!.text, /已生成图片/);
+			assert.match(result.content[0]!.text, /已投递 image 到 admin/, "自动投递当前聊天");
+			assert.deepEqual(uploads, [{ type: "image", bytes: 8 }]);
+			assert.deepEqual(sends, [{ chatid: "admin", mediaType: "image", mediaId: "MEDIA_ID_1234567890" }], "调用序 uploadMedia→sendMedia");
+			assert.equal(readDailyUsage(dir, new Date().toISOString().slice(0, 10)), 1, "额度仅 generate 计 1，投递不计");
+		})().finally(() => rmSync(dir, { recursive: true, force: true }));
+	} catch (err) {
+		rmSync(dir, { recursive: true, force: true });
+		throw err;
+	}
+});
+
+test("自动投递失败/撤权不否定生成（执行终态与投递终态独立）；deliver 无 transport 明确拒并报本地路径", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-dlv-"));
+	try {
+		mediaConfig(dir, { enabled: true, provider: "fakegen", maxActionsPerDay: 5 });
+		return (async () => {
+			// uploadMedia 抛错 → 生成成功 + 投递失败文案
+			const fail = mediaHarness(dir, {
+				deliveryGuard: () => true,
+				mediaTransport: {
+					uploadMedia: async () => { throw new Error("wecom down"); },
+					sendMedia: async () => {},
+					resolveTarget: () => "admin",
+				},
+			});
+			const genFail = await call(fail.tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(genFail.content[0]!.text, /已生成图片/);
+			assert.match(genFail.content[0]!.text, /投递失败.*wecom down/);
+
+			// guard 拒绝（撤权复查）→ 投递 0 发送
+			const denied = mediaHarness(dir, {
+				deliveryGuard: () => false,
+				mediaTransport: {
+					uploadMedia: async () => { throw new Error("should not upload"); },
+					sendMedia: async () => { throw new Error("should not send"); },
+					resolveTarget: () => "admin",
+				},
+			});
+			const genDenied = await call(denied.tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(genDenied.content[0]!.text, /已生成图片/);
+			assert.match(genDenied.content[0]!.text, /投递失败.*撤权复查|投递被拒/);
+
+			// resolveTarget 无法映射（群外形态）→ 不投递，只报产物
+			const noTarget = mediaHarness(dir, {
+				deliveryGuard: () => true,
+				mediaTransport: { uploadMedia: async () => "m", sendMedia: async () => {}, resolveTarget: () => undefined },
+			});
+			const plain = await call(noTarget.tool, { op: "generate_image", prompt: "一只猫" });
+			assert.match(plain.content[0]!.text, /已生成图片/);
+			assert.doesNotMatch(plain.content[0]!.text, /投递/);
+
+			// 终端形态（无 mediaTransport）：deliver 明确拒 + 本地路径
+			const artifact = path.join(dir, "artifact.png");
+			writeFileSync(artifact, Buffer.from("png"));
+			const terminal = mediaHarness(dir, {});
+			const rejected = await call(terminal.tool, { op: "deliver", artifactPath: artifact, targetChatid: "admin" });
+			assert.match(rejected.content[0]!.text, /REJECTED: 投递通道未接入/);
+			assert.match(rejected.content[0]!.text, /artifact\.png/, "报产物本地路径");
+		})().finally(() => rmSync(dir, { recursive: true, force: true }));
+	} catch (err) {
+		rmSync(dir, { recursive: true, force: true });
+		throw err;
 	}
 });

@@ -216,14 +216,14 @@ test("授权拒绝与执行失败：终态/原因码/后端事实可对账（TC-
 		const { invocation } = buildInvocation(dir, {
 			authorize: () => ({ ok: false, reasonCode: "scope_revoked" }),
 		});
-		const receipt = await invocation.invoke(plan({ backend: "docker" }), SCOPE);
+		const receipt = await invocation.invoke(plan({ backend: "wsl" }), SCOPE);
 		assert.equal(receipt.status, "rejected");
 		assert.equal(receipt.reasonCode, "scope_revoked");
 		assert.equal(receipt.executionStarted, false);
 		const { events } = new ToolAuditStore({ stateDir: dir }).queryByCallId(receipt.callId);
 		const settled = events.find((event) => event.kind === "settled");
 		assert.equal(settled?.status, "rejected");
-		assert.equal(settled?.backend, "docker", "记录指定后端");
+		assert.equal(settled?.backend, "wsl", "记录指定后端");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
