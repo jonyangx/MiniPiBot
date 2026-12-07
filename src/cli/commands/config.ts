@@ -249,6 +249,10 @@ export const SETTABLE_KEYS = new Set([
 	"selfRepair.enabled", "selfRepair.timeoutMs", "selfRepair.bootTimeoutS",
 	"selfRepair.reviewTtlMs", "selfRepair.dailyQuota", "selfRepair.cooldownDays",
 	"selfRepair.maxPerFingerprint", "selfRepair.verifyTimeoutS", "selfRepair.strictProtectedDeny",
+	// media 段（多模型自适应切换 2026-12：生图计费门与额度；provider/apiKeyEnv 等同段键）
+	"media.enabled", "media.provider", "media.apiKeyEnv", "media.timeoutMs",
+	"media.maxConcurrentPerProvider", "media.maxCostPerActionUsd", "media.maxActionsPerDay",
+	"media.maxUploadBytes", "media.voiceTranscribe", "media.generateApproval",
 ]);
 
 export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns";

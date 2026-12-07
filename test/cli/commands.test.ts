@@ -336,6 +336,26 @@ test("config：set/get/show 运营键，未知键返回非 0", async (t) => {
 	assert.equal(badKey.code, EXIT.error);
 });
 
+test("config set media.*：生图计费门与额度键可经 CLI 设置（多模型自适应切换）", async (t) => {
+	const { stateDir, run } = createHarness(t);
+
+	const enabled = await run(["config", "set", "media.enabled", "true"]);
+	assert.equal(enabled.code, EXIT.ok);
+
+	const quota = await run(["config", "set", "media.maxActionsPerDay", "20"]);
+	assert.equal(quota.code, EXIT.ok);
+
+	const approval = await run(["config", "set", "media.generateApproval", "true"]);
+	assert.equal(approval.code, EXIT.ok);
+
+	const doc = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as {
+		media?: Record<string, unknown>;
+	};
+	assert.equal(doc.media?.enabled, true);
+	assert.equal(doc.media?.maxActionsPerDay, 20);
+	assert.equal(doc.media?.generateApproval, true);
+});
+
 test("未知命令：bogus-cmd 返回退出码 2 且 stderr 含「未知命令」", async (t) => {
 	const { run } = createHarness(t);
 	const res = await run(["bogus-cmd"]);
