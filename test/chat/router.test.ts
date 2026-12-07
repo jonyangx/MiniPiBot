@@ -72,7 +72,7 @@ test("TTL skips in-flight turns, then releases subscription/session/scope", asyn
 	const session = new FakeSession();
 	const router = new ChatRouter({ ttlMs: 10, maxActiveSessions: 1, timeoutMs: 1000, now: () => now,
 		create: async () => ({ session, detach: () => { detached++; }, shutdown: () => { stopped++; } }) });
-	const turn = router.handle("a", "hello", meta);
+	const turn = router.handle("a", "ping", meta);
 	await flush(); now = 20; router.sweep();
 	assert.equal(session.disposed, false);
 	assert.match(await router.handle("b", "busy", meta), /繁忙/);
@@ -254,7 +254,7 @@ test("轮次进度提示经 meta.onProgress 透传给宿主（思考中 / 工具
 	const hints: string[] = [];
 	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
 		create: async () => ({ session }) });
-	const turn = router.handle("a", "hello", { ...meta, onProgress: (h) => hints.push(h) });
+	const turn = router.handle("a", "ping", { ...meta, onProgress: (h) => hints.push(h) });
 	await flush();
 	// 模拟 SDK 事件：工具开始执行。
 	for (const handler of session.listeners) {
@@ -281,7 +281,7 @@ test("sweep 对活跃但 JSONL 超限的会话 retire（重开时轮转，评审
 		ttlMs: 100_000, maxActiveSessions: 1, timeoutMs: 1000, sessionMaxBytes: 50,
 		create: async () => ({ session, transcriptFile: () => big }),
 	});
-	const turn = router.handle("a", "hello", meta);
+	const turn = router.handle("a", "ping", meta);
 	await flush();
 	session.finish();
 	await turn;
@@ -353,12 +353,12 @@ test("/thinking 选择在会话 TTL 重建后恢复（与 /model 同构）", asy
 	now += 200;
 	router.sweep();
 	await flush();
-		const p = router.handle("a", "hi", meta);
+		const p = router.handle("a", "ping", meta);
 		await flush();
 		assert.equal(sessions.length, 2, "TTL 后应重建会话");
 		assert.deepEqual(sessions[1]!.thinkingCalls, ["high"], "重建会话应恢复已选思考档位");
 		sessions[1]!.finish();
-		assert.match(await p, /answer:hi/);
+		assert.match(await p, /answer:ping/);
 	} finally { await router.disposeAll(); }
 });
 
@@ -407,11 +407,11 @@ test("retireIfIdle：空闲会话回收后下一条消息重建（信任升级�
 		assert.match(await router.handle("a", "/thinking off", meta), /已设置思考档位：off/);
 		await flush(); // 命令轮 finally 链（清 running）走完才空闲
 		assert.equal(router.retireIfIdle("a"), true, "空闲会话应可回收");
-		const rebuilt = router.handle("a", "hi", meta);
+		const rebuilt = router.handle("a", "ping", meta);
 		await flush();
 		assert.equal(sessions.length, 2, "回收后下一条消息重建会话");
 		sessions[1]!.finish();
-		assert.match(await rebuilt, /answer:hi/);
+		assert.match(await rebuilt, /answer:ping/);
 		await flush();
 		// 在途轮不回收（信任升级场景中排队/在途消息不受影响）
 		const busy = router.handle("a", "busy", meta);
@@ -439,19 +439,19 @@ test("refreshExternalMemory：poll 报变更且空闲即 retire；在途不动�
 	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
 		create: async () => { const s = new FakeSession(); sessions.push(s); return { session: s, pollExternalMemory: () => externalChanged }; } });
 	try {
-		const first = router.handle("a", "hi", meta);
+		const first = router.handle("a", "ping", meta);
 		await flush();
 		sessions[0]!.finish();
-		assert.match(await first, /answer:hi/);
+		assert.match(await first, /answer:ping/);
 		await flush();
 		externalChanged = false;
 		assert.equal(await router.refreshExternalMemory(), 0, "无变更不 retire");
 		externalChanged = true;
 		assert.equal(await router.refreshExternalMemory(), 1, "变更且空闲 → retire");
-		const rebuilt = router.handle("a", "hi", meta);
+		const rebuilt = router.handle("a", "ping", meta);
 		await flush();
 		sessions[sessions.length - 1]!.finish();
-		assert.match(await rebuilt, /answer:hi/);
+		assert.match(await rebuilt, /answer:ping/);
 		assert.equal(sessions.length, 2, "回收后下一条消息重建会话");
 		await flush();
 		// 在途轮 poll 变更也不 retire
@@ -517,7 +517,7 @@ test("note() 边界：超 4 条丢最旧、单条截断、clearNotes 清空、�
 		router.note("b", "他 key 不串");
 		router.clearNotes();
 		router.note("a", "清空后新通知");
-		const turn = router.handle("a", "hi", meta);
+		const turn = router.handle("a", "ping", meta);
 		await flush();
 		session.finish();
 		await turn;
@@ -846,5 +846,23 @@ test("命令命中直答：带图命令轮不切模型、图片不入 LLM", asyn
 		assert.equal(resolveCalls, 0, "命令直答不调视觉解析");
 		assert.equal(session.setModelCalls.length, 0);
 		assert.deepEqual(session.calls, [], "命令轮不进 LLM");
+	} finally { await router.disposeAll(); }
+});
+
+test("问候直答：Hi/你好 整句问候宿主直答，不进 LLM（prompt 零调用）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session, trust: "none" }) });
+	try {
+		assert.match(await router.handle("a", "你好", meta), /在。有活直接说!/);
+		assert.match(await router.handle("a", "Hello!", meta), /在。有活直接说!/);
+		assert.equal(session.calls.length, 0, "问候直答不应触发模型");
+		assert.equal(session.setModelCalls.length, 0);
+		// 非整句问候照常进模型
+		const pending = router.handle("a", "你好，帮我查下天气", meta);
+		await flush();
+		session.finish();
+		assert.match(await pending, /answer:/);
+		assert.equal(session.calls.length, 1);
 	} finally { await router.disposeAll(); }
 });

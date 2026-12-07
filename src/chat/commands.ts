@@ -494,8 +494,32 @@ export function commitmentCommand(commitments: CommitmentTracker): BotCommand {
 /** 默认命令注册表。 */
 
 export function defaultCommands(): BotCommand[] {
-	return [...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, fetchCommand, docCommand, packCommand];
+	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, fetchCommand, docCommand, packCommand];
 }
+
+/* ---------------- 问候直答（不调模型，2026-12-07 用户需求） ---------------- */
+
+/** 纯问候词表（整句命中才直答；"hello world"、"你好，帮我…" 不在列——照常进模型）。 */
+const GREETING_WORDS = new Set([
+	"hi", "hello", "hey", "yo",
+	"你好", "您好", "你好呀", "您好呀", "哈喽", "哈罗",
+	"在吗", "在么", "在不在", "大家好",
+]);
+
+/** 剥除尾部标点/语气符号（"你好！！！"、"hi!"、"在吗？" 均视为纯问候）。 */
+function stripGreetingTrailing(text: string): string {
+	return text.replace(/[\s!！?？。，．,~～.]+$/u, "").trim();
+}
+
+/** 问候直答：单聊/群聊一致；barrier 保证忙时单独成轮立即回，不与排队消息合并。 */
+const greetingCommand: BotCommand = {
+	matches: (text) => {
+		const stripped = stripGreetingTrailing(text.trim());
+		return stripped.length > 0 && GREETING_WORDS.has(stripped.toLowerCase());
+	},
+	barrier: true,
+	execute: async () => `${ICON.hello} 在。有活直接说!`,
+};
 
 /** /models、/model：查看/切换 minipibot 自己配置的模型。 */
 export function modelCommands(): BotCommand[] {

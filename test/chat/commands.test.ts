@@ -346,3 +346,16 @@ test("命令注册表：barrier 命令排队时单独成轮，不与普通消息
 		await router.disposeAll();
 	}
 });
+
+test("问候直答：整句问候不调模型直接回「在。有活直接说!」；非整句照常进模型", async () => {
+	const greeting = defaultCommands()[0]!;
+	assert.ok(greeting.matches("/status") === false && greeting.matches("你好"), "问候命令应居 defaultCommands 首位且只命中整句问候");
+	for (const text of ["hi", "HI", "Hello!", "hello！！", "你好", "您好！", "你好呀", "哈喽~", "在吗", "在吗？", "在么", "在不在？", "yo!", "大家好。", "  hi  "]) {
+		assert.equal(greeting.matches(text), true, `应命中: ${JSON.stringify(text)}`);
+	}
+	for (const text of ["hello world", "你好，帮我查下天气", "hi there", "大家好，今天聊X", "/status", "", "你好啊朋友", "总结一下"]) {
+		assert.equal(greeting.matches(text), false, `不应命中: ${JSON.stringify(text)}`);
+	}
+	const reply = await greeting.execute(fakeCtx(), "你好");
+	assert.match(reply, /在。有活直接说!/);
+});

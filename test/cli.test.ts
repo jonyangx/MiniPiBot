@@ -47,12 +47,12 @@ test("TerminalChat: 逐行对话、/exit 退出、流式输出不加换行", asy
 	});
 	const chat = new TerminalChat({ router, chatKey: "k", meta, io: { input, output } });
 	const done = chat.run("横幅");
-	input.write("你好\n/exit\n");
+	input.write("讲个笑话\n/exit\n");
 	await done;
-	assert.deepEqual(handled, ["你好"]);
+	assert.deepEqual(handled, ["讲个笑话"]);
 	assert.match(out, /横幅/);
 	assert.match(out, /流式/);
-	assert.ok(!out.includes("echo:你好"), "流式输出后不应再打印整段答案");
+	assert.ok(!out.includes("echo:讲个笑话"), "流式输出后不应再打印整段答案");
 	assert.match(out, /再见/);
 });
 
