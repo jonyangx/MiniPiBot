@@ -6,25 +6,39 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-// BRD-015 D3：`gateway mcp-stdio` 是纯协议转发薄壳——直接拉起 src/gateway/mcp-stdio.ts，
-// 绝不加载 CLI 主入口的完整进程装配（更不会加载 Pi SDK / 创建第二个 ModelRuntime）。
-if (process.argv[2] === "gateway" && process.argv[3] === "mcp-stdio") {
-	const stdio = join(here, "..", "src", "gateway", "mcp-stdio.ts");
-	const child = spawn(process.execPath, ["--experimental-strip-types", stdio, ...process.argv.slice(2)], {
-		stdio: "inherit",
-	});
+// 终止类信号转发（2026-12-07）：shim 只是启动器，生命周期跟随 child——收到信号转投 child，
+// `kill <shim-pid>` 不再孤儿化真正的 serve 进程。child 对重复投递幂等：serve.ts 关停链有
+// stopping 守卫；terminal-chat 的 readline 重复 close 无副作用；交互终端 Ctrl+C 本来就是
+// 进程组广播（child 先收原生一份），转发只补「显式 kill shim pid / 终端关闭 SIGHUP」的缺口。
+const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGBREAK", "SIGHUP"];
+
+function launch(args) {
+	const child = spawn(process.execPath, ["--experimental-strip-types", ...args], { stdio: "inherit" });
+	for (const sig of FORWARDED_SIGNALS) {
+		process.on(sig, () => {
+			try { child.kill(sig); } catch { /* child 已退出 */ }
+		});
+	}
 	child.on("exit", (code, signal) => {
-		if (signal) process.kill(process.pid, signal);
-		else process.exit(code ?? 0);
+		if (signal) {
+			// child 被信号杀死 → shim 复刻同一信号死法：先摘掉转发处理器恢复默认 disposition，
+			// 再对自身重发同一信号（否则 handler 会把重发又转投给已死的 child，shim 变僵尸）。
+			for (const sig of FORWARDED_SIGNALS) process.removeAllListeners(sig);
+			process.kill(process.pid, signal);
+			// 兜底：个别平台信号被吞（如 Windows 模拟信号）——按 128+n 约定退出码收场。
+			const fallback = signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : signal === "SIGBREAK" ? 149 : 143;
+			setTimeout(() => process.exit(fallback), 1000).unref();
+			return;
+		}
+		process.exit(code ?? 0);
 	});
+}
+
+if (process.argv[2] === "gateway" && process.argv[3] === "mcp-stdio") {
+	// BRD-015 D3：`gateway mcp-stdio` 是纯协议转发薄壳——直接拉起 src/gateway/mcp-stdio.ts，
+	// 绝不加载 CLI 主入口的完整进程装配（更不会加载 Pi SDK / 创建第二个 ModelRuntime）。
+	launch([join(here, "..", "src", "gateway", "mcp-stdio.ts"), ...process.argv.slice(2)]);
 } else {
 	// BRD-016：命令级懒加载入口（framework + 命令表，重模块仅命令内动态 import）。
-	const cli = join(here, "..", "src", "cli", "index.ts");
-	const child = spawn(process.execPath, ["--experimental-strip-types", cli, ...process.argv.slice(2)], {
-		stdio: "inherit",
-	});
-	child.on("exit", (code, signal) => {
-		if (signal) process.kill(process.pid, signal);
-		else process.exit(code ?? 0);
-	});
+	launch([join(here, "..", "src", "cli", "index.ts"), ...process.argv.slice(2)]);
 }
