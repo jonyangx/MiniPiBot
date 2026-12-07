@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { EXIT, matchCommand, parseGlobalFlags, renderHelp, type CliCommand, type CliIo, defaultIo } from "./framework.ts";
 import { Out } from "./output.ts";
-import { loadConfig } from "../config/config.ts";
+import { loadConfig, resolveDefaultRepoDir } from "../config/config.ts";
 import { platformId } from "../infra/platform.ts";
 
 type LoadedModule = { commands: CliCommand[] } | { command: CliCommand };
@@ -188,7 +188,7 @@ function readPkgVersion(): string {
 function runSelfRepairCli(argv: string[], io: CliIo): number {
 	const verb = (argv[0] ?? "").trim().toLowerCase();
 	const stateDir = process.env.MINIPIBOT_STATE_DIR || path.join(os.homedir(), ".minipibot");
-	const repoDir = process.env.MINIPIBOT_REPO_DIR || process.cwd();
+	const repoDir = process.env.MINIPIBOT_REPO_DIR || resolveDefaultRepoDir(process.cwd());
 	if (verb === "boot-rollback") {
 		const reason = argv.slice(1).filter((a) => !a.startsWith("--")).join(" ") || "boot watchdog rollback";
 		const repairId = /--repair-id[= ](\S+)/.exec(argv.join(" "))?.[1];
