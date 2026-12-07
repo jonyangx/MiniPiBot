@@ -25,9 +25,12 @@ ProtectSystem=strict
 # 全局目录 ~/.minipibot（MINIPIBOT_STATE_DIR 默认即 $HOME/.minipibot，显式设置以便路径清晰）
 ProtectHome=tmpfs
 BindPaths=/home/minipibot/.minipibot
+# /update 的 Git 认证使用服务用户自己的 SSH 配置和只读部署密钥。
+BindReadOnlyPaths=-/home/minipibot/.ssh
 ReadWritePaths=/opt/minipibot
 PrivateTmp=true
 Environment=MINIPIBOT_STATE_DIR=/home/minipibot/.minipibot
+Environment=GIT_TERMINAL_PROMPT=0
 # 离线模式（不连企业微信、仅定时任务）：Environment=MINIPIBOT_WECOM_ENABLED=0
 #
 # 配置布局（启动时自动创建目录与模板）：

@@ -3,6 +3,7 @@
  * 全部复用 ops/service.ts、ops/recovery.ts、ops/ops.ts 既有管线（零双轨逻辑）。
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { EXIT, type CliCommand, type CliContext } from "../framework.ts";
 import { Out, renderRows } from "../output.ts";
@@ -14,13 +15,17 @@ import {
 	launcherPidPath,
 	readPidEntry,
 	resolveBackend,
+	resolveRestartStrategy,
+	resolveRunningDeployment,
 	restartService,
 	runSystemctl,
+	spawnRestart,
+	spawnRestartScript,
 	systemctlCapture,
 } from "../../ops/service.ts";
 import { platformId } from "../../infra/platform.ts";
 import { readRecoveryStatus } from "../../ops/recovery.ts";
-import { readAppVersion, runUpdate, sourceUpdateDeps } from "../../ops/ops.ts";
+import { readAppVersion, runUpdate, sourceUpdateDeps, type OpsDeps } from "../../ops/ops.ts";
 import { currentRuntime, MEMORY_PACKAGE, SDK_PACKAGE } from "../../infra/sdk.ts";
 import { runServiceCommand } from "../../ops/service-install.ts";
 import type { AppConfig } from "../../config/config.ts";
@@ -33,8 +38,8 @@ function backendOf(config: AppConfig): "systemd" | "daemon" {
 }
 
 async function serveForever(): Promise<never> {
-	const { serveMain, serveFatal } = await import("../../ops/serve.ts");
-	void serveMain().catch(serveFatal);
+	const { startServiceProcess } = await import("../../ops/service-entry.ts");
+	void startServiceProcess();
 	// 常驻约定（BRD-016 R2.3）：main() 永不 resolve——退出只由 shutdown/serveFatal 负责。
 	return new Promise<never>(() => {});
 }
@@ -159,34 +164,83 @@ function fileSize(file: string): number {
 	try { return fs.statSync(file).size; } catch { return 0; }
 }
 
-async function git(repoDir: string, args: string[]): Promise<string> {
+async function git(repoDir: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
 	const { execFile } = await import("node:child_process");
 	const { promisify } = await import("node:util");
-	const res = await promisify(execFile)("git", ["-C", repoDir, ...args], { timeout: 120_000 });
+	const res = await promisify(execFile)("git", ["-C", repoDir, ...args], { timeout: 120_000, env });
 	return String(res.stdout);
 }
 
-/** R3.3：update——复用 ops.runUpdate 核心管线（守卫/互斥/回滚不变）；--dry-run 零副作用；--no-restart 不自动重启。 */
+/** 终端和 CLI 都更新目标服务的安装路径，并等待重启器给出结果。 */
+export function operatorOpsDeps(config: AppConfig, { noRestart = false, quiet = false }: { noRestart?: boolean; quiet?: boolean } = {}): OpsDeps {
+	const deployment = resolveRunningDeployment(config);
+	const executable = deployment ? deployment.executable : COMPILED_EXECUTABLE;
+	return {
+		...sourceUpdateDeps(config, executable),
+		verifyRestart: !noRestart,
+		restart: noRestart ? undefined : async (reason) => {
+			const strategy = resolveRestartStrategy(config, executable);
+			if (strategy.mode === "systemd" || strategy.mode === "launchd") {
+				const code = await restartService(config, strategy.mode, { quiet });
+				if (code !== 0) throw new Error(`${strategy.mode} 重启失败（退出码 ${code}）`);
+				return;
+			}
+			const attempt = reason === "restart" && strategy.script
+				? spawnRestartScript(config, strategy.script, executable)
+				: spawnRestart(config, { executable, update: reason === "update", script: strategy.script });
+			if (!await attempt.started) throw new Error("无法启动重启器，请查看 logs/restart.log");
+			const code = await attempt.completion;
+			if (code !== 0) throw new Error(`重启失败（退出码 ${code}），请查看 logs/restart.log`);
+		},
+	};
+}
+
+async function previewUpdate(config: AppConfig) {
+	const { repoDir, updateRef } = config;
+	const ref = `refs/heads/${updateRef}`;
+	const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+	await git(repoDir, ["check-ref-format", ref], env);
+	const advertised = await git(repoDir, ["ls-remote", "--exit-code", "--refs", "origin", ref], env);
+	const match = advertised.trim().split("\n").map((line) => line.split("\t")).find(([, name]) => name === ref);
+	const remote = match?.[0];
+	if (!remote || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(remote)) throw new Error(`远端分支不存在：origin/${updateRef}`);
+	const head = (await git(repoDir, ["rev-parse", "HEAD"], env)).trim();
+	const originalObjects = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], env)).trim();
+	const objects = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-update-preview-"));
+	try {
+		const previewEnv = {
+			...env,
+			GIT_OBJECT_DIRECTORY: objects,
+			GIT_ALTERNATE_OBJECT_DIRECTORIES: [JSON.stringify(originalObjects), env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(path.delimiter),
+		};
+		// 临时对象库保留真实提交计数，原仓库不写远端引用、FETCH_HEAD 或索引。
+		await git(repoDir, ["fetch", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance", "--refmap=", "origin", remote], previewEnv);
+		const unpushed = Number((await git(repoDir, ["rev-list", "--count", `${remote}..HEAD`], previewEnv)).trim());
+		const behind = Number((await git(repoDir, ["rev-list", "--count", `HEAD..${remote}`], previewEnv)).trim());
+		const dirty = Boolean((await git(repoDir, ["status", "--porcelain"], env)).trim());
+		const commits = behind > 0 ? (await git(repoDir, ["log", "--oneline", `HEAD..${remote}`, "-10"], previewEnv)).trim() : "";
+		return { dryRun: true, head: head.slice(0, 7), remote: remote.slice(0, 7), upToDate: head === remote, behind, unpushed, dirty, commits };
+	} finally {
+		fs.rmSync(objects, { recursive: true, force: true });
+	}
+}
+
+/** R3.3：update 支持预览和只安装两种本地运维操作。 */
 async function cmdUpdate(ctx: CliContext): Promise<number> {
 	const out = new Out(ctx.io, ctx.flags);
+	const invalid = ctx.args.find((arg) => arg !== "--dry-run" && arg !== "--no-restart");
+	if (invalid) return out.error(`未知 update 参数: ${invalid}`, EXIT.usage);
 	const dryRun = ctx.args.includes("--dry-run");
 	const noRestart = ctx.args.includes("--no-restart");
 	if (dryRun) {
 		try {
-			await git(ctx.config.repoDir, ["fetch", "origin"]);
-			const target = `origin/${ctx.config.updateRef}`;
-			const head = (await git(ctx.config.repoDir, ["rev-parse", "HEAD"])).trim();
-			const remote = (await git(ctx.config.repoDir, ["rev-parse", target])).trim();
-			const unpushed = Number((await git(ctx.config.repoDir, ["rev-list", "--count", `${target}..HEAD`])).trim() || "0");
-			const behind = Number((await git(ctx.config.repoDir, ["rev-list", "--count", `HEAD..${target}`])).trim() || "0");
-			const dirty = (await git(ctx.config.repoDir, ["status", "--porcelain"])).trim().length > 0;
-			const commits = behind > 0 ? (await git(ctx.config.repoDir, ["log", "--oneline", `HEAD..${target}`, "-10"])).trim() : "";
-			const payload = { dryRun: true, head: head.slice(0, 7), remote: remote.slice(0, 7), upToDate: head === remote, behind, unpushed, dirty, commits };
+			const payload = await previewUpdate(ctx.config);
+			const { head, remote, upToDate, behind, unpushed, dirty, commits } = payload;
 			if (ctx.flags.json) return out.json(payload);
 			out.line([
-				`dry-run：HEAD ${head.slice(0, 7)} → origin/${ctx.config.updateRef} ${remote.slice(0, 7)}`,
-				head === remote ? "已是最新" : `落后 ${behind} 个提交${commits ? `：\n${commits}` : ""}`,
-				unpushed > 0 ? `⚠️ 本地有 ${unpushed} 个未推送提交（reset --hard 将丢弃）` : "",
+				`dry-run：HEAD ${head} → origin/${ctx.config.updateRef} ${remote}`,
+				upToDate ? "已是最新" : `落后 ${behind} 个提交${commits ? `：\n${commits}` : ""}`,
+				unpushed > 0 ? `⚠️ 本地有 ${unpushed} 个未推送提交，正式更新会将当前分支指向远端版本` : "",
 				dirty ? "❌ 工作树有未提交改动——正式更新会被拒绝" : "工作树干净",
 			].filter(Boolean).join("\n"));
 			return EXIT.ok;
@@ -194,30 +248,11 @@ async function cmdUpdate(ctx: CliContext): Promise<number> {
 			return out.error(`dry-run 失败: ${(err as Error).message}`);
 		}
 	}
-	const { installRuntime } = await import("../../ops/pi-runtime.ts");
-	const steps: string[] = [];
-	const reply = await runUpdate({
-		...sourceUpdateDeps(ctx.config, COMPILED_EXECUTABLE),
-		restart: () => {
-			if (noRestart) {
-				steps.push("（--no-restart：跳过自动重启，改动需手动 minipibot restart 生效）");
-				return;
-			}
-			steps.push("重启指令已接受（服务将自动重启加载新版本）");
-			void import("../../ops/service.ts").then(({ spawnRestart, restartService }) => {
-				if (spawnRestart(ctx.config)) return;
-				void restartService(ctx.config, backendOf(ctx.config));
-			});
-		},
-		refreshRuntime: () => installRuntime(ctx.config.stateDir, {
-			update: true,
-			manifest: path.join(ctx.config.repoDir, "deploy/pi-runtime.json"),
-		}),
-	});
-	if (ctx.flags.json) return out.json({ reply, steps });
+	const reply = await runUpdate(operatorOpsDeps(ctx.config, { noRestart, quiet: ctx.flags.json || ctx.flags.quiet }));
+	if (/^(?:❌|⏳)/u.test(reply)) return out.error(reply);
+	if (ctx.flags.json) return out.json({ reply });
 	out.line(reply);
-	for (const s of steps) out.line(s);
-	return /^❌|^⏳/.test(reply) ? EXIT.error : EXIT.ok;
+	return EXIT.ok;
 }
 
 /** R3.4：version——应用版本/Node/OS/部署形态/私有 Pi 运行时解析版本。 */

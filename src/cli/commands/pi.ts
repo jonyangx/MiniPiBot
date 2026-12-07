@@ -6,6 +6,7 @@
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out } from "../output.ts";
 import { listRuntime, installRuntime, uninstallRuntime, withRuntimeLock } from "../../ops/pi-runtime.ts";
+import { hasPendingUpdate } from "../../ops/update-recovery.ts";
 
 export async function runPi(ctx: CliContext): Promise<number> {
 	const out = new Out(ctx.io, ctx.flags);
@@ -19,6 +20,7 @@ export async function runPi(ctx: CliContext): Promise<number> {
 	}
 	try {
 		const summary = await withRuntimeLock(stateDir, async () => {
+			if (hasPendingUpdate(stateDir)) throw new Error("应用更新尚未结束，暂不能修改 Pi 运行时。");
 			if (action === "install") return installRuntime(stateDir, { sources: args });
 			if (action === "remove" && args.length) return installRuntime(stateDir, { remove: args });
 			if (action === "update" && (!args.length || (args.length === 1 && args[0] === "--extensions"))) {

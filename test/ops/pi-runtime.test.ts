@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { test, type TestContext } from "node:test";
-import { activateRuntimePointer, classifySources, localConflicts, npmInvocation, resolveDependencies, runtimeReport, stageRuntimePointer, uninstallRuntime, verifyExtensions, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
+import { activateRuntimePointer, classifySources, installRuntime, localConflicts, npmInvocation, resolveDependencies, runtimeReport, stageRuntimePointer, uninstallRuntime, verifyExtensions, withRuntimeLock } from "../../src/ops/pi-runtime.ts";
 import { currentRuntime, loadSdk, managedExtensionPaths, MEMORY_PACKAGE, pruneOldRuntimes, SDK_PACKAGE } from "../../src/infra/sdk.ts";
 
 function stateDir(t: TestContext): string {
@@ -233,6 +233,57 @@ test("更新或安装期间同状态目录拒绝另一项修改，失败后释�
 		throw new Error("update failed");
 	}), /update failed/);
 	assert.equal(await withRuntimeLock(dir, async () => "ok"), "ok");
+});
+
+test("安装锁可在持有进程异常退出后重新获得", async (t) => {
+	const dir = stateDir(t);
+	const runtime = new URL("../../src/ops/pi-runtime.ts", import.meta.url).href;
+	const dead = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+		const { withRuntimeLock } = await import(${JSON.stringify(runtime)});
+		await withRuntimeLock(process.argv[1], async () => process.exit(42));
+	`, dir], { encoding: "utf8" });
+	assert.equal(dead.status, 42, dead.stderr);
+	assert.equal(await withRuntimeLock(dir, async () => "recovered"), "recovered");
+	assert.equal(fs.existsSync(path.join(dir, ".pi-runtime.lock")), false);
+});
+
+test("刷新已安装本地目录扩展，缓存清理失败不否定已就绪的运行时", async (t) => {
+	const dir = stateDir(t);
+	const npm = npmInvocation();
+	const makePackage = (name: string, version: string, exports: string[]): string => {
+		const pkg = path.join(dir, name, version);
+		fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
+		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name, version, main: "dist/index.js", type: "module" }));
+		fs.writeFileSync(path.join(pkg, "dist/index.js"), exports.map((key) => `export function ${key}() {}`).join("\n"));
+		return pkg;
+	};
+	const sdkExports = ["createAgentSession", "ModelRuntime", "ModelRegistry", "SessionManager", "SettingsManager", "DefaultResourceLoader"];
+	const sdk = makePackage(SDK_PACKAGE, "1.0.0", sdkExports);
+	const nextSdk = makePackage(SDK_PACKAGE, "2.0.0", sdkExports);
+	const memory = makePackage(MEMORY_PACKAGE, "1.0.0", ["MemoryStore", "createMemoryTools", "createExtractionRunner"]);
+	const extension = makePackage("demo-ext", "1.0.0", ["activate"]);
+	const sdkSpec = (pkg: string): string => {
+		const result = spawnSync(npm.cmd, [...npm.preArgs, "pack", "--offline", "--ignore-scripts", "--silent", "--cache", path.join(dir, "pack-cache"), "--pack-destination", dir], { cwd: pkg, encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		return `file:${path.join(dir, result.stdout.trim())}`;
+	};
+	const manifest = path.join(dir, "manifest.json");
+	const memorySpec = sdkSpec(memory);
+	fs.writeFileSync(manifest, JSON.stringify({ [SDK_PACKAGE]: sdkSpec(sdk), [MEMORY_PACKAGE]: memorySpec }));
+	await installRuntime(dir, { manifest, sources: [extension] });
+	const previous = currentRuntime(dir);
+	fs.writeFileSync(manifest, JSON.stringify({ [SDK_PACKAGE]: sdkSpec(nextSdk), [MEMORY_PACKAGE]: memorySpec }));
+	const remove = fs.rmSync.bind(fs);
+	const cleanup = t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+		if (target === path.join(dir, "runtime", "cache")) throw new Error("cache busy");
+		return remove(target, options);
+	});
+	try {
+		assert.match(await installRuntime(dir, { manifest, update: true }), /demo-ext@1.0.0/);
+		const release = currentRuntime(dir)!;
+		assert.notEqual(release, previous);
+		assert.equal(fs.lstatSync(path.join(release, "node_modules", "demo-ext")).isSymbolicLink(), false);
+	} finally { cleanup.mock.restore(); }
 });
 
 // —— Windows 兼容修复：npmInvocation（不经 shell 直启 npm）与 current 指针（junction 暂存 + 激活兜底）——

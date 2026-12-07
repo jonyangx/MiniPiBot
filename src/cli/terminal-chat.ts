@@ -47,10 +47,12 @@ export class TerminalChat {
 		const rl = createInterface({ input: this.io.input, output: this.io.output as never });
 		if (banner) this.io.output.write(`${banner}\n`);
 		const inFlight = new Set<Promise<void>>();
+		let closed = false;
+		const prompt = () => { if (!closed) rl.prompt(); };
 		const processLine = async (line: string): Promise<void> => {
 			const text = line.trim();
 			if (!text) {
-				rl.prompt();
+				prompt();
 				return;
 			}
 			if (["/exit", "/quit", "/q"].includes(text.toLowerCase())) {
@@ -63,12 +65,12 @@ export class TerminalChat {
 					const gated = await this.gate(text);
 					if (gated !== null) {
 						this.io.output.write(`${gated}\n`);
-						rl.prompt();
+						prompt();
 						return;
 					}
 				} catch (err) {
 					this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
-					rl.prompt();
+					prompt();
 					return;
 				}
 			}
@@ -77,7 +79,7 @@ export class TerminalChat {
 				this.io.output.write(`\n${ICON.queue} 已排队，将在下一轮一并处理\n`);
 			}
 			let streamed = false;
-			const pending = this.router
+			await this.router
 				.handle(this.chatKey, text, { ...this.meta, onProgress: this.onProgress }, (delta) => {
 					streamed = true;
 					this.io.output.write(delta);
@@ -92,20 +94,25 @@ export class TerminalChat {
 				.catch((err: unknown) => {
 					this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
 				});
-			inFlight.add(pending);
-			void pending.finally(() => inFlight.delete(pending));
 		};
 		return new Promise((resolve) => {
 			rl.setPrompt("> ");
-			rl.prompt();
+			prompt();
 			rl.on("line", (line: string) => {
-				processLine(line);
+				if (closed) return;
+				const pending = processLine(line);
+				inFlight.add(pending);
+				const forget = () => inFlight.delete(pending);
+				void pending.then(forget, forget);
 			});
 			rl.on("SIGINT", () => rl.close());
 			rl.on("close", () => {
-				this.io.output.write("再见 👋\n");
-				// 等在途答复收尾（含排队合并轮），避免退出时丢失已提交消息的回复。
-				void Promise.all(inFlight).finally(() => resolve());
+				closed = true;
+				// 等系统命令和会话轮完成，结束输入不会中断已经开始的更新。
+				void Promise.allSettled(inFlight).then(() => {
+					this.io.output.write("再见 👋\n");
+					resolve();
+				});
 			});
 		});
 	}

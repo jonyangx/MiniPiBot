@@ -27,6 +27,8 @@ interface JsonRunResult extends RunResult {
 
 const ISOLATED_ENV_KEYS = [
 	"MINIPIBOT_STATE_DIR",
+	"MINIPIBOT_REPO_DIR",
+	"MINIPIBOT_UPDATE_REF",
 	"MINIPIBOT_ADMIN_USERIDS",
 	"MINIPIBOT_WECOM_ENABLED",
 	"WECOM_BOT_ID",
@@ -93,6 +95,52 @@ test("model：--json model 返回 {ok:true} 且 data.summary 为字符串", asyn
 	const data = res.json.data as { summary?: unknown };
 	assert.equal(typeof data.summary, "string");
 	assert.ok((data.summary as string).length > 0);
+});
+
+test("update: --json 报告更新失败，未知参数不执行更新", async (t) => {
+	const { stateDir, runJson } = createHarness(t);
+	process.env.MINIPIBOT_REPO_DIR = stateDir;
+	const refused = await runJson(["update"]);
+	assert.equal(refused.code, EXIT.error);
+	assert.equal(refused.json.ok, false);
+	assert.match(refused.json.error ?? "", /不是 git 仓库/);
+	const invalid = await runJson(["update", "--dry-rnu"]);
+	assert.equal(invalid.code, EXIT.usage);
+	assert.equal(invalid.json.ok, false);
+});
+
+test("update --dry-run: 精确计算新提交差异，原仓库的引用和对象不写入", async (t) => {
+	const { stateDir, runJson } = createHarness(t);
+	const remote = path.join(stateDir, "remote");
+	const repo = path.join(stateDir, "checkout");
+	fs.mkdirSync(remote);
+	const git = (cwd: string, ...args: string[]) => {
+		const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout.trim();
+	};
+	const commit = (message: string) => git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", message);
+	git(remote, "init", "-b", "main");
+	commit("baseline");
+	git(stateDir, "clone", "--no-local", remote, repo);
+	git(repo, "fetch", "origin");
+	const fetchHead = path.join(repo, ".git", "FETCH_HEAD");
+	const fetchHeadBefore = fs.readFileSync(fetchHead, "utf8");
+	const originalRef = git(repo, "rev-parse", "origin/main");
+	commit("new release");
+	const remoteRef = git(remote, "rev-parse", "HEAD");
+	process.env.MINIPIBOT_REPO_DIR = repo;
+	const preview = await runJson(["update", "--dry-run"]);
+	assert.equal(preview.code, EXIT.ok);
+	assert.equal(preview.json.ok, true);
+	assert.deepEqual(preview.json.data, {
+		dryRun: true, head: originalRef.slice(0, 7), remote: remoteRef.slice(0, 7),
+		upToDate: false, behind: 1, unpushed: 0, dirty: false,
+		commits: git(remote, "log", "--oneline", "-1"),
+	});
+	assert.equal(git(repo, "rev-parse", "origin/main"), originalRef);
+	assert.equal(fs.readFileSync(fetchHead, "utf8"), fetchHeadBefore);
+	assert.notEqual(spawnSync("git", ["-C", repo, "cat-file", "-e", remoteRef]).status, 0);
 });
 
 test("model 角色键：set-vision/set-image 写 config.json models 段；clear 幂等；校验失败退出码 1", async (t) => {

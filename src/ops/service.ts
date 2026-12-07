@@ -1,11 +1,13 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { killTree, platformId, processIdentity } from "../infra/platform.ts";
 import { log } from "../infra/logger.ts";
 import type { AppConfig } from "../config/config.ts";
-import { recordForcedStop } from "./recovery.ts";
+import { writeJsonAtomic } from "../config/config-files.ts";
+import { readRecoveryStatus, recordForcedStop } from "./recovery.ts";
 import { sendControlCommand } from "./control-channel.ts";
 
 /** minipibot start/stop/restart/status 的底层实现：systemd 优先，否则内置守护进程。 */
@@ -121,11 +123,12 @@ export function checkPidIdentity(config: AppConfig, pid: number): "match" | "mis
 }
 
 /** systemctl 转发（stdio 继承）；非 root 失败时自动重试 sudo。返回退出码。 */
-export function runSystemctl(action: string): number {
+export function runSystemctl(action: string, opts: { quiet?: boolean } = {}): number {
 	const base = ["systemctl", action, SERVICE_NAME];
-	let res = spawnSync(base[0], base.slice(1), { stdio: "inherit" });
+	const stdio: ["inherit", "ignore", "inherit"] | "inherit" = opts.quiet ? ["inherit", "ignore", "inherit"] : "inherit";
+	let res = spawnSync(base[0], base.slice(1), { stdio });
 	if ((res.status ?? 1) !== 0 && typeof process.getuid === "function" && process.getuid() !== 0) {
-		res = spawnSync("sudo", base, { stdio: "inherit" });
+		res = spawnSync("sudo", base, { stdio });
 	}
 	return res.status ?? 1;
 }
@@ -136,14 +139,37 @@ export function systemctlCapture(args: string[], platform: string = platformId()
 	stdout: string;
 } {
 	if (platform !== "linux") return { status: -1, stdout: "" };
-	const res = spawnSync("systemctl", args, { encoding: "utf8" });
+	const res = spawnSync("systemctl", args, { encoding: "utf8", timeout: 3_000 });
 	return { status: res.status ?? -1, stdout: res.stdout ?? "" };
 }
 
-const daemonEntry = (): string => fileURLToPath(new URL("../index.ts", import.meta.url));
+function sourceEntry(config: AppConfig, relative: string): string {
+	const checkout = path.join(config.repoDir, "src", relative);
+	try {
+		const manifest = JSON.parse(fs.readFileSync(path.join(config.repoDir, "package.json"), "utf8"));
+		if (manifest.name === "minipibot" && fs.existsSync(checkout)) return checkout;
+	} catch { /* npm 安装时不要求 cwd 是 MiniPiBot 仓库 */ }
+	return fileURLToPath(new URL(`../${relative}`, import.meta.url));
+}
+
+function serviceEnv(config: AppConfig, executable?: string): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		MINIPIBOT_STATE_DIR: config.stateDir,
+		MINIPIBOT_REPO_DIR: config.repoDir,
+	};
+	delete env.MINIPIBOT_RESTART_PLAN;
+	if (executable) env.MINIPIBOT_COMPILED_EXECUTABLE = executable;
+	else delete env.MINIPIBOT_COMPILED_EXECUTABLE;
+	return env;
+}
 
 /** 后台启动主进程（detached + pid 文件）；1.2s 内即退视为失败并提示看日志。 */
-export async function daemonStart(config: AppConfig): Promise<number> {
+export async function daemonStart(config: AppConfig, executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE): Promise<number> {
+	return startDaemon(config, executable);
+}
+
+async function startDaemon(config: AppConfig, executable: string | undefined, windowsLauncher = false): Promise<number> {
 	const pid = readPidFile(config);
 	if (pid && isPidAlive(pid) && checkPidIdentity(config, pid) !== "mismatch") {
 		console.log(`已在运行 (pid ${pid})`);
@@ -151,19 +177,28 @@ export async function daemonStart(config: AppConfig): Promise<number> {
 	}
 	clearPidFile(config);
 	// 启动器将应用解包到临时文件。重启时执行当前安装的启动器，包含 /update 替换的新版本。
-	const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
-	const args = executable ? ["run"] : ["--experimental-strip-types", daemonEntry()];
+	const args = executable ? ["run"] : ["--experimental-strip-types", sourceEntry(config, "index.ts")];
 	const child = spawn(executable ?? process.execPath, args, {
 		detached: true,
 		stdio: "ignore",
-		env: process.env,
+		cwd: fs.existsSync(config.repoDir) ? config.repoDir : undefined,
+		env: serviceEnv(config, executable),
 	});
-	writePidFile(config, child.pid!); // BRD-013 R2：<pid> <identity>（防 pid 复用盲杀）
+	const result = observeRestartChild(child);
+	if (!await result.started || child.pid === undefined) return 1;
+	const launcher = windowsLauncher && executable ? launcherPidPath(config) : undefined;
+	const launcherIdentity = launcher ? processIdentity(child.pid) : null;
+	if (launcher && launcherIdentity && executable) {
+		fs.writeFileSync(launcher, [child.pid, launcherIdentity, path.basename(executable, ".exe")].join(" "));
+	} else {
+		writePidFile(config, child.pid); // BRD-013 R2：<pid> <identity>（防 pid 复用盲杀）
+	}
 	child.unref();
-	await new Promise((r) => setTimeout(r, 1200));
-	if (child.exitCode !== null && child.exitCode !== undefined) {
+	const exited = await Promise.race([result.completion, wait(1200)]);
+	if (exited !== undefined) {
 		clearPidFile(config);
-		console.error(`启动失败（exit ${child.exitCode}）——查看日志: ${path.join(config.stateDir, "logs", "minipibot.log")}`);
+		if (launcher && readLauncherPidEntry(config)?.pid === child.pid) fs.rmSync(launcher, { force: true });
+		console.error(`启动失败（exit ${exited}）——查看日志: ${path.join(config.stateDir, "logs", "minipibot.log")}`);
 		return 1;
 	}
 	console.log(`已启动 (pid ${child.pid})，日志: ${path.join(config.stateDir, "logs", "minipibot.log")}`);
@@ -233,8 +268,13 @@ export function daemonStatus(config: AppConfig): number {
 	return 3;
 }
 
-export async function restartService(config: AppConfig, backend: Backend): Promise<number> {
-	if (backend === "systemd") return runSystemctl("restart");
+export async function restartService(config: AppConfig, backend: Backend | "launchd", opts: { quiet?: boolean } = {}): Promise<number> {
+	if (backend === "systemd") return runSystemctl("restart", opts);
+	if (backend === "launchd") {
+		const job = launchdJob();
+		const stdio: ["inherit", "ignore", "inherit"] | "inherit" = opts.quiet ? ["inherit", "ignore", "inherit"] : "inherit";
+		return job ? spawnSync("launchctl", ["kickstart", "-k", job], { stdio, timeout: 15_000 }).status ?? 1 : 1;
+	}
 	await daemonStop(config);
 	return daemonStart(config);
 }
@@ -274,31 +314,63 @@ function spawnBootGuardIfNeeded(config: AppConfig): void {
 	}
 }
 
-/**
- * Node 重启器（BRD-013 R2，替代 scripts/restart.sh）：spawn 当前入口 detached 跑
- * `restart --detached`——子进程 daemonRestartDetached 完成 stop→start 全程，本进程
- * 随后走既有优雅关停。零 shell 依赖（Windows /restart 缺口闭合：不再需要 /bin/sh）。
- * spawn 失败返回 false（调用方回退 shutdown("restart") 交 systemd/守护层）。
- */
-export function spawnRestart(config: AppConfig): boolean {
+export interface RestartChild {
+	started: Promise<boolean>;
+	completion: Promise<number>;
+}
+
+function observeRestartChild(child: ChildProcess): RestartChild {
+	const started = new Promise<boolean>((resolve) => {
+		child.once("spawn", () => resolve(true));
+		child.once("error", () => resolve(false));
+	});
+	const completion = new Promise<number>((resolve) => {
+		child.once("error", (error) => {
+			log.error("[service] 子进程启动失败", error.message);
+			resolve(1);
+		});
+		child.once("exit", (code, signal) => {
+			if (signal) log.warn("[service] 子进程被信号终止", signal);
+			resolve(code ?? 1);
+		});
+	});
+	return { started, completion };
+}
+
+function spawnLogged(config: AppConfig, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): RestartChild {
 	try {
-		const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
-		const args = executable ? ["restart", "--detached"] : ["--experimental-strip-types", daemonEntry(), "restart", "--detached"];
 		fs.mkdirSync(path.join(config.stateDir, "logs"), { recursive: true });
 		const out = fs.openSync(path.join(config.stateDir, "logs", "restart.log"), "a");
-		const child = spawn(executable ?? process.execPath, args, {
-			detached: true,
-			stdio: ["ignore", out, out],
-			cwd: config.repoDir,
-			env: process.env,
-		});
-		child.unref();
-		fs.closeSync(out);
-		return true;
+		try {
+			return observeRestartChild(spawn(command, args, {
+				detached: true,
+				stdio: ["ignore", out, out],
+				cwd,
+				env,
+			}));
+		} finally {
+			fs.closeSync(out);
+		}
 	} catch (err) {
-		log.warn("[service] spawnRestart failed:", (err as Error).message);
-		return false;
+		log.warn("[service] 无法启动重启器", (err as Error).message);
+		return { started: Promise.resolve(false), completion: Promise.resolve(1) };
 	}
+}
+
+interface RestartPlan {
+	target?: PidEntry;
+	update?: boolean;
+	script?: string;
+}
+
+/** 启动独立重启器。关停由重启器请求，启动子进程本身不代表关停可以开始。 */
+export function spawnRestart(config: AppConfig, opts: { targetPid?: number; executable?: string; update?: boolean; script?: string } = {}): RestartChild {
+	const executable = Object.hasOwn(opts, "executable") ? opts.executable : process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	const args = executable ? ["restart", "--detached"] : ["--experimental-strip-types", sourceEntry(config, "cli/index.ts"), "restart", "--detached"];
+	const target = opts.targetPid === undefined ? undefined : { pid: opts.targetPid, identity: processIdentity(opts.targetPid) ?? undefined };
+	const plan: RestartPlan = { target, update: opts.update, script: opts.script };
+	const env = { ...serviceEnv(config, executable), MINIPIBOT_RESTART_PLAN: JSON.stringify(plan) };
+	return spawnLogged(config, executable ?? process.execPath, args, fs.existsSync(config.repoDir) ? config.repoDir : process.cwd(), env);
 }
 
 /**
@@ -318,7 +390,7 @@ export function resolveRestartStopTarget(deps: {
 	const daemonPid = deps.daemonEntry?.pid;
 	if (
 		daemonPid !== undefined && daemonPid !== deps.selfPid && deps.isAlive(daemonPid)
-		&& deps.identityCheck(daemonPid) !== "mismatch"
+		&& ["match", "unknown"].includes(deps.identityCheck(daemonPid))
 	) {
 		return daemonPid;
 	}
@@ -329,37 +401,186 @@ export function resolveRestartStopTarget(deps: {
 	return undefined;
 }
 
-/**
- * restart --detached 子进程主体：等旧 pid 退出（控制通道/SIGTERM 优雅关停，≤130s，
- * 超时 killTree + recordForcedStop）→ self-repair restarting 时拉 boot-guard → daemonStart。
- */
-export async function daemonRestartDetached(config: AppConfig): Promise<number> {
-	const pid = resolveRestartStopTarget({
-		daemonEntry: readPidEntry(config),
-		launcherEntry: readLauncherPidEntry(config),
+const deploymentPath = (config: AppConfig): string => path.join(config.stateDir, "service-deployment.json");
+
+interface Deployment {
+	pid: number;
+	identity?: string;
+	executable?: string;
+	launcherPid?: number;
+}
+
+/** 服务成功认领 run-state 后记录实际运行入口，供独立 CLI/重启器识别。 */
+export function recordServiceDeployment(config: AppConfig, executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE): void {
+	try {
+		const identity = processIdentity(process.pid);
+		if (!identity) return;
+		writeJsonAtomic(deploymentPath(config), {
+			pid: process.pid,
+			identity,
+			...(executable ? { executable, launcherPid: process.ppid } : {}),
+		});
+	} catch (error) {
+		log.warn("[service] 无法记录服务启动入口", (error as Error).message);
+	}
+}
+
+function liveWorkerPid(config: AppConfig): number | undefined {
+	const run = readRecoveryStatus(config)?.lastRun;
+	return run?.kind === "live" ? run.pid : undefined;
+}
+
+function executableOf(pid: number): string | undefined {
+	try {
+		const platform = platformId();
+		if (platform === "linux") return fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "");
+		const result = platform === "win32"
+			? spawnSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${pid}).Path`], { encoding: "utf8", timeout: 3_000, windowsHide: true })
+			: spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", timeout: 3_000 });
+		const executable = result.status === 0 ? result.stdout.trim() : "";
+		return path.isAbsolute(executable) ? executable : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function bundledParentPid(pid: number): number | undefined {
+	const result = platformId() === "win32"
+		? spawnSync("powershell", ["-NoProfile", "-Command",
+			`$worker = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($worker) { "$($worker.ParentProcessId) $($worker.CommandLine)" }`],
+			{ encoding: "utf8", timeout: 3_000, windowsHide: true })
+		: spawnSync("ps", ["-ww", "-p", String(pid), "-o", "ppid=", "-o", "args="], { encoding: "utf8", timeout: 3_000 });
+	const output = result.stdout?.trim() ?? "";
+	const parent = Number(/^(\d+)\s/.exec(output)?.[1]);
+	return result.status === 0 && parent > 1 && /minipibot-app-[^/\\]+[/\\]app\.mjs/.test(output) ? parent : undefined;
+}
+
+/** 老版本经已校验的 launcher/daemon PID 或已知应用子进程的父进程恢复入口。 */
+export function resolveRunningDeployment(config: AppConfig): Deployment | undefined {
+	const workerPid = liveWorkerPid(config);
+	if (workerPid !== undefined) {
+		try {
+			const recorded = JSON.parse(fs.readFileSync(deploymentPath(config), "utf8")) as Deployment;
+			if (recorded.pid === workerPid && typeof recorded.identity === "string" && processIdentity(workerPid) === recorded.identity) {
+				return recorded;
+			}
+		} catch { /* 老版本没有启动入口记录 */ }
+	}
+	const daemon = readPidEntry(config);
+	const launcher = readLauncherPidEntry(config);
+	const recordedPid = resolveRestartStopTarget({
+		daemonEntry: daemon,
+		launcherEntry: launcher,
 		selfPid: process.pid,
 		isAlive: isPidAlive,
-		identityCheck: (p) => checkPidIdentity(config, p),
+		identityCheck: (pid) => checkPidIdentity(config, pid),
 		launcherManaged: () => isLauncherManaged(config),
 	});
-	if (pid) {
-		const viaChannel = (await sendControlCommand(config, "shutdown", { reason: "restart" }).catch(() => ({ ok: false, detail: "通道异常" }))).ok;
-		if (viaChannel) log.info("[service] restart stop via control channel");
-		else {
-			try { process.kill(pid, "SIGTERM"); } catch { /* raced exit */ }
-		}
-		const deadline = Date.now() + 130_000;
-		while (isPidAlive(pid) && Date.now() < deadline) {
-			await new Promise((r) => setTimeout(r, 300));
-		}
-		if (isPidAlive(pid)) {
-			recordForcedStop(config, "daemonRestartDetached 超时强杀", { pid });
-			killTree(pid);
-			log.warn("[service] restart: old instance force-killed after 130s", { pid });
-		}
+	const launcherPid = recordedPid ?? (workerPid === undefined ? undefined : bundledParentPid(workerPid));
+	const hasIdentity = recordedPid !== undefined && (recordedPid !== daemon?.pid || daemon.identity !== undefined);
+	const pid = workerPid ?? launcherPid;
+	if (pid === undefined) return undefined;
+	const executable = launcherPid === undefined ? undefined : executableOf(launcherPid);
+	return {
+		pid,
+		identity: workerPid === undefined && hasIdentity ? processIdentity(pid) ?? undefined : undefined,
+		...(executable && !/^node(?:\.exe)?$/i.test(path.basename(executable)) ? { executable, launcherPid } : {}),
+	};
+}
+
+function readRestartPlan(): RestartPlan {
+	try {
+		return JSON.parse(process.env.MINIPIBOT_RESTART_PLAN ?? "{}") as RestartPlan;
+	} catch {
+		return {};
 	}
-	spawnBootGuardIfNeeded(config);
-	return daemonStart(config); // 残留 stale pid 文件（含身份不匹配）由 daemonStart 清理
+}
+
+function isSameProcess(entry: PidEntry): boolean {
+	if (!isPidAlive(entry.pid)) return false;
+	return !entry.identity || processIdentity(entry.pid) === entry.identity;
+}
+
+async function stopForRestart(config: AppConfig, target?: PidEntry): Promise<boolean> {
+	const worker = liveWorkerPid(config);
+	const deployment = resolveRunningDeployment(config);
+	const tracked = target ?? deployment;
+	if (!tracked) return true;
+	if (!Number.isSafeInteger(tracked.pid) || tracked.pid === process.pid || tracked.pid <= 1
+		|| (target && worker !== undefined && tracked.pid !== worker)) return false;
+	if (!isSameProcess(tracked)) return worker === undefined;
+	// 控制通道优先。旧版本无启动身份时，只允许经过本状态目录的认证通道关停。
+	const viaChannel = await sendControlCommand(config, "shutdown", { reason: "restart" }).catch(() => ({ ok: false }));
+	if (!viaChannel.ok && isSameProcess(tracked)) {
+		if (!tracked.identity) return false;
+		try { process.kill(tracked.pid, "SIGTERM"); } catch { /* raced exit */ }
+	}
+	const deadline = Date.now() + 130_000;
+	while (isPidAlive(tracked.pid) && Date.now() < deadline) await wait(300);
+	if (isSameProcess(tracked)) {
+		if (!tracked.identity) return false;
+		recordForcedStop(config, "daemonRestartDetached 超时强杀", { pid: tracked.pid });
+		if (platformId() === "win32") killTree(tracked.pid);
+		else try { process.kill(tracked.pid, "SIGKILL"); } catch { /* raced exit */ }
+		for (let attempt = 0; attempt < 20 && isPidAlive(tracked.pid); attempt++) await wait(100);
+		if (isSameProcess(tracked)) return false;
+	}
+	const wrapper = deployment?.launcherPid;
+	if (wrapper !== undefined && wrapper !== tracked.pid) {
+		for (let attempt = 0; attempt < 20 && isPidAlive(wrapper); attempt++) await wait(100);
+		if (isPidAlive(wrapper)) return false;
+	}
+	return true;
+}
+
+/** `restart --detached` 在旧服务退出后启动新进程，并监督待确认的更新。 */
+export async function daemonRestartDetached(config: AppConfig): Promise<number> {
+	const plan = readRestartPlan();
+	const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	const recovery = plan.update ? await import("./update-recovery.ts") : undefined;
+	const pending = recovery?.readPendingUpdateBoot(config.stateDir);
+	if (plan.update && pending?.status !== "awaiting_boot") return 1;
+	const oldPid = plan.target?.pid ?? liveWorkerPid(config);
+	const windowsLauncher = platformId() === "win32" && isLauncherManaged(config);
+	const start = async (retry: boolean): Promise<number> => {
+		if (plan.script) {
+			const args = retry ? [path.join(path.dirname(plan.script), "start.sh"), "start"] : [plan.script];
+			return spawnLogged(config, "/bin/sh", args, path.dirname(plan.script), serviceEnv(config, executable)).completion;
+		}
+		spawnBootGuardIfNeeded(config);
+		return startDaemon(config, executable, windowsLauncher);
+	};
+	if (!plan.script && !await stopForRestart(config, plan.target)) {
+		log.error("[service] 未能确认或停止旧服务，重启已中止");
+		if (recovery) await recovery.rollbackPendingUpdateBoot(config.stateDir, { updateId: pending?.id });
+		return 1;
+	}
+	const exit = await start(false);
+	if (!recovery || !pending) return exit;
+	const deadline = Date.now() + 60_000;
+	let outcome = recovery.readPendingUpdateBoot(config.stateDir);
+	while (exit === 0 && outcome?.id === pending.id && outcome.status === "awaiting_boot" && Date.now() < deadline) {
+		const candidate = recovery.readUpdateTransaction(config.stateDir)?.candidate;
+		if (candidate && !isPidAlive(candidate.pid)) break;
+		await wait(300);
+		outcome = recovery.readPendingUpdateBoot(config.stateDir);
+	}
+	if (outcome?.id === pending.id && outcome.status === "committed") return 0;
+	if (outcome?.id !== pending.id) return 1;
+	const candidate = recovery.readUpdateTransaction(config.stateDir)?.candidate;
+	if (candidate && candidate.pid !== oldPid) {
+		const target = { pid: candidate.pid, identity: candidate.identity ?? undefined };
+		for (let attempt = 0; isSameProcess(target) && attempt < 10; attempt++) await wait(100);
+		if (isSameProcess(target) && !await stopForRestart(config, target)) return 1;
+	}
+	if (outcome.status === "awaiting_boot") {
+		const restored = await recovery.rollbackPendingUpdateBoot(config.stateDir, { updateId: pending.id });
+		if (!restored && recovery.readPendingUpdateBoot(config.stateDir)?.status !== "rolled_back") return 1;
+	}
+	if (oldPid !== undefined && liveWorkerPid(config) === oldPid) return 1;
+	const restored = await start(true);
+	log.info("[service] 更新启动失败，已尝试启动回滚版本", { exit: restored });
+	return 1;
 }
 
 /**
@@ -369,11 +590,12 @@ export async function daemonRestartDetached(config: AppConfig): Promise<number> 
  * 不一致问题（platform.processIdentity 是 /proc/lstart 两套格式，这里两侧都是 ps）。
  */
 export function launcherProcessIdentity(pid: number): string | null {
-	if (platformId() === "win32") return null;
+	if (platformId() === "win32") return processIdentity(pid);
 	try {
 		const res = spawnSync("ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart=", "-o", "comm="], {
 			encoding: "utf8",
 			env: { ...process.env, LC_ALL: "C" },
+			timeout: 3_000,
 		});
 		const out = res.stdout?.trim();
 		if (res.status !== 0 || !out) return null;
@@ -396,41 +618,70 @@ export function launcherProcessIdentity(pid: number): string | null {
  */
 export function isLauncherManaged(
 	config: AppConfig,
-	deps: { identityOf?: (pid: number) => string | null } = {},
+	deps: { identityOf?: (pid: number) => string | null; platform?: string } = {},
 ): boolean {
 	const entry = readLauncherPidEntry(config);
 	if (!entry) return false;
 	if (!entry.identity) return entry.pid === process.pid; // 旧单数格式：无身份可比，仅认自指
 	const current = (deps.identityOf ?? launcherProcessIdentity)(entry.pid);
-	return current !== null && current === canonicalIdentity(entry.identity);
+	const expected = (deps.platform ?? platformId()) === "win32" ? entry.identity.split(/\s+/, 1)[0] : canonicalIdentity(entry.identity);
+	return current !== null && current === expected;
 }
 
 /** /restart 与 /update 末尾的重启策略（按部署形态自动选择）。 */
 export interface RestartStrategy {
-	mode: "launcher-script" | "systemd" | "daemon";
+	mode: "launcher-script" | "systemd" | "launchd" | "daemon";
 	/** launcher-script 时执行的 restart.sh 绝对路径；script 缺失回退 daemon。 */
 	script?: string;
 }
 
-/**
- * 重启策略解析（/restart //update 触发时懒解析——start.sh 在 ~3s 稳定窗口后才写
- * launcher.pid，装配期读不到文件会把脚本托管部署误判成 daemon，2026-12-07）：
- * - systemd 托管 → systemd：优雅退出交 Restart=always 拉起（执行 restart.sh 会脱离
- *   systemd 产生双实例）；
- * - launcher 脚本托管（scripts/start.sh）→ launcher-script：执行 restart.sh（Node
- *   重启器只管 minipibot.pid，读不到 launcher.pid——旧实例靠兜底退出、新实例脱离脚本管理，
- *   stop.sh/restart.sh 从此失联）；POSIX only，脚本缺失回退 daemon 并 warn；
- * - 其余（Node 守护进程 / 前台裸跑 / Windows）→ daemon：Node 重启器 restart --detached。
- */
+function systemdMainPid(): number | undefined {
+	const { status, stdout } = systemctlCapture(["show", "--property=ActiveState", "--property=MainPID", SERVICE_NAME + ".service"]);
+	const pid = Number(/^MainPID=(\d+)$/m.exec(stdout)?.[1]);
+	return status === 0 && /^ActiveState=active$/m.test(stdout) && pid > 1 && isPidAlive(pid) ? pid : undefined;
+}
+
+function launchdJob(): string | undefined {
+	return typeof process.getuid === "function" ? "gui/" + process.getuid() + "/org.minipibot.bot" : undefined;
+}
+
+function launchdMainPid(): number | undefined {
+	const job = launchdJob();
+	if (!job) return undefined;
+	const result = spawnSync("launchctl", ["print", job], { encoding: "utf8", timeout: 3_000 });
+	const pid = Number(/^\s*pid = (\d+)\s*$/m.exec(result.stdout ?? "")?.[1]);
+	return result.status === 0 && pid > 1 && isPidAlive(pid) ? pid : undefined;
+}
+
+/** 查找实际托管当前服务的监督者。安装单元本身无法证明当前服务会被拉起。 */
 export function resolveRestartStrategy(
 	config: AppConfig,
 	compiledExecutable?: string,
-	deps: { exists?: (p: string) => boolean; platform?: string; identityOf?: (pid: number) => string | null } = {},
+	deps: {
+		currentService?: boolean;
+		platform?: string;
+		identityOf?: (pid: number) => string | null;
+		systemdPid?: () => number | undefined;
+		launchdPid?: () => number | undefined;
+	} = {},
 ): RestartStrategy {
-	const exists = deps.exists ?? ((p: string) => fs.existsSync(p));
 	const platform = deps.platform ?? platformId();
-	if (resolveBackend(exists, platform) === "systemd") return { mode: "systemd" };
-	if (platform !== "win32" && isLauncherManaged(config, { identityOf: deps.identityOf })) {
+	const launcher = isLauncherManaged(config, deps) ? readLauncherPidEntry(config) : null;
+	const deployment = deps.currentService
+		? { pid: process.pid, launcherPid: compiledExecutable ? process.ppid : undefined }
+		: resolveRunningDeployment(config);
+	const ownsService = (pid: number): boolean => deployment
+		? pid === deployment.pid || pid === deployment.launcherPid
+		: !launcher;
+	if (platform === "linux") {
+		const pid = (deps.systemdPid ?? systemdMainPid)();
+		if (pid !== undefined && ownsService(pid)) return { mode: "systemd" };
+	}
+	if (platform === "darwin") {
+		const pid = (deps.launchdPid ?? launchdMainPid)();
+		if (pid !== undefined && ownsService(pid)) return { mode: "launchd" };
+	}
+	if (platform !== "win32" && launcher && (!deployment || ownsService(launcher.pid))) {
 		const candidates = [
 			compiledExecutable ? path.join(path.dirname(compiledExecutable), "restart.sh") : undefined,
 			path.join(config.repoDir, "scripts", "restart.sh"),
@@ -444,26 +695,7 @@ export function resolveRestartStrategy(
 	return { mode: "daemon" };
 }
 
-/**
- * 执行 restart.sh（detached——脚本要在本进程被 stop 之后存活去完成 start）。
- * 输出并入 logs/restart.log（与 Node 重启器同一日志）；spawn 同步异常返回 false，
- * 异步失败（如 /bin/sh 缺失）由调用方的兜底关停计时器收尾。
- */
-export function spawnRestartScript(config: AppConfig, script: string): boolean {
-	try {
-		fs.mkdirSync(path.join(config.stateDir, "logs"), { recursive: true });
-		const out = fs.openSync(path.join(config.stateDir, "logs", "restart.log"), "a");
-		const child = spawn("/bin/sh", [script], {
-			detached: true,
-			stdio: ["ignore", out, out],
-			cwd: path.dirname(script),
-			env: process.env,
-		});
-		child.unref();
-		fs.closeSync(out);
-		return true;
-	} catch (err) {
-		log.warn("[service] spawnRestartScript failed:", (err as Error).message);
-		return false;
-	}
+/** 脚本跨服务关停后仍可运行。失败由脚本退出码报告。 */
+export function spawnRestartScript(config: AppConfig, script: string, executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE): RestartChild {
+	return spawnLogged(config, "/bin/sh", [script], path.dirname(script), serviceEnv(config, executable));
 }

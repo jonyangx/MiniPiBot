@@ -3,9 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { log } from "../infra/logger.ts";
-import { atomicReplace } from "../infra/platform.ts";
+import { atomicReplace, platformId } from "../infra/platform.ts";
 import type { AppConfig } from "../config/config.ts";
 import { installRuntime, npmInvocation, withRuntimeLock } from "./pi-runtime.ts";
+import {
+	appInstallStamp, fileStamp, finishUpdateTransaction, hasPendingUpdate, newUpdateTransaction, OPS_SCRIPTS,
+	readUpdateTransaction, recoverInterruptedUpdate, restoreUpdateTransaction, rollbackPendingUpdateBoot,
+	runUpdateCommand, type UpdateTransaction, updateBinStage, updateRepoStage, writeUpdateTransaction,
+} from "./update-recovery.ts";
 
 const execFileP = promisify(execFile);
 
@@ -33,7 +38,9 @@ export interface OpsDeps {
 	/** /update 拉取的远端 ref（origin/<ref>） */
 	updateRef: string;
 	/** 触发服务重启。注入侧负责延迟执行（先让回复送达再重启），ops 不持有进程副作用。 */
-	restart: () => void;
+	restart?: (reason: SystemCommandName) => void | Promise<void>;
+	/** 服务启动成功后才清理应用更新备份。 */
+	verifyRestart?: boolean;
 	/**
 	 * 重启方式说明（注入侧按部署形态解析，如「将执行 restart.sh」）；缺省用通用文案。
 	 * 可传惰性函数：解析依赖 launcher.pid（start.sh 在进程稳定窗口后才写），装配期解析
@@ -44,6 +51,9 @@ export interface OpsDeps {
 	refreshRuntime?: () => Promise<string>;
 	stateDir?: string;
 	compiledExecutable?: string;
+	preserveDevDependencies?: boolean;
+	/** 安装私有运行时的测试注入点。 */
+	installRuntime?: typeof installRuntime;
 	/** 外部命令执行（测试可注入 fake）；固定 argv，不经 shell。 */
 	run?: (cmd: string, args: string[], timeoutMs: number, cwd?: string) => Promise<{ stdout: string; stderr: string }>;
 }
@@ -60,8 +70,11 @@ export function readAppVersion(repoDir: string): string {
 	}
 }
 
-export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string): Pick<OpsDeps, "repoDir" | "updateRef" | "stateDir" | "compiledExecutable"> {
-	return { repoDir: config.repoDir, updateRef: config.updateRef, stateDir: config.stateDir, compiledExecutable };
+export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string): Pick<OpsDeps, "repoDir" | "updateRef" | "stateDir" | "compiledExecutable" | "preserveDevDependencies"> {
+	return {
+		repoDir: config.repoDir, updateRef: config.updateRef, stateDir: config.stateDir, compiledExecutable,
+		preserveDevDependencies: config.selfRepair.enabled,
+	};
 }
 
 const DEFAULT_RUN = (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
@@ -83,33 +96,35 @@ const GIT_TIMEOUT_MS = 120_000;
 const NPM_TIMEOUT_MS = 600_000;
 
 /** 运维脚本随二进制分发（docs/INSTALL.md「更新应用」：复制新编译的 minipibot 和脚本到安装目录）。 */
-const OPS_SCRIPTS = ["start.sh", "stop.sh", "restart.sh", "boot-guard.sh"];
-
 /**
  * 复制运维脚本到二进制安装目录（~/.minipibot/bin）并保持 755。
  * best-effort：单文件失败 warn 跳过（旧脚本与新二进制兼容，不因脚本复制中断更新）；
  * boot-guard.sh 一并分发，start.sh 的自修看门狗检测（相邻目录）才能对脚本部署生效。
  */
-export function copyOpsScripts(repoDir: string, installDir: string): { copied: string[]; failed: string[] } {
+export function copyOpsScripts(repoDir: string, installDir: string, scripts: readonly string[] = OPS_SCRIPTS): { copied: string[]; failed: string[] } {
 	const copied: string[] = [];
 	const failed: string[] = [];
 	fs.mkdirSync(installDir, { recursive: true });
-	for (const name of OPS_SCRIPTS) {
-		const dest = path.join(installDir, name);
-		const src = path.join(repoDir, "scripts", name);
-		try {
-			if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue; // 仓库无该脚本 → 跳过，不算失败
-		} catch {
-			continue;
+	const stage = fs.mkdtempSync(path.join(installDir, ".minipibot-scripts-"));
+	try {
+		for (const name of scripts) {
+			const dest = path.join(installDir, name);
+			const src = path.join(repoDir, "scripts", name);
+			try {
+				if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
+				const candidate = path.join(stage, name);
+				fs.copyFileSync(src, candidate);
+				fs.chmodSync(candidate, 0o755);
+				atomicReplace(candidate, dest);
+				copied.push(name);
+			} catch (err) {
+				log.warn("[ops] 运维脚本复制失败（跳过）", name, err);
+				failed.push(name);
+			}
 		}
-		try {
-			fs.copyFileSync(src, dest);
-			fs.chmodSync(dest, 0o755);
-			copied.push(name);
-		} catch (err) {
-			log.warn("[ops] 运维脚本复制失败（跳过）", name, err);
-			failed.push(name);
-		}
+	} finally {
+		try { fs.rmSync(stage, { recursive: true, force: true }); }
+		catch (error) { log.warn("[ops] 无法清理运维脚本暂存目录", error); }
 	}
 	return { copied, failed };
 }
@@ -132,15 +147,50 @@ export async function systemCommandReply(
 		return "仅管理员可使用系统命令（/update、/restart）。";
 	}
 	log.info("[ops] system command", { cmd: name, userid: sender.userid });
-	return name === "restart" ? runRestart(deps) : runUpdate(deps);
+	if (name === "update") return runUpdate(deps);
+	const refused = restartRefusal(deps);
+	if (refused) return refused;
+	try {
+		await triggerRestart(deps);
+		return restartReply(deps);
+	} catch (error) {
+		return restartError(error);
+	}
 }
 
 /** /restart：立即触发注入的 restart（注入侧延迟退出，保证回复先送达）。 */
 export function runRestart(deps: OpsDeps): string {
-	deps.restart();
+	const refused = restartRefusal(deps);
+	if (refused) return refused;
+	void triggerRestart(deps).catch(restartError);
+	return restartReply(deps);
+}
+
+function restartReply(deps: OpsDeps): string {
 	const label = typeof deps.restartLabel === "function" ? deps.restartLabel() : deps.restartLabel;
 	const via = label ? `，${label}` : "";
 	return `🔄 重启指令已接受${via}，服务将在数秒内重启（Pi 上约 5 秒后恢复）。`;
+}
+
+function restartError(error: unknown): string {
+	log.error("[ops] restart failed", error);
+	return `❌ 无法重启服务：${error instanceof Error ? error.message : String(error)}`;
+}
+
+function restartRefusal(deps: OpsDeps): string | undefined {
+	try {
+		if (updateInFlight || (deps.stateDir && hasPendingUpdate(deps.stateDir))) return "⏳ 应用更新尚未结束，暂不能重启。";
+		if (restartInFlight) return "⏳ 重启已在进行中。";
+		if (!deps.restart) return "❌ 当前入口无法重启服务。";
+	} catch (error) { return restartError(error); }
+}
+
+let restartInFlight = false;
+
+async function triggerRestart(deps: OpsDeps): Promise<void> {
+	restartInFlight = true;
+	try { await deps.restart?.("restart"); }
+	finally { restartInFlight = false; }
 }
 
 /**
@@ -153,10 +203,37 @@ export async function runUpdate(deps: OpsDeps): Promise<string> {
 		log.warn("[ops] update refused (already running)");
 		return "⏳ 更新已在进行中，请等待本次 /update 结束后再试。";
 	}
+	if (restartInFlight) return "⏳ 重启已在进行中，请在服务恢复后更新。";
 	updateInFlight = true;
 	try {
 		const stateDir = deps.stateDir;
-		return await (stateDir ? withRuntimeLock(stateDir, () => doRunUpdate(deps)) : doRunUpdate(deps));
+		if (stateDir) await recoverInterruptedUpdate(stateDir);
+		const result = await (stateDir
+			? withRuntimeLock(stateDir, () => doRunUpdate(deps))
+			: doRunUpdate(deps));
+		if (typeof result === "string") return result;
+		const { steps, awaitingBoot } = result;
+		if (!deps.restart) return `✅ 更新完成：\n${steps.join("\n")}\n应用将在下次启动时生效。`;
+		try {
+			await deps.restart("update");
+		} catch (error) {
+			if (stateDir && awaitingBoot) {
+				try { await rollbackPendingUpdateBoot(stateDir, { updateId: awaitingBoot }); }
+				catch (rollbackError) { return `${restartError(error)}\n回滚失败：${String(rollbackError)}`; }
+			}
+			return restartError(error);
+		}
+		const label = typeof deps.restartLabel === "function" ? deps.restartLabel() : deps.restartLabel;
+		const via = label ? `，${label}` : "";
+		if (stateDir && awaitingBoot) {
+			const tx = readUpdateTransaction(stateDir);
+			if (tx?.id === awaitingBoot && tx.phase === "rolled_back") return "❌ 更新后的服务未能启动，已回滚。";
+			if (tx?.id === awaitingBoot && tx.phase === "awaiting_boot") {
+				return `🔄 更新已安装${via}，等待服务启动验证。\n${steps.join("\n")}`;
+			}
+			return `✅ 更新完成，服务已通过启动验证。\n${steps.join("\n")}`;
+		}
+		return `✅ 更新完成：\n${steps.join("\n")}\n🔄 重启中${via}，服务将在数秒内重启。`;
 	} catch (error) {
 		return `❌ 无法开始更新：${error instanceof Error ? error.message : String(error)}`;
 	} finally {
@@ -164,92 +241,140 @@ export async function runUpdate(deps: OpsDeps): Promise<string> {
 	}
 }
 
-async function doRunUpdate(deps: OpsDeps): Promise<string> {
+async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; awaitingBoot?: string }> {
 	const run = deps.run ?? DEFAULT_RUN;
 	const git = (args: string[]) => run("git", ["-C", deps.repoDir, ...args], GIT_TIMEOUT_MS);
+	const checkTree = async (): Promise<string | undefined> => {
+		const status = (await git(["status", "--porcelain", "--untracked-files=all"])).stdout.trim();
+		if (!status) return undefined;
+		const files = status.split("\n").slice(0, 10).join("\n");
+		log.warn("[ops] update refused (dirty tree)", { repo: deps.repoDir });
+		return `❌ 工作树有未提交改动，/update 拒绝执行：\n${files}\n请先提交或保存改动。`;
+	};
 	const steps: string[] = [];
 	let step = "环境检查";
 	let restoreHead: string | undefined;
-	let backup: string | undefined;
-	let appModulesMoved = false;
-	const modules = path.join(deps.repoDir, "node_modules");
-	let binaryBackup: string | undefined;
-	let binaryStage: string | undefined;
-	let binaryActivated = false;
+	const stateDir = deps.stateDir;
+	let tx: UpdateTransaction | undefined;
+	const runMutation: NonNullable<OpsDeps["run"]> = (cmd, args, timeout, cwd) => {
+		if (deps.run || !stateDir || !tx) return run(cmd, args, timeout, cwd);
+		if (cmd === "npm") {
+			const npm = npmInvocation();
+			return runUpdateCommand(stateDir, tx, npm.cmd, [...npm.preArgs, ...args], timeout, cwd);
+		}
+		return runUpdateCommand(stateDir, tx, cmd, args, timeout, cwd);
+	};
 	try {
+		const previous = stateDir ? readUpdateTransaction(stateDir) : null;
+		if (previous?.phase === "installing" || previous?.phase === "awaiting_boot" || previous?.phase === "rollback_pending") {
+			return "⏳ 上一次应用更新尚未结束。";
+		}
 		if (!fs.existsSync(path.join(deps.repoDir, ".git"))) {
 			return `❌ ${deps.repoDir} 不是 git 仓库，/update 不可用（可用 MINIPIBOT_REPO_DIR 指定仓库目录）。`;
 		}
 		step = "git status";
-		const status = await git(["status", "--porcelain"]);
-		if (status.stdout.trim()) {
-			const files = status.stdout.trim().split("\n").slice(0, 10).join("\n");
-			log.warn("[ops] update refused (dirty tree)", { repo: deps.repoDir });
-			return `❌ 工作树有未提交改动，/update 拒绝执行（reset --hard 会清掉它们）：\n${files}\n先提交或确认后重试。`;
-		}
+		const dirty = await checkTree();
+		if (dirty) return dirty;
+		const branch = `refs/heads/${deps.updateRef}`;
+		const target = `refs/remotes/origin/${deps.updateRef}`;
+		step = "更新分支检查";
+		await git(["check-ref-format", branch]);
 		step = "git fetch";
-		await git(["fetch", "origin"]);
-		steps.push("git fetch origin ✓");
+		await git(["fetch", "--no-tags", "origin", `+${branch}:${target}`]);
+		steps.push(`git fetch origin ${deps.updateRef} ✓`);
 		// BRD-012 D2：本地自修提交（autofix/* 合入的本地发布分支提交）默认不 push——
-		// reset --hard origin/<ref> 会丢弃它们；检测到未推送提交时显式警告（不阻止，运营者裁量）。
-		const target = `origin/${deps.updateRef}`;
-		const unpushed = Number((await git(["rev-list", "--count", `${target}..HEAD`]).catch(() => ({ stdout: "0" }))).stdout.trim() || "0");
-		if (unpushed > 0) {
-			log.warn("[ops] update will discard local commits", { unpushed, repo: deps.repoDir });
-			steps.push(`⚠️ 检测到 ${unpushed} 个未推送的本地提交（可能含自修提交 autofix/*）：reset --hard origin/${deps.updateRef} 将丢弃它们，建议先推送或备份分支`);
-		}
+		// 远端版本会替换本地分支尖端；检测到未推送提交时给出提示。
 		step = "版本比对";
 		const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
-		const remote = (await git(["rev-parse", target])).stdout.trim();
-		if (head === remote && !deps.refreshRuntime && !deps.stateDir) {
+		const remote = (await git(["rev-parse", "--verify", `${target}^{commit}`])).stdout.trim();
+		const unpushed = Number((await git(["rev-list", "--count", `${remote}..${head}`])).stdout.trim() || "0");
+		if (unpushed > 0) {
+			log.warn("[ops] update will discard local commits", { unpushed, repo: deps.repoDir });
+			steps.push(`⚠️ 检测到 ${unpushed} 个未推送的本地提交。更新已将应用分支切换至 origin/${deps.updateRef}。`);
+		}
+		const checkoutChanged = head !== remote;
+		if (!checkoutChanged && !deps.refreshRuntime && !stateDir) {
 			log.info("[ops] already up to date", { head: head.slice(0, 7) });
 			return `✅ 已是最新（${head.slice(0, 7)}），无需更新。`;
 		}
-		if (head !== remote) {
+		const executable = deps.compiledExecutable ? path.resolve(deps.compiledExecutable) : undefined;
+		const stamp = stateDir ? appInstallStamp(deps.repoDir, executable) : undefined;
+		const installed = stamp !== undefined && previous?.phase === "committed" && previous.revision === remote &&
+			previous.repoDir === path.resolve(deps.repoDir) && previous.executable === executable && previous.appStamp === stamp &&
+			previous.devDependencies === Boolean(deps.preserveDevDependencies);
+		const installApp = checkoutChanged || (!!stateDir && !installed);
+
+		step = "更新前工作树检查";
+		const currentHead = (await git(["rev-parse", "HEAD"])).stdout.trim();
+		if (currentHead !== head) return "❌ 更新期间 HEAD 已变化，请确认版本后重试。";
+		const changed = await checkTree();
+		if (changed) return changed;
+		if (stateDir) tx = newUpdateTransaction(stateDir, deps.repoDir, head, remote, executable);
+		if (checkoutChanged) {
 			step = "git reset";
-			await git(["reset", "--hard", target]);
 			restoreHead = head;
-			steps.push(`应用更新至 ${remote.slice(0, 7)}`);
-			step = "npm ci";
-			if (deps.stateDir) {
-				backup = fs.mkdtempSync(path.join(deps.repoDir, ".minipibot-update-"));
-				if (fs.existsSync(modules)) atomicReplace(modules, path.join(backup, "node_modules")); // BRD-013 R4
-				appModulesMoved = true;
+			if (tx && stateDir) {
+				tx.resetStarted = true;
+				writeUpdateTransaction(stateDir, tx);
 			}
-			const npmArgs = ["ci", "--omit=dev", "--no-audit", "--no-fund"];
-			if (deps.stateDir) npmArgs.push("--cache", path.join(deps.stateDir, "tmp", "npm-cache"));
-			await run("npm", npmArgs, NPM_TIMEOUT_MS, deps.repoDir);
+			await runMutation("git", ["-C", deps.repoDir, "reset", "--keep", remote], GIT_TIMEOUT_MS);
+			steps.push(`应用更新至 ${remote.slice(0, 7)}`);
+		}
+		if (installApp) {
+			step = "npm ci";
+			if (tx && stateDir) {
+				const modules = path.join(tx.repoDir, "node_modules");
+				const backup = updateRepoStage(tx);
+				fs.mkdirSync(backup, { mode: 0o700 });
+				tx.modulesExisted = fs.existsSync(modules);
+				writeUpdateTransaction(stateDir, tx);
+				if (tx.modulesExisted) atomicReplace(modules, path.join(backup, "node_modules"));
+			}
+			const npmArgs = ["ci", deps.preserveDevDependencies ? "--include=dev" : "--omit=dev", "--no-audit", "--no-fund"];
+			if (stateDir) npmArgs.push("--cache", path.join(stateDir, "tmp", "npm-cache"));
+			await runMutation("npm", npmArgs, NPM_TIMEOUT_MS, deps.repoDir);
 			steps.push("应用依赖已安装");
 		}
-		const executable = deps.compiledExecutable;
-		if (executable && restoreHead) {
+		let candidate: string | undefined;
+		if (tx && executable && installApp) {
 			step = "构建 MiniPiBot 二进制";
-			const dir = fs.mkdtempSync(path.join(path.dirname(executable), ".minipibot-build-"));
-			binaryStage = dir;
-			const candidate = path.join(dir, "minipibot");
-			await run("bash", [path.join(deps.repoDir, "scripts/build-bin.sh"), `--outfile=${candidate}`], NPM_TIMEOUT_MS);
-			await run(candidate, ["help"], 30_000);
-			binaryBackup = path.join(dir, "previous");
-			fs.copyFileSync(executable, binaryBackup, fs.constants.COPYFILE_EXCL);
+			const dir = updateBinStage(tx);
+			fs.mkdirSync(dir, { mode: 0o700 });
+			candidate = path.join(dir, platformId() === "win32" ? "minipibot.exe" : "minipibot");
+			await runMutation(process.execPath, [path.join(deps.repoDir, "scripts/build-bin.mjs"), `--outfile=${candidate}`], NPM_TIMEOUT_MS, deps.repoDir);
+			await runMutation(candidate, ["help"], 30_000, deps.repoDir);
+			tx.executableBefore = fileStamp(executable);
+			fs.copyFileSync(executable, path.join(dir, "previous"), fs.constants.COPYFILE_EXCL);
+			tx.scripts = backupOpsScripts(deps.repoDir, path.dirname(executable), dir);
 		}
-		if (deps.stateDir) {
+		if (stateDir && tx) {
 			step = "Pi 运行时与扩展";
-			steps.push(await installRuntime(deps.stateDir, {
+			const pending = tx;
+			steps.push(await (deps.installRuntime ?? installRuntime)(stateDir, {
 				update: true,
 				manifest: path.join(deps.repoDir, "deploy/pi-runtime.json"),
 				beforeActivate: async () => {
-					if (executable && binaryStage) {
-						atomicReplace(path.join(binaryStage, "minipibot"), executable); // BRD-013 R4：原子替换（win32 运行中 exe 锁定经重试后走回滚，不静默）
-						binaryActivated = true;
-						// 运维脚本随二进制分发（INSTALL.md 更新流程）；在二进制落位后执行，
-						// 安装目录可写性已被 atomicReplace 验证过。
+					pending.runtimeMayHaveChanged = true;
+					pending.executableBackedUp = Boolean(executable && candidate);
+					writeUpdateTransaction(stateDir, pending);
+					if (executable && candidate) {
+						atomicReplace(candidate, executable);
 						const installDir = path.dirname(executable);
-						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir);
+						const scripts = OPS_SCRIPTS.filter((name) => pending.scripts?.[name] !== undefined);
+						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);
 						if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
 						if (failed.length) steps.push(`⚠️ 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
 					}
 				},
 			}));
+			pending.appStamp = appInstallStamp(deps.repoDir, executable);
+			pending.devDependencies = Boolean(deps.preserveDevDependencies);
+			log.info("[ops] update installed", { ref: deps.updateRef, revision: remote, steps: steps.join(" | ") });
+			if (deps.verifyRestart && deps.restart) {
+				writeUpdateTransaction(stateDir, { ...pending, phase: "awaiting_boot" });
+				return { steps, awaitingBoot: pending.id };
+			}
+			finishUpdateTransaction(stateDir, pending, "committed");
 		} else if (deps.refreshRuntime) {
 			step = "Pi 运行时与扩展";
 			steps.push(await deps.refreshRuntime());
@@ -259,30 +384,30 @@ async function doRunUpdate(deps: OpsDeps): Promise<string> {
 		const text = [detail.stderr, detail.stdout, detail.message].filter(Boolean).join("\n");
 		let recovery = "";
 		try {
-			if (binaryActivated && binaryBackup && deps.compiledExecutable) atomicReplace(binaryBackup, deps.compiledExecutable); // BRD-013 R4
-			if (deps.stateDir && restoreHead) await git(["reset", "--hard", restoreHead]);
-			if (appModulesMoved && backup) {
-				fs.rmSync(modules, { recursive: true, force: true });
-				const previousModules = path.join(backup, "node_modules");
-				if (fs.existsSync(previousModules)) atomicReplace(previousModules, modules); // BRD-013 R4
-			}
+			if (stateDir && tx) await restoreUpdateTransaction(stateDir, tx, deps.run ? git : undefined);
+			else if (restoreHead) await git(["reset", "--keep", restoreHead]);
 		} catch (rollbackError) {
-			recovery = `\n回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}\n备份：${[backup, binaryStage].filter(Boolean).join("、")}`;
-			backup = undefined;
-			binaryStage = undefined;
+			recovery = `\n回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
 		}
 		log.error("[ops] update failed", { step, detail: truncate(text, 500), recovery });
 		return `❌ 更新在「${step}」失败，未重启：\n\`\`\`\n${truncate(text)}${recovery}\n\`\`\``;
-	} finally {
-		for (const dir of [backup, binaryStage]) {
-			if (!dir) continue;
-			try { fs.rmSync(dir, { recursive: true, force: true }); }
-			catch (error) { log.warn("[ops] 无法清理更新目录", dir, error); }
-		}
 	}
-	log.info("[ops] updated, restarting", { ref: deps.updateRef, steps: steps.join(" | ") });
-	deps.restart();
-	const label = typeof deps.restartLabel === "function" ? deps.restartLabel() : deps.restartLabel;
-	const via = label ? `，${label}` : "";
-	return `✅ 更新完成：\n${steps.join("\n")}\n🔄 重启中${via}，服务将在数秒内重启。`;
+	return { steps };
+}
+
+function backupOpsScripts(repoDir: string, installDir: string, stage: string): UpdateTransaction["scripts"] {
+	const saved: NonNullable<UpdateTransaction["scripts"]> = {};
+	const backups = path.join(stage, "scripts");
+	fs.mkdirSync(backups, { mode: 0o700 });
+	for (const name of OPS_SCRIPTS) {
+		if (!fs.existsSync(path.join(repoDir, "scripts", name))) continue;
+		const dest = path.join(installDir, name);
+		try {
+			const info = fs.lstatSync(dest, { throwIfNoEntry: false });
+			if (info && !info.isFile() && !info.isSymbolicLink()) throw new Error("目标不是运维脚本文件");
+			if (info) fs.cpSync(dest, path.join(backups, name), { verbatimSymlinks: true });
+			saved[name] = Boolean(info);
+		} catch (error) { log.warn("[ops] 运维脚本无法备份，保留现有版本", name, error); }
+	}
+	return saved;
 }

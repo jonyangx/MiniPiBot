@@ -7,7 +7,7 @@
 # 行为:
 #   1. 检查 macOS 14+（Apple 芯片优先）
 #   2. Node 24 LTS（Homebrew；已装且 >=22.19 则跳过）
-#   3. git clone + npm ci --omit=dev
+#   3. git clone + npm ci --omit=dev + 安装私有 Pi 运行时
 #   4. `minipibot service install`（launchd LaunchAgent：RunAtLoad + KeepAlive 崩溃自拉起）
 #
 # 完成后按输出提示配置凭据（~/.minipibot/.env）。
@@ -55,6 +55,7 @@ fi
 cd "$DIR"
 log "安装依赖（npm ci --omit=dev）"
 npm ci --omit=dev --no-audit --no-fund
+node bin/minipibot.js pi update --extensions
 
 # --- 3. launchd 常驻 ---
 log "注册 LaunchAgent（minipibot service install）"

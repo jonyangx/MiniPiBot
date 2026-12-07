@@ -8,7 +8,8 @@ import versions from "../../deploy/pi-runtime.json" with { type: "json" };
 import { installBundledSkills } from "../infra/bundled-skills.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { currentRuntime, MEMORY_PACKAGE, piRuntimeDir, runtimePackageDir, SDK_PACKAGE } from "../infra/sdk.ts";
-import { platformId } from "../infra/platform.ts";
+import { platformId, processIdentity } from "../infra/platform.ts";
+import { log } from "../infra/logger.ts";
 
 const exec = promisify(execFile);
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
@@ -103,21 +104,68 @@ export function localConflicts(declared: Dependencies, staged: Dependencies): st
 	return Object.keys(staged).filter((name) => name in declared && staged[name].startsWith("file:") && !declared[name].startsWith("file:"));
 }
 
+function lockOwnerAlive(pid: number, identity?: string): boolean {
+	try { process.kill(pid, 0); }
+	catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+	const currentIdentity = identity ? processIdentity(pid) : null;
+	return currentIdentity === null || currentIdentity === identity;
+}
+
+function reapRuntimeLock(lock: string): boolean {
+	try {
+		if (!fs.lstatSync(lock).isDirectory()) {
+			const legacy = fs.readFileSync(lock, "utf8").trim();
+			if (!/^[1-9]\d*$/.test(legacy) || lockOwnerAlive(Number(legacy))) return false;
+			fs.unlinkSync(lock);
+			return true;
+		}
+		const entries = fs.readdirSync(lock);
+		if (entries.length) {
+			const [entry] = entries;
+			const pid = Number(/^owner-([1-9]\d*)-[a-f0-9-]+$/.exec(entry)?.[1]);
+			if (entries.length !== 1 || !Number.isSafeInteger(pid)) return false;
+			const owner = path.join(lock, entry);
+			if (lockOwnerAlive(pid, fs.readFileSync(owner, "utf8").trim())) return false;
+			fs.unlinkSync(owner);
+		}
+		// A concurrent acquirer publishes its directory with a unique owner already inside.
+		// rmdir only removes an empty directory and cannot remove that acquirer's lock.
+		fs.rmdirSync(lock);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+}
+
 export async function withRuntimeLock<T>(stateDir: string, action: () => Promise<T>): Promise<T> {
 	const lock = path.join(stateDir, ".pi-runtime.lock");
-	let handle: number;
+	const stage = fs.mkdtempSync(path.join(stateDir, ".pi-runtime-lock-"));
+	const owner = `owner-${process.pid}-${randomUUID()}`;
+	let held = false;
 	try {
-		handle = fs.openSync(lock, "wx", 0o600);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		throw new Error(`已有 MiniPiBot 安装或更新在进行（${lock}）`);
-	}
-	try {
-		fs.writeFileSync(handle, `${process.pid}\n`);
+		fs.writeFileSync(path.join(stage, owner), processIdentity(process.pid) ?? "", { mode: 0o600 });
+		for (let attempt = 0; attempt < 4; attempt++) {
+			try {
+				fs.renameSync(stage, lock);
+				held = true;
+				break;
+			} catch (error) {
+				if (!["EEXIST", "ENOTEMPTY", "ENOTDIR", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+				if (!reapRuntimeLock(lock)) break;
+			}
+		}
+		if (!held) throw new Error(`已有 MiniPiBot 安装或更新在进行（${lock}）`);
 		return await action();
 	} finally {
-		fs.closeSync(handle);
-		fs.unlinkSync(lock);
+		try {
+			if (held) {
+				fs.unlinkSync(path.join(lock, owner));
+				try { fs.rmdirSync(lock); }
+				catch (error) {
+					if (!["ENOENT", "ENOTEMPTY", "EEXIST", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+				}
+			} else fs.rmSync(stage, { recursive: true, force: true });
+		} catch (error) { log.warn("[pi] 安装锁清理失败", error); }
 	}
 }
 
@@ -273,8 +321,16 @@ export function activateRuntimePointer(root: string, pointer: string): void {
 		if (!stat?.isSymbolicLink()) {
 			throw new Error(`无法替换 Pi 运行时指针 ${current}：Windows rename EPERM 且目标不是可移除的目录链接`);
 		}
-		fs.rmSync(current, { force: true, recursive: true });
-		fs.renameSync(pointer, current);
+		const backup = path.join(root, `.previous-${randomUUID()}`);
+		fs.renameSync(current, backup);
+		try {
+			fs.renameSync(pointer, current);
+		} catch (activationError) {
+			fs.renameSync(backup, current);
+			throw activationError;
+		}
+		try { fs.rmSync(backup, { force: true }); }
+		catch (cleanupError) { log.warn("[pi] 旧运行时指针清理失败", cleanupError); }
 	}
 }
 
@@ -309,7 +365,8 @@ export async function installRuntime(
 		// --install-links 必须加：npm 对 file: 目录依赖默认建符号链接（realpath 越出
 		// node_modules，触发 runtimePackageDir 防逃逸拒绝），该开关改为打包解出真实副本。
 		const installArgs = ["install", "--global=false", "--cache", path.join(root, "cache"), "--no-audit", "--no-fund"];
-		if (localPaths.length) installArgs.push("--install-links", "--save", ...localPaths);
+		if (localPaths.length || Object.values(dependencies).some((version) => version.startsWith("file:"))) installArgs.push("--install-links");
+		if (localPaths.length) installArgs.push("--save", ...localPaths);
 		const npm = npmInvocation();
 		await exec(npm.cmd, [...npm.preArgs, ...installArgs], {
 			cwd: stage, env, timeout: 600_000, killSignal: "SIGKILL",
@@ -335,12 +392,12 @@ export async function installRuntime(
 		await opts.beforeActivate?.();
 		activateRuntimePointer(root, pointer);
 		activated = true;
-		// R5：激活成功后清空 npm cache——cache 不随安装次数无界增长（下次安装重新下载）。
-		fs.rmSync(path.join(root, "cache"), { recursive: true, force: true });
 		return `私有 Pi 运行时与扩展已安装：${stage}\n${report}`;
 	} finally {
-		fs.rmSync(pointer, { force: true });
-		if (!activated) fs.rmSync(stage, { recursive: true, force: true });
+		for (const target of [pointer, path.join(root, "cache"), ...(activated ? [] : [stage])]) {
+			try { fs.rmSync(target, { recursive: true, force: true }); }
+			catch (error) { log.warn("[pi] 运行时暂存文件清理失败", target, error); }
+		}
 	}
 }
 

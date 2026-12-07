@@ -78,3 +78,39 @@ test("TerminalChat: 无流式时打印完整答案，router 抛错输出错误�
 	assert.match(out, /answer:hi/);
 	assert.match(out, /出错了: 模型不可用/);
 });
+
+test("TerminalChat: /exit 和 EOF 等待已经开始的系统命令", async (t) => {
+	for (const exit of ["/exit", "EOF"]) {
+		await t.test(exit, async () => {
+			const input = new PassThrough();
+			const output = new PassThrough();
+			let out = "";
+			output.on("data", (chunk: Buffer) => { out += chunk.toString(); });
+			let completeUpdate!: (reply: string) => void;
+			const gate = new Promise<string>((resolve) => { completeUpdate = resolve; });
+			let startUpdate!: () => void;
+			const started = new Promise<void>((resolve) => { startUpdate = resolve; });
+			const chat = new TerminalChat({
+				router: { handle: async () => assert.fail("系统命令不能进入会话路由") },
+				chatKey: "k",
+				meta,
+				io: { input, output },
+				gate: async () => {
+					startUpdate();
+					return gate;
+				},
+			});
+			let finished = false;
+			const done = chat.run().then(() => { finished = true; });
+			input.write("/update\n");
+			await started;
+			if (exit === "EOF") input.end();
+			else input.write("/exit\n");
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(finished, false);
+			completeUpdate("更新已完成");
+			await done;
+			assert.match(out, /更新已完成\n再见/);
+		});
+	}
+});

@@ -2,8 +2,11 @@
 set -eu
 umask 077
 
-bin="$HOME/.minipibot/bin/minipibot"
 script_dir=$(cd "$(dirname "$0")" && pwd)
+bin="${MINIPIBOT_COMPILED_EXECUTABLE:-$script_dir/minipibot}"
+if [ -z "${MINIPIBOT_COMPILED_EXECUTABLE:-}" ] && [ ! -x "$bin" ]; then
+    bin="$HOME/.minipibot/bin/minipibot"
+fi
 state_dir="${MINIPIBOT_STATE_DIR:-$HOME/.minipibot}"
 mkdir -p "$state_dir/logs"
 pid_file="$state_dir/launcher.pid"

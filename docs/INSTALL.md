@@ -235,9 +235,9 @@ minipibot doctor              # 「编码沙箱」项报告 bwrap 可用性
 
 **脱离源码部署**时，先用 `stop.sh` 停止服务，复制新编译的 `minipibot` 和脚本到安装目录，执行新二进制的 `pi update --extensions`，再用 `start.sh` 启动。
 
-**保留 Git 工作树**时，管理员可在企业微信单聊或终端发送 `/update`，自动执行完整更新流程：git 同步（fetch + reset 到 `origin/<MINIPIBOT_UPDATE_REF>`）→ `npm ci --omit=dev` → 编译打包 → 复制新二进制**和运维脚本**（start.sh / stop.sh / restart.sh / boot-guard.sh）到安装目录（`MINIPIBOT_COMPILED_EXECUTABLE` 所在目录，即 `~/.minipibot/bin`）→ 按 `deploy/pi-runtime.json` 刷新私有 Pi 运行时（等价 `pi update --extensions`）→ 重启。它需要服务用户可写的 Git 工作树（路径由 `MINIPIBOT_REPO_DIR` 指定，默认使用工作目录）；编译版还需要 Bun 和可替换的启动器路径。任一步失败即回滚并报告，不重启。
+**保留 Git 工作树**时，企微单聊管理员和本机终端操作员可发送 `/update`。更新会检查工作树、拉取 `origin/<MINIPIBOT_UPDATE_REF>`、按需安装应用依赖、构建并更新已部署的二进制和运维脚本，再按 `deploy/pi-runtime.json` 刷新私有运行时。启用源码自修时保留开发依赖。工作树需对更新进程可写，仓库位置由 `MINIPIBOT_REPO_DIR` 指定，编译版还需要 Bun 和可替换的启动器路径。
 
-`/restart` 与 `/update` 末尾的重启按部署形态自动选择：脚本托管（`start.sh` 启动的实例）执行 `restart.sh`；systemd 托管优雅退出交 `Restart=always` 拉起；Node 守护进程托管走内置重启器（`restart --detached`）。此前「采用 nohup 脚本时需手动执行 start.sh」的缺口已闭合——聊天内 `/restart`、`/update` 都会经 `restart.sh` 完成停止与重启。
+企微会先发送安装结果，再按当前服务的托管方式重启。脚本托管执行 `restart.sh`，systemd 和 launchd 由各自的服务管理器继续托管，其他部署由 Node 重启器停止旧实例并启动新实例。更新备份保留到新服务通过启动验证，启用企微时还须完成认证。更新失败时恢复先前的应用和运行时。`minipibot update --no-restart` 可以仅安装，供运营者稍后重启。
 
 ### 卸载私有 Pi
 

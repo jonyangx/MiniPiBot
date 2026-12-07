@@ -4,7 +4,6 @@
  * 业务装配与 serve 形态同源（assembly/session），零双轨逻辑。
  * ask 默认 --no-tools（D3：纯问答安全默认，管道场景零副作用）；--tools = operator 权限。
  */
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EXIT, type CliCommand, type CliContext } from "../framework.ts";
@@ -13,7 +12,6 @@ import { TerminalChat } from "../terminal-chat.ts";
 import type { AppConfig } from "../../config/config.ts";
 // 纯类型导入（strip-types 运行时整句擦除）——不触发模块加载，懒加载不变量不破。
 import type { MemoryAdmin } from "../../chat/memory-admin.ts";
-import type { OpsDeps } from "../../ops/ops.ts";
 
 interface ChatOptions {
 	fresh: boolean;
@@ -37,7 +35,6 @@ function parseChatArgs(args: string[]): ChatOptions {
 export async function runChat(config: AppConfig, argv: string[]): Promise<number> {
 	const opts = parseChatArgs(argv);
 	const { log } = await import("../../infra/logger.ts");
-	const { platformId } = await import("../../infra/platform.ts");
 	const {
 		buildChatToolset, configuredModelList, createChatResource,
 	} = await import("../../chat/assembly.ts");
@@ -45,7 +42,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { MemoryCandidates } = await import("../../chat/memory-candidates.ts");
 	const { createMemoryAdmin } = await import("../../chat/memory-admin.ts");
 	const { createBotRuntime, createOneShotAsk } = await import("../../agent/session.ts");
-	const { readAppVersion, systemCommandReply, sourceUpdateDeps } = await import("../../ops/ops.ts");
+	const { parseSystemCommand, readAppVersion, systemCommandReply } = await import("../../ops/ops.ts");
 	const { ChatRouter } = await import("../../chat/router.ts");
 	const { defaultCommands, skillCommand, correctionCommand, commitmentCommand, evolutionCommand } = await import("../../chat/commands.ts");
 	const { reflectionAsk, SkillReflection } = await import("../../chat/skill-reflection.ts");
@@ -53,7 +50,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { CommitmentTracker } = await import("../../chat/commitments.ts");
 	const { Postmortem, recordFailure } = await import("../../chat/postmortem.ts");
 	const { ensureSoul } = await import("../../chat/soul.ts");
-	const { spawnRestart, restartService, resolveBackend, resolveRestartStrategy, spawnRestartScript } = await import("../../ops/service.ts");
+	const { operatorOpsDeps } = await import("./service.ts");
 	const { platformLine } = await import("../../ops/doctor.ts");
 
 	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
@@ -108,7 +105,6 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		isAllowed: () => true,
 		isTerminalScope: () => true,
 	});
-	const backend = resolveBackend((p) => fs.existsSync(p), platformId());
 	const router = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
@@ -155,49 +151,13 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	if (opts.model) await router.handle(chatKey, `/model ${opts.model}`, meta);
 	if (opts.thinking) await router.handle(chatKey, `/thinking ${opts.thinking}`, meta);
 	log.info("[cli] terminal chat started", { chatKey, model: `${model.provider}/${model.id}` });
-	const opsAdmins = config.adminUserids.length ? config.adminUserids : [username];
-	// 终端 /restart 与 serve 同源：按部署形态分发（脚本托管 → restart.sh；systemd →
-	// systemctl restart；其余 → Node 重启器）。终端是独立进程，三种形态都无需自退出。
-	// 策略触发时懒解析（memoize 一次）——launcher.pid 写入晚于进程装配，装配期解析
-	// 会把脚本托管部署误判成 daemon（2026-12-07 /update 重启全灭根因之一）。
-	let restartStrategyCache: ReturnType<typeof resolveRestartStrategy> | undefined;
-	const restartStrategy = () => {
-		restartStrategyCache ??= resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
-		return restartStrategyCache;
-	};
-	const opsDeps: OpsDeps = {
-		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
-		restartLabel: () => {
-			const strategy = restartStrategy();
-			return strategy.mode === "launcher-script"
-				? "将执行 restart.sh"
-				: strategy.mode === "systemd" ? "将由 systemd 重启" : undefined;
-		},
-		restart: () => setTimeout(() => {
-			const strategy = restartStrategy();
-			if (strategy.mode === "launcher-script" && strategy.script && spawnRestartScript(config, strategy.script)) {
-				log.info("[ops] service restart via restart.sh", { script: strategy.script });
-				return;
-			}
-			if (strategy.mode === "systemd") {
-				log.info("[ops] service restart via systemd");
-				void restartService(config, "systemd").catch((err: unknown) => log.error("[ops] service restart failed:", err));
-				return;
-			}
-			if (spawnRestart(config)) {
-				log.info("[ops] service restart via Node restarter");
-				return;
-			}
-			void restartService(config, backend)
-				.then((code) => log.info("[ops] service restart done", { exit: code }))
-				.catch((err: unknown) => log.error("[ops] service restart failed:", err));
-		}, 2_000),
-	};
 	const chat = new TerminalChat({
 		router,
 		chatKey,
 		meta: { isGroup: false, fromUserid: username },
-		gate: (text) => systemCommandReply(text, { userid: username, isGroup: false }, opsAdmins, opsDeps),
+		gate: async (text) => parseSystemCommand(text)
+			? systemCommandReply(text, { userid: username, isGroup: false }, [username], operatorOpsDeps(config))
+			: null,
 		onProgress: (hint: string) => process.stdout.write(`\n${hint}\n`),
 	});
 	await chat.run(

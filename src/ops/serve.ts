@@ -20,7 +20,7 @@ import { createGlobalMemoryWatch } from "../chat/refresh.ts";
 import { runDueTaskPanelActions } from "../chat/task-panel.ts";
 import { reloadHotConfig } from "../config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
-import { resolveRestartStrategy, spawnRestart, spawnRestartScript } from "./service.ts";
+import { recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript } from "./service.ts";
 import { startControlChannel } from "./control-channel.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
@@ -30,6 +30,7 @@ import { log, type LogLevel } from "../infra/logger.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
 import { parseSystemCommand, readAppVersion, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "./ops.ts";
 import { withRuntimeLock } from "./pi-runtime.ts";
+import { confirmPendingUpdateBoot, rollbackPendingUpdateBoot } from "./update-recovery.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { TaskWorkOrders } from "../chat/task-workorder.ts";
@@ -64,12 +65,14 @@ import { CodingWorkspace } from "../infra/workspaces.ts";
 const execP = promisify(exec);
 
 let activeConfig: AppConfig | undefined;
+let candidateStateDir: string | undefined;
 
 /**
  * 服务主循环（前台运行直到 shutdown 退出）。src/index.ts 是自动运行薄壳，
  * cli 的 `run` 命令与编译二进制的 start 前台回退也走这里。
  */
-export async function serveMain(): Promise<void> {
+export async function serveMain(updateStateDir?: string): Promise<void> {
+	candidateStateDir = updateStateDir;
 	const config = loadConfig();
 	// /status 的 Version 行：repoDir 是 git 检出时读短哈希（非 git 部署回落「未知」）。
 	const appVersion = readAppVersion(config.repoDir);
@@ -79,6 +82,7 @@ export async function serveMain(): Promise<void> {
 	const run = beginRun(config, { refuseLive: () => 3 });
 	if (run.prior?.kind === "live") throw new Error("另一个服务进程仍存活，请先检查 minipibot status");
 	activeConfig = config;
+	recordServiceDeployment(config);
 	// BRD-012 R1：诊断事件流 sink（采集点经模块级 emitDiagnostic 落盘，self-repair 反思消费）。
 	setDiagnosticSink((event) => recordDiagnostic(config, event));
 	if (run.prior?.kind === "stale-unclean" || run.prior?.kind === "unclean") {
@@ -92,7 +96,28 @@ export async function serveMain(): Promise<void> {
 	log.info("[model] selected", `${runtime.model.provider}/${runtime.model.id}`);
 	// 聊天工具集每进程一份（claude_code 的 busy 锁是进程级单并发语义，必须保持单例）。
 	const toolset = buildChatToolset(config);
-	const client = enabled ? new WeComBotClient({ botId, secret }) : null;
+	let authenticated: (() => void) | undefined;
+	let authenticationFailed: ((error: Error) => void) | undefined;
+	const authentication = enabled && candidateStateDir ? new Promise<void>((resolve, reject) => {
+		authenticated = resolve;
+		authenticationFailed = reject;
+	}) : undefined;
+	// Authentication can fail before the rest of startup reaches the readiness check.
+	void authentication?.catch(() => {});
+	let requestShutdown: ((signal: string, code?: number) => void) | undefined;
+	const client = enabled ? new WeComBotClient({
+		botId,
+		secret,
+		onAuthenticated: authenticated,
+		onFatal: () => {
+			const reason = "企业微信连接终止";
+			if (candidateStateDir) {
+				authenticationFailed?.(new Error(reason));
+				void serveFatal(new Error(reason));
+			} else if (requestShutdown) requestShutdown(reason, 1);
+			else void serveFatal(new Error(reason));
+		},
+	}) : null;
 	const scriptGuards = { sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny };
 	// 审批卡直推（R2）通道回调：chatKey → 单聊 userid（群聊无审批）。
 	const pushApprovalCard = client
@@ -283,47 +308,35 @@ export async function serveMain(): Promise<void> {
 		void fireHooks(loadHooks(hookFile), payload).catch((err: unknown) =>
 			log.warn("[hooks] 触发失败:", (err as Error).message));
 	};
-	// 系统 slash 命令（/update、/restart）依赖：restart 延迟 2s 触发——先让回复经
-	// replyStream 送达，再走优雅关停（停通道/调度器、disposeAll、markCleanShutdown）。
-	// 重启按部署形态分发（触发时懒解析，memoize 一次：start.sh 在 ~3s 稳定窗口后才写
-	// launcher.pid，装配期解析会把脚本托管部署误判成 daemon——2026-12-07 /update 重启
-	// 全灭根因之一）：脚本托管（launcher.pid 指向存活且身份匹配的本进程）→ 执行
-	// restart.sh；systemd 托管 → 优雅退出交 Restart=always 拉起（脚本会脱离 systemd
-	// 产生双实例）；其余 → BRD-013 R2 Node 重启器（spawnRestart，零 shell 依赖）。
-	let restartStrategyCache: ReturnType<typeof resolveRestartStrategy> | undefined;
-	const restartStrategy = () => {
-		restartStrategyCache ??= resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE);
-		return restartStrategyCache;
+	const restartStrategy = () => resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE, { currentService: true });
+	let restartQueued = false;
+	const opsInFlight = new Set<Promise<void>>();
+	const restart = async (update: boolean): Promise<boolean> => {
+		if (stopping) return false;
+		const strategy = restartStrategy();
+		if (strategy.mode === "systemd" || strategy.mode === "launchd") {
+			log.info(`[ops] restart via ${strategy.mode}`);
+			shutdown("restart");
+			return true;
+		}
+		const script = strategy.mode === "launcher-script" ? strategy.script : undefined;
+		const child = script && !update
+			? spawnRestartScript(config, script)
+			: spawnRestart(config, { targetPid: process.pid, update, script });
+		if (await child.started && await child.completion === 0) return true;
+		log.error("[ops] restart failed", { mode: strategy.mode, update });
+		if (update && !stopping) await rollbackPendingUpdateBoot(config.stateDir);
+		return false;
 	};
-	const opsDeps: OpsDeps = {
+	const opsDeps: Omit<OpsDeps, "restart"> = {
 		...sourceUpdateDeps(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE),
+		verifyRestart: true,
 		restartLabel: () => {
 			const strategy = restartStrategy();
 			return strategy.mode === "launcher-script"
 				? "将执行 restart.sh"
-				: strategy.mode === "systemd" ? "将由 systemd 拉起新实例" : undefined;
+				: strategy.mode === "systemd" || strategy.mode === "launchd" ? `将由 ${strategy.mode} 拉起新实例` : undefined;
 		},
-		restart: () => setTimeout(() => {
-			const strategy = restartStrategy();
-			if (strategy.mode === "launcher-script" && strategy.script && spawnRestartScript(config, strategy.script)) {
-				log.info("[ops] restart via restart.sh（stop 旧实例 → start 新二进制）", { script: strategy.script });
-				// 兜底：脚本异常未能在 8s 内触发关停时自行退出，避免重启悬挂。
-				setTimeout(() => { if (!stopping) shutdown("restart"); }, 8_000);
-				return;
-			}
-			if (strategy.mode === "systemd") {
-				log.info("[ops] restart via systemd（优雅退出，Restart=always 拉起）");
-				shutdown("restart");
-				return;
-			}
-			if (spawnRestart(config)) {
-				log.info("[ops] restart via Node restarter（restart --detached：stop 旧实例→boot-guard→start）");
-				// 兜底：重启器子进程异常未能在 8s 内触发关停时自行退出，避免重启悬挂。
-				setTimeout(() => { if (!stopping) shutdown("restart"); }, 8_000);
-				return;
-			}
-			shutdown("restart");
-		}, 2_000),
 	};
 	// /models、/model 只看 minipibot 自己配置的模型（<stateDir>/models.json + 默认模型），
 	// 不暴露 pi 内建目录；models.json 启动时加载一次，改配置需重启（列表动态读取文件，重启后生效一致）。
@@ -380,7 +393,7 @@ export async function serveMain(): Promise<void> {
 				approvalGate,
 				getRouter: () => router,
 				push: async (_chatKey, text) => { await adminBroadcast(text); },
-				restart: () => opsDeps.restart(),
+				restart: () => { void restart(false).catch((error) => log.error("[ops] restart failed", error)); },
 				platformHealth: () => (client ? client.statusLabel() : "离线模式（MINIPIBOT_WECOM_ENABLED=0）"),
 				bashGateFor: (chatKey, fromUserid) => createCodingBashGate(config, runtime, approvalGate, { chatKey, fromUserid, isGroup: false }),
 				codingBusy: () => !!workOrders?.hasActiveWork(),
@@ -682,6 +695,7 @@ ${instruction}`),
 	await inbox?.restore();
 	client?.start(async (m) => {
 		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
+		if (candidateStateDir) return `${ICON.info} 更新后正在启动，请稍后重试。`;
 		const started = Date.now();
 		try {
 			const approvalReply = await approvalGate?.handleText(m, m.text);
@@ -733,18 +747,37 @@ ${instruction}`),
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由；
 			// 未命中/群聊返回 null 穿透。审计在 ops 内记录。
 			// 管理员 = env ∪ pairings.json（配对完成后即时生效；仅命中系统命令才读文件，避免每消息一次读盘）。
-			const sysReply = await systemCommandReply(
-				m.text,
-				{ userid: m.fromUserid, isGroup: m.isGroup },
-				parseSystemCommand(m.text)
-					? [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])]
-					: config.adminUserids,
-				opsDeps,
-			);
-			if (sysReply !== null) {
-				emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
-				emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: m.isGroup });
-				return sysReply;
+			const systemCommand = parseSystemCommand(m.text);
+			if (systemCommand && !m.isGroup) {
+				if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
+				const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
+				const allowed = admins.includes(m.fromUserid);
+				if (allowed && restartQueued) return `${ICON.info} 服务已安排重启，请稍后重试。`;
+				let restartRequested = false;
+				if (allowed) {
+					let replySettled!: () => void;
+					const reply = new Promise<void>((resolve) => { replySettled = resolve; });
+					opsInFlight.add(reply);
+					m.afterReply(async () => {
+						opsInFlight.delete(reply);
+						replySettled();
+						if (!restartRequested) return;
+						try {
+							if (!await restart(systemCommand === "update") && !stopping) {
+								await client.pushMarkdown(m.fromUserid, `${ICON.error} 重启未完成，请查看 logs/restart.log。`);
+							}
+						} finally { restartQueued = false; }
+					});
+				}
+				const sysReply = await systemCommandReply(m.text, { userid: m.fromUserid, isGroup: false }, admins, {
+					...opsDeps,
+					restart: () => { restartQueued = true; restartRequested = true; },
+				});
+				if (sysReply !== null) {
+					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: false });
+					emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: false });
+					return sysReply;
+				}
 			}
 			// 信任升级：配对完成后的旧会话（以更低档位创建）在下一条消息时自动回收重建，
 			// 管理员工具随即生效（在途/排队会话不动，等本轮结束后下一条消息再试）。
@@ -812,7 +845,7 @@ ${instruction}`),
 	} catch (err) {
 		log.warn("[minipibot] 控制通道启动失败（stop 将走 SIGTERM 路径）:", (err as Error).message);
 	}
-	const shutdown = (signal: string): void => {
+	const shutdown = (signal: string, code = 0): void => {
 		if (stopping) return;
 		stopping = true;
 		log.info(`[minipibot] ${signal}, shutting down`);
@@ -823,9 +856,12 @@ ${instruction}`),
 		.then(() => memoryCandidates.idle())
 		.finally(async () => {
 			try { await skillReflection.waitForBuilds(); }
-			finally { client?.stop(); }
+			finally {
+				await Promise.all(opsInFlight);
+				client?.stop();
+			}
 		});
-	void Promise.all([
+		void Promise.allSettled([
 			chatShutdown,
 			inbox?.close(),
 			gatewayClose?.(),
@@ -837,22 +873,33 @@ ${instruction}`),
 			workflowManager.close(),
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
-		]).then(() => {
+		]).then((settled) => {
+			const failure = settled.find((result) => result.status === "rejected");
+			if (failure) log.error("[minipibot] shutdown failed:", failure.reason);
+			if (failure || code) markUncleanShutdown(config, failure ? "shutdown failed" : signal);
+			else markCleanShutdown(config, signal);
 			log.info("[minipibot] stopped");
-			markCleanShutdown(config, signal);
 			log.close();
-			process.exit(0);
-		}, (err: unknown) => {
-			log.error("[minipibot] shutdown failed:", err);
-			markUncleanShutdown(config, "shutdown failed");
-			log.close();
-			process.exit(1);
+			process.exit(failure ? 1 : code);
 		});
 	};
+	requestShutdown = shutdown;
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
 	// BRD-013 R2：Windows Ctrl+Break——与 SIGTERM/SIGINT 同路优雅关停（外部强杀仍不进 handler，见控制通道）。
 	process.on("SIGBREAK", () => shutdown("SIGBREAK"));
+
+	if (candidateStateDir) {
+		if (authentication) {
+			const timer = setTimeout(() => authenticationFailed?.(new Error("更新后企业微信认证超时")), 25_000);
+			try { await authentication; }
+			finally { clearTimeout(timer); }
+		}
+		if (stopping) throw new Error("更新后的服务在就绪前关闭");
+		if (!await confirmPendingUpdateBoot(candidateStateDir)) throw new Error("无法确认更新后启动");
+		candidateStateDir = undefined;
+		log.info("[ops] 更新后服务就绪");
+	}
 
 	const removed = await withRuntimeLock(config.stateDir, async () => pruneOldRuntimes(config.stateDir))
 		.catch((error) => { log.warn("[sdk] 本次启动未清理旧 Pi 运行时:", error); return 0; });
@@ -860,9 +907,16 @@ ${instruction}`),
 }
 
 /** 统一的致命错误收尾：serveMain 直接调用方（index 薄壳 / cli）共用。 */
-export function serveFatal(err: unknown): void {
-	if (activeConfig) markUncleanShutdown(activeConfig, "fatal startup/runtime error");
+let fatalExit = false;
+export async function serveFatal(err: unknown): Promise<void> {
+	if (fatalExit) return;
+	fatalExit = true;
 	log.error("[minipibot] fatal:", err);
+	if (candidateStateDir) {
+		try { await rollbackPendingUpdateBoot(candidateStateDir, { onlyCurrentCandidate: true }); }
+		catch (error) { log.error("[ops] 更新后启动失败，回滚失败", error); }
+	}
+	if (activeConfig) markUncleanShutdown(activeConfig, "fatal startup/runtime error");
 	log.close();
 	process.exit(1);
 }

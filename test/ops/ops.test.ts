@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, statSync, existsSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { copyOpsScripts, parseSystemCommand, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
+import {
+	beginPendingUpdateBoot, confirmPendingUpdateBoot, fileStamp, newUpdateTransaction, readPendingUpdateBoot,
+	recoverInterruptedUpdate, updateBinStage, updateRepoStage, writeUpdateTransaction,
+} from "../../src/ops/update-recovery.ts";
+import { currentRuntime } from "../../src/infra/sdk.ts";
+import { activateRuntimePointer, stageRuntimePointer } from "../../src/ops/pi-runtime.ts";
+import { runUpdateWorker } from "../../src/ops/update-worker.ts";
 
 /** 计数型依赖构造：restart 调用计数 + 临时目录清理。 */
 function makeDeps(overrides: Partial<OpsDeps> = {}): { deps: OpsDeps; state: { restarts: number }; cleanup: () => void } {
@@ -219,9 +229,9 @@ test("runUpdate: 完整流程 fetch → reset → npm ci → 重启", async () =
 		assert.match(reply, /bbb5678|bbb/);
 		assert.match(reply, /重启/);
 		assert.equal(state.restarts, 1);
-		// 固定 argv：fetch、reset --hard origin/main、npm ci --omit=dev --prefix
-		assert.ok(calls.some((c) => c.cmd === "git" && c.args.includes("fetch") && c.args.includes("origin")));
-		assert.ok(calls.some((c) => c.cmd === "git" && c.args.includes("reset") && c.args.includes("origin/main")));
+		// 固定 argv：fetch、reset --keep <已解析提交>、npm ci --omit=dev
+		assert.ok(calls.some((c) => c.cmd === "git" && c.args.includes("fetch") && c.args.includes("+refs/heads/main:refs/remotes/origin/main")));
+		assert.ok(calls.some((c) => c.cmd === "git" && c.args.slice(-3).join(" ") === "reset --keep bbb5678"));
 		const npm = calls.find((c) => c.cmd === "npm");
 		assert.ok(npm, "应有 npm ci 步骤");
 		assert.ok(npm.args.includes("ci") && npm.args.includes("--omit=dev"));
@@ -270,6 +280,7 @@ test("runUpdate 互斥：进行中再次 /update 直接拒绝（评审 #4）", a
 		await new Promise((r) => setTimeout(r, 10));
 		const second = await runUpdate({ ...deps, run });
 		assert.match(second, /已在进行中/);
+		assert.match(await systemCommandReply("/restart", { userid: "admin", isGroup: false }, ["admin"], deps) ?? "", /暂不能重启/);
 		assert.equal(state.restarts, 0);
 		release();
 		const firstReply = await first;
@@ -312,4 +323,233 @@ test("runUpdate: BRD-012 D2——检测到未推送本地提交（含自修分�
 	} finally {
 		cleanup();
 	}
+});
+
+test("runUpdate refuses edits that arrived during fetch", async (t) => {
+	const { deps, cleanup } = makeDeps();
+	t.after(cleanup);
+	mkdirSync(path.join(deps.repoDir, ".git"));
+	let fetched = false;
+	const run = fakeRun({ head: "aaa", remote: "bbb" });
+	const reply = await runUpdate({
+		...deps,
+		run: async (cmd, args, timeout) => {
+			if (args.includes("fetch")) fetched = true;
+			if (fetched && args.includes("status")) return { stdout: " M tracked.txt", stderr: "" };
+			assert.ok(!args.includes("reset") && cmd !== "npm");
+			return run(cmd, args, timeout);
+		},
+	});
+	assert.match(reply, /未提交改动[\s\S]*tracked.txt/);
+});
+
+function updateFixture(root: string) {
+	const stateDir = path.join(root, "state");
+	const repoDir = path.join(root, "repo");
+	const installDir = path.join(root, "bin");
+	const executable = path.join(installDir, "minipibot");
+	const modules = path.join(repoDir, "node_modules");
+	mkdirSync(stateDir);
+	mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+	mkdirSync(path.join(repoDir, "scripts"));
+	mkdirSync(installDir);
+	writeFileSync(executable, "previous");
+	mkdirSync(modules);
+	writeFileSync(path.join(modules, "previous"), "previous");
+	let installs = 0;
+	let builds = 0;
+	const git = fakeRun({});
+	const run: NonNullable<OpsDeps["run"]> = async (cmd, args, timeout) => {
+		if (cmd === "git") return git(cmd, args, timeout);
+		if (cmd === "npm") {
+			assert.ok(args.includes("--include=dev"));
+			assert.ok(!args.includes("--omit=dev"));
+			mkdirSync(modules);
+			writeFileSync(path.join(modules, ".package-lock.json"), "{}");
+			installs++;
+		} else if (cmd === process.execPath) {
+			assert.match(args[0]!, /scripts[\\/]build-bin\.mjs$/);
+			const output = args[1]!.slice("--outfile=".length);
+			writeFileSync(output, "candidate");
+			builds++;
+		} else assert.deepEqual(args, ["help"]);
+		return { stdout: "", stderr: "" };
+	};
+	const deps: OpsDeps = {
+		stateDir, repoDir, compiledExecutable: executable, updateRef: "main", preserveDevDependencies: true,
+		run,
+		installRuntime: async (_dir, options) => {
+			await options?.beforeActivate?.();
+			return "runtime ok";
+		},
+	};
+	return { deps, stateDir, repoDir, installDir, executable, modules, counters: () => ({ installs, builds }) };
+}
+
+test("runUpdate repairs an unverified same-HEAD install and releases its lock before boot", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const { deps, stateDir, executable, counters } = updateFixture(root);
+	deps.verifyRestart = true;
+	deps.restart = async (reason) => {
+		assert.equal(reason, "update");
+		assert.equal(readPendingUpdateBoot(stateDir)?.status, "awaiting_boot");
+		assert.equal(await beginPendingUpdateBoot(stateDir), "candidate");
+		assert.equal(await confirmPendingUpdateBoot(stateDir), true);
+	};
+	assert.match(await runUpdate(deps), /服务已通过启动验证/);
+	assert.equal(readFileSync(executable, "utf8"), "candidate");
+	assert.deepEqual(counters(), { installs: 1, builds: 1 });
+	assert.match(await runUpdate(deps), /服务已通过启动验证/);
+	assert.deepEqual(counters(), { installs: 1, builds: 1 });
+});
+
+test("runUpdate rolls back binaries, scripts, modules and runtime if restart dispatch fails", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const { deps, stateDir, repoDir, installDir, executable, modules } = updateFixture(root);
+	const runtime = path.join(stateDir, "runtime");
+	const releaseOne = path.join(runtime, "releases", "old");
+	const releaseTwo = path.join(runtime, "releases", "new");
+	mkdirSync(releaseOne, { recursive: true });
+	mkdirSync(releaseTwo);
+	const switchRuntime = (release: string) => {
+		const next = path.join(runtime, ".test-current");
+		stageRuntimePointer(runtime, release, next);
+		activateRuntimePointer(runtime, next);
+	};
+	switchRuntime(releaseOne);
+	writeFileSync(path.join(installDir, "start.sh"), "old start");
+	writeFileSync(path.join(repoDir, "scripts", "start.sh"), "new start");
+	writeFileSync(path.join(repoDir, "scripts", "restart.sh"), "new restart");
+	deps.installRuntime = async (_dir, opts) => {
+		await opts?.beforeActivate?.();
+		switchRuntime(releaseTwo);
+		return "runtime ok";
+	};
+	deps.verifyRestart = true;
+	deps.restart = async () => { throw new Error("failed dispatch"); };
+	assert.match(await runUpdate(deps), /^❌.*failed dispatch/);
+	assert.equal(readPendingUpdateBoot(stateDir)?.status, "rolled_back");
+	assert.equal(currentRuntime(stateDir), realpathSync(releaseOne));
+	assert.equal(readFileSync(executable, "utf8"), "previous");
+	assert.equal(readFileSync(path.join(installDir, "start.sh"), "utf8"), "old start");
+	assert.equal(existsSync(path.join(installDir, "restart.sh")), false);
+	assert.equal(readFileSync(path.join(modules, "previous"), "utf8"), "previous");
+});
+
+test("recoverInterruptedUpdate restores a dead writer's checkout and dependency backup", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const { stateDir, repoDir, modules } = updateFixture(root);
+	const git = (args: string[]) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	git(["init", "-b", "main"]);
+	writeFileSync(path.join(repoDir, ".gitignore"), "node_modules/\n");
+	const tracked = path.join(repoDir, "tracked.txt");
+	const commit = (version: string) => {
+		writeFileSync(tracked, version);
+		git(["add", ".gitignore", "tracked.txt"]);
+		git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", version]);
+		return git(["rev-parse", "HEAD"]);
+	};
+	const base = commit("previous");
+	const revision = commit("candidate");
+	const tx = newUpdateTransaction(stateDir, repoDir, base, revision);
+	tx.owner = { pid: 2_147_483_647, identity: null };
+	tx.resetStarted = true;
+	tx.modulesExisted = true;
+	writeUpdateTransaction(stateDir, tx);
+	const stage = updateRepoStage(tx);
+	mkdirSync(stage);
+	renameSync(modules, path.join(stage, "node_modules"));
+	assert.equal(await beginPendingUpdateBoot(stateDir), "busy");
+	assert.equal(await recoverInterruptedUpdate(stateDir), true);
+	assert.equal(git(["rev-parse", "HEAD"]), base);
+	assert.equal(readFileSync(tracked, "utf8"), "previous");
+	assert.equal(readFileSync(path.join(modules, "previous"), "utf8"), "previous");
+	assert.equal(existsSync(stage), false);
+	assert.equal(await recoverInterruptedUpdate(stateDir), false);
+});
+
+test("recoverInterruptedUpdate rolls back a dead boot candidate so updates are not blocked", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const { stateDir, repoDir, executable, installDir } = updateFixture(root);
+	// 真实安装完成形态：旧二进制先取戳（executableBefore），新二进制已落位、bin 暂存保留
+	// previous 备份与旧脚本，事务停在 awaiting_boot 等待启动验证。
+	const executableBefore = (() => {
+		writeFileSync(executable, "previous");
+		return fileStamp(executable);
+	})();
+	writeFileSync(executable, "candidate");
+	const tx = newUpdateTransaction(stateDir, repoDir, "base", "rev", executable);
+	tx.phase = "awaiting_boot";
+	tx.executableBefore = executableBefore;
+	tx.executableBackedUp = true;
+	tx.scripts = { "start.sh": true };
+	const stage = updateBinStage(tx);
+	mkdirSync(path.join(stage, "scripts"), { recursive: true });
+	writeFileSync(path.join(stage, "previous"), "previous");
+	writeFileSync(path.join(stage, "scripts", "start.sh"), "old start");
+	writeFileSync(path.join(installDir, "start.sh"), "new start");
+	// candidate 已死亡（监督重启器随之消亡）→ 恢复旧二进制与旧脚本，事务落 rolled_back。
+	tx.candidate = { pid: 2_147_483_647, identity: null };
+	writeUpdateTransaction(stateDir, tx);
+	assert.equal(await recoverInterruptedUpdate(stateDir), true);
+	assert.equal(readPendingUpdateBoot(stateDir)?.status, "rolled_back");
+	assert.equal(readFileSync(executable, "utf8"), "previous");
+	assert.equal(readFileSync(path.join(installDir, "start.sh"), "utf8"), "old start");
+	assert.equal(existsSync(stage), false);
+	// candidate 存活（正在启动验证）与尚未登记（重启器可能正要拉起）一律让位，不回滚。
+	for (const candidate of [{ pid: process.pid, identity: null }, undefined]) {
+		const pending = newUpdateTransaction(stateDir, repoDir, "base", "rev", executable);
+		pending.phase = "awaiting_boot";
+		if (candidate) pending.candidate = candidate;
+		writeUpdateTransaction(stateDir, pending);
+		assert.equal(await recoverInterruptedUpdate(stateDir), false);
+		assert.equal(readPendingUpdateBoot(stateDir)?.status, "awaiting_boot");
+	}
+});
+
+test("update worker requires a journal record before starting a command", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-worker-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const file = path.join(root, "marker");
+	const args = ["--eval", "require('node:fs').writeFileSync(process.argv[1], 'ran')", file];
+	await assert.rejects(runUpdateWorker(process.execPath, args, 5_000, root, () => {
+		throw new Error("record failed");
+	}), /record failed/);
+	assert.equal(existsSync(file), false);
+	assert.equal((await runUpdateWorker(process.execPath, args, 5_000, root, () => {})).stderr, "");
+	assert.equal(readFileSync(file, "utf8"), "ran");
+});
+
+test("update worker stops jobs when the owner exits abruptly", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-worker-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const file = path.join(root, "marker");
+	const command = `
+		const fs = require('node:fs');
+		const beat = setInterval(() => fs.appendFileSync(process.argv[1], 'x'), 25);
+		setTimeout(() => clearInterval(beat), 8000);
+	`;
+	const worker = new URL("../../src/ops/update-worker.ts", import.meta.url).href;
+	const owner = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+		import { runUpdateWorker } from ${JSON.stringify(worker)};
+		await runUpdateWorker(process.execPath, ["--eval", ${JSON.stringify(command)}, process.argv[1]], 10_000, undefined, () => {});
+	`, file], { stdio: "ignore" });
+	const ended = once(owner, "exit");
+	t.after(() => { if (owner.exitCode === null && owner.signalCode === null) owner.kill(); });
+	for (let attempt = 0; !existsSync(file) && attempt < 100; attempt++) await wait(50);
+	assert.ok(existsSync(file), "command did not start");
+	owner.kill("SIGKILL");
+	await ended;
+	let last = statSync(file).size;
+	for (let attempt = 0; attempt < 12; attempt++) {
+		await wait(250);
+		const next = statSync(file).size;
+		if (next === last) return;
+		last = next;
+	}
+	assert.fail("the update command kept writing after its owner died");
 });
