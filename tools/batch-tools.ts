@@ -149,7 +149,7 @@ export function createDesktopTool(deps: BatchToolDeps): ToolDefinition {
 
 /** media 工具（op 联合：analyze_image|analyze_video|transcribe|speak|generate_image|generate_video|deliver）。 */
 export function createMediaTool(deps: BatchToolDeps): ToolDefinition {
-	const providers = deps.mediaProviders ?? defaultMediaProviders();
+	const providers = deps.mediaProviders ?? defaultMediaProviders(deps.stateDir);
 	const settings = () => readMediaConfig(deps.stateDir);
 	return {
 		name: "media",

@@ -107,7 +107,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
 			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（视觉/语音/生成——计费缺省 disabled 三 0）",
 				check: () => {
-					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders() };
+					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
 					const images = resolveImagesMediaProvider(config);
 					if (images) providers[images.id] = images;
 					const cfg = effectiveMediaConfig(config);
@@ -553,7 +553,9 @@ export async function createChatResource(
 			}
 			// media（readiness 门：enabled + provider）。openai-images provider 按 models.imageGen
 			// 角色键解析注册（多模型自适应切换）；provider 缺省经 effectiveMediaConfig 指向它。
-			const mediaProviders: Record<string, MediaProvider> = { ...defaultMediaProviders() };
+			// minimax provider（MiniMax-H3-Image）由 defaultMediaProviders(stateDir) 注册——
+			// artifactDir 落 <stateDir>/tmp/media（运营者显式 provider=minimax 时 effectiveMediaConfig 尊重之）。
+			const mediaProviders: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
 			const imagesProvider = resolveImagesMediaProvider(config);
 			if (imagesProvider) mediaProviders[imagesProvider.id] = imagesProvider;
 			const mediaConfig = effectiveMediaConfig(config);

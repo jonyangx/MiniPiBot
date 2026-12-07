@@ -5,6 +5,7 @@ import { readRuntimeSection } from "../src/config/runtime-config.ts";
 import { readModelsJson } from "../src/config/setup.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { guardDelivery, settleDelivery } from "../src/ops/delivery-receipt.ts";
+import { createMinimaxImageProvider } from "./media-minimax.ts";
 
 /**
  * BRD-008 C（FR-5/C7）：媒体 provider 抽象 + 额度 + 企微投递（02 §4.5）。
@@ -124,8 +125,14 @@ export function createFakeMediaProvider(): MediaProvider {
 	};
 }
 
-export function defaultMediaProviders(): Record<string, MediaProvider> {
-	return { fake: createFakeMediaProvider() };
+/** provider 注册表：fake（测试装配面）+ minimax（首个真实云 provider——MiniMax-H3-Image 图片生成，BRD-008 FR-5）。
+ * 新增 provider 在此追加，不替换既有项（测试钉死 fake 与 minimax 并存）。 */
+export function defaultMediaProviders(stateDir?: string): Record<string, MediaProvider> {
+	const providers: Record<string, MediaProvider> = { fake: createFakeMediaProvider() };
+	providers.minimax = createMinimaxImageProvider({
+		artifactDir: stateDir ? path.join(stateDir, "tmp", "media") : undefined,
+	});
+	return providers;
 }
 
 /** 峰值内存护栏：stat 先行超限拒绝不整读。 */

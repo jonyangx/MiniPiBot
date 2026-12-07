@@ -1,0 +1,102 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import type { MediaAction, MediaOutcome, MediaProvider } from "./media.ts";
+
+/**
+ * MiniMax 图片生成 provider（BRD-008 FR-5 首个真实云 provider——MiniMax-H3-Image）。
+ * OpenAI 兼容 images 接口：POST {baseUrl}/v1/images/generations，Bearer 鉴权。
+ * 端点实测（2026-12-07，密钥复用聊天 provider 的 MINIMAX_CN_API_KEY）：
+ * api.minimax.cn 与 api.minimaxi.com 同后端均可；模型另有 Highspeed 变体（参数相同）。
+ * 产物落 <stateDir>/tmp/media/（tmp-cleanup 3 天过期即产物 TTL），供 media deliver 投递企微。
+ */
+
+export const MINIMAX_IMAGE_BASE_URL = "https://api.minimax.cn/v1";
+export const MINIMAX_IMAGE_MODEL = "MiniMax-H3-Image";
+export const MINIMAX_IMAGE_API_KEY_ENV = "MINIMAX_CN_API_KEY";
+/** 默认 2K 面积档（API 默认 4K——聊天/企微投递场景 2K 更快且远低于 10MiB 上传护栏）。 */
+const MINIMAX_IMAGE_AREA = "2K";
+/** 官方价目估算（约 $0.015–0.03/张，取上限计费预估——readiness 费用闸用）。 */
+const MINIMAX_IMAGE_COST_USD = 0.03;
+
+export interface MinimaxImageProviderOptions {
+	/** 凭据环境变量名（默认 MINIMAX_CN_API_KEY，与聊天 provider 同一把 key）。 */
+	apiKeyEnv?: string;
+	/** API 根（默认 https://api.minimax.cn/v1）。 */
+	baseUrl?: string;
+	/** 模型 id（默认 MiniMax-H3-Image）。 */
+	model?: string;
+	/** 产物落盘目录（缺省 os.tmpdir() 一次性目录——生产装配传 <stateDir>/tmp/media）。 */
+	artifactDir?: string;
+	/** fetch 注入缝（测试 fake transport；生产缺省 globalThis.fetch）。 */
+	fetchFn?: typeof fetch;
+}
+
+export function createMinimaxImageProvider(opts?: MinimaxImageProviderOptions): MediaProvider {
+	const apiKeyEnv = opts?.apiKeyEnv ?? MINIMAX_IMAGE_API_KEY_ENV;
+	const baseUrl = (opts?.baseUrl ?? MINIMAX_IMAGE_BASE_URL).replace(/\/+$/, "");
+	const model = opts?.model ?? MINIMAX_IMAGE_MODEL;
+	const fetchFn = opts?.fetchFn ?? globalThis.fetch;
+	return {
+		id: "minimax",
+		capabilities: ["generate_image"],
+		estimatedCostUsd: (action) => (action.kind === "generate_image" ? MINIMAX_IMAGE_COST_USD : 0),
+		async run(action, runOpts) {
+			runOpts.signal.throwIfAborted();
+			const key = process.env[apiKeyEnv];
+			if (!key) return { ok: false, text: `凭据缺失（${apiKeyEnv} 未设置）。`, costUsd: 0 };
+			if (action.kind !== "generate_image") {
+				return { ok: false, text: `minimax provider 仅支持 generate_image（收到 ${action.kind}）。`, costUsd: 0 };
+			}
+			const prompt = (action.prompt ?? "").trim();
+			if (!prompt) return { ok: false, text: "缺少 prompt——请描述要生成的图片内容。", costUsd: 0 };
+			let payload: { data?: Array<{ b64_json?: string; url?: string; size?: string; error?: { message?: string } }>; output_format?: string };
+			try {
+				const res = await fetchFn(`${baseUrl}/images/generations`, {
+					method: "POST",
+					headers: { "Authorization": `Bearer ${key}`, "Content-Type": "application/json" },
+					body: JSON.stringify({ model, prompt, n: 1, area: MINIMAX_IMAGE_AREA, response_format: "b64_json" }),
+					signal: runOpts.signal,
+				});
+				const bodyText = await res.text();
+				if (!res.ok) {
+					return { ok: false, text: `MiniMax 图片生成失败（HTTP ${res.status}）：${bodyText.slice(0, 200)}`, costUsd: 0 };
+				}
+				payload = JSON.parse(bodyText) as typeof payload;
+			} catch (err) {
+				if (runOpts.signal.aborted) throw err;
+				return { ok: false, text: `MiniMax 图片生成请求异常：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+			}
+			const item = payload.data?.[0];
+			if (!item || item.error) {
+				return { ok: false, text: `MiniMax 图片生成失败：${item?.error?.message?.slice(0, 200) ?? "响应缺少 data[0]"}`, costUsd: 0 };
+			}
+			const ext = payload.output_format === "png" ? "png" : payload.output_format === "webp" ? "webp" : "jpg";
+			const bytes = await imageBytes(item, fetchFn, runOpts.signal);
+			if (!bytes) return { ok: false, text: "MiniMax 响应缺少 b64_json/url 图片数据。", costUsd: 0 };
+			const dir = opts?.artifactDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-media-"));
+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			const file = path.join(dir, `h3img-${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}.${ext}`);
+			fs.writeFileSync(file, bytes, { mode: 0o600 });
+			const sizeNote = item.size ? `尺寸 ${item.size}` : `面积档 ${MINIMAX_IMAGE_AREA}`;
+			return {
+				ok: true,
+				text: `🖼 MiniMax ${model} 已生成（${sizeNote}，${(bytes.length / 1024).toFixed(0)}KB）：${file}`,
+				artifactPath: file,
+				costUsd: MINIMAX_IMAGE_COST_USD,
+			};
+		},
+	};
+}
+
+/** 图片字节：优先 b64_json（单请求原子），缺失时回退下载 url（链接 24h 有效）。 */
+async function imageBytes(item: { b64_json?: string; url?: string }, fetchFn: typeof fetch, signal: AbortSignal): Promise<Buffer | undefined> {
+	if (item.b64_json) return Buffer.from(item.b64_json, "base64");
+	if (item.url) {
+		const res = await fetchFn(item.url, { signal });
+		if (!res.ok) return undefined;
+		return Buffer.from(await res.arrayBuffer());
+	}
+	return undefined;
+}
