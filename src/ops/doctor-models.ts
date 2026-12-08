@@ -173,6 +173,18 @@ export function configAndAccessDoctorChecks(config: AppConfig): DoctorCheck[] {
 	} else {
 		checks.push({ id: "wecom", label: "企业微信通道", status: "ok", detail: `已启用（botId=${botId}）` });
 	}
+	// skill 反思双车道体检：关闭提示；轨迹阈值过低（<3）≈ 每轮都算复杂轮，LLM 调用成本高。
+	if (!config.skillReflection) {
+		checks.push({ id: "skill-reflection", label: "skill 反思", status: "info", detail: "已关闭（MINIPIBOT_SKILL_REFLECTION / reflection.enabled）" });
+	} else if (config.skillReflectionToolCalls < 3) {
+		checks.push({
+			id: "skill-reflection", label: "skill 反思", status: "warn",
+			detail: `轨迹反思阈值过低（reflection.toolCalls=${config.skillReflectionToolCalls}）：近半数轮次会触发一次 LLM 复盘`,
+			suggestion: "调高 reflection.toolCalls（默认 10，Hermes 式事后审查的经验值）或保持轮数节奏即可",
+		});
+	} else {
+		checks.push({ id: "skill-reflection", label: "skill 反思", status: "ok", detail: `轮数节奏 ${config.skillReflectionTurns} 轮；轨迹阈值 ${config.skillReflectionToolCalls} 次工具调用` });
+	}
 	return checks;
 }
 

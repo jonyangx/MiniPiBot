@@ -561,6 +561,78 @@ test("e2e: skill 反思闭环——提案推送 → /skill adopt → 后台构�
 	} finally { await router.disposeAll(); }
 });
 
+test("e2e: 复杂轮轨迹反思——真实 agent 循环工具调用 ≥ 阈值 → settle 触发复盘 → 轨迹摘要进提案 prompt", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-trace-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.skillReflectionToolCalls = 1; // 单次未知工具调用即过阈值（e2e 可驱动）
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:u1-trace";
+	const prompts: string[] = [];
+	const notified: Array<{ chatKey: string; text: string }> = [];
+	const reflection = new SkillReflection({
+		config,
+		ask: async (prompt) => {
+			prompts.push(prompt);
+			return JSON.stringify({ proposals: [{
+				skillName: "trace-review-skill",
+				title: "复杂任务复盘",
+				evidence: "单轮工具调用触发轨迹反思",
+				summary: "从执行轨迹提炼的固定流程",
+				draft: "## 何时使用\n同类复杂任务。\n## 注意事项\nghost_tool 不存在，先确认工具名。",
+			}] });
+		},
+		notify: async (chatKey, text) => { notified.push({ chatKey, text }); },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, skillReflection: reflection });
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		commands: [...defaultCommands()],
+		create: async () => resource,
+	});
+	// 真实 agent 循环：第一次模型请求返回 toolCall（未知工具）→ SDK 执行失败（isError toolResult）
+	// → 循环二次请求 → 返回最终文本。settle 时 transcript 含完整工具轨迹。
+	let modelRequests = 0;
+	(resource.session as AgentSession).agent.streamFunction = (model) => {
+		modelRequests++;
+		const output = createAssistantMessageEventStream();
+		if (modelRequests === 1) {
+			output.end({
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_1", name: "ghost_tool", arguments: {} }],
+				api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse", timestamp: Date.now(),
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			});
+		} else {
+			output.end({
+				role: "assistant", content: [{ type: "text", text: "工具不可用，我直接回答" }],
+				api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			});
+		}
+		return output;
+	};
+	try {
+		const answer = await router.handle(key, "帮我整理这份复杂资料", meta);
+		assert.match(answer, /工具不可用/);
+		assert.equal(modelRequests, 2, "agent 循环两跳：toolCall → 工具失败 → 最终回答");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(prompts.length, 1, "复杂轮 settle 即触发轨迹反思（不等轮数节奏）");
+		assert.match(prompts[0]!, /执行轨迹摘要/);
+		assert.match(prompts[0]!, /"ghost_tool":1/, "transcript 提取的工具计数进 prompt");
+		assert.match(prompts[0]!, /帮我整理这份复杂资料/, "本轮请求作为证据进 prompt");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(notified.length, 1, "提案经同一管线推送");
+		assert.match(notified[0]!.text, /trace-review-skill/);
+		assert.match(notified[0]!.text, /\/skill adopt/);
+	} finally { await router.disposeAll(); }
+});
+
 test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→ 哈希绑定 → 管理员会话直接执行", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-adopt-e2e-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

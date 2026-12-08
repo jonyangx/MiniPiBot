@@ -106,6 +106,8 @@ export interface AppConfig {
 	skillReflection: boolean;
 	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆） */
 	skillReflectionTurns: number;
+	/** 复杂轮次轨迹反思（Hermes 式事后审查）：单轮工具调用 ≥ N 次即触发一次轨迹复盘（reflection.enabled 总开关下）；默认 10 */
+	skillReflectionToolCalls: number;
 	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
 	execReviewer: boolean;
 	/** BRD-006 R2：副作用后置校验追加清单（union 只增不减；空值回落默认）。 */
@@ -490,6 +492,7 @@ export function loadConfig(): AppConfig {
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
 		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
 		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 10),
+		skillReflectionToolCalls: layeredInt("MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "reflection", "toolCalls", 10),
 		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
 		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
 		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),

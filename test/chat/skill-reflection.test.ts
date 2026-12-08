@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { fakeConfig } from "../helpers.ts";
-import { extractSkillScript, readAdoptedScript, SkillReflection, type SkillProposal } from "../../src/chat/skill-reflection.ts";
+import { extractSkillScript, lastTurnTrace, readAdoptedScript, SkillReflection, type SkillProposal, type TurnTrace } from "../../src/chat/skill-reflection.ts";
 import { updateRuntimeSection } from "../../src/config/runtime-config.ts";
 import { skillCommand } from "../../src/chat/commands.ts";
 
@@ -23,11 +23,13 @@ function setup(over: {
 	ask?: (p: string) => Promise<string>;
 	now?: () => number;
 	turns?: number;
+	toolCalls?: number;
 } = {}) {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-skill-"));
 	const config = fakeConfig(dir);
 	config.skillReflection = true;
 	config.skillReflectionTurns = over.turns ?? 10;
+	config.skillReflectionToolCalls = over.toolCalls ?? 10;
 	const notified: Array<{ chatKey: string; text: string }> = [];
 	const reflection = new SkillReflection({
 		config,
@@ -290,3 +292,163 @@ test("readAdoptedScript 哈希双算：raw 旧 pin 兼容、归一 pin 命中 LF
 	writeFileSync(scriptPath, "echo tampered");
 	assert.equal(readAdoptedScript(config, "weather-report"), null, "内容漂移被拒");
 });
+
+/* ---------------- 复杂轮次轨迹反思（Hermes 式事后审查） ---------------- */
+
+const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+/** 构造带工具结果的最后一轮 transcript。 */
+function toolTurnMessages(calls: Array<{ name: string; error?: string }>): AgentSession["messages"] {
+	const messages: AgentSession["messages"] = [
+		{ role: "user", content: "整理这个复杂任务", timestamp: 1 },
+	];
+	calls.forEach((call, i) => {
+		messages.push({
+			role: "toolResult", toolCallId: `t${i}`, toolName: call.name,
+			content: [{ type: "text", text: call.error ?? `${call.name} 结果正常` }],
+			isError: Boolean(call.error), timestamp: 2 + i,
+		} as AgentSession["messages"][number]);
+	});
+	messages.push({ role: "assistant", content: [{ type: "text", text: "完成" }], timestamp: 99 } as AgentSession["messages"][number]);
+	return messages;
+}
+
+test("lastTurnTrace：只统计最后一轮；计数/失败采样有界；无工具轮返回 null", () => {
+	// 无 user 消息 / 无工具轮
+	assert.equal(lastTurnTrace([]), null);
+	assert.equal(lastTurnTrace([{ role: "user", content: "hi", timestamp: 1 }]), null);
+	assert.equal(lastTurnTrace([{ role: "assistant", content: [{ type: "text", text: "hi" }], timestamp: 1 } as AgentSession["messages"][number]]), null);
+	const trace = lastTurnTrace(toolTurnMessages([
+		{ name: "bash", error: "command failed with exit code 1 and a very long diagnostic output that should be truncated at some reasonable boundary" },
+		{ name: "bash", error: "again failed" },
+		{ name: "fetch_url", error: "e3" },
+		{ name: "fetch_url", error: "e4" },
+		{ name: "bash" },
+	]))!;
+	assert.equal(trace.calls, 5);
+	assert.equal(trace.errors, 4);
+	assert.deepEqual(trace.tools, { bash: 3, fetch_url: 2 });
+	assert.equal(trace.errorSamples.length, 3, "失败采样封顶 3 条");
+	assert.match(trace.errorSamples[0]!, /^bash: command failed/);
+	// 采样截断到 300 字符
+	const long = "x".repeat(500);
+	const truncated = lastTurnTrace(toolTurnMessages([{ name: "bash", error: long }]))!;
+	assert.equal(truncated.errorSamples[0]!.length, "bash: ".length + 300);
+	// 只看最后一条 user 之后：前一轮的工具不计
+	const twoTurns: AgentSession["messages"] = [
+		{ role: "user", content: "第一轮", timestamp: 1 },
+		{ role: "toolResult", toolCallId: "old", toolName: "bash", content: [{ type: "text", text: "old" }], isError: false, timestamp: 2 },
+		{ role: "user", content: "第二轮", timestamp: 3 },
+	];
+	assert.equal(lastTurnTrace(twoTurns), null, "上一轮工具不并入本轮");
+});
+
+test("attach 复杂轮触发轨迹反思：prompt 含轨迹摘要；不占轮数节奏；aborted 不触发", async (t) => {
+	const prompts: string[] = [];
+	let now = 1_773_000_000_000;
+	const { dir, reflection } = setup({
+		toolCalls: 2,
+		turns: 1,
+		now: () => now,
+		ask: async (prompt) => { prompts.push(prompt); return '{"proposals":[]}'; },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const messages = toolTurnMessages([
+		{ name: "bash", error: "permission denied" },
+		{ name: "bash", error: "not found" },
+		{ name: "fetch_url" },
+	]);
+	const { session, fire } = fakeSession(messages);
+	const detach = reflection.attach(session, "k", memory);
+	// aborted settle 不触发任何车道
+	fire({ type: "agent_settled", aborted: true });
+	assert.equal(prompts.length, 0);
+	// 复杂轮直接触发轨迹反思（无需等轮数节奏）
+	fire();
+	await flush();
+	assert.equal(prompts.length, 1, "复杂轮直接触发轨迹反思");
+	assert.match(prompts[0]!, /执行轨迹摘要/);
+	assert.match(prompts[0]!, /permission denied/, "失败采样进 prompt");
+	assert.match(prompts[0]!, /"bash":2/, "工具计数进 prompt");
+	assert.match(prompts[0]!, /工具调用 3 次/, "单次复杂任务即构成沉淀依据");
+	// 复杂轮不占轮数节奏：新 user 消息开启新轮（上一轮工具不再属于「最后一轮」），普通轮照常走轮数车道（turns=1）
+	messages.push({ role: "user", content: "再来一个简单问题", timestamp: 100 });
+	fire();
+	await flush();
+	assert.equal(prompts.length, 2, "普通轮照常走轮数车道");
+	assert.doesNotMatch(prompts[1]!, /执行轨迹摘要/);
+	detach();
+});
+
+test("轨迹反思产出提案走同一管线：待决 + 通知 + adopt 可采纳", async (t) => {
+	const { dir, reflection, notified } = setup({
+		toolCalls: 1,
+		ask: async () => JSON.stringify({ proposals: [{ ...proposal, skillName: "complex-task-fix" }] }),
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	await reflection.reflect("k", { appendSystemPrompt: [] }, ["单次复杂请求"], { calls: 12, errors: 5, tools: { bash: 12 }, errorSamples: ["bash: boom"] });
+	assert.equal(notified.length, 1);
+	assert.match(notified[0]!.text, /complex-task-fix/);
+	assert.match(notified[0]!.text, /\/skill adopt/);
+	assert.match(await reflection.adopt("k"), /将在后台构建/);
+	await reflection.waitForBuilds();
+	assert.ok(existsSync(path.join(dir, "skills", "complex-task-fix", "SKILL.md")));
+});
+
+test("轨迹冷却：同 chat 30min 内第二个复杂轮不再调 LLM；越过冷却恢复", async (t) => {
+	let now = 1_773_000_000_000;
+	let asks = 0;
+	const { dir, reflection } = setup({
+		toolCalls: 1,
+		now: () => now,
+		ask: async () => { asks++; return '{"proposals":[]}'; },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { session, fire } = fakeSession(toolTurnMessages([{ name: "bash" }]));
+	const detach = reflection.attach(session, "k", memory);
+	fire();
+	await flush(); // 第一轮反思结算（reflecting 清除），只剩冷却生效
+	fire();
+	await flush();
+	assert.equal(asks, 1, "冷却内第二个复杂轮不反思");
+	now += 31 * 60 * 1000;
+	fire();
+	await flush();
+	assert.equal(asks, 2, "越过冷却恢复反思");
+	detach();
+});
+
+test("轨迹反思不要求重复请求证据：空记忆 + 单请求即可", async (t) => {
+	const prompts: string[] = [];
+	const { dir, reflection } = setup({
+		toolCalls: 1,
+		ask: async (prompt) => { prompts.push(prompt); return '{"proposals":[]}'; },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// 轮数车道在空记忆 + 单请求时拒绝；轨迹车道放行（轨迹本身即证据）
+	await reflection.reflect("k", { appendSystemPrompt: [] }, ["单次请求"]);
+	assert.equal(prompts.length, 0, "轮数车道证据不足不反思");
+	await reflection.reflect("k", { appendSystemPrompt: [] }, ["单次请求"], { calls: 12, errors: 3, tools: { bash: 12 }, errorSamples: [] });
+	assert.equal(prompts.length, 1, "轨迹车道单轮即反思");
+	assert.match(prompts[0]!, /执行轨迹摘要/);
+});
+
+test("低于阈值的复杂轮不触发轨迹反思，按轮数节奏计数", async (t) => {
+	let asks = 0;
+	const { dir, reflection } = setup({
+		toolCalls: 5,
+		turns: 2,
+		ask: async () => { asks++; return '{"proposals":[]}'; },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { session, fire } = fakeSession(toolTurnMessages([{ name: "bash" }, { name: "bash" }]));
+	const detach = reflection.attach(session, "k", memory);
+	fire(); // 2 次调用 < 阈值 5：按普通轮计 1
+	fire(); // 计 2 → 轮数节奏触发
+	assert.equal(asks, 1, "走轮数车道而非轨迹车道");
+	detach();
+});
+
+/** TurnTrace 形状导出锚（接口演进防漂移）。 */
+const _traceShape: TurnTrace = { calls: 1, errors: 0, tools: { bash: 1 }, errorSamples: [] };
+void _traceShape;

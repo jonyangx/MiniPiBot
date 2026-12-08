@@ -262,7 +262,7 @@ test("loadConfig 分层：config.json 键生效；env 显式设置永远赢；�
 		bash: { allowlist: ["uptime", "whoami"] },
 		tmp: { cleanup: false, days: 7, hour: 5 },
 		limits: { toolCallLimit: 30 },
-		reflection: { enabled: false, turns: 25 },
+		reflection: { enabled: false, turns: 25, toolCalls: 7 },
 		approval: { mode: "off", ttlMs: 600000 },
 		session: { queueMax: 4 },
 	}));
@@ -275,6 +275,7 @@ test("loadConfig 分层：config.json 键生效；env 显式设置永远赢；�
 		assert.equal(config.toolCallLimit, 30);
 		assert.equal(config.skillReflection, false);
 		assert.equal(config.skillReflectionTurns, 25);
+		assert.equal(config.skillReflectionToolCalls, 7);
 		assert.equal(config.approvalMode, "off");
 		assert.equal(config.approvalTtlMs, 600_000);
 		assert.equal(config.queueMax, 4);
@@ -307,13 +308,14 @@ test("loadConfig 运行段不进分层（approval.always/models.enabled 等由�
 
 test("reloadHotConfig：config.json 变更原地更新（返回变更键）；env 显式设置不覆盖；无效 config.json 跳过", (t) => {
 	const dir = tmp(t);
-	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,
 		skillReflection: true,
 		skillReflectionTurns: 10,
+		skillReflectionToolCalls: 10,
 		approvalResume: true,
 		webSearchMaxResults: 5,
 		webExtractMaxUrls: 3,
@@ -331,15 +333,18 @@ test("reloadHotConfig：config.json 变更原地更新（返回变更键）；en
 		bash: { allowlist: ["uptime", "date"] },
 		limits: { toolCallLimit: 33 },
 		tmp: { days: 9 },
+		reflection: { toolCalls: 12 },
 	}));
 	const changed = reloadHotConfig(dir, config);
 	assert.ok(changed.includes("bash.allowlist"));
 	assert.ok(changed.includes("limits.toolCallLimit"));
 	assert.ok(changed.includes("tmp.days"));
+	assert.ok(changed.includes("reflection.toolCalls"));
 	assert.deepEqual(config.bashAllowlist, ["uptime", "date"]);
 	assert.equal(config.toolCallLimit, 33);
 	assert.equal(config.tmpCleanup.olderThanDays, 9);
 	assert.equal(config.tmpCleanup.hour, 4, "未变更的子键保持");
+	assert.equal(config.skillReflectionToolCalls, 12);
 	// 无变更 → 空列表
 	assert.deepEqual(reloadHotConfig(dir, config), []);
 	// env 显式设置：热加载不覆盖
@@ -376,13 +381,14 @@ test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒�
 
 test("reloadHotConfig approval.resume：config.json 变更原地更新（返回变更键）；重跑无变更；env 显式设置不覆盖", (t) => {
 	const dir = tmp(t);
-	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,
 		skillReflection: true,
 		skillReflectionTurns: 10,
+		skillReflectionToolCalls: 10,
 		approvalResume: true,
 		webSearchMaxResults: 5,
 		webExtractMaxUrls: 3,
