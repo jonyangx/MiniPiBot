@@ -27,6 +27,7 @@
     "typescript": "^5.8"
   },
   "allowScripts": {
-    "esbuild": "true"
+    "esbuild": "true",
+    "@earendil-works/pi-mcp@1.7.0": true
   }
 }
