@@ -14,6 +14,7 @@
     "build": "tsc --noEmit",
     "test": "MINIPIBOT_TEST_SDK=1 node --experimental-strip-types --test test/",
     "start": "node --experimental-strip-types src/index.ts",
+    "dev": "sh scripts/dev.sh",
     "build:bin": "node scripts/build-bin.mjs"
   },
   "dependencies": {

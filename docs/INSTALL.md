@@ -300,3 +300,32 @@ MINIPIBOT_WECOM_ENABLED=0 npm start
 ```
 
 源码入口 `bin/minipibot.js` 与 `src/` 一起使用。要单独分发应用，使用 `npm run build:bin` 生成的 `dist/minipibot`。
+
+### 在 git worktree 中开发
+
+主 checkout 是唯一的 deps checkout（唯一真正 `npm install` 的地方）；其余 worktree 经 `scripts/dev.sh` 借用它的 `node_modules`。每次启动比对 `package-lock.json`：逐字节一致即借用（符号链接）；不一致（分支改了依赖）自动降级为本地一次性 `npm ci`——绝不静默跑在过期包上，也绝不穿透符号链接写进主 checkout。已有真实 `node_modules` 的 worktree 一律不动。
+
+```bash
+# 任意 worktree 内：
+scripts/dev.sh chat              # 引导 deps → 启动终端对话（无参数等价 chat）
+npm run dev -- chat              # 同上（package.json 别名）
+scripts/dev-deps.sh && npm test  # 跑测试只需 deps：test 自带 MINIPIBOT_TEST_SDK=1，
+                                 # SDK 走 repo node_modules 回退，无需 pi install
+```
+
+注意：
+
+- **Pi 运行时按状态目录安装**：dev chat 的 SDK 从 `<stateDir>/runtime/current` 加载（repo node_modules 只供 pi-memory/MCP 等依赖与测试回退）。缺失时 `scripts/dev.sh` 自动执行一次 `bin/minipibot.js pi install`——仅 `chat`（缺省）/`ask`/`run`/`start`/`job run` 这些加载 SDK 的命令触发；`--help`/`doctor`/`status` 等轻命令永不触发网络安装。
+- **并行实例默认共享 `~/.minipibot`**：两个 chat 的 chatKey 同为 `local:u:<用户名>`，会互相串会话与记忆。并行请用槽位隔离或 `--fresh`：
+  ```bash
+  MINIPIBOT_CHAT_SLOT=1 scripts/dev.sh chat   # 状态目录切到 ~/.minipibot-slot-1（会话/记忆/
+                                              # 配置独立），.env 首次自动从 ~/.minipibot/.env
+                                              # 播种（600）；每槽各自付一次 pi install 与磁盘
+                                              # runtime 副本
+  ```
+  显式 `MINIPIBOT_STATE_DIR` 或 `--state-dir`（两种形态均可）时槽位不接管；槽位值必须为纯数字。
+- **worktree 会话里勿用 `/update`**：`/update` 作用于所在 worktree，会 `reset --hard origin/<MINIPIBOT_UPDATE_REF，默认 main>`，把功能分支硬切到远端主线（仅 reflog 可救）。worktree 请用 git 手动同步。
+- 主 checkout `npm ci` 进行中时，借用方可能短暂看到半安装的共享 `node_modules`，下次启动自愈。
+- 空间回收：旧 worktree 改用借用模式，`rm -rf node_modules && scripts/dev-deps.sh`（锁一致时重链；锁漂移后会本地重装）。
+- deps checkout 定位：`git worktree list` 主 checkout 自动发现；`MINIPIBOT_DEPS_CHECKOUT` 可覆盖。
+- 本 helper 仅 POSIX shell（macOS/Linux）；Windows 开发机直接 `npm ci` + `node bin/minipibot.js`（或 WSL）。
