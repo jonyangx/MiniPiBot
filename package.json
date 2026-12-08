@@ -15,6 +15,7 @@
     "test": "MINIPIBOT_TEST_SDK=1 node --experimental-strip-types --test test/",
     "start": "node --experimental-strip-types src/index.ts",
     "dev": "sh scripts/dev.sh",
+    "verify:compaction": "node --experimental-strip-types scripts/verify-compaction.ts",
     "build:bin": "node scripts/build-bin.mjs"
   },
   "dependencies": {

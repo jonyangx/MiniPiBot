@@ -213,6 +213,28 @@ export function toolBreakerFor(session: TurnSession): TurnToolBreaker | undefine
 	return toolBreakers.get(session);
 }
 
+/**
+ * 会话 Settings 单源（装配不变量 #2 的可执行化——createBotSession 唯一消费点）。
+ * 抽出为纯形状工厂以便单测钉死（test/agent/compaction.test.ts）：compaction 兜底开 /
+ * cacheWarming off（闲置保温烧钱）/ retry 3；resizeImages 未定义时不下发 images 键
+ *（SDK 缺省行为）。改任何一项都必须过 compaction.test.ts 的装配断言。
+ */
+export interface BotSessionSettings {
+	cacheWarming: "off";
+	compaction: { enabled: true };
+	retry: { enabled: true; maxRetries: 3 };
+	images?: { autoResize: boolean };
+}
+
+export function createSessionSettings(opts: { resizeImages?: boolean } = {}): BotSessionSettings {
+	return {
+		cacheWarming: "off",
+		compaction: { enabled: true },
+		retry: { enabled: true, maxRetries: 3 },
+		...(opts.resizeImages === undefined ? {} : { images: { autoResize: opts.resizeImages } }),
+	};
+}
+
 export async function createBotSession(opts: {
 	config: AppConfig;
 	modelRuntime: ModelRuntime;
@@ -301,12 +323,7 @@ export async function createBotSession(opts: {
 		}
 	}
 	await installModelWorkBudget(opts.modelRuntime, sdk);
-	const settings = SettingsManager.inMemory({
-		cacheWarming: "off",
-		compaction: { enabled: true },
-		retry: { enabled: true, maxRetries: 3 },
-		...(opts.resizeImages === undefined ? {} : { images: { autoResize: opts.resizeImages } }),
-	});
+	const settings = SettingsManager.inMemory(createSessionSettings({ resizeImages: opts.resizeImages }));
 
 	const loader = new DefaultResourceLoader({
 		cwd: opts.cwd ?? config.stateDir,
