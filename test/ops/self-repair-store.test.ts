@@ -87,22 +87,45 @@ test("IssueStore dismiss 未命中返回提示；get 兼容省略 iss- 前缀", 
 
 /* ---------------- GovernanceStore ---------------- */
 
-test("GovernanceStore 每日配额、指纹上限、连续回滚冻结与解冻", (t) => {
+test("GovernanceStore 每日配额、指纹上限与冷却过期、旧格式兼容、连续回滚冻结与解冻", (t) => {
 	const dir = fixture(t);
-	const store = new GovernanceStore(dir, tick);
-	const opts = { dailyQuota: 2, maxPerFingerprint: 2 };
+	let now = 1_700_000_000_000;
+	const store = new GovernanceStore(dir, () => now);
+	const cooldownMs = 7 * 86_400_000;
+	const opts = { dailyQuota: 2, maxPerFingerprint: 2, cooldownMs };
 	assert.equal(store.canStartRepair("fp-a", opts).ok, true);
-	store.recordRepairStarted("fp-a", "rep-1");
-	store.recordRepairStarted("fp-a", "rep-2");
-	// 每日配额（2/2）
+	// recordRepairStarted 只记指纹尝试，不消耗每日发布配额
+	store.recordRepairStarted("fp-a", "rep-1", cooldownMs);
+	store.recordRepairStarted("fp-a", "rep-2", cooldownMs);
+	assert.equal(store.snapshot().dailyCount.count, 0, "started 不应消耗每日发布配额");
+	assert.equal(store.canStartRepair("fp-b", opts).ok, true, "未发布时其他指纹不受每日配额阻塞");
+	// 同指纹达到上限，在冷却期内拒绝
+	const fpGate = store.canStartRepair("fp-a", opts);
+	assert.equal(fpGate.ok, false);
+	assert.match(fpGate.reason!, /上限 2/);
+	// 冷却期满后自动重置，允许重新进入修复，且重新计数从 1 开始
+	now += cooldownMs;
+	assert.equal(store.canStartRepair("fp-a", opts).ok, true, "冷却期满后应自动放行");
+	store.recordRepairStarted("fp-a", "rep-3", cooldownMs);
+	assert.deepEqual(store.snapshot().fingerprintAttempts["fp-a"], { count: 1, updatedAt: now });
+	// recordRepairPublished 才消耗每日发布配额
+	store.recordRepairPublished("rep-3");
+	store.recordRepairPublished("rep-4");
 	const quota = store.canStartRepair("fp-b", opts);
 	assert.equal(quota.ok, false);
 	assert.match(quota.reason!, /每日自修发布上限/);
-	// 指纹次数（独立于配额先爆也能测：换新一天）
-	store.recordRepairStarted("fp-a", "rep-3");
-	const fpGate = store.canStartRepair("fp-a", { dailyQuota: 99, maxPerFingerprint: 2 });
-	assert.equal(fpGate.ok, false);
-	assert.match(fpGate.reason!, /上限 2/);
+	// 跨天后每日发布配额自动清零
+	now += 86_400_000;
+	assert.equal(store.canStartRepair("fp-b", opts).ok, true);
+	// 兼容旧盘 number 格式 fingerprintAttempts
+	writeFileSync(selfRepairPath(dir, "state.json"), JSON.stringify({
+		paused: false,
+		consecutiveRollbacks: 0,
+		dailyCount: { day: "", count: 0 },
+		fingerprintAttempts: { "fp-legacy": 2 },
+	}));
+	assert.deepEqual(store.snapshot().fingerprintAttempts["fp-legacy"], { count: 2, updatedAt: 0 });
+	assert.equal(store.canStartRepair("fp-legacy", opts).ok, false);
 	// 连续回滚 ≥2 冻结
 	assert.deepEqual(store.recordRollback("原因一"), { frozen: false });
 	const second = store.recordRollback("原因二");
@@ -110,10 +133,13 @@ test("GovernanceStore 每日配额、指纹上限、连续回滚冻结与解冻"
 	const paused = store.canStartRepair("fp-c", opts);
 	assert.equal(paused.ok, false);
 	assert.match(paused.reason!, /冻结/);
-	// recordVerified 清零连续回滚；resume 解冻
+	// resume 解冻并清空 fingerprintAttempts
 	store.resume();
 	assert.equal(store.snapshot().paused, false);
-	store.recordRepairStarted("fp-c", "rep-4");
+	assert.deepEqual(store.snapshot().fingerprintAttempts, {});
+	assert.equal(store.canStartRepair("fp-legacy", opts).ok, true);
+	// recordVerified 清零连续回滚并记 lastPublishedAt
+	store.recordRepairStarted("fp-c", "rep-5", cooldownMs);
 	store.recordVerified();
 	assert.equal(store.snapshot().consecutiveRollbacks, 0);
 	assert.ok(store.snapshot().lastPublishedAt !== undefined);
@@ -176,45 +202,37 @@ test("projects.json 校验 fail-closed：保留名/命名/路径/枚举", (t) =>
 	assert.match(PROJECT_NAME_RE.source, /^\^/);
 });
 
-test("validateProjectRepo：非 git 目录/HOME 重叠/stateDir 重叠拒绝", (t) => {
-	// repo 必须在 stateDir 之外（注册表拒绝重叠）——root/{state,repo} 布局
+test("validateProjectRepo：允许 HOME 内子仓库；拒绝覆盖 HOME、非 git 目录与 stateDir 重叠", (t) => {
 	const root = mkdtempSync(path.join(tmpdir(), "mpb-srstore-test-"));
 	t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-	const dir = path.join(root, "state");
-	const repo = path.join(root, "repo");
+	const fakeHome = path.join(root, "home");
+	const dir = path.join(fakeHome, ".minipibot");
+	const appRepo = path.join(fakeHome, "my-app");
 	mkdirSync(dir, { recursive: true });
-	const git = (args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
-	mkdirSync(repo, { recursive: true });
-	git(["init", "-q"]);
-	git(["config", "user.email", "t@example.invalid"]);
-	git(["config", "user.name", "t"]);
-	assert.match(validateProjectRepo(repo, dir), /repo$/);
-	// 非 git
-	const plain = path.join(root, "plain");
+	mkdirSync(appRepo, { recursive: true });
+	const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
+	git(appRepo, ["init", "-q"]);
+	git(appRepo, ["config", "user.email", "t@example.invalid"]);
+	git(appRepo, ["config", "user.name", "t"]);
+	// HOME 内的子仓库（如 /home/pi/my-app）必须放行
+	assert.match(validateProjectRepo(appRepo, dir, fakeHome), /my-app$/);
+	// HOME 本身与 HOME 的父目录必须拒绝（即使不是 git 仓库也明确提示覆盖主目录）
+	assert.throws(() => validateProjectRepo(fakeHome, dir, fakeHome), /主目录/);
+	assert.throws(() => validateProjectRepo(root, dir, fakeHome), /主目录/);
+	// 非 git 目录拒绝
+	const plain = path.join(fakeHome, "plain");
 	mkdirSync(plain);
-	assert.throws(() => validateProjectRepo(plain, dir), /git 仓库/);
-	// HOME 重叠：在 HOME 下临时建一个 git 仓库（测毕删除），验证 HOME 覆盖拒绝
-	const home = process.env.HOME || process.env.USERPROFILE;
-	if (home && path.resolve(home) !== path.resolve(root)) {
-		const homeRepo = path.join(home, `.minipibot-selfrepair-test-${path.basename(root)}`);
-		try {
-			mkdirSync(homeRepo, { recursive: true });
-			execFileSync("git", ["init", "-q"], { cwd: homeRepo, stdio: "ignore" });
-			assert.throws(() => validateProjectRepo(homeRepo, dir), /主目录/);
-		} finally {
-			rmSync(homeRepo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-		}
-	}
-	// stateDir 本身 / stateDir 内部路径均拒绝（.git 检查在前，候选须是 git 仓库才走到重叠判定）
-	execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
-	assert.throws(() => validateProjectRepo(dir, dir), /状态目录重叠|主目录/);
+	assert.throws(() => validateProjectRepo(plain, dir, fakeHome), /git 仓库/);
+	// stateDir 本身与 stateDir 内部路径均拒绝
+	git(dir, ["init", "-q"]);
+	assert.throws(() => validateProjectRepo(dir, dir, fakeHome), /状态目录重叠/);
 	const inner = path.join(dir, "inner");
 	mkdirSync(inner, { recursive: true });
-	execFileSync("git", ["init", "-q"], { cwd: inner, stdio: "ignore" });
-	assert.throws(() => validateProjectRepo(inner, dir), /状态目录重叠/);
+	git(inner, ["init", "-q"]);
+	assert.throws(() => validateProjectRepo(inner, dir, fakeHome), /状态目录重叠/);
 });
 
-test("resolveProject：self 内置按运行态识别 deployMode；未注册项目报错", (t) => {
+test("resolveProject：self 默认 patch-only 且尊重 selfApplyMode；按运行态识别 deployMode；未注册项目报错", (t) => {
 	const root = mkdtempSync(path.join(tmpdir(), "mpb-srstore-test-"));
 	t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 	const dir = path.join(root, "state");
@@ -228,7 +246,10 @@ test("resolveProject：self 内置按运行态识别 deployMode；未注册项�
 	execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
 	const self = resolveProject(config, "self");
 	assert.equal(self.isSelf, true);
+	assert.equal(self.applyMode, "patch-only");
 	assert.equal(self.deployMode, process.env.MINIPIBOT_COMPILED_EXECUTABLE ? "binary" : "source");
+	const fullConfig = { ...config, selfRepair: { ...config.selfRepair, selfApplyMode: "full" as const } };
+	assert.equal(resolveProject(fullConfig, "self").applyMode, "full");
 	assert.equal(resolveProject(config).name, "self");
 	assert.throws(() => resolveProject(config, "ghost"), /未注册的源代码项目/);
 	// 外部项目注册后可解析

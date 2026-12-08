@@ -116,6 +116,9 @@ export function skillWorkflowPrompt(config: AppConfig, task: string): string | u
 	].join("\n\n");
 }
 
+const READ_ONLY_TOOL_NAMES = new Set(["read", "ls", "find", "grep"]);
+const READ_ONLY_PROMPT_NOTICE = "当前为只读分析模式：仅开放只读检索工具，严禁尝试修改文件。";
+
 export type CodingSessionFactory = (opts: Parameters<typeof createBotSession>[0]) => Promise<TurnSession>;
 
 export interface PiCodingAgentRunOptions {
@@ -127,6 +130,8 @@ export interface PiCodingAgentRunOptions {
 	createSession?: CodingSessionFactory;
 	/** 本轮委派专属预算（BRD-012 自修分阶段预算；缺省仍 codingTimeoutMs）。 */
 	timeoutMs?: number;
+	/** 只读分析模式：仅开放只读检索工具（read/ls/find/grep），物理移除写入与执行工具。 */
+	readOnly?: boolean;
 }
 
 /**
@@ -146,6 +151,8 @@ export async function runPiCodingAgent(
 	if (!trimmed) return `${ICON.warn} 请写明编码任务。`;
 	// workspace.run 锁：委派互斥（同 workspace 的委派与 /doc pack 等共享目录操作串行）。
 	return await workspace.run(async (root) => {
+		const allTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.codingTimeoutMs, opts.readOnly ? undefined : deps.bashGate);
+		const customTools = opts.readOnly ? allTools.filter((tool) => READ_ONLY_TOOL_NAMES.has(tool.name)) : allTools;
 		const session = await (opts.createSession ?? createBotSession)({
 			config,
 			modelRuntime: deps.runtime.modelRuntime,
@@ -157,9 +164,9 @@ export async function runPiCodingAgent(
 			// （pi-coding.ts 对 <stateDir>/skills 只读放行，写入仍限工作区）。
 			loadSkills: true,
 			webAccess: false,
-			customTools: createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.codingTimeoutMs, deps.bashGate),
+			customTools,
 			// 方案一：任务引用已安装 skill 时，宿主把 SKILL.md 流程正文注入委派提示（严格按 ease skill 走流程）。
-			extraPrompt: [CODING_AGENT_PROMPT, skillWorkflowPrompt(config, trimmed)].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [CODING_AGENT_PROMPT, opts.readOnly ? READ_ONLY_PROMPT_NOTICE : undefined, skillWorkflowPrompt(config, trimmed)].filter(Boolean).join("\n\n") || undefined,
 		});
 		try {
 			const answer = await runTurn(session, trimmed, {

@@ -29,10 +29,11 @@ const LEDGER = new Set([
 	"npm-cache", // src/ops/ops.ts /update npm 缓存（✅ F3 补登——根 mtime 陈旧砸中在途 update）
 	"checkpoints", // tools/workspace-state.ts 工作区检查点（✅ F3 补登——根 mtime 陈旧误删活跃检查点）
 	"jobs", // tools/job-process.ts job 输出产物（❌ 每次运行新建顶层文件，根 mtime 恒新鲜）
+	"self-repair", // src/chat/self-repair/repair.ts worktree 隔离目录（✅ 在途自修 worktree 不可整树删）
 ]);
 
 /** 总账中 ✅ 结构化容器（活跃子项语义）。 */
-const STRUCTURAL_LEDGER = new Set(["wecom-attachments", "tool-results", "approval-undo", "media", "coding", "scripts", "npm-cache", "checkpoints"]);
+const STRUCTURAL_LEDGER = new Set(["wecom-attachments", "tool-results", "approval-undo", "media", "coding", "scripts", "npm-cache", "checkpoints", "self-repair"]);
 
 function* walkTs(dir: string): Generator<string> {
 	for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

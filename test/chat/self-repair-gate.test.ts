@@ -24,7 +24,7 @@ test("runGateChecks：self 走 build→test 两步；失败带脱敏摘录", asy
 	const config = fakeConfig(fixture(t));
 	const passed = await runGateChecks({ config, run: okRun }, { project: selfProject(), cwd: "/wt" });
 	assert.equal(passed.passed, true);
-	assert.deepEqual(passed.steps.map((s) => s.cmd), ["npm run build", "npm test"]);
+	assert.deepEqual(passed.steps.map((s) => s.cmd), ["npm run build", "npm test -- --test-concurrency=1"]);
 	assert.equal(passed.noAutoTests, undefined);
 	// npm test 失败 → 摘录含 stderr + api key 脱敏
 	const failRun: HostRun = async (cmd, args) => {
@@ -33,7 +33,7 @@ test("runGateChecks：self 走 build→test 两步；失败带脱敏摘录", asy
 	};
 	const failed = await runGateChecks({ config, run: failRun }, { project: selfProject(), cwd: "/wt" });
 	assert.equal(failed.passed, false);
-	assert.deepEqual(failed.steps.map((s) => s.cmd), ["npm run build", "npm test"]);
+	assert.deepEqual(failed.steps.map((s) => s.cmd), ["npm run build", "npm test -- --test-concurrency=1"]);
 	assert.match(failed.failureExcerpt ?? "", /FAIL tests\/router\.test\.ts/);
 	assert.ok(!failed.failureExcerpt?.includes("sk-verysecretkey99"));
 	// build 失败即短路（不跑 test）

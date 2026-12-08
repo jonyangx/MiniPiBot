@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { dirSymlinkType } from "../infra/platform.ts";
 import { npmInvocation } from "./pi-runtime.ts";
 import { log } from "../infra/logger.ts";
@@ -176,15 +176,28 @@ export function diskFreeMb(dir: string): number {
 /**
  * worktree 内 node_modules 指向主仓（门禁构建直接用主仓 devDeps，省一次全量安装）；
  * package-lock.json 变更时由安装阶段替换为真实 npm ci。win32 用 junction。
+ * 外部项目若 .gitignore 未忽略符号链接形态的 node_modules（如仅写了 node_modules/），
+ * 则撤回链接并返回 false，防止污染 git 工作树。
  */
-export function nodeModulesSymlink(worktreeDir: string, repoDir: string): void {
+export function nodeModulesSymlink(worktreeDir: string, repoDir: string, opts?: { isSelf?: boolean }): boolean {
 	const target = path.join(repoDir, "node_modules");
 	const link = path.join(worktreeDir, "node_modules");
-	if (!fs.existsSync(target)) return; // 主仓无 node_modules（未安装依赖）时跳过，由门禁报错提示
+	if (!fs.existsSync(target)) return false; // 主仓无 node_modules（未安装依赖）时跳过，由门禁报错提示
 	try {
 		fs.rmSync(link, { force: true, recursive: true });
 		fs.symlinkSync(target, link, dirSymlinkType());
 	} catch (err) {
 		log.warn("[self-repair] node_modules 链接失败（门禁构建可能缺依赖）:", (err as Error).message);
+		return false;
 	}
+	if (!opts?.isSelf) {
+		try {
+			execFileSync("git", ["check-ignore", "-q", "node_modules"], { cwd: worktreeDir, timeout: 3_000, stdio: "ignore" });
+		} catch {
+			try { fs.rmSync(link, { force: true }); } catch { /* 忽略 */ }
+			log.info("[self-repair] 外部项目未忽略 node_modules 符号链接，已跳过链接以防污染工作树");
+			return false;
+		}
+	}
+	return true;
 }

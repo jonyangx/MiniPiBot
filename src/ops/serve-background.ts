@@ -9,6 +9,7 @@ import type { Postmortem } from "../chat/postmortem.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
 import type { ChatRouter } from "../chat/router.ts";
 import type { SessionIndexStore } from "../chat/session-index.ts";
+import type { SelfReflection } from "../chat/self-repair/reflection.ts";
 import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { runDueTaskPanelActions } from "../chat/task-panel.ts";
 import { ICON } from "../chat/ui.ts";
@@ -163,11 +164,12 @@ export function startSweeper(opts: {
 	postmortem: Postmortem;
 	workflows?: WorkflowScheduler;
 	selfRepair?: SelfRepairManager;
+	selfReflection?: SelfReflection;
 	workflowManager: WorkflowManager;
 	/** BRD-017 R2：会话索引（每 tick 节流 flush；BRD-017 R1 每日保留期清理一并驱动）。 */
 	sessionIndex?: SessionIndexStore;
 }): ReturnType<typeof setInterval> {
-	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, workflowManager, sessionIndex } = opts;
+	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager, sessionIndex } = opts;
 	const tempCleaner = createTempCleaner(config);
 	const codingBackend = resolveCodingBackend(config);
 	const globalMemoryChanged = createGlobalMemoryWatch(config);
@@ -194,7 +196,11 @@ export function startSweeper(opts: {
 		void Promise.resolve(workflows?.tick()).catch((err: unknown) => log.warn("[workflows] tick failed:", err));
 		// BRD-012：开启自修时由 selfRepair 接管反思车道，关闭时仅运行 postmortem（不再重复触发）。
 		if (config.selfRepair.enabled) {
-			void selfRepair?.tick().catch((err: unknown) => log.warn("[self-repair] tick failed:", err));
+			if (selfRepair) {
+				void selfRepair.tick().catch((err: unknown) => log.warn("[self-repair] tick failed:", err));
+			} else if (selfReflection) {
+				void selfReflection.maybeRun().catch((err: unknown) => log.warn("[reflect] run failed:", err));
+			}
 		} else {
 			void postmortem.maybeRun().catch((err: unknown) => log.warn("[postmortem] run failed:", err));
 		}

@@ -44,8 +44,9 @@ async function subtreeBytes(dir: string): Promise<number> {
  *   持续写入——整树删会误删活跃工作区的新鲜检查点。
  * - npm-cache（F3 发现补登）：/update 运行期间 npm 持续写缓存，而根 mtime 只在首次创建
  *   时更新——整树删可能砸中正在进行的 /update（npm ci 读写缓存被 ENOENT 打断）。
+ * - self-repair：自修 git worktree 隔离目录；在途自修工作树不可因根 mtime 陈旧被整树误删。
  */
-export const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts", "checkpoints", "npm-cache"]);
+export const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts", "checkpoints", "npm-cache", "self-repair"]);
 
 async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, removeEmpty: boolean, preserveSelf = false, dryRun = false): Promise<void> {
 	const info = await lstat(target).catch(() => undefined);

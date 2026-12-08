@@ -29,11 +29,11 @@ export interface InstallDeps {
 	now?: () => number;
 }
 
-/** 备份 node_modules（mv 原目录 → 备份位），返回备份路径；无 node_modules 返回 undefined。 */
-function stashNodeModules(config: AppConfig, tx: RepairTransaction): string | undefined {
+/** 备份 node_modules（mv 原目录 → 同文件系统 .git 内部备份位，防跨挂载点 EXDEV 且对 git status 透明），返回备份路径；无 node_modules 返回 undefined。 */
+function stashNodeModules(_config: AppConfig, tx: RepairTransaction): string | undefined {
 	const nm = path.join(tx.repoDir, "node_modules");
 	if (!fs.existsSync(nm)) return undefined;
-	const backup = selfRepairPath(config.stateDir, "backups", tx.repairId, "node_modules.prev");
+	const backup = path.join(tx.repoDir, ".git", "minipibot-repair-backups", tx.repairId, "node_modules.prev");
 	fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
 	fs.rmSync(backup, { force: true, recursive: true });
 	atomicReplace(nm, backup); // BRD-013 R4：目录位移同样走平台原子替换单点（win32 AV 占用经有界重试）
@@ -130,7 +130,7 @@ function copyAndAtomicReplace(src: string, dest: string, mode = 0o755): void {
 	}
 }
 
-/** self 二进制模式：worktree 提交 → 在 worktree 构建二进制 → 冒烟 → 备份旧可执行 → 同目录原子替换。 */
+/** self 二进制模式：主仓核验干净 → worktree 提交 → 在 worktree 构建二进制 → 冒烟 → 同步主仓 → 备份旧可执行 → 同目录原子替换。 */
 export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction): Promise<RepairTransaction> {
 	const run = deps.run ?? hostExec;
 	const config = deps.config;
@@ -138,33 +138,64 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 		if (hasPendingUpdate(config.stateDir)) return fail(config, tx, "应用更新尚未结束，暂不能安装自修版本。");
 		const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 		if (!executable) return fail(config, tx, "未配置 MINIPIBOT_COMPILED_EXECUTABLE，无法进行二进制安装。");
+		// 主仓核验干净（fail-closed，与 installSelfSource 一致）
+		if (!(await isClean(run, tx.repoDir))) {
+			return fail(config, tx, "主源码目录存在未提交改动，拒绝自动安装；请先人工处理（worktree 与分支已保留）。");
+		}
+		const fromCommit = await headCommit(run, tx.repoDir);
 		// 先在 worktree 规范化提交并从 worktreeDir 编译（而非未修改的 tx.repoDir）。
 		const buildCwd = tx.worktreeDir && fs.existsSync(tx.worktreeDir) ? tx.worktreeDir : tx.repoDir;
 		let toCommit = tx.toCommit;
 		if (tx.worktreeDir && fs.existsSync(tx.worktreeDir)) {
 			try {
-				toCommit = (await ensureWorktreeCommit(run, tx.worktreeDir, tx.issueId ? `fix(${tx.issueId}): self-repair ${tx.repairId}` : `fix: self-repair ${tx.repairId}`)) ?? toCommit;
+				toCommit = (await ensureWorktreeCommit(run, tx.worktreeDir, tx.issueId ? `fix(${tx.issueId}): self-repair ${tx.repairId}` : `fix: self-repair ${tx.repairId}`))
+					?? toCommit
+					?? (await headCommit(run, tx.worktreeDir));
 			} catch (err) {
-				return fail(config, tx, `worktree 提交失败：${(err as Error).message}`);
+				return fail(config, { ...tx, fromCommit }, `worktree 提交失败：${(err as Error).message}`);
 			}
 		}
 		const stage = selfRepairPath(config.stateDir, "tmp-stage", `${tx.repairId}.bin`);
 		fs.mkdirSync(path.dirname(stage), { recursive: true, mode: 0o700 });
 		fs.rmSync(stage, { force: true });
 		try {
-			await run("bash", ["scripts/build-bin.sh", `--outfile=${stage}`], NPM_TIMEOUT_MS, buildCwd);
+			const buildMjs = path.join(buildCwd, "scripts", "build-bin.mjs");
+			if (fs.existsSync(buildMjs)) {
+				await run(process.execPath, [buildMjs, `--outfile=${stage}`], NPM_TIMEOUT_MS, buildCwd);
+			} else {
+				await run("bash", ["scripts/build-bin.sh", `--outfile=${stage}`], NPM_TIMEOUT_MS, buildCwd);
+			}
 			await run(stage, ["help"], 30_000, config.stateDir); // 冒烟
 		} catch (err) {
 			fs.rmSync(stage, { force: true });
-			return fail(config, tx, `二进制构建/冒烟失败：${(err as Error).message.slice(0, 300)}`);
+			return fail(config, { ...tx, fromCommit, toCommit }, `二进制构建/冒烟失败：${(err as Error).message.slice(0, 300)}`);
+		}
+		// 替换二进制前先同步主仓 HEAD（保持源码仓与二进制一致）
+		const merged = Boolean(toCommit && toCommit !== fromCommit);
+		if (merged && toCommit) {
+			try {
+				await ffMerge(run, tx.repoDir, toCommit);
+			} catch {
+				fs.rmSync(stage, { force: true });
+				return fail(config, { ...tx, fromCommit, toCommit }, "主分支已偏离修复基线（无法 fast-forward），已中止安装；请人工 rebase 或重开修复（分支已保留）。");
+			}
 		}
 		const backup = selfRepairPath(config.stateDir, "backups", tx.repairId, "minipibot.prev");
 		fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
-		fs.copyFileSync(executable, backup, fs.constants.COPYFILE_EXCL);
-		const next: RepairTransaction = { ...tx, toCommit, backupBinary: backup, phase: "installing" };
+		try {
+			fs.copyFileSync(executable, backup, fs.constants.COPYFILE_EXCL);
+		} catch (err) {
+			fs.rmSync(stage, { force: true });
+			if (merged) await resetTo(run, tx.repoDir, fromCommit).catch(() => {});
+			return fail(config, { ...tx, fromCommit, toCommit }, `备份旧可执行文件失败：${(err as Error).message}`);
+		}
+		const next: RepairTransaction = { ...tx, fromCommit, toCommit, backupBinary: backup, phase: "installing" };
 		writeTransaction(config.stateDir, next);
 		try {
 			copyAndAtomicReplace(stage, executable);
+		} catch (err) {
+			if (merged) await resetTo(run, tx.repoDir, fromCommit).catch(() => {});
+			throw err;
 		} finally {
 			try { fs.rmSync(stage, { force: true }); } catch { /* ignore */ }
 		}
@@ -227,7 +258,7 @@ export async function installExternal(deps: InstallDeps, tx: RepairTransaction, 
  * 置 phase=rolled-back 并保留事务单（旧版进程启动后读取并告警归档）。
  * 立即重启由调用方负责（deps.restart / boot-guard 的 start.sh / systemd Restart）。
  */
-export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: string; reason: string; restart?: () => void }): Promise<RepairTransaction | undefined> {
+export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: string; reason: string; manual?: boolean; restart?: () => void }): Promise<RepairTransaction | undefined> {
 	const run = deps.run ?? hostExec;
 	const config = deps.config;
 	const tx = readTransaction(config.stateDir);
@@ -238,13 +269,17 @@ export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: s
 		log.warn("[self-repair] 回滚目标不存在", { repairId: opts.repairId });
 		return undefined;
 	}
-	writeTransaction(config.stateDir, { ...target, phase: "rolling-back", rollbackReason: opts.reason });
+	const manualPatch = opts.manual ? { manualRollback: true } : {};
+	writeTransaction(config.stateDir, { ...target, phase: "rolling-back", rollbackReason: opts.reason, ...manualPatch });
 	try {
 		if (target.deployMode === "binary") {
 			const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 			if (target.backupBinary && executable && fs.existsSync(target.backupBinary)) {
 				// 绝不先删 executable 再移动：同目录拷贝暂存 + 原子替换，且保留 backupBinary 供重试。
 				copyAndAtomicReplace(target.backupBinary, executable);
+			}
+			if (target.fromCommit && target.repoDir && fs.existsSync(path.join(target.repoDir, ".git"))) {
+				await resetTo(run, target.repoDir, target.fromCommit);
 			}
 		} else if (target.fromCommit) {
 			await assertGitRepo(run, target.repoDir);
@@ -264,11 +299,11 @@ export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: s
 		}
 	} catch (err) {
 		log.error("[self-repair] 回滚执行失败（事务保留供人工处置）:", (err as Error).message);
-		const failed: RepairTransaction = { ...target, phase: "rolled-back", rollbackReason: `${opts.reason}（回滚动作本身失败：${(err as Error).message.slice(0, 200)}）` };
+		const failed: RepairTransaction = { ...target, phase: "rolled-back", rollbackReason: `${opts.reason}（回滚动作本身失败：${(err as Error).message.slice(0, 200)}）`, ...manualPatch };
 		writeTransaction(config.stateDir, failed);
 		return failed;
 	}
-	const rolled: RepairTransaction = { ...target, phase: "rolled-back", rollbackReason: opts.reason };
+	const rolled: RepairTransaction = { ...target, phase: "rolled-back", rollbackReason: opts.reason, ...manualPatch };
 	// 保留 active.json（旧版进程启动 pickup → 告警归档）；但清 boot-ready
 	try { fs.rmSync(path.join(config.stateDir, "self-repair", "boot-ready.json"), { force: true }); } catch { /* 忽略 */ }
 	writeTransaction(config.stateDir, rolled);
@@ -309,20 +344,19 @@ export async function cleanupRepairWorkspace(deps: InstallDeps, tx: RepairTransa
 	if (!keepBranch && tx.repoDir) {
 		try { await run("git", ["branch", "-D", tx.branch], 30_000, tx.repoDir); } catch { /* 尽力 */ }
 	}
-	// 备份环形清理（最多 5 份）
+	// 备份环形清理（最多 5 份：stateDir 备份与同文件系统 .git 内 node_modules 备份）
 	pruneBackups(deps.config.stateDir, 5);
+	if (tx.repoDir) pruneDirByMtime(path.join(tx.repoDir, ".git", "minipibot-repair-backups"), 5);
 	// 临时 stage 清理
 	try { fs.rmSync(selfRepairPath(deps.config.stateDir, "tmp-stage"), { force: true, recursive: true }); } catch { /* 忽略 */ }
 }
 
-/** backups 环形清理：保留最近 keep 个 repairId 目录（按 mtime）。 */
-export function pruneBackups(stateDir: string, keep = 5): string[] {
-	const dir = selfRepairPath(stateDir, "backups");
+function pruneDirByMtime(dir: string, keep: number): string[] {
 	let entries: string[];
 	try { entries = fs.readdirSync(dir); } catch { return []; }
 	const dated = entries
 		.map((name) => ({ name, mtime: fs.statSync(path.join(dir, name)).mtimeMs }))
-		.sort((a, b) => b.mtime - a.mtime);
+		.sort((a, b) => (b.mtime - a.mtime) || b.name.localeCompare(a.name));
 	const removed: string[] = [];
 	for (const e of dated.slice(keep)) {
 		try {
@@ -331,6 +365,11 @@ export function pruneBackups(stateDir: string, keep = 5): string[] {
 		} catch { /* 尽力 */ }
 	}
 	return removed;
+}
+
+/** backups 环形清理：保留最近 keep 个 repairId 目录（按 mtime）。 */
+export function pruneBackups(stateDir: string, keep = 5): string[] {
+	return pruneDirByMtime(selfRepairPath(stateDir, "backups"), keep);
 }
 
 /** 项目命令解析：空白切分（运营者配置信任级 = 等同 systemd unit），拒绝 shell 元字符。 */

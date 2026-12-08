@@ -150,10 +150,20 @@ export function selfRepairChecks(config: AppConfig, ctx: DoctorContext): DoctorC
 	out.push({
 		id: "self-repair", label: "自修闭环", status: tscReady ? "ok" : "warn",
 		detail: tscReady
-			? `已启用；devDependencies 就绪（tsc 可用）；bootTimeout=${sr.bootTimeoutS}s；每日配额 ${sr.dailyQuota}`
-			: "已启用，但源码目录缺 typescript（npm ci --omit=dev 的默认部署装不出 tsc）——self 修复门禁会失败",
+			? `已启用；applyMode=${sr.selfApplyMode}；devDependencies 就绪（tsc 可用）；bootTimeout=${sr.bootTimeoutS}s；每日配额 ${sr.dailyQuota}`
+			: `已启用（applyMode=${sr.selfApplyMode}），但源码目录缺 typescript（npm ci --omit=dev 的默认部署装不出 tsc）——self 修复门禁会失败`,
 		suggestion: tscReady ? undefined : "在源码目录执行 npm install（保留 devDependencies）；或 MINIPIBOT_SELF_REPAIR=1 的环境让 npm ci 不带 --omit=dev（BRD-012 D5）",
 	});
+	if (sr.selfApplyMode === "full" && ctx.platform !== "win32") {
+		const guardPath = path.join(config.repoDir, "scripts", "boot-guard.sh");
+		if (!ctx.exists(guardPath)) {
+			out.push({
+				id: "self-repair-boot-guard", label: "自修启动看门狗", status: "warn",
+				detail: `applyMode=full 但缺少 ${guardPath}——崩溃重启后无法自动回滚`,
+				suggestion: "确认源码目录完整包含 scripts/boot-guard.sh，或在 config.json 将 selfRepair.selfApplyMode 切回 patch-only",
+			});
+		}
+	}
 	try {
 		for (const p of loadProjects(config.stateDir)) {
 			try {

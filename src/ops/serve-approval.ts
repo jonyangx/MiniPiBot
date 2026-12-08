@@ -179,6 +179,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				if (taskId.startsWith("rep-")) return getSelfRepair()?.executeTask(taskId) ?? `${ICON.warn} 自修流水线未启用。`;
 				return workOrders?.start(taskId) ?? `${ICON.warn} 任务工作单未启用。`;
 			},
+			executeRepair: async (repairId) => getSelfRepair()?.executeTask(repairId) ?? `${ICON.warn} 自修流水线未启用。`,
 			mountGranted: (host) => sandbox.authority.isGranted(host),
 			executeMount: async (mount) => {
 				const rule = sandbox.authority.grant(mount.command, mount.mode, { scope: mount.scope });

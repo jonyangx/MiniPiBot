@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/config.ts";
+import { writeJsonAtomic } from "../../config/config-files.ts";
 import { log } from "../../infra/logger.ts";
 import { ICON } from "../ui.ts";
 import { readDiagnostics, sampleLogErrors, summarizeDiagnostics, recordDiagnostic } from "../../infra/diagnostics.ts";
@@ -49,55 +50,105 @@ const TRIAGE_PROMPT = `你是运行时故障反思分析器。下面 <evidence> 
 {"findings":[{"category":"behavior|ops|code-defect","title":"…","symptom":"…","rootCauseHypothesis":"…","module":"…","severity":"low|medium|high","suggestion":"behavior 类的一句话规则"}]}
 findings 最多 5 条；没有可信发现就输出 {"findings":[]}。`;
 
+interface ReflectionState {
+	day?: string;
+	lastCursorAt?: string;
+	notified?: Record<string, number>;
+}
+
 /** 反思状态文件（独立于 postmortem-state.json，两引擎互不干扰）。 */
 function stateFile(config: AppConfig): string {
 	return selfRepairPath(config.stateDir, "reflection-state.json");
 }
 
-function lastRunDay(config: AppConfig): string | undefined {
+function loadReflectionState(config: AppConfig): ReflectionState {
 	try {
-		const raw = JSON.parse(fs.readFileSync(stateFile(config), "utf8")) as { day?: string };
-		return typeof raw.day === "string" ? raw.day : undefined;
+		const raw = JSON.parse(fs.readFileSync(stateFile(config), "utf8")) as unknown;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const obj = raw as Record<string, unknown>;
+		const state: ReflectionState = {};
+		if (typeof obj.day === "string") state.day = obj.day;
+		if (typeof obj.lastCursorAt === "string") state.lastCursorAt = obj.lastCursorAt;
+		if (obj.notified && typeof obj.notified === "object" && !Array.isArray(obj.notified)) {
+			const notified: Record<string, number> = {};
+			for (const [key, val] of Object.entries(obj.notified as Record<string, unknown>)) {
+				if (typeof val === "number" && Number.isFinite(val)) notified[key] = val;
+			}
+			state.notified = notified;
+		}
+		return state;
 	} catch {
-		return undefined;
+		return {};
 	}
 }
 
-function markRunDay(config: AppConfig, day: string): void {
+function saveReflectionState(config: AppConfig, state: ReflectionState): void {
 	try {
-		fs.mkdirSync(path.dirname(stateFile(config)), { recursive: true, mode: 0o700 });
-		fs.writeFileSync(stateFile(config), `${JSON.stringify({ day })}\n`, { mode: 0o600 });
+		const file = stateFile(config);
+		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+		writeJsonAtomic(file, state);
+		try { fs.chmodSync(file, 0o600); } catch { /* 平台不支持则忽略 */ }
 	} catch (err) {
 		log.warn("[reflect] 反思状态写入失败:", (err as Error).message);
 	}
+}
+
+function lastRunDay(config: AppConfig): string | undefined {
+	return loadReflectionState(config).day;
+}
+
+function markRunDay(config: AppConfig, day: string): void {
+	const state = loadReflectionState(config);
+	state.day = day;
+	saveReflectionState(config, state);
 }
 
 function localDay(now: Date): string {
 	return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
-/** 聚合多源证据（有界、已脱敏——诊断事件写入时已掩码，日志采样二次掩码）。 */
-export function collectEvidence(config: AppConfig): string {
-	const events = readDiagnostics(config.stateDir, 200);
+function collectEvidenceWithMeta(config: AppConfig, sinceIso?: string): { text: string; hasNew: boolean } {
+	const events = readDiagnostics(config.stateDir, 200, sinceIso);
 	const diag = summarizeDiagnostics(events, MAX_EVIDENCE_CHARS / 2);
-	const logErrors = sampleLogErrors(config);
+	const logErrors = sampleLogErrors(config, 400, 8, sinceIso);
+	const hasLogErrors = logErrors.startsWith("日志 error 采样");
 	const queuePath = path.join(config.stateDir, "failure-queue.jsonl");
 	let failureSummary = "（failure-queue 无记录）";
+	let matchedFailures = 0;
 	try {
 		const lines = fs.readFileSync(queuePath, "utf8").split("\n").filter(Boolean);
 		if (lines.length) {
 			const byReason = new Map<string, number>();
 			for (const line of lines) {
 				try {
-					const parsed = JSON.parse(line) as { reason?: string };
+					const parsed = JSON.parse(line) as { at?: unknown; reason?: string };
+					if (sinceIso) {
+						if (typeof parsed.at !== "string" || parsed.at <= sinceIso) continue;
+					}
+					matchedFailures += 1;
 					const reason = String(parsed.reason ?? "unknown");
 					byReason.set(reason, (byReason.get(reason) ?? 0) + 1);
 				} catch { /* 忽略 */ }
 			}
-			failureSummary = `failure-queue 共 ${lines.length} 条：${[...byReason.entries()].map(([r, n]) => `${r}×${n}`).join(", ")}`;
+			if (matchedFailures > 0) {
+				failureSummary = `failure-queue 共 ${matchedFailures} 条：${[...byReason.entries()].map(([r, n]) => `${r}×${n}`).join(", ")}`;
+			}
 		}
 	} catch { /* 忽略 */ }
-	return `${diag}\n\n${logErrors}\n\n${failureSummary}`.slice(0, MAX_EVIDENCE_CHARS);
+	return {
+		text: `${diag}\n\n${logErrors}\n\n${failureSummary}`.slice(0, MAX_EVIDENCE_CHARS),
+		hasNew: events.length > 0 || hasLogErrors || matchedFailures > 0,
+	};
+}
+
+/** 聚合多源证据（有界、已脱敏——诊断事件写入时已掩码，日志采样二次掩码）。 */
+export function collectEvidence(config: AppConfig, sinceIso?: string): string {
+	return collectEvidenceWithMeta(config, sinceIso).text;
+}
+
+/** 是否存在自 sinceIso 以来的新证据（诊断事件 / 日志 error / failure-queue）。 */
+export function hasEvidence(config: AppConfig, sinceIso?: string): boolean {
+	return collectEvidenceWithMeta(config, sinceIso).hasNew;
 }
 
 /** 严格解析 LLM 输出（brace 切片 + 校验；垃圾输入 → []）。 */
@@ -165,17 +216,28 @@ export class SelfReflection {
 	}
 
 	/** 执行一次反思并分流；返回全部分类结果。 */
-	private async runOnce(): Promise<Finding[]> {
+	private async runOnce(opts?: { ignoreEmpty?: boolean }): Promise<Finding[]> {
 		if (this.running) return [];
 		this.running = true;
 		try {
-			const evidence = collectEvidence(this.config);
+			const nowMs = this.opts.now?.() ?? Date.now();
+			const state = loadReflectionState(this.config);
+			const { text: evidence, hasNew } = collectEvidenceWithMeta(this.config, state.lastCursorAt);
+			if (!opts?.ignoreEmpty && state.lastCursorAt && !hasNew) {
+				state.lastCursorAt = new Date(nowMs).toISOString();
+				saveReflectionState(this.config, state);
+				log.info("[reflect] 自上次反思以来无新证据，跳过 LLM 调用");
+				return [];
+			}
 			const raw = await this.opts.ask(`${TRIAGE_PROMPT}\n\n<evidence>\n${evidence}\n</evidence>`);
 			const findings = parseFindings(raw);
 			let pushed = false;
 			for (const finding of findings) {
 				pushed = (await this.dispatch(finding)) || pushed;
 			}
+			const latest = loadReflectionState(this.config);
+			latest.lastCursorAt = new Date(nowMs).toISOString();
+			saveReflectionState(this.config, latest);
 			if (!pushed) log.info("[reflect] 本轮反思无新增发现");
 			return findings;
 		} catch (err) {
@@ -189,22 +251,38 @@ export class SelfReflection {
 	/** 单发现分流；返回是否产生了用户可见推送。 */
 	private async dispatch(finding: Finding): Promise<boolean> {
 		const target = finding.suggestedProject && finding.suggestedProject !== "self" ? finding.suggestedProject : "self";
-		if (finding.category === "behavior") {
-			await this.opts.notify("admin-broadcast", [
-				`${ICON.warn} 行为改进建议（自动反思）`,
-				`- ${finding.title}`,
-				finding.symptom ? `  症状：${finding.symptom.slice(0, 200)}` : "",
-				`回复 /correct <规则原文> 可让我永久记住。`,
-			].filter(Boolean).join("\n"));
-			return true;
-		}
-		if (finding.category === "ops") {
-			await this.opts.notify("admin-broadcast", [
-				`${ICON.info} 运维排查建议（自动反思）`,
-				`- ${finding.title}`,
-				finding.rootCauseHypothesis ? `  方向：${finding.rootCauseHypothesis.slice(0, 200)}` : "",
-				`可在本机执行 minipibot doctor 查看体检详情。`,
-			].filter(Boolean).join("\n"));
+		if (finding.category === "behavior" || finding.category === "ops") {
+			const nowMs = this.opts.now?.() ?? Date.now();
+			const cooldownMs = this.config.selfRepair.cooldownDays * 86_400_000;
+			const dedupKey = fingerprintOf(`${finding.category}:${finding.title}`);
+			const state = loadReflectionState(this.config);
+			const lastNotified = state.notified?.[dedupKey];
+			if (typeof lastNotified === "number" && nowMs - lastNotified < cooldownMs) {
+				log.info("[reflect] 同类建议冷却中，跳过重复推送:", finding.title.slice(0, 80));
+				return false;
+			}
+			const text = finding.category === "behavior"
+				? [
+					`${ICON.warn} 行为改进建议（自动反思）`,
+					`- ${finding.title}`,
+					finding.symptom ? `  症状：${finding.symptom.slice(0, 200)}` : "",
+					finding.suggestion ? `  建议规则：${finding.suggestion.slice(0, 260)}` : "",
+					`回复 /correct <规则原文> 可让我永久记住。`,
+				].filter(Boolean).join("\n")
+				: [
+					`${ICON.info} 运维排查建议（自动反思）`,
+					`- ${finding.title}`,
+					finding.rootCauseHypothesis ? `  方向：${finding.rootCauseHypothesis.slice(0, 200)}` : "",
+					`可在本机执行 minipibot doctor 查看体检详情。`,
+				].filter(Boolean).join("\n");
+			await this.opts.notify("admin-broadcast", text);
+			const nextNotified: Record<string, number> = {};
+			for (const [k, ts] of Object.entries(state.notified ?? {})) {
+				if (nowMs - ts < cooldownMs) nextNotified[k] = ts;
+			}
+			nextNotified[dedupKey] = nowMs;
+			state.notified = nextNotified;
+			saveReflectionState(this.config, state);
 			return true;
 		}
 		// code-defect：指纹去重 + 冷却治理（R1.2/G2）

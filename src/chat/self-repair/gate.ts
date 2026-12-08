@@ -11,7 +11,8 @@ import { splitCommand } from "../../ops/self-repair-install.ts";
 
 /**
  * BRD-012 R4：安装前验证门禁（宿主确定性执行，不经模型转译）+ R3 安全红线扫描。
- * - self：npm run build → npm test（二进制模式的 build-bin 试编挪到安装阶段单次执行，
+ * - self：npm run build → npm test -- --test-concurrency=1（单并发防 Pi 4 内存触顶 OOM；
+ *   二进制模式的 build-bin 试编挪到安装阶段单次执行，
  *   避免 Pi 2GB 双次编译——有意偏离 BRD R4.1 原文，资源纪律优先）；
  * - 外部项目：buildCmd? → testCmd?（缺 testCmd → noAutoTests，卡片强制人工确认）；
  * - 失败摘录脱敏限长，回喂修复子会话（≤2 轮自修迭代）。
@@ -44,7 +45,7 @@ export async function runGateChecks(deps: GateDeps, opts: { project: ResolvedPro
 	const steps: GateStep[] = [];
 	const project = opts.project;
 	const buildCmd = project.isSelf ? "npm run build" : project.buildCmd;
-	const testCmd = project.isSelf ? "npm test" : project.testCmd;
+	const testCmd = project.isSelf ? "npm test -- --test-concurrency=1" : project.testCmd;
 
 	for (const cmd of [buildCmd, testCmd].filter((c): c is string => !!c)) {
 		const started = Date.now();

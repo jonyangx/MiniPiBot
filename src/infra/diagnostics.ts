@@ -131,7 +131,7 @@ export function emitDiagnostic(event: Omit<DiagnosticEvent, "at">): void {
 /* ---------------- 读取（反思输入） ---------------- */
 
 /** 读最近 N 条诊断事件（含 .old 尾部；新在前不保证，按文件序返回最旧→最新）。 */
-export function readDiagnostics(stateDir: string, limit = 200): DiagnosticEvent[] {
+export function readDiagnostics(stateDir: string, limit = 200, sinceIso?: string): DiagnosticEvent[] {
 	const out: DiagnosticEvent[] = [];
 	const files = [`${diagnosticsFilePath(stateDir)}.old`, diagnosticsFilePath(stateDir)];
 	for (const file of files) {
@@ -142,7 +142,10 @@ export function readDiagnostics(stateDir: string, limit = 200): DiagnosticEvent[
 			try { out.push(JSON.parse(line) as DiagnosticEvent); } catch { /* 坏行跳过 */ }
 		}
 	}
-	return out.slice(-limit);
+	const filtered = sinceIso
+		? out.filter((e) => typeof e.at === "string" && e.at > sinceIso)
+		: out;
+	return filtered.slice(-limit);
 }
 
 /** 汇总为反思输入文本（类别分组、逐条一行、总量有界）。 */
@@ -166,7 +169,7 @@ export function summarizeDiagnostics(events: DiagnosticEvent[], maxChars = 8000)
  * 读取 logs/minipibot.log（含 .1）尾部，提取 [ERROR] 行，按消息模板去重计数。
  * 模板 = 去掉时间戳/数字/引号内长文本后的首段；不搬运全量日志。
  */
-export function sampleLogErrors(config: AppConfig, maxLines = 400, maxTemplates = 8): string {
+export function sampleLogErrors(config: AppConfig, maxLines = 400, maxTemplates = 8, sinceIso?: string): string {
 	const files = [
 		path.join(config.stateDir, "logs", "minipibot.log.1"),
 		path.join(config.stateDir, "logs", "minipibot.log"),
@@ -178,6 +181,10 @@ export function sampleLogErrors(config: AppConfig, maxLines = 400, maxTemplates 
 		try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
 		const errLines = raw.split("\n").filter((l) => l.includes("[ERROR]"));
 		for (const line of errLines.slice(-maxLines)) {
+			if (sinceIso) {
+				const matched = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)/.exec(line);
+				if (matched && matched[1]! <= sinceIso) continue;
+			}
 			seen += 1;
 			const template = logTemplate(line);
 			const entry = counts.get(template) ?? { count: 0, sample: line.slice(0, 240) };

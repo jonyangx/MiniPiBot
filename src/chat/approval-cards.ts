@@ -19,7 +19,7 @@ export interface ApprovalMessage {
 export interface ApprovalOutcomeEvent {
 	chatKey: string;
 	kind: "executed" | "denied" | "expired" | "superseded";
-	/** 待批内容形态（命令/脚本/挂载授权/任务工作单/计划卡/受管操作）。 */
+	/** 待批内容形态（命令/脚本/挂载授权/任务工作单/自修发布/计划卡/受管操作）。 */
 	pendingKind: PendingKind;
 	/** 待批内容摘要（命令文本或脚本首段，截断）。 */
 	command: string;
@@ -72,6 +72,7 @@ export interface ApprovalGateOptions {
 	mountGranted?: (host: string) => boolean;
 	executeMount?: (mount: { command: string; mode: "ro" | "rw"; scope: "once" | "session" | "always" }) => Promise<string>;
 	executeTask?: (taskId: string) => Promise<string>;
+	executeRepair?: (repairId: string) => Promise<string>;
 	executePlan?: (plan: { chatKey: string; goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }) => Promise<string>;
 	sandboxNote?: () => string | undefined;
 	telemetry?: ApprovalTelemetry;
@@ -87,8 +88,8 @@ export interface ApprovalGateOptions {
 	maxAlways?: number;
 }
 
-/** 待批内容形态（command/script/mount/task/plan 为 BRD-014 基线；managed 为 BRD-008 受管卡）。 */
-export type PendingKind = "command" | "script" | "mount" | "task" | "plan" | "managed";
+/** 待批内容形态（command/script/mount/task/repair/plan 为基线；managed 为 BRD-008 受管卡）。 */
+export type PendingKind = "command" | "script" | "mount" | "task" | "repair" | "plan" | "managed";
 
 export interface Waiter {
 	resolve: (outcome: WaitOutcome) => void;
@@ -212,7 +213,7 @@ export function formatExecutedReply(opts: {
 
 /** R2：卡片直推后的工具结果回执——模型知情但不再转述卡片内容，也不重复提交。 */
 export function approvalAck(command: string, kind: PendingKind, wakeup: boolean, seq?: number): string {
-	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : kind === "task" ? "任务工作单" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令";
+	const label = kind === "script" ? "脚本" : kind === "mount" ? "目录挂载授权" : kind === "task" ? "任务工作单" : kind === "repair" ? "自修发布" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令";
 	const display = command.replaceAll("`", "'").slice(0, 120);
 	const num = seq !== undefined ? `#${seq} ` : "";
 	const sync = wakeup
@@ -226,7 +227,7 @@ export function approvalAck(command: string, kind: PendingKind, wakeup: boolean,
 
 /** R1：审批结局 → 注入模型会话的摘要文本。 */
 export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
-	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : event.pendingKind === "task" ? "任务工作单" : event.pendingKind === "plan" ? "任务计划" : event.pendingKind === "managed" ? "受管操作" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
+	const what = `你此前请求审批的${event.pendingKind === "script" ? "脚本" : event.pendingKind === "mount" ? "目录挂载授权" : event.pendingKind === "task" ? "任务工作单" : event.pendingKind === "repair" ? "自修发布" : event.pendingKind === "plan" ? "任务计划" : event.pendingKind === "managed" ? "受管操作" : "命令"}（\`${event.command.replaceAll("`", "'").slice(0, 120)}\`）`;
 	switch (event.kind) {
 		case "executed": {
 			const detail = (event.result ?? "（无输出）").replaceAll("`", "'");
@@ -246,7 +247,7 @@ export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
 
 /** BRD-009 R2：结局分类唤醒策略。 */
 export function shouldResumeOnApproval(event: ApprovalOutcomeEvent): boolean {
-	return event.kind === "expired" || (event.kind === "executed" && event.pendingKind !== "task" && event.pendingKind !== "plan");
+	return event.kind === "expired" || (event.kind === "executed" && event.pendingKind !== "task" && event.pendingKind !== "repair" && event.pendingKind !== "plan");
 }
 
 export function approvalIdLine(approvalId?: string): string {
@@ -281,11 +282,11 @@ export function summaryCard(pendings: PendingCommand[], ttlMs: number, extraNote
 	const lines = pendings.map((p) => {
 		const icon = p.risk?.risk === "high" ? RISK.high : p.risk?.risk === "medium" ? RISK.medium : p.risk?.risk === "low" ? RISK.low : ICON.shell;
 		const display = p.kind === "command" ? `\n${formatApprovalCommand(p.command)}` : `\`${p.command.replaceAll("`", "'").slice(0, 160)}\``;
-		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "挂载" : p.kind === "task" ? "工作单" : p.kind === "plan" ? "计划" : p.kind === "managed" ? "受管" : "";
+		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "挂载" : p.kind === "task" ? "工作单" : p.kind === "repair" ? "自修" : p.kind === "plan" ? "计划" : p.kind === "managed" ? "受管" : "";
 		const idSuffix = p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : "";
 		return `#${p.seq} ${icon} ${kindLabel ? `${kindLabel} ` : ""}${display}${idSuffix}${p.snapshot ? `\n${formatApprovalContext(p.snapshot)}` : ""}${p.impact ? `\n${p.impact}` : ""}`;
 	});
-	const highCount = pendings.filter((p) => p.risk?.risk === "high" || p.kind === "script" || p.kind === "task" || p.kind === "plan" || p.kind === "managed").length;
+	const highCount = pendings.filter((p) => p.risk?.risk === "high" || p.kind === "script" || p.kind === "task" || p.kind === "repair" || p.kind === "plan" || p.kind === "managed").length;
 	return `${ICON.warn} MiniPiBot 有 ${pendings.length} 项请求等待你的确认：\n\n${lines.join("\n")}\n`
 		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
 		+ `${OPT.approve} 批量批准（不含高风险/计划/工作单）：/approve all\n`

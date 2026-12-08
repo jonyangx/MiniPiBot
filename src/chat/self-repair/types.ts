@@ -65,6 +65,8 @@ export interface SelfRepairDeps {
 	push: (chatKey: string, text: string) => Promise<void> | void;
 	/** 受控重启（serve 的 opsDeps.restart 闭包）。 */
 	restart: () => void;
+	/** 受控重启前延迟（默认 2000ms，留出 /approve 回执送达窗口；测试可传 0）。 */
+	restartDelayMs?: number;
 	/** 通道健康（重启后验收用；离线模式返回固定文案）。 */
 	platformHealth?: () => string;
 	bashGateFor?: (chatKey: string, fromUserid: string) => CodingBashGate | undefined;

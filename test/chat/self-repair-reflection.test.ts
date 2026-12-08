@@ -5,11 +5,11 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { fakeConfig } from "../helpers.ts";
 import {
-	collectEvidence, issueCard, parseFindings, recordTurnFailure, SelfReflection,
+	collectEvidence, hasEvidence, issueCard, parseFindings, recordTurnFailure, SelfReflection,
 	type Finding,
 } from "../../src/chat/self-repair/reflection.ts";
 import { fingerprintOf, IssueStore } from "../../src/ops/self-repair-store.ts";
-import { diagnosticsFilePath, readDiagnostics } from "../../src/infra/diagnostics.ts";
+import { diagnosticsFilePath, readDiagnostics, sampleLogErrors } from "../../src/infra/diagnostics.ts";
 
 function fixture(t: TestContext): string {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-test-"));
@@ -24,8 +24,8 @@ function reflection(dir: string, opts: { ask: (prompt: string) => Promise<string
 }
 
 /** 私有 runOnce 测试透传（单发现分流断言用）。 */
-const runOnce = (r: SelfReflection): Promise<Finding[]> =>
-	(r as unknown as { runOnce(): Promise<Finding[]> }).runOnce();
+const runOnce = (r: SelfReflection, opts?: { ignoreEmpty?: boolean }): Promise<Finding[]> =>
+	(r as unknown as { runOnce(opts?: { ignoreEmpty?: boolean }): Promise<Finding[]> }).runOnce(opts);
 
 const finding = (over: Partial<Finding> = {}): Finding => ({
 	category: "code-defect", title: "路由超时未释放会话", symptom: "活跃会话堆积",
@@ -62,9 +62,9 @@ test("SelfReflection.dispatch：三路分流——behavior/ops 通知、code-def
 		ask: async () => askQueue[call++] ?? '{"findings":[]}',
 		notify: async (chatKey, text) => { notifications.push({ chatKey, text }); },
 	});
-	await runOnce(ref2);
-	await runOnce(ref2);
-	await runOnce(ref2);
+	await runOnce(ref2, { ignoreEmpty: true });
+	await runOnce(ref2, { ignoreEmpty: true });
+	await runOnce(ref2, { ignoreEmpty: true });
 	assert.equal(notifications.length, 3);
 	assert.ok(notifications.every((n) => n.chatKey === "admin-broadcast"));
 	assert.match(notifications[0]!.text, /行为改进建议/);
@@ -84,8 +84,8 @@ test("code-defect 去重：同指纹合并不重复推送；冷却期内只计�
 		ask: async () => payload,
 		notify: async (_chat, text) => { notifications.push(text); },
 	});
-	await runOnce(ref);
-	await runOnce(ref); // 同指纹 → merged → 不推
+	await runOnce(ref, { ignoreEmpty: true });
+	await runOnce(ref, { ignoreEmpty: true }); // 同指纹 → merged → 不推
 	assert.equal(notifications.length, 1);
 	const store = new IssueStore(dir);
 	const issues = store.list();
@@ -93,7 +93,7 @@ test("code-defect 去重：同指纹合并不重复推送；冷却期内只计�
 	assert.equal(issues[0]!.occurrences, 2);
 	// dismiss 进入冷却 → 第三次反思不推送、只计数
 	store.dismiss(issues[0]!.id, 86_400_000);
-	await runOnce(ref);
+	await runOnce(ref, { ignoreEmpty: true });
 	assert.equal(notifications.length, 1);
 	assert.equal(store.list()[0]!.occurrences, 3);
 });
@@ -167,3 +167,141 @@ function mkdirLogs(dir: string, line: string): void {
 	mkdirSync(logs, { recursive: true });
 	writeFileSync(path.join(logs, "minipibot.log"), `${line}\n`);
 }
+
+test("behavior 通知包含 suggestion 建议规则；recordTurnFailure 将 errorMessage 写入诊断 summary", async (t) => {
+	const dir = fixture(t);
+	const notifications: string[] = [];
+	const ref = reflection(dir, {
+		ask: async () => JSON.stringify({
+			findings: [finding({
+				category: "behavior",
+				title: "回答冗长",
+				symptom: "多次输出超过千字",
+				suggestion: "回答简明扼要，优先给出结论与可执行命令。",
+			})],
+		}),
+		notify: async (_chat, text) => { notifications.push(text); },
+	});
+	await runOnce(ref);
+	assert.equal(notifications.length, 1);
+	assert.match(notifications[0]!, /行为改进建议/);
+	assert.match(notifications[0]!, /建议规则：回答简明扼要，优先给出结论与可执行命令。/);
+
+	// recordTurnFailure 将 errorMessage 写入诊断事件 summary
+	const config = fakeConfig(dir);
+	recordTurnFailure(config, "b:u:2", "请执行检查", "error", "ECONNRESET: upstream closed");
+	recordTurnFailure(config, "b:u:2", "超时测试", "timeout", "ignored for timeout");
+	const events = readDiagnostics(dir);
+	assert.equal(events.length, 2);
+	assert.match(events[0]!.summary, /对话轮次异常：error（ECONNRESET: upstream closed）/);
+	assert.equal(events[1]!.summary, "对话轮次异常：timeout");
+});
+
+test("behavior 与 ops 发现去重与冷却：冷却期内抑制重复推送，期满后重新允许", async (t) => {
+	const dir = fixture(t);
+	const config = fakeConfig(dir);
+	const cooldownMs = config.selfRepair.cooldownDays * 86_400_000;
+	let currentNow = new Date("2026-12-01T10:00:00.000Z").getTime();
+	const notifications: string[] = [];
+	const payload = JSON.stringify({
+		findings: [
+			finding({ category: "behavior", title: "输出格式不统一", suggestion: "统一使用列表输出" }),
+			finding({ category: "ops", title: "日志磁盘空间偏低", rootCauseHypothesis: "检查 /var/log 与 tmp 清理策略" }),
+		],
+	});
+	const ref = new SelfReflection({
+		config,
+		issues: new IssueStore(dir, () => currentNow),
+		ask: async () => payload,
+		notify: async (_chat, text) => { notifications.push(text); },
+		now: () => currentNow,
+	});
+
+	// 首次：behavior 和 ops 各推 1 条
+	await runOnce(ref, { ignoreEmpty: true });
+	assert.equal(notifications.length, 2);
+	assert.match(notifications[0]!, /建议规则：统一使用列表输出/);
+	assert.match(notifications[1]!, /运维排查建议/);
+
+	// 冷却期内（1 天后）：同标题 behavior 与 ops 均被抑制
+	currentNow += 86_400_000;
+	await runOnce(ref, { ignoreEmpty: true });
+	assert.equal(notifications.length, 2, "冷却期内不应重复推送");
+
+	// 冷却期满（满 cooldownDays 后）：重新允许推送
+	currentNow += cooldownMs;
+	await runOnce(ref, { ignoreEmpty: true });
+	assert.equal(notifications.length, 4, "冷却期满后应重新推送");
+
+	// 验证 reflection-state.json 持久化了两个指纹键
+	const stateRaw = JSON.parse(readFileSync(path.join(dir, "self-repair", "reflection-state.json"), "utf8")) as {
+		notified?: Record<string, number>;
+	};
+	assert.equal(stateRaw.notified?.[fingerprintOf("behavior:输出格式不统一")], currentNow);
+	assert.equal(stateRaw.notified?.[fingerprintOf("ops:日志磁盘空间偏低")], currentNow);
+});
+
+test("sinceIso 游标过滤旧诊断与旧日志；增量反思无新证据时跳过 LLM 调用", async (t) => {
+	const dir = fixture(t);
+	const config = fakeConfig(dir);
+	mkdirSync(path.join(dir, "diagnostics"), { recursive: true });
+	writeFileSync(diagnosticsFilePath(dir), [
+		JSON.stringify({ at: "2026-12-03T01:00:00.000Z", kind: "turn-failure", summary: "旧超时" }),
+		JSON.stringify({ at: "2026-12-03T03:00:00.000Z", kind: "tool-breaker", summary: "新熔断" }),
+	].join("\n") + "\n");
+	mkdirLogs(dir, [
+		"2026-12-03T01:00:00.000Z [ERROR] old boom error",
+		"2026-12-03T03:00:00.000Z [ERROR] fresh crash error",
+	].join("\n"));
+	writeFileSync(path.join(dir, "failure-queue.jsonl"), [
+		JSON.stringify({ at: "2026-12-03T01:00:00.000Z", reason: "timeout" }),
+		JSON.stringify({ at: "2026-12-03T03:00:00.000Z", reason: "error" }),
+	].join("\n") + "\n");
+
+	const cursor = "2026-12-03T02:00:00.000Z";
+	const filteredDiag = readDiagnostics(dir, 200, cursor);
+	assert.equal(filteredDiag.length, 1);
+	assert.equal(filteredDiag[0]!.summary, "新熔断");
+
+	const filteredLogs = sampleLogErrors(config, 400, 8, cursor);
+	assert.ok(!filteredLogs.includes("old boom error"));
+	assert.match(filteredLogs, /fresh crash error/);
+
+	const filteredEvidence = collectEvidence(config, cursor);
+	assert.ok(!filteredEvidence.includes("旧超时"));
+	assert.match(filteredEvidence, /新熔断/);
+	assert.match(filteredEvidence, /failure-queue 共 1 条：error×1/);
+	assert.equal(hasEvidence(config, cursor), true);
+	assert.equal(hasEvidence(config, "2026-12-03T04:00:00.000Z"), false);
+
+	// 增量运行：首次反思记录 lastCursorAt=04:00；再次反思（05:00，无新证据）跳过 ask；写入 06:00 新证据后（07:00）恢复调用 ask
+	let currentNow = new Date("2026-12-03T04:00:00.000Z").getTime();
+	const prompts: string[] = [];
+	const ref = new SelfReflection({
+		config,
+		issues: new IssueStore(dir, () => currentNow),
+		ask: async (prompt) => { prompts.push(prompt); return '{"findings":[]}'; },
+		notify: async () => {},
+		now: () => currentNow,
+	});
+
+	await runOnce(ref);
+	assert.equal(prompts.length, 1, "首次运行应调用 LLM");
+
+	currentNow = new Date("2026-12-03T05:00:00.000Z").getTime();
+	const skipped = await runOnce(ref);
+	assert.deepEqual(skipped, []);
+	assert.equal(prompts.length, 1, "无新证据时应跳过 LLM 调用");
+
+	// 新增一条 06:00 的诊断事件
+	writeFileSync(
+		diagnosticsFilePath(dir),
+		`${readFileSync(diagnosticsFilePath(dir), "utf8")}${JSON.stringify({ at: "2026-12-03T06:00:00.000Z", kind: "coding-failure", summary: "新增编码异常" })}\n`,
+	);
+	currentNow = new Date("2026-12-03T07:00:00.000Z").getTime();
+	await runOnce(ref);
+	assert.equal(prompts.length, 2, "出现新证据后应再次调用 LLM");
+	assert.match(prompts[1]!, /新增编码异常/);
+	assert.ok(!prompts[1]!.includes("旧超时"), "旧证据不应重复送入 LLM");
+	assert.ok(!prompts[1]!.includes("新熔断"), "游标之前的证据不应重复送入 LLM");
+});

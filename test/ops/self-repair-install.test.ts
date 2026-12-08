@@ -96,9 +96,14 @@ test("installSelfSource：D5——selfRepair.enabled 时保留 devDependencies�
 		return run(cmd, args, timeoutMs, cwd);
 	};
 	const enabled = { ...config, selfRepair: { ...config.selfRepair, enabled: true } };
-	await installSelfSource({ config: enabled, run: fakeRun }, tx);
+	const installed = await installSelfSource({ config: enabled, run: fakeRun }, tx);
 	assert.equal(npmCalls.length, 1);
 	assert.ok(!npmCalls[0]!.includes("--omit=dev"), "D5：自修启用时保留 devDependencies");
+	// 同文件系统备份位于 <repo>/.git/minipibot-repair-backups/<repairId>/node_modules.prev（对 git status 透明，避免 EXDEV）
+	const expectedBackup = path.join(repo, ".git", "minipibot-repair-backups", "rep-inst002", "node_modules.prev");
+	assert.equal(installed.backupNodeModules, expectedBackup);
+	assert.equal(readFileSync(path.join(expectedBackup, "probe.txt"), "utf8"), "prev\n");
+	assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim(), "", ".git 内备份不污染工作树");
 	// 备份与 npm-cache 调用形态（仅核对 npm 参数不含 cache 重定向——缓存由 pi-runtime 域管）
 	// 关闭自修 → omit=dev 回归
 	const { baseCommit: b2, worktree: w2, branch: br2 } = await repairFixture(stateDir, repo, "rep-inst003", "lockfile");
@@ -155,11 +160,12 @@ test("installSelfSource：主仓脏/ff 分歧 → fail-closed 拒装", async (t)
 	assert.match(diverged.rollbackReason ?? "", /fast-forward/);
 });
 
-test("installSelfBinary：构建→冒烟→备份→原子替换；缺 env fail", async (t) => {
+test("installSelfBinary：构建→冒烟→同步主仓→备份→原子替换→回滚同步恢复；缺 env/脏树 fail", async (t) => {
 	const { stateDir, repo, config } = fixture(t);
 	const executable = path.join(path.dirname(repo), "minipibot-bin");
 	writeFileSync(executable, "#!/bin/sh\necho old\n");
-	const tx: RepairTransaction = { ...baseTx(stateDir, repo, "rep-inst007", "a".repeat(40), worktreeOf(stateDir, "rep-inst007"), "autofix/x"), deployMode: "binary" };
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst007", "readme");
+	const tx: RepairTransaction = { ...baseTx(stateDir, repo, "rep-inst007", baseCommit, worktree, branch), deployMode: "binary" };
 	// 缺 MINIPIBOT_COMPILED_EXECUTABLE
 	const saved = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 	delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
@@ -167,9 +173,17 @@ test("installSelfBinary：构建→冒烟→备份→原子替换；缺 env fail
 	assert.equal(noEnv.phase, "failed");
 	process.env.MINIPIBOT_COMPILED_EXECUTABLE = executable;
 	try {
+		// 主仓脏 → fail-closed 拒装
+		writeFileSync(path.join(repo, "README.md"), "dirty edit\n");
+		const dirty = await installSelfBinary({ config, run }, tx);
+		assert.equal(dirty.phase, "failed");
+		assert.match(dirty.rollbackReason ?? "", /未提交改动/);
+		execFileSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore" });
+
 		let buildCalls = 0;
 		const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
-			if (cmd === "bash" && args[0]?.endsWith("build-bin.sh")) {
+			if (cmd === "git") return run(cmd, args, timeoutMs, cwd);
+			if ((cmd === "bash" && args[0]?.endsWith("build-bin.sh")) || (cmd === process.execPath && args[0]?.endsWith("build-bin.mjs"))) {
 				buildCalls++;
 				const outfile = args.find((a) => a.startsWith("--outfile="))!.slice("--outfile=".length);
 				writeFileSync(outfile, "#!/bin/sh\necho new\n");
@@ -180,15 +194,55 @@ test("installSelfBinary：构建→冒烟→备份→原子替换；缺 env fail
 		const installed = await installSelfBinary({ config, run: fakeRun }, tx);
 		assert.equal(installed.phase, "installing");
 		assert.equal(buildCalls, 1);
+		assert.equal(installed.fromCommit, baseCommit);
+		assert.ok(installed.toCommit && installed.toCommit !== baseCommit);
+		assert.equal(await headCommit(run, repo), installed.toCommit, "二进制安装应同步 ff-merge 主仓 HEAD");
+		assert.equal(readFileSync(path.join(repo, "README.md"), "utf8"), "fixed by rep-inst007\n");
 		assert.equal(readFileSync(executable, "utf8"), "#!/bin/sh\necho new\n", "二进制已原子替换");
 		assert.ok(installed.backupBinary && existsSync(installed.backupBinary), "旧二进制备份存在");
-		// 备份内容是旧版
 		assert.equal(readFileSync(installed.backupBinary!, "utf8"), "#!/bin/sh\necho old\n");
-		// 构建失败 → fail（不触碰现有二进制）
-		const tx2 = { ...tx, repairId: "rep-inst008", backupBinary: undefined };
-		const boom = await installSelfBinary({ config, run: async () => { throw new Error("build boom"); } }, tx2);
+
+		// 二进制模式 rollbackToBaseline 应同时恢复旧二进制与 repoDir HEAD
+		const rolled = await rollbackToBaseline({ config, run }, { repairId: "rep-inst007", reason: "二进制验收失败", manual: true });
+		assert.equal(rolled?.phase, "rolled-back");
+		assert.equal((rolled as RepairTransaction & { manualRollback?: boolean })?.manualRollback, true, "manual: true 应写入 manualRollback: true");
+		assert.equal(readFileSync(executable, "utf8"), "#!/bin/sh\necho old\n", "旧二进制已恢复");
+		assert.equal(await headCommit(run, repo), baseCommit, "repoDir HEAD 应同步回滚到 fromCommit");
+		assert.equal(readFileSync(path.join(repo, "README.md"), "utf8"), "base\n");
+
+		// 存在 scripts/build-bin.mjs 时优先使用 node 调用
+		const { baseCommit: bMjs, worktree: wMjs, branch: brMjs } = await repairFixture(stateDir, repo, "rep-inst007b", "readme");
+		mkdirSync(path.join(wMjs, "scripts"), { recursive: true });
+		writeFileSync(path.join(wMjs, "scripts", "build-bin.mjs"), "// stub\n");
+		let usedNodeMjs = false;
+		const mjsRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
+			if (cmd === "git") return run(cmd, args, timeoutMs, cwd);
+			if (cmd === process.execPath && args[0]?.endsWith("build-bin.mjs")) {
+				usedNodeMjs = true;
+				const outfile = args.find((a) => a.startsWith("--outfile="))!.slice("--outfile=".length);
+				writeFileSync(outfile, "#!/bin/sh\necho mjs\n");
+				return { stdout: "built", stderr: "" };
+			}
+			return { stdout: "help ok", stderr: "" };
+		};
+		const mjsTx: RepairTransaction = { ...baseTx(stateDir, repo, "rep-inst007b", bMjs, wMjs, brMjs), deployMode: "binary" };
+		const mjsInstalled = await installSelfBinary({ config, run: mjsRun }, mjsTx);
+		assert.equal(mjsInstalled.phase, "installing");
+		assert.equal(usedNodeMjs, true, "存在 scripts/build-bin.mjs 时应走 Node 构建入口");
+
+		// 构建失败 → fail（不触碰现有二进制与主仓）
+		const headBeforeBoom = await headCommit(run, repo);
+		const tx2 = { ...tx, repairId: "rep-inst008", worktreeDir: worktreeOf(stateDir, "rep-inst008"), backupBinary: undefined };
+		const boom = await installSelfBinary({
+			config,
+			run: async (cmd, args, timeoutMs, cwd) => {
+				if (cmd === "git") return run(cmd, args, timeoutMs, cwd);
+				throw new Error("build boom");
+			},
+		}, tx2);
 		assert.equal(boom.phase, "failed");
 		assert.match(boom.rollbackReason ?? "", /构建\/冒烟失败/);
+		assert.equal(await headCommit(run, repo), headBeforeBoom);
 	} finally {
 		if (saved === undefined) delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 		else process.env.MINIPIBOT_COMPILED_EXECUTABLE = saved;
@@ -281,16 +335,23 @@ test("cleanupRepairWorkspace + pruneBackups：worktree 清理与备份环形", a
 	await cleanupRepairWorkspace({ config, run }, { ...tx, worktreeDir: w2, branch: br2, repairId: "rep-inst014" }, false);
 	const gone = execFileSync("git", ["branch", "--list", br2], { cwd: repo, encoding: "utf8" });
 	assert.ok(!gone.includes("autofix"), "分支已删除");
-	// 备份环形：7 份只留 5
+	// 备份环形：7 份只留 5（stateDir 与 .git/minipibot-repair-backups 均受治理）
 	for (let i = 0; i < 7; i++) {
 		const dir = selfRepairPath(stateDir, "backups", `rep-bk-${i}`);
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(path.join(dir, "data.txt"), String(i));
+		const gitBk = path.join(repo, ".git", "minipibot-repair-backups", `rep-gbk-${i}`);
+		mkdirSync(gitBk, { recursive: true });
+		writeFileSync(path.join(gitBk, "data.txt"), String(i));
 	}
 	const removed = pruneBackups(stateDir, 5);
 	assert.equal(removed.length, 2);
 	assert.ok(!existsSync(selfRepairPath(stateDir, "backups", "rep-bk-0")));
 	assert.ok(existsSync(selfRepairPath(stateDir, "backups", "rep-bk-6")));
+	const { worktree: w3, branch: br3 } = await repairFixture(stateDir, repo, "rep-inst015", "readme");
+	await cleanupRepairWorkspace({ config, run }, { ...tx, worktreeDir: w3, branch: br3, repairId: "rep-inst015" }, false);
+	assert.ok(!existsSync(path.join(repo, ".git", "minipibot-repair-backups", "rep-gbk-0")));
+	assert.ok(existsSync(path.join(repo, ".git", "minipibot-repair-backups", "rep-gbk-6")));
 });
 
 function worktreeOf(stateDir: string, repairId: string): string {

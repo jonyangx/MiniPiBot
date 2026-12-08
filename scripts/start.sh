@@ -53,6 +53,8 @@ start() {
     # /update 的 git 守卫会失效）。固定 $HOME；仓库目录经 MINIPIBOT_REPO_DIR
     # （.env）或 config 侧 cwd 上溯解析。
     cd "$HOME"
+    MINIPIBOT_COMPILED_EXECUTABLE="$bin"
+    export MINIPIBOT_COMPILED_EXECUTABLE
     nohup "$bin" run >> "$log_file" 2>&1 </dev/null &
     pid=$!
     # 稳定窗口（约 3 秒）：进程在窗口内退出（配置/模型目录致命错误等）即判启动失败。
@@ -61,6 +63,11 @@ start() {
         sleep 0.5
         if ! identity=$(process_identity "$pid"); then
             printf 'MiniPiBot 启动失败（进程已退出），请查看 %s。\n' "$log_file" >&2
+            if grep -q '"phase": "restarting"' "$state_dir/self-repair/active.json" 2>/dev/null \
+                && [ -x "$script_dir/boot-guard.sh" ]; then
+                MINIPIBOT_BOOT_FAILED_FAST=1 MINIPIBOT_LAUNCH_MODE=launcher MINIPIBOT_COMPILED_EXECUTABLE="$bin" \
+                    nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
+            fi
             return 1
         fi
         remaining=$((remaining - 1))
@@ -71,7 +78,8 @@ start() {
     # BRD-012 R6/D4：自修事务处于 restarting 时拉起启动看门狗（就绪窗口内无握手即回滚）。
     if grep -q '"phase": "restarting"' "$state_dir/self-repair/active.json" 2>/dev/null \
         && [ -x "$script_dir/boot-guard.sh" ]; then
-        nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
+        MINIPIBOT_LAUNCH_MODE=launcher MINIPIBOT_COMPILED_EXECUTABLE="$bin" \
+            nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
     fi
     printf 'MiniPiBot 已在后台启动（PID %s），日志写入 %s。\n' "$pid" "$log_file"
 }

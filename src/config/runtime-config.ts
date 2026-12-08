@@ -232,6 +232,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		enabled: BOOL, timeoutMs: POSITIVE_INT, bootTimeoutS: INT_IN(10, 300), reviewTtlMs: POSITIVE_INT,
 		dailyQuota: POSITIVE_INT, cooldownDays: POSITIVE_INT, maxPerFingerprint: POSITIVE_INT, verifyTimeoutS: INT_IN(10, 600),
 		strictProtectedDeny: BOOL,
+		selfApplyMode: (v) => v === "patch-only" || v === "full",
 	},
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。

@@ -131,7 +131,7 @@ export class ApprovalStore {
 
 	/** 作用域匹配（R4）：命令走规范化匹配，脚本精确匹配；编码命令按 workspaceRoot 隔离。 */
 	scopeGranted(chatKey: string, kind: PendingKind, normalized: string, snapshot?: ExecutionSnapshot): boolean {
-		if (kind === "task" || kind === "plan" || kind === "managed") return false;
+		if (kind === "task" || kind === "repair" || kind === "plan" || kind === "managed") return false;
 		const always = this.loadAlways();
 		if (always.includes(normalized)) return true;
 		if (kind === "command" && always.some((entry) => !entry.includes("\n") && sameApprovedCommand(entry, normalized))) return true;

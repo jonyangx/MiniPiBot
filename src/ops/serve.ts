@@ -91,10 +91,25 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const runtime = await createBotRuntime(config, process.env[`${config.modelProvider.toUpperCase()}_API_KEY`]);
 	log.info("[model] selected", `${runtime.model.provider}/${runtime.model.id}`);
 	const toolset = buildChatToolset(config);
-	// 更新候选启动验证需等通道认证就绪再 confirm 事务（认证失败/超时 → 回滚）。
+	// 更新候选启动验证需等通道认证就绪再 confirm 事务（认证失败/超时 → 回滚）；
+	// 自修重启握手 / 回滚告警推送也复用通道认证状态（防未认证即写 boot-ready 或推送被静默丢弃）。
 	let authenticated: (() => void) | undefined;
 	let notifyRecoveredApprovals: (() => Promise<void>) | undefined;
 	let authenticationFailed: ((error: Error) => void) | undefined;
+	let resolveChannelReady: ((ready: boolean) => void) | undefined;
+	const channelReady = enabled ? new Promise<boolean>((resolve) => {
+		resolveChannelReady = resolve;
+	}) : undefined;
+	const waitForChannelReady = channelReady ? (timeoutMs: number): Promise<boolean> => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<boolean>((resolve) => {
+			timer = setTimeout(() => resolve(false), timeoutMs);
+			timer.unref?.();
+		});
+		return Promise.race([channelReady, timeout]).finally(() => {
+			if (timer) clearTimeout(timer);
+		});
+	} : undefined;
 	const authentication = enabled && candidateStateDir ? new Promise<void>((resolve, reject) => {
 		authenticated = resolve;
 		authenticationFailed = reject;
@@ -105,8 +120,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const client = enabled ? new WeComBotClient({
 		botId,
 		secret,
-		onAuthenticated: () => { authenticated?.(); void notifyRecoveredApprovals?.(); },
+		onAuthenticated: () => {
+			resolveChannelReady?.(true);
+			authenticated?.();
+			void notifyRecoveredApprovals?.();
+		},
 		onFatal: () => {
+			resolveChannelReady?.(false);
 			const reason = "企业微信连接终止";
 			if (candidateStateDir) {
 				authenticationFailed?.(new Error(reason));
@@ -124,6 +144,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	};
 
 	let selfRepair: SelfRepairManager | undefined;
+	let selfReflection: SelfReflection | undefined;
 	let gatewayHandle: GatewayHandle | undefined;
 	let stopping = false;
 
@@ -206,7 +227,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	if (config.selfRepair.enabled) {
 		const issues = new IssueStore(config.stateDir);
 		const governance = new GovernanceStore(config.stateDir);
-		const selfReflection = new SelfReflection({
+		selfReflection = new SelfReflection({
 			config,
 			ask: createOneShotAsk(config, runtime),
 			notify: async (_chatKey, text) => { await adminBroadcast(text); },
@@ -292,7 +313,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		appVersion: () => appVersion,
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		onStop: (chatKey) => { approvalEnvelopes?.void(chatKey); },
-		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason); },
+		onTurnResult: (chatKey, input, reason, errorMessage) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason, errorMessage); },
 		onTurnUsage: (chatKey, usage, model) => sessionIndex.recordUsage(chatKey, usage, model),
 		sessionUsage: (chatKey) => sessionIndex.peek(chatKey),
 		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
@@ -368,23 +389,18 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 
-	// BRD-012 R6：在通道与网关均就绪后再写 boot-ready 握手并触发异步验收（防通道初始化失败被误判就绪）。
-	const bootTx = readTransaction(config.stateDir);
-	if (bootTx?.phase === "restarting") {
-		writeBootReady(config, { repairId: bootTx.repairId, pid: process.pid, commit: appVersion });
-		selfRepair?.beginVerify(bootTx);
-		log.info("[self-repair] boot-ready 已写，重启后验收异步执行", { repairId: bootTx.repairId });
-	} else {
-		const pickup = surveyBootState(config);
-		if (pickup) {
-			void selfRepair?.handlePickup(pickup).catch((err: unknown) =>
-				log.error("[self-repair] pickup failed:", (err as Error).message));
-		}
-	}
+	// BRD-012 R6：异步等待通道认证就绪后再写 boot-ready 握手或推送回滚告警，不阻塞 sweeper/控制通道/信号注册。
+	void runSelfRepairBootHandoff({
+		config,
+		appVersion,
+		selfRepair,
+		waitForChannelReady,
+		isStopping: () => stopping,
+	}).catch((err: unknown) => log.error("[self-repair] boot handoff failed:", (err as Error).message));
 
 	const sweeper = startSweeper({
 		config, router, client, inbox, approvalGate,
-		memoryCandidates, postmortem, workflows, selfRepair, workflowManager,
+		memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager,
 		sessionIndex,
 	});
 
@@ -398,6 +414,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const shutdown = (signal: string, code = 0): void => {
 		if (stopping) return;
 		stopping = true;
+		resolveChannelReady?.(false);
 		log.info(`[minipibot] ${signal}, shutting down`);
 		scheduler.stop();
 		clearInterval(sweeper);
@@ -460,6 +477,54 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const removed = await withRuntimeLock(config.stateDir, async () => pruneOldRuntimes(config.stateDir))
 		.catch((error) => { log.warn("[sdk] 本次启动未清理旧 Pi 运行时:", error); return 0; });
 	if (removed) log.info(`[sdk] 已清理 ${removed} 个旧 Pi 运行时`);
+}
+
+/** 自修重启握手与状态接管参数（导出供单测直接验证通道门控语义）。 */
+export interface SelfRepairBootHandoffOpts {
+	config: AppConfig;
+	appVersion: string;
+	selfRepair?: Pick<SelfRepairManager, "beginVerify" | "handlePickup">;
+	/** 企微通道启用时提供：等待 WebSocket 认证完成（超时/致命断开返 false；离线模式不传）。 */
+	waitForChannelReady?: (timeoutMs: number) => Promise<boolean>;
+	isStopping?: () => boolean;
+}
+
+/**
+ * BRD-012 R6：自修重启后的就绪握手与回滚/残留状态接管。
+ * - phase=restarting：企微通道启用时必须等待 WebSocket 认证成功再写 boot-ready（超时/断开/停机拒写，交启动看门狗回滚）；
+ *   离线模式（无 waitForChannelReady）直接写 boot-ready。
+ * - phase=rolled-back：企微通道启用时先等认证完成再推送回滚告警，避免启动期推送被静默丢弃。
+ */
+export async function runSelfRepairBootHandoff(opts: SelfRepairBootHandoffOpts): Promise<void> {
+	const { config, appVersion, selfRepair, waitForChannelReady, isStopping } = opts;
+	const bootTx = readTransaction(config.stateDir);
+	if (bootTx?.phase === "restarting") {
+		if (waitForChannelReady) {
+			const waitMs = Math.max(5_000, Math.min(25_000, (config.selfRepair.bootTimeoutS - 3) * 1000));
+			const ready = await waitForChannelReady(waitMs);
+			if (!ready || isStopping?.()) {
+				log.error("[self-repair] 企微通道未在就绪窗口内完成认证，拒绝写入 boot-ready（交启动看门狗回滚）", { repairId: bootTx.repairId });
+				return;
+			}
+		} else if (isStopping?.()) {
+			return;
+		}
+		writeBootReady(config, { repairId: bootTx.repairId, pid: process.pid, commit: appVersion });
+		selfRepair?.beginVerify(bootTx);
+		log.info("[self-repair] boot-ready 已写，重启后验收异步执行", { repairId: bootTx.repairId });
+		return;
+	}
+	const pickup = surveyBootState(config);
+	if (!pickup) return;
+	if (pickup.kind === "rolled-back-alarm" && waitForChannelReady) {
+		await waitForChannelReady(30_000);
+		if (isStopping?.()) return;
+	}
+	try {
+		await selfRepair?.handlePickup(pickup);
+	} catch (err) {
+		log.error("[self-repair] pickup failed:", (err as Error).message);
+	}
 }
 
 /** 统一的致命错误收尾：serveMain 直接调用方（service-entry 薄壳）共用。 */

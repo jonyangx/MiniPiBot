@@ -69,6 +69,7 @@ export class SelfRepairManager {
 			getRouter: deps.getRouter,
 			push: (k, t) => this.push(k, t),
 			restart: deps.restart,
+			restartDelayMs: deps.restartDelayMs,
 			platformHealth: deps.platformHealth,
 			now: () => this.now(),
 			track: (task) => {
@@ -80,6 +81,16 @@ export class SelfRepairManager {
 	}
 
 	private now(): number { return this.deps.now?.() ?? Date.now(); }
+
+	private scheduleRestart(): void {
+		const delay = this.deps.restartDelayMs ?? 2000;
+		if (delay <= 0) {
+			this.deps.restart();
+			return;
+		}
+		const t = setTimeout(() => this.deps.restart(), delay);
+		t.unref();
+	}
 
 	private push(chatKey: string, text: string): Promise<void> {
 		return Promise.resolve(this.deps.push(chatKey, text)).catch((err) => {
@@ -198,9 +209,11 @@ export class SelfRepairManager {
 			if (issue && this.issues.isCoolingDown(issue.fingerprint) && !projectHint) {
 				return `${ICON.warn} 该 Issue 在冷却期内（重复修复被拦截）；确需修复请 /reflect fix ${issue.id} --project ${projectName} 显式指定。`;
 			}
+			const cooldownMs = this.config.selfRepair.cooldownDays * 86_400_000;
 			const gateCheck = this.governance.canStartRepair(fingerprint, {
 				dailyQuota: this.config.selfRepair.dailyQuota,
 				maxPerFingerprint: this.config.selfRepair.maxPerFingerprint,
+				cooldownMs,
 			});
 			if (!gateCheck.ok) return `${ICON.deny} ${gateCheck.reason}`;
 			if (this.deps.codingBusy?.()) {
@@ -219,13 +232,13 @@ export class SelfRepairManager {
 			const repairId = `rep-${createShortId()}`;
 			const baseCommit = await headCommit(this.run, project.repoDir);
 			const branch = `autofix/${issue?.id ?? "adhoc"}-${repairId.slice(-4)}`;
-			const worktreeDir = selfRepairPath(this.config.stateDir, "tmp", repairId);
+			const worktreeDir = path.join(this.config.tmpDir, "self-repair", repairId);
 			try {
 				await createWorktree(this.run, { repoDir: project.repoDir, worktreeDir, branch, baseCommit });
 			} catch (err) {
 				return `${ICON.warn} worktree 创建失败：${(err as Error).message}`;
 			}
-			nodeModulesSymlink(worktreeDir, project.repoDir);
+			nodeModulesSymlink(worktreeDir, project.repoDir, { isSelf: project.isSelf });
 			const record: RepairRecord = {
 				id: repairId,
 				issueId: issue?.id,
@@ -247,7 +260,7 @@ export class SelfRepairManager {
 			this.records.set(repairId, record);
 			this.recordStore.save(record);
 			if (issue) this.issues.markStatus(issue.id, "fixing", { lastRepairId: repairId });
-			this.governance.recordRepairStarted(fingerprint, repairId);
+			this.governance.recordRepairStarted(fingerprint, repairId, cooldownMs);
 			const ack = [
 				`${ICON.ok} 已启动受控修复 ${repairId}`,
 				`- 项目：${project.name}${project.isSelf ? `（${project.deployMode === "binary" ? "二进制" : "源码"}部署）` : ""}`,
@@ -366,6 +379,7 @@ export class SelfRepairManager {
 		const text = await runPiCodingAgent(deps, task, {
 			signal: ctx.signal,
 			timeoutMs: Math.min(remaining, this.config.codingTimeoutMs),
+			readOnly: stage === "analyze",
 		});
 		if (text.includes("编码任务已停止")) return { text, stopped: true };
 		if (/编码任务超时|编码任务未返回有效结果/.test(text)) return { text, failed: true };
@@ -462,7 +476,7 @@ export class SelfRepairManager {
 		});
 		const meta = { chatKey: record.chatKey, fromUserid: record.owner, isGroup: false };
 		const reply = await this.deps.approvalGate.request(meta, record.id, {
-			kind: "task",
+			kind: "repair",
 			why: `自修发布审阅（${record.id}）`,
 			card,
 			ttlMs: this.config.selfRepair.reviewTtlMs,
@@ -495,6 +509,7 @@ export class SelfRepairManager {
 			return this.releaseFailed(record, "存在活跃编码工作单，安装阶段需独占构建资源；请稍后重新发起。");
 		}
 		const tx = this.recordStore.toTx(record);
+		tx.deployMode = project.deployMode;
 		tx.phase = "installing";
 		writeTransaction(this.config.stateDir, tx);
 		let installed: typeof tx;
@@ -514,6 +529,7 @@ export class SelfRepairManager {
 			if (verified.ok) {
 				record.status = "delivered";
 				this.recordStore.save(record);
+				this.governance.recordRepairPublished(record.id);
 				this.governance.recordVerified();
 				archiveTransaction(this.config.stateDir, { ...installed, phase: "verified" });
 				if (record.issueId) this.issues.markStatus(record.issueId, "verified");
@@ -530,9 +546,10 @@ export class SelfRepairManager {
 				: `${ICON.error} 外部项目 ${project.name} 安装后验收失败：${verified.detail}（已回滚基线）`;
 		}
 		const bootTimeoutMs = this.config.selfRepair.bootTimeoutS * 1000;
+		this.governance.recordRepairPublished(record.id);
 		writeTransaction(this.config.stateDir, { ...installed, phase: "restarting", verifyDeadline: this.now() + bootTimeoutMs });
 		await this.push(record.chatKey, `${ICON.ok} 安装完成（${installed.fromCommit.slice(0, 10)} → ${installed.toCommit?.slice(0, 10)}），即将重启并自动验收（看门狗窗口 ${this.config.selfRepair.bootTimeoutS}s，失败自动回滚）。`);
-		this.deps.restart();
+		this.scheduleRestart();
 		return `${ICON.ok} 重启指令已发出。`;
 	}
 
@@ -562,6 +579,7 @@ export class SelfRepairManager {
 		} catch (err) {
 			return `${ICON.warn} 补丁导出失败：${(err as Error).message}（分支 ${record.branch} 已保留）`;
 		}
+		this.governance.recordRepairPublished(record.id);
 		if (record.issueId) this.issues.markStatus(record.issueId, "pending-release");
 		await this.push(record.chatKey, patchDeliveredMessage(record, patchFile, gate));
 		return `${ICON.ok} 补丁已交付：${patchFile}`;
@@ -573,7 +591,7 @@ export class SelfRepairManager {
 		this.verifier.beginVerify(tx, false);
 	}
 
-	async handlePickup(pickup: { kind: string; tx: { repairId: string; issueId?: string; chatKey: string; rollbackReason?: string; branch: string; fromCommit?: string; toCommit?: string; project: string; phase: string } }): Promise<void> {
+	async handlePickup(pickup: { kind: string; tx: { repairId: string; issueId?: string; chatKey: string; rollbackReason?: string; manualRollback?: boolean; branch: string; fromCommit?: string; toCommit?: string; project: string; phase: string } }): Promise<void> {
 		return this.verifier.handlePickup(pickup);
 	}
 

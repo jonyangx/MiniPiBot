@@ -104,17 +104,50 @@ test("unpushedCount / autofix 分支环形治理 / 磁盘预检", async (t) => {
 	assert.ok(diskFreeMb(repo) > 0);
 });
 
-test("nodeModulesSymlink：主仓无 node_modules 跳过；有则建立目录链接", async (t) => {
+test("nodeModulesSymlink：主仓无 node_modules 跳过；有则按 isSelf/.gitignore 决定是否链接", async (t) => {
 	const repo = await initRepo(t);
 	const wt = path.join(path.dirname(repo), "wt3");
 	await createWorktree(run, { repoDir: repo, worktreeDir: wt, branch: "autofix/nm", baseCommit: await headCommit(run, repo) });
-	nodeModulesSymlink(wt, repo); // 主仓无 node_modules → no-op
+	assert.equal(nodeModulesSymlink(wt, repo, { isSelf: true }), false); // 主仓无 node_modules → no-op
 	assert.ok(!existsSync(path.join(wt, "node_modules")));
 	mkdirSync(path.join(repo, "node_modules"), { recursive: true });
 	writeFileSync(path.join(repo, "node_modules", "index.js"), "module.exports = 1;\n");
-	nodeModulesSymlink(wt, repo);
+	assert.equal(nodeModulesSymlink(wt, repo, { isSelf: true }), true);
 	assert.ok(existsSync(path.join(wt, "node_modules", "index.js")));
 	await removeWorktree(run, repo, wt, { force: true });
+});
+
+test("nodeModulesSymlink：外部项目仅忽略 node_modules/ 时跳过链接，裸 node_modules 或 isSelf 保留", async (t) => {
+	// 1) 外部项目 .gitignore 仅有 node_modules/（带尾部斜杠不忽略符号链接）→ 跳过并清理链接，工作树保持干净
+	const slashRepo = await initRepo(t, "slash-repo");
+	writeFileSync(path.join(slashRepo, ".gitignore"), "node_modules/\n");
+	await exec("git", ["add", ".gitignore"], { cwd: slashRepo });
+	await exec("git", ["commit", "-q", "-m", "ignore with trailing slash"], { cwd: slashRepo });
+	mkdirSync(path.join(slashRepo, "node_modules"), { recursive: true });
+	writeFileSync(path.join(slashRepo, "node_modules", "pkg.js"), "export {};\n");
+	const slashWt = path.join(path.dirname(slashRepo), "wt-slash");
+	await createWorktree(run, { repoDir: slashRepo, worktreeDir: slashWt, branch: "autofix/nm-slash", baseCommit: await headCommit(run, slashRepo) });
+	assert.equal(nodeModulesSymlink(slashWt, slashRepo), false, "外部项目仅忽略 node_modules/ 时应撤回符号链接");
+	assert.ok(!existsSync(path.join(slashWt, "node_modules")), "撤回后不应残留 node_modules 符号链接");
+	assert.equal(await isClean(run, slashWt), true, "外部项目 worktree 应保持干净");
+	// 同仓库但 isSelf: true → 允许保留符号链接
+	assert.equal(nodeModulesSymlink(slashWt, slashRepo, { isSelf: true }), true);
+	assert.ok(existsSync(path.join(slashWt, "node_modules", "pkg.js")));
+	await removeWorktree(run, slashRepo, slashWt, { force: true });
+
+	// 2) 外部项目 .gitignore 写裸 node_modules（可忽略符号链接）→ 保留链接且工作树干净
+	const bareRepo = await initRepo(t, "bare-repo");
+	writeFileSync(path.join(bareRepo, ".gitignore"), "node_modules\n");
+	await exec("git", ["add", ".gitignore"], { cwd: bareRepo });
+	await exec("git", ["commit", "-q", "-m", "ignore bare node_modules"], { cwd: bareRepo });
+	mkdirSync(path.join(bareRepo, "node_modules"), { recursive: true });
+	writeFileSync(path.join(bareRepo, "node_modules", "pkg.js"), "export {};\n");
+	const bareWt = path.join(path.dirname(bareRepo), "wt-bare");
+	await createWorktree(run, { repoDir: bareRepo, worktreeDir: bareWt, branch: "autofix/nm-bare", baseCommit: await headCommit(run, bareRepo) });
+	assert.equal(nodeModulesSymlink(bareWt, bareRepo), true, "外部项目写裸 node_modules 时应保留符号链接");
+	assert.ok(existsSync(path.join(bareWt, "node_modules", "pkg.js")));
+	assert.equal(await isClean(run, bareWt), true, "裸 node_modules 被 git 忽略，worktree 保持干净");
+	await removeWorktree(run, bareRepo, bareWt, { force: true });
 });
 
 test("splitCommand：空白切分直跑 argv，shell 元字符拒绝", () => {

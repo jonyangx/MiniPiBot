@@ -230,12 +230,13 @@ export class ApprovalGate {
 		const now = this.now();
 
 		let supersededNote: string | undefined;
-		if (kind === "script" || kind === "task" || kind === "plan") {
+		if (kind === "script" || kind === "task" || kind === "repair" || kind === "plan") {
 			for (const existing of this.pendingsOf(meta.chatKey)) {
 				if (existing.kind !== kind) continue;
 				log.info("[approval] superseded pending", { chatKey: meta.chatKey, old: existing.command.slice(0, 120), kind: existing.kind });
 				this.settleWithoutRun(existing, "superseded");
-				supersededNote = `${ICON.note} 注意：此审批卡已替换你之前的待批请求（${existing.kind === "script" ? "脚本" : existing.kind === "task" ? "任务工作单" : "任务计划"} #${existing.seq}），旧请求不会执行。`;
+				const oldLabel = existing.kind === "script" ? "脚本" : existing.kind === "task" ? "任务工作单" : existing.kind === "repair" ? "自修发布" : "任务计划";
+				supersededNote = `${ICON.note} 注意：此审批卡已替换你之前的待批请求（${oldLabel} #${existing.seq}），旧请求不会执行。`;
 			}
 		} else {
 			const duplicate = kind === "managed"
@@ -449,6 +450,9 @@ export class ApprovalGate {
 		}
 		if ((pending.kind === "task" || pending.kind === "plan") && scope !== "once") {
 			return `${ICON.info} 任务工作单是一次性计划批准：请直接回复 /approve（批准整单并开始执行）或 /deny（取消）。`;
+		}
+		if (pending.kind === "repair" && scope !== "once") {
+			return `${ICON.info} 自修发布审阅卡仅支持一次性批准：请直接回复 /approve（批准安装发布）或 /deny（取消）。`;
 		}
 		if (pending.kind === "managed" && scope !== "once" && !(pending.allowedScopes ?? ["once"]).includes(scope)) {
 			const id = pending.approvalId ? ` /approve ${pending.approvalId}` : "";
@@ -695,7 +699,7 @@ export class ApprovalGate {
 			return reply;
 		} catch (error) {
 			const kind = pending.kind;
-			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
+			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "repair" ? "自修发布" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
 			this.waiters.settle(pending, { status: "approved", output: reply, exitCode: 1 });
 			this.emit(meta.chatKey, "executed", pending, reply);
 			return reply;
@@ -733,7 +737,7 @@ export class ApprovalGate {
 		const render = (p: PendingCommand): string => {
 			const remaining = Math.max(0, Math.round((p.expires - this.now()) / 1000));
 			const display = p.command.replaceAll("`", "'").slice(0, 100);
-			const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "plan" ? "任务计划" : p.kind === "managed" ? "受管操作" : "命令";
+			const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "repair" ? "自修发布" : p.kind === "plan" ? "任务计划" : p.kind === "managed" ? "受管操作" : "命令";
 			const idSuffix = p.kind === "managed" && p.approvalId ? `；批准/取消需显式回复 /approve ${p.approvalId}（裸 /approve 不结算）` : "";
 			return `#${p.seq} ${kindLabel} \`${display}\`（约 ${remaining} 秒后自动取消）${idSuffix}`;
 		};

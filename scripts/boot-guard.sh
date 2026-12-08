@@ -6,13 +6,14 @@
 # systemd 模式：ExecStartPost= 调用同一脚本（D4：两套部署形态回滚语义一致）。
 #
 # 行为：active.json 非 restarting → 直接退出；否则在新进程就绪窗口
-# （MINIPIBOT_REPAIR_BOOT_TIMEOUT_S，默认 30s）内轮询 boot-ready.json：
+# （优先 active.json verifyDeadline 剩余时间 clamp [10, 300]，否则 MINIPIBOT_REPAIR_BOOT_TIMEOUT_S 默认 30s）内轮询 boot-ready.json：
 #   - 匹配 repairId 且 pid 存活 → 就绪成功，退出 0（验收由新进程 TS 侧继续）；
-#   - 进程退出 / 崩溃 / 超时未就绪 → 判定启动失败：
-#     1) backupBinary 存在 → 纯 shell mv 先恢复旧二进制（belt-and-braces，
-#        不依赖可能损坏的新代码）；
-#     2) exec 新代码的 `self-repair boot-rollback`（git/node_modules 回滚 + 事务置 rolled-back）；
-#     3) 重新拉起旧版本（start.sh start），systemd 场景 exit 1 交 Restart=always。
+#   - 快速失败信号（MINIPIBOT_BOOT_FAILED_FAST=1）/ 进程退出 / 崩溃 / 超时未就绪 → 判定启动失败：
+#     1) 超时且进程仍挂死 → SIGTERM（最多等 5s）→ SIGKILL；
+#     2) backupBinary 存在 → 纯 shell mv 先恢复旧二进制（belt-and-braces，不依赖可能损坏的新代码）；
+#     3) 调用 TS 侧 `self-repair boot-rollback`（git/node_modules 回滚 + 事务置 rolled-back）；
+#     4) TS 侧不可用/失败时纯 shell git reset --hard + node_modules 还原 + active.json 改写兜底；
+#     5) 重新拉起旧版本（按 launch_mode / bin / node），systemd 场景（INVOCATION_ID 非空）exit 1 交 Restart=always。
 set -u
 
 state_dir="${MINIPIBOT_STATE_DIR:-$HOME/.minipibot}"
@@ -39,48 +40,121 @@ pid_alive() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null
 }
 
+read_pid_file() {
+    [ -f "$1" ] || return 0
+    _p=$(num_field pid "$1")
+    if [ -z "$_p" ]; then
+        read -r _p _ < "$1" 2>/dev/null || _p=""
+    fi
+    case "$_p" in
+        ''|0|*[!0-9]*) return 0 ;;
+        *) printf '%s\n' "$_p" ;;
+    esac
+}
+
 [ -f "$active" ] || exit 0
 phase=$(field phase "$active")
 [ "$phase" = "restarting" ] || exit 0
 
+mkdir -p "$state_dir/logs" 2>/dev/null || true
+
 repair_id=$(field repairId "$active")
 backup_binary=$(field backupBinary "$active")
-log "watchdog armed: repairId=$repair_id timeout=${timeout_s}s"
+from_commit=$(field fromCommit "$active")
+backup_nm=$(field backupNodeModules "$active")
 
-launcher_pid=""
-if [ -f "$state_dir/launcher.pid" ]; then
-    read -r launcher_pid _ < "$state_dir/launcher.pid" 2>/dev/null || launcher_pid=""
+active_repo=$(field repoDir "$active")
+if [ -n "$active_repo" ]; then
+    repo_dir="$active_repo"
+elif [ -n "${MINIPIBOT_REPO_DIR:-}" ]; then
+    repo_dir="$MINIPIBOT_REPO_DIR"
+else
+    repo_dir="$(cd "$script_dir/.." && pwd)"
 fi
 
-elapsed=0
-while [ "$elapsed" -lt "$timeout_s" ]; do
-    if [ -f "$ready" ]; then
-        ready_id=$(field repairId "$ready")
-        ready_pid=$(num_field pid "$ready")
-        if [ -z "$ready_pid" ]; then ready_pid=$(field pid "$ready"); fi
-        if [ "$ready_id" = "$repair_id" ] && pid_alive "$ready_pid"; then
-            log "boot-ready OK (pid=$ready_pid); verify handed to new process"
-            exit 0
+verify_deadline=$(num_field verifyDeadline "$active")
+if [ -n "$verify_deadline" ]; then
+    case "$verify_deadline" in
+        ????*) deadline_s="${verify_deadline%???}" ;;
+        *) deadline_s=0 ;;
+    esac
+    now_s=$(date +%s 2>/dev/null || printf '0')
+    rem=$((deadline_s - now_s))
+    if [ "$rem" -lt 10 ]; then
+        timeout_s=10
+    elif [ "$rem" -gt 300 ]; then
+        timeout_s=300
+    else
+        timeout_s="$rem"
+    fi
+fi
+
+log "watchdog armed: repairId=$repair_id timeout=${timeout_s}s repo=$repo_dir"
+
+launcher_pid=$(read_pid_file "$state_dir/launcher.pid")
+daemon_pid=$(read_pid_file "$state_dir/minipibot.pid")
+launch_mode="${MINIPIBOT_LAUNCH_MODE:-}"
+if [ -z "$launch_mode" ]; then
+    if [ -n "$launcher_pid" ] || [ -f "$state_dir/launcher.pid" ]; then
+        launch_mode="launcher"
+    elif [ -n "$daemon_pid" ] || [ -f "$state_dir/minipibot.pid" ]; then
+        launch_mode="daemon"
+    fi
+fi
+target_pid="${launcher_pid:-$daemon_pid}"
+
+if [ "${MINIPIBOT_BOOT_FAILED_FAST:-0}" = "1" ]; then
+    log "fast-fail signalled by launcher"
+else
+    elapsed=0
+    while [ "$elapsed" -lt "$timeout_s" ]; do
+        if [ -f "$ready" ]; then
+            ready_id=$(field repairId "$ready")
+            ready_pid=$(num_field pid "$ready")
+            if [ -z "$ready_pid" ]; then ready_pid=$(field pid "$ready"); fi
+            if [ "$ready_id" = "$repair_id" ] && pid_alive "$ready_pid"; then
+                log "boot-ready OK (pid=$ready_pid); verify handed to new process"
+                exit 0
+            fi
+        fi
+        if [ -z "$target_pid" ]; then
+            launcher_pid=$(read_pid_file "$state_dir/launcher.pid")
+            daemon_pid=$(read_pid_file "$state_dir/minipibot.pid")
+            target_pid="${launcher_pid:-$daemon_pid}"
+        fi
+        # 新进程已死（目标 pid 消失且无就绪标记）→ 立即判定失败
+        if [ -n "$target_pid" ] && ! pid_alive "$target_pid" && [ ! -f "$ready" ]; then
+            log "new process died before ready (pid=$target_pid)"
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    if [ "$elapsed" -ge "$timeout_s" ]; then
+        log "timeout waiting for boot-ready (${timeout_s}s)"
+        if [ -n "$target_pid" ] && pid_alive "$target_pid"; then
+            log "terminating hung process (pid=$target_pid)"
+            kill -TERM "$target_pid" 2>/dev/null || true
+            kill_wait=0
+            while [ "$kill_wait" -lt 5 ] && pid_alive "$target_pid"; do
+                sleep 1
+                kill_wait=$((kill_wait + 1))
+            done
+            if pid_alive "$target_pid"; then
+                log "force killing hung process (pid=$target_pid)"
+                kill -KILL "$target_pid" 2>/dev/null || true
+            fi
         fi
     fi
-    # 新进程已死（launcher pid 消失且无就绪标记）→ 立即判定失败
-    if [ -n "$launcher_pid" ] && ! pid_alive "$launcher_pid" && [ ! -f "$ready" ]; then
-        log "new process died before ready (pid=$launcher_pid)"
-        break
-    fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-done
-
-if [ "$elapsed" -ge "$timeout_s" ]; then
-    log "timeout waiting for boot-ready (${timeout_s}s)"
 fi
 
 # —— 启动失败，回滚 ——
-if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "${MINIPIBOT_COMPILED_EXECUTABLE:-}" ]; then
+exec_target="${MINIPIBOT_COMPILED_EXECUTABLE:-$bin}"
+if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "$exec_target" ]; then
     log "restoring backup binary via same-dir staging + atomic mv (shell-level)"
-    tmp_restore="${MINIPIBOT_COMPILED_EXECUTABLE}.rollback.$$"
-    if cp -f "$backup_binary" "$tmp_restore" && chmod 0755 "$tmp_restore" && mv -f "$tmp_restore" "$MINIPIBOT_COMPILED_EXECUTABLE"; then
+    tmp_restore="${exec_target}.rollback.$$"
+    if cp -f "$backup_binary" "$tmp_restore" && chmod 0755 "$tmp_restore" && mv -f "$tmp_restore" "$exec_target"; then
         log "binary restore OK"
     else
         rm -f "$tmp_restore" 2>/dev/null || true
@@ -88,20 +162,64 @@ if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "${MINIPIBOT_COMPI
     fi
 fi
 
+rollback_ok=0
 log "invoking self-repair boot-rollback (TS side)"
 if [ -x "$bin" ]; then
-    MINIPIBOT_STATE_DIR="$state_dir" "$bin" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || log "boot-rollback CLI FAILED (exit $?)"
-elif [ -n "${MINIPIBOT_REPO_DIR:-}" ] && [ -f "$MINIPIBOT_REPO_DIR/src/cli/index.ts" ] && command -v node >/dev/null 2>&1; then
-    MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$MINIPIBOT_REPO_DIR" node --experimental-strip-types "$MINIPIBOT_REPO_DIR/src/cli/index.ts" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || log "boot-rollback node fallback FAILED (exit $?)"
+    rc=0
+    MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$repo_dir" "$bin" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        rollback_ok=1
+    else
+        log "boot-rollback CLI FAILED (exit $rc)"
+    fi
+elif [ -n "$repo_dir" ] && [ -f "$repo_dir/src/cli/index.ts" ] && command -v node >/dev/null 2>&1; then
+    rc=0
+    MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$repo_dir" node --experimental-strip-types "$repo_dir/src/cli/index.ts" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        rollback_ok=1
+    else
+        log "boot-rollback node fallback FAILED (exit $rc)"
+    fi
 else
-    log "binary $bin not executable; git-side rollback skipped"
+    log "TS boot-rollback CLI unavailable (bin=$bin, repo=$repo_dir)"
 fi
 
-# 重新拉起旧版本（systemd 环境下由 exit 1 触发 Restart=always，不重复拉起 start.sh）
+if [ "$rollback_ok" = "0" ] && [ -n "$from_commit" ] && [ -d "$repo_dir/.git" ] && command -v git >/dev/null 2>&1; then
+    log "running pure-shell git fallback rollback to $from_commit"
+    if git -C "$repo_dir" reset --hard "$from_commit" >> "$log_file" 2>&1; then
+        if [ -n "$backup_nm" ] && [ -d "$backup_nm" ]; then
+            rm -rf "$repo_dir/node_modules" 2>/dev/null || true
+            mv -f "$backup_nm" "$repo_dir/node_modules" 2>/dev/null || log "node_modules restore FAILED"
+        fi
+        tmp_active="${active}.rollback.$$"
+        if sed 's/"phase"[[:space:]]*:[[:space:]]*"restarting"/"phase": "rolled-back"/' "$active" > "$tmp_active" 2>/dev/null; then
+            chmod 0600 "$tmp_active" 2>/dev/null || true
+            mv -f "$tmp_active" "$active" 2>/dev/null || rm -f "$tmp_active" 2>/dev/null || true
+        else
+            rm -f "$tmp_active" 2>/dev/null || true
+        fi
+        rm -f "$ready" 2>/dev/null || true
+        rollback_ok=1
+        log "pure-shell fallback rollback OK"
+    else
+        log "pure-shell git reset FAILED"
+    fi
+fi
+
+# 重新拉起旧版本（systemd 环境下由 exit 1 触发 Restart=always，不重复拉起）
 if [ -z "${INVOCATION_ID:-}" ]; then
-    log "relaunching previous version"
-    if [ -x "$script_dir/start.sh" ]; then
+    log "relaunching previous version (mode=${launch_mode:-auto})"
+    if [ "$launch_mode" = "launcher" ] && [ -x "$script_dir/start.sh" ]; then
+        wait_lock=0
+        while [ -d "$state_dir/.launcher.lock" ] && [ "$wait_lock" -lt 5 ]; do
+            sleep 1
+            wait_lock=$((wait_lock + 1))
+        done
         "$script_dir/start.sh" start >> "$log_file" 2>&1 || true
+    elif [ -x "$bin" ]; then
+        MINIPIBOT_STATE_DIR="$state_dir" "$bin" start >> "$log_file" 2>&1 || true
+    elif [ -f "$repo_dir/src/cli/index.ts" ] && command -v node >/dev/null 2>&1; then
+        MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$repo_dir" node --experimental-strip-types "$repo_dir/src/cli/index.ts" start >> "$log_file" 2>&1 || true
     fi
 fi
 exit 1

@@ -11,7 +11,7 @@ import { SelfRepairManager, type RepairPhaseRunner } from "../../src/chat/self-r
 import { hostExec, type HostRun } from "../../src/ops/self-repair-git.ts";
 import {
 	fingerprintOf, GovernanceStore, IssueStore, readHistory, readTransaction,
-	saveProjects, selfRepairPath,
+	saveProjects, selfRepairPath, writeTransaction,
 } from "../../src/ops/self-repair-store.ts";
 import { fakeConfig } from "../helpers.ts";
 
@@ -55,7 +55,13 @@ function makeRepo(t: TestContext, name: string): string {
 }
 
 /** 一次性搭建 manager 全套依赖（真实 git + 注入 runPhase/run/审批门/路由）。 */
-function setup(t: TestContext, opts: { failNpmTestTimes?: number; strictProtectedDeny?: boolean; platformHealth?: string } = {}): Harness {
+function setup(t: TestContext, opts: {
+	failNpmTestTimes?: number;
+	strictProtectedDeny?: boolean;
+	platformHealth?: string;
+	selfApplyMode?: "full" | "patch-only";
+	restartDelayMs?: number;
+} = {}): Harness {
 	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-srmgr-state-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 	const config = { ...fakeConfig(stateDir), repoDir: "/placeholder" } as ReturnType<typeof fakeConfig>;
@@ -65,7 +71,12 @@ function setup(t: TestContext, opts: { failNpmTestTimes?: number; strictProtecte
 	}));
 	const repo = makeRepo(t, "self");
 	config.repoDir = repo;
-	config.selfRepair = { ...config.selfRepair, enabled: true, strictProtectedDeny: opts.strictProtectedDeny ?? false };
+	config.selfRepair = {
+		...config.selfRepair,
+		enabled: true,
+		strictProtectedDeny: opts.strictProtectedDeny ?? false,
+		...(opts.selfApplyMode ? { selfApplyMode: opts.selfApplyMode } : {}),
+	};
 	let testFailures = opts.failNpmTestTimes ?? 0;
 	const run: HostRun = async (cmd, args, timeoutMs, cwd) => {
 		if (cmd === "git") return hostExec(cmd, args, timeoutMs, cwd);
@@ -100,6 +111,7 @@ function setup(t: TestContext, opts: { failNpmTestTimes?: number; strictProtecte
 		getRouter: (() => ({ note: (_k: string, n: string) => h.notes.push(n) })) as unknown as () => ChatRouter,
 		push: async (_key, text) => { h.pushes.push(text); },
 		restart: () => { h.restarts++; },
+		restartDelayMs: opts.restartDelayMs ?? 0,
 		platformHealth: () => opts.platformHealth ?? "wecom: 已连接",
 		runPhase,
 		run,
@@ -176,7 +188,7 @@ test("命令注册表：selfRepair.command() 注入 ChatRouter——/reflect 宿
 /* ---------------- 全流程（self 源码模式） ---------------- */
 
 test("全流程：/reflect fix → 审阅卡 → 安装 → 重启 → 验收通过归档", async (t) => {
-	const h = setup(t);
+	const h = setup(t, { selfApplyMode: "full" });
 	const cmd = h.manager.command();
 	const ack = await cmd.execute(adminCtx, "/reflect fix README 描述缺失导致回归说明不足");
 	assert.match(ack, /已启动受控修复 rep-/);
@@ -184,14 +196,17 @@ test("全流程：/reflect fix → 审阅卡 → 安装 → 重启 → 验收通
 	const repairId = h.gate.calls[0]!.command;
 	assert.match(repairId, /^rep-/);
 	const req = h.gate.calls[0]!;
-	assert.equal(req.opts?.kind, "task");
+	assert.equal(req.opts?.kind, "repair");
 	assert.ok((req.opts?.card as string).includes("diff --stat"));
 	assert.match(req.opts?.card as string, /npm run build/);
 	assert.match(req.opts?.card as string, /自动回滚/);
 	assert.deepEqual(h.stages, ["analyze", "fix"]);
-	assert.equal(recordOf(h.stateDir, repairId).status, "pending-approval");
+	const rec = recordOf(h.stateDir, repairId);
+	assert.equal(rec.status, "pending-approval");
+	assert.equal(rec.worktreeDir, path.join(h.stateDir, "tmp", "self-repair", repairId), "worktree 落在 <stateDir>/tmp/self-repair/<repairId>");
+	assert.ok(existsSync(rec.worktreeDir as string), "待审批时 worktree 存在");
 	const gov = new GovernanceStore(h.stateDir);
-	assert.equal(gov.snapshot().dailyCount.count, 1);
+	assert.equal(gov.snapshot().dailyCount.count, 0, "未发布前不扣每日配额");
 	assert.match(h.manager.statusLine(), /pending-approval/);
 	// 单飞：在途时再发起被拒
 	assert.match(await cmd.execute(adminCtx, "/reflect fix 又一个问题"), /已有修复在途/);
@@ -199,7 +214,9 @@ test("全流程：/reflect fix → 审阅卡 → 安装 → 重启 → 验收通
 	assert.match(await h.manager.executeTask(repairId), /重启指令已发出/);
 	await waitFor(() => readTransaction(h.stateDir)?.phase === "restarting");
 	assert.equal(h.restarts, 1);
+	assert.equal(gov.snapshot().dailyCount.count, 1, "安装发布后计入每日配额");
 	const tx = readTransaction(h.stateDir)!;
+	assert.equal(tx.deployMode, "source");
 	assert.equal(headOf(h.repo), tx.toCommit, "主仓已前进到修复提交");
 	// 新进程就绪 → 验收（doctor + 通道健康；无目标测试文件）
 	h.manager.beginVerify({ repairId });
@@ -212,6 +229,27 @@ test("全流程：/reflect fix → 审阅卡 → 安装 → 重启 → 验收通
 	assert.ok(gov.snapshot().lastPublishedAt !== undefined);
 	assert.ok(h.notes.some((n) => n.includes("已发布并验收通过")), "router.note 回注");
 	assert.ok(h.pushes.some((p) => p.includes("验收通过")));
+});
+
+test("self 默认 patch-only：交付分支与补丁，不出审阅卡不重启，并扣每日配额", async (t) => {
+	const h = setup(t);
+	assert.equal(h.config.selfRepair.selfApplyMode, "patch-only");
+	const cmd = h.manager.command();
+	const ack = await cmd.execute(adminCtx, "/reflect fix self 默认 patch-only 验证");
+	assert.match(ack, /patch-only 模式/);
+	await waitFor(() => h.pushes.some((p) => p.includes("patch-only 修复完成")));
+	assert.equal(h.gate.calls.length, 0, "默认 patch-only 不出审阅卡");
+	assert.equal(h.restarts, 0, "默认 patch-only 不触发重启");
+	const ids = repairIds(h.stateDir);
+	assert.equal(ids.length, 1);
+	const repairId = ids[0]!;
+	const rec = recordOf(h.stateDir, repairId);
+	assert.equal(rec.status, "delivered");
+	assert.equal(rec.worktreeDir, path.join(h.stateDir, "tmp", "self-repair", repairId));
+	const patchFile = selfRepairPath(h.stateDir, "patches", `${repairId}.patch`);
+	assert.ok(existsSync(patchFile), "补丁文件已落盘");
+	assert.match(readFileSync(patchFile, "utf8"), /diff --git/);
+	assert.equal(new GovernanceStore(h.stateDir).snapshot().dailyCount.count, 1, "补丁交付计入每日配额");
 });
 
 /* ---------------- 红线（R3.3） ---------------- */
@@ -227,13 +265,14 @@ test("红线 strictProtectedDeny：触碰受保护文件 → fail-closed 拦截�
 	assert.equal(h.gate.calls.length, 0);
 });
 
-test("红线标红：strict 关闭时进审阅卡标红；/deny 后取消不安装", async (t) => {
-	const h = setup(t);
+test("红线标红：strict 关闭时进审阅卡标红；/deny 后取消不安装且不扣每日配额", async (t) => {
+	const h = setup(t, { selfApplyMode: "full" });
 	h.setFixTarget("tools/bash.ts");
 	const cmd = h.manager.command();
 	await cmd.execute(adminCtx, "/reflect fix bash 工具缺陷");
 	await waitFor(() => h.gate.calls.length > 0);
 	const repairId = h.gate.calls[0]!.command;
+	assert.equal(h.gate.calls[0]!.opts?.kind, "repair");
 	const card = h.gate.calls[0]!.opts?.card as string;
 	assert.match(card, /高风险触碰/);
 	assert.match(card, /tools\/bash\.ts/);
@@ -241,12 +280,13 @@ test("红线标红：strict 关闭时进审阅卡标红；/deny 后取消不安�
 	assert.equal(recordOf(h.stateDir, repairId).status, "cancelled");
 	assert.ok(h.pushes.some((p) => p.includes("未获批准")));
 	assert.equal(readTransaction(h.stateDir), undefined);
+	assert.equal(new GovernanceStore(h.stateDir).snapshot().dailyCount.count, 0, "取消修复不消耗每日配额");
 });
 
 /* ---------------- 门禁循环（R4） ---------------- */
 
 test("门禁失败 → 摘录回喂 fix-retry（1 次）→ 通过后进审阅卡", async (t) => {
-	const h = setup(t, { failNpmTestTimes: 1 });
+	const h = setup(t, { failNpmTestTimes: 1, selfApplyMode: "full" });
 	const cmd = h.manager.command();
 	await cmd.execute(adminCtx, "/reflect fix 门禁重试场景");
 	await waitFor(() => h.gate.calls.length > 0);
@@ -256,8 +296,8 @@ test("门禁失败 → 摘录回喂 fix-retry（1 次）→ 通过后进审阅�
 	assert.equal(recordOf(h.stateDir, repairId).status, "pending-approval");
 });
 
-test("门禁持续失败 → 两次重试后终止不安装", async (t) => {
-	const h = setup(t, { failNpmTestTimes: 99 });
+test("门禁持续失败 → 两次重试后终止不安装且不扣每日配额", async (t) => {
+	const h = setup(t, { failNpmTestTimes: 99, selfApplyMode: "full" });
 	const cmd = h.manager.command();
 	await cmd.execute(adminCtx, "/reflect fix 持续失败场景");
 	await waitFor(() => repairIds(h.stateDir).length > 0 && recordOf(h.stateDir, repairIds(h.stateDir)[0]!).status === "failed", 30_000);
@@ -265,6 +305,7 @@ test("门禁持续失败 → 两次重试后终止不安装", async (t) => {
 	assert.match(failed.reason ?? "", /门禁持续失败/);
 	assert.deepEqual(h.stages, ["analyze", "fix", "fix-retry", "fix-retry"]);
 	assert.equal(h.gate.calls.length, 0);
+	assert.equal(new GovernanceStore(h.stateDir).snapshot().dailyCount.count, 0, "失败修复不消耗每日配额");
 });
 
 /* ---------------- patch-only（R8） ---------------- */
@@ -288,7 +329,7 @@ test("patch-only 项目：交付补丁与分支，不出审阅卡不安装", asy
 /* ---------------- 验收失败 → 自动回滚 → pickup 告警（R6/R7） ---------------- */
 
 test("验收失败 → 回滚基线 + pickup 告警计数 + 冻结 + resume 解冻", async (t) => {
-	const h = setup(t, { platformHealth: "fatal: 通道连接失败" });
+	const h = setup(t, { selfApplyMode: "full", platformHealth: "fatal: 通道连接失败" });
 	const cmd = h.manager.command();
 	await cmd.execute(adminCtx, "/reflect fix 验收失败场景");
 	await waitFor(() => h.gate.calls.length > 0);
@@ -315,12 +356,70 @@ test("验收失败 → 回滚基线 + pickup 告警计数 + 冻结 + resume 解�
 	assert.ok(!/冻结/.test(h.manager.statusLine()));
 });
 
+test("人工回滚：manualRollback + handlePickup 不增加连续回滚计数、不冻结流水线、不重复记自动回滚事件", async (t) => {
+	const h = setup(t, { selfApplyMode: "full" });
+	const cmd = h.manager.command();
+	await cmd.execute(adminCtx, "/reflect fix 人工回滚验证场景");
+	await waitFor(() => h.gate.calls.length > 0);
+	const repairId = h.gate.calls[0]!.command;
+	await h.manager.executeTask(repairId);
+	await waitFor(() => readTransaction(h.stateDir)?.phase === "restarting");
+	const txBefore = readTransaction(h.stateDir)!;
+	h.manager.beginVerify({ repairId });
+	await waitFor(() => readTransaction(h.stateDir) === undefined, 30_000);
+	// 预置 1 次历史自动回滚——若人工回滚误计入 consecutiveRollbacks 将立即触发 ≥2 冻结
+	const gov = new GovernanceStore(h.stateDir);
+	gov.recordRollback("历史自动回滚");
+	assert.equal(gov.snapshot().consecutiveRollbacks, 1);
+	assert.equal(gov.snapshot().paused, false);
+	// 管理员执行 /reflect rollback
+	const reply = await cmd.execute(adminCtx, `/reflect rollback ${repairId}`);
+	assert.match(reply, /回滚完成，服务重启中/);
+	assert.equal(headOf(h.repo), txBefore.fromCommit, "主仓已恢复到基线提交");
+	const rolledTx = readTransaction(h.stateDir)!;
+	assert.equal(rolledTx.phase, "rolled-back");
+	assert.equal(rolledTx.manualRollback, true);
+	// 重启后 pickup 接管人工回滚事务
+	await h.manager.handlePickup({ kind: "rolled-back-alarm", tx: rolledTx });
+	assert.equal(readTransaction(h.stateDir), undefined, "人工回滚事务已归档清理");
+	assert.equal(gov.snapshot().consecutiveRollbacks, 1, "人工回滚不得累加连续回滚计数");
+	assert.equal(gov.snapshot().paused, false, "人工回滚不得冻结流水线");
+	assert.ok(h.pushes.some((p) => p.includes(`人工回滚 ${repairId} 已重启生效`)));
+	const evoFile = path.join(h.stateDir, "evolution.jsonl");
+	if (existsSync(evoFile)) {
+		const evo = readFileSync(evoFile, "utf8");
+		assert.match(evo, /self-repair-manual-rollback/);
+		assert.ok(!evo.includes("self-repair-rolled-back"), "不得重复写入自动回滚事件");
+	}
+});
+
+test("验收 HEAD 校验：主仓 HEAD 与 tx.toCommit 不一致时 fail-closed 回滚", async (t) => {
+	const h = setup(t, { selfApplyMode: "full" });
+	const cmd = h.manager.command();
+	await cmd.execute(adminCtx, "/reflect fix HEAD 校验场景");
+	await waitFor(() => h.gate.calls.length > 0);
+	const repairId = h.gate.calls[0]!.command;
+	await h.manager.executeTask(repairId);
+	await waitFor(() => readTransaction(h.stateDir)?.phase === "restarting");
+	const tx = readTransaction(h.stateDir)!;
+	// 篡改事务单目标提交，模拟重启后主仓未落到预期提交
+	writeTransaction(h.stateDir, { ...tx, toCommit: "0000000000000000000000000000000000000000" });
+	h.manager.beginVerify({ repairId });
+	await waitFor(() => readTransaction(h.stateDir)?.phase === "rolled-back", 30_000);
+	assert.match(readTransaction(h.stateDir)!.rollbackReason ?? "", /HEAD 校验失败/);
+	assert.equal(headOf(h.repo), tx.fromCommit);
+});
+
 /* ---------------- 治理与命令辅助 ---------------- */
 
-test("治理：每日配额耗尽拦截 startRepair", async (t) => {
+test("治理：每日配额耗尽拦截 startRepair（仅发布消耗，启动不消耗）", async (t) => {
 	const h = setup(t);
 	const gov = new GovernanceStore(h.stateDir);
-	for (let i = 0; i < h.config.selfRepair.dailyQuota; i++) gov.recordRepairStarted(`fp-${i}`, `rep-q${i}`);
+	// 仅 start 不耗配额
+	for (let i = 0; i < h.config.selfRepair.dailyQuota; i++) gov.recordRepairStarted(`fp-s-${i}`, `rep-s${i}`);
+	assert.equal(gov.snapshot().dailyCount.count, 0);
+	// 发布才耗配额
+	for (let i = 0; i < h.config.selfRepair.dailyQuota; i++) gov.recordRepairPublished(`rep-q${i}`);
 	assert.match(await h.manager.command().execute(adminCtx, "/reflect fix 配额耗尽"), /每日自修发布上限/);
 });
 

@@ -122,6 +122,7 @@ process.stdout.write(unit
   .replace(/^ExecStart=\/usr\/bin\/node(?= )/m, () => `ExecStart=${word(node)}`)
   .replace(/^ExecStartPost=\/opt\/minipibot\/scripts\/boot-guard\.sh$/m, () => `ExecStartPost=${word(path.join(dir, "scripts", "boot-guard.sh"))}`)
   .replace(/^ReadWritePaths=\/opt\/minipibot$/m, () => `ReadWritePaths=${word(dir)}`)
+  .replace(/^Environment=MINIPIBOT_REPO_DIR=\/opt\/minipibot$/m, () => `Environment=${word(`MINIPIBOT_REPO_DIR=${dir}`)}`)
   .replace(/^Environment=MINIPIBOT_STATE_DIR=.*$/m, (line) => `${line}\nEnvironment=${word(`MINIPIBOT_UPDATE_REF=${ref}`)}`));
 NODE
 sudo install -m 0644 "$unit_file" /etc/systemd/system/minipibot.service

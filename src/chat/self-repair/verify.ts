@@ -1,7 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { AppConfig } from "../../config/config.ts";
 import { redactText } from "../../infra/diagnostics.ts";
 import { log } from "../../infra/logger.ts";
-import { pruneAutofixBranches, type HostRun } from "../../ops/self-repair-git.ts";
+import { headCommit, pruneAutofixBranches, type HostRun } from "../../ops/self-repair-git.ts";
 import {
 	cleanupRepairWorkspace,
 	rollbackToBaseline,
@@ -33,6 +35,7 @@ export interface VerifierDeps {
 	getRouter: () => ChatRouter;
 	push: (chatKey: string, text: string) => Promise<void>;
 	restart: () => void;
+	restartDelayMs?: number;
 	platformHealth?: () => string;
 	now: () => number;
 	track: (task: Promise<void>) => void;
@@ -47,6 +50,16 @@ export class SelfRepairVerifier {
 
 	constructor(deps: VerifierDeps) {
 		this.deps = deps;
+	}
+
+	private scheduleRestart(): void {
+		const delay = this.deps.restartDelayMs ?? 2000;
+		if (delay <= 0) {
+			this.deps.restart();
+			return;
+		}
+		const t = setTimeout(() => this.deps.restart(), delay);
+		t.unref();
 	}
 
 	/** 外部项目验收（无自重启）；失败自动回滚并归档 active.json 避免下次重启重复计回滚。 */
@@ -88,8 +101,21 @@ export class SelfRepairVerifier {
 		this.deps.track(task);
 	}
 
-	private async runVerifySuite(tx: { verifyDeadline?: number; targetTestFiles?: string[]; repoDir: string }): Promise<{ ok: boolean; detail: string }> {
+	private async runVerifySuite(tx: { verifyDeadline?: number; targetTestFiles?: string[]; repoDir: string; toCommit?: string }): Promise<{ ok: boolean; detail: string }> {
 		const details: string[] = [];
+		// 0) HEAD 校验（fail-closed：确认新版本提交已真正落地主仓）
+		if (tx.toCommit && tx.repoDir && fs.existsSync(path.join(tx.repoDir, ".git"))) {
+			let currentHead: string;
+			try {
+				currentHead = await headCommit(this.deps.run, tx.repoDir);
+			} catch (err) {
+				return { ok: false, detail: `HEAD 校验失败：${summarize((err as Error).message, 200)}` };
+			}
+			if (currentHead !== tx.toCommit) {
+				return { ok: false, detail: `HEAD 校验失败：当前 ${currentHead.slice(0, 10)} 与目标提交 ${tx.toCommit.slice(0, 10)} 不一致` };
+			}
+			details.push(`HEAD：${currentHead.slice(0, 10)}`);
+		}
 		// 1) doctor 核心项（fail-closed：runDoctor 异常直接判失败，不静默当通过）。
 		let checks: Array<{ status: string; label: string; detail: string }>;
 		try {
@@ -167,7 +193,7 @@ export class SelfRepairVerifier {
 	}
 
 	/** 启动 pickup（serve 启动序调用）。 */
-	async handlePickup(pickup: { kind: string; tx: { repairId: string; issueId?: string; chatKey: string; rollbackReason?: string; branch: string; fromCommit?: string; toCommit?: string; project: string; phase: string } }): Promise<void> {
+	async handlePickup(pickup: { kind: string; tx: { repairId: string; issueId?: string; chatKey: string; rollbackReason?: string; manualRollback?: boolean; branch: string; fromCommit?: string; toCommit?: string; project: string; phase: string } }): Promise<void> {
 		if (pickup.kind === "resume-verify") {
 			this.beginVerify(pickup.tx, false);
 			return;
@@ -192,6 +218,17 @@ export class SelfRepairVerifier {
 		if (pickup.kind === "rolled-back-alarm") {
 			const tx = pickup.tx;
 			const record = this.deps.records.get(tx.repairId) ?? this.deps.recordStore.load(tx.repairId);
+			if (tx.manualRollback) {
+				if (record && record.status !== "failed") {
+					record.status = "failed";
+					record.reason = tx.rollbackReason ?? "管理员 /reflect rollback";
+					this.deps.recordStore.save(record);
+				}
+				if (tx.issueId) this.deps.issues.markStatus(tx.issueId, "rolled-back");
+				await this.deps.push(tx.chatKey, `${ICON.ok} 人工回滚 ${tx.repairId} 已重启生效：已恢复至 ${tx.fromCommit?.slice(0, 10) ?? "上一版本"}。`);
+				archiveTransaction(this.deps.config.stateDir, tx as never);
+				return;
+			}
 			if (record && record.status !== "failed") {
 				record.status = "failed";
 				record.reason = tx.rollbackReason ?? "启动失败自动回滚";
@@ -238,13 +275,14 @@ export class SelfRepairVerifier {
 		const tx = await rollbackToBaseline({ config: this.deps.config, run: this.deps.run }, {
 			repairId: target,
 			reason: "管理员 /reflect rollback",
+			manual: true,
 		});
 		if (!tx) return `${ICON.warn} 未找到可回滚的发布记录${target ? `（${target}）` : ""}。`;
 		const { logEvolution } = await import("../evolution.ts");
 		logEvolution(this.deps.config, "self-repair-manual-rollback", `人工回滚 ${tx.repairId}（${tx.project}）`);
 		if (tx.project === "self") {
 			await this.deps.push(chatKey, `${ICON.ok} 人工回滚已执行（${tx.repairId}）：恢复 ${tx.fromCommit?.slice(0, 10) ?? "备份版本"}，即将重启验证。`);
-			this.deps.restart();
+			this.scheduleRestart();
 			return `${ICON.ok} 回滚完成，服务重启中。`;
 		}
 		archiveTransaction(this.deps.config.stateDir, { ...tx, phase: "rolled-back" });

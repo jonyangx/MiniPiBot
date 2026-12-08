@@ -57,6 +57,8 @@ export interface SelfRepairConfig {
 	verifyTimeoutS: number;
 	/** D3 保守开关：受保护安全文件被触碰时直接硬拒（默认 false = 允许补丁 + 强制标红 + 禁免审） */
 	strictProtectedDeny: boolean;
+	/** self 项目的默认交付模式：默认 "patch-only"（Pi 4 更安全，只交付修复分支/补丁）；"full" 显式开启本地安装与自动重启闭环 */
+	selfApplyMode: "patch-only" | "full";
 }
 
 export interface AppConfig {
@@ -512,6 +514,13 @@ export function loadConfig(): AppConfig {
 			maxPerFingerprint: layeredInt("MINIPIBOT_REPAIR_MAX_PER_FINGERPRINT", "selfRepair", "maxPerFingerprint", 2),
 			verifyTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_VERIFY_TIMEOUT_S", "selfRepair", "verifyTimeoutS", 60, 10, 600),
 			strictProtectedDeny: layeredBool("MINIPIBOT_REPAIR_STRICT_PROTECTED_DENY", "selfRepair", "strictProtectedDeny", false),
+			selfApplyMode: (() => {
+				const raw = envKey("MINIPIBOT_REPAIR_SELF_APPLY_MODE")
+					?? (typeof fromJson("selfRepair", "selfApplyMode") === "string" ? String(fromJson("selfRepair", "selfApplyMode")) : undefined)
+					?? "patch-only";
+				if (raw === "patch-only" || raw === "full") return raw;
+				throw new Error(`MINIPIBOT_REPAIR_SELF_APPLY_MODE/selfRepair.selfApplyMode must be "patch-only" or "full": ${raw}`);
+			})(),
 		},
 		workflowTimezone,
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),

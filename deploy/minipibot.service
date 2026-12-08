@@ -30,6 +30,7 @@ BindReadOnlyPaths=-/home/minipibot/.ssh
 ReadWritePaths=/opt/minipibot
 PrivateTmp=true
 Environment=MINIPIBOT_STATE_DIR=/home/minipibot/.minipibot
+Environment=MINIPIBOT_REPO_DIR=/opt/minipibot
 Environment=GIT_TERMINAL_PROMPT=0
 # 离线模式（不连企业微信、仅定时任务）：Environment=MINIPIBOT_WECOM_ENABLED=0
 #

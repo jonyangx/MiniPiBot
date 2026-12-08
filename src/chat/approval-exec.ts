@@ -100,6 +100,10 @@ export async function executePending(
 	} else if (kind === "task") {
 		if (!options.executeTask) throw new Error("任务工作单未启用（需审批模式 + 通道形态）。");
 		reply = await options.executeTask(command);
+	} else if (kind === "repair") {
+		const runner = options.executeRepair ?? options.executeTask;
+		if (!runner) throw new Error("自修发布执行器未启用（需审批模式 + 通道形态）。");
+		reply = await runner(command);
 	} else if (kind === "plan") {
 		if (!options.executePlan || !pending.plan) throw new Error("任务计划不可用。");
 		reply = await options.executePlan({ chatKey: meta.chatKey, ...pending.plan });

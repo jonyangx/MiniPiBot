@@ -266,21 +266,24 @@ export function saveProjects(stateDir: string, projects: ProjectConfig[]): void 
 	writeStore(projectsFilePath(stateDir), { projects });
 }
 
-/** 路径校验（复用 workspaces.ts 规则）：realpath、git 仓库、不覆盖 HOME/stateDir。 */
-export function validateProjectRepo(repoDir: string, stateDir: string): string {
+/** 路径校验（复用 workspaces.ts 规则）：realpath、不覆盖 HOME、git 仓库、不与 stateDir 重叠。 */
+export function validateProjectRepo(repoDir: string, stateDir: string, homeDir = os.homedir()): string {
 	let real: string;
 	try { real = fs.realpathSync(repoDir); } catch {
 		throw new Error(`项目目录不存在或不可解析：${repoDir}`);
 	}
 	const st = fs.statSync(real);
 	if (!st.isDirectory()) throw new Error(`项目路径不是目录：${real}`);
+	let homeReal: string;
+	try { homeReal = fs.realpathSync(homeDir); } catch { homeReal = path.resolve(homeDir); }
+	if (containsPath(real, homeReal)) {
+		throw new Error(`项目路径不允许覆盖用户主目录：${real}`);
+	}
 	if (!fs.existsSync(path.join(real, ".git"))) {
 		throw new Error(`项目路径不是 git 仓库（缺 .git）：${real}`);
 	}
-	if (containsPath(real, os.homedir()) || containsPath(os.homedir(), real)) {
-		throw new Error(`项目路径不允许覆盖用户主目录：${real}`);
-	}
-	const stateReal = fs.realpathSync(stateDir);
+	let stateReal: string;
+	try { stateReal = fs.realpathSync(stateDir); } catch { stateReal = path.resolve(stateDir); }
 	if (containsPath(real, stateReal) || containsPath(stateReal, real)) {
 		throw new Error(`项目路径不允许与状态目录重叠：${real}`);
 	}
@@ -298,7 +301,7 @@ export function resolveProject(config: AppConfig, name?: string): ResolvedProjec
 		return {
 			name: "self",
 			repoDir,
-			applyMode: "full",
+			applyMode: config.selfRepair.selfApplyMode ?? "patch-only",
 			isSelf: true,
 			deployMode: process.env.MINIPIBOT_COMPILED_EXECUTABLE ? "binary" : "source",
 		};
@@ -314,6 +317,11 @@ export function resolveProject(config: AppConfig, name?: string): ResolvedProjec
 
 /* ================= R7：治理状态（熔断/配额/冻结） ================= */
 
+export interface FingerprintAttempt {
+	count: number;
+	updatedAt: number;
+}
+
 export interface GovernanceState {
 	/** 连续 2 次回滚后冻结；/reflect resume 解冻。 */
 	paused: boolean;
@@ -321,11 +329,27 @@ export interface GovernanceState {
 	consecutiveRollbacks: number;
 	/** 每日发布配额计数 { day: YYYY-MM-DD, count }。 */
 	dailyCount: { day: string; count: number };
-	/** 指纹 → 已进入修复次数。 */
-	fingerprintAttempts: Record<string, number>;
+	/** 指纹 → 已进入修复次数与最近尝试时间（兼容旧盘 number 条目）。 */
+	fingerprintAttempts: Record<string, FingerprintAttempt>;
 	/** 最近一次发布时间（人工回滚提示用）。 */
 	lastPublishedAt?: number;
 	lastRepairId?: string;
+}
+
+function normalizeFingerprintAttempts(raw: unknown): Record<string, FingerprintAttempt> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, FingerprintAttempt> = {};
+	for (const [fp, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+			out[fp] = { count: v, updatedAt: 0 };
+		} else if (v && typeof v === "object" && !Array.isArray(v)) {
+			const rec = v as { count?: unknown; updatedAt?: unknown };
+			const count = typeof rec.count === "number" && Number.isFinite(rec.count) && rec.count >= 0 ? rec.count : 0;
+			const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) && rec.updatedAt >= 0 ? rec.updatedAt : 0;
+			out[fp] = { count, updatedAt };
+		}
+	}
+	return out;
 }
 
 export class GovernanceStore {
@@ -351,8 +375,7 @@ export class GovernanceStore {
 			dailyCount: raw.dailyCount && typeof raw.dailyCount === "object"
 				? raw.dailyCount as GovernanceState["dailyCount"]
 				: { day: "", count: 0 },
-			fingerprintAttempts: raw.fingerprintAttempts && typeof raw.fingerprintAttempts === "object"
-				? raw.fingerprintAttempts as Record<string, number> : {},
+			fingerprintAttempts: normalizeFingerprintAttempts(raw.fingerprintAttempts),
 			lastPublishedAt: typeof raw.lastPublishedAt === "number" ? raw.lastPublishedAt : undefined,
 			lastRepairId: typeof raw.lastRepairId === "string" ? raw.lastRepairId : undefined,
 		};
@@ -370,27 +393,44 @@ export class GovernanceStore {
 		return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 	}
 
+	private effectiveAttempts(entry: FingerprintAttempt | undefined, cooldownMs?: number): number {
+		if (!entry || entry.count <= 0) return 0;
+		if (entry.updatedAt > 0 && cooldownMs && cooldownMs > 0 && (this.now() - entry.updatedAt >= cooldownMs)) {
+			return 0;
+		}
+		return entry.count;
+	}
+
 	/** 能否进入修复流程：冻结 / 每日配额 / 指纹冷却与次数上限。 */
-	canStartRepair(fingerprint: string, opts: { dailyQuota: number; maxPerFingerprint: number }): { ok: boolean; reason?: string } {
+	canStartRepair(fingerprint: string, opts: { dailyQuota: number; maxPerFingerprint: number; cooldownMs?: number }): { ok: boolean; reason?: string } {
 		const state = this.snapshot();
 		if (state.paused) return { ok: false, reason: `自修流水线已冻结（${state.pauseReason ?? "连续回滚"}）；请管理员执行 /reflect resume 解冻。` };
 		const day = this.today();
 		const count = state.dailyCount.day === day ? state.dailyCount.count : 0;
 		if (count >= opts.dailyQuota) return { ok: false, reason: `已达每日自修发布上限（${count}/${opts.dailyQuota}），明日再试。` };
-		const attempts = state.fingerprintAttempts[fingerprint] ?? 0;
+		const attempts = this.effectiveAttempts(state.fingerprintAttempts[fingerprint], opts.cooldownMs);
 		if (attempts >= opts.maxPerFingerprint) {
 			return { ok: false, reason: `该问题指纹已进入修复 ${attempts} 次（上限 ${opts.maxPerFingerprint}），已冷却；请人工排查。` };
 		}
 		return { ok: true };
 	}
 
-	recordRepairStarted(fingerprint: string, repairId: string): void {
+	/** 记录进入修复流程（只计指纹尝试次数，不消耗每日发布配额）。 */
+	recordRepairStarted(fingerprint: string, repairId: string, cooldownMs?: number): void {
+		this.mutate((state) => {
+			const base = this.effectiveAttempts(state.fingerprintAttempts[fingerprint], cooldownMs);
+			state.fingerprintAttempts[fingerprint] = { count: base + 1, updatedAt: this.now() };
+			state.lastRepairId = repairId;
+		});
+	}
+
+	/** 记录完成一次自修发布（计入每日发布配额）。 */
+	recordRepairPublished(repairId?: string): void {
 		this.mutate((state) => {
 			const day = this.today();
 			if (state.dailyCount.day !== day) state.dailyCount = { day, count: 0 };
 			state.dailyCount.count += 1;
-			state.fingerprintAttempts[fingerprint] = (state.fingerprintAttempts[fingerprint] ?? 0) + 1;
-			state.lastRepairId = repairId;
+			if (repairId) state.lastRepairId = repairId;
 		});
 	}
 
@@ -412,7 +452,12 @@ export class GovernanceStore {
 	resume(): string {
 		const state = this.snapshot();
 		if (!state.paused) return "自修流水线未处于冻结状态。";
-		this.mutate((s) => { s.paused = false; s.pauseReason = undefined; s.consecutiveRollbacks = 0; });
+		this.mutate((s) => {
+			s.paused = false;
+			s.pauseReason = undefined;
+			s.consecutiveRollbacks = 0;
+			s.fingerprintAttempts = {};
+		});
 		return "自修流水线已解冻。";
 	}
 }
@@ -446,6 +491,8 @@ export interface RepairTransaction {
 	/** 定向回归测试文件（重启后验收跑）。 */
 	targetTestFiles?: string[];
 	patchOnly?: boolean;
+	/** 人工回滚标记（区分自动回滚，不触发连续回滚熔断）。 */
+	manualRollback?: boolean;
 	rollbackReason?: string;
 	startedAt: number;
 	updatedAt: number;
