@@ -224,7 +224,7 @@ interface SectionSpec { [key: string]: (v: unknown) => boolean }
 const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
-	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT },
+	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT, retentionDays: INT_IN(0, 3650) },
 	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23) },
 	limits: { toolCallLimit: POSITIVE_INT, toolResultMaxChars: POSITIVE_INT },
 	reflection: { enabled: BOOL, turns: POSITIVE_INT },

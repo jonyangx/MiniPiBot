@@ -3,11 +3,33 @@ import os from "node:os";
 import path from "node:path";
 import type { AppConfig } from "../src/config/config.ts";
 
+/* ------------------------------------------------------------------ */
+/* BRD-017 R3：测试隔离守卫（Hermes live-system guard 同款思路）            */
+/* 67 个测试文件经 helpers.ts 进入测试进程——模块加载时一次性检查 stateDir：  */
+/* - 显式指向真实默认目录（~/.minipibot）= 确定性误用 → 直接抛错；           */
+/* - 未设置 → 重定向到本进程级临时目录（loadConfig 兜底安全，不触真实数据）。 */
+/* 覆盖不到的少数不 import helpers 的测试文件，由各自显式注入 stateDir 兜底。 */
+/* ------------------------------------------------------------------ */
+const realDefaultStateDir = path.join(os.homedir(), ".minipibot");
+const envStateDir = process.env.MINIPIBOT_STATE_DIR;
+if (envStateDir !== undefined && envStateDir !== "") {
+	if (path.resolve(envStateDir) === realDefaultStateDir) {
+		throw new Error(
+			"[test-guard] MINIPIBOT_STATE_DIR 指向真实默认目录 ~/.minipibot——测试 fixture 会污染真实会话/记忆数据。" +
+			"请在测试内创建临时目录（mkdtemp）并注入，或 unset 该变量（helpers 会自动重定向到临时目录）。",
+		);
+	}
+} else {
+	process.env.MINIPIBOT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-test-state-"));
+	process.stderr.write(`[test-guard] MINIPIBOT_STATE_DIR 未设置，已重定向到临时目录：${process.env.MINIPIBOT_STATE_DIR}\n`);
+}
+
 export function fakeConfig(stateDir: string): AppConfig {
 	return {
 		stateDir, agentDir: path.join(stateDir, ".pi"), tmpDir: path.join(stateDir, "tmp"), extensionsDir: path.join(stateDir, "test-pi-agent", "extensions"), modelsJsonPath: path.join(stateDir, "models.json"),
 		modelProvider: "anthropic", modelId: "claude-haiku-4-5", sessionIdleTtlMs: 900000,
 		turnTimeoutMs: 120000, codingTimeoutMs: 600000, codingBackend: "local", wslDistro: "", sandboxMode: "off", sandboxNet: true, maxActiveSessions: 16, sessionMaxBytes: 2000000,
+		sessionRetentionDays: 90,
 		queueMax: 8,
 		thinkingLevel: "medium", toolCallLimit: 20, toolResultMaxChars: 100_000,
 		approvalMode: "admin", approvalResume: true, execReviewerSideEffects: [], memoryExtraction: false, memoryCandidates: false, memoryHistory: false, skillReflection: true, skillReflectionTurns: 10, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],

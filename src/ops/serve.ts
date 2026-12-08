@@ -12,6 +12,7 @@ import { MemoryHistory } from "../chat/memory-history.ts";
 import { resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
+import { SessionIndexStore } from "../chat/session-index.ts";
 import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
 import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
@@ -231,6 +232,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	}
 
 	const lastTrust = new Map<string, string>();
+	// BRD-017 R2：会话元数据派生索引（JSONL 正本不动；usage/血缘每轮进内存，sweeper 节流 flush）。
+	const sessionIndex = new SessionIndexStore({ stateDir: config.stateDir });
 	const memoryHistory = config.memoryHistory ? new MemoryHistory(config.stateDir) : undefined;
 	const memoryAdmins = new Map<string, Promise<MemoryAdmin>>();
 	const memoryAdminFor = (chatKey: string): Promise<MemoryAdmin> => {
@@ -280,6 +283,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		onStop: (chatKey) => { approvalEnvelopes?.void(chatKey); },
 		onTurnResult: (chatKey, input, reason) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason); },
+		onTurnUsage: (chatKey, usage, model) => sessionIndex.recordUsage(chatKey, usage, model),
+		sessionUsage: (chatKey) => sessionIndex.peek(chatKey),
 		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
 		pendingNotice: (key) => approvalGate?.describePending(key),
 		platformLine: () => platformLine(config),
@@ -321,6 +326,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				key, meta, trust, toolset, workspace, approvalGate, skillReflection,
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
+				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
 				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
 				panelPush: client ? (chatKey, text) => {
 					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
@@ -342,6 +348,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const { inbox } = await startInboundChannel({
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
+		sessionIndex,
 		memoryAdmins, lastTrust, opsDeps,
 		restart, opsInFlight,
 		isStopping: () => stopping,
@@ -367,6 +374,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const sweeper = startSweeper({
 		config, router, client, inbox, approvalGate,
 		memoryCandidates, postmortem, workflows, selfRepair, workflowManager,
+		sessionIndex,
 	});
 
 	let controlChannel: Awaited<ReturnType<typeof startControlChannel>> | undefined;
@@ -395,6 +403,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			});
 		void Promise.allSettled([
 			chatShutdown,
+			// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
+			chatShutdown.then(() => sessionIndex.flush()).catch(() => {}),
 			inbox?.close(),
 			gatewayHandle?.close(),
 			approvalGate?.close(),

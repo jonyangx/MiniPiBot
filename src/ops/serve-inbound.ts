@@ -13,6 +13,7 @@ import type { MemoryHistory } from "../chat/memory-history.ts";
 import { resolveVisionModel } from "../chat/model-roles.ts";
 import type { ChatRouter } from "../chat/router.ts";
 import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
+import type { SessionIndexStore } from "../chat/session-index.ts";
 import type { TaskWorkOrders } from "../chat/task-workorder.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -34,6 +35,8 @@ export interface InboundDeps {
 	selfRepair?: SelfRepairManager;
 	memoryCandidates: MemoryCandidates;
 	memoryHistory?: MemoryHistory;
+	/** BRD-017 R2：会话索引——/clear 清盘 sessions/ 后必须一并作废内存条目（防 flush 复活已删数据）。 */
+	sessionIndex?: SessionIndexStore;
 	memoryAdmins: Map<string, Promise<MemoryAdmin>>;
 	lastTrust: Map<string, string>;
 	/** 系统 ops 依赖（不含 restart——重启按消息在下方逐条注入，回复送达后才触发）。 */
@@ -56,7 +59,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 }> {
 	const {
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
-		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
+		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
 	} = deps;
 
@@ -118,6 +121,8 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					memoryCandidates.invalidateAll();
 					memoryAdmins.clear();
 					lastTrust.clear();
+					// BRD-017 R2：sessions/ 清盘后同步作废索引内存——防下次 flush 复活已删数据。
+					sessionIndex?.clear();
 					try { await memoryHistory?.clearAll(); }
 					catch (error) { log.warn("[ops] /clear history index cleanup failed:", error); }
 					const sessionsDir = path.join(config.stateDir, "sessions");

@@ -318,6 +318,35 @@ test("admin list（空）返回 0；--json memory status 返回 data.scopes 数�
 	assert.ok(Array.isArray(memData.scopes));
 });
 
+test("session prune：dry-run 只列候选不动盘；--yes 删除；--days 非法退出码 2", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+	const { sanitizeId } = await import("../../src/config/config.ts");
+
+	const dir = path.join(stateDir, "sessions", sanitizeId("bot:u:expired"));
+	fs.mkdirSync(dir, { recursive: true });
+	const jsonl = path.join(dir, "old-session.jsonl");
+	fs.writeFileSync(jsonl, '{"role":"user"}\n');
+	const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000);
+	fs.utimesSync(jsonl, old, old);
+
+	// 默认 dry-run：列出候选、保留目录
+	const dry = await runJson(["session", "prune"]);
+	assert.equal(dry.code, EXIT.ok);
+	assert.ok(fs.existsSync(dir));
+	const dryData = dry.json.data as { dryRun?: boolean; candidates: unknown[] };
+	assert.equal(dryData.dryRun, true);
+	assert.equal(dryData.candidates.length, 1);
+
+	// --yes：删除
+	const pruned = await run(["--yes", "session", "prune"]);
+	assert.equal(pruned.code, EXIT.ok);
+	assert.ok(!fs.existsSync(dir));
+
+	// --days 非法：usage 退出码
+	const bad = await run(["session", "prune", "--days", "abc"]);
+	assert.equal(bad.code, EXIT.usage);
+});
+
 test("session：--json list 返回数组；clear --all 非 TTY 无 --yes 拒绝，带 --yes 放行", async (t) => {
 	const { stateDir, run, runJson } = createHarness(t);
 

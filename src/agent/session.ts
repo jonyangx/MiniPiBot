@@ -121,8 +121,14 @@ export async function createBotRuntime(
 /**
  * 每个会话一个私有目录的持久 JSONL（多轮对话跨 TTL/重启存续）。
  * 超过 sessionMaxBytes 轮转为 chat.old（仅保留一份），有界磁盘占用。
+ * onRotate：BRD-017 R3 轮转血缘回调（宿主会话索引记 lineage）——仅在发生轮转时调用。
  */
-export async function openChatSessionManager(config: AppConfig, chatKey: string, fresh = false): Promise<SessionManager> {
+export async function openChatSessionManager(
+	config: AppConfig,
+	chatKey: string,
+	fresh = false,
+	onRotate?: (chatKey: string) => void,
+): Promise<SessionManager> {
 	const { SessionManager } = await loadSdk(config.stateDir);
 	const dir = path.join(config.stateDir, "sessions", sanitizeId(chatKey));
 	fs.mkdirSync(dir, { recursive: true });
@@ -133,6 +139,8 @@ export async function openChatSessionManager(config: AppConfig, chatKey: string,
 	if (file && fs.existsSync(file) && fs.statSync(file).size > config.sessionMaxBytes) {
 		// BRD-013 R4：轮转走平台原子替换单点（POSIX 单次 rename 覆盖旧档不变；win32 EPERM/EBUSY 有界重试）。
 		atomicReplace(file, path.join(dir, "chat.old"));
+		try { onRotate?.(chatKey); }
+		catch (err) { log.warn("[session] rotate callback failed:", err); }
 		log.info("[session] oversized transcript rotated");
 		return SessionManager.create(config.stateDir, dir);
 	}
@@ -438,12 +446,21 @@ function assistantText(message: unknown): string {
 	return "";
 }
 
+export interface TurnUsage {
+	/** 本轮计费 tokens（assistant message_end usage.totalTokens 求和） */
+	tokens: number;
+	/** 本轮成本 USD（usage.cost.total 求和；模型无计费口径时为 0） */
+	cost: number;
+}
+
 export interface TurnResult {
 	/** 本轮最终 assistant 文本（message_end 权威值；空 = 无有效输出） */
 	text: string;
 	timedOut: boolean;
 	/** 被外部信号（/stop）中止 */
 	stopped?: boolean;
+	/** BRD-017 R2：本轮 usage 累计（宿主会话索引采集；无计费口径的模型为 0 值） */
+	usage: TurnUsage;
 }
 
 /** 首条进度提示的延迟（秒回轮次不提示，慢轮次才播报）。 */
@@ -496,18 +513,27 @@ export async function runTurn(
 	} = {},
 ): Promise<TurnResult> {
 	const signal = opts.signal ?? modelWorkContext.getStore()?.signal;
-	if (signal?.aborted) return { text: "", timedOut: false, stopped: true };
+	if (signal?.aborted) return { text: "", timedOut: false, stopped: true, usage: { tokens: 0, cost: 0 } };
 	const requestAbort = new AbortController();
 	// 单轮语义：熔断计数每轮重置（上一轮的调用不带入本轮）。
 	toolBreakers.get(session)?.reset();
 	let last = "";
+	// BRD-017 R2：本轮 usage 累计——一个编码轮可能含多条 assistant message（agent 循环多跳），
+	// 每条 message_end 的 usage 求和即本轮计费口径（与 commands.ts lifetimeUsage 同字段）。
+	let turnTokens = 0;
+	let turnCost = 0;
 	let stopped = false;
 	// 进度播报：等待期告诉用户在做什么（工具调用 / 思考 / 组织回答）。
 	// 首条提示延迟 1.2s：秒回轮次不提示，慢轮次才播报。
 	const progress = new TurnProgress(opts.onProgress, { delayMs: PROGRESS_FIRST_DELAY_MS });
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "message_end") {
-			if ((event.message as { role?: string }).role === "assistant") last = assistantText(event.message);
+			if ((event.message as { role?: string }).role === "assistant") {
+				last = assistantText(event.message);
+				const usage = (event.message as { usage?: { totalTokens?: number; cost?: { total?: number } } }).usage;
+				turnTokens += usage?.totalTokens ?? 0;
+				turnCost += usage?.cost?.total ?? 0;
+			}
 		} else if (event.type === "message_update") {
 			const ev = event.assistantMessageEvent;
 			if (opts.onDelta && ev?.type === "text_delta" && typeof ev.delta === "string") opts.onDelta(ev.delta);
@@ -566,7 +592,8 @@ export async function runTurn(
 			opts.timeoutPause?.bind({ onPause() {}, onResume() {} });
 		}
 	}
-	return stopped ? { text: last, timedOut, stopped: true } : { text: last, timedOut };
+	const usage = { tokens: turnTokens, cost: turnCost };
+	return stopped ? { text: last, timedOut, stopped: true, usage } : { text: last, timedOut, usage };
 }
 
 /** 供 memory extraction 注入，避免子代理摸到用户全局凭据。 */

@@ -92,6 +92,8 @@ export interface AppConfig {
 	queueMax: number;
 	/** JSONL 重开时的轮转阈值（保留一个 .old），不是运行中的硬上限 */
 	sessionMaxBytes: number;
+	/** BRD-017 R1：会话目录保留天数（0 = 关闭；默认 90）。到期且非活跃的 sessions/<chatKey>/ 整目录删除，每日随 tmp-cleanup 时刻执行 */
+	sessionRetentionDays: number;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
 	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
@@ -478,6 +480,8 @@ export function loadConfig(): AppConfig {
 		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
 		queueMax: layeredInt("MINIPIBOT_QUEUE_MAX", "session", "queueMax", 8),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
+		// BRD-017 R1：0 = 关闭保留期清理（保留天数上限 10 年防手滑）。
+		sessionRetentionDays: layeredIntInRange("MINIPIBOT_SESSION_RETENTION_DAYS", "session", "retentionDays", 90, 0, 3650),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",

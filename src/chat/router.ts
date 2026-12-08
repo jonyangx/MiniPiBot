@@ -124,6 +124,10 @@ export interface RouterOptions {
 	sessionMaxBytes?: number;
 	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
 	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error") => void;
+	/** BRD-017 R2：完成轮 usage 采集（宿主会话索引累计轮数/计费；error 抛出轮不触发）。 */
+	onTurnUsage?: (chatKey: string, usage: { tokens: number; cost: number }, model?: string) => void;
+	/** BRD-017 R2：进程内会话累计（/status Lifetime 行合并用；宿主注入 SessionIndexStore.peek）。 */
+	sessionUsage?: (chatKey: string) => { tokens: number; cost: number } | undefined;
 	/** BRD-011 R5：成功轮回调（记忆候选 observe 挂点；失败/超时轮不触发）。 */
 	onTurnAnswer?: (chatKey: string, input: string, answer: string) => void;
 	invalidateHistory?: (chatKey: string) => Promise<string>;
@@ -568,6 +572,8 @@ export class ChatRouter {
 					sessions: this.slots.size,
 					pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
 				}),
+				// BRD-017 R2：持久会话索引的进程内累计（/status Lifetime 行跨轮转/重启合并）。
+				sessionUsage: () => this.opts.sessionUsage?.(key),
 				platformStatus: this.opts.platformStatus,
 				appVersion: this.opts.appVersion,
 				roleModels: this.opts.roleModels,
@@ -647,6 +653,15 @@ export class ChatRouter {
 					log.warn("[router] vision model restore failed; marking slot for retirement:", err);
 					if (slot) slot.modelDirty = true;
 				}
+			}
+		}
+		// BRD-017 R2：完成轮 usage 采集（含 stopped/timeout/empty——已产生的计费照实入账；
+		// runTurn 抛错路径无 usage 可采，由 catch 分支跳过）。
+		if (this.opts.onTurnUsage) {
+			try {
+				this.opts.onTurnUsage(resource.key ?? "unknown", answer.usage, baseline ? `${baseline.provider}/${baseline.id}` : undefined);
+			} catch (err) {
+				log.warn("[router] turn usage record failed:", err);
 			}
 		}
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
@@ -767,5 +782,13 @@ export class ChatRouter {
 			if (this.retireIfIdle(key)) retired += 1;
 		}
 		return retired;
+	}
+
+	/**
+	 * BRD-017 R1：进程内持有会话的 chatKey（slots + 在途回收）。
+	 * 会话保留期清理把它列为活跃保护名单——即使 JSONL 长期未动也不删其目录。
+	 */
+	activeKeys(): string[] {
+		return [...new Set([...this.slots.keys(), ...this.retiring.keys()])];
 	}
 }

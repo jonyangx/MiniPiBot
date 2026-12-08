@@ -63,6 +63,8 @@ export interface CommandContext {
 	trust?: string;
 	/** 进程级会话统计（活跃会话数 / 排队消息总数）；注入后 /status 显示对应行。 */
 	stats?: () => { sessions: number; pending: number };
+	/** BRD-017 R2：持久会话索引的进程内累计（跨轮转/重启）；未注入或未记录返回 undefined。 */
+	sessionUsage?: () => { tokens: number; cost: number } | undefined;
 	/** 通道连接状态文案；注入后 /status 显示 Connected Platforms。 */
 	platformStatus?: () => string;
 	/** 应用版本文案（git 短哈希等）；注入后 /status 显示 Version 行。 */
@@ -181,9 +183,14 @@ const statusCommand: BotCommand = {
 		lines.push(usage && usage.tokens !== null && usage.tokens !== undefined
 			? `Context:     ${fmtInt(usage.tokens)} / ${fmtInt(usage.contextWindow)} (${Math.round(usage.percent ?? 0)}%)`
 			: "Context:     未知（本会话尚无 LLM 往返）");
+		// BRD-017 R2：Lifetime 取「持久索引 ∪ transcript 求和」的最大者——索引跨轮转/重启连续
+		// （transcript 求和在轮转后归零），transcript 求和覆盖索引 flush 前 60s 窗口内的最新轮。
 		const lifetime = lifetimeUsage(session);
-		if (lifetime.tokens > 0) {
-			lines.push(`Lifetime tokens billed: ${fmtInt(lifetime.tokens)}${lifetime.cost > 0 ? `（约 $${lifetime.cost.toFixed(2)}）` : ""}`);
+		const persisted = ctx.sessionUsage?.();
+		const lifetimeTokens = Math.max(persisted?.tokens ?? 0, lifetime.tokens);
+		const lifetimeCost = Math.max(persisted?.cost ?? 0, lifetime.cost);
+		if (lifetimeTokens > 0) {
+			lines.push(`Lifetime tokens billed: ${fmtInt(lifetimeTokens)}${lifetimeCost > 0 ? `（约 $${lifetimeCost.toFixed(2)}）` : ""}`);
 		}
 		// 命令直答执行时本 chatKey 的 LLM 轮必然不在途（同会话消息严格串行）。
 		lines.push("Agent Running: No（命令直答，不经 LLM）");

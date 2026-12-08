@@ -8,6 +8,7 @@ import type { MemoryCandidates } from "../chat/memory-candidates.ts";
 import type { Postmortem } from "../chat/postmortem.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
 import type { ChatRouter } from "../chat/router.ts";
+import type { SessionIndexStore } from "../chat/session-index.ts";
 import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { runDueTaskPanelActions } from "../chat/task-panel.ts";
 import { ICON } from "../chat/ui.ts";
@@ -21,6 +22,7 @@ import { resolveCodingBackend } from "../../tools/coding-backend.ts";
 import { runShellScript } from "../../tools/script-shell.ts";
 import { WorkflowManager } from "./cronjob-manage.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
+import { createSessionPruner } from "./session-retention.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler } from "./workflow-scheduler.ts";
@@ -162,11 +164,14 @@ export function startSweeper(opts: {
 	workflows?: WorkflowScheduler;
 	selfRepair?: SelfRepairManager;
 	workflowManager: WorkflowManager;
+	/** BRD-017 R2：会话索引（每 tick 节流 flush；BRD-017 R1 每日保留期清理一并驱动）。 */
+	sessionIndex?: SessionIndexStore;
 }): ReturnType<typeof setInterval> {
-	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, workflowManager } = opts;
+	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, workflowManager, sessionIndex } = opts;
 	const tempCleaner = createTempCleaner(config);
 	const codingBackend = resolveCodingBackend(config);
 	const globalMemoryChanged = createGlobalMemoryWatch(config);
+	const sessionPruner = createSessionPruner(config, router);
 
 	return setInterval(() => {
 		router.sweep();
@@ -182,6 +187,9 @@ export function startSweeper(opts: {
 		void Promise.resolve(approvalGate?.sweep()).catch((err: unknown) => log.warn("[approval] sweep failed:", err));
 		memoryCandidates.sweep();
 		void Promise.resolve(tempCleaner.maybeRun()).catch((err: unknown) => log.warn("[tmp-cleanup] run failed:", err));
+		void Promise.resolve(sessionPruner.maybeRun()).catch((err: unknown) => log.warn("[session-retention] run failed:", err));
+		// BRD-017 R2：usage/血缘每轮进内存，这里节流落盘（60s 一次 SD 写，写放大保护）。
+		void Promise.resolve(sessionIndex?.flush()).catch((err: unknown) => log.warn("[session-index] flush failed:", err));
 		void Promise.resolve(codingBackend.sweep?.()).catch((err: unknown) => log.warn("[coding-backend] sweep failed:", err));
 		void Promise.resolve(workflows?.tick()).catch((err: unknown) => log.warn("[workflows] tick failed:", err));
 		// BRD-012：开启自修时由 selfRepair 接管反思车道，关闭时仅运行 postmortem（不再重复触发）。

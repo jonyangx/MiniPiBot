@@ -242,7 +242,7 @@ export function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 export const SETTABLE_KEYS = new Set([
 	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects", "approval.resume",
 	"bash.allowlist",
-	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax",
+	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax", "session.retentionDays",
 	"tmp.cleanup", "tmp.days", "tmp.hour",
 	"limits.toolCallLimit", "limits.toolResultMaxChars",
 	"reflection.enabled", "reflection.turns",

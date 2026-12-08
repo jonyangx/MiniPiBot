@@ -71,7 +71,7 @@ test("background sessions leave a slot for chat and an aborted queue entry never
 		const ask = createOneShotAsk(config, runtime, { timeoutMs: 20 });
 		await assert.rejects(ask("one-shot-expired"), /超时/);
 		const alreadyAborted = await runTurn(queued, "already-aborted", { signal: cancel.signal });
-		assert.deepEqual(alreadyAborted, { text: "", timedOut: false, stopped: true });
+		assert.deepEqual(alreadyAborted, { text: "", timedOut: false, stopped: true, usage: { tokens: 0, cost: 0 } });
 		release.resolve();
 		assert.deepEqual((await Promise.all(running)).map(({ text }) => text), ["background-1", "background-2"]);
 		assert.equal((await runTurn(next, "after-cancellation")).text, "after-cancellation");

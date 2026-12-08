@@ -10,10 +10,18 @@ import path from "node:path";
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out, renderRows } from "../output.ts";
 import { isPidAlive, readPidEntry } from "../../ops/service.ts";
+import { pruneSessions } from "../../ops/session-retention.ts";
 import { readConfigJson, writeConfigJson } from "../../config/runtime-config.ts";
 import { sanitizeId } from "../../config/config.ts";
+import { readSessionIndexByDirName, type SessionIndexData } from "../../chat/session-index.ts";
 
-interface SessionDirInfo { key: string; bytes: number; lastActive: string }
+interface SessionDirInfo {
+	key: string;
+	bytes: number;
+	lastActive: string;
+	/** BRD-017 R2：index.json 派生统计（缺失 = 尚未生成索引）。 */
+	index?: SessionIndexData;
+}
 
 function listSessionDirs(stateDir: string): SessionDirInfo[] {
 	const root = path.join(stateDir, "sessions");
@@ -31,7 +39,12 @@ function listSessionDirs(stateDir: string): SessionDirInfo[] {
 				bytes += st.size;
 				lastActive = Math.max(lastActive, st.mtimeMs);
 			}
-			out.push({ key, bytes, lastActive: lastActive ? new Date(lastActive).toISOString() : "-" });
+			out.push({
+				key,
+				bytes,
+				lastActive: lastActive ? new Date(lastActive).toISOString() : "-",
+				index: readSessionIndexByDirName(stateDir, key),
+			});
 		} catch { /* 半删除目录：跳过 */ }
 	}
 	return out;
@@ -50,8 +63,34 @@ async function runSession(ctx: CliContext): Promise<number> {
 	try {
 		if (!verb || verb === "list") {
 			const dirs = listSessionDirs(ctx.config.stateDir);
-			const rows = dirs.map((d) => [d.key, `${(d.bytes / 1024).toFixed(1)} KiB · 最近活跃 ${d.lastActive}`] as [string, string]);
+			const rows = dirs.map((d) => {
+				const index = d.index;
+				const stat = index
+					? `${index.turns} 轮 · ${fmtTokens(index.tokens)} tok${index.costUsd > 0 ? ` · $${index.costUsd.toFixed(2)}` : ""}${index.model ? ` · ${index.model}` : ""}${index.lineage?.length ? ` · ${index.lineage.length} 次轮转` : ""}`
+					: "无索引";
+				return [d.key, `${(d.bytes / 1024).toFixed(1)} KiB · 最近活跃 ${d.lastActive} · ${stat}`] as [string, string];
+			});
 			return out.json(dirs, rows.length ? `sessions/（JSONL 持久会话，目录名 = sanitizeId(chatKey)）:\n${renderRows(rows)}` : "（无会话目录）");
+		}
+		if (verb === "prune") {
+			// BRD-017 R1：默认 dry-run 只列候选；--yes 才真删。运行中服务拒绝（D4，同 session clear）。
+			const daysArg = args.find((a, i) => args[i - 1] === "--days");
+			const days = daysArg !== undefined ? Number(daysArg) : ctx.config.sessionRetentionDays;
+			if (!Number.isSafeInteger(days) || days < 0 || days > 3650) {
+				throw new Error("用法: --days 必须是 0..3650 的整数（0 = 无候选）");
+			}
+			const yes = ctx.flags.yes; // 全局 flag（parseGlobalFlags 消费，不在 args 里）
+			const alive = serviceAlive(ctx);
+			if (alive && yes) {
+				return out.error(`refusal: 常驻服务运行中 (pid ${alive})——在途会话目录不可删；请先 minipibot stop，或在企微用 /clear。`, EXIT.usage);
+			}
+			const result = pruneSessions({ stateDir: ctx.config.stateDir, retentionDays: days, dryRun: !yes });
+			const rows = result.candidates.map((c) => [c.dir, `${(c.bytes / 1024).toFixed(1)} KiB · 最近活跃 ${new Date(c.lastActiveMs).toISOString()}`] as [string, string]);
+			const summary = `保留期 ${days} 天：扫描 ${result.scanned} 个会话目录${result.skipped ? `，跳过 ${result.skipped} 个非常规目录` : ""}，候选 ${result.candidates.length} 个${result.errors.length ? `，${result.errors.length} 个失败` : ""}`;
+			if (!yes) {
+				return out.json({ ...result, dryRun: true }, `${summary}（dry-run，加 --yes 执行删除）:\n${rows.length ? renderRows(rows) : "  （无过期会话）"}`);
+			}
+			return out.json(result, `${summary}；已删除 ${result.pruned} 个、释放 ${(result.freedBytes / 1024).toFixed(1)} KiB。${rows.length ? `\n${renderRows(rows)}` : ""}`);
 		}
 		if (verb === "clear") {
 			const all = args.includes("--all");
@@ -74,12 +113,14 @@ async function runSession(ctx: CliContext): Promise<number> {
 			fs.rmSync(dir, { recursive: true, force: true });
 			return out.json({ cleared: scope }, `已清空会话 ${scope}（${dir}）。`);
 		}
-		throw new Error(`未知 session 子命令: ${verb}（list | clear）`);
+		throw new Error(`未知 session 子命令: ${verb}（list | prune [--days N] [--yes] | clear）`);
 	} catch (err) {
 		const message = (err as Error).message;
 		return out.error(`session 失败: ${message}`, message.startsWith("用法:") || message.startsWith("未知") ? EXIT.usage : EXIT.error);
 	}
 }
+
+const fmtTokens = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** 优先按真实 sanitizeId(chatKey) 定位；兼容用户直接传入 `session list` 显示的净化目录名（仅限单段安全目录名）。 */
 function resolveSessionDir(root: string, scope: string): string | null {
@@ -209,7 +250,7 @@ async function runTask(ctx: CliContext): Promise<number> {
 }
 
 export const commands: CliCommand[] = [
-	{ name: "session", summary: "会话目录查看与清理（运行中服务拒绝 clear——D4）", usage: "session <list | clear --scope <chatKey> | --all [--yes]>", run: runSession },
+	{ name: "session", summary: "会话目录查看、保留期清理与删除（运行中服务拒绝 clear/清理——D4）", usage: "session <list | prune [--days N] [--yes] | clear --scope <chatKey> | --all [--yes]>", run: runSession },
 	{ name: "approval", summary: "持久审批管理（approval.always + approval.rules）", usage: "approval <list | revoke <序号|rule-id> | clear [--yes]>", run: runApproval },
 	{ name: "task", summary: "工作单查看与离线取消（BRD-005）", usage: "task <list | status [id] | cancel <id>>", run: runTask },
 ];
