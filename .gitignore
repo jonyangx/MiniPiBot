@@ -161,3 +161,4 @@ state/
 
 # Built standalone binary (npm run build:bin)
 dist/minipibot
+*.bun-build
