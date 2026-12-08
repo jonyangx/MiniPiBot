@@ -8,6 +8,22 @@ import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools
 import { resolveChannelEnv } from "./setup.ts";
 import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
 
+/**
+ * repoDir 缺省解析（MINIPIBOT_REPO_DIR 未设时）：从 cwd 逐级上溯找 .git 仓库根。
+ * 守护进程 cwd 常被启动脚本钉在仓库子目录甚至调用方任意目录，而 /update 守卫与
+ * 自修均按仓库根校验——上溯消解「cwd 在仓库内却报不是 git 仓库」。找不到时回落
+ * cwd（保持既有错误指引：可用 MINIPIBOT_REPO_DIR 显式指定仓库目录）。
+ */
+export function resolveDefaultRepoDir(cwd: string): string {
+	let dir = path.resolve(cwd);
+	const root = path.parse(dir).root;
+	for (let i = 0; i < 32 && dir !== root; i++) {
+		if (fs.existsSync(path.join(dir, ".git"))) return dir;
+		dir = path.dirname(dir);
+	}
+	return path.resolve(cwd);
+}
+
 export interface WecomConfig {
 	enabled: boolean;
 	/** 企业微信智能机器人凭证（AI Bot API，WebSocket 长连接） */
@@ -359,10 +375,14 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 		});
 }
 
-export function loadConfig(): AppConfig {
+export function configuredStateDir(): string {
 	// os.homedir()：POSIX 读 $HOME（行为与原先一致），Windows 读 USERPROFILE——原先的
 	// process.env.HOME 在 Windows 上几乎恒为空，状态目录会静默落到进程 cwd（./.minipibot）。
-	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(os.homedir(), ".minipibot")));
+	return path.resolve(env("MINIPIBOT_STATE_DIR", path.join(os.homedir(), ".minipibot")));
+}
+
+export function loadConfig(): AppConfig {
+	const stateDir = configuredStateDir();
 	ensureGlobalHome(stateDir);
 	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
 	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则
@@ -510,7 +530,7 @@ export function loadConfig(): AppConfig {
 			defaultSensitive(platformId()).join(",")),
 		shellHardDeny: unionEnvList(envf, "MINIPIBOT_SHELL_HARD_DENY",
 			defaultHardDeny(platformId()).join(",")),
-		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", process.cwd())),
+		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", resolveDefaultRepoDir(process.cwd()))),
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
 			.split(",")

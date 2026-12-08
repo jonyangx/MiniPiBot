@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +27,8 @@ interface JsonRunResult extends RunResult {
 
 const ISOLATED_ENV_KEYS = [
 	"MINIPIBOT_STATE_DIR",
+	"MINIPIBOT_REPO_DIR",
+	"MINIPIBOT_UPDATE_REF",
 	"MINIPIBOT_ADMIN_USERIDS",
 	"MINIPIBOT_WECOM_ENABLED",
 	"WECOM_BOT_ID",
@@ -92,6 +95,52 @@ test("model：--json model 返回 {ok:true} 且 data.summary 为字符串", asyn
 	const data = res.json.data as { summary?: unknown };
 	assert.equal(typeof data.summary, "string");
 	assert.ok((data.summary as string).length > 0);
+});
+
+test("update: --json 报告更新失败，未知参数不执行更新", async (t) => {
+	const { stateDir, runJson } = createHarness(t);
+	process.env.MINIPIBOT_REPO_DIR = stateDir;
+	const refused = await runJson(["update"]);
+	assert.equal(refused.code, EXIT.error);
+	assert.equal(refused.json.ok, false);
+	assert.match(refused.json.error ?? "", /不是 git 仓库/);
+	const invalid = await runJson(["update", "--dry-rnu"]);
+	assert.equal(invalid.code, EXIT.usage);
+	assert.equal(invalid.json.ok, false);
+});
+
+test("update --dry-run: 精确计算新提交差异，原仓库的引用和对象不写入", async (t) => {
+	const { stateDir, runJson } = createHarness(t);
+	const remote = path.join(stateDir, "remote");
+	const repo = path.join(stateDir, "checkout");
+	fs.mkdirSync(remote);
+	const git = (cwd: string, ...args: string[]) => {
+		const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout.trim();
+	};
+	const commit = (message: string) => git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", message);
+	git(remote, "init", "-b", "main");
+	commit("baseline");
+	git(stateDir, "clone", "--no-local", remote, repo);
+	git(repo, "fetch", "origin");
+	const fetchHead = path.join(repo, ".git", "FETCH_HEAD");
+	const fetchHeadBefore = fs.readFileSync(fetchHead, "utf8");
+	const originalRef = git(repo, "rev-parse", "origin/main");
+	commit("new release");
+	const remoteRef = git(remote, "rev-parse", "HEAD");
+	process.env.MINIPIBOT_REPO_DIR = repo;
+	const preview = await runJson(["update", "--dry-run"]);
+	assert.equal(preview.code, EXIT.ok);
+	assert.equal(preview.json.ok, true);
+	assert.deepEqual(preview.json.data, {
+		dryRun: true, head: originalRef.slice(0, 7), remote: remoteRef.slice(0, 7),
+		upToDate: false, behind: 1, unpushed: 0, dirty: false,
+		commits: git(remote, "log", "--oneline", "-1"),
+	});
+	assert.equal(git(repo, "rev-parse", "origin/main"), originalRef);
+	assert.equal(fs.readFileSync(fetchHead, "utf8"), fetchHeadBefore);
+	assert.notEqual(spawnSync("git", ["-C", repo, "cat-file", "-e", remoteRef]).status, 0);
 });
 
 test("model 角色键：set-vision/set-image 写 config.json models 段；clear 幂等；校验失败退出码 1", async (t) => {
@@ -434,4 +483,33 @@ test("session clear --scope：按真实 sanitizeId(chatKey) 定位并清理对�
 	const res = await run(["--yes", "session", "clear", "--scope", chatKey]);
 	assert.equal(res.code, EXIT.ok);
 	assert.ok(!fs.existsSync(realDir));
+});
+
+test("status：launcher.pid（start.sh 脚本托管）存活进程应报运行中，无存活 pid 记录才报已停止", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	// 无任何 pid 记录 → 已停止（LSB 退出码 3）
+	const stopped = await run(["status"]);
+	assert.equal(stopped.code, EXIT.notRunning);
+	assert.match(stopped.stdout, /已停止/);
+
+	// 脚本托管形态：launcher.pid 指向存活进程（用测试进程自身）→ 运行中（退出码 0）
+	fs.writeFileSync(path.join(stateDir, "launcher.pid"), `${process.pid} Mon_Dec_7_21:11:58_2026_test`);
+	const live = await runJson(["status"]);
+	assert.equal(live.code, EXIT.ok);
+	assert.equal(live.json.ok, true);
+	const data = live.json.data as { running: boolean; pid?: number; backend: string };
+	assert.equal(data.running, true);
+	assert.equal(data.pid, process.pid);
+	const liveText = await run(["status"]);
+	assert.match(liveText.stdout, /运行中/);
+
+	// 服务 pid 文件（死 pid）不遮蔽 launcher 判定：minipibot.pid 失效仍回退 launcher.pid
+	const exited = spawnSync(process.execPath, ["-e", ""]);
+	const deadPid = exited.pid ?? 0;
+	assert.ok(deadPid > 0);
+	fs.writeFileSync(path.join(stateDir, "minipibot.pid"), String(deadPid));
+	const fallback = await runJson(["status"]);
+	assert.equal(fallback.code, EXIT.ok);
+	assert.equal((fallback.json.data as { running: boolean; pid?: number }).pid, process.pid);
 });

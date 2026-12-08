@@ -36,8 +36,15 @@ export interface InboundDeps {
 	memoryHistory?: MemoryHistory;
 	memoryAdmins: Map<string, Promise<MemoryAdmin>>;
 	lastTrust: Map<string, string>;
+	/** 系统 ops 依赖（不含 restart——重启按消息在下方逐条注入，回复送达后才触发）。 */
 	opsDeps: OpsDeps;
+	/** 独立重启器（update=true 走 /update 事务启动验证链）。 */
+	restart: (update: boolean) => Promise<boolean>;
+	/** 在途运维操作（reply 后动作；shutdown 等它跑完再停通道）。 */
+	opsInFlight: Set<Promise<void>>;
 	isStopping: () => boolean;
+	/** /update 候选启动验证期间（confirm 前）拒收新消息。 */
+	isCandidateBoot?: () => boolean;
 	emitHook: (payload: HookPayload) => void;
 }
 
@@ -50,7 +57,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 	const {
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
-		memoryAdmins, lastTrust, opsDeps, isStopping, emitHook,
+		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
 	} = deps;
 
 	const inbox = client ? createAttachmentInbox(config, runtime, {
@@ -76,9 +83,11 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 	await inbox?.restore();
 
 	let clearing = false;
+	let restartQueued = false;
 	client?.start(async (m) => {
 		if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		if (clearing) return `${ICON.warn} 正在清空会话，请稍候重试。`;
+		if (isCandidateBoot?.()) return `${ICON.info} 更新后正在启动，请稍后重试。`;
 		const started = Date.now();
 		try {
 			const approvalReply = await approvalGate?.handleText(m, m.text);
@@ -128,18 +137,44 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			}
 
 			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
-			const sysReply = await systemCommandReply(
-				m.text,
-				{ userid: m.fromUserid, isGroup: m.isGroup },
-				parseSystemCommand(m.text)
-					? [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])]
-					: config.adminUserids,
-				opsDeps,
-			);
-			if (sysReply !== null) {
-				emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
-				emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: m.isGroup });
-				return sysReply;
+			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。
+			// 重启类命令（/update、/restart）采用「回复先行重启」：此处仅置位，真实重启器在
+			// 答复送达后由 afterReply 触发（/update 事务化收口——restart(update=true) 拉起的新
+			// 实例经启动验证才提交事务，重启器失败即回滚）。管理员 = env ∪ pairings.json 并集，
+			// 仅命中系统命令才读配对文件。
+			const systemCommand = parseSystemCommand(m.text);
+			if (systemCommand && !m.isGroup) {
+				if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
+				const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
+				const allowed = admins.includes(m.fromUserid);
+				if (allowed && restartQueued) return `${ICON.info} 服务已安排重启，请稍后重试。`;
+				let restartRequested = false;
+				if (allowed) {
+					let replySettled!: () => void;
+					const reply = new Promise<void>((resolve) => { replySettled = resolve; });
+					opsInFlight.add(reply);
+					m.afterReply(async () => {
+						opsInFlight.delete(reply);
+						replySettled();
+						if (!restartRequested) return;
+						try {
+							if (!await restart(systemCommand === "update") && !isStopping()) {
+								await client?.pushMarkdown(m.fromUserid, `${ICON.error} 重启未完成，请查看 logs/restart.log。`);
+							}
+						} finally { restartQueued = false; }
+					});
+				}
+				const sysReply = await systemCommandReply(
+					m.text,
+					{ userid: m.fromUserid, isGroup: false },
+					admins,
+					{ ...opsDeps, restart: () => { restartQueued = true; restartRequested = true; } },
+				);
+				if (sysReply !== null) {
+					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: false });
+					emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: false });
+					return sysReply;
+				}
 			}
 
 			const priorTrust = lastTrust.get(m.chatKey);

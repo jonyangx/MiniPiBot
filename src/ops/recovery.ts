@@ -66,7 +66,7 @@ export interface RecoveryStatus {
 }
 
 /** 状态文件路径。 */
-export function recoveryFilePath(config: AppConfig): string {
+export function recoveryFilePath(config: Pick<AppConfig, "stateDir">): string {
 	return path.join(config.stateDir, RECOVERY_FILE);
 }
 
@@ -83,7 +83,7 @@ export function isRecoveryRecord(v: unknown): v is RecoveryRecord {
 }
 
 /** 读状态文件；缺失/损坏/结构非法一律按空历史处理（可观测性不引入新故障面——fail-open）。 */
-function readRecoveryFile(config: AppConfig): RunStateFile {
+function readRecoveryFile(config: Pick<AppConfig, "stateDir">): RunStateFile {
 	try {
 		const parsed: unknown = JSON.parse(fs.readFileSync(recoveryFilePath(config), "utf8"));
 		const runs = (parsed as { runs?: unknown })?.runs;
@@ -137,7 +137,7 @@ function assessPriorRun(state: RunStateFile, pidAlive: (pid: number) => boolean)
  * 文件缺失/损坏返回 null；runs 为空同样视为无历史。
  */
 export function readRecoveryStatus(
-	config: AppConfig,
+	config: Pick<AppConfig, "stateDir">,
 	opts: { pidAlive?: (pid: number) => boolean } = {},
 ): RecoveryStatus | null {
 	const pidAlive = opts.pidAlive ?? isPidAlive;

@@ -38,6 +38,11 @@ export interface IncomingTextMessage {
 	onProgress?: (hint: string) => void;
 }
 
+type TextHandler = (message: IncomingTextMessage & {
+	/** Schedule a host action after the final reply has settled. */
+	afterReply: (action: () => void | Promise<void>) => void;
+}, frame: unknown) => Promise<string>;
+
 /** SDK WSClient 的最小结构（测试可注入 fake） */
 export interface TransportLike {
 	on(event: string, handler: (...args: unknown[]) => void): void;
@@ -62,10 +67,11 @@ export class WeComBotClient {
 	private readonly newReqId: (prefix?: string) => string;
 	private readonly botId: string;
 	private readonly onFatal: () => void;
+	private readonly onAuthenticated?: () => void;
 	private running = false;
 	private registered = false;
 	private connectedState: "connecting" | "connected" | "reconnecting" = "connecting";
-	private onMessage?: (m: IncomingTextMessage, frame: unknown) => Promise<string>;
+	private onMessage?: TextHandler;
 	private onAttachment?: (meta: AttachmentMessage, attachment: WeComAttachment) => Promise<string>;
 	private readonly seenMsgIds = new Set<string>();
 	private readonly msgIdOrder: string[] = [];
@@ -76,9 +82,11 @@ export class WeComBotClient {
 		transport?: TransportLike;
 		generateReqId?: (prefix?: string) => string;
 		onFatal?: () => void;
+		onAuthenticated?: () => void;
 	}) {
 		this.botId = opts.botId;
 		this.onFatal = opts.onFatal ?? (() => process.exit(1));
+		this.onAuthenticated = opts.onAuthenticated;
 		this.newReqId = opts.generateReqId ?? ((prefix = "stream") => sdkGenerateReqId(prefix));
 		if (opts.transport) {
 			this.transport = opts.transport;
@@ -100,7 +108,7 @@ export class WeComBotClient {
 	}
 
 	/** 连接并注册消息处理；幂等（运行中重复调用不重复注册）。 */
-	start(onMessage: (m: IncomingTextMessage, frame: unknown) => Promise<string>,
+	start(onMessage: TextHandler,
 		onAttachment?: (meta: AttachmentMessage, attachment: WeComAttachment) => Promise<string>): void {
 		if (this.running) return;
 		this.running = true;
@@ -110,7 +118,10 @@ export class WeComBotClient {
 		this.registered = true;
 
 		this.transport.on("connected", () => { this.connectedState = "connected"; log.info("[wecom] connected"); });
-		this.transport.on("authenticated", () => log.info("[wecom] authenticated"));
+		this.transport.on("authenticated", () => {
+			log.info("[wecom] authenticated");
+			this.onAuthenticated?.();
+		});
 		this.transport.on("reconnecting", (attempt: unknown) => {
 			this.connectedState = "reconnecting";
 			log.warn("[wecom] reconnecting, attempt:", String(attempt));
@@ -162,9 +173,14 @@ export class WeComBotClient {
 		// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
 		log.info("[wecom] message", { chatKey, msgid: msg.msgid });
 		const streamId = this.newReqId("stream");
+		let afterReply: (() => void | Promise<void>) | undefined;
 		let answer: string;
 		try {
-			answer = await this.onMessage!({ ...msg, chatKey, onProgress: (hint) => this.streamHint(frame, streamId, hint) }, frame);
+			answer = await this.onMessage!({
+				...msg, chatKey,
+				onProgress: (hint) => this.streamHint(frame, streamId, hint),
+				afterReply: (action) => { afterReply = action; },
+			}, frame);
 		} catch (err) {
 			log.error("[wecom] onMessage failed:", err);
 			answer = `${ICON.error} 处理消息时出错，请稍后重试。`;
@@ -174,6 +190,8 @@ export class WeComBotClient {
 		} catch (err) {
 			log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
 		}
+		try { await afterReply?.(); }
+		catch (err) { log.error("[wecom] post-reply action failed:", err); }
 	}
 
 	private async handleAttachmentEvent(frame: unknown): Promise<void> {

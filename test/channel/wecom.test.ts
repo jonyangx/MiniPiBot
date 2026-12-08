@@ -471,6 +471,30 @@ test("reply and proactive messages respect byte limit and preserve Unicode", asy
 	assert.ok(transport.pushes.every((p) => p.chatid === "g1" && p.body.msgtype === "markdown"));
 });
 
+test("post-reply restart waits for the last WeCom frame to settle", async () => {
+	const { client, transport } = setup();
+	let finishReply!: () => void;
+	const lastFrame = new Promise<void>((resolve) => { finishReply = resolve; });
+	const reply = transport.replyStream.bind(transport);
+	transport.replyStream = async (...args) => {
+		await reply(...args);
+		if (transport.replies.length === 2) await lastFrame;
+	};
+	let restarted = false;
+	client.start(async (message) => {
+		message.afterReply(() => { restarted = true; });
+		return "a".repeat(STREAM_CHUNK_BYTES + 1);
+	});
+	transport.emit("message.text", frame());
+	await flush();
+	assert.equal(transport.replies.length, 2);
+	assert.equal(restarted, false);
+	finishReply();
+	await flush();
+	assert.equal(restarted, true);
+	client.stop();
+});
+
 test("handler failure replies with fallback and enter-chat sends welcome", async () => {
 	const { transport, client } = setup();
 	client.start(async () => { throw new Error("fake turn failure"); });

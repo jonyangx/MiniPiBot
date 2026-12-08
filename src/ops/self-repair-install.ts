@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { withRuntimeLock, installRuntime } from "./pi-runtime.ts";
+import { hasPendingUpdate } from "./update-recovery.ts";
 import { log } from "../infra/logger.ts";
 import { atomicReplace } from "../infra/platform.ts";
 import {
@@ -59,6 +60,7 @@ export async function installSelfSource(deps: InstallDeps, tx: RepairTransaction
 	const run = deps.run ?? hostExec;
 	const config = deps.config;
 	return withRuntimeLock(config.stateDir, async () => {
+		if (hasPendingUpdate(config.stateDir)) return fail(config, tx, "应用更新尚未结束，暂不能安装自修版本。");
 		const active = readTransaction(config.stateDir);
 		if (active && active.repairId === tx.repairId) writeTransaction(config.stateDir, { ...active, phase: "installing" });
 		// worktree 内规范化提交
@@ -133,6 +135,7 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 	const run = deps.run ?? hostExec;
 	const config = deps.config;
 	return withRuntimeLock(config.stateDir, async () => {
+		if (hasPendingUpdate(config.stateDir)) return fail(config, tx, "应用更新尚未结束，暂不能安装自修版本。");
 		const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 		if (!executable) return fail(config, tx, "未配置 MINIPIBOT_COMPILED_EXECUTABLE，无法进行二进制安装。");
 		// 先在 worktree 规范化提交并从 worktreeDir 编译（而非未修改的 tx.repoDir）。
@@ -347,11 +350,5 @@ export async function runBootRollbackCli(stateDir: string, repoDir: string, reas
 		return 1;
 	}
 	console.log(`[boot-rollback] 已恢复至 ${tx.fromCommit || tx.backupBinary || "基线"}；phase=${tx.phase}`);
-	// 清理现场：事务保留 active（旧版进程 pickup 告警），boot-ready 已清。
-	clearStaleLock(stateDir);
 	return 0;
-}
-
-function clearStaleLock(stateDir: string): void {
-	try { fs.rmSync(path.join(stateDir, ".pi-runtime.lock"), { force: true }); } catch { /* 忽略 */ }
 }

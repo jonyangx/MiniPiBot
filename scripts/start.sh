@@ -2,7 +2,11 @@
 set -eu
 umask 077
 
-bin="$HOME/.minipibot/bin/minipibot"
+script_dir=$(cd "$(dirname "$0")" && pwd)
+bin="${MINIPIBOT_COMPILED_EXECUTABLE:-$script_dir/minipibot}"
+if [ -z "${MINIPIBOT_COMPILED_EXECUTABLE:-}" ] && [ ! -x "$bin" ]; then
+    bin="$HOME/.minipibot/bin/minipibot"
+fi
 state_dir="${MINIPIBOT_STATE_DIR:-$HOME/.minipibot}"
 mkdir -p "$state_dir/logs"
 pid_file="$state_dir/launcher.pid"
@@ -45,19 +49,29 @@ start() {
         printf '找不到可执行文件 %s。\n' "$bin" >&2
         return 1
     fi
+    # 守护进程不钉调用方 cwd（repoDir 缺省按进程 cwd 解析，cwd 在仓库子目录时
+    # /update 的 git 守卫会失效）。固定 $HOME；仓库目录经 MINIPIBOT_REPO_DIR
+    # （.env）或 config 侧 cwd 上溯解析。
+    cd "$HOME"
     nohup "$bin" run >> "$log_file" 2>&1 </dev/null &
     pid=$!
-    sleep 1
-    if ! identity=$(process_identity "$pid"); then
-        printf 'MiniPiBot 启动失败，请查看 %s。\n' "$log_file" >&2
-        return 1
-    fi
+    # 稳定窗口（约 3 秒）：进程在窗口内退出（配置/模型目录致命错误等）即判启动失败。
+    remaining=6
+    while :; do
+        sleep 0.5
+        if ! identity=$(process_identity "$pid"); then
+            printf 'MiniPiBot 启动失败（进程已退出），请查看 %s。\n' "$log_file" >&2
+            return 1
+        fi
+        remaining=$((remaining - 1))
+        [ "$remaining" -gt 0 ] || break
+    done
     printf '%s %s\n' "$pid" "$identity" > "$lock_dir/pid"
     mv -f "$lock_dir/pid" "$pid_file"
     # BRD-012 R6/D4：自修事务处于 restarting 时拉起启动看门狗（就绪窗口内无握手即回滚）。
     if grep -q '"phase": "restarting"' "$state_dir/self-repair/active.json" 2>/dev/null \
-        && [ -x "$(dirname "$0")/boot-guard.sh" ]; then
-        nohup "$(dirname "$0")/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
+        && [ -x "$script_dir/boot-guard.sh" ]; then
+        nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
     fi
     printf 'MiniPiBot 已在后台启动（PID %s），日志写入 %s。\n' "$pid" "$log_file"
 }
@@ -88,6 +102,8 @@ stop() {
 case "${1:-start}" in
     start) start ;;
     stop) stop ;;
-    restart) stop && start ;;
+    restart)
+        stop && start && printf '✅ MiniPiBot 重启成功（PID %s）。\n' "$pid"
+        ;;
     *) printf '用法：%s [start|stop|restart]\n' "$0" >&2; exit 2 ;;
 esac

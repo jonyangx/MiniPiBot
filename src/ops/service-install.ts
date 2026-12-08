@@ -166,6 +166,7 @@ export const LAUNCHD_LABEL = "org.minipibot.bot";
 export function launchdPlist(config: AppConfig): string {
 	const entry = path.resolve(import.meta.dirname ?? ".", "../index.ts");
 	const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	const toolPath = [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter);
 	const program = executable
 		? `\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>${xmlEscape(executable)}</string>\n\t\t<string>run</string>\n\t</array>\n`
 		: `\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>${xmlEscape(process.execPath)}</string>\n\t\t<string>--experimental-strip-types</string>\n\t\t<string>${xmlEscape(entry)}</string>\n\t\t<string>run</string>\n\t</array>\n`;
@@ -176,10 +177,13 @@ export function launchdPlist(config: AppConfig): string {
 \t<key>Label</key>\n\t<string>${LAUNCHD_LABEL}</string>
 ${program}\t<key>RunAtLoad</key>\n\t<true/>
 \t<key>KeepAlive</key>\n\t<true/>
+\t<key>WorkingDirectory</key>\n\t<string>${xmlEscape(config.repoDir)}</string>
 \t<key>EnvironmentVariables</key>
 \t<dict>
 \t\t<key>MINIPIBOT_STATE_DIR</key>
 \t\t<string>${xmlEscape(config.stateDir)}</string>
+\t\t<key>PATH</key>
+\t\t<string>${xmlEscape(toolPath)}</string>
 \t</dict>
 \t<key>StandardOutPath</key>
 \t<string>${xmlEscape(path.join(config.stateDir, "logs", "launchd.out.log"))}</string>
