@@ -30,6 +30,7 @@ export interface ApprovalOutcomeEvent {
 /** BRD-014 R9 遥测缝（serve 注入 ApprovalStats 适配器；缺省零遥测）。 */
 export interface ApprovalTelemetry {
 	noteCardPushed(chatKey: string): boolean;
+	nextCardDelay?(chatKey: string): number;
 	noteApprove(chatKey: string, latencyMs: number): boolean;
 	recordDecision(kind: "approved" | "denied" | "expired", durationMs: number): void;
 	recordCardIssued(): void;
@@ -42,7 +43,8 @@ export interface ApprovalTelemetry {
 
 /** BRD-014 R2 同步等待结局。fallback = 挂起上限已满，回退异步模式（receipt 为既有 request() 结果）。 */
 export type WaitOutcome =
-	| { status: "approved"; output: string }
+	| { status: "approved"; output: string; exitCode: number | null }
+	| { status: "granted" }
 	| { status: "denied" }
 	| { status: "expired" }
 	| { status: "aborted" }
@@ -54,13 +56,14 @@ export interface ExecutedReply {
 	reply: string;
 	/** 模型侧回执（结局 note 与同步等待器用）；缺省 = reply。 */
 	modelResult?: string;
+	exitCode?: number | null;
 }
 
 export interface ApprovalGateOptions {
 	stateDir: string;
 	isAllowed: (meta: ApprovalMessage) => boolean;
 	execute: (command: string) => Promise<string | ExecutedReply>;
-	executeCoding?: (command: string, snapshot: ExecutionSnapshot) => Promise<string | ExecutedReply>;
+	executeCoding?: (command: string, snapshot: ExecutionSnapshot, signal?: AbortSignal) => Promise<string | ExecutedReply>;
 	executeScript?: (script: string) => Promise<ShellScriptResult | string>;
 	repairScript?: ScriptRepair;
 	push?: (chatKey: string, text: string) => Promise<void> | void;
@@ -69,12 +72,13 @@ export interface ApprovalGateOptions {
 	mountGranted?: (host: string) => boolean;
 	executeMount?: (mount: { command: string; mode: "ro" | "rw"; scope: "once" | "session" | "always" }) => Promise<string>;
 	executeTask?: (taskId: string) => Promise<string>;
-	executePlan?: (plan: { chatKey: string; goal: string; steps: string[]; expectedCommands: string[]; paths: string[] }) => Promise<string>;
+	executePlan?: (plan: { chatKey: string; goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }) => Promise<string>;
 	sandboxNote?: () => string | undefined;
 	telemetry?: ApprovalTelemetry;
 	rules?: ApprovalRules;
 	undo?: ApprovalUndoStore;
 	resolveWorkspaceRoot?: (chatKey: string) => string | undefined;
+	validateCodingBackend?: (snapshot: ExecutionSnapshot, signal?: AbortSignal) => string | undefined | Promise<string | undefined>;
 	pendingMax?: number;
 	waitLimit?: number;
 	now?: () => number;
@@ -117,7 +121,7 @@ export interface PendingCommand {
 	verdict?: "allow" | "deny" | "ask";
 	waiter?: Waiter;
 	quiet?: boolean;
-	plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] };
+	plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string };
 	test?: (result: ShellScriptResult) => Promise<string>;
 	approvalId?: string;
 	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
@@ -130,13 +134,6 @@ export interface OutcomeRecord {
 	kind: ApprovalOutcomeEvent["kind"];
 	command: string;
 	at: number;
-}
-
-export interface CreatedScan {
-	destRel: string;
-	preExisting: string[];
-	/** 若目标原本就是已存在的普通文件，快照阶段一并按相对路径备份其内容。 */
-	destIsExistingFile?: boolean;
 }
 
 export const DEFAULT_PENDING_TTL_MS = 300_000;
@@ -159,10 +156,6 @@ export const UNDO_HINT = `\n\n${ICON.undo} 如需撤销本次改动，10 分钟�
 const MAX_SCRIPT_DISPLAY = 600;
 const SCRIPT_WHY = "shell 脚本是任意执行面——可创建子进程、修改文件，不经命令级白名单审查；本次批准仅对这一份脚本一次性生效。";
 const NUMERIC_HINT = "\n\n快捷回复：1 = 批准本次 · 2 = 本会话放行 · 0 = 拒绝";
-
-export function normalizeCommand(command: string): string {
-	return command.trim().replace(/\s+/g, " ").slice(0, 2048);
-}
 
 /** 脚本保持换行/缩进（shell 语义），仅去首尾空白并截断到工具同款上限。 */
 export function normalizeScript(script: string): string {
@@ -260,12 +253,22 @@ export function approvalIdLine(approvalId?: string): string {
 	return approvalId ? `\n${ICON.id} 审批 ID：\`${approvalId}\`（也可显式回复 /approve ${approvalId} 或 /deny ${approvalId}）` : "";
 }
 
+export function formatApprovalCommand(command: string): string {
+	const fence = "`".repeat(1 + (command.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2));
+	return `${fence}bash\n${command}\n${fence}`;
+}
+
+export function formatApprovalContext(snapshot: ExecutionSnapshot): string {
+	const target = snapshot.backendTargetLabel ? ` ${snapshot.backendTargetLabel}` : "";
+	return `后端 ${snapshot.backend}${target}，目录 ${snapshot.cwd}`;
+}
+
 export function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, sandboxNote?: string, risk?: PendingCommand["risk"], impact?: string): string {
-	const display = command.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
+	const display = formatApprovalCommand(command);
 	const reason = why ?? "白名单未命中（命令审批模式已开启）";
 	const header = supersededNote ? `${supersededNote}\n\n` : "";
 	const riskLine = risk && risk.risk !== "low" ? `\n${riskBadge(risk)}${impact ? `\n${ICON.note} 影响预览：${impact}` : ""}\n` : "";
-	return `${header}${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n${ICON.shell} ${display}\n${riskLine}\n${ICON.warn} 标记原因：${reason}\n`
+	return `${header}${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n${ICON.shell}\n${display}\n${riskLine}\n${ICON.warn} 标记原因：${reason}\n`
 		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
 		+ `${NUM["1"]} ${OPT.approve} 仅本次执行：/approve\n`
 		+ `${NUM["2"]} ${OPT.session} 本会话放行该命令：/approve session\n`
@@ -277,10 +280,10 @@ export function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PEND
 export function summaryCard(pendings: PendingCommand[], ttlMs: number, extraNote?: string, sandboxNote?: string): string {
 	const lines = pendings.map((p) => {
 		const icon = p.risk?.risk === "high" ? RISK.high : p.risk?.risk === "medium" ? RISK.medium : p.risk?.risk === "low" ? RISK.low : ICON.shell;
-		const display = p.command.replaceAll("`", "'").slice(0, 160);
+		const display = p.kind === "command" ? `\n${formatApprovalCommand(p.command)}` : `\`${p.command.replaceAll("`", "'").slice(0, 160)}\``;
 		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "挂载" : p.kind === "task" ? "工作单" : p.kind === "plan" ? "计划" : p.kind === "managed" ? "受管" : "";
 		const idSuffix = p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : "";
-		return `#${p.seq} ${icon} ${kindLabel ? `${kindLabel} ` : ""}\`${display}\`${idSuffix}`;
+		return `#${p.seq} ${icon} ${kindLabel ? `${kindLabel} ` : ""}${display}${idSuffix}${p.snapshot ? `\n${formatApprovalContext(p.snapshot)}` : ""}${p.impact ? `\n${p.impact}` : ""}`;
 	});
 	const highCount = pendings.filter((p) => p.risk?.risk === "high" || p.kind === "script" || p.kind === "task" || p.kind === "plan" || p.kind === "managed").length;
 	return `${ICON.warn} MiniPiBot 有 ${pendings.length} 项请求等待你的确认：\n\n${lines.join("\n")}\n`
@@ -331,7 +334,7 @@ export function scriptApprovalCard(script: string, isRepair = false, why?: strin
 		+ `${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
-export function planApprovalCard(plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] }): string {
+export function planApprovalCard(plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }): string {
 	const steps = plan.steps.slice(0, 10).map((s, i) => `${i + 1}. ${s.slice(0, 120)}`).join("\n");
 	const cmds = plan.expectedCommands.slice(0, 10).map((c) => `\`${c.slice(0, 80)}\``).join("、") || "（无）";
 	const paths = plan.paths.slice(0, 8).map((p) => `\`${p.slice(0, 80)}\``).join("、") || "（未声明）";
@@ -339,7 +342,7 @@ export function planApprovalCard(plan: { goal: string; steps: string[]; expected
 		+ `${ICON.target} 目标：${plan.goal.slice(0, 200)}\n\n`
 		+ `${ICON.steps} 步骤：\n${steps}\n\n`
 		+ `${ICON.shell} 预计命令族：${cmds}\n（信封内自动放行；删除类/网络外发类永不自动放行，信封外仍逐条审批）\n\n`
-		+ `${ICON.folder} 路径范围：${paths}\n\n`
+		+ `${ICON.folder} 工作区：${plan.workspaceRoot}\n路径范围：${paths}\n\n`
 		+ `${NUM["1"]} ${OPT.approve} 批准计划：/approve\n`
 		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n\n`
 		+ `${ICON.timer} 期内未回复将自动取消。`;
@@ -366,5 +369,7 @@ export function renderPendingCard(pending: PendingCommand, opts: {
 	if (pending.kind === "managed") {
 		return managedApprovalCard(pending.command, opts.why, opts.ttlMs, opts.supersededNote, pending.approvalId);
 	}
-	return `${approvalCard(pending.command, opts.why, opts.ttlMs, opts.supersededNote, opts.sandboxNote, pending.risk, pending.impact)}${idLine}`;
+	const execution = pending.snapshot ? formatApprovalContext(pending.snapshot) : undefined;
+	const context = [opts.sandboxNote, execution].filter(Boolean).join(" · ");
+	return `${approvalCard(pending.command, opts.why, opts.ttlMs, opts.supersededNote, context, pending.risk, pending.impact)}${idLine}`;
 }

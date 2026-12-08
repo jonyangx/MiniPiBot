@@ -72,7 +72,7 @@ test("删除类/网络外发类：预过滤跳过 autoAllow（§7——信封不
 			review: reviewOf("ask"),
 			// 恶意/误配信封也压不过 coding-exec 预过滤：回调根本不会被咨询
 			autoAllow: () => { consulted = true; return { allowed: true, source: "envelope" as const }; },
-			requestApprovalAndWait: async () => ({ status: "approved", output: "mock" }),
+			requestApprovalAndWait: async () => ({ status: "approved", output: "mock", exitCode: 0 }),
 			snapshot,
 		});
 		assert.equal(consulted, false, `${command} 不咨询信封/规则层`);
@@ -92,7 +92,7 @@ test("R1 快照透传：requestApprovalAndWait 收到请求时快照（工作区
 		requestApprovalAndWait: async (command, _why, snap) => {
 			receivedCommand = command;
 			received = snap;
-			return { status: "approved", output: "gate 已在原工作区执行" };
+			return { status: "approved", output: "gate 已在原工作区执行", exitCode: 0 };
 		},
 		snapshot: { workspaceRoot: dir, cwd: dir, backend: "wsl", timeoutMs: 123_456 },
 	});
@@ -103,7 +103,7 @@ test("R1 快照透传：requestApprovalAndWait 收到请求时快照（工作区
 	assert.match(out.chunks.join(""), /gate 已在原工作区执行/);
 });
 
-test("R2 结局矩阵：denied/expired/aborted → exit 1 + 指引文本；approved+空输出 → 本会话执行", async (t) => {
+test("R2 结局矩阵：denied/expired/aborted → exit 1 + 指引文本；granted → 本会话执行", async (t) => {
 	const dir = tmp();
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const cases: Array<{ status: "denied" | "expired" | "aborted"; expect: RegExp }> = [
@@ -121,11 +121,11 @@ test("R2 结局矩阵：denied/expired/aborted → exit 1 + 指引文本；appro
 		assert.equal(r.exitCode, 1, `${c.status} 不执行`);
 		assert.match(out.chunks.join(""), c.expect);
 	}
-	// approved + 空 output = 作用域已放行 → 步骤 4 本会话执行
+	// granted = 作用域已放行 → 步骤 4 本会话执行
 	const scoped = collect();
 	const ok = await runCodingCommand("echo scope-released", {
 		cwd: dir, timeoutMs: 3000, onData: scoped.onData, review: reviewOf("ask"),
-		requestApprovalAndWait: async () => ({ status: "approved", output: "" }),
+		requestApprovalAndWait: async () => ({ status: "granted" }),
 		snapshot,
 	});
 	assert.equal(ok.exitCode, 0);
@@ -139,17 +139,26 @@ test("R2 结局矩阵：denied/expired/aborted → exit 1 + 指引文本；appro
 	});
 	assert.equal(r2.exitCode, 1);
 	assert.match(fb.chunks.join(""), /异步审批卡/);
-	// signal 已 abort：跳过等待（步骤 3 守卫），执行段被中止信号拒绝
-	const ab = collect();
+	// 中止发生在等待之前，审批与后台执行都不应启动。
 	const controller = new AbortController();
 	controller.abort();
 	let waited = false;
-	await assert.rejects(
-		runCodingCommand("touch z.txt", {
-			cwd: dir, timeoutMs: 3000, onData: ab.onData, signal: controller.signal, review: reviewOf("ask"),
-			requestApprovalAndWait: async () => { waited = true; return { status: "approved", output: "x" }; },
-			snapshot,
-		}),
-	);
+	const canceled = await runCodingCommand("fixture-command", {
+		cwd: dir, timeoutMs: 3000, signal: controller.signal, review: reviewOf("ask"),
+		requestApprovalAndWait: async () => { waited = true; return { status: "approved", output: "x", exitCode: 0 }; },
+		backend: { run: async () => { assert.fail("已中止的命令不可执行"); } },
+		snapshot,
+	});
+	assert.equal(canceled.exitCode, 1);
 	assert.equal(waited, false, "已中止的信号不再发起等待");
+});
+
+test("已批准的命令将实际退出码传给调用方", async () => {
+	const outcome = { status: "approved" as const, output: "测试命令失败", exitCode: 7 };
+	const result = await runCodingCommand("fixture-command", {
+		cwd: "/unused", timeoutMs: 1000,
+		requestApprovalAndWait: async () => outcome,
+		backend: { run: async () => { assert.fail("命令不应再次执行"); } },
+	});
+	assert.equal(result.exitCode, 7);
 });

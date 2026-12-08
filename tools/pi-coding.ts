@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
+import type { WaitOutcome } from "../src/chat/approval-cards.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type PiSdk } from "../src/infra/sdk.ts";
 import { containsPath, type WorkspaceLike } from "../src/infra/workspaces.ts";
 import { safeOpenAsyncNoFollow } from "../src/infra/platform.ts";
-import { resolveCodingBackend } from "./coding-backend.ts";
-import { createSandboxCodingBackend, resolveCodingSandbox, type CodingExecutionBackendLike } from "./coding-sandbox.ts";
+import { resolveCodingBackend, resolveEffectiveCodingBackend, type ExecutionSnapshot } from "./coding-backend.ts";
 import { runCodingCommand } from "./coding-exec.ts";
 import { applyPatchAllOrNothing, parseUnifiedDiff } from "./workspace-patch.ts";
 import { WorkspaceStateManager, isSensitivePath } from "./workspace-state.ts";
@@ -15,18 +15,6 @@ import { executeCodeScript } from "./execute-code.ts";
 import { ManagedInvocation, type Effect, type InvocationScope } from "../src/agent/tool-invocation.ts";
 import { scopeRefOf } from "../src/infra/redact.ts";
 import type { ToolResultStore } from "../src/infra/tool-results.ts";
-
-/**
- * 编码执行后端选路（BRD-003 R6 + BRD-004 R2）：
- * local 后端在沙箱可用时收进 bwrap 挂载视图（门禁链照旧在前），否则维持宿主直跑；
- * wsl/ssh 后端在宿主外的执行面执行，不套 bwrap（docker 容器后端已于 2026-12 移除）。
- */
-function resolveEffectiveBackend(config: import("../src/config/config.ts").AppConfig): CodingExecutionBackendLike {
-	const resolved = resolveCodingBackend(config);
-	if (resolved.name !== "local") return resolved;
-	const sandbox = resolveCodingSandbox(config);
-	return sandbox.active ? createSandboxCodingBackend(sandbox.authority, { net: sandbox.net }) : resolved;
-}
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 /** 统一 diff 上限（02 §4.1）。 */
@@ -99,10 +87,9 @@ export interface PiCodingInvocation {
 /** 编码 bash 门禁（admin 单聊 + 审批模式时由 assembly 注入；终端 operator 无——用户在场自己负责）。 */
 export interface CodingBashGate {
 	review?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
-	requestApproval?: (command: string, why?: string) => Promise<string | null>;
+	requestApproval?: (command: string, why?: string, snapshot?: ExecutionSnapshot) => Promise<string | null>;
 	/** BRD-014 R2：同步等待审批（子会话原地挂起；挂起上限超出返回 fallback 回退异步）。 */
-	requestApprovalAndWait?: (command: string, why?: string, snapshot?: import("./coding-backend.ts").ExecutionSnapshot, signal?: AbortSignal) => Promise<
-		{ status: "approved"; output: string } | { status: "denied" } | { status: "expired" } | { status: "aborted" } | { status: "fallback"; receipt: string | null }>;
+	requestApprovalAndWait?: (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) => Promise<WaitOutcome>;
 	/** BRD-014 R4/R7：信封/规则自动放行（reviewer 之前；删除类/网络外发类由实现排除）。 */
 	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" } | undefined;
 }
@@ -331,11 +318,11 @@ function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 				toolName: "execute_code", effect: "write", verb: "execute",
 				args: { scriptBytes: Buffer.byteLength(script, "utf8"), ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}) },
 				signal,
-				actual: () => withRoot(async () => {
+				actual: () => withRoot(async (root) => {
 					if (!script.trim()) return textResult("参数无效：script 为空。", true);
 					if (Buffer.byteLength(script, "utf8") > MAX_SCRIPT_BYTES) return textResult("脚本超过 64KiB 上限。", true);
 					const output = await executeCodeScript(
-						{ config, backend: resolveEffectiveBackend(config) as never, bashGate: deps.bashGate, timeoutMs: Math.min(deps.timeoutMs, config.jobsTimeoutMs) },
+						{ config, cwd: root, backend: resolveEffectiveCodingBackend(config), bashGate: deps.bashGate, timeoutMs: Math.min(deps.timeoutMs, config.jobsTimeoutMs) },
 						{ script, language: input.language === "bash" ? "bash" : undefined, timeoutMs: typeof input.timeoutMs === "number" ? input.timeoutMs : undefined },
 						signal,
 					);
@@ -495,9 +482,11 @@ export function createPiCodingTools(
 			operations: { async exec(command, _cwd, { signal, timeout, onData }) {
 				const effectiveTimeout = timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs;
 				// BRD-014 R1：执行上下文快照（请求时记录；批准后 gate 按快照执行——工作区/后端/编码超时预算）。
+				const backend = resolveEffectiveCodingBackend(config);
 				const snapshot = {
 					workspaceRoot: root, cwd: root,
-					backend: config.codingBackend, timeoutMs: effectiveTimeout,
+					backend: backend.name ?? "local", backendTarget: backend.approvalTarget,
+					backendTargetLabel: backend.approvalTargetLabel, timeoutMs: effectiveTimeout,
 				};
 				const result = await runCodingCommand(command, {
 					cwd: root, signal, onData,
@@ -505,16 +494,14 @@ export function createPiCodingTools(
 					sensitivePatterns: config.sensitivePatterns,
 					hardDeny: config.shellHardDeny,
 					review: bashGate?.review,
-					requestApproval: bashGate?.requestApproval
-						? (cmd, why) => bashGate!.requestApproval!(cmd, why)
-						: undefined,
+					requestApproval: bashGate?.requestApproval,
 					requestApprovalAndWait: bashGate?.requestApprovalAndWait
 						? (cmd, why, snap, sig) => bashGate!.requestApprovalAndWait!(cmd, why, snap ?? snapshot, sig)
 						: undefined,
 					autoAllow: bashGate?.autoAllow,
 					snapshot,
 					// R6：门禁链之后的执行段（local 直跑宿主 / wsl / ssh）；进程级单例。
-					backend: resolveEffectiveBackend(config),
+					backend,
 				});
 				return { exitCode: result.exitCode };
 			} },

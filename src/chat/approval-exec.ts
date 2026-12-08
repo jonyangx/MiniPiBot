@@ -2,9 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
-import { assessRisk, collectAffectedPaths, parseCommandSegments } from "../../tools/risk.ts";
+import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
 import { familyKey } from "./approval-stats.ts";
-import { listWorkspaceFilesUnder } from "./approval-undo.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
 import {
@@ -13,80 +12,50 @@ import {
 	scriptApprovalCard,
 	type ApprovalGateOptions,
 	type ApprovalMessage,
-	type CreatedScan,
 	type ExecutedReply,
 	type PendingCommand,
 } from "./approval-cards.ts";
 
-/** mv/cp 命令的目标扫描上下文（快照时计算）；目标为已存在文件时纳入 preExisting 与备份清单，避免 /undo 误删。 */
-export function createdScanFor(segments: ReturnType<typeof parseCommandSegments>, workspaceRoot: string): CreatedScan | undefined {
-	const seg = segments[0];
-	if (!seg?.exec || (seg.exec !== "cp" && seg.exec !== "mv")) return undefined;
-	const targets = seg.tokens.filter((t) => t && !t.startsWith("-"));
-	const dest = targets[targets.length - 1];
-	if (!dest) return undefined;
-	const destAbs = path.resolve(workspaceRoot, dest);
-	const rel = path.relative(workspaceRoot, destAbs);
-	if (rel.startsWith("..") || path.isAbsolute(rel)) return undefined;
-	const relPosix = rel.split(path.sep).join("/");
-	let preExisting: string[] = [];
-	let destIsExistingFile = false;
-	try {
-		const st = fs.lstatSync(destAbs);
-		if (st.isDirectory()) {
-			preExisting = listWorkspaceFilesUnder(workspaceRoot, relPosix);
-		} else if (st.isFile()) {
-			// 已存在文件覆盖写：绝不记入 created（否则 /undo 会删掉原文件），改为一并纳入快照备份。
-			preExisting = [relPosix];
-			destIsExistingFile = true;
-		}
-	} catch { /* 目标不存在 → 执行后其下全部为新建 */ }
-	return { destRel: relPosix, preExisting, destIsExistingFile };
-}
-
-/** R6.3：删除/覆盖写类编码命令执行前快照（失败不阻塞执行）。 */
-export function snapshotForUndo(options: ApprovalGateOptions, chatKey: string, pending: PendingCommand): { undoId?: string; createdScan?: CreatedScan } | undefined {
+/** Infer exact targets only for supported literal forms of local file commands. */
+export function snapshotForUndo(options: ApprovalGateOptions, pending: PendingCommand): string | undefined {
 	const undo = options.undo;
 	const snapshot = pending.snapshot;
-	if (!undo || !snapshot) return undefined;
-	const segments = parseCommandSegments(pending.command);
-	const risk = assessRisk(segments);
-	if (risk.category !== "delete" && risk.category !== "write") return undefined;
-	const createdScan = createdScanFor(segments, snapshot.workspaceRoot);
-	let affected: string[];
-	try {
-		affected = collectAffectedPaths(pending.command, snapshot.cwd);
-	} catch (err) {
-		log.warn("[approval] undo affected scan failed:", (err as Error).message);
-		return undefined;
+	if (!undo || !snapshot || snapshot.backend !== "local") return undefined;
+	const command = pending.command.trim();
+	if (!/^[\w.\/ -]+$/.test(command)) return undefined;
+	const [program, ...args] = command.split(/ +/);
+	const flags = program === "rm" ? /^[rfviR]+$/ : program === "cp" ? /^[fpvn]+$/ : /^[fivn]+$/;
+	const operands: string[] = [];
+	let readFlags = true;
+	for (const arg of args) {
+		if (readFlags && arg === "--") { readFlags = false; continue; }
+		if (readFlags && arg.startsWith("-")) {
+			if (!flags.test(arg.slice(1))) return undefined;
+		} else {
+			operands.push(path.resolve(snapshot.cwd, arg));
+		}
 	}
-	if (createdScan?.destIsExistingFile && createdScan.destRel && !affected.includes(createdScan.destRel)) {
-		affected = [...affected, createdScan.destRel];
-	}
-	if (!affected.length) return undefined;
+	if (!operands.length) return undefined;
 	try {
-		const undoId = undo.snapshot(chatKey, pending.seq, pending.command, snapshot.workspaceRoot, affected);
-		if (!undoId) return undefined;
-		return { undoId, createdScan };
+		let targets = operands;
+		if (program === "cp" || program === "mv") {
+			const destination = operands.at(-1)!;
+			const sources = operands.slice(0, -1);
+			const destinationIsDirectory = fs.lstatSync(destination, { throwIfNoEntry: false })?.isDirectory();
+			if (!sources.length || sources.length > 1 && !destinationIsDirectory) return undefined;
+			if (sources.some((source) => !fs.lstatSync(source, { throwIfNoEntry: false })?.isFile())) return undefined;
+			const writes = sources.map((source) => destinationIsDirectory ? path.join(destination, path.basename(source)) : destination);
+			targets = program === "mv" ? [...sources, ...writes] : writes;
+			// A directory nested at a computed destination has shell-specific behavior.
+			if (writes.some((target) => fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory())) return undefined;
+		} else if (program !== "rm" && program !== "rmdir" && program !== "unlink") {
+			return undefined;
+		}
+		const relative = targets.map((target) => path.relative(snapshot.workspaceRoot, target));
+		return undo.snapshot(pending.chatKey, pending.seq, pending.command, snapshot.workspaceRoot, relative, { inFlight: true });
 	} catch (err) {
 		log.warn("[approval] undo snapshot failed:", (err as Error).message);
 		return undefined;
-	}
-}
-
-/** R6.3 补记：执行后扫描 mv/cp 目标，新建文件进 undo 条目（撤销时删除；失败不阻塞）。 */
-export function recordCreatedAfterExec(options: ApprovalGateOptions, undoId: string, scan: CreatedScan, workspaceRoot: string): void {
-	try {
-		const pre = new Set(scan.preExisting);
-		const created: string[] = [];
-		let st: fs.Stats | undefined;
-		try { st = fs.lstatSync(path.resolve(workspaceRoot, scan.destRel)); } catch { /* 目标仍不存在 */ }
-		if (st?.isFile()) created.push(scan.destRel);
-		else if (st?.isDirectory()) created.push(...listWorkspaceFilesUnder(workspaceRoot, scan.destRel));
-		const fresh = created.filter((p) => !pre.has(p)).slice(0, 200);
-		if (fresh.length) options.undo?.recordCreated(undoId, fresh);
-	} catch (err) {
-		log.warn("[approval] undo created scan failed:", (err as Error).message);
 	}
 }
 
@@ -102,7 +71,7 @@ export function maybeSuggestRule(options: ApprovalGateOptions, chatKey: string, 
 	if (!seg.exec || seg.hasSubshell) return undefined;
 	if (seg.redirects.some((r) => r.target !== "/dev/null")) return undefined;
 	const risk = assessRisk(segments);
-	if (risk.risk === "high" || risk.category === "delete" || risk.category === "network") return undefined;
+	if (risk.risk === "high" || requiresIndividualApproval(risk)) return undefined;
 	const family = familyKey(seg.exec, seg.subcommand, seg.flags);
 	telemetry.recordFamilyDecision(family, root, approved);
 	const counts = telemetry.familyCounts(family, root, 7 * 86_400_000);
@@ -118,9 +87,10 @@ export async function executePending(
 	meta: ApprovalMessage,
 	pending: PendingCommand,
 	repairAfterFailure: (meta: ApprovalMessage, pending: PendingCommand, failure: ShellScriptResult) => Promise<string>,
-): Promise<{ reply: string; modelResult?: string }> {
+): Promise<ExecutedReply> {
 	const { command, kind } = pending;
 	let modelResult: string | undefined;
+	let exitCode: number | null | undefined;
 	let undoId: string | undefined;
 	let reply: string;
 
@@ -142,13 +112,14 @@ export async function executePending(
 			const currentRoot = options.resolveWorkspaceRoot?.(pending.chatKey);
 			const snapshotErr = snapshotInvalidReason(pending.snapshot, currentRoot);
 			if (snapshotErr) {
-				raw = `${ICON.warn} 审批已通过，但执行上下文已失效，未执行：${snapshotErr}。请让 bot 重新发起该命令（将在当前工作区重新请求审批）。`;
+				raw = { exitCode: 1, reply: `${ICON.warn} 审批已通过，但执行上下文已失效，未执行：${snapshotErr}。请让 bot 重新发起该命令（将在当前工作区重新请求审批）。` };
 			} else {
-				const undoSnap = snapshotForUndo(options, meta.chatKey, pending);
-				undoId = undoSnap?.undoId;
-				raw = await options.executeCoding(command, pending.snapshot);
-				if (undoSnap?.undoId && undoSnap.createdScan) {
-					recordCreatedAfterExec(options, undoSnap.undoId, undoSnap.createdScan, pending.snapshot.workspaceRoot);
+				undoId = snapshotForUndo(options, pending);
+				try {
+					raw = await options.executeCoding(command, pending.snapshot, pending.waiter?.signal);
+				} finally {
+					// A command can change files before returning an error or being interrupted.
+					if (undoId && !options.undo?.complete(undoId)) undoId = undefined;
 				}
 			}
 		} else {
@@ -157,6 +128,7 @@ export async function executePending(
 		const executedReply = typeof raw === "string" ? { reply: raw } : raw;
 		reply = executedReply.reply;
 		modelResult = executedReply.modelResult;
+		exitCode = executedReply.exitCode;
 	} else {
 		const result = await options.executeScript(command);
 		if (pending.test) {
@@ -173,7 +145,7 @@ export async function executePending(
 	}
 
 	if (undoId) reply = `${reply}${UNDO_HINT.replace("<编号>", `#${pending.seq}`)}`;
-	return { reply, modelResult };
+	return { reply, modelResult, exitCode };
 }
 
 /** 失败脚本自动诊断与修订入队。 */

@@ -306,7 +306,8 @@ test("R1 结局回注：approve/deny/超时/被替换四类结局都发 onOutcom
 	assert.ok(scriptOutcomes.some((e) => e.kind === "executed" && e.pendingKind === "script"));
 });
 
-test("R2 宿主直推：卡片经 push 送达、工具结果改回执；覆盖时推送替换说明", async (t) => {
+test("R2 宿主直推首张卡，窗口内后续请求合并发送", async (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
 	const pushes: { chatKey: string; text: string }[] = [];
 	const { box } = gate(t, { push: async (chatKey, text) => { pushes.push({ chatKey, text }); } });
 	const ack = await box.request(meta, "cat /var/log/app.log");
@@ -320,6 +321,8 @@ test("R2 宿主直推：卡片经 push 送达、工具结果改回执；覆盖�
 	assert.match(pushes[0].text, /\/approve session/);
 	// R3 多请求队列：第二个请求入队（合并窗口内推送汇总卡），不再有「替换」说明
 	await box.request(meta, "cat /var/log/second.log");
+	assert.equal(pushes.length, 1, "合并窗口内不重复推送");
+	t.mock.timers.tick(3000);
 	assert.equal(pushes.length, 2);
 	assert.match(pushes[1].text, /second\.log/, "最后一张卡包含新请求");
 	assert.match(pushes[1].text, /app\.log/, "汇总卡同时列出既有待批（合并窗口）");

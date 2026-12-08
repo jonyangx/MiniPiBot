@@ -1,9 +1,11 @@
 import { exec } from "node:child_process";
+import fs from "node:fs";
 import { promisify } from "node:util";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createOneShotAsk, type BotModel } from "../agent/session.ts";
 import type { WeComBotClient } from "../channel/wecom.ts";
 import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalTelemetry } from "../chat/approval.ts";
+import { formatApprovalCommand, formatApprovalContext } from "../chat/approval-cards.ts";
 import { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
 import { ApprovalRules } from "../chat/approval-rules.ts";
 import { ApprovalStats } from "../chat/approval-stats.ts";
@@ -17,9 +19,9 @@ import { ICON, icon } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
 import type { CodingWorkspace } from "../infra/workspaces.ts";
-import { resolveCodingBackend } from "../../tools/coding-backend.ts";
+import { resolveEffectiveCodingBackend, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { gateOnlyApprovalNote, resolveCodingSandbox, type CodingSandbox } from "../../tools/coding-sandbox.ts";
-import { createScriptRepair, executeShellScript } from "../../tools/script-shell.ts";
+import { classifyScript, createScriptRepair, executeShellScript } from "../../tools/script-shell.ts";
 import type { HookPayload } from "./hooks.ts";
 
 const execP = promisify(exec);
@@ -45,6 +47,7 @@ export interface ApprovalStack {
 	pushApprovalCard?: (chatKey: string, text: string) => void;
 	registerWorkspace: (key: string, workspace: CodingWorkspace) => void;
 	restoreOnBoot: () => void;
+	notifyRecovered: () => Promise<void>;
 }
 
 /**
@@ -66,6 +69,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 		: undefined;
 	const approvalTelemetry: ApprovalTelemetry | undefined = approvalStats ? {
 		noteCardPushed: (key) => approvalStats.noteCardPushed(key),
+		nextCardDelay: (key) => approvalStats.nextCardDelay(key),
 		noteApprove: (key, latencyMs) => approvalStats.noteApprove(key, latencyMs),
 		recordDecision: (kind, durationMs) => approvalStats.recordDecision(kind, durationMs),
 		recordCardIssued: () => approvalStats.recordCardIssued(),
@@ -78,6 +82,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 	const approvalRules = adminApproval
 		? new ApprovalRules({
 			stateDir: config.stateDir,
+			stats: approvalStats,
 			onLedger: (kind, detail) => { try { logEvolution(config, kind, detail); } catch { /* 账本失败不影响审批流 */ } },
 		})
 		: undefined;
@@ -98,6 +103,13 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 	// BRD-004：编码沙箱（静态 sandbox.json 加载 + 授权表；invalid 配置此处抛错拒启——fail-closed）。
 	const sandbox = resolveCodingSandbox(config);
 
+	const resolveApprovalBackend = (snapshot: ExecutionSnapshot, signal?: AbortSignal) => {
+		const backend = resolveEffectiveCodingBackend(config);
+		return backend.bindApprovalTarget?.(snapshot.cwd, signal) ?? backend;
+	};
+	const codingBackendChanged = (snapshot: ExecutionSnapshot, backend: ReturnType<typeof resolveEffectiveCodingBackend>): boolean =>
+		backend.name !== snapshot.backend || backend.approvalTarget !== snapshot.backendTarget;
+
 	const approvalGate = adminApproval
 		? new ApprovalGate({
 			stateDir: config.stateDir,
@@ -105,23 +117,32 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			pendingTtlMs: config.approvalTtlMs,
 			sandboxNote: () => gateOnlyApprovalNote(config),
 			push: pushApprovalCard,
-			executeCoding: async (command, snapshot) => {
+			validateCodingBackend: async (snapshot, signal) =>
+				codingBackendChanged(snapshot, await resolveApprovalBackend(snapshot, signal)) ? "执行后端或发行版已变更" : undefined,
+			executeCoding: async (command, snapshot, signal) => {
 				try {
+					if (signal?.aborted || classifyScript(command, scriptGuards) !== "run") {
+						return { exitCode: 1, reply: `${ICON.warn} 命令已取消或被当前执行规则拒绝，未执行。` };
+					}
 					const chunks: Buffer[] = [];
-					const backend = resolveCodingBackend(config);
+					const backend = await resolveApprovalBackend(snapshot, signal);
+					if (codingBackendChanged(snapshot, backend)) {
+						return { exitCode: 1, reply: `${ICON.warn} 审批已通过，但执行后端或发行版已变更，未执行。请在当前环境重新发起审批。` };
+					}
 					const result = await backend.run(command, {
-						cwd: snapshot.cwd, timeoutMs: snapshot.timeoutMs,
+						cwd: snapshot.cwd, timeoutMs: snapshot.timeoutMs, signal,
 						onData: (data: Buffer) => chunks.push(data),
 					});
 					const output = Buffer.concat(chunks).toString("utf8").trimEnd();
-					const ok = result.exitCode === 0 || result.exitCode === null;
-					return formatExecutedReply({
+					const ok = result.exitCode === 0;
+					const receipt = formatExecutedReply({
 						command, output, ok,
-						reason: ok ? undefined : `退出码 ${result.exitCode}`,
+						reason: ok ? undefined : result.exitCode === null ? "进程被信号终止" : `退出码 ${result.exitCode}`,
 						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
 					});
+					return { ...receipt, exitCode: result.exitCode };
 				} catch (error) {
-					return `${ICON.error} 编码命令执行失败：${(error as Error).message.slice(0, 200)}`;
+					return { exitCode: 1, reply: `${ICON.error} 编码命令执行失败：${(error as Error).message.slice(0, 200)}` };
 				}
 			},
 			resolveWorkspaceRoot: (chatKey) => {
@@ -133,7 +154,11 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			pendingMax: config.approvalPendingMax,
 			waitLimit: config.approvalWaitLimit,
 			executePlan: async (plan) => {
-				const envelope = approvalEnvelopes?.register(plan.chatKey, plan, workspaceRegistry.get(plan.chatKey)?.root() ?? plan.paths[0] ?? config.stateDir);
+				const workspace = workspaceRegistry.get(plan.chatKey);
+				if (!workspace || fs.realpathSync(workspace.root()) !== plan.workspaceRoot) {
+					return `${ICON.warn} 计划提交后工作区已变更，信封未生效。请重新提交计划。`;
+				}
+				const envelope = approvalEnvelopes?.register(plan.chatKey, plan, plan.workspaceRoot);
 				if (!envelope) return `${ICON.warn} 计划已批准，但预计命令无法解析为命令族——信封未注册，命令将逐条审批。`;
 				return `${ICON.ok} 任务信封已生效（${Math.round((envelope.expires - Date.now()) / 60_000)} 分钟内）：命中「${envelope.families.join("、")}」族且路径在 ${envelope.pathPrefixes.join("、") || "（未声明）"} 内的命令自动放行；删除类/网络外发类与信封外命令仍逐条审批。/stop 作废信封。`;
 			},
@@ -208,27 +233,52 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 		});
 	}
 
-	/** 重启恢复待批：按 chatKey 分组推送，防止多管理员间泄漏彼此的待批命令。 */
+	// Restore before accepting messages. Send only after the channel authenticates.
+	const recoveryNotices: Array<{ chatKey: string; text: string }> = [];
+	let notifyingRecovery = false;
 	const restoreOnBoot = (): void => {
 		if (!approvalGate || !client) return;
 		const recovery = approvalGate.restorePersisted();
-		const byChat = new Map<string, typeof recovery.restored>();
+		const byChat = new Map<string, string[]>();
+		const add = (chatKey: string, line: string): void => {
+			const list = byChat.get(chatKey) ?? [];
+			list.push(line);
+			byChat.set(chatKey, list);
+		};
 		for (const item of recovery.restored) {
-			const group = byChat.get(item.chatKey) ?? [];
-			group.push(item);
-			byChat.set(item.chatKey, group);
+			const context = item.snapshot ? `\n${formatApprovalContext(item.snapshot)}` : "";
+			add(item.chatKey, `#${item.seq} 已恢复，回复 /approve ${item.seq} 可处理。${context}\n${formatApprovalCommand(item.command)}`);
 		}
-		for (const [chatKey, items] of byChat) {
-			const lines = items.slice(0, 10).map((p) => `#${p.seq} \`${p.command.replaceAll("`", "'").slice(0, 80)}\``).join("\n");
-			void pushApprovalCard?.(chatKey, `${ICON.info} 服务重启完成，以下待批请求已恢复（发起它们的子会话已随重启结束——批准后将在原工作区按原上下文执行并回执）：\n${lines}\n回复 /approve <编号>、/approve all，或 /deny all 全部取消。`);
+		for (const item of recovery.voided) {
+			add(item.chatKey, `- ${item.kind} 已作废（服务重启，未执行）：${item.command.replaceAll("`", "'").slice(0, 80)}`);
 		}
-		for (const v of recovery.voided.slice(0, 5)) {
-			void pushApprovalCard?.(v.chatKey, `${ICON.warn} 服务重启导致待批请求失效（voided-by-restart，未执行）：${v.kind === "plan" ? "任务计划" : v.kind} \`${v.command.slice(0, 80)}\`。请让 bot 重新发起。`);
+		for (const [chatKey, lines] of byChat) {
+			recoveryNotices.push({ chatKey, text: `${ICON.info} 服务重启后的审批状态\n${lines.join("\n")}` });
+		}
+	};
+	const notifyRecovered = async (): Promise<void> => {
+		if (!client || notifyingRecovery) return;
+		notifyingRecovery = true;
+		try {
+			for (const notice of [...recoveryNotices]) {
+				const marker = notice.chatKey.indexOf(":u:");
+				const fromUserid = marker < 0 ? "" : notice.chatKey.slice(marker + 3);
+				if (fromUserid && trustFor({ isGroup: false, fromUserid }, config) === "admin") {
+					try { await client.pushMarkdown(fromUserid, notice.text); }
+					catch (err) {
+						log.warn("[approval] recovery notification failed:", (err as Error).message);
+						continue;
+					}
+				}
+				recoveryNotices.splice(recoveryNotices.indexOf(notice), 1);
+			}
+		} finally {
+			notifyingRecovery = false;
 		}
 	};
 
 	return {
 		sandbox, approvalStats, approvalRules, approvalEnvelopes, approvalUndo,
-		approvalGate, workOrders, pushApprovalCard, registerWorkspace, restoreOnBoot,
+		approvalGate, workOrders, pushApprovalCard, registerWorkspace, restoreOnBoot, notifyRecovered,
 	};
 }

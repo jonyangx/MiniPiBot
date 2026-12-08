@@ -1,10 +1,10 @@
-import path from "node:path";
+import { updateApprovalConfig } from "../config/approval-config.ts";
 import { canonicalCommandParts } from "../../tools/bash.ts";
 import { parseCommandSegments, assessRisk, isDeletionClass, isNetworkExfilClass } from "../../tools/risk.ts";
-import { readConfigObjectSafe } from "../config/config-files.ts";
-import { updateRuntimeSection } from "../config/runtime-config.ts";
+import { readRuntimeSection } from "../config/runtime-config.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
+import { ApprovalStats } from "./approval-stats.ts";
 
 /**
  * BRD-014 R7 / D5：从决策中学习——受约束的模式作用域（规则）。
@@ -43,6 +43,7 @@ export interface RuleSuggestion {
 
 export interface ApprovalRulesOptions {
 	stateDir: string;
+	stats?: ApprovalStats;
 	now?: () => number;
 	/** 建议阈值：窗口内批准次数（默认 3）。 */
 	suggestMinApprovals?: number;
@@ -69,7 +70,7 @@ export class ApprovalRules {
 	private readonly suggestWindowMs: number;
 	private readonly maxRules: number;
 	private readonly onLedger?: ApprovalRulesOptions["onLedger"];
-	private rules: ApprovalRule[] | undefined;
+	private readonly stats: ApprovalStats;
 	/** 每 chatKey 待确认的建议（内存态；重启丢建议不丢规则）。 */
 	private suggestions = new Map<string, RuleSuggestion>();
 	/** 建议冷却（family@workspace → 上次建议/忽略时间）。 */
@@ -82,29 +83,30 @@ export class ApprovalRules {
 		this.suggestWindowMs = opts.suggestWindowMs ?? DEFAULT_SUGGEST_WINDOW_MS;
 		this.maxRules = opts.maxRules ?? DEFAULT_MAX_RULES;
 		this.onLedger = opts.onLedger;
+		this.stats = opts.stats ?? new ApprovalStats({ stateDir: opts.stateDir, now: this.now });
+	}
+
+	private readRules(section: unknown): ApprovalRule[] {
+		const raw = section && typeof section === "object" && "rules" in section ? section.rules : undefined;
+		return Array.isArray(raw) ? raw.filter(isRuleShape).slice(0, this.maxRules) : [];
 	}
 
 	private load(): ApprovalRule[] {
-		if (this.rules) return this.rules;
-		const doc = readConfigObjectSafe(path.join(this.stateDir, "config.json"));
-		const raw = doc.approval && typeof doc.approval === "object" && !Array.isArray(doc.approval)
-			? (doc.approval as Record<string, unknown>).rules : undefined;
-		this.rules = Array.isArray(raw)
-			? raw.filter(isRuleShape).slice(0, this.maxRules)
-			: [];
-		return this.rules;
+		return this.readRules(readRuntimeSection<unknown>(this.stateDir, "approval", {}));
 	}
 
-	private save(): void {
-		updateRuntimeSection(this.stateDir, "approval", (current) => {
-			const base = (current && typeof current === "object" && !Array.isArray(current)
-				? { ...(current as Record<string, unknown>) } : {});
-			base.rules = this.rules ?? [];
-			return base;
+	private updateRules(update: (rules: ApprovalRule[]) => ApprovalRule[]): void {
+		updateApprovalConfig(this.stateDir, (current) => {
+			current.rules = update(this.readRules(current));
 		});
 	}
 
-	list(): ApprovalRule[] { return this.load(); }
+	private withUsage(rule: ApprovalRule): ApprovalRule {
+		const usage = this.stats.ruleUsage(rule.id);
+		return usage ? { ...rule, ...usage } : rule;
+	}
+
+	list(): ApprovalRule[] { return this.load().map((rule) => this.withUsage(rule)); }
 
 	/**
 	 * 规则命中判定（信封/规则免审层调用；命中即记录 hit 并审计）。
@@ -139,12 +141,8 @@ export class ApprovalRules {
 			if (!hit) return undefined;
 			matched.add(hit);
 		}
-		for (const rule of matched) {
-			rule.hits++;
-			rule.lastHit = this.now();
-		}
-		this.save();
-		const first = [...matched][0]!;
+		for (const rule of matched) this.stats.recordRuleHit(rule.id, this.withUsage(rule));
+		const first = this.withUsage([...matched][0]!);
 		log.info("[approval-rules] auto-allow by rule", { chatKey, id: first.id, pattern: first.pattern, segments: segments.length });
 		return first;
 	}
@@ -174,7 +172,6 @@ export class ApprovalRules {
 	confirmSuggestion(chatKey: string): string {
 		const suggestion = this.suggestions.get(chatKey);
 		if (!suggestion) return `${ICON.info} 当前没有待确认的规则建议。规则建议在同族命令 7 天内被批准 ≥${this.suggestMin} 次且零拒绝时出现。`;
-		this.suggestions.delete(chatKey);
 		if (this.load().length >= this.maxRules) return `${ICON.warn} 规则数已达上限（${this.maxRules}），请先用 /approvals revoke <id> 清理。`;
 		const rule: ApprovalRule = {
 			id: `rule-${this.now().toString(36)}-${Math.floor(Math.random() * 1296).toString(36)}`,
@@ -184,8 +181,11 @@ export class ApprovalRules {
 			hits: 0,
 			lastHit: this.now(),
 		};
-		this.load().push(rule);
-		this.save();
+		this.updateRules((rules) => {
+			if (rules.length >= this.maxRules) throw new Error("规则数已达上限，请先清理旧规则。");
+			return [...rules, rule];
+		});
+		this.suggestions.delete(chatKey);
 		this.cooldowns.set(`${rule.pattern} @ ${rule.workspaceRoot}`, this.now());
 		this.onLedger?.("approval-rule-added", `${rule.pattern} @ ${rule.workspaceRoot}`);
 		log.info("[approval-rules] rule added", { chatKey, id: rule.id, pattern: rule.pattern });
@@ -206,8 +206,8 @@ export class ApprovalRules {
 		const rules = this.load();
 		const index = rules.findIndex((r) => r.id === id);
 		if (index < 0) return `${ICON.warn} 未找到规则 ${id}。用 /approvals rules 查看现有规则。`;
-		const [rule] = rules.splice(index, 1);
-		this.save();
+		const rule = this.withUsage(rules[index]!);
+		this.updateRules((current) => current.filter((entry) => entry.id !== id));
 		this.onLedger?.("approval-rule-revoked", `${rule.pattern} @ ${rule.workspaceRoot}`);
 		log.info("[approval-rules] rule revoked", { id });
 		return `${ICON.ok} 已撤销规则：\`${rule.pattern}\` @ ${rule.workspaceRoot}（历史命中 ${rule.hits} 次）。`;
@@ -215,7 +215,7 @@ export class ApprovalRules {
 
 	/** /approvals rules：列表（含命中次数、最近命中、30 天未命中复核提示）。 */
 	renderRules(): string {
-		const rules = this.load();
+		const rules = this.list();
 		if (!rules.length) return `${ICON.info} 尚无放行规则。同族命令多次批准后会推送规则建议，回复 /approve rule 确认。`;
 		const now = this.now();
 		return [

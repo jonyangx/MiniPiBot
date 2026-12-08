@@ -93,6 +93,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const toolset = buildChatToolset(config);
 	// 更新候选启动验证需等通道认证就绪再 confirm 事务（认证失败/超时 → 回滚）。
 	let authenticated: (() => void) | undefined;
+	let notifyRecoveredApprovals: (() => Promise<void>) | undefined;
 	let authenticationFailed: ((error: Error) => void) | undefined;
 	const authentication = enabled && candidateStateDir ? new Promise<void>((resolve, reject) => {
 		authenticated = resolve;
@@ -104,7 +105,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const client = enabled ? new WeComBotClient({
 		botId,
 		secret,
-		onAuthenticated: authenticated,
+		onAuthenticated: () => { authenticated?.(); void notifyRecoveredApprovals?.(); },
 		onFatal: () => {
 			const reason = "企业微信连接终止";
 			if (candidateStateDir) {
@@ -352,6 +353,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 
 	approval.restoreOnBoot();
+	notifyRecoveredApprovals = approval.notifyRecovered;
 	gatewayHandle = await bg.startGateway();
 
 	const { inbox } = await startInboundChannel({
@@ -400,6 +402,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		scheduler.stop();
 		clearInterval(sweeper);
 		try { controlChannel?.close(); } catch { /* 已关 */ }
+		const approvalShutdown = approvalGate?.close();
 		const chatShutdown = router.disposeAll()
 			.then(() => memoryCandidates.idle())
 			.finally(async () => {
@@ -416,7 +419,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			chatShutdown.then(() => sessionIndex.flush()).catch(() => {}),
 			inbox?.close(),
 			gatewayHandle?.close(),
-			approvalGate?.close(),
+			approvalShutdown,
 			approvalStats?.close(),
 			workOrders?.close(),
 			selfRepair?.close(),

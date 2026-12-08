@@ -31,6 +31,7 @@ import type { ApprovalGate } from "./approval.ts";
 /** 命令执行上下文：router 提供会话与状态访问，命令实现保持无内部状态、可独立单测。 */
 export interface CommandContext {
 	key: string;
+	signal?: AbortSignal;
 	/** 本轮的会话（命令直答不经 LLM，但 /model 切换要改会话模型）。 */
 	session: TurnSession;
 	startNewSession?: () => Promise<boolean>;
@@ -272,7 +273,7 @@ const codeCommand: BotCommand = {
 		try {
 			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task);
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
-			return ctx.coding.runPi ? await ctx.coding.runPi(task) : "Pi 编码会话未启用。";
+			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal }) : "Pi 编码会话未启用。";
 		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
 	},
 };

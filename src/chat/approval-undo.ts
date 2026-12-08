@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import { atomicReplace } from "../infra/platform.ts";
 import path from "node:path";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
@@ -22,6 +24,10 @@ export interface UndoFileRecord {
 	backup: string;
 	/** 执行前文件是否已存在（false = 本次新建，撤销时删除）。 */
 	existed: boolean;
+	directory?: boolean;
+	mode?: number;
+	preVersion?: string | null;
+	postVersion?: string | null;
 }
 
 export interface UndoEntry {
@@ -31,6 +37,7 @@ export interface UndoEntry {
 	command: string;
 	workspaceRoot: string;
 	createdAt: number;
+	inFlight?: boolean;
 	files: UndoFileRecord[];
 	/** 快照占用字节（总量预算用）。 */
 	bytes: number;
@@ -55,7 +62,7 @@ const DEFAULT_MAX_ENTRIES = 24;
 /** 快照 id（文件系统安全：sanitize 后的 chatKey + 序号）。 */
 export function undoEntryId(chatKey: string, seq: number): string {
 	const safe = chatKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 60);
-	return `${safe}-${seq}-${Date.now().toString(36)}`;
+	return `${safe}-${seq}-${randomUUID()}`;
 }
 
 /**
@@ -103,72 +110,83 @@ export class ApprovalUndoStore {
 
 	private undoDir(): string { return path.join(this.stateDir, "tmp", "approval-undo"); }
 
-	/** 执行前快照（只复制已存在的文件；返回 entry id，失败返回 undefined——快照失败不阻塞执行）。 */
-	snapshot(chatKey: string, seq: number, command: string, workspaceRoot: string, affectedRelPaths: string[]): string | undefined {
+	/** Capture the entire known footprint or leave the operation without an undo entry. */
+	snapshot(chatKey: string, seq: number, command: string, workspaceRoot: string, affectedRelPaths: string[], opts?: { inFlight?: boolean }): string | undefined {
 		if (!affectedRelPaths.length) return undefined;
 		const id = undoEntryId(chatKey, seq);
 		const dir = path.join(this.undoDir(), id);
+		const files = new Map<string, UndoFileRecord>();
+		let bytes = 0;
+		const collect = (rel: string, depth: number): void => {
+			const safe = resolveSafeWorkspacePath(workspaceRoot, rel);
+			if (!safe) throw new Error("撤销范围超出工作区或经过链接");
+			if (files.has(safe.relInside)) return;
+			if (files.size >= this.maxFilesPerEntry || depth > 8) throw new Error("撤销范围超过文件数或目录深度上限");
+			const st = fs.lstatSync(safe.abs, { throwIfNoEntry: false });
+			const directory = st?.isDirectory();
+			if (st && !directory && (!st.isFile() || st.nlink !== 1)) throw new Error("撤销范围包含链接或特殊文件");
+			if (st?.isFile()) bytes += st.size;
+			if (bytes > Math.min(this.maxBytesPerEntry, this.maxTotalBytes)) throw new Error("撤销范围超过容量上限");
+			files.set(safe.relInside, {
+				rel: safe.relInside, existed: !!st, backup: st?.isFile() ? `${files.size}.bin` : "",
+				directory, mode: st && (st.mode & 0o777),
+				preVersion: workspaceVersion(workspaceRoot, { rel: safe.relInside, directory }),
+			});
+			if (!directory) return;
+			const children = fs.opendirSync(safe.abs);
+			try {
+				for (let child = children.readSync(); child; child = children.readSync()) {
+					collect(path.join(safe.relInside, child.name), depth + 1);
+				}
+			} finally {
+				children.closeSync();
+			}
+		};
 		try {
+			for (const rel of affectedRelPaths) collect(rel, 0);
 			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			for (const file of files.values()) {
+				if (!file.backup) continue;
+				const safe = resolveSafeWorkspacePath(workspaceRoot, file.rel);
+				if (!safe) throw new Error("撤销路径在快照期间发生变化");
+				const backup = path.join(dir, file.backup);
+				fs.copyFileSync(safe.abs, backup);
+				fs.chmodSync(backup, 0o600);
+				if (workspaceVersion(workspaceRoot, file) !== file.preVersion) throw new Error("目标在快照期间发生变化");
+			}
 		} catch (err) {
-			log.warn("[approval-undo] mkdir failed:", (err as Error).message);
+			try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 保留给 tmp 清理 */ }
+			log.warn("[approval-undo] snapshot unavailable:", (err as Error).message);
 			return undefined;
 		}
-		// 展开目录目标为工作区内常规文件清单（rm -rf subdir 可恢复子文件）。
-		const expanded: string[] = [];
-		const seen = new Set<string>();
-		const pushRel = (r: string): void => { if (!seen.has(r)) { seen.add(r); expanded.push(r); } };
-		for (const rel of affectedRelPaths) {
-			const safe = resolveSafeWorkspacePath(workspaceRoot, rel);
-			if (!safe) continue;
-			let st: fs.Stats | undefined;
-			try { st = fs.lstatSync(safe.abs); } catch { /* 不存在 */ }
-			if (st?.isDirectory()) {
-				for (const child of listWorkspaceFilesUnder(workspaceRoot, safe.relInside, this.maxFilesPerEntry)) pushRel(child);
-			} else {
-				pushRel(safe.relInside);
-			}
-		}
-		const files: UndoFileRecord[] = [];
-		let bytes = 0;
-		for (const rel of expanded) {
-			if (files.length >= this.maxFilesPerEntry || bytes >= this.maxBytesPerEntry) break;
-			const safe = resolveSafeWorkspacePath(workspaceRoot, rel);
-			if (!safe) continue;
-			let st: fs.Stats | undefined;
-			try { st = fs.lstatSync(safe.abs); } catch { /* 不存在 = 本次新建：记录 created，撤销时删除 */ }
-			if (st && !st.isFile()) continue;
-			if (!st) {
-				files.push({ rel: safe.relInside, backup: "", existed: false });
-				continue;
-			}
-			const backup = `${files.filter((f) => f.existed).length}.bin`;
-			try {
-				fs.copyFileSync(safe.abs, path.join(dir, backup));
-				files.push({ rel: safe.relInside, backup, existed: true });
-				bytes += st.size;
-			} catch (err) {
-				log.warn("[approval-undo] copy failed:", safe.relInside, (err as Error).message);
-			}
-		}
-		if (!files.length) {
-			// 没有已存在的文件可快照——仍记录 entry（撤销 = 删除本次新建文件）
-			try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 忽略 */ }
-			const entry: UndoEntry = { id, chatKey, seq, command, workspaceRoot, createdAt: this.now(), files: [], bytes: 0 };
-			this.entries.set(id, entry);
-			this.enforceLimits();
-			return id;
-		}
-		const entry: UndoEntry = { id, chatKey, seq, command, workspaceRoot, createdAt: this.now(), files, bytes };
-		this.entries.set(id, entry);
+		this.entries.set(id, { id, chatKey, seq, command, workspaceRoot, createdAt: this.now(), inFlight: opts?.inFlight, files: [...files.values()], bytes });
 		this.enforceLimits();
-		return id;
+		return this.entries.has(id) ? id : undefined;
+	}
+
+	/** Start the undo window once execution settles and capture the versions safe to replace. */
+	complete(id: string): boolean {
+		const entry = this.entries.get(id);
+		if (!entry) return false;
+		try {
+			for (const file of entry.files) file.postVersion = workspaceVersion(entry.workspaceRoot, file);
+			if (entry.files.every((file) => file.preVersion === file.postVersion)) {
+				this.discard(id);
+				return false;
+			}
+			entry.createdAt = this.now();
+			entry.inFlight = false;
+			return true;
+		} catch {
+			this.discard(id);
+			return false;
+		}
 	}
 
 	/** /undo：恢复快照（已存在文件回写原内容；本次新建文件删除）。返回回执文案。 */
 	undo(id: string): string {
 		const entry = this.entries.get(id);
-		if (!entry) return `${ICON.warn} 未找到可撤销记录（${id}）。撤销窗口为 10 分钟，且只覆盖工作区文件操作。`;
+		if (!entry || entry.inFlight) return `${ICON.warn} 未找到可撤销记录（${id}）。撤销窗口为 10 分钟，且只覆盖工作区文件操作。`;
 		if (this.now() - entry.createdAt > this.ttlMs) {
 			this.discard(id);
 			return `${ICON.warn} 撤销窗口已过（10 分钟），快照已清理。请用工作区 git 恢复（如 git checkout / git clean）。`;
@@ -178,11 +196,28 @@ export class ApprovalUndoStore {
 		let deleted = 0;
 		try {
 			for (const file of entry.files) {
-				if (!file.existed) continue; // 本次新建：deleteCreated 处理，无备份可回写
+				if (file.postVersion !== undefined && workspaceVersion(entry.workspaceRoot, file) !== file.postVersion) {
+					throw new Error(`文件在审批操作结束后已有改动：${file.rel}`);
+				}
+				if (file.backup) fs.accessSync(path.join(dir, file.backup), fs.constants.R_OK);
+			}
+			for (const file of entry.files.filter((record) => record.directory)) {
 				const safe = resolveSafeWorkspacePath(entry.workspaceRoot, file.rel);
-				if (!safe) throw new Error(`拒绝恢复越界或符号链接路径：${file.rel}`);
-				if (!ensureSafeParentDir(entry.workspaceRoot, safe.abs)) throw new Error(`拒绝创建不安全父目录：${file.rel}`);
-				fs.copyFileSync(path.join(dir, file.backup), safe.abs);
+				if (!safe || !ensureSafeParentDir(entry.workspaceRoot, safe.abs)) throw new Error(`拒绝恢复不安全路径：${file.rel}`);
+				if (!fs.existsSync(safe.abs)) fs.mkdirSync(safe.abs, { mode: file.mode });
+			}
+			for (const file of entry.files) {
+				if (!file.backup) continue;
+				const safe = resolveSafeWorkspacePath(entry.workspaceRoot, file.rel);
+				if (!safe || !ensureSafeParentDir(entry.workspaceRoot, safe.abs)) throw new Error(`拒绝恢复不安全路径：${file.rel}`);
+				const temporary = `${safe.abs}.${randomUUID()}.undo`;
+				try {
+					fs.copyFileSync(path.join(dir, file.backup), temporary, fs.constants.COPYFILE_EXCL);
+					fs.chmodSync(temporary, file.mode ?? 0o600);
+					atomicReplace(temporary, safe.abs);
+				} finally {
+					fs.rmSync(temporary, { force: true });
+				}
 				restored++;
 			}
 			deleted = this.deleteCreated(entry);
@@ -200,7 +235,7 @@ export class ApprovalUndoStore {
 		this.sweep();
 		let best: UndoEntry | undefined;
 		for (const entry of this.entries.values()) {
-			if (entry.chatKey !== chatKey || entry.seq !== seq) continue;
+			if (entry.inFlight || entry.chatKey !== chatKey || entry.seq !== seq) continue;
 			if (!best || entry.createdAt > best.createdAt) best = entry;
 		}
 		return best;
@@ -220,7 +255,7 @@ export class ApprovalUndoStore {
 	sweep(): void {
 		const now = this.now();
 		for (const [id, entry] of this.entries) {
-			if (now - entry.createdAt > this.ttlMs) this.discard(id);
+			if (!entry.inFlight && now - entry.createdAt > this.ttlMs) this.discard(id);
 		}
 	}
 
@@ -234,13 +269,12 @@ export class ApprovalUndoStore {
 		for (const file of entry.files) {
 			if (file.existed || !file.rel) continue;
 			const safe = resolveSafeWorkspacePath(entry.workspaceRoot, file.rel);
-			if (!safe) continue;
-			try {
-				const st = fs.lstatSync(safe.abs);
-				if (st.isSymbolicLink() || !st.isFile()) continue;
-				fs.rmSync(safe.abs, { force: true });
-				deleted++;
-			} catch { /* 文件不存在或删除失败忽略 */ }
+			if (!safe) throw new Error(`拒绝删除不安全路径：${file.rel}`);
+			const st = fs.lstatSync(safe.abs, { throwIfNoEntry: false });
+			if (!st) continue;
+			if (!st.isFile() || st.nlink !== 1) throw new Error(`撤销目标已发生变化：${file.rel}`);
+			fs.unlinkSync(safe.abs);
+			deleted++;
 		}
 		return deleted;
 	}
@@ -256,12 +290,23 @@ export class ApprovalUndoStore {
 		let totalBytes = 0;
 		for (const entry of this.entries.values()) totalBytes += entry.bytes;
 		while (this.entries.size > this.maxEntries || totalBytes > this.maxTotalBytes) {
-			const oldest = [...this.entries.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+			const oldest = [...this.entries.values()].sort((a, b) => Number(!!a.inFlight) - Number(!!b.inFlight) || a.createdAt - b.createdAt)[0];
 			if (!oldest) break;
 			totalBytes -= oldest.bytes;
 			this.discard(oldest.id);
 		}
 	}
+}
+
+function workspaceVersion(root: string, file: Pick<UndoFileRecord, "rel" | "directory">): string | null {
+	const safe = resolveSafeWorkspacePath(root, file.rel);
+	if (!safe) throw new Error(`不安全的撤销路径：${file.rel}`);
+	const stat = fs.lstatSync(safe.abs, { throwIfNoEntry: false, bigint: true });
+	if (!stat) return null;
+	if (file.directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) {
+		throw new Error(`撤销目标类型已改变：${file.rel}`);
+	}
+	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
 /** 校验路径严格位于 workspaceRoot 内且沿途无任何符号链接（防 symlink 覆盖/删除工作区外文件）。 */
@@ -270,7 +315,7 @@ function resolveSafeWorkspacePath(workspaceRoot: string, rel: string): { abs: st
 	try { realRoot = fs.realpathSync(workspaceRoot); } catch { return undefined; }
 	const abs = path.resolve(realRoot, rel);
 	const relInside = path.relative(realRoot, abs);
-	if (!relInside || relInside.startsWith("..") || path.isAbsolute(relInside)) return undefined;
+	if (!relInside || (relInside === ".." || relInside.startsWith(`..${path.sep}`)) || path.isAbsolute(relInside)) return undefined;
 	let cursor = realRoot;
 	for (const part of relInside.split(path.sep)) {
 		cursor = path.join(cursor, part);
@@ -289,7 +334,7 @@ function ensureSafeParentDir(workspaceRoot: string, absFile: string): boolean {
 	let realRoot: string;
 	try { realRoot = fs.realpathSync(workspaceRoot); } catch { return false; }
 	const relParent = path.relative(realRoot, path.dirname(absFile));
-	if (relParent.startsWith("..") || path.isAbsolute(relParent)) return false;
+	if ((relParent === ".." || relParent.startsWith(`..${path.sep}`)) || path.isAbsolute(relParent)) return false;
 	if (!relParent) return true;
 	let cursor = realRoot;
 	for (const part of relParent.split(path.sep)) {

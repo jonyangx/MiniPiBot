@@ -54,19 +54,19 @@ test("R2 同步等待：批准后等待器携输出解析，原工具调用继�
 	const reply = await box.handleText(meta, "/approve");
 	assert.match(reply ?? "", /out:touch work\.txt/, "gate 执行（无 executeCoding 时走 execute）");
 	const outcome = await waiting;
-	assert.deepEqual(outcome, { status: "approved", output: reply! }, "等待器收到批准结局与输出");
+	assert.deepEqual(outcome, { status: "approved", output: reply!, exitCode: 0 }, "等待器收到批准结局与输出");
 	assert.deepEqual(calls, ["touch work.txt"]);
 	// 等待结算后 pending 移除、后续 /approve 落空
 	assert.equal(box.pendingCount(meta.chatKey), 0);
 });
 
-test("R2 作用域放行短路：session/always 命中返回 approved+空输出（调用方直接执行）", async (t) => {
+test("R2 作用域放行短路：session/always 命中返回 granted（调用方直接执行）", async (t) => {
 	const { box, calls } = gate(t);
 	assert.ok((await box.request(meta, "npm test"))!.includes("/approve"));
 	await box.handleText(meta, "/approve session");
 	// 同命令再进等待：作用域命中 → 无需等待
 	const outcome = await box.requestAndWait(meta, "npm test");
-	assert.deepEqual(outcome, { status: "approved", output: "" }, "作用域放行短路");
+	assert.deepEqual(outcome, { status: "granted" }, "作用域放行短路");
 	assert.deepEqual(calls, ["npm test"], "gate 不重复执行——执行段留给调用方");
 });
 
@@ -211,7 +211,8 @@ test("R3 溢出淘汰：超出 pendingMax 最旧请求按 expired 结算并唤�
 	assert.match(dup ?? "", /已在待批队列/, "去重合并提示");
 });
 
-test("R9 出卡限流：超每分钟上限后改发汇总卡（telemetry 接线）", async (t) => {
+test("R9 同一窗口合并推送，限流后等下一次可发送时再发汇总", async (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_751_500_000_000 });
 	const pushes: string[] = [];
 	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-rate-"));
 	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -220,11 +221,78 @@ test("R9 出卡限流：超每分钟上限后改发汇总卡（telemetry 接线�
 		isAllowed: () => true,
 		execute: async (c) => `out:${c}`,
 		push: async (_k, text) => { pushes.push(text); },
-		telemetry: new ApprovalStats({ stateDir, cardRatePerMin: 3 }),
+		telemetry: new ApprovalStats({ stateDir, cardRatePerMin: 1 }),
 	});
-	// cardRatePerMin=3：连发 5 笔，第 4 笔起限流 → 汇总卡带降频说明
+	t.after(() => box.close());
 	for (let i = 0; i < 5; i++) await box.request(meta, `job ${i}`);
-	const last = pushes[pushes.length - 1]!;
-	assert.match(last, /出卡频率过高/, "限流说明可见（改发汇总卡）");
-	assert.match(last, /等待你的确认/, "汇总卡列出全部待批");
+	assert.equal(pushes.length, 1, "同一窗口只立即推送第一张卡");
+	t.mock.timers.tick(59_999);
+	assert.equal(pushes.length, 1, "未超过每分钟的配置上限");
+	t.mock.timers.tick(1);
+	assert.equal(pushes.length, 2, "下个窗口只发送一张汇总");
+	assert.match(pushes[1]!, /出卡频率过高/);
+	assert.match(pushes[1]!, /job 4/);
+});
+
+test("命令审批保留引号内空格和行边界", async (t) => {
+	const { box, calls } = gate(t);
+	const command = "printf '%s' 'a  b'\nprintf '%s' done";
+	await box.request(meta, command);
+	await box.handleText(meta, "/approve 1");
+	assert.deepEqual(calls, [command]);
+});
+
+test("同步审批在关闭后保留编号及请求", async (t) => {
+	const first = gate(t);
+	const waiting = first.box.requestAndWait(meta, "pending command");
+	await drain();
+	await first.box.close();
+	assert.equal((await waiting).status, "aborted");
+	const restored = gate(t, { stateDir: first.stateDir });
+	assert.deepEqual(restored.box.restorePersisted().restored, [{ chatKey: meta.chatKey, seq: 1, command: "pending command" }]);
+});
+
+test("并发请求在发卡前原子获取同步等待名额", { timeout: 2500 }, async (t) => {
+	const { box } = gate(t, { waitLimit: 1 });
+	const first = box.requestAndWait(meta, "command one");
+	const second = box.requestAndWait(meta, "command two");
+	await drain();
+	await box.handleText(meta, "/approve 1");
+	assert.equal((await first).status, "approved");
+	assert.equal((await second).status, "fallback");
+});
+
+test("执行上下文失效时不会留下长期放行", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-denied-snapshot-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: () => true,
+		execute: async () => { assert.fail("上下文失效时不能执行"); },
+		validateCodingBackend: () => "后端发生变化",
+	});
+	const snapshot = { workspaceRoot: stateDir, cwd: stateDir, backend: "local", timeoutMs: 1000 };
+	await box.request(meta, "fixture-command", { snapshot });
+	assert.match(await box.handleText(meta, "/approve always 1") ?? "", /未授权/);
+	assert.match(await box.request(meta, "fixture-command", { snapshot }) ?? "", /需.*确认/);
+});
+
+test("撤销在异步后端复核期间生效，未落长期授权", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-cancel-snapshot-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	let release!: () => void;
+	const validating = new Promise<void>((resolve) => { release = resolve; });
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: () => true,
+		execute: async () => assert.fail("已撤销的审批不应执行"),
+		validateCodingBackend: async () => { await validating; return undefined; },
+	});
+	const snapshot = { workspaceRoot: stateDir, cwd: stateDir, backend: "wsl", timeoutMs: 1000 };
+	await box.request(meta, "fixture command", { snapshot });
+	const approving = box.handleText(meta, "/approve 1 always");
+	assert.match(await box.handleText(meta, "/deny 1") ?? "", /已取消/);
+	release();
+	await approving;
+	assert.match(await box.request(meta, "fixture command", { snapshot }) ?? "", /需.*确认/);
 });

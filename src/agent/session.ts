@@ -34,7 +34,7 @@ import { createDiscoveryFactory, type DiscoveryHostOptions } from "./tool-discov
 export type BotModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
 
 const modelWorkBudget = new ModelWorkBudget(3, 32);
-const modelWorkContext = new AsyncLocalStorage<{ workload?: ModelWorkload; signal?: AbortSignal }>();
+const modelWorkContext = new AsyncLocalStorage<{ workload?: ModelWorkload; signal?: AbortSignal; timeouts?: readonly TimeoutPause[] }>();
 const budgetedRuntimes = new WeakSet<ModelRuntime>();
 
 function requestSignal(sdkSignal?: AbortSignal): AbortSignal | undefined {
@@ -538,11 +538,19 @@ export interface TimeoutPause {
 
 export function createTimeoutPause(): TimeoutPause {
 	let handlers: { onPause(): void; onResume(): void } | undefined;
+	let depth = 0;
 	return {
-		bind(h) { handlers = h; },
-		pause() { handlers?.onPause(); },
-		resume() { handlers?.onResume(); },
+		bind(h) { handlers = h; depth = 0; },
+		pause() { if (depth++ === 0) handlers?.onPause(); },
+		resume() { if (depth > 0 && --depth === 0) handlers?.onResume(); },
 	};
+}
+
+/** 暂停当前工具调用路径上正在等待它的各轮计时器。 */
+export function suspendTurnTimeouts(): () => void {
+	const timeouts = modelWorkContext.getStore()?.timeouts ?? [];
+	for (const timeout of timeouts) timeout.pause();
+	return () => { for (const timeout of timeouts) timeout.resume(); };
 }
 
 /**
@@ -616,30 +624,35 @@ export async function runTurn(
 	// 审批等待有独立预算（pending TTL），不消耗轮超时。
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let pausedRemainingMs: number | undefined;
+	const timeoutPause = opts.timeoutPause ?? createTimeoutPause();
+	let deadline = 0;
 	const armTimer = (ms: number): void => {
+		deadline = performance.now() + ms;
 		timer = setTimeout(() => {
+			timer = undefined;
 			timedOut = true;
 			requestAbort.abort();
 			void session.abort().catch((err: unknown) => log.error("[session] abort failed:", err));
 		}, ms);
 	};
-	const deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
-	if (deadline !== undefined) armTimer(opts.timeoutMs!);
-	opts.timeoutPause?.bind({
+	if (opts.timeoutMs && opts.timeoutMs > 0) armTimer(opts.timeoutMs);
+	timeoutPause.bind({
 		onPause: () => {
 			if (timer === undefined || pausedRemainingMs !== undefined) return;
 			clearTimeout(timer);
 			timer = undefined;
-			pausedRemainingMs = deadline !== undefined ? deadline - Date.now() : undefined;
+			pausedRemainingMs = Math.max(0, deadline - performance.now());
 		},
 		onResume: () => {
 			if (timer !== undefined || pausedRemainingMs === undefined) return;
-			if (pausedRemainingMs > 0) armTimer(pausedRemainingMs);
+			armTimer(pausedRemainingMs);
 			pausedRemainingMs = undefined;
 		},
 	});
 	try {
-		await modelWorkContext.run({ ...modelWorkContext.getStore(), signal: requestAbort.signal }, () =>
+		const context = modelWorkContext.getStore();
+		const timeouts = [...(context?.timeouts ?? []), timeoutPause];
+		await modelWorkContext.run({ ...context, signal: requestAbort.signal, timeouts }, () =>
 			opts.images?.length ? session.prompt(text, { images: opts.images, expandPromptTemplates: false }) : session.prompt(text));
 	} finally {
 		try {
@@ -651,7 +664,7 @@ export async function runTurn(
 			unsubscribe();
 			// 轮已结算：封停 timeoutPause——迟到的 resume()（审批晚于轮结束，如 stub/异常路径）
 			// 不得复活计时器（无人的 setTimeout 拖住事件循环直至到期 abort 死会话）。
-			opts.timeoutPause?.bind({ onPause() {}, onResume() {} });
+			timeoutPause.bind({ onPause() {}, onResume() {} });
 		}
 	}
 	const usage = { tokens: turnTokens, cost: turnCost };

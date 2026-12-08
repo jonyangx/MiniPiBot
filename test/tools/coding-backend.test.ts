@@ -147,3 +147,69 @@ test("backendStatusLine：local 行带生效标注与降级附注", async () => 
 	const localLine = await backendStatusLine({ codingBackend: "local", stateDir: "/tmp" });
 	assert.match(localLine, /local（生效/);
 });
+
+test("WSL approval pins the selected default and uses explicit distro argv", async () => {
+	let defaultDistro = "Ubuntu Dev";
+	const calls: string[][] = [];
+	const backend = createWslCodingBackend({
+		runner: async (args) => {
+			calls.push(args);
+			if (args[0] === "--list") {
+				return { code: 0, stdout: `  NAME          STATE           VERSION\r\n* ${defaultDistro}    Stopped         2\r\n`, stderr: "" };
+			}
+			return { code: 0, stdout: "", stderr: "" };
+		},
+	});
+	assert.equal(typeof backend.bindApprovalTarget, "function");
+	const cwd = "C:\\wk";
+	const requested = await backend.bindApprovalTarget!(cwd);
+	assert.equal(requested.approvalTargetLabel, "Ubuntu Dev");
+	assert.ok(requested.approvalTarget);
+
+	defaultDistro = "Debian";
+	const atApproval = await backend.bindApprovalTarget!(cwd);
+	assert.equal(atApproval.approvalTargetLabel, "Debian");
+	assert.notEqual(atApproval.approvalTarget, requested.approvalTarget);
+	assert.equal(calls.filter((args) => args[0] === "--list").length, 2);
+	await requested.run("pwd", { cwd, timeoutMs: 1000 });
+	assert.deepEqual(calls.at(-1)?.slice(0, 2), ["-d", "Ubuntu Dev"]);
+});
+
+test("WSL approval rejects a missing or ambiguous default without starting a command", async () => {
+	for (const stdout of ["  Debian    Running         2\r\n", "* Ubuntu    Running         2\r\n* Debian    Stopped         2\r\n"]) {
+		const calls: string[][] = [];
+		const backend = createWslCodingBackend({
+			runner: async (args) => {
+				calls.push(args);
+				return { code: 0, stdout, stderr: "" };
+			},
+		});
+		assert.equal(typeof backend.bindApprovalTarget, "function");
+		await assert.rejects(() => backend.bindApprovalTarget!("C:\\wk"), /默认发行版/);
+		assert.deepEqual(calls, [["--list", "--verbose"]]);
+	}
+});
+
+test("WSL approval attaches the distro to the snapshot and keeps it through dispatch", async () => {
+	let defaultDistro = "Ubuntu";
+	const calls: string[][] = [];
+	const backend = createWslCodingBackend({
+		runner: async (args) => {
+			calls.push(args);
+			return { code: 0, stdout: args[0] === "--list" ? `* ${defaultDistro}    Running         2\r\n` : "", stderr: "" };
+		},
+	});
+	const cwd = "C:\\wk";
+	const result = await runCodingCommand("fixture-command", {
+		cwd, timeoutMs: 1000, backend,
+		requestApprovalAndWait: async (_command, _why, snapshot) => {
+			assert.equal(snapshot?.workspaceRoot, cwd);
+			assert.equal(snapshot?.backendTargetLabel, "Ubuntu");
+			assert.ok(snapshot?.backendTarget);
+			defaultDistro = "Debian";
+			return { status: "granted" };
+		},
+	});
+	assert.equal(result.exitCode, 0);
+	assert.deepEqual(calls.at(-1)?.slice(0, 2), ["-d", "Ubuntu"]);
+});

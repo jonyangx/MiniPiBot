@@ -16,10 +16,6 @@ export class WaiterTracker {
 		this.limit = limit;
 	}
 
-	canWait(): boolean {
-		return this.active < this.limit;
-	}
-
 	/** 挂载等待器到 pending，并在到期/中止时调用回调。 */
 	attach(
 		pending: PendingCommand,
@@ -31,7 +27,8 @@ export class WaiterTracker {
 			onAbort: () => void;
 			onExpire: () => void;
 		},
-	): Promise<WaitOutcome> {
+	): Promise<WaitOutcome> | undefined {
+		if (this.active >= this.limit || pending.waiter) return undefined;
 		return new Promise<WaitOutcome>((resolve) => {
 			const waiter: Waiter = {
 				settled: false,
@@ -78,6 +75,8 @@ export class WaiterTracker {
 			waiter.signal?.removeEventListener("abort", waiter.onAbort);
 			waiter.onAbort = undefined;
 		}
+		waiter.resume?.();
+		waiter.resume = undefined;
 	}
 
 	/** /approve later 延期时重置到期计时器。 */

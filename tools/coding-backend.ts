@@ -1,9 +1,13 @@
 import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { defaultShell, platformId, windowsToWslPath, type PlatformId } from "../src/infra/platform.ts";
 import { codingEnv, runProcess } from "./coding-exec.ts";
 import { readRemoteConfig, remoteReadiness, createSshRemoteBackend } from "./remote-backend.ts";
+import { createSandboxCodingBackend, resolveCodingSandbox } from "./coding-sandbox.ts";
 
 /**
  * 编码执行后端抽象（参照 Hermes terminal.backend；docker 容器后端已于 2026-12 应用户要求移除）：
@@ -31,6 +35,9 @@ export interface CodingExecutionRunOptions {
 export interface CodingExecutionBackend {
 	/** 后端名（local/wsl/ssh）：pi-coding 选路据 local 判断是否套 bwrap 沙箱。 */
 	name?: string;
+	approvalTarget?: string;
+	approvalTargetLabel?: string;
+	bindApprovalTarget?(cwd: string, signal?: AbortSignal): Promise<CodingExecutionBackend>;
 	/** 执行已批准的命令；实现方决定执行位置与隔离边界。超时/取消按既有语义 reject。 */
 	run(command: string, opts: CodingExecutionRunOptions): Promise<{ exitCode: number | null }>;
 	/** 闲置资源回收钩子（ssh 连接池等；60s sweeper 调用，local 后端无）。 */
@@ -82,6 +89,25 @@ export function wslCommandArgs(distro: string | undefined, cwdWsl: string, comma
 	];
 }
 
+const WSL_LIST_ARGS = ["--list", "--verbose"];
+const WSL_LIST_TIMEOUT_MS = 3000;
+
+function readWslDistributions(wslCli: string, cwd: string, signal?: AbortSignal): Promise<string> {
+	return new Promise((resolve, reject) => {
+		execFile(wslCli, WSL_LIST_ARGS, {
+			cwd, signal, timeout: WSL_LIST_TIMEOUT_MS, windowsHide: true, encoding: "buffer", maxBuffer: 128 * 1024,
+		}, (err, stdout) => {
+			if (err) { reject(err); return; }
+			try {
+				const encoding = stdout.includes(0) || (stdout[0] === 0xff && stdout[1] === 0xfe) ? "utf-16le" : "utf-8";
+				resolve(new TextDecoder(encoding, { fatal: true }).decode(stdout));
+			} catch (error) {
+				reject(error);
+			}
+		});
+	});
+}
+
 /**
  * WSL2 编码后端：编码命令在 WSL 发行版内以 bash 运行（Linux 语义——管道/路径/权限与
  * Tier 1 一致；发行版内若装 bubblewrap 且 MINIPIBOT_SANDBOX=on 还可获得文件系统围栏）。
@@ -113,6 +139,30 @@ export function createWslCodingBackend(opts: WslBackendOptions = {}): CodingExec
 	}
 	return {
 		name: "wsl",
+		approvalTarget: opts.distro ? targetFingerprint([opts.distro]) : undefined,
+		approvalTargetLabel: opts.distro,
+		bindApprovalTarget: opts.distro ? undefined : async (cwd, signal) => {
+			const missingDefault = "无法确定 WSL 默认发行版，请核对 wsl --list --verbose 或配置 MINIPIBOT_WSL_DISTRO。";
+			let stdout: string;
+			try {
+				if (posixGuard) throw new Error("WSL 仅支持 Windows 宿主");
+				if (opts.runner) {
+					const list = await opts.runner(WSL_LIST_ARGS, { timeoutMs: WSL_LIST_TIMEOUT_MS, signal });
+					if (list.code !== 0) throw new Error("WSL 列表命令失败");
+					stdout = list.stdout;
+				} else {
+					stdout = await readWslDistributions(wslCli, cwd, signal);
+				}
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				throw new Error(missingDefault, { cause: error });
+			}
+			// WSL marks the default row with '*', then prints name, state and version.
+			const rows = stdout.split(/\r?\n/).filter((line) => /^[ \t]*\*/.test(line));
+			const distro = rows.length === 1 ? /^[ \t]*\*[ \t]+(.+?)[ \t]{2,}\S+[ \t]+[12][ \t]*$/.exec(rows[0]!)?.[1] : undefined;
+			if (!distro) throw new Error(missingDefault);
+			return createWslCodingBackend({ ...opts, distro });
+		},
 		async run(command, runOpts) {
 			if (posixGuard) {
 				throw new Error("WSL 编码后端仅支持 Windows 宿主（POSIX 部署请用 MINIPIBOT_CODING_BACKEND=local）");
@@ -172,8 +222,30 @@ export interface ExecutionSnapshot {
 	cwd: string;
 	/** 请求时的执行后端名（local/wsl/ssh）。 */
 	backend: string;
+	backendTarget?: string;
+	backendTargetLabel?: string;
 	/** 编码超时预算（600s 档，而非聊天轮 120s）。 */
 	timeoutMs: number;
+}
+
+export function sameExecutionSnapshot(a?: ExecutionSnapshot, b?: ExecutionSnapshot): boolean {
+	return a === b || !!a && !!b && a.workspaceRoot === b.workspaceRoot && a.cwd === b.cwd
+		&& a.backend === b.backend && a.backendTarget === b.backendTarget && a.timeoutMs === b.timeoutMs;
+}
+
+function targetFingerprint(parts: unknown[]): string {
+	return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+export function resolveEffectiveCodingBackend(config: AppConfig): CodingExecutionBackend {
+	const backend = resolveCodingBackend(config);
+	if (backend.name !== "local") return backend;
+	const sandbox = resolveCodingSandbox(config);
+	if (!sandbox.active) return backend;
+	return {
+		...createSandboxCodingBackend(sandbox.authority, { net: sandbox.net }),
+		approvalTarget: targetFingerprint([sandbox.authority.active(), sandbox.net, sandbox.authority.config.mask]),
+	};
 }
 
 /**
@@ -185,7 +257,15 @@ export function snapshotInvalidReason(
 	snapshot: ExecutionSnapshot,
 	currentRoot: string | undefined,
 ): string | undefined {
-	if (!fs.existsSync(snapshot.workspaceRoot)) return `工作区已不存在（${snapshot.workspaceRoot}）`;
+	try {
+		const root = fs.realpathSync(snapshot.workspaceRoot);
+		const cwd = fs.realpathSync(snapshot.cwd);
+		if (!fs.statSync(root).isDirectory() || !fs.statSync(cwd).isDirectory()) return "工作区或执行目录已失效";
+		const relative = path.relative(root, cwd);
+		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return "执行目录已越出工作区";
+	} catch {
+		return `工作区或执行目录已不存在（${snapshot.cwd}）`;
+	}
 	if (currentRoot !== undefined && currentRoot !== snapshot.workspaceRoot) {
 		return `工作区已切换（当前 ${currentRoot}，请求时 ${snapshot.workspaceRoot}）`;
 	}
@@ -194,21 +274,22 @@ export function snapshotInvalidReason(
 
 /** 按配置解析编码执行后端（local 默认 / wsl、ssh opt-in）；pi-coding bash 工具与 sweeper 共用。 */
 export function resolveCodingBackend(config: Pick<AppConfig, "codingBackend"> & { wslDistro?: string; stateDir?: string }): CodingExecutionBackend {
-	const key = `${config.codingBackend}:${config.wslDistro ?? ""}`;
+	const remote = config.codingBackend === "ssh" ? readRemoteConfig(config.stateDir ?? "") : undefined;
+	const readiness = remote ? remoteReadiness(remote) : undefined;
+	const key = JSON.stringify([config.codingBackend, config.wslDistro, remote, readiness?.ready]);
 	if (cachedBackend?.key === key) return cachedBackend.backend;
 	let backend: CodingExecutionBackend;
 	if (config.codingBackend === "wsl") {
 		backend = createWslCodingBackend({ distro: config.wslDistro || undefined });
-	} else if (config.codingBackend === "ssh") {
+	} else if (remote && readiness) {
 		// BRD-008 C（FR-4）：ssh 远端后端（GATE3 REWORK QA-2）——门禁链在前（B 正交性）。
 		// 凭据未配齐（readiness 不通过）→ 明确告警回落 local（远端语义失败不回退的是运行期——
 		// 配置缺失属部署态；BR-005 的「0 次回退」约束连接失败路径）。
-		const remote = readRemoteConfig((config as { stateDir?: string }).stateDir ?? "");
-		if (!remoteReadiness(remote).ready) {
-			log.warn("[coding] ssh backend unavailable:", remoteReadiness(remote).reason ?? "?");
+		if (!readiness.ready) {
+			log.warn("[coding] ssh backend unavailable:", readiness.reason ?? "?");
 			backend = localCodingBackend();
 		} else {
-			backend = createSshRemoteBackend({ config: remote });
+			backend = { ...createSshRemoteBackend({ config: remote }), approvalTarget: targetFingerprint([remote.host, remote.port, remote.user, remote.authorizedDir]) };
 		}
 	} else {
 		backend = localCodingBackend();

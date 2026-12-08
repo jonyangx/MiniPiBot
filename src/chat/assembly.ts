@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "../agent/session.ts";
+import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
@@ -21,7 +21,7 @@ import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-r
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
 import { type CodingBashGate } from "../../tools/pi-coding.ts";
 import { type ExecutionSnapshot, windowsCodingFaceGate } from "../../tools/coding-backend.ts";
-import { assessRisk, parseCommandSegments } from "../../tools/risk.ts";
+import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import type { ApprovalEnvelopes } from "./approval-envelope.ts";
 import type { ApprovalRules } from "./approval-rules.ts";
@@ -265,19 +265,25 @@ export function createCodingBashGate(
 	return {
 		review: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
 		requestApproval: adminApproval
-			? (command: string, why?: string) => approvalGate!.request(meta, command, { why })
+			? (command: string, why?: string, snapshot?: ExecutionSnapshot) => approvalGate!.request(meta, command, { why, snapshot })
 			: undefined,
 		// BRD-014 R2：同步等待（挂起上限由 gate 内部裁决，超出返回 fallback——调用方回退异步）。
 		requestApprovalAndWait: adminApproval
-			? (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) =>
-				approvalGate!.requestAndWait(meta, command, { why, snapshot, signal })
+			? (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) => {
+				let resumeTimeouts: (() => void) | undefined;
+				return approvalGate!.requestAndWait(meta, command, {
+					why, snapshot, signal,
+					suspend: () => { resumeTimeouts = suspendTurnTimeouts(); },
+					resume: () => { resumeTimeouts?.(); },
+				});
+			}
 			: undefined,
 		// BRD-014 R4/R7：信封/规则自动放行（reviewer 之前；删除类/网络外发类双重排除——
 		// 此处与 coding-exec 各判一次，删除类命令即使匹配规则也不放行）。
 		autoAllow: smart?.envelopes || smart?.rules
 			? (command: string, cwd: string) => {
 				const risk = assessRisk(parseCommandSegments(command));
-				if (risk.category === "delete" || risk.category === "network") return undefined;
+				if (requiresIndividualApproval(risk)) return undefined;
 				const envelope = smart!.envelopes?.allows(meta.chatKey, command, cwd, risk);
 				if (envelope) return { allowed: true, source: "envelope" as const };
 				const rule = smart!.rules?.match(meta.chatKey, command, cwd);
@@ -296,7 +302,7 @@ export function createCodingBashGate(
  */
 export function createProposePlanTool(opts: {
 	workspaceRoot: () => string;
-	requestApproval: (plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] }) => Promise<string | null>;
+	requestApproval: (plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }) => Promise<string | null>;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -334,13 +340,13 @@ export function createProposePlanTool(opts: {
 			const rejected: string[] = [];
 			for (const command of expectedCommands) {
 				const risk = assessRisk(parseCommandSegments(command));
-				if (risk.category === "delete" || risk.category === "network") rejected.push(command);
+				if (requiresIndividualApproval(risk)) rejected.push(command);
 			}
 			if (rejected.length) {
 				return textResult(`REJECTED: 计划包含删除类/网络外发类命令（${rejected.map((c) => `\`${c.slice(0, 60)}\``).join("、")}）——这类命令永不进入自动放行，请从计划中移除（届时它们仍会逐条请求审批）。`);
 			}
 			try {
-				const card = await opts.requestApproval({ goal, steps, expectedCommands, paths });
+				const card = await opts.requestApproval({ goal, steps, expectedCommands, paths, workspaceRoot: fs.realpathSync(opts.workspaceRoot()) });
 				if (card === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
 				return textResult(`任务计划卡已直接发送给用户等待批准。批准后信封内命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的有副作用命令。`);
 			} catch (error) {
@@ -742,7 +748,7 @@ export async function createChatResource(
 					runPi: (task, hooks) => runPiCodingAgent(
 						{ config, runtime, workspace, bashGate: codingBashGate },
 						task,
-						{ onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory },
+						{ signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory },
 					),
 				} : undefined,
 				detach,

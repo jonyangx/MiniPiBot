@@ -36,7 +36,7 @@ export interface CommandSegment {
 	hasSubshell: boolean;
 }
 
-const MAX_SEGMENT_RAW = 2048;
+export const MAX_APPROVAL_COMMAND_CHARS = 2048;
 const MAX_TOKENS = 256;
 
 /**
@@ -59,10 +59,11 @@ export function parseCommandSegments(command: string): CommandSegment[] {
 		if (escaped) { current += ch; escaped = false; continue; }
 		if (ch === "\\" && quote !== "'") { current += ch; escaped = true; continue; }
 		if (quote) {
-			if (ch === quote) quote = null; else current += ch;
+			current += ch;
+			if (ch === quote) quote = null;
 			continue;
 		}
-		if (ch === '"' || ch === "'") { quote = ch; continue; }
+		if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
 		if (ch === "(" || ch === "$" && command[i + 1] === "(") {
 			if (ch === "$") { current += "$("; i++; parenDepth++; continue; }
 			parenDepth++;
@@ -85,6 +86,7 @@ export function parseCommandSegments(command: string): CommandSegment[] {
 	return segments;
 }
 
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const TRANSPARENT_WRAPPERS = new Set(["env", "command", "nohup", "nice", "time", "sudo", "timeout"]);
 
@@ -122,7 +124,7 @@ function unwrapArgv(argv: string[]): string[] {
 /** 段内解析：tokenize（引号剥离）→ exec/tokens/subcommand/flags/redirects。 */
 function parseSegment(raw: string): CommandSegment {
 	const hasSubshell = /\$\(|`|\(/.test(raw);
-	const clipped = raw.length > MAX_SEGMENT_RAW ? raw.slice(0, MAX_SEGMENT_RAW) : raw;
+	const clipped = raw.length > MAX_APPROVAL_COMMAND_CHARS ? raw.slice(0, MAX_APPROVAL_COMMAND_CHARS) : raw;
 	const tokens: string[] = [];
 	const redirects: { op: string; target: string }[] = [];
 	let buf = "";
@@ -179,8 +181,16 @@ function parseSegment(raw: string): CommandSegment {
 	const flags: string[] = [];
 	let subcommand: string | undefined;
 	const rest: string[] = [];
-	for (const tok of argv) {
-		if (tok.length > 1 && tok.startsWith("-")) { flags.push(tok); continue; }
+	for (let i = 0; i < argv.length; i++) {
+		const tok = argv[i]!;
+		if (tok.length > 1 && tok.startsWith("-")) {
+			if (!subcommand && exec === "git" && GIT_GLOBAL_VALUE_FLAGS.has(tok) && i + 1 < argv.length) {
+				flags.push(`${tok}=${argv[++i]}`);
+			} else {
+				flags.push(tok);
+			}
+			continue;
+		}
 		if (subcommand === undefined) subcommand = tok; else rest.push(tok);
 	}
 	return { raw: clipped, exec, tokens: [subcommand ?? "", ...rest].filter(Boolean), subcommand, flags, redirects, hasSubshell };
@@ -195,6 +205,8 @@ export interface RiskAssessment {
 	risk: RiskLevel;
 	reversible: boolean;
 	category: RiskCategory;
+	networkEgress?: true;
+	destructive?: true;
 }
 
 /** 写文件类程序（按程序名精确匹配——非子串）。 */
@@ -301,6 +313,8 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 	let worst: RiskLevel = "low";
 	let category: RiskCategory = "read";
 	let reversible = true;
+	let networkEgress = false;
+	let destructive = false;
 	const order: RiskLevel[] = ["low", "medium", "high"];
 	const consider = (level: RiskLevel, cat: RiskCategory, rev: boolean): void => {
 		const lv = order.indexOf(level);
@@ -322,14 +336,19 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 	};
 	for (const seg of segments) {
 		if (!seg.exec) continue;
-		if (DELETE_PROGRAMS.has(seg.exec) || isFindMutating(seg)) { consider("high", "delete", false); continue; }
+		if (NETWORK_PROGRAMS.has(seg.exec) || seg.exec === "git" && (seg.subcommand === "push" || seg.subcommand === "send-pack")) networkEgress = true;
+		if (DELETE_PROGRAMS.has(seg.exec) || isFindMutating(seg)) {
+			destructive = true;
+			consider("high", "delete", false);
+			continue;
+		}
 		if (SHELL_EXEC_PROGRAMS.has(seg.exec)) { consider("high", "process", false); continue; }
 		if (seg.exec === "git" && seg.subcommand) {
 			const force = seg.flags.some((f) => f === "--force" || f.startsWith("--force-with-lease")) || hasShortFlag(seg.flags, "f");
 			if (seg.subcommand === "push" && force) { consider("high", "git", false); continue; }
-			if (seg.subcommand === "reset" && seg.flags.includes("--hard")) { consider("high", "git", false); continue; }
-			if (seg.subcommand === "clean" && (force || hasShortFlag(seg.flags, "d") || hasShortFlag(seg.flags, "x"))) { consider("high", "git", false); continue; }
-			if (GIT_MUTATING.has(seg.subcommand)) { consider("medium", "git", true); continue; }
+			if (seg.subcommand === "reset" && seg.flags.includes("--hard")) { destructive = true; consider("high", "git", false); continue; }
+			if (seg.subcommand === "clean" && (force || hasShortFlag(seg.flags, "d") || hasShortFlag(seg.flags, "x"))) { destructive = true; consider("high", "git", false); continue; }
+			if (GIT_MUTATING.has(seg.subcommand)) { consider("medium", "git", seg.subcommand !== "push"); continue; }
 			continue;
 		}
 		if (NETWORK_PROGRAMS.has(seg.exec)) { consider("medium", "network", false); continue; }
@@ -340,7 +359,7 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 		if (seg.redirects.some((r) => r.op !== "<" && r.target.toLowerCase() !== "/dev/null")) { consider("medium", "write", true); continue; }
 		if (WRITE_PROGRAMS.has(seg.exec)) { consider("medium", "write", true); continue; }
 	}
-	return { risk: worst, reversible, category };
+	return { risk: worst, reversible, category, ...(networkEgress && { networkEgress: true }), ...(destructive && { destructive: true }) };
 }
 
 /* ---------------- 副作用判定（R5：结构化 + env 追加清单 fallback） ---------------- */
@@ -511,12 +530,17 @@ export async function impactPreview(command: string, cwd: string, deps: ImpactDe
 
 /** 删除类判定（自动放行的硬排除：信封/规则永不覆盖删除类）。 */
 export function isDeletionClass(risk: RiskAssessment): boolean {
-	return risk.category === "delete";
+	return risk.destructive === true || risk.category === "delete";
 }
 
 /** 网络外发类判定（同上）。 */
 export function isNetworkExfilClass(risk: RiskAssessment): boolean {
-	return risk.category === "network";
+	return risk.networkEgress === true || risk.category === "network";
+}
+
+/** 外发和破坏性操作必须逐次确认，与审批卡上展示的主分类无关。 */
+export function requiresIndividualApproval(risk: RiskAssessment): boolean {
+	return isDeletionClass(risk) || isNetworkExfilClass(risk);
 }
 
 /** 风险等级 → 卡片图标与文案（R6.1）。 */

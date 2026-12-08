@@ -36,6 +36,8 @@ import { canSymlink, fakeConfig, hasUnixShell, skipUnless } from "./helpers.ts";
 import { readConfigJson, writeConfigJson } from "../src/config/runtime-config.ts";
 import { resolveVisionModel } from "../src/chat/model-roles.ts";
 import { effectiveMediaConfig } from "../tools/media.ts";
+import { WeComBotClient } from "../src/channel/wecom.ts";
+import { buildApprovalStack } from "../src/ops/serve-approval.ts";
 
 /**
  * R2 子会话注入（fake TurnSession）：prompt 内用真实编码工具（customTools，工厂侧由
@@ -1381,4 +1383,47 @@ test("e2e: 多模型角色键装配面——vision 解析走真目录、media �
 		const names = (bareResource.session as AgentSession).getActiveToolNames();
 		assert.ok(!names.includes("media"), "media.enabled 缺省 false 时不应注入 media 工具（现状不变）");
 	} finally { bareResource.detach?.(); await bareResource.session.dispose(); bareResource.shutdown?.(); }
+});
+
+
+test("e2e: 恢复审批在通道就绪后推送原文，并告知试跑和计划已作废", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-approval-boot-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = { ...fakeConfig(dir), adminUserids: ["admin"] };
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const client = new WeComBotClient({ botId: "bot", secret: "test-secret" });
+	const pushes: [string, string][] = [];
+	t.mock.method(client, "pushMarkdown", async (userid: string, message: string) => { pushes.push([userid, message]); });
+	const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
+	const stack = () => buildApprovalStack({
+		config, runtime, client, scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+		getRouter: () => { throw new Error("没有需要唤醒的对话"); },
+		getSelfRepair: () => undefined,
+		emitHook: () => {},
+	});
+	const first = stack();
+	const gate = first.approvalGate!;
+	const command = "printf '%s' 'kept  verbatim'";
+	await gate.request(meta, command, { snapshot: {
+		workspaceRoot: dir, cwd: dir, backend: "wsl", backendTarget: "fixture-target", backendTargetLabel: "Ubuntu Dev", timeoutMs: 1000,
+	} });
+	await gate.request(meta, "示例计划", { kind: "plan", plan: { workspaceRoot: dir, goal: "示例计划", steps: [], expectedCommands: ["npm test"], paths: [] } });
+	await gate.requestScriptTrial(meta, "printf trial", async () => "试跑");
+	await gate.close();
+
+	const restarted = stack();
+	t.after(() => restarted.approvalGate?.close());
+	pushes.length = 0;
+	restarted.restoreOnBoot();
+	assert.equal(restarted.approvalGate?.pendingCount(meta.chatKey), 1);
+	assert.equal(pushes.length, 0, "启动恢复阶段不推送");
+	await restarted.notifyRecovered();
+	assert.equal(pushes.length, 1);
+	assert.equal(pushes[0]![0], "admin");
+	assert.ok(pushes[0]![1].includes(command), "恢复通知保留完整命令");
+	assert.match(pushes[0]![1], /后端 wsl Ubuntu Dev/);
+	assert.match(pushes[0]![1], /plan 已作废/);
+	assert.match(pushes[0]![1], /script 已作废/);
+	await restarted.notifyRecovered();
+	assert.equal(pushes.length, 1, "重复认证不重发成功送达的通知");
 });

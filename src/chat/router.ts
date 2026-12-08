@@ -28,6 +28,7 @@ export interface ChatMeta {
 }
 /** /code pi 宿主直委派的进度/流式回调（透传 runTurn）。 */
 export interface CodingPiHooks {
+	signal?: AbortSignal;
 	onDelta?: (delta: string) => void;
 	onProgress?: ProgressSink;
 }
@@ -548,54 +549,55 @@ export class ChatRouter {
 		const { session } = resource;
 		// 带图消息仅在 caption 以 / 开头命中斜杠命令时直答（防问候直答「你好」等非斜杠命令误吞附带图片）。
 		const command = images?.length && !input.trimStart().startsWith("/") ? undefined : this.findCommand(input);
-		if (command) {
-			this.opts.onCommand?.(input, slot.meta.isGroup, key);
-			return command.execute({
-				key,
-				session,
-				startNewSession: () => this.startNewSession(key, slot, resource),
-				coding: resource.coding,
-				web: resource.web,
-				docs: resource.docs,
-				isGroup: slot.meta.isGroup,
-				trust: resource.trust,
-				runtime: this.opts.modelRuntime,
-				configuredModels: this.opts.configuredModels,
-				getSelectedModel: () => this.selectedModels.get(key),
-				setSelectedModel: (model) => { this.selectedModels.set(key, model); },
-				currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
-				switchModel: (model) => this.switchModel(session, model),
-				fromUserid: slot.meta.fromUserid,
-				currentThinking: () => this.currentThinking(session),
-				switchThinking: (level) => this.switchThinking(session, level),
-				getSelectedThinking: () => this.selectedThinking.get(key),
-				setSelectedThinking: (level) => { this.selectedThinking.set(key, level); },
-				// /status 用的进程级只读状态：活跃会话数 + 排队消息总数。
-				stats: () => ({
-					sessions: this.slots.size,
-					pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
-				}),
-				// BRD-017 R2：持久会话索引的进程内累计（/status Lifetime 行跨轮转/重启合并）。
-				sessionUsage: () => this.opts.sessionUsage?.(key),
-				platformStatus: this.opts.platformStatus,
-				appVersion: this.opts.appVersion,
-				roleModels: this.opts.roleModels,
-				sandboxStatus: this.opts.sandboxStatus,
-				platformLine: this.opts.platformLine,
-				backendStatus: this.opts.backendStatus,
-				tasks: this.opts.taskStatus,
-				selfRepairStatus: this.opts.selfRepairStatus,
-				gatewayStatus: this.opts.gatewayStatus,
-				approvals: (k) => this.opts.approvals?.(k),
-				memoryAdmin: () => resource.memoryAdmin?.(),
-				history: this.opts.memoryHistory,
-				candidates: this.opts.memoryCandidates,
-				clearHistory: () => this.clearChatHistory(key, slot, resource),
-			}, input);
-		}
 		const abort = new AbortController();
 		slot.abort = abort;
 		try {
+			if (command) {
+				this.opts.onCommand?.(input, slot.meta.isGroup, key);
+				return await command.execute({
+					key,
+					signal: abort.signal,
+					session,
+					startNewSession: () => this.startNewSession(key, slot, resource),
+					coding: resource.coding,
+					web: resource.web,
+					docs: resource.docs,
+					isGroup: slot.meta.isGroup,
+					trust: resource.trust,
+					runtime: this.opts.modelRuntime,
+					configuredModels: this.opts.configuredModels,
+					getSelectedModel: () => this.selectedModels.get(key),
+					setSelectedModel: (model) => { this.selectedModels.set(key, model); },
+					currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
+					switchModel: (model) => this.switchModel(session, model),
+					fromUserid: slot.meta.fromUserid,
+					currentThinking: () => this.currentThinking(session),
+					switchThinking: (level) => this.switchThinking(session, level),
+					getSelectedThinking: () => this.selectedThinking.get(key),
+					setSelectedThinking: (level) => { this.selectedThinking.set(key, level); },
+					// /status 用的进程级只读状态：活跃会话数 + 排队消息总数。
+					stats: () => ({
+						sessions: this.slots.size,
+						pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
+					}),
+					// BRD-017 R2：持久会话索引的进程内累计（/status Lifetime 行跨轮转/重启合并）。
+					sessionUsage: () => this.opts.sessionUsage?.(key),
+					platformStatus: this.opts.platformStatus,
+					appVersion: this.opts.appVersion,
+					roleModels: this.opts.roleModels,
+					sandboxStatus: this.opts.sandboxStatus,
+					platformLine: this.opts.platformLine,
+					backendStatus: this.opts.backendStatus,
+					tasks: this.opts.taskStatus,
+					selfRepairStatus: this.opts.selfRepairStatus,
+					gatewayStatus: this.opts.gatewayStatus,
+					approvals: (k) => this.opts.approvals?.(k),
+					memoryAdmin: () => resource.memoryAdmin?.(),
+					history: this.opts.memoryHistory,
+					candidates: this.opts.memoryCandidates,
+					clearHistory: () => this.clearChatHistory(key, slot, resource),
+				}, input);
+			}
 			if (!slot.meta.isGroup && inputLabel === undefined && resource.memoryAdmin?.() && !input.startsWith("/")) {
 				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;
 				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images, slot);

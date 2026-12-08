@@ -38,10 +38,16 @@ export interface FamilyRecord {
 	denies: number[];
 }
 
+export interface ApprovalRuleUsage {
+	hits: number;
+	lastHit: number;
+}
+
 interface StatsDoc {
 	version: 1;
 	days: Record<string, ApprovalDayRecord>;
 	families: Record<string, FamilyRecord>;
+	ruleUsage?: Record<string, ApprovalRuleUsage>;
 }
 
 export interface ApprovalStatsOptions {
@@ -110,7 +116,10 @@ export class ApprovalStats {
 		const raw = readConfigObjectSafe(this.path());
 		const days = (raw.days && typeof raw.days === "object" && !Array.isArray(raw.days) ? raw.days : {}) as Record<string, ApprovalDayRecord>;
 		const families = (raw.families && typeof raw.families === "object" && !Array.isArray(raw.families) ? raw.families : {}) as Record<string, FamilyRecord>;
-		this.doc = { version: 1, days, families };
+		const ruleUsage = Object.fromEntries(Object.entries(raw.ruleUsage ?? {}).filter(([, v]) =>
+			v && typeof v === "object" && Number.isSafeInteger(v.hits) && Number.isFinite(v.lastHit),
+		).slice(-64));
+		this.doc = { version: 1, days, families, ruleUsage };
 	}
 
 	private flush(): void {
@@ -166,7 +175,30 @@ export class ApprovalStats {
 		this.flush();
 	}
 
+	ruleUsage(id: string): ApprovalRuleUsage | undefined {
+		this.load();
+		return this.doc.ruleUsage && Object.hasOwn(this.doc.ruleUsage, id) ? this.doc.ruleUsage[id] : undefined;
+	}
+
+	recordRuleHit(id: string, previous: ApprovalRuleUsage): ApprovalRuleUsage {
+		this.load();
+		const usage = this.doc.ruleUsage ??= {};
+		const next = { hits: previous.hits + 1, lastHit: this.now() };
+		delete usage[id];
+		Object.defineProperty(usage, id, { value: next, configurable: true, enumerable: true, writable: true });
+		const keys = Object.keys(usage);
+		for (const oldest of keys.slice(0, Math.max(0, keys.length - 64))) delete usage[oldest];
+		this.flush();
+		return next;
+	}
+
 	/* ---------------- 出卡时间线：限流 + 盲批 ---------------- */
+
+	nextCardDelay(chatKey: string): number {
+		const now = this.now();
+		const times = (this.cardTimes.get(chatKey) ?? []).filter((time) => now - time < 60_000);
+		return times.length < this.cardRatePerMin ? 0 : Math.max(0, times[times.length - this.cardRatePerMin]! + 60_000 - now);
+	}
 
 	/** 记一次出卡；返回 true = 该 chatKey 已超每分钟限流（gate 应改发汇总卡）。 */
 	noteCardPushed(chatKey: string): boolean {
@@ -266,7 +298,7 @@ export class ApprovalStats {
 	}
 
 	/** 关停时落盘。 */
-	close(): void { this.persist(); }
+	close(): void { if (this.dirty) this.persist(); }
 }
 
 function lastOf(arr: number[]): number { return arr.length ? arr[arr.length - 1]! : 0; }

@@ -1,11 +1,12 @@
 import fs from "node:fs";
+import type { WaitOutcome } from "../src/chat/approval-cards.ts";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { log } from "../src/infra/logger.ts";
 import { codingEnv, cmdExeCommandLine, decodeConsoleOutput, killTree, platformId, resolveExecutable } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
 import { matchesReadOnly } from "./bash.ts";
-import { assessRisk, parseCommandSegments } from "./risk.ts";
+import { assessRisk, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval } from "./risk.ts";
 import { localCodingBackend, type CodingExecutionBackend, type ExecutionSnapshot } from "./coding-backend.ts";
 
 // BRD-013 R1：编码环境构造迁入平台抽象层（codingEnv 唯一实现在 src/infra/platform.ts）；
@@ -15,7 +16,6 @@ export { codingEnv } from "../src/infra/platform.ts";
 const LIMIT = 128 * 1024;
 
 /** BRD-014 R2 同步等待结局（ApprovalGate.requestAndWait 的返回；此处只消费 approved/denied 分支语义）。 */
-type WaitOutcomeLike = { status: "approved"; output: string } | { status: "denied" } | { status: "expired" } | { status: "aborted" } | { status: "fallback"; receipt: string | null };
 
 export interface CodingCommandOptions {
 	/** 工作区（命令 cwd）。 */
@@ -30,12 +30,12 @@ export interface CodingCommandOptions {
 	/** auto-reviewer：allow=本次放行 / deny=拒并给理由 / ask=转人工审批（无审批钩子时 fail-closed 拒）。 */
 	review?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
 	/** 审批钩子：返回审批卡文本（等待用户 /approve，本轮不执行）或 null（已放行直接执行）；why = 审查理由（Hermes 式 Why it was flagged）。 */
-	requestApproval?: (command: string, why?: string) => Promise<string | null>;
+	requestApproval?: (command: string, why?: string, snapshot?: ExecutionSnapshot) => Promise<string | null>;
 	/**
 	 * BRD-014 R2：同步等待审批（in-turn wait——子会话原地挂起，批准后 gate 按快照执行并回传真实输出）。
-	 * 返回 fallback 时调用方回退 requestApproval 异步路径；approved 且 output 非空 = gate 已按快照执行。
+	 * fallback 携带异步回执；approved 携带已执行结果；granted 由调用方按已获授权执行。
 	 */
-	requestApprovalAndWait?: (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) => Promise<WaitOutcomeLike>;
+	requestApprovalAndWait?: (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) => Promise<WaitOutcome>;
 	/**
 	 * BRD-014 R4/R7：信封/规则自动放行（门禁链中 reviewer 之前；删除类/网络外发类由本层再排除一次）。
 	 * 返回 undefined = 未命中；命中 = 免审免卡直接执行（写审计日志）。
@@ -95,6 +95,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	const emit = (text: string): void => { opts.onData?.(Buffer.from(`${text}\n`)); };
 	// ask 判决理由（Hermes 式 Why it was flagged）随审批卡；无 reviewer 时为 undefined。
 	let askReason: string | undefined;
+	if (opts.signal?.aborted) return { exitCode: 1 };
 	// 1. 敏感/硬拒（命令文本尽力扫描；同 runShellScript 的纵深口径）——永远先于任何智能判定。
 	const verdict = classifyScript(command, { sensitivePatterns: opts.sensitivePatterns, hardDeny: opts.hardDeny });
 	if (verdict === "reject-harddeny") {
@@ -120,10 +121,10 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	// 1.5 BRD-014 R4/R7：信封/规则自动放行（用户明示来源：计划信封 / 确认过的规则）。
 	//     删除类与网络外发类在此再排除一次（纵深——实现层有同样判定）；
 	//     敏感/硬拒已在步骤 1 拒绝，永不到达这里。
-	if (opts.autoAllow) {
+	if (opts.autoAllow && command.length <= MAX_APPROVAL_COMMAND_CHARS) {
 		const segments = parseCommandSegments(command);
 		const risk = assessRisk(segments);
-		if (risk.category !== "delete" && risk.category !== "network") {
+		if (!requiresIndividualApproval(risk)) {
 			const auto = opts.autoAllow(command, opts.cwd);
 			if (auto?.allowed) {
 				log.info(`[coding-exec] auto-allow (${auto.source})`, { command: command.slice(0, 120), cwd: opts.cwd });
@@ -148,17 +149,27 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	// 3. 审批：BRD-014 R2 同步等待优先（子会话原地挂起；批准后 gate 按快照执行并回传真实输出，
 	//    模型在同一推理链继续；fallback = 挂起上限已满，回退异步卡文本）。null = 作用域已放行，
 	//    落到步骤 4 在本会话内执行（视图与请求时一致）。
-	if (opts.requestApprovalAndWait && !opts.signal?.aborted) {
-		const outcome = await opts.requestApprovalAndWait(command, askReason, opts.snapshot, opts.signal);
+	if (opts.signal?.aborted) return { exitCode: 1 };
+	let backend = opts.backend ?? localCodingBackend();
+	let snapshot = opts.snapshot;
+	if (backend.bindApprovalTarget && (opts.requestApprovalAndWait || opts.requestApproval)) {
+		backend = await backend.bindApprovalTarget(opts.cwd, opts.signal);
+		snapshot = {
+			...(snapshot ?? { workspaceRoot: opts.cwd, cwd: opts.cwd, timeoutMs: opts.timeoutMs }),
+			backend: backend.name ?? "wsl",
+			backendTarget: backend.approvalTarget,
+			backendTargetLabel: backend.approvalTargetLabel,
+		};
+		if (opts.signal?.aborted) return { exitCode: 1 };
+	}
+	if (opts.requestApprovalAndWait) {
+		const outcome = await opts.requestApprovalAndWait(command, askReason, snapshot, opts.signal);
 		switch (outcome.status) {
-			case "approved": {
-				if (outcome.output) {
-					// gate 已按快照执行（executeCoding）：真实输出经 onData 进 SDK 上下文。
-					emit(outcome.output);
-					return { exitCode: 0 };
-				}
-				break; // 作用域放行（session/always）：继续本会话执行段
-			}
+			case "approved":
+				if (outcome.output) emit(outcome.output);
+				return { exitCode: outcome.exitCode };
+			case "granted":
+				break;
 			case "denied":
 				emit(`DENIED: 用户取消了该命令的审批（/deny），未执行。可改用更安全的等价方案，或向用户说明后换方案。`);
 				return { exitCode: 1 };
@@ -177,7 +188,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 			}
 		}
 	} else if (opts.requestApproval) {
-		const card = await opts.requestApproval(command, askReason);
+		const card = await opts.requestApproval(command, askReason, snapshot);
 		if (card !== null) {
 			emit(card);
 			return { exitCode: 1 };
@@ -185,7 +196,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	}
 	// 4. 执行：门禁判定已完成，后端只接管执行段（local = bash -c 直跑宿主：超时 SIGKILL 进程组、
 	// 输出截断、流式 onData；wsl = Windows 发行版内执行；ssh = 远端主机执行）。
-	const backend = opts.backend ?? localCodingBackend();
+	if (opts.signal?.aborted) return { exitCode: 1 };
 	return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
 }
 

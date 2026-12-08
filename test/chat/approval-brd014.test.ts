@@ -5,11 +5,12 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { ApprovalEnvelopes, type TaskPlan } from "../../src/chat/approval-envelope.ts";
+import { ApprovalGate } from "../../src/chat/approval.ts";
 import { ApprovalRules } from "../../src/chat/approval-rules.ts";
 import { ApprovalStats, familyKey } from "../../src/chat/approval-stats.ts";
 import { ApprovalUndoStore, listWorkspaceFilesUnder } from "../../src/chat/approval-undo.ts";
@@ -177,7 +178,8 @@ test("规则：链式命令全段匹配——每段都命中规则才放行（�
 	const hit = rules.match("bot:u:a", "git commit && npm test", ws);
 	assert.ok(hit, "全段命中放行");
 	const doc = JSON.parse(readFileSync(path.join(state, "config.json"), "utf8"));
-	const hits = Object.fromEntries(doc.approval.rules.map((r: { id: string; hits: number }) => [r.id, r.hits]));
+	assert.ok(doc.approval.rules.every((r: { hits: number }) => r.hits === 0), "授权配置不随命中写回");
+	const hits = Object.fromEntries(rules.list().map((r) => [r.id, r.hits]));
 	assert.equal(hits.r1, 1, "npm test 规则计数");
 	assert.equal(hits.r2, 1, "git commit 规则计数");
 	rmSync(state, { recursive: true, force: true });
@@ -265,10 +267,7 @@ test("撤销：越出工作区的路径不快照（D7 工作区文件操作承�
 	const state = tmp("undo-state2");
 	const undo = new ApprovalUndoStore({ stateDir: state, ttlMs: 60_000 });
 	const id = undo.snapshot("bot:u:a", 1, "rm -rf /etc/passwd", ws, ["../../outside-secret.txt"]);
-	// 相对路径越出工作区 → 无可快照文件，仍返回 id 但 files 为空（撤销只处理 created 清单）
-	const entry = id ? undo.findBySeq("bot:u:a", 1) : undefined;
-	assert.ok(entry);
-	assert.equal(entry!.files.length, 0, "越出工作区不快照文件内容");
+	assert.equal(id, undefined, "越出工作区时不承诺撤销");
 	rmSync(ws, { recursive: true, force: true });
 	rmSync(state, { recursive: true, force: true });
 });
@@ -309,4 +308,42 @@ test("listWorkspaceFilesUnder：有界枚举 + symlink 不跟随（recordCreated
 	assert.deepEqual(files.sort(), ["dir/f1.txt", "dir/nested/f2.txt"], "常规文件枚举、symlink 跳过");
 	assert.equal(listWorkspaceFilesUnder(ws, "missing").length, 0, "目录不存在返回空");
 	rmSync(ws, { recursive: true, force: true });
+});
+
+test("规则命中不回写已从配置撤销的授权", () => {
+	const state = tmp("rule-revoke-live");
+	const ws = tmp("rule-revoke-ws");
+	const rules = new ApprovalRules({ stateDir: state });
+	rules.maybeSuggest("bot:u:a", "npm test", ws, 3, 0);
+	rules.confirmSuggestion("bot:u:a");
+	assert.ok(rules.match("bot:u:a", "npm test", ws));
+	fs.writeFileSync(path.join(state, "config.json"), JSON.stringify({ approval: { rules: [] } }));
+	assert.equal(rules.match("bot:u:a", "npm test", ws), undefined);
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(state, "config.json"), "utf8")).approval.rules, []);
+});
+
+test("撤销已批准的复制可恢复目录内被覆盖的目标", async (t) => {
+	const ws = tmp("undo-overwrite-ws");
+	const state = tmp("undo-overwrite-state");
+	t.after(() => rmSync(ws, { recursive: true, force: true }));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	mkdirSync(path.join(ws, "out"));
+	writeFileSync(path.join(ws, "file.txt"), "source");
+	writeFileSync(path.join(ws, "out", "file.txt"), "original");
+	const meta = { chatKey: "bot:u:a", fromUserid: "a", isGroup: false };
+	const gate = new ApprovalGate({
+		stateDir: state,
+		isAllowed: () => true,
+		undo: new ApprovalUndoStore({ stateDir: state }),
+		execute: async () => { assert.fail("应经编码执行器"); },
+		executeCoding: async () => {
+			copyFileSync(path.join(ws, "file.txt"), path.join(ws, "out", "file.txt"));
+			return { reply: "已复制", exitCode: 0 };
+		},
+	});
+	await gate.request(meta, "cp file.txt out/", { snapshot: { workspaceRoot: ws, cwd: ws, backend: "local", timeoutMs: 1000 } });
+	assert.match(await gate.handleText(meta, "/approve 1") ?? "", /\/undo #1/);
+	assert.match(await gate.handleText(meta, "/undo #1") ?? "", /已撤销/);
+	assert.equal(readFileSync(path.join(ws, "out", "file.txt"), "utf8"), "original");
+	assert.equal(readFileSync(path.join(ws, "file.txt"), "utf8"), "source");
 });

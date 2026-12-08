@@ -11,7 +11,8 @@ import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../f
 import { Out, renderRows } from "../output.ts";
 import { isPidAlive, readPidEntry } from "../../ops/service.ts";
 import { pruneSessions } from "../../ops/session-retention.ts";
-import { readConfigJson, writeConfigJson } from "../../config/runtime-config.ts";
+import { readConfigJson } from "../../config/runtime-config.ts";
+import { updateApprovalConfig } from "../../config/approval-config.ts";
 import { sanitizeId } from "../../config/config.ts";
 import { readSessionIndexByDirName, type SessionIndexData } from "../../chat/session-index.ts";
 
@@ -135,18 +136,13 @@ function resolveSessionDir(root: string, scope: string): string | null {
 
 /* ---------------- approval（BRD-001/014 持久层：config.json approval.always + approval.rules） ---------------- */
 
-function readApprovalSection(ctx: CliContext): { always: string[]; rules: Array<Record<string, unknown>> } {
-	const doc = readConfigJson(ctx.config.stateDir) as { approval?: { always?: string[]; rules?: Array<Record<string, unknown>> } };
+function approvalLists(section: unknown): { always: string[]; rules: Array<Record<string, unknown>> } {
+	const always = section && typeof section === "object" && "always" in section ? section.always : undefined;
+	const rules = section && typeof section === "object" && "rules" in section ? section.rules : undefined;
 	return {
-		always: Array.isArray(doc.approval?.always) ? doc.approval.always : [],
-		rules: Array.isArray(doc.approval?.rules) ? doc.approval.rules : [],
+		always: Array.isArray(always) ? always.filter((value): value is string => typeof value === "string") : [],
+		rules: Array.isArray(rules) ? rules.filter((value): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)) : [],
 	};
-}
-
-function writeApprovalSection(ctx: CliContext, section: { always?: string[]; rules?: Array<Record<string, unknown>> }): void {
-	const doc = readConfigJson(ctx.config.stateDir);
-	doc.approval = { ...((doc.approval as object) ?? {}), ...section };
-	writeConfigJson(ctx.config.stateDir, doc);
 }
 
 async function runApproval(ctx: CliContext): Promise<number> {
@@ -154,29 +150,32 @@ async function runApproval(ctx: CliContext): Promise<number> {
 	const [verb, ...args] = ctx.args;
 	try {
 		if (!verb || verb === "list") {
-			const { always, rules } = readApprovalSection(ctx);
+			const { always, rules } = approvalLists(readConfigJson(ctx.config.stateDir).approval);
 			return out.json({ always, rules },
 				`永久放行（approval.always，作用域=会话内同命令）:\n${always.length ? renderRows(always.map((c, i) => [String(i + 1), c])) : "  （无）"}\n\n规则（approval.rules，BRD-014 R7）:\n${rules.length ? rules.map((r, i) => `  ${i + 1}. ${JSON.stringify(r)}`).join("\n") : "  （无）"}`);
 		}
 		if (verb === "revoke") {
 			const target = args.find((a) => !a.startsWith("--"));
 			if (!target) throw new Error("用法: minipibot approval revoke <always 序号 | rule id>");
-			const { always, rules } = readApprovalSection(ctx);
-			const index = Number(target);
-			if (Number.isInteger(index) && index >= 1 && index <= always.length) {
-				const removed = always.splice(index - 1, 1)[0];
-				writeApprovalSection(ctx, { always });
-				return out.json({ revoked: removed }, `已移除永久放行 #${index}: ${removed}。`);
-			}
-			const ruleIndex = rules.findIndex((r) => (r as { id?: string }).id === target);
-			if (ruleIndex < 0) throw new Error(`没有匹配的审批项: ${target}（minipibot approval list 查看序号/规则 id）`);
-			const [removed] = rules.splice(ruleIndex, 1);
-			writeApprovalSection(ctx, { rules });
-			return out.json({ revoked: removed }, `已撤销规则 ${target}。`);
+			const { removed, message } = updateApprovalConfig(ctx.config.stateDir, (section) => {
+				const { always, rules } = approvalLists(section);
+				const index = Number(target);
+				if (Number.isInteger(index) && index >= 1 && index <= always.length) {
+					const [removed] = always.splice(index - 1, 1);
+					section.always = always;
+					return { removed, message: `已移除永久放行 #${index}: ${removed}。` };
+				}
+				const ruleIndex = rules.findIndex((rule) => rule.id === target);
+				if (ruleIndex < 0) throw new Error(`没有匹配的审批项: ${target}（minipibot approval list 查看序号/规则 id）`);
+				const [removed] = rules.splice(ruleIndex, 1);
+				section.rules = rules;
+				return { removed, message: `已撤销规则 ${target}。` };
+			});
+			return out.json({ revoked: removed }, message);
 		}
 		if (verb === "clear") {
 			if (!await confirmDestructive(ctx, "清空全部永久放行与规则")) return EXIT.usage;
-			writeApprovalSection(ctx, { always: [], rules: [] });
+			updateApprovalConfig(ctx.config.stateDir, (section) => { section.always = []; section.rules = []; });
 			return out.json({ cleared: true }, "已清空 approval.always 与 approval.rules（待批队列在内存/服务侧，不受影响）。");
 		}
 		throw new Error(`未知 approval 子命令: ${verb}（list | clear | revoke）`);

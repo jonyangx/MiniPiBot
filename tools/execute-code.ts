@@ -22,6 +22,7 @@ const OUTPUT_CAP_CHARS = 400_000;
 export interface ExecuteCodeDeps {
 	config: Pick<AppConfig, "sensitivePatterns" | "shellHardDeny">;
 	backend: CodingExecutionBackend;
+	cwd?: string;
 	bashGate?: CodingBashGate;
 	/** 预算上限（min(jobs.timeoutMs, codingTimeoutMs)）。 */
 	timeoutMs: number;
@@ -48,8 +49,9 @@ export async function executeCodeScript(deps: ExecuteCodeDeps, input: ExecuteCod
 	);
 	let output = "";
 	let truncated = false;
+	const cwd = deps.cwd ?? process.cwd();
 	const options: CodingCommandOptions = {
-		cwd: process.cwd(),
+		cwd,
 		timeoutMs,
 		signal,
 		sensitivePatterns: deps.config.sensitivePatterns,
@@ -57,6 +59,10 @@ export async function executeCodeScript(deps: ExecuteCodeDeps, input: ExecuteCod
 		review: deps.bashGate?.review,
 		requestApproval: deps.bashGate?.requestApproval,
 		backend: deps.backend,
+		snapshot: {
+			workspaceRoot: cwd, cwd, timeoutMs, backend: deps.backend.name ?? "local",
+			backendTarget: deps.backend.approvalTarget, backendTargetLabel: deps.backend.approvalTargetLabel,
+		},
 		onData: (chunk) => {
 			if (output.length >= OUTPUT_CAP_CHARS) {
 				truncated = true;

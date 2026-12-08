@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalCommandParts } from "../../tools/bash.ts";
-import { parseCommandSegments, type RiskAssessment } from "../../tools/risk.ts";
+import { assessRisk, parseCommandSegments, requiresIndividualApproval, type RiskAssessment } from "../../tools/risk.ts";
 import { log } from "../infra/logger.ts";
 
 /**
@@ -68,6 +68,7 @@ export class ApprovalEnvelopes {
 	register(chatKey: string, plan: TaskPlan, workspaceRoot: string): TaskEnvelope | undefined {
 		const families = new Set<string>();
 		for (const expected of plan.expectedCommands.slice(0, MAX_FAMILIES)) {
+			if (requiresIndividualApproval(assessRisk(parseCommandSegments(expected)))) return undefined;
 			const parts = canonicalCommandParts(expected);
 			if (!parts.exec) continue;
 			// 子命令取第一位置参数（npm run / git commit）；无子命令只有 exec
@@ -109,7 +110,7 @@ export class ApprovalEnvelopes {
 	allows(chatKey: string, command: string, cwd: string, risk: RiskAssessment): TaskEnvelope | undefined {
 		const envelope = this.envelopes.get(chatKey);
 		if (!envelope || envelope.expires <= this.now()) return undefined;
-		if (risk.category === "delete" || risk.category === "network" || risk.risk === "high") return undefined;
+		if (requiresIndividualApproval(risk) || risk.risk === "high") return undefined;
 		if (path.resolve(cwd) !== path.resolve(envelope.workspaceRoot)) return undefined;
 		const segments = parseCommandSegments(command);
 		if (!segments.length) return undefined;

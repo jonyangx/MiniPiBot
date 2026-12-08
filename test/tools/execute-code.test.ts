@@ -60,3 +60,26 @@ test("execute_code：取消贯通（abort → SIGKILL 进程组，≤2s 内返�
 	);
 	assert.ok(Date.now() - started < 2_500, `取消应 ≤2s 内 SIGKILL（实际 ${Date.now() - started}ms）`);
 });
+
+test("execute_code 的待批请求保留实际工作区和执行后端", async () => {
+	const cwd = path.join(tmpdir(), "fixture-workspace");
+	const output = await executeCodeScript({
+		...deps(),
+		cwd,
+		backend: {
+			name: "ssh", approvalTarget: "fixture-target",
+			run: async () => assert.fail("等待批准时不可执行"),
+		},
+		bashGate: {
+			requestApproval: async (_command, _why, snapshot) => {
+				assert.equal(snapshot?.cwd, cwd);
+				assert.equal(snapshot?.workspaceRoot, cwd);
+				assert.equal(snapshot?.backend, "ssh");
+				assert.equal(snapshot?.backendTarget, "fixture-target");
+				return "待批";
+			},
+		},
+	}, { script: "printf fixture; true" });
+	assert.match(output, /^exit_code=1/);
+	assert.match(output, /待批/);
+});

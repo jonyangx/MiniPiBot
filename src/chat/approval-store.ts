@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
-import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
+import { updateApprovalConfig } from "../config/approval-config.ts";
+import { readRuntimeSection } from "../config/runtime-config.ts";
 import { commandScopeMatches } from "../../tools/bash.ts";
-import type { ExecutionSnapshot } from "../../tools/coding-backend.ts";
+import { sameExecutionSnapshot, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
 import {
@@ -23,7 +24,9 @@ interface PersistedPending {
 	chatKey: string;
 	seq: number;
 	command: string;
-	kind: "command" | "script" | "mount";
+	kind: PendingKind;
+	recoverable?: boolean;
+	approvalId?: string;
 	mode?: "ro" | "rw";
 	expires: number;
 	createdAt: number;
@@ -31,6 +34,7 @@ interface PersistedPending {
 	goal?: string;
 	extensions: number;
 	reminded?: boolean;
+	pushedAt?: number;
 	risk?: PendingCommand["risk"];
 	impact?: string;
 	snapshot?: ExecutionSnapshot;
@@ -46,11 +50,18 @@ interface PendingStoreDoc {
 interface SessionGrant {
 	expires: number;
 	kind: PendingKind;
-	workspaceRoot: string;
+	snapshot?: ExecutionSnapshot;
+	command: string;
 }
 
 function isPersistedKind(kind: PendingKind): kind is "command" | "script" | "mount" {
 	return kind === "command" || kind === "script" || kind === "mount";
+}
+
+function sameApprovedCommand(approved: string, command: string): boolean {
+	if (approved === command) return true;
+	const shellSyntax = /['"`$()<>|;&\\\n\r]/;
+	return !shellSyntax.test(approved) && !shellSyntax.test(command) && commandScopeMatches(approved, command);
 }
 
 function isPendingRisk(value: unknown): PendingCommand["risk"] {
@@ -77,7 +88,6 @@ export class ApprovalStore {
 	private readonly history = new Map<string, OutcomeRecord>();
 	private readonly sessionOk = new Map<string, Map<string, SessionGrant>>();
 	private readonly settledIds = new Map<string, { kind: ApprovalOutcomeEvent["kind"]; at: number }>();
-	private always: string[] | undefined;
 
 	constructor(opts: { stateDir: string; now: () => number; maxAlways?: number; sessionTtlMs?: number }) {
 		this.stateDir = opts.stateDir;
@@ -90,56 +100,45 @@ export class ApprovalStore {
 		return path.join(this.stateDir, "approvals-pending.json");
 	}
 
-	/** 永久放行存 config.json approval.always（首次加载即按 maxAlways 截断并返回同一数组）。 */
+	/** 每次现读永久放行配置，CLI 撤销后立即生效。 */
 	loadAlways(): string[] {
-		if (this.always) return this.always;
 		const doc = readRuntimeSection<{ always?: unknown }>(this.stateDir, "approval", {});
 		const commands = Array.isArray(doc.always) ? doc.always.filter((c): c is string => typeof c === "string") : [];
-		this.always = commands.slice(0, this.maxAlways);
-		return this.always;
-	}
-
-	saveAlways(): void {
-		updateRuntimeSection(this.stateDir, "approval", (current) => {
-			const base = (current && typeof current === "object" && !Array.isArray(current)
-				? { ...(current as Record<string, unknown>) } : {});
-			base.always = this.always ?? [];
-			return base;
-		});
+		return commands.slice(0, this.maxAlways);
 	}
 
 	addAlways(command: string): void {
-		const list = this.loadAlways();
-		if (list.includes(command)) return;
-		list.push(command);
-		while (list.length > this.maxAlways) list.shift();
-		this.saveAlways();
+		updateApprovalConfig(this.stateDir, (section) => {
+			const commands = Array.isArray(section.always) ? section.always.filter((value): value is string => typeof value === "string") : [];
+			section.always = [...commands.filter((entry) => entry !== command), command].slice(-this.maxAlways);
+		});
 	}
 
 	clearAlways(): number {
-		const count = this.loadAlways().length;
-		this.always = [];
-		this.saveAlways();
-		return count;
+		return updateApprovalConfig(this.stateDir, (section) => {
+			const count = Array.isArray(section.always) ? section.always.length : 0;
+			section.always = [];
+			return count;
+		});
 	}
 
-	grantSession(chatKey: string, command: string, kind: PendingKind, workspaceRoot = ""): void {
+	grantSession(chatKey: string, command: string, kind: PendingKind, snapshot?: ExecutionSnapshot): void {
 		const map = this.sessionOk.get(chatKey) ?? new Map<string, SessionGrant>();
-		map.set(`${workspaceRoot}\0${command}`, { expires: this.now() + this.sessionTtlMs, kind, workspaceRoot });
+		const key = JSON.stringify([kind, snapshot?.workspaceRoot, snapshot?.cwd, snapshot?.backend, snapshot?.backendTarget, snapshot?.timeoutMs, command]);
+		map.set(key, { expires: this.now() + this.sessionTtlMs, kind, snapshot, command });
 		this.sessionOk.set(chatKey, map);
 	}
 
 	/** 作用域匹配（R4）：命令走规范化匹配，脚本精确匹配；编码命令按 workspaceRoot 隔离。 */
-	scopeGranted(chatKey: string, kind: PendingKind, normalized: string, workspaceRoot = ""): boolean {
+	scopeGranted(chatKey: string, kind: PendingKind, normalized: string, snapshot?: ExecutionSnapshot): boolean {
 		if (kind === "task" || kind === "plan" || kind === "managed") return false;
 		const always = this.loadAlways();
 		if (always.includes(normalized)) return true;
-		if (kind === "command" && always.some((entry) => !entry.includes("\n") && commandScopeMatches(entry, normalized))) return true;
-		for (const [key, grant] of this.sessionOk.get(chatKey) ?? []) {
+		if (kind === "command" && always.some((entry) => !entry.includes("\n") && sameApprovedCommand(entry, normalized))) return true;
+		for (const grant of this.sessionOk.get(chatKey)?.values() ?? []) {
 			if (grant.expires <= this.now() || grant.kind !== kind) continue;
-			if (grant.workspaceRoot !== workspaceRoot) continue;
-			const entry = key.slice(grant.workspaceRoot.length + 1);
-			if (kind === "script" ? entry === normalized : commandScopeMatches(entry, normalized)) return true;
+			if (!sameExecutionSnapshot(grant.snapshot, snapshot)) continue;
+			if (kind === "script" ? grant.command === normalized : sameApprovedCommand(grant.command, normalized)) return true;
 		}
 		return false;
 	}
@@ -190,12 +189,12 @@ export class ApprovalStore {
 		for (const [chatKey, seq] of seqCounters) doc.counters[chatKey] = seq;
 		for (const list of pending.values()) {
 			for (const p of list.values()) {
-				if (!isPersistedKind(p.kind) || p.waiter) continue;
 				if (doc.pendings.length >= MAX_PERSISTED) break;
+				const recoverable = isPersistedKind(p.kind) && !p.test;
 				doc.pendings.push({
-					chatKey: p.chatKey, seq: p.seq, command: p.command, kind: p.kind,
-					mode: p.mode, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
-					goal: p.goal, extensions: p.extensions, reminded: p.reminded,
+					chatKey: p.chatKey, seq: p.seq, command: recoverable ? p.command : p.command.slice(0, 160), kind: p.kind,
+					recoverable, approvalId: p.approvalId, mode: p.mode, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
+					goal: p.goal, extensions: p.extensions, reminded: p.reminded, pushedAt: p.pushedAt,
 					risk: p.risk, impact: p.impact, snapshot: p.snapshot,
 				});
 			}
@@ -210,8 +209,8 @@ export class ApprovalStore {
 	restorePendings(
 		seqCounters: Map<string, number>,
 		insertPending: (p: PendingCommand) => void,
-	): { restored: { chatKey: string; seq: number; command: string }[]; voided: { chatKey: string; command: string; kind: string }[] } {
-		const restored: { chatKey: string; seq: number; command: string }[] = [];
+	): { restored: { chatKey: string; seq: number; command: string; snapshot?: ExecutionSnapshot }[]; voided: { chatKey: string; command: string; kind: string }[] } {
+		const restored: { chatKey: string; seq: number; command: string; snapshot?: ExecutionSnapshot }[] = [];
 		const voided: { chatKey: string; command: string; kind: string }[] = [];
 		let doc: PendingStoreDoc | undefined;
 		try {
@@ -225,16 +224,20 @@ export class ApprovalStore {
 		if (doc) {
 			for (const [chatKey, seq] of Object.entries(doc.counters ?? {})) seqCounters.set(chatKey, seq);
 			for (const p of doc.pendings.slice(0, MAX_PERSISTED)) {
-				if (!isPersistedKind(p.kind)) continue;
-				if (p.expires <= this.now()) continue;
+				if (!p || typeof p.chatKey !== "string" || typeof p.command !== "string"
+					|| !Number.isSafeInteger(p.seq) || !Number.isFinite(p.expires) || p.expires <= this.now()) continue;
+				if (!isPersistedKind(p.kind) || p.recoverable === false || p.kind === "command" && p.recoverable !== true) {
+					voided.push({ chatKey: p.chatKey, kind: p.kind, command: p.command });
+					continue;
+				}
 				const pending: PendingCommand = {
 					chatKey: p.chatKey, seq: p.seq, command: p.command, kind: p.kind,
 					mode: p.mode, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
-					goal: p.goal, extensions: p.extensions, reminded: p.reminded,
-					risk: isPendingRisk(p.risk), impact: p.impact, snapshot: p.snapshot,
+					goal: p.goal, extensions: p.extensions, reminded: p.reminded, pushedAt: p.pushedAt,
+					risk: isPendingRisk(p.risk), impact: p.impact, snapshot: p.snapshot, approvalId: p.approvalId,
 				};
 				insertPending(pending);
-				restored.push({ chatKey: p.chatKey, seq: p.seq, command: p.command });
+				restored.push({ chatKey: p.chatKey, seq: p.seq, command: p.command, ...(p.snapshot && { snapshot: p.snapshot }) });
 			}
 		}
 		return { restored, voided };
