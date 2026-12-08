@@ -17,6 +17,7 @@
     "build:bin": "node scripts/build-bin.mjs"
   },
   "dependencies": {
+    "@earendil-works/pi-mcp": "1.7.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@wecom/aibot-node-sdk": "^1.0.7"
   },
