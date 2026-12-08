@@ -283,11 +283,11 @@ export function enableModel(stateDir: string, provider: string, modelId: string)
 /* ---------------- 角色化模型键（多模型自适应切换 2026-12） ---------------- */
 
 /**
- * 设置角色化模型键（config.json models.vision / models.imageGen，值 "provider/id"）。
+ * 设置角色化模型键（config.json models.vision / models.imageGen / models.fallback，值 "provider/id"）。
  */
 export function setRoleModel(
 	stateDir: string,
-	role: "vision" | "imageGen",
+	role: "vision" | "imageGen" | "fallback",
 	modelsPath: string,
 	provider: string,
 	modelId: string,
@@ -312,17 +312,22 @@ export function setRoleModel(
 		base[role] = `${provider}/${id}`;
 		return base;
 	});
+	const roleSummary: Record<typeof role, string> = {
+		vision: "视觉模型（图片理解）",
+		imageGen: "图片生成模型",
+		fallback: "fallback 模型（主模型不可用时故障转移，会话黏贴）",
+	};
 	return {
 		action: "set",
 		targetPath: path.join(stateDir, "config.json"),
 		provider,
 		modelId: id,
-		summary: `${role === "vision" ? "视觉模型（图片理解）" : "图片生成模型"}已设为 ${provider}/${id}（config.json models.${role}）${hint}\n  重启服务生效（models.* 需重启）`,
+		summary: `${roleSummary[role]}已设为 ${provider}/${id}（config.json models.${role}）${hint}\n  重启服务生效（models.* 需重启）`,
 	};
 }
 
 /** 清除角色化模型键（config.json models.<role>；段/键不存在时幂等）。 */
-export function clearRoleModel(stateDir: string, role: "vision" | "imageGen"): SetupResult {
+export function clearRoleModel(stateDir: string, role: "vision" | "imageGen" | "fallback"): SetupResult {
 	updateRuntimeSection(stateDir, "models", (cur) => {
 		if (!cur || typeof cur !== "object" || Array.isArray(cur)) return cur;
 		const base = { ...(cur as Record<string, unknown>) };

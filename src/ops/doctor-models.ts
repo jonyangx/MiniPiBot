@@ -22,7 +22,7 @@ function collectEnvRefs(value: unknown, refs: Set<string>): void {
 	}
 }
 
-/** 模型目录、凭据、深度可用性与角色化模型键（vision/imageGen）体检。 */
+/** 模型目录、凭据、深度可用性与角色化模型键（vision/imageGen/fallback）体检。 */
 export async function modelDoctorChecks(config: AppConfig, ctx: DoctorContext): Promise<DoctorCheck[]> {
 	const checks: DoctorCheck[] = [];
 	const providerKey = `${config.modelProvider.toUpperCase()}_API_KEY`;
@@ -120,7 +120,24 @@ export async function modelDoctorChecks(config: AppConfig, ctx: DoctorContext): 
 			}
 		}
 	}
-	if (!roleDetails.length) roleDetails.push("未配置角色模型键（vision/imageGen）——文字与图片均走默认模型");
+	if (config.fallbackModel) {
+		const sep = config.fallbackModel.indexOf("/");
+		const provider = sep > 0 ? config.fallbackModel.slice(0, sep) : "";
+		const id = sep > 0 ? config.fallbackModel.slice(sep + 1) : "";
+		const err = !parsed ? "models.json 不可读" : validateSelection(parsed, provider, id);
+		if (err) {
+			roleStatus = "warn";
+			roleDetails.push(`fallback=${config.fallbackModel} 无效（${err}）——故障转移不可用，主模型失败即轮失败`);
+			roleSuggestion = roleSuggestion ?? `检查 ${config.fallbackModel} 是否在 ${config.modelsJsonPath} 中（需重启生效）`;
+		} else if (provider === config.modelProvider && id === config.modelId) {
+			roleStatus = "warn";
+			roleDetails.push(`fallback=${config.fallbackModel} 与主模型相同——无转移效果（跳过注册）`);
+			roleSuggestion = roleSuggestion ?? "minipibot model set-fallback <provider>/<modelId> 指定与主模型不同的模型";
+		} else {
+			roleDetails.push(`fallback=${config.fallbackModel}（主模型不可用时故障转移，按会话黏贴）`);
+		}
+	}
+	if (!roleDetails.length) roleDetails.push("未配置角色模型键（vision/imageGen/fallback）——文字与图片均走默认模型");
 	checks.push({ id: "model-roles", label: "角色模型", status: roleStatus, detail: roleDetails.join("；"), suggestion: roleSuggestion });
 	return checks;
 }

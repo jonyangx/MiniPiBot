@@ -257,27 +257,28 @@ test("statusCommand：注入 selfRepairStatus 输出 Self-Repair 行，未注入
 	assert.ok(!plain.includes("Self-Repair"), "未注入 selfRepairStatus 不应出现占位行");
 });
 
-test("statusCommand：Model-Roles 行三态（有效/无效/未配置），未注入省略（多模型自适应切换）", async () => {
+test("statusCommand：Model-Roles 行三态（有效/无效/未配置），未注入省略（多模型自适应切换 + fallback）", async () => {
 	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
 	// 双角色有效
 	const healthy = await cmd.execute(fakeCtx({
 		session: statusSession(),
-		roleModels: () => ({ vision: "minimax/vision-1", imageGen: "minimax/img-1", visionValid: true, imageGenReady: true }),
+		roleModels: () => ({ vision: "minimax/vision-1", imageGen: "minimax/img-1", fallback: "other/fb-1", visionValid: true, imageGenReady: true, fallbackValid: true }),
 	}), "/status");
-	assert.match(healthy, /Model-Roles: vision=minimax\/vision-1 · imageGen=minimax\/img-1/);
+	assert.match(healthy, /Model-Roles: vision=minimax\/vision-1 · imageGen=minimax\/img-1 · fallback=other\/fb-1/);
 	// vision 无效（目录无此模型/未声明 image）与 imageGen 未生效（media.enabled=false 等）标注
 	const degraded = await cmd.execute(fakeCtx({
 		session: statusSession(),
-		roleModels: () => ({ vision: "minimax/vision-x", imageGen: "minimax/img-x", visionValid: false, imageGenReady: false }),
+		roleModels: () => ({ vision: "minimax/vision-x", imageGen: "minimax/img-x", fallback: "other/fb-x", visionValid: false, imageGenReady: false, fallbackValid: false }),
 	}), "/status");
 	assert.match(degraded, /vision=minimax\/vision-x（无效/);
 	assert.match(degraded, /imageGen=minimax\/img-x（未生效/);
+	assert.match(degraded, /fallback=other\/fb-x（无效/);
 	// 键未配置
 	const unset = await cmd.execute(fakeCtx({
 		session: statusSession(),
-		roleModels: () => ({ vision: undefined, imageGen: undefined, visionValid: false, imageGenReady: false }),
+		roleModels: () => ({ vision: undefined, imageGen: undefined, fallback: undefined, visionValid: false, imageGenReady: false, fallbackValid: false }),
 	}), "/status");
-	assert.match(unset, /vision=未配置（图片走附件流程） · imageGen=未配置/);
+	assert.match(unset, /vision=未配置（图片走附件流程） · imageGen=未配置 · fallback=未配置/);
 	// 未注入 roleModels（CLI 终端等）→ 无该行（回归钉）
 	const plain = await cmd.execute(fakeCtx({ session: statusSession() }), "/status");
 	assert.ok(!plain.includes("Model-Roles"), "未注入 roleModels 不应出现占位行");

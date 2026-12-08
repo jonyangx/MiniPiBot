@@ -74,6 +74,8 @@ export interface AppConfig {
 	visionModel?: string;
 	/** 角色化模型键 "provider/id"：图片生成模型（models.json provider 条目提供 baseUrl/apiKey）。env MINIPIBOT_IMAGEGEN_MODEL > config.json models.imageGen。需重启生效 */
 	imageGenModel?: string;
+	/** 角色化模型键 "provider/id"（模型故障转移）：fallback 模型——主模型不可用时转移并按会话黏贴（BRD-020）。undefined = 未配置（无故障转移）。env MINIPIBOT_FALLBACK_MODEL > config.json models.fallback。需重启生效 */
+	fallbackModel?: string;
 	sessionIdleTtlMs: number;
 	/** 单轮对话超时：超时 abort，队列等 prompt 真正结束后才放行下一条 */
 	turnTimeoutMs: number;
@@ -461,6 +463,7 @@ export function loadConfig(): AppConfig {
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
 		visionModel: layeredRoleKey("MINIPIBOT_VISION_MODEL", "models", "vision"),
 		imageGenModel: layeredRoleKey("MINIPIBOT_IMAGEGEN_MODEL", "models", "imageGen"),
+		fallbackModel: layeredRoleKey("MINIPIBOT_FALLBACK_MODEL", "models", "fallback"),
 		sessionIdleTtlMs: layeredInt("MINIPIBOT_SESSION_IDLE_TTL_MS", "session", "idleTtlMs", 900000),
 		turnTimeoutMs: layeredInt("MINIPIBOT_TURN_TIMEOUT_MS", "session", "turnTimeoutMs", 120000),
 		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),

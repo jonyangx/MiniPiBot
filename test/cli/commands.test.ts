@@ -184,6 +184,21 @@ test("model 角色键：set-vision/set-image 写 config.json models 段；clear 
 	assert.equal(config3.models?.imageGen, "minimax/MiniMax-H3-Image", "clear-vision 不动 imageGen");
 	const clearImage = await run(["model", "clear-image"]);
 	assert.equal(clearImage.code, EXIT.ok);
+
+	// fallback 角色键（故障转移）：写 models.fallback，不要求 image 声明（text-only 亦可）；clear 幂等、兄弟键保留
+	const setFallback = await run(["model", "set-fallback", "minimax/text-only"]);
+	assert.equal(setFallback.code, EXIT.ok);
+	const config4 = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as { models?: Record<string, string> };
+	assert.equal(config4.models?.fallback, "minimax/text-only");
+	assert.equal(config4.models?.vision, undefined, "set-fallback 不动 vision");
+	assert.equal(config4.models?.imageGen, undefined, "set-fallback 不复活已清除的 imageGen");
+	const clearFallback = await run(["model", "clear-fallback"]);
+	assert.equal(clearFallback.code, EXIT.ok);
+	const againFallback = await run(["model", "clear-fallback"]);
+	assert.equal(againFallback.code, EXIT.ok);
+	const config5 = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")) as { models?: Record<string, string> };
+	assert.equal(config5.models?.fallback, undefined);
+	assert.equal(config5.models?.vision, undefined, "clear-fallback 不动 vision");
 });
 
 test("job 生命周期：add 落盘 jobs.json → --json list 含任务 → remove 后清空", async (t) => {

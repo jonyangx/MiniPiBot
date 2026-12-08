@@ -11,7 +11,7 @@ import type {
 	SessionManager,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { sanitizeId, type AppConfig } from "../config/config.ts";
+import { THINKING_LEVELS, sanitizeId, type AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "../chat/memory.ts";
 import { log } from "../infra/logger.ts";
 import { atomicReplace } from "../infra/platform.ts";
@@ -19,6 +19,8 @@ import { loadSdk, managedExtensionPaths, type PiSdk } from "../infra/sdk.ts";
 import { TurnProgress, type ProgressSink } from "../chat/progress.ts";
 import { ICON } from "../chat/ui.ts";
 import { ModelWorkBudget, type ModelWorkload } from "./model-work-budget.ts";
+import { routeFailover } from "./model-failover.ts";
+import { resolveRoleModel } from "../chat/model-roles.ts";
 import { TurnToolBreaker } from "./tool-breaker.ts";
 import { buildLoadedMcpConfig } from "../chat/mcp-assembly.ts";
 import { createMcpTransportFactory } from "../../tools/mcp-sse-transport.ts";
@@ -115,7 +117,61 @@ export async function createBotRuntime(
 		);
 	}
 	await installModelWorkBudget(modelRuntime, sdk);
-	return { modelRuntime, model };
+	// 模型故障转移（BRD-020）：配置 fallback 角色键时注册 minipibot/failover 虚拟模型并设为默认。
+	// 未配置/解析失败 fail-open：回退主模型直连，行为与历史一致。
+	const failover = registerFailoverModel(config, modelRuntime, model);
+	return { modelRuntime, model: failover ?? model };
+}
+
+/** 故障转移虚拟模型目录键（provider 无物理模型 → 该虚拟模型恒可选）。 */
+const FAILOVER_PROVIDER = "minipibot";
+const FAILOVER_ID = "failover";
+
+/**
+ * 注册主模型 + fallback 模型的故障转移虚拟模型（BRD-020，pi SDK 原生路由缝）。
+ * - 路由语义见 src/agent/model-failover.ts（轮内黏贴 previous、失败转 fallback、
+ *   会话级黏贴 state、5min 冷却恢复探测）——state 持久化在会话分支，跨 TTL/重启恢复。
+ * - 虚拟模型 limits 取主/fallback 两者的最小值（首个响应前 /status 上下文百分比保守）。
+ * - 返回虚拟模型 BotModel 作为默认模型；未配置 fallback / 解析失败 / 与主模型同键 →
+ *   undefined（回退主模型直连，fail-open）。
+ */
+export function registerFailoverModel(config: AppConfig, modelRuntime: ModelRuntime, primary: BotModel): BotModel | undefined {
+	if (!config.fallbackModel) return undefined;
+	const fallback = resolveRoleModel(modelRuntime, config.fallbackModel, { label: "fallback" });
+	if (!fallback) return undefined;
+	if (fallback.provider === primary.provider && fallback.id === primary.id) {
+		log.warn(`[model-failover] fallback 角色键与主模型相同（${config.fallbackModel}），跳过注册`);
+		return undefined;
+	}
+	const contextWindows = [primary.contextWindow, fallback.contextWindow].filter((n): n is number => typeof n === "number" && n > 0);
+	const maxTokensList = [primary.maxTokens, fallback.maxTokens].filter((n): n is number => typeof n === "number" && n > 0);
+	modelRuntime.registerVirtualModel({
+		provider: FAILOVER_PROVIDER,
+		id: FAILOVER_ID,
+		name: "Failover",
+		thinkingLevels: THINKING_LEVELS,
+		...(contextWindows.length ? { contextWindow: Math.min(...contextWindows) } : {}),
+		...(maxTokensList.length ? { maxTokens: Math.min(...maxTokensList) } : {}),
+		route: (request) =>
+			routeFailover(request, {
+				primary,
+				fallback,
+				onEvent: (event) => {
+					if (event.kind === "engage") {
+						log.warn(`[model-failover] 主模型不可用，转移 fallback：${event.from} → ${event.to}（${event.error}）`);
+					} else {
+						log.info(`[model-failover] 恢复探测：本会话下次请求尝试主模型 ${event.to}`);
+					}
+				},
+			}),
+	});
+	const virtual = modelRuntime.getModel(FAILOVER_PROVIDER, FAILOVER_ID) as BotModel | undefined;
+	if (!virtual) {
+		log.warn("[model-failover] 虚拟模型注册后不可查询（SDK 目录异常），回退主模型直连");
+		return undefined;
+	}
+	log.info(`[model-failover] 已注册 ${FAILOVER_PROVIDER}/${FAILOVER_ID}：主模型 ${primary.provider}/${primary.id} → fallback ${fallback.provider}/${fallback.id}`);
+	return virtual;
 }
 
 /**

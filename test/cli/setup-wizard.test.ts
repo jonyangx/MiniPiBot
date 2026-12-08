@@ -239,13 +239,23 @@ test("菜单 4 设置视觉模型：条目声明无 image 时 setRoleModel 拒�
 	assert.equal((h.readConfigJson().models as { vision?: string } | undefined)?.vision, undefined);
 });
 
-test("菜单 6 移除 provider：确认后删除，取消不动", async (t) => {
+test("菜单 7 移除 provider：确认后删除，取消不动", async (t) => {
 	const h = createHarness(t);
 	fs.writeFileSync(h.modelsPath, JSON.stringify({ providers: { p1: { baseUrl: "http://x/v1", models: [{ id: "m1" }] }, p2: { baseUrl: "http://y/v1", models: [{ id: "m2" }] } } }));
-	const answers = ["6", "1", "y", "q"].join("\n") + "\n";
+	const answers = ["7", "1", "y", "q"].join("\n") + "\n";
 	const res = await h.runWizard(answers);
 	assert.equal(res.code, 0);
 	assert.deepEqual(Object.keys(h.readModelsJson().providers), ["p2"]);
+});
+
+test("菜单 6 设置故障转移模型：models.fallback 写入（不要求 image 声明）", async (t) => {
+	const h = createHarness(t);
+	fs.writeFileSync(h.modelsPath, JSON.stringify({ providers: { p1: { baseUrl: "http://x/v1", models: [{ id: "m1" }, { id: "m2" }] } } }));
+	const answers = ["6", "1", "2", "q"].join("\n") + "\n";
+	const res = await h.runWizard(answers);
+	assert.equal(res.code, 0);
+	assert.equal((h.readConfigJson().models as { fallback?: string }).fallback, "p1/m2");
+	assert.ok(res.stdout.includes("fallback"));
 });
 
 test("无效菜单序号重问、非法模型 id 重问；EOF（流关闭）优雅退出且退出码 0", async (t) => {

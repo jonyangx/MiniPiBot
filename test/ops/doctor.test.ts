@@ -331,6 +331,8 @@ test("doctor model-roles：vision 声明矩阵 + imageGen 生效联动 + 未配�
 				{ id: "MiniMax-H3-Image", input: ["text", "image"] },
 				{ id: "text-only", input: ["text"] },
 			] },
+			// 默认模型条目：fallback=主模型同键判需该条目在目录中可解析（先过 validateSelection 再判同键）
+			anthropic: { baseUrl: "https://api.anthropic.com", apiKey: "$DOC_ROLE_KEY", models: [{ id: "claude-haiku-4-5" }] },
 		},
 	});
 	writeFileSync(path.join(dir, "models.json"), modelsJson);
@@ -372,4 +374,24 @@ test("doctor model-roles：vision 声明矩阵 + imageGen 生效联动 + 未配�
 	const invalid = { ...fakeConfig(dir), visionModel: "ghost/missing", imageGenModel: undefined };
 	checks = await runDoctor(invalid, { ctx: ctx(dir, { env: {} }) });
 	assert.match(byId(checks, "model-roles").detail, /vision=ghost\/missing 无效/);
+
+	// fallback 键指向目录外模型 → warn 故障转移不可用
+	const fbInvalid = { ...fakeConfig(dir), visionModel: undefined, imageGenModel: undefined, fallbackModel: "ghost/missing" };
+	checks = await runDoctor(fbInvalid, { ctx: ctx(dir, { env: {} }) });
+	const fbBad = byId(checks, "model-roles");
+	assert.equal(fbBad.status, "warn");
+	assert.match(fbBad.detail, /fallback=ghost\/missing 无效（.*）——故障转移不可用/);
+
+	// fallback 与主模型相同 → warn 无转移效果
+	const sameCfg = fakeConfig(dir);
+	const fbSame = { ...sameCfg, visionModel: undefined, imageGenModel: undefined, fallbackModel: `${sameCfg.modelProvider}/${sameCfg.modelId}` };
+	checks = await runDoctor(fbSame, { ctx: ctx(dir, { env: {} }) });
+	assert.match(byId(checks, "model-roles").detail, /与主模型相同——无转移效果/);
+
+	// fallback 合法且异于主模型 → ok
+	const fbOk = { ...fakeConfig(dir), visionModel: undefined, imageGenModel: undefined, fallbackModel: "minimax/text-only" };
+	checks = await runDoctor(fbOk, { ctx: ctx(dir, { env: { DOC_ROLE_KEY: "k" } }) });
+	const fbGood = byId(checks, "model-roles");
+	assert.equal(fbGood.status, "ok");
+	assert.match(fbGood.detail, /fallback=minimax\/text-only（主模型不可用时故障转移，按会话黏贴）/);
 });

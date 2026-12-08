@@ -9,7 +9,7 @@ import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.t
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
-import { resolveVisionModel } from "../chat/model-roles.ts";
+import { resolveRoleModel, resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
@@ -268,13 +268,22 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		timeoutMs: config.turnTimeoutMs,
 		codingTimeoutMs: config.codingTimeoutMs,
 		modelRuntime: runtime.modelRuntime,
-		configuredModels: () => configuredModelList(config),
+		// 故障转移虚拟模型（BRD-020）：注册后进 /models 列表、/model 可切回
+		//（显式 /model 切到物理模型即绕过转移；runtime.model 即注册产物，未注册不加）。
+		configuredModels: () => {
+			const list = configuredModelList(config);
+			return runtime.model.provider === "minipibot" && runtime.model.id === "failover"
+				? [...list, { provider: "minipibot", id: "failover" }]
+				: list;
+		},
 		resolveVisionModel: () => resolveVisionModel(config, runtime.modelRuntime),
 		roleModels: () => ({
 			vision: config.visionModel,
 			imageGen: config.imageGenModel,
+			fallback: config.fallbackModel,
 			visionValid: Boolean(resolveVisionModel(config, runtime.modelRuntime)),
 			imageGenReady: Boolean(resolveImagesMediaProvider(config)),
+			fallbackValid: Boolean(config.fallbackModel && resolveRoleModel(runtime.modelRuntime, config.fallbackModel, { label: "fallback" })),
 		}),
 		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : [])],
 		sessionMaxBytes: config.sessionMaxBytes,

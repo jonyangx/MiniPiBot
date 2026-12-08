@@ -144,6 +144,7 @@ function statusLines(ctx: CliContext): string[] {
 		`默认模型: ${config.modelProvider}/${config.modelId}`,
 		`视觉模型 models.vision: ${config.visionModel ?? "（未设置）"}`,
 		`图片生成 models.imageGen: ${config.imageGenModel ?? "（未设置）"}`,
+		`故障转移 models.fallback: ${config.fallbackModel ?? "（未设置）"}`,
 		`图片生成计费门 media.enabled: ${mediaEnabled ? "true" : "false"}`,
 		`生效列表（/models 可见）: ${enabled.length ? enabled.join("、") : "（未显式启用——回退整个 models.json 目录）"}`,
 	];
@@ -158,7 +159,8 @@ function menuText(): string {
 		"  3) 设置默认模型（MINIPIBOT_MODEL_PROVIDER/MINIPIBOT_MODEL_ID）",
 		"  4) 设置视觉模型（config.json models.vision，带图轮图片理解）",
 		"  5) 设置图片生成模型（config.json models.imageGen，media 工具 generate_image）",
-		"  6) 移除 provider",
+		"  6) 设置故障转移模型（config.json models.fallback，主模型不可用时转移）",
+		"  7) 移除 provider",
 		"  q) 退出",
 	].join("\n");
 }
@@ -312,8 +314,8 @@ async function flowAddModel(ctx: CliContext, p: Prompter): Promise<void> {
 	}
 }
 
-/** 通用「选 provider → 选模型 → 设角色」流程（default = setModel，vision/imageGen = setRoleModel）。 */
-async function flowPickAndApply(ctx: CliContext, p: Prompter, role: "default" | "vision" | "imageGen"): Promise<void> {
+/** 通用「选 provider → 选模型 → 设角色」流程（default = setModel，其余 = setRoleModel）。 */
+async function flowPickAndApply(ctx: CliContext, p: Prompter, role: "default" | "vision" | "imageGen" | "fallback"): Promise<void> {
 	const config = ctx.config;
 	const picked = await pickProvider(ctx, p);
 	if (picked === null) return;
@@ -369,8 +371,9 @@ export async function runSetupWizard(ctx: CliContext): Promise<number> {
 					case "3": await flowPickAndApply(ctx, p, "default"); break;
 					case "4": await flowPickAndApply(ctx, p, "vision"); break;
 					case "5": await flowPickAndApply(ctx, p, "imageGen"); break;
-					case "6": await flowRemoveProvider(ctx, p); break;
-					default: write(`  ${STATE.failed} 无效选择——输入 1-6 的数字或 q 退出`);
+					case "6": await flowPickAndApply(ctx, p, "fallback"); break;
+					case "7": await flowRemoveProvider(ctx, p); break;
+					default: write(`  ${STATE.failed} 无效选择——输入 1-7 的数字或 q 退出`);
 				}
 			} catch (err) {
 				// 领域校验失败（如 vision 条目未声明 image）就地回显，回到菜单（fail-closed 可见，不中断向导）。

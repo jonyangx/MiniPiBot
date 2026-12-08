@@ -235,7 +235,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	},
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
-	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY },
+	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },
 	// BRD-015：Gateway 治理段（并发/限流/暴露名单/Origin/Prompts 投影）。
