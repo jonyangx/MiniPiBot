@@ -221,7 +221,7 @@ export class ApprovalRules {
 		return [
 			`${ICON.note} 放行规则 ${rules.length} 条（pattern @ 工作区 · 命中 · 最近命中）：`,
 			...rules.map((r) => {
-				const stale = r.hits > 0 && now - r.lastHit > RULE_STALE_MS ? " · ⚠️ 30 天未命中，建议复核" : "";
+				const stale = r.hits > 0 && now - r.lastHit > RULE_STALE_MS ? ` · ${ICON.warn} 30 天未命中，建议复核` : "";
 				const rel = r.lastHit ? formatAge(now - r.lastHit) : "从未命中";
 				return `- \`${r.pattern}\` @ ${r.workspaceRoot} · 命中 ${r.hits} · ${rel}${stale} · 撤销：/approvals revoke ${r.id}`;
 			}),

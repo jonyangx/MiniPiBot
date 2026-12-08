@@ -4,7 +4,7 @@ import type { ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { riskBadge } from "../../tools/risk.ts";
 import type { ApprovalRules } from "./approval-rules.ts";
 import type { ApprovalUndoStore } from "./approval-undo.ts";
-import { ICON } from "./ui.ts";
+import { ICON, NUM, OPT, RISK } from "./ui.ts";
 
 export interface ApprovalMessage {
 	chatKey: string;
@@ -154,7 +154,7 @@ export const MAX_PERSISTED = 20;
 export const MAX_HISTORY = 256;
 export const MAX_SETTLED_IDS = 128;
 export const APPROVAL_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const UNDO_HINT = "\n\n↩️ 如需撤销本次改动，10 分钟内回复 /undo <编号>（仅覆盖工作区文件）。";
+export const UNDO_HINT = `\n\n${ICON.undo} 如需撤销本次改动，10 分钟内回复 /undo <编号>（仅覆盖工作区文件）。`;
 
 const MAX_SCRIPT_DISPLAY = 600;
 const SCRIPT_WHY = "shell 脚本是任意执行面——可创建子进程、修改文件，不经命令级白名单审查；本次批准仅对这一份脚本一次性生效。";
@@ -257,7 +257,7 @@ export function shouldResumeOnApproval(event: ApprovalOutcomeEvent): boolean {
 }
 
 export function approvalIdLine(approvalId?: string): string {
-	return approvalId ? `\n🆔 审批 ID：\`${approvalId}\`（也可显式回复 /approve ${approvalId} 或 /deny ${approvalId}）` : "";
+	return approvalId ? `\n${ICON.id} 审批 ID：\`${approvalId}\`（也可显式回复 /approve ${approvalId} 或 /deny ${approvalId}）` : "";
 }
 
 export function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, sandboxNote?: string, risk?: PendingCommand["risk"], impact?: string): string {
@@ -265,18 +265,18 @@ export function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PEND
 	const reason = why ?? "白名单未命中（命令审批模式已开启）";
 	const header = supersededNote ? `${supersededNote}\n\n` : "";
 	const riskLine = risk && risk.risk !== "low" ? `\n${riskBadge(risk)}${impact ? `\n${ICON.note} 影响预览：${impact}` : ""}\n` : "";
-	return `${header}${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n💻 ${display}\n${riskLine}\n${ICON.warn} 标记原因：${reason}\n`
-		+ `${sandboxNote ? `\n⚠️ ${sandboxNote}\n` : ""}\n`
-		+ "1️⃣ ✅ 仅本次执行：/approve\n"
-		+ "2️⃣ 🔁 本会话放行该命令：/approve session\n"
-		+ "3️⃣ ♾️ 永久放行：/approve always\n"
-		+ "0️⃣ 🚫 取消：/deny\n"
-		+ `\n⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。${NUMERIC_HINT}`;
+	return `${header}${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n${ICON.shell} ${display}\n${riskLine}\n${ICON.warn} 标记原因：${reason}\n`
+		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
+		+ `${NUM["1"]} ${OPT.approve} 仅本次执行：/approve\n`
+		+ `${NUM["2"]} ${OPT.session} 本会话放行该命令：/approve session\n`
+		+ `${NUM["3"]} ${OPT.always} 永久放行：/approve always\n`
+		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n`
+		+ `\n${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。${NUMERIC_HINT}`;
 }
 
 export function summaryCard(pendings: PendingCommand[], ttlMs: number, extraNote?: string, sandboxNote?: string): string {
 	const lines = pendings.map((p) => {
-		const icon = p.risk?.risk === "high" ? "🔴" : p.risk?.risk === "medium" ? "🟡" : p.risk?.risk === "low" ? "🟢" : "💻";
+		const icon = p.risk?.risk === "high" ? RISK.high : p.risk?.risk === "medium" ? RISK.medium : p.risk?.risk === "low" ? RISK.low : ICON.shell;
 		const display = p.command.replaceAll("`", "'").slice(0, 160);
 		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "挂载" : p.kind === "task" ? "工作单" : p.kind === "plan" ? "计划" : p.kind === "managed" ? "受管" : "";
 		const idSuffix = p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : "";
@@ -284,37 +284,37 @@ export function summaryCard(pendings: PendingCommand[], ttlMs: number, extraNote
 	});
 	const highCount = pendings.filter((p) => p.risk?.risk === "high" || p.kind === "script" || p.kind === "task" || p.kind === "plan" || p.kind === "managed").length;
 	return `${ICON.warn} MiniPiBot 有 ${pendings.length} 项请求等待你的确认：\n\n${lines.join("\n")}\n`
-		+ `${sandboxNote ? `\n⚠️ ${sandboxNote}\n` : ""}\n`
-		+ "✅ 批量批准（不含高风险/计划/工作单）：/approve all\n"
+		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
+		+ `${OPT.approve} 批量批准（不含高风险/计划/工作单）：/approve all\n`
 		+ "逐条处理：/approve <编号> · /approve session <编号> · /approve always <编号> · /deny <编号>\n"
 		+ "受管操作：/approve <审批 ID>（见对应卡片末尾 ID）\n"
 		+ "稍后处理：/approve later 30m（最多延期 2 次、总窗口 2 小时）\n"
-		+ "🚫 全部取消：/deny all\n"
-		+ `${highCount ? `\n⚠️ ${highCount} 项为高风险/计划/受管类，需逐条确认，/approve all 不会包含它们。\n` : ""}`
+		+ `${OPT.deny} 全部取消：/deny all\n`
+		+ `${highCount ? `\n${ICON.warn} ${highCount} 项为高风险/计划/受管类，需逐条确认，/approve all 不会包含它们。\n` : ""}`
 		+ `${extraNote ? `\n${extraNote}\n` : ""}`
-		+ `\n⏱ 各项将按各自期限自动取消（默认 ${Math.round(ttlMs / 1000)} 秒），未批准不会执行。`;
+		+ `\n${ICON.timer} 各项将按各自期限自动取消（默认 ${Math.round(ttlMs / 1000)} 秒），未批准不会执行。`;
 }
 
 export function mountApprovalCard(host: string, mode: "ro" | "rw", why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string): string {
 	const reason = why ?? "编码沙箱外目录访问需显式授权：沙箱内可见文件系统由挂载表决定，目录内敏感文件始终遮蔽（授权不豁免遮蔽）";
-	const header = `${ICON.warn} MiniPiBot 请求为编码沙箱挂载外部目录，需要你的确认：\n\n📁 ${host}（沙箱内 ${mode === "rw" ? "读写" : "只读"}）\n\n${ICON.warn} 标记原因：${reason}`;
+	const header = `${ICON.warn} MiniPiBot 请求为编码沙箱挂载外部目录，需要你的确认：\n\n${ICON.folder} ${host}（沙箱内 ${mode === "rw" ? "读写" : "只读"}）\n\n${ICON.warn} 标记原因：${reason}`;
 	return `${supersededNote ? `${supersededNote}\n\n` : ""}${header}\n\n`
-		+ "1️⃣ ✅ 仅本次：/approve\n"
-		+ "2️⃣ 🔁 本会话放行该目录：/approve session\n"
-		+ "3️⃣ ♾️ 永久授权（sandbox-grants.json）：/approve always\n"
-		+ "0️⃣ 🚫 取消：/deny\n\n"
-		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会挂载。`;
+		+ `${NUM["1"]} ${OPT.approve} 仅本次：/approve\n`
+		+ `${NUM["2"]} ${OPT.session} 本会话放行该目录：/approve session\n`
+		+ `${NUM["3"]} ${OPT.always} 永久授权（sandbox-grants.json）：/approve always\n`
+		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n\n`
+		+ `${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会挂载。`;
 }
 
 export function managedApprovalCard(action: string, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, approvalId?: string): string {
 	const display = action.replaceAll("`", "'").slice(0, MAX_COMMAND_DISPLAY);
 	const reason = why ?? "受管操作需要确认（白名单/授权策略）";
 	const header = supersededNote ? `${supersededNote}\n\n` : "";
-	return `${header}${ICON.warn} MiniPiBot 想执行以下受管操作，需要你的确认：\n\n⚙️ ${display}\n\n${ICON.warn} 标记原因：${reason}\n\n`
-		+ `1️⃣ ✅ 仅本次执行：/approve ${approvalId ?? "<审批 ID>"}\n`
-		+ `0️⃣ 🚫 取消：/deny ${approvalId ?? "<审批 ID>"}\n\n`
+	return `${header}${ICON.warn} MiniPiBot 想执行以下受管操作，需要你的确认：\n\n${ICON.gear} ${display}\n\n${ICON.warn} 标记原因：${reason}\n\n`
+		+ `${NUM["1"]} ${OPT.approve} 仅本次执行：/approve ${approvalId ?? "<审批 ID>"}\n`
+		+ `${NUM["0"]} ${OPT.deny} 取消：/deny ${approvalId ?? "<审批 ID>"}\n\n`
 		+ `${approvalIdLine(approvalId)}\n`
-		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
+		+ `${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
 export function scriptApprovalCard(script: string, isRepair = false, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, sandboxNote?: string): string {
@@ -323,12 +323,12 @@ export function scriptApprovalCard(script: string, isRepair = false, why?: strin
 	const reason = why ?? SCRIPT_WHY;
 	const header = `${isRepair ? `${ICON.warn} 请审核修订后的脚本：` : `${ICON.warn} MiniPiBot 想执行以下脚本，需要你的确认：`}${supersededNote ? `\n\n${supersededNote}` : ""}`;
 	return `${header}\n\n${fence}bash\n${body}\n${fence}\n\n${ICON.warn} 标记原因：${reason}\n`
-		+ `${sandboxNote ? `\n⚠️ ${sandboxNote}\n` : ""}\n`
-		+ "1️⃣ ✅ 仅本次执行：/approve\n"
-		+ "2️⃣ 🔁 本会话放行该脚本：/approve session\n"
-		+ "3️⃣ ♾️ 永久放行：/approve always\n"
-		+ "0️⃣ 🚫 取消：/deny\n\n"
-		+ `⏱ ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
+		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
+		+ `${NUM["1"]} ${OPT.approve} 仅本次执行：/approve\n`
+		+ `${NUM["2"]} ${OPT.session} 本会话放行该脚本：/approve session\n`
+		+ `${NUM["3"]} ${OPT.always} 永久放行：/approve always\n`
+		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n\n`
+		+ `${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
 export function planApprovalCard(plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[] }): string {
@@ -336,13 +336,13 @@ export function planApprovalCard(plan: { goal: string; steps: string[]; expected
 	const cmds = plan.expectedCommands.slice(0, 10).map((c) => `\`${c.slice(0, 80)}\``).join("、") || "（无）";
 	const paths = plan.paths.slice(0, 8).map((p) => `\`${p.slice(0, 80)}\``).join("、") || "（未声明）";
 	return `${ICON.warn} MiniPiBot 提出以下任务计划，批准后在信封范围内自动放行对应命令：\n\n`
-		+ `🎯 目标：${plan.goal.slice(0, 200)}\n\n`
-		+ `📋 步骤：\n${steps}\n\n`
-		+ `💻 预计命令族：${cmds}\n（信封内自动放行；删除类/网络外发类永不自动放行，信封外仍逐条审批）\n\n`
-		+ `📁 路径范围：${paths}\n\n`
-		+ "1️⃣ ✅ 批准计划：/approve\n"
-		+ "0️⃣ 🚫 取消：/deny\n\n"
-		+ "⏱ 期内未回复将自动取消。";
+		+ `${ICON.target} 目标：${plan.goal.slice(0, 200)}\n\n`
+		+ `${ICON.steps} 步骤：\n${steps}\n\n`
+		+ `${ICON.shell} 预计命令族：${cmds}\n（信封内自动放行；删除类/网络外发类永不自动放行，信封外仍逐条审批）\n\n`
+		+ `${ICON.folder} 路径范围：${paths}\n\n`
+		+ `${NUM["1"]} ${OPT.approve} 批准计划：/approve\n`
+		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n\n`
+		+ `${ICON.timer} 期内未回复将自动取消。`;
 }
 
 /** 统一拼装单张审批卡（push 与模型转述共用）。 */
@@ -351,7 +351,7 @@ export function renderPendingCard(pending: PendingCommand, opts: {
 }): string {
 	const idLine = approvalIdLine(pending.approvalId);
 	if (opts.card) {
-		return `${opts.supersededNote ? `${opts.supersededNote}\n\n` : ""}${opts.card}${idLine}\n\n⏱ ${Math.round(opts.ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
+		return `${opts.supersededNote ? `${opts.supersededNote}\n\n` : ""}${opts.card}${idLine}\n\n${ICON.timer} ${Math.round(opts.ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 	}
 	if (pending.kind === "script") {
 		return `${scriptApprovalCard(pending.command, false, opts.why, opts.ttlMs, opts.supersededNote, opts.sandboxNote)}${idLine}`;
@@ -360,7 +360,7 @@ export function renderPendingCard(pending: PendingCommand, opts: {
 		return `${mountApprovalCard(pending.command, pending.mode ?? "ro", opts.why, opts.ttlMs, opts.supersededNote)}${idLine}`;
 	}
 	if (pending.kind === "plan" && pending.plan) {
-		const ttlSuffix = opts.withPlanTtl ? `\n\n⏱ ${Math.round(opts.ttlMs / 1000)} 秒内未回复将自动取消，不会执行。` : "";
+		const ttlSuffix = opts.withPlanTtl ? `\n\n${ICON.timer} ${Math.round(opts.ttlMs / 1000)} 秒内未回复将自动取消，不会执行。` : "";
 		return `${opts.supersededNote ? `${opts.supersededNote}\n\n` : ""}${planApprovalCard(pending.plan)}${idLine}${ttlSuffix}`;
 	}
 	if (pending.kind === "managed") {

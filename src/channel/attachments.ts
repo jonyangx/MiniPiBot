@@ -3,7 +3,7 @@ import { link, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } fr
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { log } from "../infra/logger.ts";
-import { ICON } from "../chat/ui.ts";
+import { ICON, NUM } from "../chat/ui.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
@@ -387,20 +387,20 @@ export class AttachmentInbox {
 			const unavailable = this.options.image?.unavailable(job.message);
 			if (unavailable) return `${received}\n\n${unavailable} 回复「取消」可删除图片。`;
 			return `${received}\n\n`
-				+ "1️⃣ 📝 提取文字为 Markdown\n"
-				+ "2️⃣ 📋 总结图片\n"
-				+ "3️⃣ ❓ 直接提问（回复你的问题）\n"
-				+ "4️⃣ 💾 将识别结果保存到知识库（回复「保存」或「保存到 目录名」）\n"
-				+ "0️⃣ 🗑️ 取消并删除\n\n"
+				+ `${NUM["1"]} ${ICON.write} 提取文字为 Markdown\n`
+				+ `${NUM["2"]} ${ICON.steps} 总结图片\n`
+				+ `${NUM["3"]} ${ICON.question} 直接提问（回复你的问题）\n`
+				+ `${NUM["4"]} ${ICON.save} 将识别结果保存到知识库（回复「保存」或「保存到 目录名」）\n`
+				+ `${NUM["0"]} ${ICON.trash} 取消并删除\n\n`
 				+ "回复编号或直接描述需求，15 分钟内有效。";
 		}
 		const ext = path.extname(name).toLowerCase();
 		return `${ICON.note} 已收到附件「${name}」（${formatBytes(bytes)}），请选择处理方式：\n\n`
-			+ (ext === ".md" || ext === ".markdown" ? "" : "1️⃣ 📝 转为 Markdown\n")
-			+ "2️⃣ 📋 总结全文\n"
-			+ "3️⃣ ❓ 直接提问（回复你的问题）\n"
-			+ "4️⃣ 💾 保存到知识库（回复「保存」或「保存到 目录名」）\n"
-			+ "0️⃣ 🗑️ 取消并删除\n\n"
+			+ (ext === ".md" || ext === ".markdown" ? "" : `${NUM["1"]} ${ICON.write} 转为 Markdown\n`)
+			+ `${NUM["2"]} ${ICON.steps} 总结全文\n`
+			+ `${NUM["3"]} ${ICON.question} 直接提问（回复你的问题）\n`
+			+ `${NUM["4"]} ${ICON.save} 保存到知识库（回复「保存」或「保存到 目录名」）\n`
+			+ `${NUM["0"]} ${ICON.trash} 取消并删除\n\n`
 			+ "回复编号或直接描述需求，15 分钟内有效。";
 	}
 

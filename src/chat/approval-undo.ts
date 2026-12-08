@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { log } from "../infra/logger.ts";
+import { ICON } from "./ui.ts";
 
 /**
  * BRD-014 R6.3 / D7：审批撤销快照。
@@ -167,10 +168,10 @@ export class ApprovalUndoStore {
 	/** /undo：恢复快照（已存在文件回写原内容；本次新建文件删除）。返回回执文案。 */
 	undo(id: string): string {
 		const entry = this.entries.get(id);
-		if (!entry) return `⚠️ 未找到可撤销记录（${id}）。撤销窗口为 10 分钟，且只覆盖工作区文件操作。`;
+		if (!entry) return `${ICON.warn} 未找到可撤销记录（${id}）。撤销窗口为 10 分钟，且只覆盖工作区文件操作。`;
 		if (this.now() - entry.createdAt > this.ttlMs) {
 			this.discard(id);
-			return `⚠️ 撤销窗口已过（10 分钟），快照已清理。请用工作区 git 恢复（如 git checkout / git clean）。`;
+			return `${ICON.warn} 撤销窗口已过（10 分钟），快照已清理。请用工作区 git 恢复（如 git checkout / git clean）。`;
 		}
 		const dir = path.join(this.undoDir(), id);
 		let restored = 0;
@@ -188,10 +189,10 @@ export class ApprovalUndoStore {
 			fs.rmSync(dir, { recursive: true, force: true });
 		} catch (err) {
 			log.warn("[approval-undo] restore failed:", (err as Error).message);
-			return `❌ 撤销失败：${(err as Error).message.slice(0, 160)}。请用工作区 git 手工核对。`;
+			return `${ICON.error} 撤销失败：${(err as Error).message.slice(0, 160)}。请用工作区 git 手工核对。`;
 		}
 		this.entries.delete(id);
-		return `✅ 已撤销：恢复 ${restored} 个文件${deleted ? `、删除 ${deleted} 个本次新建文件` : ""}（工作区 ${entry.workspaceRoot}）。`;
+		return `${ICON.ok} 已撤销：恢复 ${restored} 个文件${deleted ? `、删除 ${deleted} 个本次新建文件` : ""}（工作区 ${entry.workspaceRoot}）。`;
 	}
 
 	/** 撤销 id 反查（/undo <序号> 用）：同 chatKey+seq 最近一条未过期 entry。 */

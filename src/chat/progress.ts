@@ -23,10 +23,11 @@ export function toolHint(toolName: string): string {
 	}
 }
 
-/** 事件 → 提示文案；无对应提示返回 undefined（不播报）。 */
+/** 事件 → 提示文案；无对应提示返回 undefined（不播报）。tool_execution_end 刻意不播报（BRD-019 D5：IM 气泡不做逐工具打点）。 */
 export function hintForEvent(event: {
 	type?: string;
 	toolName?: string;
+	isError?: boolean;
 	assistantMessageEvent?: { type?: string };
 }): string | undefined {
 	if (event.type === "tool_execution_start") return toolHint(event.toolName ?? "");

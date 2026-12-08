@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out, renderRows } from "../output.ts";
+import { ICON } from "../../chat/ui.ts";
 import type { AppConfig } from "../../config/config.ts";
 import {
 	addJob,
@@ -169,7 +170,7 @@ async function runJobNow(config: AppConfig, name: string | undefined, notify: bo
 		if (notify && config.wecom.enabled && config.wecom.notifyChatid) {
 			const { WeComBotClient } = await import("../../channel/wecom.ts");
 			const client = new WeComBotClient({ botId: config.wecom.botId, secret: config.wecom.secret });
-			await client.pushMarkdown(config.wecom.notifyChatid, `📋 **${job.name}**（手动试跑）\n\n${text}`);
+			await client.pushMarkdown(config.wecom.notifyChatid, `${ICON.steps} **${job.name}**（手动试跑）\n\n${text}`);
 		}
 		return { summary: `【${job.name}】${text}` };
 	} finally {
@@ -220,7 +221,7 @@ export function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 		if (!result) throw new Error("配对码无效或已过期；请让用户在与 bot 的单聊中重新发送「配对」获取新指令。");
 		const admins = pairedAdmins(config.stateDir);
 		return {
-			summary: `✅ 配对成功：userid ${result.userid} 已成为管理员（无需重启；用户下一条消息自动按管理员处理）。\n已配对管理员：${admins.join(", ") || "（无）"}（与 MINIPIBOT_ADMIN_USERIDS 取并集）`,
+			summary: `${ICON.ok} 配对成功：userid ${result.userid} 已成为管理员（无需重启；用户下一条消息自动按管理员处理）。\n已配对管理员：${admins.join(", ") || "（无）"}（与 MINIPIBOT_ADMIN_USERIDS 取并集）`,
 		};
 	}
 	const fieldFlags = ["--bot-id", "--secret", "--notify-chatid", "--enable", "--disable"];
@@ -243,7 +244,7 @@ export const SETTABLE_KEYS = new Set([
 	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects", "approval.resume",
 	"bash.allowlist",
 	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax", "session.retentionDays",
-	"tmp.cleanup", "tmp.days", "tmp.hour",
+	"tmp.cleanup", "tmp.days", "tmp.hour", "tmp.maxTotalMiB",
 	"limits.toolCallLimit", "limits.toolResultMaxChars",
 	"reflection.enabled", "reflection.turns",
 	"selfRepair.enabled", "selfRepair.timeoutMs", "selfRepair.bootTimeoutS",
@@ -255,7 +256,7 @@ export const SETTABLE_KEYS = new Set([
 	"media.maxUploadBytes", "media.voiceTranscribe", "media.generateApproval",
 ]);
 
-export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns";
+export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, tmp.maxTotalMiB, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns";
 
 export function parseConfigValue(raw: string): unknown {
 	const text = raw.trim();

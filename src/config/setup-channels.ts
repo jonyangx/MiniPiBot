@@ -5,6 +5,7 @@ import {
 } from "./config-files.ts";
 import { readEnvFile, writeEnvFile } from "./env-file.ts";
 import type { SetupResult } from "./setup.ts";
+import { STATE } from "../chat/ui.ts";
 
 /** 已支持的通道（与 src/config.ts 的 wecom 配置对应）。 */
 export const SUPPORTED_CHANNELS = ["wecom"] as const;
@@ -163,7 +164,7 @@ export function showChannel(channelsPath: string, envFile: string, channel: stri
 		`  配置文件: ${channelsPath}${readChannelsJson(channelsPath) ? "" : "（不存在 — set 时创建）"}`,
 	];
 	if (enabled && !botId) {
-		lines.push("  ⚠ 已启用但 botId 缺失 — doctor 会报 error；补齐或 minipibot setup channel wecom --disable");
+		lines.push(`  ${STATE.errored} 已启用但 botId 缺失 — doctor 会报 error；补齐或 minipibot setup channel wecom --disable`);
 	}
 	return { action: "channel", targetPath: channelsPath, summary: lines.join("\n") };
 }

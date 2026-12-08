@@ -557,7 +557,8 @@ test("update worker stops jobs when the owner exits abruptly", async (t) => {
 test("readAppVersion: package.json 版本号为主，git 检出附短哈希；空目录回落「未知」", async (t) => {
 	const { fileURLToPath } = await import("node:url");
 	const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-	assert.match(readAppVersion(repoRoot), /^1\.0\.0 \([0-9a-f]+\)$/);
+	// 版本号不硬编码（随 package.json 升版漂移）；只断言「semver + git 短哈希」形状。
+	assert.match(readAppVersion(repoRoot), /^\d+\.\d+\.\d+ \([0-9a-f]+\)$/);
 	const empty = mkdtempSync(path.join(tmpdir(), "mpb-ver-"));
 	t.after(() => rmSync(empty, { recursive: true, force: true }));
 	assert.equal(readAppVersion(empty), "未知");

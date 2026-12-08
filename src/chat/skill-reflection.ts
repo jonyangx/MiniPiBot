@@ -8,7 +8,7 @@ import type { BotModel } from "../agent/session.ts";
 import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
-import { ICON } from "./ui.ts";
+import { ICON, NUM } from "./ui.ts";
 import { log } from "../infra/logger.ts";
 import { normalizeScriptNewlines } from "../infra/platform.ts";
 
@@ -484,9 +484,9 @@ export class SkillReflection {
 			p.draft,
 			"",
 			"回复确认：",
-			"1️⃣ /skill adopt —— 批准草稿，后台构建后通知你（Bot 的新会话可复用）",
-			"2️⃣ /skill skip —— 本次跳过（之后可能再提议）",
-			"3️⃣ /skill never —— 不再建议此任务模式",
+			`${NUM["1"]} /skill adopt —— 批准草稿，后台构建后通知你（Bot 的新会话可复用）`,
+			`${NUM["2"]} /skill skip —— 本次跳过（之后可能再提议）`,
+			`${NUM["3"]} /skill never —— 不再建议此任务模式`,
 		].join("\n");
 	}
 

@@ -507,6 +507,8 @@ export async function runTurn(
 		timeoutMs?: number;
 		onDelta?: (delta: string) => void;
 		onProgress?: ProgressSink;
+		/** 工具收束回调（BRD-019 R5：终端状态行以状态族符号收束该工具段）；IM 气泡不消费（D5）。 */
+		onToolEnd?: (toolName: string, isError: boolean) => void;
 		signal?: AbortSignal;
 		timeoutPause?: TimeoutPause;
 		images?: ImageContent[];
@@ -539,6 +541,10 @@ export async function runTurn(
 			if (opts.onDelta && ev?.type === "text_delta" && typeof ev.delta === "string") opts.onDelta(ev.delta);
 			progress.fromEvent(event);
 		} else {
+			if (event.type === "tool_execution_end" && opts.onToolEnd) {
+				const end = event as { toolName?: string; isError?: boolean };
+				opts.onToolEnd(end.toolName ?? "", end.isError === true);
+			}
 			progress.fromEvent(event);
 		}
 	});

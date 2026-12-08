@@ -109,7 +109,7 @@ export function maybeSuggestRule(options: ApprovalGateOptions, chatKey: string, 
 	const suggestion = rules.maybeSuggest(chatKey, family, root, counts.approvals, counts.denies);
 	if (!suggestion) return undefined;
 	log.info("[approval] rule suggestion", { chatKey, family, approvals: counts.approvals });
-	return `\n\n📎 规则建议：你已批准 \`${family}\` ${counts.approvals} 次（7 天内零拒绝）——是否在该工作区内自动放行该命令族？回复 /approve rule 确认，/deny 忽略（7 天内不再建议）。`;
+	return `\n\n${ICON.note} 规则建议：你已批准 \`${family}\` ${counts.approvals} 次（7 天内零拒绝）——是否在该工作区内自动放行该命令族？回复 /approve rule 确认，/deny 忽略（7 天内不再建议）。`;
 }
 
 /** 执行单条已批准的 pending，返回用户直答与模型侧回执。 */

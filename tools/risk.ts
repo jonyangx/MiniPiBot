@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
+import { RISK } from "../src/chat/ui.ts";
 import { log } from "../src/infra/logger.ts";
 
 /**
@@ -520,7 +521,7 @@ export function isNetworkExfilClass(risk: RiskAssessment): boolean {
 
 /** 风险等级 → 卡片图标与文案（R6.1）。 */
 export function riskBadge(risk: { risk: RiskLevel; reversible: boolean }): string {
-	const icon = risk.risk === "high" ? "🔴" : risk.risk === "medium" ? "🟡" : "🟢";
+	const icon = risk.risk === "high" ? RISK.high : risk.risk === "medium" ? RISK.medium : RISK.low;
 	const label = risk.risk === "high" ? "高" : risk.risk === "medium" ? "中" : "低";
 	const rev = risk.reversible ? "可逆" : "不可逆";
 	return `${icon} ${label}风险 · ${rev}`;

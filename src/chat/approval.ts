@@ -3,7 +3,7 @@ import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-she
 import type { ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { assessRisk, impactPreview, parseCommandSegments } from "../../tools/risk.ts";
 import { log } from "../infra/logger.ts";
-import { ICON } from "./ui.ts";
+import { ICON, NUM, RISK } from "./ui.ts";
 import {
 	APPROVAL_ID_RE,
 	DEFAULT_PENDING_MAX,
@@ -130,9 +130,9 @@ export class ApprovalGate {
 		const display = pending.command.replaceAll("`", "'").slice(0, 200);
 		const id = pending.approvalId ?? "";
 		return `${ICON.queue} 当前有一条待批操作等待确认：${display}\n` +
-			`⏱ 约 ${remaining} 秒后自动取消。\n` +
-			`✅ 批准请回复：/approve${id ? `（显式带上审批 ID：/approve ${id}）` : ""}\n` +
-			`0️⃣ 取消请回复：/deny${id ? ` ${id}` : ""}\n` +
+			`${ICON.timer} 约 ${remaining} 秒后自动取消。\n` +
+			`${ICON.ok} 批准请回复：/approve${id ? `（显式带上审批 ID：/approve ${id}）` : ""}\n` +
+			`${NUM["0"]} 取消请回复：/deny${id ? ` ${id}` : ""}\n` +
 			`（裸 ${isDeny ? "/deny" : "/approve"} 不结算该受管操作；本回复不改变待批状态与期限。）`;
 	}
 
@@ -237,7 +237,7 @@ export class ApprovalGate {
 			this.options.telemetry?.recordCardIssued();
 			const card = renderPendingCard(pending, { card: opts?.card, why: opts?.why, ttlMs, supersededNote, sandboxNote, withPlanTtl: true });
 			if ((rateLimited || mergeWindow) && kind !== "task" && kind !== "plan") {
-				const extra = mergeWindow && !rateLimited ? undefined : `${ICON.queue} ⚠️ 出卡频率过高，已合并为汇总卡（降低打扰）。`;
+				const extra = mergeWindow && !rateLimited ? undefined : `${ICON.queue} ${ICON.warn} 出卡频率过高，已合并为汇总卡（降低打扰）。`;
 				await this.safePush(meta.chatKey, summaryCard(this.pendingsOf(meta.chatKey), ttlMs, extra, sandboxNote));
 			} else {
 				await this.safePush(meta.chatKey, card);
@@ -356,7 +356,7 @@ export class ApprovalGate {
 		}
 		if (list.length === 1) return this.decideSingle(meta, list[0]!, scope);
 		if (!list.length) return this.missReply(meta.chatKey);
-		const lines = list.map((p) => `#${p.seq} ${p.risk?.risk === "high" ? "🔴" : p.risk?.risk === "medium" ? "🟡" : "🟢"} \`${p.command.replaceAll("`", "'").slice(0, 100)}\`${p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : ""}`).join("\n");
+		const lines = list.map((p) => `#${p.seq} ${p.risk?.risk === "high" ? RISK.high : p.risk?.risk === "medium" ? RISK.medium : RISK.low} \`${p.command.replaceAll("`", "'").slice(0, 100)}\`${p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : ""}`).join("\n");
 		const managedNote = list.some((p) => p.kind === "managed") ? "\n受管操作只认显式审批 ID（裸 /approve 与编号均不结算）。" : "";
 		return `${ICON.info} 当前有 ${list.length} 项待批：\n${lines}\n请带编号回复（如 /approve ${list[0]!.seq}），或 /approve all（批量批准，不含高风险项）、/deny all（全部取消）。${managedNote}`;
 	}
@@ -449,7 +449,7 @@ export class ApprovalGate {
 		for (const pending of eligible) {
 			if (this.now() >= pending.expires) {
 				this.settleExpired(pending);
-				receipts.push(`#${pending.seq} ⚠️ 已超时取消。`);
+				receipts.push(`#${pending.seq} ${ICON.warn} 已超时取消。`);
 				continue;
 			}
 			this.removePending(pending);
@@ -466,7 +466,7 @@ export class ApprovalGate {
 				const reply = await this.track(this.run(meta, pending));
 				receipts.push(`#${pending.seq} ${reply}`);
 			} catch (err) {
-				receipts.push(`#${pending.seq} ❌ ${(err as Error).message.slice(0, 160)}`);
+				receipts.push(`#${pending.seq} ${ICON.error} ${(err as Error).message.slice(0, 160)}`);
 			}
 		}
 		const skipNote = skipped.length ? `\n\n${ICON.warn} 未包含（高风险/计划类需逐条确认）：${skipped.map((p) => `#${p.seq} \`${p.command.replaceAll("`", "'").slice(0, 80)}\``).join("、")}。` : "";

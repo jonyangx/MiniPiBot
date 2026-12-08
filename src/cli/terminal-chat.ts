@@ -1,10 +1,12 @@
 /**
  * BRD-016 R2.3：自 cli.ts 拆出的终端对话 REPL（可独立单测——test/cli.test.ts 原断言不变）。
+ * BRD-019 R5：TTY 忙时状态行（braille spinner + 进度提示 + 计时）；prompt 取 ui.ts 词典。
  */
 import { createInterface } from "node:readline";
-import { ICON } from "../chat/ui.ts";
+import { ICON, TERMINAL_PROMPT } from "../chat/ui.ts";
 import type { ProgressSink } from "../chat/progress.ts";
 import type { ChatMeta } from "../chat/router.ts";
+import { TurnStatusLine } from "./status-line.ts";
 
 /** 终端对话 REPL（router 可注入，便于测试）。 */
 export interface RouterLike {
@@ -24,8 +26,10 @@ export class TerminalChat {
 	private readonly io: ChatIo;
 	/** 系统 slash 命令门禁（/update、/restart）：命中返回回复文案（宿主直答），null 穿透给 router。 */
 	private readonly gate?: (text: string) => Promise<string | null>;
-	/** 轮次进度提示（思考中 / 检索中…）；终端直接打印到输出流。 */
+	/** 轮次进度提示回调（非 TTY 独立行打印 / TTY 封行后转交）；TTY 忙时状态行优先消费。 */
 	private readonly onProgress?: ProgressSink;
+	/** BRD-019 R5：忙时状态行（非 TTY 自禁用，零行为变化）。 */
+	private readonly statusLine: TurnStatusLine;
 
 	constructor(deps: {
 		router: RouterLike;
@@ -41,6 +45,7 @@ export class TerminalChat {
 		this.io = deps.io ?? { input: process.stdin, output: process.stdout };
 		this.gate = deps.gate;
 		this.onProgress = deps.onProgress;
+		this.statusLine = new TurnStatusLine(this.io.output);
 	}
 
 	run(banner?: string): Promise<void> {
@@ -79,24 +84,43 @@ export class TerminalChat {
 				this.io.output.write(`\n${ICON.queue} 已排队，将在下一轮一并处理\n`);
 			}
 			let streamed = false;
-			await this.router
-				.handle(this.chatKey, text, { ...this.meta, onProgress: this.onProgress }, (delta) => {
-					streamed = true;
-					this.io.output.write(delta);
-				})
-				.then((answer) => {
-					if (streamed) {
-						this.io.output.write("\n");
-					} else {
-						this.io.output.write(answer ? `${answer}\n` : "");
-					}
-				})
-				.catch((err: unknown) => {
-					this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
-				});
+			// BRD-019 R5：TTY 忙时状态行接管进度提示；首个流式增量到达即封行（后续提示回退独立行）。
+			const sealed = { value: false };
+			const sink: ProgressSink = (hint) => {
+				if (this.statusLine.enabled && !sealed.value) {
+					this.statusLine.hint(hint);
+					return;
+				}
+				if (this.onProgress) this.onProgress(hint);
+				else if (this.statusLine.enabled) this.io.output.write(`\n${hint}\n`);
+			};
+			this.statusLine.start();
+			try {
+				await this.router
+					.handle(this.chatKey, text, { ...this.meta, onProgress: sink, onToolEnd: (name, isErr) => { if (!sealed.value) this.statusLine.toolEnd(name, isErr); } }, (delta) => {
+						if (!sealed.value) {
+							sealed.value = true;
+							this.statusLine.stop();
+						}
+						streamed = true;
+						this.io.output.write(delta);
+					})
+					.then((answer) => {
+						if (streamed) {
+							this.io.output.write("\n");
+						} else {
+							this.io.output.write(answer ? `${answer}\n` : "");
+						}
+					})
+					.catch((err: unknown) => {
+						this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
+					});
+			} finally {
+				this.statusLine.stop();
+			}
 		};
 		return new Promise((resolve) => {
-			rl.setPrompt("> ");
+			rl.setPrompt(TERMINAL_PROMPT);
 			prompt();
 			rl.on("line", (line: string) => {
 				if (closed) return;
@@ -108,9 +132,10 @@ export class TerminalChat {
 			rl.on("SIGINT", () => rl.close());
 			rl.on("close", () => {
 				closed = true;
+				this.statusLine.stop();
 				// 等系统命令和会话轮完成，结束输入不会中断已经开始的更新。
 				void Promise.allSettled(inFlight).then(() => {
-					this.io.output.write("再见 👋\n");
+					this.io.output.write(`再见 ${ICON.hello}\n`);
 					resolve();
 				});
 			});

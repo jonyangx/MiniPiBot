@@ -144,15 +144,15 @@ export async function installSkill(config: AppConfig, source: string): Promise<s
 		const lines = [
 			`${ICON.ok} 装好了，已校验可用。`,
 			"",
-			`📍 位置：skills/${name}/（<stateDir>/skills/ 是 MiniPiBot 的唯一技能发现路径——装别处 SDK 读不到）`,
-			`📄 来源：${input}`,
-			`🪪 身份：${located.frontmatter.description ? `${name} — ${located.frontmatter.description.slice(0, 80)}` : name}`,
-			`🧾 文件（${files.length} 个）：`,
+			`${ICON.location} 位置：skills/${name}/（<stateDir>/skills/ 是 MiniPiBot 的唯一技能发现路径——装别处 SDK 读不到）`,
+			`${ICON.source} 来源：${input}`,
+			`${ICON.identity} 身份：${located.frontmatter.description ? `${name} — ${located.frontmatter.description.slice(0, 80)}` : name}`,
+			`${ICON.list} 文件（${files.length} 个）：`,
 			...files.map((f) => `- ${f.name.replaceAll(path.sep, "/")}（SHA-256 ${f.sha256}…，${f.bytes} B）`),
 		];
 		const existing = (await fsp.readdir(skillsRoot, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name).filter((n) => n !== name);
-		lines.push("", `⚙️ 冲突检查：无同名副本${existing.length ? `（其余已装 skills：${existing.join("、")}）` : ""}。`);
-		lines.push("", "🔄 会话生效：新会话自动加载（发 /new 立即生效）。当前会话的技能清单是启动时注入的快照，不含新 skill——安装后建议 /new 开新会话再使用。");
+		lines.push("", `${ICON.gear} 冲突检查：无同名副本${existing.length ? `（其余已装 skills：${existing.join("、")}）` : ""}。`);
+		lines.push("", `${ICON.retry} 会话生效：新会话自动加载（发 /new 立即生效）。当前会话的技能清单是启动时注入的快照，不含新 skill——安装后建议 /new 开新会话再使用。`);
 		lines.push("", `${ICON.warn} 提示：SKILL.md 内容会进入后续会话的系统提示；它没有脚本执行面（免审批脚本执行仅限「反思采纳」的 skill），请自行确认来源可信。`);
 		return lines.join("\n");
 	} catch (error) {

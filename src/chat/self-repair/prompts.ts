@@ -90,8 +90,8 @@ export function releaseReviewCard(opts: {
 		`项目：${project.name}${project.isSelf ? `（${project.deployMode === "binary" ? "二进制" : "源码"}）` : ""}`,
 		`基线：${record.baseCommit.slice(0, 10)} → ${toCommit.slice(0, 10)}（分支 ${record.branch}）`,
 		`diff --stat：\n\`\`\`\n${stat}\n\`\`\``,
-		record.redlineHighRisk?.length ? `⚠️ 高风险触碰：${record.redlineHighRisk.join("、")}${touchesDependencyManifest(redline.files) ? "（含依赖清单变更）" : ""}\n\`\`\`diff\n${excerpt}\n\`\`\`` : "",
-		`门禁：${gate.steps.map((s) => `${s.ok ? "✅" : "❌"}${s.cmd}(${Math.round(s.durationMs / 1000)}s)`).join(" → ")}${reportNoTests(gate)}`,
+		record.redlineHighRisk?.length ? `${ICON.warn} 高风险触碰：${record.redlineHighRisk.join("、")}${touchesDependencyManifest(redline.files) ? "（含依赖清单变更）" : ""}\n\`\`\`diff\n${excerpt}\n\`\`\`` : "",
+		`门禁：${gate.steps.map((s) => `${s.ok ? ICON.ok : ICON.error}${s.cmd}(${Math.round(s.durationMs / 1000)}s)`).join(" → ")}${reportNoTests(gate)}`,
 		record.patchOnly ? "patch-only 模式" : `批准后将：${installPlan(project)}\n回滚基线：${record.baseCommit.slice(0, 10)}（失败自动回滚）`,
 		"回复 /approve 批准安装发布，/deny 取消（一次性审批；超时自动取消不安装）。",
 	].filter(Boolean).join("\n");
@@ -101,7 +101,7 @@ export function patchDeliveredMessage(record: RepairRecord, patchFile: string, g
 	return [
 		`${ICON.ok} patch-only 修复完成（${record.id}）`,
 		`分支：${record.branch}｜补丁：${patchFile}`,
-		`门禁：${(gate.steps ?? record.gateSteps ?? []).map((s) => `${s.ok ? "✅" : "❌"}${s.cmd}`).join(" → ")}`,
+		`门禁：${(gate.steps ?? record.gateSteps ?? []).map((s) => `${s.ok ? ICON.ok : ICON.error}${s.cmd}`).join(" → ")}`,
 		"未自动合入主分支；请人工评审后自行合并或推送。",
 	].join("\n");
 }

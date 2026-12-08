@@ -206,7 +206,7 @@ export class SelfRepairVerifier {
 				`${ICON.error} 自修 ${tx.repairId} 已自动回滚（防变砖护栏）`,
 				`原因：${tx.rollbackReason ?? "启动失败/验收超时"}`,
 				`已恢复：${tx.fromCommit?.slice(0, 10) ?? "上一健康版本"}；分支 ${tx.branch} 保留供排查`,
-				frozen ? "⚠️ 连续回滚，流水线已冻结——/reflect resume 解冻" : "",
+				frozen ? `${ICON.warn} 连续回滚，流水线已冻结——/reflect resume 解冻` : "",
 			].filter(Boolean).join("\n"));
 			archiveTransaction(this.deps.config.stateDir, tx as never);
 		}

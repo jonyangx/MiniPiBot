@@ -28,6 +28,7 @@ import {
 } from "../../ops/service.ts";
 import { platformId } from "../../infra/platform.ts";
 import { readRecoveryStatus } from "../../ops/recovery.ts";
+import { ICON } from "../../chat/ui.ts";
 import { readAppVersion, runUpdate, sourceUpdateDeps, type OpsDeps } from "../../ops/ops.ts";
 import { currentRuntime, MEMORY_PACKAGE, SDK_PACKAGE } from "../../infra/sdk.ts";
 import { runServiceCommand } from "../../ops/service-install.ts";
@@ -269,8 +270,8 @@ async function cmdUpdate(ctx: CliContext): Promise<number> {
 			out.line([
 				`dry-run：HEAD ${head} → origin/${ctx.config.updateRef} ${remote}`,
 				upToDate ? "已是最新" : `落后 ${behind} 个提交${commits ? `：\n${commits}` : ""}`,
-				unpushed > 0 ? `⚠️ 本地有 ${unpushed} 个未推送提交，正式更新会将当前分支指向远端版本` : "",
-				dirty ? "❌ 工作树有未提交改动——正式更新会被拒绝" : "工作树干净",
+				unpushed > 0 ? `${ICON.warn} 本地有 ${unpushed} 个未推送提交，正式更新会将当前分支指向远端版本` : "",
+				dirty ? `${ICON.error} 工作树有未提交改动——正式更新会被拒绝` : "工作树干净",
 			].filter(Boolean).join("\n"));
 			return EXIT.ok;
 		} catch (err) {
@@ -278,7 +279,7 @@ async function cmdUpdate(ctx: CliContext): Promise<number> {
 		}
 	}
 	const reply = await runUpdate(operatorOpsDeps(ctx.config, { noRestart, quiet: ctx.flags.json || ctx.flags.quiet }));
-	if (/^(?:❌|⏳)/u.test(reply)) return out.error(reply);
+	if (new RegExp(`^(?:${ICON.error}|${ICON.queue})`, "u").test(reply)) return out.error(reply);
 	if (ctx.flags.json) return out.json({ reply });
 	out.line(reply);
 	return EXIT.ok;

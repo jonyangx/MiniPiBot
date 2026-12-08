@@ -23,6 +23,8 @@ export interface ChatMeta {
 	fromUserid: string;
 	/** 轮次进度提示回调（思考中 / 检索中…）；由通道注入，router 只负责转发。 */
 	onProgress?: ProgressSink;
+	/** 工具收束回调（BRD-019 R5：终端状态行以状态族符号收束）；通道注入，router 只负责转发。 */
+	onToolEnd?: (toolName: string, isError: boolean) => void;
 }
 /** /code pi 宿主直委派的进度/流式回调（透传 runTurn）。 */
 export interface CodingPiHooks {
@@ -65,6 +67,7 @@ export interface ChatResource {
 interface TurnCallbacks {
 	onDelta?: (delta: string) => void;
 	onProgress?: ProgressSink;
+	onToolEnd?: (toolName: string, isError: boolean) => void;
 }
 interface BufferedMessage {
 	text: string;
@@ -376,7 +379,7 @@ export class ChatRouter {
 			void ready.then((resource) => { created.transcriptFile = resource.transcriptFile; }, () => {});
 		}
 		const current = slot;
-		const callbacks = { onDelta: options.onDelta, onProgress: meta.onProgress };
+		const callbacks = { onDelta: options.onDelta, onProgress: meta.onProgress, onToolEnd: meta.onToolEnd };
 		current.consecutiveResumes = 0;
 		current.pending++;
 		current.lastUsed = this.now();

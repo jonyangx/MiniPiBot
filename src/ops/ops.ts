@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { log } from "../infra/logger.ts";
 import { atomicReplace, platformId } from "../infra/platform.ts";
+import { ICON, STATE } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { installRuntime, npmInvocation, withRuntimeLock } from "./pi-runtime.ts";
 import {
@@ -173,19 +174,19 @@ export function runRestart(deps: OpsDeps): string {
 function restartReply(deps: OpsDeps): string {
 	const label = typeof deps.restartLabel === "function" ? deps.restartLabel() : deps.restartLabel;
 	const via = label ? `，${label}` : "";
-	return `🔄 重启指令已接受${via}，服务将在数秒内重启（Pi 上约 5 秒后恢复）。`;
+	return `${ICON.retry} 重启指令已接受${via}，服务将在数秒内重启（Pi 上约 5 秒后恢复）。`;
 }
 
 function restartError(error: unknown): string {
 	log.error("[ops] restart failed", error);
-	return `❌ 无法重启服务：${error instanceof Error ? error.message : String(error)}`;
+	return `${ICON.error} 无法重启服务：${error instanceof Error ? error.message : String(error)}`;
 }
 
 function restartRefusal(deps: OpsDeps): string | undefined {
 	try {
-		if (updateInFlight || (deps.stateDir && hasPendingUpdate(deps.stateDir))) return "⏳ 应用更新尚未结束，暂不能重启。";
-		if (restartInFlight) return "⏳ 重启已在进行中。";
-		if (!deps.restart) return "❌ 当前入口无法重启服务。";
+		if (updateInFlight || (deps.stateDir && hasPendingUpdate(deps.stateDir))) return `${ICON.queue} 应用更新尚未结束，暂不能重启。`;
+		if (restartInFlight) return `${ICON.queue} 重启已在进行中。`;
+		if (!deps.restart) return `${ICON.error} 当前入口无法重启服务。`;
 	} catch (error) { return restartError(error); }
 }
 
@@ -205,9 +206,9 @@ let updateInFlight = false;
 export async function runUpdate(deps: OpsDeps): Promise<string> {
 	if (updateInFlight) {
 		log.warn("[ops] update refused (already running)");
-		return "⏳ 更新已在进行中，请等待本次 /update 结束后再试。";
+		return `${ICON.queue} 更新已在进行中，请等待本次 /update 结束后再试。`;
 	}
-	if (restartInFlight) return "⏳ 重启已在进行中，请在服务恢复后更新。";
+	if (restartInFlight) return `${ICON.queue} 重启已在进行中，请在服务恢复后更新。`;
 	updateInFlight = true;
 	try {
 		const stateDir = deps.stateDir;
@@ -217,7 +218,7 @@ export async function runUpdate(deps: OpsDeps): Promise<string> {
 			: doRunUpdate(deps));
 		if (typeof result === "string") return result;
 		const { steps, awaitingBoot } = result;
-		if (!deps.restart) return `✅ 更新完成：\n${steps.join("\n")}\n应用将在下次启动时生效。`;
+		if (!deps.restart) return `${ICON.ok} 更新完成：\n${steps.join("\n")}\n应用将在下次启动时生效。`;
 		try {
 			await deps.restart("update");
 		} catch (error) {
@@ -231,15 +232,15 @@ export async function runUpdate(deps: OpsDeps): Promise<string> {
 		const via = label ? `，${label}` : "";
 		if (stateDir && awaitingBoot) {
 			const tx = readUpdateTransaction(stateDir);
-			if (tx?.id === awaitingBoot && tx.phase === "rolled_back") return "❌ 更新后的服务未能启动，已回滚。";
+			if (tx?.id === awaitingBoot && tx.phase === "rolled_back") return `${ICON.error} 更新后的服务未能启动，已回滚。`;
 			if (tx?.id === awaitingBoot && tx.phase === "awaiting_boot") {
-				return `🔄 更新已安装${via}，等待服务启动验证。\n${steps.join("\n")}`;
+				return `${ICON.retry} 更新已安装${via}，等待服务启动验证。\n${steps.join("\n")}`;
 			}
-			return `✅ 更新完成，服务已通过启动验证。\n${steps.join("\n")}`;
+			return `${ICON.ok} 更新完成，服务已通过启动验证。\n${steps.join("\n")}`;
 		}
-		return `✅ 更新完成：\n${steps.join("\n")}\n🔄 重启中${via}，服务将在数秒内重启。`;
+		return `${ICON.ok} 更新完成：\n${steps.join("\n")}\n${ICON.retry} 重启中${via}，服务将在数秒内重启。`;
 	} catch (error) {
-		return `❌ 无法开始更新：${error instanceof Error ? error.message : String(error)}`;
+		return `${ICON.error} 无法开始更新：${error instanceof Error ? error.message : String(error)}`;
 	} finally {
 		updateInFlight = false;
 	}
@@ -253,7 +254,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		if (!status) return undefined;
 		const files = status.split("\n").slice(0, 10).join("\n");
 		log.warn("[ops] update refused (dirty tree)", { repo: deps.repoDir });
-		return `❌ 工作树有未提交改动，/update 拒绝执行：\n${files}\n请先提交或保存改动。`;
+		return `${ICON.error} 工作树有未提交改动，/update 拒绝执行：\n${files}\n请先提交或保存改动。`;
 	};
 	const steps: string[] = [];
 	let step = "环境检查";
@@ -271,10 +272,10 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 	try {
 		const previous = stateDir ? readUpdateTransaction(stateDir) : null;
 		if (previous?.phase === "installing" || previous?.phase === "awaiting_boot" || previous?.phase === "rollback_pending") {
-			return "⏳ 上一次应用更新尚未结束。";
+			return `${ICON.queue} 上一次应用更新尚未结束。`;
 		}
 		if (!fs.existsSync(path.join(deps.repoDir, ".git"))) {
-			return `❌ ${deps.repoDir} 不是 git 仓库，/update 不可用（可用 MINIPIBOT_REPO_DIR 指定仓库目录）。`;
+			return `${ICON.error} ${deps.repoDir} 不是 git 仓库，/update 不可用（可用 MINIPIBOT_REPO_DIR 指定仓库目录）。`;
 		}
 		step = "git status";
 		const dirty = await checkTree();
@@ -285,7 +286,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		await git(["check-ref-format", branch]);
 		step = "git fetch";
 		await git(["fetch", "--no-tags", "origin", `+${branch}:${target}`]);
-		steps.push(`git fetch origin ${deps.updateRef} ✓`);
+		steps.push(`git fetch origin ${deps.updateRef} ${STATE.done}`);
 		// BRD-012 D2：本地自修提交（autofix/* 合入的本地发布分支提交）默认不 push——
 		// 远端版本会替换本地分支尖端；检测到未推送提交时给出提示。
 		step = "版本比对";
@@ -294,12 +295,12 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		const unpushed = Number((await git(["rev-list", "--count", `${remote}..${head}`])).stdout.trim() || "0");
 		if (unpushed > 0) {
 			log.warn("[ops] update will discard local commits", { unpushed, repo: deps.repoDir });
-			steps.push(`⚠️ 检测到 ${unpushed} 个未推送的本地提交。更新已将应用分支切换至 origin/${deps.updateRef}。`);
+			steps.push(`${ICON.warn} 检测到 ${unpushed} 个未推送的本地提交。更新已将应用分支切换至 origin/${deps.updateRef}。`);
 		}
 		const checkoutChanged = head !== remote;
 		if (!checkoutChanged && !deps.refreshRuntime && !stateDir) {
 			log.info("[ops] already up to date", { head: head.slice(0, 7) });
-			return `✅ 已是最新（${head.slice(0, 7)}），无需更新。`;
+			return `${ICON.ok} 已是最新（${head.slice(0, 7)}），无需更新。`;
 		}
 		const executable = deps.compiledExecutable ? path.resolve(deps.compiledExecutable) : undefined;
 		const stamp = stateDir ? appInstallStamp(deps.repoDir, executable) : undefined;
@@ -310,7 +311,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 
 		step = "更新前工作树检查";
 		const currentHead = (await git(["rev-parse", "HEAD"])).stdout.trim();
-		if (currentHead !== head) return "❌ 更新期间 HEAD 已变化，请确认版本后重试。";
+		if (currentHead !== head) return `${ICON.error} 更新期间 HEAD 已变化，请确认版本后重试。`;
 		const changed = await checkTree();
 		if (changed) return changed;
 		if (stateDir) tx = newUpdateTransaction(stateDir, deps.repoDir, head, remote, executable);
@@ -352,7 +353,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			tx.scripts = backupOpsScripts(deps.repoDir, path.dirname(executable), dir);
 		} else if (tx && installApp && !executable) {
 			// 构建分支被跳过的唯一缺因是 executable 未解析到：如实披露，杜绝「更新成功但二进制陈旧」的静默结果。
-			steps.push("⚠️ 未定位到已部署二进制（MINIPIBOT_COMPILED_EXECUTABLE 与部署记录均无），本次未构建/替换二进制；二进制部署请先设 MINIPIBOT_COMPILED_EXECUTABLE 或先启动服务生成部署记录");
+			steps.push(`${ICON.warn} 未定位到已部署二进制（MINIPIBOT_COMPILED_EXECUTABLE 与部署记录均无），本次未构建/替换二进制；二进制部署请先设 MINIPIBOT_COMPILED_EXECUTABLE 或先启动服务生成部署记录`);
 		}
 		if (stateDir && tx) {
 			step = "Pi 运行时与扩展";
@@ -370,7 +371,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 						const scripts = OPS_SCRIPTS.filter((name) => pending.scripts?.[name] !== undefined);
 						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);
 						if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
-						if (failed.length) steps.push(`⚠️ 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
+						if (failed.length) steps.push(`${ICON.warn} 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
 					}
 				},
 			}));
@@ -397,7 +398,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			recovery = `\n回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
 		}
 		log.error("[ops] update failed", { step, detail: truncate(text, 500), recovery });
-		return `❌ 更新在「${step}」失败，未重启：\n\`\`\`\n${truncate(text)}${recovery}\n\`\`\``;
+		return `${ICON.error} 更新在「${step}」失败，未重启：\n\`\`\`\n${truncate(text)}${recovery}\n\`\`\``;
 	}
 	return { steps };
 }

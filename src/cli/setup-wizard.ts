@@ -6,6 +6,7 @@
  */
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { ICON, STATE } from "../chat/ui.ts";
 import { EXIT, type CliContext, type CliIo } from "./framework.ts";
 import {
 	addProvider,
@@ -76,7 +77,7 @@ class Prompter {
 			if (!value && opts?.def !== undefined) return opts.def;
 			const err = opts?.validate?.(value) ?? null;
 			if (err) {
-				this.line(`  ✗ ${err}`);
+				this.line(`  ${STATE.failed} ${err}`);
 				continue;
 			}
 			return value;
@@ -93,7 +94,7 @@ class Prompter {
 			if (!v) return defYes;
 			if (["y", "yes", "是"].includes(v)) return true;
 			if (["n", "no", "否"].includes(v)) return false;
-			this.line("  ✗ 请输入 y 或 n");
+			this.line(`  ${STATE.failed} 请输入 y 或 n`);
 		}
 	}
 
@@ -108,7 +109,7 @@ class Prompter {
 			if (!v && items.length === 1) return 0;
 			const n = Number(v);
 			if (Number.isInteger(n) && n >= 1 && n <= items.length) return n - 1;
-			this.line(`  ✗ 请输入 1-${items.length} 的序号`);
+			this.line(`  ${STATE.failed} 请输入 1-${items.length} 的序号`);
 		}
 	}
 
@@ -193,7 +194,7 @@ async function pickProvider(ctx: CliContext, p: Prompter): Promise<{ name: strin
 	const doc = readModelsJson(ctx.config.modelsJsonPath);
 	const names = Object.keys(doc?.providers ?? {});
 	if (!names.length) {
-		p.line("  ✗ models.json 还没有任何 provider——先用菜单 1 添加");
+		p.line(`  ${STATE.failed} models.json 还没有任何 provider——先用菜单 1 添加`);
 		return null;
 	}
 	const idx = await p.choose("选择 provider", names);
@@ -206,7 +207,7 @@ async function pickProvider(ctx: CliContext, p: Prompter): Promise<{ name: strin
 async function pickModel(p: Prompter, providerName: string, entry: ProviderEntry): Promise<string | null> {
 	const ids = providerModelIds(entry);
 	if (!ids.length) {
-		p.line(`  ✗ provider "${providerName}" 下还没有模型——用菜单 2 添加`);
+		p.line(`  ${STATE.failed} provider "${providerName}" 下还没有模型——用菜单 2 添加`);
 		return null;
 	}
 	const labels = ids.map((id) => {
@@ -244,7 +245,7 @@ async function flowAddProvider(ctx: CliContext, p: Prompter): Promise<void> {
 		api: api || undefined,
 		models: specs,
 	});
-	p.line(`\n✅ ${result.summary}`);
+	p.line(`\n${ICON.ok} ${result.summary}`);
 	// 向导里显式录入的模型 = 显式启用（与 --add-model 同语义），全部进生效列表。
 	for (const s of specs) enableModel(config.stateDir, name, s.id);
 	p.line(`   已启用进生效列表（config.json models.enabled）: ${specs.map((s) => `${name}/${s.id}`).join("、")}`);
@@ -254,7 +255,7 @@ async function flowAddProvider(ctx: CliContext, p: Prompter): Promise<void> {
 	if (await p.confirm(`把 ${name} 下的模型设为默认模型?`, true) === true) {
 		const idx = await p.choose("选择默认模型", ids);
 		if (idx !== null) {
-			p.line(`✅ ${setModel(modelsPath, envFile, name, ids[idx]!).summary}`);
+			p.line(`${ICON.ok} ${setModel(modelsPath, envFile, name, ids[idx]!).summary}`);
 		}
 	}
 	// 跟问 2：视觉模型（仅当有模型声明了图片输入）。
@@ -262,14 +263,14 @@ async function flowAddProvider(ctx: CliContext, p: Prompter): Promise<void> {
 	if (visionIds.length && await p.confirm("设为视觉模型（config.json models.vision，管理员单聊带图轮自动识图）?", true) === true) {
 		const idx = await p.choose("选择视觉模型", visionIds);
 		if (idx !== null) {
-			p.line(`✅ ${setRoleModel(config.stateDir, "vision", modelsPath, name, visionIds[idx]!).summary}`);
+			p.line(`${ICON.ok} ${setRoleModel(config.stateDir, "vision", modelsPath, name, visionIds[idx]!).summary}`);
 		}
 	}
 	// 跟问 3：图片生成模型（media provider 需要 provider 条目有 baseUrl+apiKey）。
 	if (apiKey && await p.confirm("设为图片生成模型（config.json models.imageGen，media 工具 generate_image 使用）?", false) === true) {
 		const idx = await p.choose("选择图片生成模型", ids);
 		if (idx !== null) {
-			p.line(`✅ ${setRoleModel(config.stateDir, "imageGen", modelsPath, name, ids[idx]!).summary}`);
+			p.line(`${ICON.ok} ${setRoleModel(config.stateDir, "imageGen", modelsPath, name, ids[idx]!).summary}`);
 			await offerMediaGate(ctx, p);
 		}
 	}
@@ -286,7 +287,7 @@ async function offerMediaGate(ctx: CliContext, p: Prompter): Promise<void> {
 	}
 	if (enabled) return;
 	if (await p.confirm("开启 media.enabled（图片生成计费门——开启后聊天内 generate_image 在额度内计费调用云 API）?", false) === true) {
-		p.line(`✅ ${setConfigKey(ctx.config, "media.enabled", true).summary}`);
+		p.line(`${ICON.ok} ${setConfigKey(ctx.config, "media.enabled", true).summary}`);
 	}
 }
 
@@ -300,13 +301,13 @@ async function flowAddModel(ctx: CliContext, p: Prompter): Promise<void> {
 	for (const s of specs) {
 		const r = ensureModel(config.modelsJsonPath, picked.name, s.id, { input: s.input });
 		enableModel(config.stateDir, picked.name, s.id);
-		p.line(`✅ ${r.summary}\n   已启用进生效列表（config.json models.enabled）: ${picked.name}/${s.id}`);
+		p.line(`${ICON.ok} ${r.summary}\n   已启用进生效列表（config.json models.enabled）: ${picked.name}/${s.id}`);
 	}
 	if (await p.confirm("把刚添加的模型设为默认模型?", false) === true) {
 		const ids = specs.map((s) => s.id);
 		const idx = await p.choose("选择默认模型", ids);
 		if (idx !== null) {
-			p.line(`✅ ${setModel(config.modelsJsonPath, path.join(config.stateDir, "env"), picked.name, ids[idx]!).summary}`);
+			p.line(`${ICON.ok} ${setModel(config.modelsJsonPath, path.join(config.stateDir, "env"), picked.name, ids[idx]!).summary}`);
 		}
 	}
 }
@@ -319,12 +320,12 @@ async function flowPickAndApply(ctx: CliContext, p: Prompter, role: "default" | 
 	const modelId = await pickModel(p, picked.name, picked.entry);
 	if (modelId === null) return;
 	if (role === "default") {
-		p.line(`✅ ${setModel(config.modelsJsonPath, path.join(config.stateDir, "env"), picked.name, modelId).summary}`);
+		p.line(`${ICON.ok} ${setModel(config.modelsJsonPath, path.join(config.stateDir, "env"), picked.name, modelId).summary}`);
 		enableModel(config.stateDir, picked.name, modelId);
 		p.line(`   已启用进生效列表（config.json models.enabled）: ${picked.name}/${modelId}`);
 		return;
 	}
-	p.line(`✅ ${setRoleModel(config.stateDir, role, config.modelsJsonPath, picked.name, modelId).summary}`);
+	p.line(`${ICON.ok} ${setRoleModel(config.stateDir, role, config.modelsJsonPath, picked.name, modelId).summary}`);
 	if (role === "imageGen") await offerMediaGate(ctx, p);
 }
 
@@ -340,7 +341,7 @@ async function flowRemoveProvider(ctx: CliContext, p: Prompter): Promise<void> {
 			return;
 		}
 	}
-	p.line(`✅ ${removeProvider(ctx.config.modelsJsonPath, picked.name).summary}`);
+	p.line(`${ICON.ok} ${removeProvider(ctx.config.modelsJsonPath, picked.name).summary}`);
 }
 
 /**
@@ -352,7 +353,7 @@ export async function runSetupWizard(ctx: CliContext): Promise<number> {
 	const out = ctx.io.stdout;
 	const write = (text: string): void => { out.write(`${text}\n`); };
 	try {
-		write("🧭 MiniPiBot 模型配置向导（provider / 模型 / 视觉与图片生成角色键）\n");
+		write(`${ICON.compass} MiniPiBot 模型配置向导（provider / 模型 / 视觉与图片生成角色键）\n`);
 		write(listModels(ctx.config.modelsJsonPath).summary);
 		write("");
 		for (const line of statusLines(ctx)) write(line);
@@ -369,11 +370,11 @@ export async function runSetupWizard(ctx: CliContext): Promise<number> {
 					case "4": await flowPickAndApply(ctx, p, "vision"); break;
 					case "5": await flowPickAndApply(ctx, p, "imageGen"); break;
 					case "6": await flowRemoveProvider(ctx, p); break;
-					default: write("  ✗ 无效选择——输入 1-6 的数字或 q 退出");
+					default: write(`  ${STATE.failed} 无效选择——输入 1-6 的数字或 q 退出`);
 				}
 			} catch (err) {
 				// 领域校验失败（如 vision 条目未声明 image）就地回显，回到菜单（fail-closed 可见，不中断向导）。
-				write(`  ✗ 操作失败: ${(err as Error).message}`);
+				write(`  ${STATE.failed} 操作失败: ${(err as Error).message}`);
 			}
 			write("");
 		}

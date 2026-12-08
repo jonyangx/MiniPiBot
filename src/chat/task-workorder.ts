@@ -13,7 +13,7 @@ import type { ApprovalGate } from "./approval.ts";
 import type { BotCommand, CommandContext } from "./commands.ts";
 import { runPiCodingAgent } from "./coding-agent.ts";
 import { stripFrontmatter } from "./skill-reflection.ts";
-import { ICON } from "./ui.ts";
+import { ICON, NUM, OPT, STATE } from "./ui.ts";
 import type { CodingBashGate } from "../../tools/pi-coding.ts";
 import { sandboxAlias, type CodingSandbox } from "../../tools/coding-sandbox.ts";
 
@@ -594,7 +594,7 @@ export class TaskWorkOrders {
 		if (current.target) lines.push(`Target:     ${current.target}${current.targetSandbox ? `（沙箱内 ${current.targetSandbox}）` : "（沙箱未激活，bash 用宿主路径）"}`);
 		if (current.reason) lines.push(`Reason:     ${current.reason}`);
 		lines.push(`阶段清单：`, ...current.phases.map((phase, index) => {
-			const mark = index < current.currentPhase ? "✅" : index === current.currentPhase && current.status === "running" ? "⏳" : "⬜";
+			const mark = index < current.currentPhase ? STATE.done : index === current.currentPhase && current.status === "running" ? STATE.running : STATE.pending;
 			return `${mark} ${index + 1}. ${shortInstruction(phase.instruction)}`;
 		}));
 		if (current.status === "pending-approval") lines.push("等待 /approve 批准整单（/deny 取消）。");
@@ -676,7 +676,7 @@ export function workOrderCard(order: WorkOrderRecord, config: AppConfig, sandbox
 	const lines = [
 		`${ICON.warn} MiniPiBot 请求启动任务工作单，需要你的确认：`,
 		"",
-		`📋 工作单 ${order.id}（skill：${order.skill}）— 共 ${order.phases.length} 个阶段`,
+		`${ICON.steps} 工作单 ${order.id}（skill：${order.skill}）— 共 ${order.phases.length} 个阶段`,
 		"",
 		"阶段清单：",
 		...order.phases.map((phase, index) => `${index + 1}. ${shortInstruction(phase.instruction, 80)}`),
@@ -684,19 +684,19 @@ export function workOrderCard(order: WorkOrderRecord, config: AppConfig, sandbox
 	];
 	if (order.target) {
 		lines.push(
-			`📁 目标目录：${order.target}（${sandboxActive ? `沙箱内读写 ${order.targetSandbox}` : "沙箱未激活：bash 使用宿主路径"}）`,
+			`${ICON.folder} 目标目录：${order.target}（${sandboxActive ? `沙箱内读写 ${order.targetSandbox}` : "沙箱未激活：bash 使用宿主路径"}）`,
 			"目录内敏感文件始终遮蔽（授权不豁免遮蔽）。",
 			"",
 		);
 	} else {
-		lines.push("📁 目标目录：未指定（仅在当前工作区内执行）", "");
+		lines.push(`${ICON.folder} 目标目录：未指定（仅在当前工作区内执行）`, "");
 	}
 	if (order.workspaceAlias) lines.push(`工作区：${order.workspaceAlias}`, "");
 	lines.push(
-		`⏱ 预算：${order.phases.length} × ${fmtDuration(config.codingTimeoutMs)} = ${fmtDuration(order.budgetMs)}`,
+		`${ICON.timer} 预算：${order.phases.length} × ${fmtDuration(config.codingTimeoutMs)} = ${fmtDuration(order.budgetMs)}`,
 		"",
-		"1️⃣ ✅ 批准整单并开始执行：/approve",
-		"0️⃣ 🚫 取消：/deny",
+		`${NUM["1"]} ${OPT.approve} 批准整单并开始执行：/approve`,
+		`${NUM["0"]} ${OPT.deny} 取消：/deny`,
 		"",
 		"批准后 bot 自主逐阶段执行并在每阶段完成时推送汇报；期间可发 /stop 中止。阶段内命令仍逐条过门禁链（工作单批准不等于命令豁免）。",
 	);
@@ -760,7 +760,7 @@ export function finalReport(order: WorkOrderRecord): string {
 	lines.push("", "各阶段产物：");
 	for (let i = 0; i < order.phases.length; i++) {
 		const done = i < order.currentPhase;
-		lines.push(`${done ? "✅" : "⬜"} 阶段 ${i + 1}「${shortInstruction(order.phases[i]!.instruction, 36)}」：${done ? (order.summaries[i] || "（无）") : "未执行"}`);
+		lines.push(`${done ? STATE.done : STATE.pending} 阶段 ${i + 1}「${shortInstruction(order.phases[i]!.instruction, 36)}」：${done ? (order.summaries[i] || "（无）") : "未执行"}`);
 	}
 	if (order.status === "paused") lines.push("", "空闲后发送 /task resume 继续。");
 	return lines.join("\n").slice(0, 12_000);
