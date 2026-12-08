@@ -7,7 +7,9 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { EXIT, type CliIo } from "../../src/cli/framework.ts";
 import { main } from "../../src/cli/index.ts";
+import { resolveOperatorExecutable } from "../../src/cli/commands/service.ts";
 import { sanitizeId } from "../../src/config/config.ts";
+import { fakeConfig } from "../helpers.ts";
 
 interface RunResult {
 	code: number;
@@ -512,4 +514,54 @@ test("status：launcher.pid（start.sh 脚本托管）存活进程应报运行�
 	const fallback = await runJson(["status"]);
 	assert.equal(fallback.code, EXIT.ok);
 	assert.equal((fallback.json.data as { running: boolean; pid?: number }).pid, process.pid);
+});
+
+test("resolveOperatorExecutable: 解析链 = 运行记录 → 显式 env → 落盘记录 → stateDir/bin → repo dist", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-opexe-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const savedEnv = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	t.after(() => {
+		if (savedEnv === undefined) delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+		else process.env.MINIPIBOT_COMPILED_EXECUTABLE = savedEnv;
+	});
+	delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+
+	const base = fakeConfig(path.join(dir, "state"));
+	const repo = path.join(dir, "repo");
+	fs.mkdirSync(repo, { recursive: true });
+	const config = { ...base, repoDir: repo };
+
+	// 1) 全链落空（源码部署形态）→ undefined
+	assert.equal(resolveOperatorExecutable(config), undefined);
+
+	// 2) repo dist 兜底（scripts/build.sh 产物）
+	const distBin = path.join(repo, "dist", "minipibot");
+	fs.mkdirSync(path.dirname(distBin), { recursive: true });
+	fs.writeFileSync(distBin, "#!/bin/sh\n");
+	fs.chmodSync(distBin, 0o755);
+	assert.equal(resolveOperatorExecutable(config), distBin);
+
+	// 3) stateDir/bin 优先于 repo dist
+	const binBin = path.join(config.stateDir, "bin", "minipibot");
+	fs.mkdirSync(path.dirname(binBin), { recursive: true });
+	fs.writeFileSync(binBin, "#!/bin/sh\n");
+	fs.chmodSync(binBin, 0o755);
+	assert.equal(resolveOperatorExecutable(config), binBin);
+
+	// 4) 落盘部署记录优先于已知安装位置（服务已停的安装面）
+	const installedBin = path.join(dir, "installed", "minipibot");
+	fs.mkdirSync(path.dirname(installedBin), { recursive: true });
+	fs.writeFileSync(installedBin, "#!/bin/sh\n");
+	fs.chmodSync(installedBin, 0o755);
+	fs.mkdirSync(config.stateDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(config.stateDir, "service-deployment.json"),
+		JSON.stringify({ pid: 123, identity: "x", executable: installedBin }),
+	);
+	assert.equal(resolveOperatorExecutable(config), installedBin);
+
+	// 5) 显式 env 权威：压过落盘记录与发现位置；指向不存在的文件也如实返回（后续步骤报具体错）
+	const envBin = path.join(dir, "custom", "minipibot");
+	process.env.MINIPIBOT_COMPILED_EXECUTABLE = envBin;
+	assert.equal(resolveOperatorExecutable(config), envBin);
 });

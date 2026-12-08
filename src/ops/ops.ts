@@ -58,16 +58,20 @@ export interface OpsDeps {
 	run?: (cmd: string, args: string[], timeoutMs: number, cwd?: string) => Promise<{ stdout: string; stderr: string }>;
 }
 
-/** /status 的 Version 行：repoDir 是 git 检出时读短哈希；非 git 部署/无 git 回落「未知」（尽力而为，不抛）。 */
+/** /status 的 Version 行：package.json 版本号为主；git 检出时附短哈希（部署追溯），非 git/缺文件尽力回落，不抛。 */
 export function readAppVersion(repoDir: string): string {
+	let version = "";
+	try {
+		const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, "package.json"), "utf8")) as { version?: unknown };
+		if (typeof pkg.version === "string" && pkg.version) version = pkg.version;
+	} catch { /* package.json 缺失或损坏 → git 哈希兜底 */ }
 	try {
 		const short = execFileSync("git", ["-C", repoDir, "rev-parse", "--short", "HEAD"], {
 			timeout: 3_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
 		}).trim();
-		return short || "未知";
-	} catch {
-		return "未知（非 git 检出）";
-	}
+		if (short) return version ? `${version} (${short})` : short;
+	} catch { /* 非 git 检出 */ }
+	return version || "未知";
 }
 
 export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string): Pick<OpsDeps, "repoDir" | "updateRef" | "stateDir" | "compiledExecutable" | "preserveDevDependencies"> {
@@ -346,6 +350,9 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			tx.executableBefore = fileStamp(executable);
 			fs.copyFileSync(executable, path.join(dir, "previous"), fs.constants.COPYFILE_EXCL);
 			tx.scripts = backupOpsScripts(deps.repoDir, path.dirname(executable), dir);
+		} else if (tx && installApp && !executable) {
+			// 构建分支被跳过的唯一缺因是 executable 未解析到：如实披露，杜绝「更新成功但二进制陈旧」的静默结果。
+			steps.push("⚠️ 未定位到已部署二进制（MINIPIBOT_COMPILED_EXECUTABLE 与部署记录均无），本次未构建/替换二进制；二进制部署请先设 MINIPIBOT_COMPILED_EXECUTABLE 或先启动服务生成部署记录");
 		}
 		if (stateDir && tx) {
 			step = "Pi 运行时与扩展";

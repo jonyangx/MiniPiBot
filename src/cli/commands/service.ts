@@ -15,6 +15,7 @@ import {
 	isPidAlive,
 	launcherPidPath,
 	readPidEntry,
+	recordedDeploymentExecutable,
 	resolveBackend,
 	resolveRestartStrategy,
 	resolveRunningDeployment,
@@ -177,10 +178,32 @@ async function git(repoDir: string, args: string[], env?: NodeJS.ProcessEnv): Pr
 	return String(res.stdout);
 }
 
+/**
+ * CLI 侧更新/重启目标二进制解析链：运行中部署记录（服务在跑，安装面以此为准）→
+ * 显式 MINIPIBOT_COMPILED_EXECUTABLE（运营者意图，始终权威）→ 落盘部署记录（服务已停）
+ * → 已知安装位置（<stateDir>/bin、<repoDir>/dist——build.sh 产物）。全链落空返回 undefined
+ * （源码部署形态合法——runUpdate 会如实披露跳过二进制构建）。
+ */
+export function resolveOperatorExecutable(config: AppConfig): string | undefined {
+	const deployed = resolveRunningDeployment(config)?.executable;
+	if (deployed) return deployed;
+	// 调用点现读（与 service.ts 各 spawn 点同口径）：显式设置压过启发式发现。
+	const compiled = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	if (compiled) return compiled;
+	const exe = platformId() === "win32" ? "minipibot.exe" : "minipibot";
+	return [
+		recordedDeploymentExecutable(config),
+		path.join(config.stateDir, "bin", exe),
+		path.join(config.repoDir, "dist", exe),
+	].find((p) => {
+		if (!p) return false;
+		try { return fs.statSync(p).isFile(); } catch { return false; }
+	});
+}
+
 /** 终端和 CLI 都更新目标服务的安装路径，并等待重启器给出结果。 */
 export function operatorOpsDeps(config: AppConfig, { noRestart = false, quiet = false }: { noRestart?: boolean; quiet?: boolean } = {}): OpsDeps {
-	const deployment = resolveRunningDeployment(config);
-	const executable = deployment ? deployment.executable : COMPILED_EXECUTABLE;
+	const executable = resolveOperatorExecutable(config);
 	return {
 		...sourceUpdateDeps(config, executable),
 		verifyRestart: !noRestart,

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { copyOpsScripts, parseSystemCommand, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
+import { copyOpsScripts, parseSystemCommand, readAppVersion, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
 import {
 	beginPendingUpdateBoot, confirmPendingUpdateBoot, fileStamp, newUpdateTransaction, readPendingUpdateBoot,
 	recoverInterruptedUpdate, updateBinStage, updateRepoStage, writeUpdateTransaction,
@@ -552,4 +552,34 @@ test("update worker stops jobs when the owner exits abruptly", async (t) => {
 		last = next;
 	}
 	assert.fail("the update command kept writing after its owner died");
+});
+
+test("readAppVersion: package.json 版本号为主，git 检出附短哈希；空目录回落「未知」", async (t) => {
+	const { fileURLToPath } = await import("node:url");
+	const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+	assert.match(readAppVersion(repoRoot), /^1\.0\.0 \([0-9a-f]+\)$/);
+	const empty = mkdtempSync(path.join(tmpdir(), "mpb-ver-"));
+	t.after(() => rmSync(empty, { recursive: true, force: true }));
+	assert.equal(readAppVersion(empty), "未知");
+});
+
+test("runUpdate: 二进制未解析时如实披露跳过构建（不静默成功）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ops-src-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	mkdirSync(path.join(dir, ".git"));
+	mkdirSync(path.join(dir, "state"));
+	const calls: Array<{ cmd: string; args: string[] }> = [];
+	const reply = await runUpdate({
+		repoDir: dir,
+		stateDir: path.join(dir, "state"),
+		updateRef: "main",
+		run: fakeRun({ head: "aaa", remote: "bbb", calls }),
+		installRuntime: async () => "Pi 1.6.1",
+		restart: () => {},
+	});
+	assert.match(reply, /更新完成/);
+	assert.match(reply, /未定位到已部署二进制/);
+	// 依赖照常安装（源码形态），但绝不出现 build-bin 二进制构建调用
+	assert.ok(calls.some((c) => c.cmd === "npm"));
+	assert.ok(!calls.some((c) => c.args.some((a) => String(a).includes("build-bin"))), "不应出现二进制构建调用");
 });

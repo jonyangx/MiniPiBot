@@ -425,6 +425,14 @@ export function recordServiceDeployment(config: AppConfig, executable = process.
 	}
 }
 
+/** 落盘部署记录的可执行文件路径（不校验进程存活——CLI 更新在服务未运行时兜底定位安装面）。 */
+export function recordedDeploymentExecutable(config: AppConfig): string | undefined {
+	try {
+		const recorded = JSON.parse(fs.readFileSync(deploymentPath(config), "utf8")) as Deployment;
+		return typeof recorded.executable === "string" && recorded.executable ? recorded.executable : undefined;
+	} catch { return undefined; }
+}
+
 function liveWorkerPid(config: AppConfig): number | undefined {
 	const run = readRecoveryStatus(config)?.lastRun;
 	return run?.kind === "live" ? run.pid : undefined;
