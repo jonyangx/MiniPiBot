@@ -197,7 +197,7 @@ MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派*
 - **/status 信任自查**：`/status` 增加 `Trust` 行（会话创建时的信任档位；none 提示「发送「配对」可申请管理员」），聊天内即可定位「为什么我没有工具」。
 - **memory 初始化失败会使该单聊本轮失败**（当前实现：`createMemoryScope` 抛错 → 该轮以通用错误回复；无"无记忆降级"路径）；scope 目录按需惰性创建（无聊天前不建 `memories/`）。
 
-### 日志与临时目录维护（已实现，src/infra/logger.ts + src/ops/tmp-cleanup.ts）
+### 日志与临时目录维护（已实现，src/infra/logger.ts + src/ops/tmp-cleanup.ts；BRD-018 澄清整理：docs/brd/018-tmp-cleanup.md——生命周期总账/STRUCTURAL_ROOTS 准入规则/缓议 F1-F4）
 
 - 零依赖轮转文件日志：`<stateDir>/logs/minipibot.log`（当前）+ `.1`…`.N-1`；单文件默认上限 100 MiB、每种日志默认保留 3 个文件，轮转整体位移、**最旧的被删除覆盖**。`MINIPIBOT_LOG_MAX_BYTES`（≤ 100 MiB 硬顶）与 `MINIPIBOT_LOG_FILES`（1..10）可调。
 - 级别默认 `info`，env `MINIPIBOT_LOG_LEVEL`（debug/info/warn/error）控制；默认镜像 stdout（systemd 下 journald 可见）。`log.init()` 之前的调用只输出 stdout，不落盘。
