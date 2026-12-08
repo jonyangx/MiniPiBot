@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -103,6 +103,40 @@ test("doctor: jobs 无效条目 warn、语法错误 error；磁盘紧张 error",
 	writeFileSync(path.join(dir, "jobs.json"), "{broken");
 	const broken = await runDoctor(config, { ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
 	assert.equal(byId(broken, "jobs").status, "error");
+});
+
+test("doctor tmp 体检：占用披露 ok；超容量护栏 / 超龄条目 warn（BRD-018 F4）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-tmp-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	mkdirSync(config.tmpDir, { recursive: true });
+
+	// 空盘 + 容量护栏关闭 → ok（观测不动盘）
+	let checks = await runDoctor(config, { ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
+	assert.equal(byId(checks, "tmp").status, "ok");
+	assert.match(byId(checks, "tmp").detail, /占用/);
+
+	// 超龄条目 + 清扫开启 → warn 指向清扫健康
+	const stale = path.join(config.tmpDir, "stale.bin");
+	writeFileSync(stale, "x");
+	// 远早于 ctx.now（2026-11-28）的超龄条目
+	const ancient = new Date("2026-11-01T00:00:00Z");
+	utimesSync(stale, ancient, ancient);
+	checks = await runDoctor(config, { ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
+	assert.equal(byId(checks, "tmp").status, "warn");
+	assert.match(byId(checks, "tmp").suggestion ?? "", /清扫/);
+
+	// 清扫关闭：超龄条目符合预期 → 回落 ok
+	const off = { ...config, tmpCleanup: { ...config.tmpCleanup, enabled: false } };
+	checks = await runDoctor(off, { ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
+	assert.equal(byId(checks, "tmp").status, "ok");
+
+	// 超容量护栏（1 MiB 上限 vs 2 MiB 文件）→ warn 指向 tmp clean
+	const over = { ...config, tmpCleanup: { ...config.tmpCleanup, enabled: false, maxTotalMiB: 1 } };
+	writeFileSync(path.join(config.tmpDir, "big.bin"), "x".repeat(2 * 1024 * 1024));
+	checks = await runDoctor(over, { ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
+	assert.equal(byId(checks, "tmp").status, "warn");
+	assert.match(byId(checks, "tmp").suggestion ?? "", /tmp clean/);
 });
 
 test("doctor: 守护进程过期 pid 可 fix；最近 24h ERROR warn", async (t) => {

@@ -144,7 +144,7 @@ test("createSessionPruner：每日门控（未到 hour 不跑；activeKeys 透�
 	const stateDir = tmpStateDir();
 	try {
 		const config = fakeConfig(stateDir);
-		config.tmpCleanup = { enabled: true, olderThanDays: 3, hour: 4 };
+		config.tmpCleanup = { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 };
 		const activeKey = "bot:u:old";
 		makeSessionDir(stateDir, activeKey, NOW - 100 * DAY);
 		// 显式本地日期构造（getHours() 是本地时区——不能用 UTC 时间戳假设小时）

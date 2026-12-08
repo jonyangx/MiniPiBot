@@ -347,6 +347,71 @@ test("session prune：dry-run 只列候选不动盘；--yes 删除；--days 非�
 	assert.equal(bad.code, EXIT.usage);
 });
 
+test("tmp status：占用披露（总量/顶层分解/最老条目/配置）；tmp clean 默认 dry-run，--yes 执行，--days 0 拒绝", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+
+	// 造两个生产者目录 + 一个过期散文件
+	fs.mkdirSync(path.join(stateDir, "tmp", "spillover"), { recursive: true });
+	fs.writeFileSync(path.join(stateDir, "tmp", "spillover", "old.txt"), "12345");
+	fs.mkdirSync(path.join(stateDir, "tmp", "media"), { recursive: true });
+	fs.writeFileSync(path.join(stateDir, "tmp", "media", "new.bin"), "1234567890");
+	const stale = path.join(stateDir, "tmp", "stale.log");
+	fs.writeFileSync(stale, "123");
+	const staleInner = path.join(stateDir, "tmp", "spillover", "old.txt");
+	const old = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+	for (const p of [stale, staleInner]) fs.utimesSync(p, old, old);
+
+	// status：json 载荷 + 人读文本
+	const status = await runJson(["tmp", "status"]);
+	assert.equal(status.code, EXIT.ok);
+	const statusData = status.json.data as {
+		totalBytes: number; leafCount: number; oldestAgeDays: number;
+		top: Array<{ name: string; bytes: number }>;
+		config: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
+	};
+	assert.equal(statusData.totalBytes, 5 + 10 + 3);
+	assert.equal(statusData.leafCount, 3);
+	assert.ok(statusData.oldestAgeDays >= 10);
+	assert.deepEqual(statusData.config, { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 });
+	assert.ok(statusData.top.some((e) => e.name === "spillover" && e.bytes === 5));
+	const plain = await run(["tmp"]);
+	assert.match(plain.stdout, /占用/);
+	assert.match(plain.stdout, /顶层分解/);
+	assert.match(plain.stdout, /容量护栏未启用/);
+
+	// clean 默认 dry-run：只预告不动盘（过期 = stale.log + 清空后的 spillover 目录）
+	const dry = await runJson(["tmp", "clean"]);
+	assert.equal(dry.code, EXIT.ok);
+	const dryData = dry.json.data as { dryRun: boolean; days: number; age: { removed: number; bytes: number } };
+	assert.equal(dryData.dryRun, true);
+	assert.equal(dryData.days, 3);
+	assert.equal(dryData.age.removed, 3, "stale.log + spillover/old.txt + 清空后移除的 spillover/ 目录");
+	assert.equal(dryData.age.bytes, 8);
+	assert.ok(fs.existsSync(stale));
+	assert.ok(fs.existsSync(path.join(stateDir, "tmp", "spillover", "old.txt")));
+	assert.ok(fs.existsSync(path.join(stateDir, "tmp", "media", "new.bin")), "新鲜文件 dry-run 不动");
+
+	// --yes：执行（--days 覆盖保留期，语义与 sweeper 一致）
+	const cleaned = await run(["--yes", "tmp", "clean", "--days", "5"]);
+	assert.equal(cleaned.code, EXIT.ok);
+	assert.ok(!fs.existsSync(stale), "过期散文件删除");
+	assert.ok(!fs.existsSync(path.join(stateDir, "tmp", "spillover")), "清空的 spillover 目录移除");
+	assert.ok(fs.existsSync(path.join(stateDir, "tmp", "media", "new.bin")), "新鲜文件保留");
+	assert.match(cleaned.stdout, /^已清理/);
+	assert.match(cleaned.stdout, /保留期 5 天/);
+
+	// --days 0/负数：usage 拒绝（会删在途附件/检查点）
+	for (const bad of ["0", "-1", "abc"]) {
+		const refused = await run(["--yes", "tmp", "clean", "--days", bad]);
+		assert.equal(refused.code, EXIT.usage, `--days ${bad} 应拒绝`);
+		assert.ok(fs.existsSync(path.join(stateDir, "tmp", "media", "new.bin")));
+	}
+
+	// 未知子命令：usage 退出码
+	const unknown = await run(["tmp", "rebuild"]);
+	assert.equal(unknown.code, EXIT.usage);
+});
+
 test("session：--json list 返回数组；clear --all 非 TTY 无 --yes 拒绝，带 --yes 放行", async (t) => {
 	const { stateDir, run, runJson } = createHarness(t);
 

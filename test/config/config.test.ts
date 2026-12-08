@@ -13,6 +13,7 @@ const KNOBS = [
 	"MINIPIBOT_TMP_CLEANUP",
 	"MINIPIBOT_TMP_CLEANUP_DAYS",
 	"MINIPIBOT_TMP_CLEANUP_HOUR",
+	"MINIPIBOT_TMP_CLEANUP_MAX_MIB",
 ];
 
 test("log rotation and temp cleanup knobs parse, clamp, and validate", (t) => {
@@ -34,7 +35,7 @@ test("log rotation and temp cleanup knobs parse, clamp, and validate", (t) => {
 	const defaults = loadConfig();
 	assert.equal(defaults.logMaxBytes, MAX_LOG_BYTES);
 	assert.equal(defaults.logFiles, 3);
-	assert.deepEqual(defaults.tmpCleanup, { enabled: true, olderThanDays: 3, hour: 4 });
+	assert.deepEqual(defaults.tmpCleanup, { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 });
 
 	process.env.MINIPIBOT_LOG_MAX_BYTES = String(MAX_LOG_BYTES + 1);
 	assert.equal(loadConfig().logMaxBytes, MAX_LOG_BYTES, "超过硬顶回落 100 MiB");
@@ -55,6 +56,14 @@ test("log rotation and temp cleanup knobs parse, clamp, and validate", (t) => {
 	assert.throws(() => loadConfig(), /MINIPIBOT_TMP_CLEANUP_HOUR/);
 	process.env.MINIPIBOT_TMP_CLEANUP_HOUR = "23";
 	assert.equal(loadConfig().tmpCleanup.hour, 23);
+	delete process.env.MINIPIBOT_TMP_CLEANUP_HOUR;
+	// BRD-018 F1：容量护栏（MiB，0 = 关）——越界 fail-closed 拒启（与 hour 同口径），正值生效
+	process.env.MINIPIBOT_TMP_CLEANUP_MAX_MIB = "-1";
+	assert.throws(() => loadConfig(), /MINIPIBOT_TMP_CLEANUP_MAX_MIB/);
+	process.env.MINIPIBOT_TMP_CLEANUP_MAX_MIB = "512";
+	assert.equal(loadConfig().tmpCleanup.maxTotalMiB, 512);
+	process.env.MINIPIBOT_TMP_CLEANUP_MAX_MIB = "1048577";
+	assert.throws(() => loadConfig(), /MINIPIBOT_TMP_CLEANUP_MAX_MIB/);
 });
 
 test("角色化模型键分层：env > config.json > 未配置；格式非法 fail-closed 拒启（多模型自适应切换）", (t) => {

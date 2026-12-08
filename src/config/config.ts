@@ -129,7 +129,7 @@ export interface AppConfig {
 	/** 每种日志保留文件数（含当前，1..10）；轮转最旧的被覆盖，默认 3 */
 	logFiles: number;
 	/** 临时目录定时清理：每天到达 hour（本地时区）后执行一次，删除 mtime 早于 olderThanDays 的条目 */
-	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number };
+	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
@@ -514,6 +514,8 @@ export function loadConfig(): AppConfig {
 			enabled: layeredBool("MINIPIBOT_TMP_CLEANUP", "tmp", "cleanup", true),
 			olderThanDays: layeredInt("MINIPIBOT_TMP_CLEANUP_DAYS", "tmp", "days", 3),
 			hour: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_HOUR", "tmp", "hour", 4, 0, 23),
+			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
+			maxTotalMiB: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_MAX_MIB", "tmp", "maxTotalMiB", 0, 0, 1048576),
 		},
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");

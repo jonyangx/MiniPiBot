@@ -305,7 +305,7 @@ test("reloadHotConfig：config.json 变更原地更新（返回变更键）；en
 	const dir = tmp(t);
 	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
-		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
+		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,
 		skillReflection: true,
@@ -374,7 +374,7 @@ test("reloadHotConfig approval.resume：config.json 变更原地更新（返回�
 	const dir = tmp(t);
 	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
-		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4 },
+		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,
 		skillReflection: true,

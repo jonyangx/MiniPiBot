@@ -225,7 +225,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT, retentionDays: INT_IN(0, 3650) },
-	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23) },
+	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23), maxTotalMiB: INT_IN(0, 1048576) },
 	limits: { toolCallLimit: POSITIVE_INT, toolResultMaxChars: POSITIVE_INT },
 	reflection: { enabled: BOOL, turns: POSITIVE_INT },
 	selfRepair: {
@@ -375,6 +375,7 @@ const HOT_ENV: Record<string, string> = {
 	"tmp.cleanup": "MINIPIBOT_TMP_CLEANUP",
 	"tmp.days": "MINIPIBOT_TMP_CLEANUP_DAYS",
 	"tmp.hour": "MINIPIBOT_TMP_CLEANUP_HOUR",
+	"tmp.maxTotalMiB": "MINIPIBOT_TMP_CLEANUP_MAX_MIB",
 	"limits.toolCallLimit": "MINIPIBOT_TOOL_CALL_LIMIT",
 	"limits.toolResultMaxChars": "MINIPIBOT_TOOL_RESULT_MAX_CHARS",
 	"reflection.enabled": "MINIPIBOT_SKILL_REFLECTION",
@@ -402,7 +403,7 @@ const HOT_ENV: Record<string, string> = {
  */
 export function reloadHotConfig(stateDir: string, config: {
 	bashAllowlist: string[];
-	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number };
+	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
 	toolCallLimit: number;
 	toolResultMaxChars: number;
 	skillReflection: boolean;
@@ -455,6 +456,7 @@ export function reloadHotConfig(stateDir: string, config: {
 	const cleanup = bool("tmp", "cleanup");
 	const days = num("tmp", "days");
 	const hour = num("tmp", "hour");
+	const maxTotalMiB = num("tmp", "maxTotalMiB");
 	if (!envSet("tmp.cleanup") && cleanup !== undefined && cleanup !== config.tmpCleanup.enabled) {
 		config.tmpCleanup = { ...config.tmpCleanup, enabled: cleanup };
 		changed.push("tmp.cleanup");
@@ -466,6 +468,10 @@ export function reloadHotConfig(stateDir: string, config: {
 	if (!envSet("tmp.hour") && hour !== undefined && hour >= 0 && hour <= 23 && hour !== config.tmpCleanup.hour) {
 		config.tmpCleanup = { ...config.tmpCleanup, hour };
 		changed.push("tmp.hour");
+	}
+	if (!envSet("tmp.maxTotalMiB") && maxTotalMiB !== undefined && maxTotalMiB >= 0 && maxTotalMiB <= 1048576 && maxTotalMiB !== config.tmpCleanup.maxTotalMiB) {
+		config.tmpCleanup = { ...config.tmpCleanup, maxTotalMiB };
+		changed.push("tmp.maxTotalMiB");
 	}
 	// limits.*
 	const checkField = (section: string, field: string, value: unknown): boolean => {

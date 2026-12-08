@@ -6,6 +6,7 @@ import { tscBinName } from "../infra/platform.ts";
 import { readAppVersion } from "./ops.ts";
 import { readRecoveryStatus } from "./recovery.ts";
 import { loadProjects, readTransaction, validateProjectRepo } from "./self-repair-store.ts";
+import { collectTmpUsage } from "./tmp-cleanup.ts";
 import { dirSize, mb, type CheckStatus, type DoctorCheck, type DoctorContext } from "./doctor-types.ts";
 
 /** jobs.json、磁盘空间与体积、最近 24h 日志错误、崩溃恢复记录体检。 */
@@ -75,6 +76,28 @@ export function runtimeHealthChecks(config: AppConfig, ctx: DoctorContext): Doct
 		checks.push({ id: "disk", label: "磁盘与体积", status, detail: details.join("；"), suggestion });
 	} catch {
 		checks.push({ id: "disk", label: "磁盘与体积", status: "warn", detail: "无法读取文件系统统计", suggestion: "确认 state 目录挂载正常" });
+	}
+
+	// ---- tmp 临时目录（BRD-018 F4：占用/最老条目年龄/容量护栏余量——观测不动盘） ----
+	try {
+		const usage = collectTmpUsage(config.tmpDir);
+		const nowMs = ctx.now.getTime();
+		const oldestDays = usage.oldestMs ? (nowMs - usage.oldestMs) / 86400_000 : 0;
+		const details = [`占用 ${mb(usage.totalBytes)}`, `${usage.leafCount} 个文件`, usage.oldestMs ? `最老条目 ${oldestDays.toFixed(1)} 天` : "无条目"];
+		const maxMib = config.tmpCleanup.maxTotalMiB;
+		if (maxMib > 0) details.push(`容量护栏 ${maxMib} MiB 已用 ${Math.round((usage.totalBytes / (maxMib * 1048576)) * 100)}%`);
+		let tmpStatus: CheckStatus = "ok";
+		let tmpSuggestion: string | undefined;
+		if (maxMib > 0 && usage.totalBytes > maxMib * 1048576) {
+			tmpStatus = "warn";
+			tmpSuggestion = `tmp 超出容量护栏（${mb(usage.totalBytes)} > ${maxMib} MiB）：等待每日低峰清扫或运行 minipibot tmp clean --yes`;
+		} else if (config.tmpCleanup.enabled && usage.oldestMs && oldestDays > config.tmpCleanup.olderThanDays + 2) {
+			tmpStatus = "warn";
+			tmpSuggestion = `tmp 存在超龄条目（${oldestDays.toFixed(1)} 天 > 保留期 ${config.tmpCleanup.olderThanDays} 天 + 余量）：检查每日清扫是否正常运行（服务是否常驻、tmp.hour 是否已过）`;
+		}
+		checks.push({ id: "tmp", label: "临时目录", status: tmpStatus, detail: details.join("；"), suggestion: tmpSuggestion });
+	} catch {
+		checks.push({ id: "tmp", label: "临时目录", status: "info", detail: "tmp 目录不可读（启动时会自动创建）" });
 	}
 
 	// ---- 最近日志错误 ----
