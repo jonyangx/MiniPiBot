@@ -223,8 +223,20 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
 		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
 		{
-			assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
-			assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
+			// BRD-022：claude 引擎走 Agent SDK——真 SDK 冒烟见 test/tools/agent-calls.test.ts；
+			// 此处经 fake query 缝验证路由与工作区标注（不装 SDK、不触 LLM）。
+			const { setClaudeQueryImplForTests } = await import("../tools/claude-sdk.ts");
+			setClaudeQueryImplForTests(async function* (params) {
+				const prompt = (params as { prompt?: string }).prompt ?? "";
+				writeFileSync(path.join(project, "claude.txt"), prompt);
+				yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
+			});
+			try {
+				assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
+				assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
+			} finally {
+				setClaudeQueryImplForTests(null);
+			}
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
 			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "agy result");
 		}

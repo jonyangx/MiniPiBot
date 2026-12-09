@@ -1,8 +1,8 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeSdkGateConfig } from "./claude-sdk.ts";
 
 const MAX_OUTPUT = 20_000;
 const result = (text: string, isError = false) => ({
@@ -65,6 +65,7 @@ export function createA2ATool(agents: A2AAgentConfig[]): ToolDefinition {
 
 export interface ClaudeCodeToolOptions {
 	workdirs: string[];
+	/** 逃生舱（BRD-022 R1）：显式路径传给 SDK pathToClaudeCodeExecutable；缺省用 SDK 捆绑二进制。 */
 	bin?: string;
 	/** Fixed by the operator, never by the model. */
 	permissionMode?: "plan" | "default" | "acceptEdits";
@@ -73,6 +74,10 @@ export interface ClaudeCodeToolOptions {
 	/** 任务工作区根目录（默认 <stateDir>/tmp）：未显式指定 workdir 时在此新建任务子目录执行 */
 	taskWorkspace?: string;
 	timeoutMs?: number;
+	/** 私有运行时解析基座（二进制部署传 stateDir；源码部署可不传）。 */
+	stateDir?: string;
+	/** R4 门禁配置（MINIPIBOT_CLAUDE_GATE=1 时生效）：子 claude 的 Bash 过宿主门禁链。 */
+	gate?: ClaudeSdkGateConfig;
 }
 
 /** Cwd selection is a launch restriction, not a filesystem sandbox for Claude. */
@@ -80,8 +85,8 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 	let busy = false;
 	// SAFETY: plain JSON Schema is accepted by the SDK tool adapter.
 	return {
-		name: "claude_code", label: "Claude Code (local CLI)",
-		description: `Run a coding task via local Claude CLI. Allowed starting directories: ${opts.workdirs.join(", ")}. For new/standalone tasks omit workdir: the task runs in a fresh auto-created directory under the task workspace, keeping generated files isolated and easy to clean. Only pass workdir to target an existing subdirectory (never a listed root). Claude retains its own permission checks.`,
+		name: "claude_code", label: "Claude Code (Agent SDK)",
+		description: `Run a coding task via the local Claude Agent SDK. Allowed starting directories: ${opts.workdirs.join(", ")}. For new/standalone tasks omit workdir: the task runs in a fresh auto-created directory under the task workspace, keeping generated files isolated and easy to clean. Only pass workdir to target an existing subdirectory (never a listed root). Claude retains its own permission checks.`,
 		parameters: { type: "object", properties: { task: { type: "string" }, workdir: { type: "string" } }, required: ["task"], additionalProperties: false },
 		async execute(_id: string, input: unknown, signal?: AbortSignal) {
 			const params = input as { task?: unknown; workdir?: unknown; "permission-mode"?: unknown };
@@ -121,52 +126,44 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 				// 竞态：目录在校验与 realpath 间被删/权限变化；realpathSync 抛错不能冒泡出工具边界。
 				return result(`ERROR: 工作目录不可访问: ${(err as Error).message}`, true);
 			}
-			if (busy) return result("ERROR: Claude CLI 正在执行其他任务，请稍后重试", true);
+			if (busy) return result("ERROR: Claude 正在执行其他任务，请稍后重试", true);
 			// bin 预检放在 busy 锁外：早返回不复位锁会把工具进程级永久卡死（评审 finding）。
-			// 仅对显式路径预检（PATH 上的名字交给 execFile，existsSync 查不到 PATH）。
-			if (path.isAbsolute(opts.bin ?? "claude")) {
+			// 仅对显式路径预检（逃生舱 pathToClaudeCodeExecutable；缺省用 SDK 捆绑二进制）。
+			if (path.isAbsolute(opts.bin ?? "")) {
 				try {
-					if (!fs.existsSync(opts.bin ?? "claude")) {
-						return result(`ERROR: 找不到 claude 可执行文件（${opts.bin ?? "claude"}）；请确认已安装，或修正 bin 路径`, true);
+					if (!fs.existsSync(opts.bin ?? "")) {
+						return result(`ERROR: 找不到 claude 可执行文件（${opts.bin}）；请确认已安装，或修正 bin 路径`, true);
 					}
 				} catch {
-					/* existsSync 异常（如权限）留给 execFile 兜底 */
+					/* existsSync 异常（如权限）留给 SDK 兜底 */
 				}
 			}
 			busy = true;
 			try {
-				const stdout = await new Promise<string>((resolve, reject) => {
-					// SAFETY: 任务文本经 stdin 传入（非 argv），防选项注入；allowedTools 由运营者配置。
-					const args = [
-						"-p", "--output-format", "json", "--permission-mode", opts.permissionMode ?? "acceptEdits", "--max-turns", "30",
-					];
-					if (opts.allowedTools?.length) args.push("--allowedTools", ...opts.allowedTools);
-					const child = execFile(opts.bin ?? "claude", args,
-						{ cwd, signal, timeout: opts.timeoutMs ?? 120_000, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 },
-						(error, output) => {
-							if (!error) return resolve(output);
-							// 保留 stderr/部分 stdout：超时/非零退出时只有退出码信息，难以定位。
-							const detail = String((error as { stderr?: unknown }).stderr ?? "").trim();
-							const partial = String(output ?? "").trim();
-							const reason = (error as { killed?: boolean }).killed
-								? `超时或被取消（上限 ${opts.timeoutMs ?? 120_000}ms）`
-								: `退出码 ${(error as { code?: number }).code ?? "?"}`;
-							const extra = detail || partial;
-							reject(new Error(`Claude CLI 未完成（${reason}）${extra ? `：${extra.slice(0, 500)}` : ""}`));
-						});
-					// stdin 可能因子进程提前退出而 EPIPE；忽略，避免未处理错误事件。
-					child.stdin?.on("error", () => {});
-					child.stdin?.end(params.task);
+				// BRD-022 R4：MINIPIBOT_CLAUDE_GATE=1 时不预授权 Bash（从 allowedTools 剔除），
+				// 改经 canUseTool 门禁链（敏感/硬拒先行不可放行 → 只读/白名单放行 → 其余 fail-closed）。
+				const gateOn = claudeGateEnabled();
+				const allowedTools = gateOn ? (opts.allowedTools ?? []).filter((t) => !t.startsWith("Bash")) : opts.allowedTools;
+				const canUseTool = gateOn ? createClaudeSdkCanUseTool(opts.gate ?? { allowlist: [] }) : undefined;
+				// BRD-022 R1：任务文本经 prompt 传入（SDK 无 argv 拼装面，选项注入面消失）；
+				// 超时/外部中止经 AbortController 贯通（映射旧 execFile timeout+SIGKILL 语义）。
+				const r = await runClaudeSdkTask({
+					stateDir: opts.stateDir,
+					cwd,
+					prompt: params.task,
+					permissionMode: opts.permissionMode,
+					maxTurns: 30,
+					allowedTools,
+					canUseTool,
+					timeoutMs: opts.timeoutMs ?? 120_000,
+					signal,
+					pathToClaudeCodeExecutable: opts.bin,
+					label: "claude_code",
 				});
-				// 防御：claude 异常退出可能输出非 JSON（如崩溃栈）；降级为原文返回而非抛出。
-				let reply: { result?: string; is_error?: boolean; permission_denials?: unknown[] };
-				try {
-					reply = JSON.parse(stdout) as typeof reply;
-					if (!reply || typeof reply !== "object") throw new Error("not an object");
-				} catch {
-					return result(`Claude 输出非 JSON（原始内容前 2000 字符）：\n${stdout.slice(0, 2000)}`, true);
+				if (r.subtype !== "success") {
+					return result(`ERROR: Claude 任务未正常完成（${r.subtype}）${r.errorMessage ? `：${r.errorMessage}` : ""}`, true);
 				}
-				return result(JSON.stringify({ result: reply.result ?? "", workdir: cwd, permissionDenials: Array.isArray(reply.permission_denials) ? reply.permission_denials : [], isError: Boolean(reply.is_error) }), Boolean(reply.is_error));
+				return result(JSON.stringify({ result: r.result, workdir: cwd, permissionDenials: r.permissionDenials, isError: r.isError }), r.isError);
 			} catch (error) { return result(`ERROR: ${(error as Error).message}`, true); }
 			finally { busy = false; }
 		},

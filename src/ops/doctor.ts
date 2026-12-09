@@ -9,6 +9,7 @@ import { adminAndApprovalDoctorChecks, configAndAccessDoctorChecks, defaultModel
 import { permissionChecks, platformDoctorChecks, platformLine, serviceStatusCheck } from "./doctor-platform.ts";
 import { appVersionDoctorCheck, runtimeHealthChecks, selfRepairChecks } from "./doctor-runtime.ts";
 import { runToolAuditQuery, toolsDoctorChecks, type ToolAuditQueryResult } from "./doctor-tools.ts";
+import { claudeSdkDoctorChecks } from "./doctor-claude.ts";
 
 export { doctorExitCode, platformLine, runToolAuditQuery };
 export type { CheckStatus, DoctorCheck, DoctorContext, ToolAuditQueryResult };
@@ -83,6 +84,7 @@ export async function runDoctor(
 	checks.push(...adminAndApprovalDoctorChecks(config));
 	checks.push(...selfRepairChecks(config, ctx));
 	checks.push(...gatewayDoctorChecks(config));
+	checks.push(...claudeSdkDoctorChecks(config, ctx));
 
 	if (opts.fix) {
 		for (const c of checks) {

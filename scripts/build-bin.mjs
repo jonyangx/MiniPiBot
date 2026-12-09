@@ -61,6 +61,9 @@ try {
 		"build", path.join(root, "src", "cli", "bin-entry.ts"),
 		"--target=node", "--format=esm", `--outfile=${path.join(buildDir, "app.mjs")}`,
 		`--define=MINIPIBOT_FETCH_URL_SKILL=${fetchUrlSkillJson}`,
+		// BRD-022 D6：Claude Agent SDK 外置不进 bundle——平台原生二进制 optionalDependencies
+		// 绝不内联（BUNFS 虚拟路径解析必坏）；二进制部署经私有运行时目录文件路径 import。
+		"--external=@anthropic-ai/claude-agent-sdk",
 	], "build app");
 	fs.copyFileSync(path.join(root, "scripts", "bin-launcher.mjs"), path.join(buildDir, "launcher.mjs"));
 	runBun([
