@@ -183,6 +183,8 @@ export interface AppConfig {
 	gatewayMaxConcurrency: number;
 	/** BRD-015 每分钟请求上限（固定窗口限流，默认 60；各监听器独立计数） */
 	gatewayRateLimit: number;
+	/** BRD-021 Gateway 单请求处理超时（默认 600000ms；与聊天轮超时解耦——prompt skill 一次 LLM 会话可能较慢） */
+	gatewayRequestTimeoutMs: number;
 	/** BRD-015 全局默认暴露 skill 名单（各协议未单独指定时继承） */
 	gatewaySkills: string[];
 	/** BRD-015 允许的跨域 Origin（携带 Origin 且不在列表 → 403；防 DNS Rebinding） */
@@ -581,6 +583,8 @@ export function loadConfig(): AppConfig {
 		gatewayToken: envf("MINIPIBOT_GATEWAY_TOKEN", "").trim(),
 		gatewayMaxConcurrency: layeredIntInRange("MINIPIBOT_GATEWAY_MAX_CONCURRENCY", "gateway", "maxConcurrency", 1, 1, 4),
 		gatewayRateLimit: layeredInt("MINIPIBOT_GATEWAY_RATE_LIMIT", "gateway", "rateLimit", 60),
+		// BRD-021 R4：Gateway 入站单请求超时独立调参（env > config.json > 默认 10min；chat 轮超时不再承担入站预算）。
+		gatewayRequestTimeoutMs: layeredInt("MINIPIBOT_GATEWAY_REQUEST_TIMEOUT_MS", "gateway", "requestTimeoutMs", 600000),
 		gatewayAllowedOrigins: layeredList("MINIPIBOT_MCP_ALLOWED_ORIGINS", "gateway", "allowedOrigins", []),
 		mcpServerPort: intInRange("MINIPIBOT_MCP_SERVER_PORT", 0, 0, 65535, envf),
 		mcpServerBind: envf("MINIPIBOT_MCP_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",

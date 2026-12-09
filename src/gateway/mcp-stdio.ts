@@ -11,8 +11,18 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const PROTOCOL_VERSION = "2025-06-18";
 const FORWARD_TIMEOUT_MS = 30 * 60 * 1000; // prompt skill 一次 LLM 会话可能较慢；兜底上限防永久悬挂
+
+/** 从 JSON-RPC 响应行提取协商后的协议版本（initialize 的 result.protocolVersion；非响应/无字段 → null）。 */
+export function negotiatedVersionFrom(text: string): string | null {
+	try {
+		const parsed = JSON.parse(text) as { result?: { protocolVersion?: unknown } } | null;
+		const v = parsed?.result?.protocolVersion;
+		return typeof v === "string" && v.length > 0 ? v : null;
+	} catch {
+		return null;
+	}
+}
 
 interface BridgeConfig { host: string; port: number; token: string }
 
@@ -64,8 +74,9 @@ export function resolveBridgeConfig(argv: string[]): BridgeConfig {
 	return { host, port: Number.isSafeInteger(port) && port > 0 && port <= 65535 ? port : 0, token };
 }
 
-/** 单条 JSON-RPC 转发：POST /mcp，响应（JSON 或 SSE data 帧）逐行写回 stdout。 */
-async function forward(cfg: BridgeConfig, line: string, write: (s: string) => void): Promise<void> {
+/** 单条 JSON-RPC 转发：POST /mcp，响应（JSON 或 SSE data 帧）逐行写回 stdout。
+ * 协议头（BRD-021 R2）：协商完成前不发 mcp-protocol-version，之后携带协商值（薄壳只跟踪不裁决）。 */
+async function forward(cfg: BridgeConfig, line: string, negotiated: string | null, write: (s: string) => void): Promise<void> {
 	let id: unknown = null;
 	let isNotification = false;
 	const payloadText = line;
@@ -88,8 +99,8 @@ async function forward(cfg: BridgeConfig, line: string, write: (s: string) => vo
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
 		accept: "application/json, text/event-stream",
-		"mcp-protocol-version": PROTOCOL_VERSION,
 	};
+	if (negotiated !== null) headers["mcp-protocol-version"] = negotiated;
 	if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
 	let res: Response;
 	try {
@@ -123,9 +134,17 @@ async function forward(cfg: BridgeConfig, line: string, write: (s: string) => vo
 export async function runMcpStdioBridge(argv: string[]): Promise<number> {
 	const cfg = resolveBridgeConfig(argv);
 	let closed = false;
+	// BRD-021 R2：协商版本跟踪——首个 initialize 响应的 result.protocolVersion 记下后，
+	// 后续转发请求携带该值；协商前不发版本头（服务端按缺省协商）。
+	let negotiated: string | null = null;
 	const write = (s: string): void => {
 		if (closed) return;
-		process.stdout.write(`${s.trim()}\n`);
+		const out = s.trim();
+		if (negotiated === null) {
+			const v = negotiatedVersionFrom(out);
+			if (v !== null) negotiated = v;
+		}
+		process.stdout.write(`${out}\n`);
 	};
 	process.stdout.on("close", () => { closed = true; });
 	process.stdout.on("error", () => { closed = true; });
@@ -135,7 +154,7 @@ export async function runMcpStdioBridge(argv: string[]): Promise<number> {
 		if (!trimmed) continue;
 		if (closed) return 0;
 		try {
-			await forward(cfg, trimmed, write);
+			await forward(cfg, trimmed, negotiated, write);
 		} catch (error) {
 			let id: unknown = null;
 			try { id = (JSON.parse(trimmed) as { id?: unknown })?.id ?? null; } catch { /* 保持 null */ }

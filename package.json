@@ -16,12 +16,14 @@
     "start": "node --experimental-strip-types src/index.ts",
     "dev": "sh scripts/dev.sh",
     "verify:compaction": "node --experimental-strip-types scripts/verify-compaction.ts",
-    "build:bin": "node scripts/build-bin.mjs"
+    "build:bin": "node scripts/build-bin.mjs",
+    "check:mcp-sdk": "node scripts/check-mcp-sdk.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-mcp": "1.7.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@wecom/aibot-node-sdk": "^1.0.7"
+    "@wecom/aibot-node-sdk": "^1.0.7",
+    "zod": "^3.25 || ^4.0"
   },
   "devDependencies": {
     "@amaster.ai/pi-memory": "0.1.42",

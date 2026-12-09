@@ -128,7 +128,7 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 		const gateway = createGateway({
 			version: appVersion,
 			rateLimitPerMin: config.gatewayRateLimit,
-			requestTimeoutMs: config.turnTimeoutMs,
+			requestTimeoutMs: config.gatewayRequestTimeoutMs,
 			concurrency: new GatewayConcurrency(config.gatewayMaxConcurrency),
 			catalog,
 			a2a: {

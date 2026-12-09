@@ -211,3 +211,97 @@ test("R5 P1：Prompts 投影——prompt 类 skill 正文为只读模板（scrip
 	assert.equal(got.json.result.messages[0].content.text, "# 摘要指引");
 	assert.equal(calls.length, 0, "prompts/get 不触发 LLM 调用");
 });
+
+// ---- BRD-021 Phase 1：2026-07-28 前向兼容（现代语义仅由逐请求声明激活；legacy 零变化）----
+
+const MODERN = "2026-07-28";
+const MODERN_HEADERS = { "mcp-protocol-version": MODERN };
+const modernMeta = (): Record<string, unknown> => ({ _meta: { "io.modelcontextprotocol/protocolVersion": MODERN } });
+
+test("BRD-021 R1.2：server/discover 宿主直答（supportedVersions/capabilities/serverInfo/缓存提示）+ 通知 202 + legacy 不拦截", async (t) => {
+	const h = await startMcp({ exposePrompts: true });
+	t.after(() => h.close());
+	const res = await h.rpc({ jsonrpc: "2.0", id: 40, method: "server/discover", params: modernMeta() }, MODERN_HEADERS);
+	assert.equal(res.status, 200);
+	const result = res.json.result;
+	assert.equal(result.supportedVersions[0], MODERN, "现代版本在支持列表首位");
+	assert.ok(result.supportedVersions.includes("2025-11-25"), "SDK 导出并入支持列表");
+	assert.deepEqual(result.capabilities, { tools: {}, prompts: {} }, "capabilities 与 McpServer 装配一致（含 P1 投影）");
+	assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].name, "minipibot");
+	assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].version, "test");
+	assert.equal(result.resultType, "complete");
+	assert.equal(result.ttlMs, 30_000);
+	assert.equal(result.cacheScope, "private");
+	assert.equal(calls.length, 0, "discover 不触发任何执行");
+	const notif = await h.rpc({ jsonrpc: "2.0", method: "server/discover", params: modernMeta() }, MODERN_HEADERS);
+	assert.equal(notif.status, 202, "discover 通知 → 202 空回执");
+	// legacy 请求打 discover 不被宿主拦截（仍由 SDK 报 method not found）——不引诱 legacy 客户端用新方法
+	await handshake(h, VERSION_HEADERS);
+	const legacyDiscover = await h.rpc({ jsonrpc: "2.0", id: 41, method: "server/discover" }, VERSION_HEADERS);
+	assert.ok(legacyDiscover.json.error != null, "legacy discover 走 SDK（-32601 method not found）");
+});
+
+test("BRD-021 R1.1：不支持版本 → -32022（supported/requested 规范形态）；通知 202 吞掉；头声明同拒；列表内旧版本直通", async (t) => {
+	const h = await startMcp();
+	t.after(() => h.close());
+	const bad = await h.rpc({ jsonrpc: "2.0", id: 42, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } } }, MODERN_HEADERS);
+	assert.equal(bad.status, 200);
+	assert.equal(bad.json.error.code, -32022);
+	assert.equal(bad.json.error.message, "Unsupported protocol version");
+	assert.equal(bad.json.error.data.supported[0], MODERN);
+	assert.ok(bad.json.error.data.supported.includes("2025-11-25"));
+	assert.equal(bad.json.error.data.requested, "1999-01-01");
+	assert.equal(calls.length, 0, "坏版本请求不触达执行");
+	const badNotif = await h.rpc({ jsonrpc: "2.0", method: "notifications/initialized", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } } }, MODERN_HEADERS);
+	assert.equal(badNotif.status, 202, "坏版本通知 → 202 空回执（fail-closed 吞掉不执行）");
+	const badHeader = await h.rpc({ jsonrpc: "2.0", id: 43, method: "tools/list", params: {} }, { "mcp-protocol-version": "1999-01-01" });
+	assert.equal(badHeader.json.error?.code, -32022, "仅头声明不支持版本同拒");
+	assert.equal(badHeader.json.error.data.requested, "1999-01-01");
+	// 支持列表内的旧版本声明（非现代）→ 直通 SDK 正常服务，且不注入缓存提示
+	await handshake(h, VERSION_HEADERS);
+	const oldList = await h.rpc({ jsonrpc: "2.0", id: 44, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2025-06-18" } } }, VERSION_HEADERS);
+	assert.equal(oldList.status, 200);
+	assert.equal(oldList.json.result.tools.length, 2);
+	assert.equal(oldList.json.result.ttlMs, undefined, "非现代声明不注入缓存提示");
+});
+
+test("BRD-021 R1.3：现代请求响应注入 resultType/ttlMs/cacheScope；现代 initialize 不破；legacy 零变化", async (t) => {
+	const h = await startMcp();
+	t.after(() => h.close());
+	const modernList = await h.rpc({ jsonrpc: "2.0", id: 50, method: "tools/list", params: modernMeta() }, MODERN_HEADERS);
+	assert.equal(modernList.status, 200);
+	assert.ok(Array.isArray(modernList.json.result.tools));
+	assert.equal(modernList.json.result.resultType, "complete");
+	assert.equal(modernList.json.result.ttlMs, 30_000);
+	assert.equal(modernList.json.result.cacheScope, "private");
+	const modernCall = await h.rpc({ jsonrpc: "2.0", id: 51, method: "tools/call", params: { name: "skill_health", arguments: {}, ...modernMeta() } }, MODERN_HEADERS);
+	assert.equal(modernCall.json.result.resultType, "complete", "tools/call 注入 resultType");
+	assert.equal(modernCall.json.result.ttlMs, undefined, "call 非 cacheable——无 ttlMs/cacheScope");
+	assert.equal(modernCall.json.result.content[0].text, "script-ok:health");
+	// 现代 initialize（混合客户端）：SDK 握手照常服务，注入不破坏结果
+	const modernInit = await h.rpc({ jsonrpc: "2.0", id: 52, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "c", version: "0" }, _meta: { "io.modelcontextprotocol/protocolVersion": MODERN } } }, MODERN_HEADERS);
+	assert.equal(modernInit.status, 200);
+	assert.equal(modernInit.json.result.serverInfo.name, "minipibot");
+	// legacy 请求零注入（既有行为不变量）
+	await handshake(h, VERSION_HEADERS);
+	const legacyList = await h.rpc({ jsonrpc: "2.0", id: 53, method: "tools/list" }, VERSION_HEADERS);
+	assert.equal(legacyList.json.result.resultType, undefined);
+	assert.equal(legacyList.json.result.ttlMs, undefined);
+	assert.equal(legacyList.json.result.cacheScope, undefined);
+});
+
+test("BRD-021 R1.3：augmentResultFor2026 纯函数矩阵（list 三字段 / call 仅 resultType / 未知方法）", async (t) => {
+	const { augmentResultFor2026 } = await import("../../src/gateway/protocols/mcp.ts");
+	assert.deepEqual(
+		augmentResultFor2026("tools/list", { tools: [] }),
+		{ tools: [], resultType: "complete", ttlMs: 30_000, cacheScope: "private" },
+	);
+	assert.deepEqual(
+		augmentResultFor2026("prompts/list", { prompts: [] }),
+		{ prompts: [], resultType: "complete", ttlMs: 30_000, cacheScope: "private" },
+	);
+	const call = augmentResultFor2026("tools/call", { content: [], isError: false });
+	assert.equal(call.ttlMs, undefined, "call 非 cacheable——无 ttlMs");
+	assert.deepEqual(call, { content: [], isError: false, resultType: "complete" });
+	assert.deepEqual(augmentResultFor2026("ping", {}), { resultType: "complete" });
+});

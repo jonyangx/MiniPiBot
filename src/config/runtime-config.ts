@@ -244,6 +244,8 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	gateway: {
 		maxConcurrency: INT_IN(1, 4), rateLimit: POSITIVE_INT, skills: STR_ARRAY,
 		a2aSkills: STR_ARRAY, mcpSkills: STR_ARRAY, allowedOrigins: STR_ARRAY, exposePrompts: BOOL,
+		// BRD-021 R4：入站单请求超时（默认 600000；独立于聊天轮超时）。
+		requestTimeoutMs: POSITIVE_INT,
 	},
 	runtime: {},
 	// ---- BRD-008 B 批六段（02 §5.2；fail-closed：已知键类型非法拒启）----

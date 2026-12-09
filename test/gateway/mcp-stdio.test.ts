@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import net from "node:net";
 import { test } from "node:test";
 import { createGateway } from "../../src/gateway/index.ts";
@@ -163,4 +164,47 @@ test("mcp-stdio：配置解析——config.json gateway.mcpServerPort 兜底 + t
 	const cfgToken = resolveBridgeConfig([]);
 	assert.equal(cfgToken.token, "tk");
 	delete process.env.MINIPIBOT_GATEWAY_TOKEN;
+});
+
+test("BRD-021 R2：negotiatedVersionFrom 纯函数矩阵", async (t) => {
+	const { negotiatedVersionFrom } = await import("../../src/gateway/mcp-stdio.ts");
+	assert.equal(negotiatedVersionFrom(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-11-25" } })), "2025-11-25");
+	assert.equal(negotiatedVersionFrom(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", serverInfo: { name: "minipibot" } } })), "2025-06-18");
+	assert.equal(negotiatedVersionFrom(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} })), null, "无 protocolVersion → null");
+	assert.equal(negotiatedVersionFrom(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 42 } })), null, "非字符串 → null");
+	assert.equal(negotiatedVersionFrom(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "不可达" } })), null, "error 响应 → null");
+	assert.equal(negotiatedVersionFrom("不是 JSON"), null);
+	assert.equal(negotiatedVersionFrom(""), null);
+});
+
+test("BRD-021 R2：协商版本跟踪 e2e——首请求无版本头，协商后头 = 服务端响应的 protocolVersion", async (t) => {
+	const seen: Array<string | undefined> = [];
+	const srv = http.createServer((req, res) => {
+		let body = "";
+		req.on("data", (c: Buffer) => { body += c.toString(); });
+		req.on("end", () => {
+			const headerValue = req.headers["mcp-protocol-version"];
+			seen.push(Array.isArray(headerValue) ? headerValue[0] : headerValue);
+			const parsed = JSON.parse(body) as { id?: unknown; method?: unknown };
+			// 假服务端故意「协商」到 2025-11-25（与请求的 2025-06-18 不同）——证明薄壳跟踪的是响应而非请求参数。
+			const payload = parsed.id === 1
+				? { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-11-25", serverInfo: { name: "fake", version: "0" } } }
+				: { jsonrpc: "2.0", id: (parsed.id ?? null) as unknown, result: {} };
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(payload));
+		});
+	});
+	await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+	const port = (srv.address() as { port: number }).port;
+	const bridge = startBridge(port, "");
+	t.after(async () => {
+		await bridge.close();
+		srv.close();
+		srv.closeAllConnections?.();
+	});
+	const init = await bridge.send(initialize);
+	assert.equal(init.result?.protocolVersion, "2025-11-25", "假服务端协商 2025-11-25 原样回传");
+	const list = await bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+	assert.deepEqual(list.result, {}, "tools/list 经薄壳往返成功");
+	assert.deepEqual(seen, [undefined, "2025-11-25"], "首个请求无 mcp-protocol-version 头；协商后携带响应的 protocolVersion");
 });

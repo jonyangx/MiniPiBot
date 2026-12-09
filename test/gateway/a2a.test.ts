@@ -258,6 +258,15 @@ test("配置兼容：MINIPIBOT_A2A_SKILLS 优先于 MINIPIBOT_GATEWAY_SKILLS；M
 		assert.deepEqual(config.mcpSkills, ["alpha", "beta"], "MCP 未配名单回落 gatewaySkills");
 		assert.equal(config.gatewayMaxConcurrency, 1);
 		assert.equal(config.gatewayRateLimit, 60);
+		// BRD-021 R4：Gateway 入站单请求超时独立调参（env > config.json > 默认 600000）。
+		assert.equal(config.gatewayRequestTimeoutMs, 600000, "默认 10min（与聊天轮超时解耦）");
+		process.env.MINIPIBOT_GATEWAY_REQUEST_TIMEOUT_MS = "5000";
+		assert.equal(loadConfig().gatewayRequestTimeoutMs, 5000, "env 覆盖生效");
+		delete process.env.MINIPIBOT_GATEWAY_REQUEST_TIMEOUT_MS;
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({ gateway: { requestTimeoutMs: 45000 } }), { mode: 0o600 });
+		assert.equal(loadConfig().gatewayRequestTimeoutMs, 45000, "config.json 分层生效");
+		writeFileSync(path.join(dir, "config.json"), JSON.stringify({ gateway: { requestTimeoutMs: -1 } }), { mode: 0o600 });
+		assert.throws(() => loadConfig(), /requestTimeoutMs/, "schema fail-closed 拒非法值");
 	} finally {
 		for (const k of Object.keys(process.env)) {
 			if (!(k in saved)) delete process.env[k];
