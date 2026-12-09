@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import { log } from "./logger.ts";
@@ -108,20 +109,64 @@ export interface WorkspaceLike {
  * per-root 跨进程互斥锁（CodingWorkspace.run 的单点实现）：
  * <stateDir>/coding-locks/<sha256(root)> wx 文件锁；EEXIST → 「工作区已有任务运行」。
  * 自修 worktree 工作区复用同一把锁，防聊天编码与修复并发进同一棵树。
+ *
+ * 同异步链重入（2026-12 自锁修复）：锁持有状态经 AsyncLocalStorage 沿「同一异步执行链」传播——
+ * router 整轮锁（prompt 内 resource.coding.workspace.run(run)）之下，pi_code_agent / /doc
+ * / 外部引擎 / delegate 子任务再取同一 root 不再 wx（wx 必撞自己持有的文件 → EEXIST 自锁，
+ * 锁文件 pid 恒为宿主自身即此症状）。重入彼此经 tail FIFO 串行（并行 delegate 子任务不在
+ * 同一工作区交叠）；释放由 depth 归零的那一帧负责——正常嵌套是最外层，fire-and-forget
+ * 重入（delegate startSlot 不被 await）是最后完成的重入帧，锁文件不会提前消失。
+ * 并发独立链（另一 chatKey 的编码轮、另一进程）看不到持有状态，照旧 wx 抢锁 fail-fast——
+ * 跨链/跨进程互斥不变量零回退。
  */
+interface RootLockHandle {
+	lockPath: string;
+	/** 持有帧数：外层 1 + 每个在途重入帧 1；归零即删锁文件并关闭句柄。 */
+	depth: number;
+	/** 同链重入 FIFO：重入动作逐个串到 tail 上，不在同工作区交叠。 */
+	tail: Promise<void>;
+	/** 已关闭（锁文件已删）：迟到的陈旧上下文回调再取锁走 wx 正常竞争，不复活句柄。 */
+	closed: boolean;
+}
+
+const rootLockScope = new AsyncLocalStorage<Map<string, RootLockHandle>>();
+
+function closeRootLock(handle: RootLockHandle): void {
+	handle.closed = true;
+	try { fs.rmSync(handle.lockPath, { force: true }); }
+	catch (error) { log.warn("[coding] workspace lock cleanup failed", error); }
+}
+
 export async function withWorkspaceRootLock<T>(stateDir: string, root: string, action: (root: string) => Promise<T>): Promise<T> {
 	const lockDir = path.join(stateDir, "coding-locks");
 	fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
-	const lock = path.join(lockDir, createHash("sha256").update(root).digest("hex"));
-	try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); }
+	const lockPath = path.join(lockDir, createHash("sha256").update(root).digest("hex"));
+	const held = rootLockScope.getStore()?.get(lockPath);
+	if (held && !held.closed) {
+		// 同链重入：不再 wx，动作串到 tail 队尾（与在途重入互斥）。
+		const queued = held.tail.then(() => action(root));
+		held.tail = queued.then(() => undefined, () => undefined);
+		held.depth += 1;
+		try { return await queued; }
+		finally {
+			held.depth -= 1;
+			if (held.depth === 0) closeRootLock(held);
+		}
+	}
+	try { fs.writeFileSync(lockPath, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); }
 	catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("工作区已有任务运行，请稍后重试。");
 		throw error;
 	}
-	try { return await action(root); }
+	const handle: RootLockHandle = { lockPath, depth: 1, tail: Promise.resolve(), closed: false };
+	const store = rootLockScope.getStore();
+	store?.set(lockPath, handle);
+	try {
+		return await rootLockScope.run(store ?? new Map([[lockPath, handle]]), () => action(root));
+	}
 	finally {
-		try { fs.rmSync(lock, { force: true }); }
-		catch (error) { log.warn("[coding] workspace lock cleanup failed", error); }
+		handle.depth -= 1;
+		if (handle.depth === 0) closeRootLock(handle);
 	}
 }
 

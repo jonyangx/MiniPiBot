@@ -1018,6 +1018,47 @@ test("e2e: 同 workspace 第二笔委派报忙（BRD-003 R2 锁互斥）", async
 	}
 });
 
+// 自锁修复回归（2026-12）：router prompt 整轮包在 resource.coding.workspace.run 内（router.ts:651），
+// 轮内 pi_code_agent 再取同一 root 曾必撞自己持有的锁文件（EEXIST「工作区已有任务运行」）。
+// 同链重入修复后：整轮锁内委派走正常路径，不再自撞。
+test("e2e: 整轮 workspace 锁内 pi_code_agent 可重入（自锁修复回归）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-reentry-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.codingTimeoutMs = 300; // 缩短编码预算，加速用例
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-reentry";
+	const workspace = new CodingWorkspace(config, key);
+	// 挂起式子会话：prompt 永不完成（abort 仅解除挂起、不产文本）——超时后走失败摘要路径（无 LLM）
+	let releasePrompt: (() => void) | undefined;
+	const factory: CodingSessionFactory = async () => ({
+		sessionManager: { getSessionId: () => "hang", getSessionFile: () => undefined } as never,
+		getContextUsage: () => undefined,
+		messages: [],
+		subscribe: (() => () => {}) as TurnSession["subscribe"],
+		prompt: (async () => { await new Promise<void>((resolve) => { releasePrompt = resolve; }); }) as TurnSession["prompt"],
+		abort: (async () => { releasePrompt?.(); }) as TurnSession["abort"],
+		waitForIdle: (async () => {}) as TurnSession["waitForIdle"],
+		dispose: (async () => {}) as TurnSession["dispose"],
+	} as unknown as TurnSession);
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, codingSessionFactory: factory });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "pi_code_agent")!;
+		// router.ts:651 同款形态：整轮对话包在 workspace.run 内
+		const result = await workspace.run(() => tool.execute("id", { task: "写一个 hello 模块并验证" })) as { content: { text: string }[] };
+		const text = result.content[0].text;
+		assert.doesNotMatch(text, /工作区已有任务运行/, "同链重入不再自撞锁");
+		assert.match(text, /工作区 /, "宿主标注工作区路径头部");
+		assert.match(text, /编码任务超时/, "走正常委派路径（超时失败摘要）");
+	} finally {
+		resource.detach?.(); await resource.session.dispose(); resource.shutdown?.();
+		releasePrompt?.();
+	}
+});
+
 // 方案一 item2 双面钉死：编码会话 SDK 技能段含已装 skill、read 按绝对路径可达技能正文、write 仍拒（工作区边界不变）
 test("e2e: 编码会话技能挂载——read 可达 <stateDir>/skills 正文、write 拒绝", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-skills-"));

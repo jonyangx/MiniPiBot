@@ -150,6 +150,8 @@ export async function runPiCodingAgent(
 	const trimmed = task.trim();
 	if (!trimmed) return `${ICON.warn} 请写明编码任务。`;
 	// workspace.run 锁：委派互斥（同 workspace 的委派与 /doc pack 等共享目录操作串行）。
+	// router 整轮锁（prompt 的 resource.coding.workspace.run(run)）之下为同链重入——
+	// withWorkspaceRootLock 直接放行，不再自撞自己持有的锁文件（EEXIST 自锁已修）。
 	return await workspace.run(async (root) => {
 		const allTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.codingTimeoutMs, opts.readOnly ? undefined : deps.bashGate);
 		const customTools = opts.readOnly ? allTools.filter((tool) => READ_ONLY_TOOL_NAMES.has(tool.name)) : allTools;
