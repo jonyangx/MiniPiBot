@@ -24,12 +24,18 @@ function setup(over: {
 	now?: () => number;
 	turns?: number;
 	toolCalls?: number;
+	traceCooldownMin?: number;
+	dailyProposals?: number;
+	skipCooldownHours?: number;
 } = {}) {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-skill-"));
 	const config = fakeConfig(dir);
 	config.skillReflection = true;
 	config.skillReflectionTurns = over.turns ?? 10;
 	config.skillReflectionToolCalls = over.toolCalls ?? 10;
+	config.skillReflectionTraceCooldownMin = over.traceCooldownMin ?? 120;
+	config.skillReflectionDailyProposals = over.dailyProposals ?? 2;
+	config.skillReflectionSkipCooldownHours = over.skipCooldownHours ?? 24;
 	const notified: Array<{ chatKey: string; text: string }> = [];
 	const reflection = new SkillReflection({
 		config,
@@ -133,8 +139,10 @@ test("后台构建失败会通知用户，排除故障后可以重新采纳原�
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	await reflection.reflect("k", memory);
 	// BRD-006 R6：状态在 config.json 运行段——用「config.json 是目录」迫使写入失败（模拟构建故障）。
+	// 注：提案计数（2026-12 提频治理）已在 reflect 阶段写出 config.json 文件，先删除再换成目录。
 	const state = path.join(dir, "config.json");
 	const file = path.join(dir, "skills", "weather-report", "SKILL.md");
+	rmSync(state, { force: true });
 	mkdirSync(state, { recursive: true });
 	assert.match(await reflection.adopt("k"), /将在后台构建/);
 	await reflection.waitForBuilds();
@@ -148,8 +156,8 @@ test("后台构建失败会通知用户，排除故障后可以重新采纳原�
 	assert.match(notified[2]!.text, /已创建 skill/);
 });
 
-test("skip 与 never：skip 不记忆可再提；never 永久拒绝", async (t) => {
-	const { dir, reflection, notified } = setup();
+test("skip 与 never：冷却关闭（0）时 skip 不记忆可再提；never 永久拒绝", async (t) => {
+	const { dir, reflection, notified } = setup({ skipCooldownHours: 0 });
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	await reflection.reflect("k", memory);
 	assert.match(reflection.skip("k"), /已跳过/);
@@ -395,11 +403,12 @@ test("轨迹反思产出提案走同一管线：待决 + 通知 + adopt 可采�
 	assert.ok(existsSync(path.join(dir, "skills", "complex-task-fix", "SKILL.md")));
 });
 
-test("轨迹冷却：同 chat 30min 内第二个复杂轮不再调 LLM；越过冷却恢复", async (t) => {
+test("轨迹冷却：同 chat 冷却内第二个复杂轮不再调 LLM；越过冷却恢复（traceCooldownMin=30）", async (t) => {
 	let now = 1_773_000_000_000;
 	let asks = 0;
 	const { dir, reflection } = setup({
 		toolCalls: 1,
+		traceCooldownMin: 30,
 		now: () => now,
 		ask: async () => { asks++; return '{"proposals":[]}'; },
 	});
@@ -416,6 +425,79 @@ test("轨迹冷却：同 chat 30min 内第二个复杂轮不再调 LLM；越过�
 	await flush();
 	assert.equal(asks, 2, "越过冷却恢复反思");
 	detach();
+});
+
+test("轨迹冷却可配：traceCooldownMin=0 关闭冷却，连续复杂轮都反思", async (t) => {
+	let asks = 0;
+	const { dir, reflection } = setup({
+		toolCalls: 1,
+		traceCooldownMin: 0,
+		ask: async () => { asks++; return '{"proposals":[]}'; },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { session, fire } = fakeSession(toolTurnMessages([{ name: "bash" }]));
+	const detach = reflection.attach(session, "k", memory);
+	fire();
+	await flush();
+	fire();
+	await flush();
+	assert.equal(asks, 2, "冷却关闭时连续复杂轮都触发反思");
+	detach();
+});
+
+test("skip 冷却（2026-12 门槛）：skip 后冷却期内不再反思，跨重启仍生效；冷却过后恢复", async (t) => {
+	let now = 1_773_000_000_000;
+	let asks = 0;
+	const { dir, reflection } = setup({
+		dailyProposals: 0, // 隔离每日上限，单测 skip 冷却
+		now: () => now,
+		ask: async () => { asks++; return JSON.stringify({ proposals: [proposal] }); },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	await reflection.reflect("k", memory);
+	assert.match(reflection.skip("k"), /已跳过本次提案，24 小时内不再提议/);
+	await reflection.reflect("k", memory);
+	assert.equal(asks, 1, "skip 冷却期内不再反思（ask 未被调用）");
+	// 持久化：新实例（同一 stateDir，跨重启语义）仍受冷却约束——skippedAt 存 reflection.state
+	const re = new SkillReflection({
+		config: fakeConfig(dir),
+		ask: async () => { asks++; return JSON.stringify({ proposals: [proposal] }); },
+		notify: async () => {},
+		now: () => now,
+	});
+	await re.reflect("k", memory);
+	assert.equal(asks, 1, "skip 冷却持久化，跨实例生效");
+	now += 25 * 60 * 60 * 1000;
+	await re.reflect("k", memory);
+	assert.equal(asks, 2, "冷却过后恢复反思");
+});
+
+test("每日提案上限（2026-12 门槛）：达上限当天不再反思，跨天重置；空提案轮不消耗额度", async (t) => {
+	let now = 1_773_000_000_000;
+	let asks = 0;
+	let response = JSON.stringify({ proposals: [proposal] });
+	const { dir, reflection } = setup({
+		dailyProposals: 2,
+		skipCooldownHours: 0, // 隔离 skip 冷却
+		now: () => now,
+		ask: async () => { asks++; return response; },
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	await reflection.reflect("k", memory);
+	reflection.skip("k");
+	await reflection.reflect("k", memory);
+	reflection.skip("k");
+	assert.equal(asks, 2, "两个提案消耗当日额度");
+	await reflection.reflect("k", memory);
+	assert.equal(asks, 2, "达到每日上限不再反思（ask 未被调用）");
+	// 跨天重置；空提案轮（parseProposal 失败）不消耗额度
+	now += 24 * 60 * 60 * 1000;
+	response = '{"proposals":[]}';
+	await reflection.reflect("k", memory);
+	assert.equal(asks, 3, "跨天重置后恢复反思（空提案轮）");
+	response = JSON.stringify({ proposals: [proposal] });
+	await reflection.reflect("k", memory);
+	assert.equal(asks, 4, "空提案轮不消耗额度，同天仍可提案");
 });
 
 test("轨迹反思不要求重复请求证据：空记忆 + 单请求即可", async (t) => {

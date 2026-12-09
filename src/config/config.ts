@@ -107,10 +107,16 @@ export interface AppConfig {
 	memoryHistory: boolean;
 	/** skill 反思：记忆中反复出现的任务触发反思并向用户提议沉淀为 skill，默认开启 */
 	skillReflection: boolean;
-	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆） */
+	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆）；默认 20 */
 	skillReflectionTurns: number;
-	/** 复杂轮次轨迹反思（Hermes 式事后审查）：单轮工具调用 ≥ N 次即触发一次轨迹复盘（reflection.enabled 总开关下）；默认 10 */
+	/** 复杂轮次轨迹反思（Hermes 式事后审查）：单轮工具调用 ≥ N 次即触发一次轨迹复盘（reflection.enabled 总开关下）；默认 15 */
 	skillReflectionToolCalls: number;
+	/** 复杂轮轨迹反思冷却（分钟）：同 chat 两次轨迹反思的最小间隔，防复杂轮密集时反复 LLM 反思；0 = 关闭；默认 120 */
+	skillReflectionTraceCooldownMin: number;
+	/** 每 chat 每日 skill 提案上限（当天产出过 N 个提案后不再反思，次日重置）；0 = 不限；默认 2 */
+	skillReflectionDailyProposals: number;
+	/** /skill skip 提案冷却（小时）：跳过后该会话冷却期内不再反思（持久化，跨重启生效）；0 = 关闭（跳过不记忆）；默认 24 */
+	skillReflectionSkipCooldownHours: number;
 	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
 	execReviewer: boolean;
 	/** BRD-006 R2：副作用后置校验追加清单（union 只增不减；空值回落默认）。 */
@@ -502,8 +508,12 @@ export function loadConfig(): AppConfig {
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
 		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
-		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 10),
-		skillReflectionToolCalls: layeredInt("MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "reflection", "toolCalls", 10),
+		// 2026-12 提频治理：轮数节奏 10→20、复杂轮阈值 10→15；新增三道门槛（轨迹冷却/每日提案上限/skip 冷却）。
+		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 20),
+		skillReflectionToolCalls: layeredInt("MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "reflection", "toolCalls", 15),
+		skillReflectionTraceCooldownMin: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN", "reflection", "traceCooldownMin", 120, 0, 1440),
+		skillReflectionDailyProposals: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS", "reflection", "dailyProposals", 2, 0, 50),
+		skillReflectionSkipCooldownHours: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS", "reflection", "skipCooldownHours", 24, 0, 720),
 		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
 		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
 		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),

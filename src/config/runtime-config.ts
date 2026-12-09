@@ -261,7 +261,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT, retentionDays: INT_IN(0, 3650) },
 	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23), maxTotalMiB: INT_IN(0, 1048576) },
 	limits: { toolCallLimit: POSITIVE_INT, toolResultMaxChars: POSITIVE_INT },
-	reflection: { enabled: BOOL, turns: POSITIVE_INT, toolCalls: POSITIVE_INT },
+	reflection: { enabled: BOOL, turns: POSITIVE_INT, toolCalls: POSITIVE_INT, traceCooldownMin: INT_IN(0, 1440), dailyProposals: INT_IN(0, 50), skipCooldownHours: INT_IN(0, 720) },
 	selfRepair: {
 		enabled: BOOL, timeoutMs: POSITIVE_INT, bootTimeoutS: INT_IN(10, 300), reviewTtlMs: POSITIVE_INT,
 		dailyQuota: POSITIVE_INT, cooldownDays: POSITIVE_INT, maxPerFingerprint: POSITIVE_INT, verifyTimeoutS: INT_IN(10, 600),
@@ -459,6 +459,9 @@ const HOT_ENV: Record<string, string> = {
 	"reflection.enabled": "MINIPIBOT_SKILL_REFLECTION",
 	"reflection.turns": "MINIPIBOT_SKILL_REFLECTION_TURNS",
 	"reflection.toolCalls": "MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS",
+	"reflection.traceCooldownMin": "MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN",
+	"reflection.dailyProposals": "MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS",
+	"reflection.skipCooldownHours": "MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS",
 	"approval.resume": "MINIPIBOT_APPROVAL_RESUME",
 	// BRD-008 B：新段热键（60s sweeper + retire 重建生效；mcp 结构变更经会话 retire 重建生效——
 	// 工厂列表按会话装配，无需进程重启；OBSP-6 口径写入 mcp-assembly 与 doctor 提示）。
@@ -488,6 +491,9 @@ export function reloadHotConfig(stateDir: string, config: {
 	skillReflection: boolean;
 	skillReflectionTurns: number;
 	skillReflectionToolCalls: number;
+	skillReflectionTraceCooldownMin: number;
+	skillReflectionDailyProposals: number;
+	skillReflectionSkipCooldownHours: number;
 	approvalResume: boolean;
 	webSearchMaxResults: number;
 	webExtractMaxUrls: number;
@@ -610,6 +616,10 @@ export function reloadHotConfig(stateDir: string, config: {
 	hotInt("panel.retentionDays", "panel", "retentionDays", config.panelRetentionDays, (v) => { config.panelRetentionDays = v; });
 	hotInt("agents.maxParallelSubtasks", "agents", "maxParallelSubtasks", config.maxParallelSubtasks, (v) => { config.maxParallelSubtasks = v; });
 	hotInt("mcp.maxInFlight", "mcp", "maxInFlight", config.mcpMaxInFlight, (v) => { config.mcpMaxInFlight = v; });
+	// reflection.* 提频门槛（2026-12）：轨迹冷却 / 每日提案上限 / skip 冷却（0=关闭，schema INT_IN(0,…) 放行）。
+	hotInt("reflection.traceCooldownMin", "reflection", "traceCooldownMin", config.skillReflectionTraceCooldownMin, (v) => { config.skillReflectionTraceCooldownMin = v; });
+	hotInt("reflection.dailyProposals", "reflection", "dailyProposals", config.skillReflectionDailyProposals, (v) => { config.skillReflectionDailyProposals = v; });
+	hotInt("reflection.skipCooldownHours", "reflection", "skipCooldownHours", config.skillReflectionSkipCooldownHours, (v) => { config.skillReflectionSkipCooldownHours = v; });
 	if (changed.length) log.info("[config] 热加载生效", { keys: changed.join(",") });
 	return changed;
 }

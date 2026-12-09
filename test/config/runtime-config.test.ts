@@ -308,7 +308,7 @@ test("loadConfig 运行段不进分层（approval.always/models.enabled 等由�
 
 test("reloadHotConfig：config.json 变更原地更新（返回变更键）；env 显式设置不覆盖；无效 config.json 跳过", (t) => {
 	const dir = tmp(t);
-	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "skillReflectionTraceCooldownMin" | "skillReflectionDailyProposals" | "skillReflectionSkipCooldownHours" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
@@ -316,6 +316,9 @@ test("reloadHotConfig：config.json 变更原地更新（返回变更键）；en
 		skillReflection: true,
 		skillReflectionTurns: 10,
 		skillReflectionToolCalls: 10,
+		skillReflectionTraceCooldownMin: 120,
+		skillReflectionDailyProposals: 2,
+		skillReflectionSkipCooldownHours: 24,
 		approvalResume: true,
 		webSearchMaxResults: 5,
 		webExtractMaxUrls: 3,
@@ -381,7 +384,7 @@ test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒�
 
 test("reloadHotConfig approval.resume：config.json 变更原地更新（返回变更键）；重跑无变更；env 显式设置不覆盖", (t) => {
 	const dir = tmp(t);
-	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
+	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "skillReflectionTraceCooldownMin" | "skillReflectionDailyProposals" | "skillReflectionSkipCooldownHours" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
 		bashAllowlist: ["uptime"],
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
@@ -389,6 +392,9 @@ test("reloadHotConfig approval.resume：config.json 变更原地更新（返回�
 		skillReflection: true,
 		skillReflectionTurns: 10,
 		skillReflectionToolCalls: 10,
+		skillReflectionTraceCooldownMin: 120,
+		skillReflectionDailyProposals: 2,
+		skillReflectionSkipCooldownHours: 24,
 		approvalResume: true,
 		webSearchMaxResults: 5,
 		webExtractMaxUrls: 3,

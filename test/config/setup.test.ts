@@ -467,6 +467,31 @@ test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", ()
 	}
 });
 
+test("loadConfig: skill 反思提频治理默认阈值（2026-12：turns=20 / toolCalls=15 / 轨迹冷却 120min / 每日提案上限 2 / skip 冷却 24h）", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-reflect-"));
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	const prev = process.env.MINIPIBOT_STATE_DIR;
+	const reflectionEnv = ["MINIPIBOT_SKILL_REFLECTION_TURNS", "MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN", "MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS", "MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS"];
+	const saved = reflectionEnv.map((k) => process.env[k]);
+	for (const k of reflectionEnv) delete process.env[k];
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		const c = loadConfig();
+		assert.equal(c.skillReflectionTurns, 20);
+		assert.equal(c.skillReflectionToolCalls, 15);
+		assert.equal(c.skillReflectionTraceCooldownMin, 120);
+		assert.equal(c.skillReflectionDailyProposals, 2);
+		assert.equal(c.skillReflectionSkipCooldownHours, 24);
+	} finally {
+		if (prev === undefined) delete process.env.MINIPIBOT_STATE_DIR;
+		else process.env.MINIPIBOT_STATE_DIR = prev;
+		reflectionEnv.forEach((k, i) => {
+			if (saved[i] === undefined) delete process.env[k];
+			else process.env[k] = saved[i]!;
+		});
+	}
+});
+
 test("enabled 模型列表（BRD-006 R6 config.json 段）：enableModel 去重、readEnabledModels 跳过非法条目", async (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-en-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

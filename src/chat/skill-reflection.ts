@@ -21,13 +21,19 @@ import { normalizeScriptNewlines } from "../infra/platform.ts";
  *   构建完成的新 skill 在新会话自动加载。
  *
  * 两条触发车道：
- * - 轮数节奏：每 N 个完整对话轮（`MINIPIBOT_SKILL_REFLECTION_TURNS`）看最近请求与记忆，
+ * - 轮数节奏：每 N 个完整对话轮（`MINIPIBOT_SKILL_REFLECTION_TURNS`，默认 20）看最近请求与记忆，
  *   找跨请求的重复任务模式；
  * - 复杂轮轨迹（2026-12，Hermes 式事后审查）：单轮工具调用 ≥
- *   `MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS`（默认 10）即触发一次轨迹复盘——
+ *   `MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS`（默认 15）即触发一次轨迹复盘——
  *   宿主从 transcript 提取有界执行轨迹摘要（工具×次数×错误 + 失败采样），LLM 提炼
- *   「踩过的坑」进草稿注意事项；同 chat 30min 冷却防每轮一次 LLM 调用。
+ *   「踩过的坑」进草稿注意事项。
  *   两条车道共用同一提案/采纳管线与全部安全边界。
+ *
+ * 提频门槛（2026-12，治理「可沉淀模式提案过于频繁」；全部热键）：
+ * - 轨迹冷却：同 chat 两次轨迹反思最小间隔 `reflection.traceCooldownMin`（默认 120 分钟，0=关）；
+ * - 每日提案上限：每 chat 当天产出 ≥ `reflection.dailyProposals`（默认 2，0=不限）个提案后不再反思，跨天重置；
+ * - skip 冷却：`/skill skip` 后该会话 `reflection.skipCooldownHours`（默认 24，0=关闭不记忆）内不再反思——
+ *   三道闸都在 LLM 调用之前（不付成本），skip 冷却与每日计数持久化在 reflection.state（跨重启生效）。
  *
  * 安全边界：
  * - 提案内容（LLM 生成）在聊天中完整展示给用户，采纳即「用户已审阅」——与
@@ -60,8 +66,6 @@ const MAX_REQUEST_CHARS = 500;
 /** 轨迹反思输入上限：失败采样条数与单条字符（prompt 体积有界——Pi/云费双护栏）。 */
 const MAX_ERROR_SAMPLES = 3;
 const MAX_ERROR_SAMPLE_CHARS = 300;
-/** 同 chat 两次轨迹反思的最小间隔（成本护栏——复杂轮密集时防每轮一次 LLM 调用）。 */
-const TRACE_COOLDOWN_MS = 30 * 60 * 1000;
 
 /**
  * 复杂轮次执行轨迹摘要（宿主确定性提取，喂给反思 LLM 的引用材料）：
@@ -222,6 +226,11 @@ interface AdoptedSkill { name: string; scriptHash?: string }
 interface ChatReflectionState {
 	adopted: (AdoptedSkill | string)[]; // string 旧格式兼容读取
 	rejected: string[];
+	/** /skill skip 时间戳（skip 冷却依据；旧状态无此字段 = 未冷却）。 */
+	skippedAt?: number;
+	/** 每日提案计数（proposalDay = 本地日期串，跨天重置）。 */
+	proposalDay?: string;
+	proposalCount?: number;
 }
 
 export interface SkillReflectionOptions {
@@ -266,6 +275,8 @@ export class SkillReflection {
 	private enabled(): boolean { return this.opts.config.skillReflection; }
 	get cadence(): number { return this.opts.config.skillReflectionTurns; }
 	get traceThreshold(): number { return this.opts.config.skillReflectionToolCalls; }
+	/** 轨迹反思冷却（reflection.traceCooldownMin，0=关闭——复杂轮密集时防反复 LLM 反思）。 */
+	get traceCooldownMs(): number { return this.opts.config.skillReflectionTraceCooldownMin * 60_000; }
 
 	/** 对话完整结束后计一次，工具调用和 SDK 重试共用同一轮。复杂轮（工具调用 ≥ 阈值）
 	 * 改走轨迹反思车道（Hermes 式事后审查），不占轮数节奏——该轮已由轨迹复盘覆盖。 */
@@ -288,10 +299,12 @@ export class SkillReflection {
 		});
 	}
 
-	/** 复杂轮次轨迹反思（同 chat 冷却去抖；提案/采纳管线与安全边界与轮数反思共用）。 */
+	/** 复杂轮次轨迹反思（同 chat 冷却去抖，冷却分钟数经 reflection.traceCooldownMin 配置、0=关；
+	 * 提案/采纳管线与安全边界与轮数反思共用）。 */
 	async reflectTrace(chatKey: string, memory: Pick<MemoryScope, "appendSystemPrompt">, trace: TurnTrace, requests: readonly string[] = []): Promise<void> {
+		const cooldown = this.traceCooldownMs;
 		const last = this.traceAt.get(chatKey) ?? 0;
-		if (this.now() - last < TRACE_COOLDOWN_MS) return;
+		if (cooldown > 0 && this.now() - last < cooldown) return;
 		this.traceAt.set(chatKey, this.now());
 		await this.reflect(chatKey, memory, requests, trace);
 	}
@@ -299,6 +312,15 @@ export class SkillReflection {
 	async reflect(chatKey: string, memory: Pick<MemoryScope, "appendSystemPrompt">, requests: readonly string[] = [], trace?: TurnTrace): Promise<void> {
 		const pending = this.pending.get(chatKey);
 		if (!this.enabled() || this.builds.has(chatKey) || this.reflecting.has(chatKey) || (pending && pending.expiresAt > this.now())) return;
+		// 门槛限制（2026-12 提频治理）：/skill skip 冷却期内不再反思；当日提案数达上限不再反思。
+		// 两道闸都在 ask 之前（不付 LLM 调用）；skip 冷却与计数持久化在 reflection.state，跨重启生效。
+		const skipHours = this.opts.config.skillReflectionSkipCooldownHours;
+		if (skipHours > 0) {
+			const skippedAt = this.readChats()[chatKey]?.skippedAt;
+			if (typeof skippedAt === "number" && this.now() - skippedAt < skipHours * 3_600_000) return;
+		}
+		const cap = this.opts.config.skillReflectionDailyProposals;
+		if (cap > 0 && this.dailyProposalCount(chatKey) >= cap) return;
 		const snapshot = memory.appendSystemPrompt.join("\n").trim();
 		// 轨迹本身就是证据，单轮复杂任务即可反思（轮数车道才要求 ≥2 次请求的重复证据）。
 		if (!trace && !snapshot && requests.length < 2) return;
@@ -308,6 +330,7 @@ export class SkillReflection {
 			const proposal = this.parseProposal(raw, chatKey);
 			if (!proposal) return;
 			this.pending.set(chatKey, { proposal, expiresAt: this.now() + PENDING_TTL_MS });
+			this.recordProposal(chatKey);
 			await this.notify(chatKey, this.proposalText(proposal));
 		} catch (err) {
 			log.warn("[skill-reflection] 反思失败:", err);
@@ -407,11 +430,18 @@ export class SkillReflection {
 		await this.notify(chatKey, reply);
 	}
 
-	/** 跳过本次提案（不记忆，反思之后可能再提）。 */
+	/** 跳过本次提案：冷却期（reflection.skipCooldownHours，持久化）内该会话不再反思；
+	 * 冷却关闭（0）时不记忆，反思之后可能再提。 */
 	skip(chatKey: string): string {
 		const running = this.builds.get(chatKey);
 		if (running) return this.buildingText(running.name);
 		if (!this.pending.delete(chatKey)) return `${ICON.info} 当前没有待决的 skill 提案。`;
+		const hours = this.opts.config.skillReflectionSkipCooldownHours;
+		if (hours > 0) {
+			try { this.mutateState(chatKey, (s) => { s.skippedAt = this.now(); }); }
+			catch (err) { log.warn("[skill-reflection] skip 冷却保存失败:", err); }
+			return `${ICON.ok} 已跳过本次提案，${hours} 小时内不再提议。`;
+		}
 		return `${ICON.ok} 已跳过本次提案（之后反思可能再次提议）。`;
 	}
 
@@ -459,6 +489,30 @@ export class SkillReflection {
 	}
 
 	/* ---------------- 内部 ---------------- */
+
+	/** 本地时区日期串（每日提案计数键，跨天自然重置）。 */
+	private dayString(ts: number): string {
+		const d = new Date(ts);
+		return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+	}
+
+	private dailyProposalCount(chatKey: string): number {
+		const s = this.readChats()[chatKey];
+		if (!s || s.proposalDay !== this.dayString(this.now())) return 0;
+		return s.proposalCount ?? 0;
+	}
+
+	/** 提案产出后计数（每日上限依据）；计数写失败只记日志——不否定已产出的提案。 */
+	private recordProposal(chatKey: string): void {
+		if (this.opts.config.skillReflectionDailyProposals <= 0) return;
+		try {
+			this.mutateState(chatKey, (s) => {
+				const today = this.dayString(this.now());
+				if (s.proposalDay === today) s.proposalCount = (s.proposalCount ?? 0) + 1;
+				else { s.proposalDay = today; s.proposalCount = 1; }
+			});
+		} catch (err) { log.warn("[skill-reflection] 提案计数保存失败:", err); }
+	}
 
 	private skillsDirOf(name: string): string {
 		// skillName 已过 SKILL_NAME_RE（无路径分隔/点），目录拼接安全。
@@ -518,7 +572,8 @@ export class SkillReflection {
 		}
 		lines.push(
 			"",
-			"分析要求：",
+			"分析要求（宁缺毋滥——提案频率已有每日上限，只为真正值得沉淀的模式付出一次提案）：",
+			"0. 只为「高度可复用、值得固化为固定流程」的任务模式提案：一次性请求、临时探索、用户明确说不需要固化的、与已有 skills/已采纳重复的，都不要提案；拿不准就返回空数组。",
 			evidenceRule,
 			"2. 给出重复证据和可复用的最佳做法。提案与草稿只保留通用流程，省去账号、私有数据和凭据。",
 			"3. 为最值得沉淀的一个草拟 skill 正文（Markdown，不要 YAML frontmatter）：写清「何时使用」「执行步骤」「注意事项」，供后续会话照做。",
