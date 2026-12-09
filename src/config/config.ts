@@ -173,6 +173,8 @@ export interface AppConfig {
 	a2aServerPort: number;
 	/** A2A server 绑定地址（默认 127.0.0.1；非 loopback 绑定强制要求 a2aServerToken） */
 	a2aServerBind: string;
+	/** A2A server 可选对外公网/反代 URL（如 https://bot.example.com；配置后 agent card url 固定返回该值） */
+	a2aPublicUrl?: string;
 	/** A2A server Bearer token（Authorization: Bearer <token>） */
 	a2aServerToken: string;
 	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝；空 = 回落 gatewaySkills） */
@@ -373,7 +375,9 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 			const name = entry.slice(0, eq).trim();
 			let target = entry.slice(eq + 1).trim();
 			let token: string | undefined;
-			const at = target.lastIndexOf("@");
+			const schemeEnd = target.indexOf("://");
+			// 首个 `@`（在 scheme:// 之后）作为 url 与 token 分隔符，允许 token 自身包含 `@`。
+			const at = schemeEnd >= 0 ? target.indexOf("@", schemeEnd + 3) : -1;
 			if (at > 0 && target.startsWith("http")) {
 				token = target.slice(at + 1);
 				target = target.slice(0, at);
@@ -575,10 +579,43 @@ export function loadConfig(): AppConfig {
 		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
 		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
 			defaultAllowlist(platformId())), // BRD-013 R3：Linux 四条原文不变；darwin/windows 平台默认
-		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
-		a2aServerPort: intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf),
-		a2aServerBind: envf("MINIPIBOT_A2A_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
-		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", ""),
+		a2aAgents: (() => {
+			const rawEnv = envf("MINIPIBOT_A2A_AGENTS", "").trim();
+			if (rawEnv) return parseA2aAgents(rawEnv);
+			const fromCfg = fromJson("a2a", "agents");
+			if (!Array.isArray(fromCfg)) return [];
+			return fromCfg.map((item) => {
+				const rec = item as { name: string; baseUrl: string; tokenEnv?: string };
+				const resolved = rec.tokenEnv ? envf(rec.tokenEnv, "").trim() : "";
+				return {
+					name: rec.name.trim(),
+					baseUrl: rec.baseUrl.replace(/\/+$/, ""),
+					token: resolved || undefined,
+				};
+			});
+		})(),
+		a2aServerPort: (() => {
+			const rawEnv = envf("MINIPIBOT_A2A_SERVER_PORT", "").trim();
+			if (rawEnv) return intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf);
+			const cfgPort = fromJson("gateway", "a2aServerPort");
+			return typeof cfgPort === "number" ? cfgPort : 0;
+		})(),
+		a2aServerBind: (() => {
+			const rawEnv = envf("MINIPIBOT_A2A_SERVER_BIND", "").trim();
+			if (rawEnv) return rawEnv;
+			const cfgBind = fromJson("gateway", "a2aServerBind");
+			return typeof cfgBind === "string" && cfgBind.trim() ? cfgBind.trim() : "127.0.0.1";
+		})(),
+		a2aPublicUrl: (() => {
+			const raw = envf("MINIPIBOT_A2A_PUBLIC_URL", "").trim()
+				|| (typeof fromJson("gateway", "a2aPublicUrl") === "string" ? String(fromJson("gateway", "a2aPublicUrl")).trim() : "");
+			if (!raw) return undefined;
+			if (!/^https?:\/\/\S+$/.test(raw) || raw.includes("@")) {
+				throw new Error(`MINIPIBOT_A2A_PUBLIC_URL/gateway.a2aPublicUrl 必须为有效 http(s) URL 且不含 @: ${raw}`);
+			}
+			return raw.replace(/\/+$/, "");
+		})(),
+		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", "").trim(),
 		// BRD-015 Gateway 配置段（config.json gateway.* 分层；token 仅 env——schema 拒绝明文写盘）。
 		gatewayToken: envf("MINIPIBOT_GATEWAY_TOKEN", "").trim(),
 		gatewayMaxConcurrency: layeredIntInRange("MINIPIBOT_GATEWAY_MAX_CONCURRENCY", "gateway", "maxConcurrency", 1, 1, 4),
@@ -586,9 +623,19 @@ export function loadConfig(): AppConfig {
 		// BRD-021 R4：Gateway 入站单请求超时独立调参（env > config.json > 默认 10min；chat 轮超时不再承担入站预算）。
 		gatewayRequestTimeoutMs: layeredInt("MINIPIBOT_GATEWAY_REQUEST_TIMEOUT_MS", "gateway", "requestTimeoutMs", 600000),
 		gatewayAllowedOrigins: layeredList("MINIPIBOT_MCP_ALLOWED_ORIGINS", "gateway", "allowedOrigins", []),
-		mcpServerPort: intInRange("MINIPIBOT_MCP_SERVER_PORT", 0, 0, 65535, envf),
-		mcpServerBind: envf("MINIPIBOT_MCP_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
-		mcpServerToken: envf("MINIPIBOT_MCP_SERVER_TOKEN", ""),
+		mcpServerPort: (() => {
+			const rawEnv = envf("MINIPIBOT_MCP_SERVER_PORT", "").trim();
+			if (rawEnv) return intInRange("MINIPIBOT_MCP_SERVER_PORT", 0, 0, 65535, envf);
+			const cfgPort = fromJson("gateway", "mcpServerPort");
+			return typeof cfgPort === "number" ? cfgPort : 0;
+		})(),
+		mcpServerBind: (() => {
+			const rawEnv = envf("MINIPIBOT_MCP_SERVER_BIND", "").trim();
+			if (rawEnv) return rawEnv;
+			const cfgBind = fromJson("gateway", "mcpServerBind");
+			return typeof cfgBind === "string" && cfgBind.trim() ? cfgBind.trim() : "127.0.0.1";
+		})(),
+		mcpServerToken: envf("MINIPIBOT_MCP_SERVER_TOKEN", "").trim(),
 		mcpExposePrompts: layeredBool("MINIPIBOT_MCP_EXPOSE_PROMPTS", "gateway", "exposePrompts", false),
 		gatewaySkills: normalizeSkillNames(layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", [])),
 		// skill 名单分层（BRD-015 R6）：协议显式名单（env > config.json）→ 全局 gatewaySkills 回落。

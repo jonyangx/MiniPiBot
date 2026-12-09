@@ -21,6 +21,18 @@ const MAX_REPLY_CHARS = 20_000;
 const MAX_INSTRUCTION_CHARS = 16 * 1024;
 const SAFE_HOST_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
 
+/** host:port 格式化（无括号 IPv6 地址自动补方括号，确保可解析为合法 URL）。 */
+function formatHostPort(bind: string, port: number): string {
+	const host = bind.includes(":") && !bind.startsWith("[") ? `[${bind}]` : bind;
+	return `${host}:${port}`;
+}
+
+/** 从 X-Forwarded-Proto 解析协议（仅认严格 http/https，防伪造任意 scheme）。 */
+function forwardedProto(raw: string | string[] | undefined): "http" | "https" | undefined {
+	const first = (Array.isArray(raw) ? raw[0] : raw)?.split(",")[0]?.trim().toLowerCase();
+	return first === "https" || first === "http" ? first : undefined;
+}
+
 export interface A2aAdapterOptions {
 	/** 暴露名单（协议子集；由 gateway 配置解析） */
 	skills: string[];
@@ -31,6 +43,8 @@ export interface A2aAdapterOptions {
 	/** agent card url 回退（host 头缺失时用 bind:port 拼接） */
 	bind: string;
 	port: number;
+	/** 可选：显式对外公网/反代 URL（如 https://bot.example.com）；配置后 agent card url 固定返回该值 */
+	publicUrl?: string;
 }
 
 interface A2aTask {
@@ -193,9 +207,12 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 			const url = ctx.pathname;
 			// agent card：两个 well-known 路径同卡（0.3 agent-card.json / 0.2 agent.json——客户端探测两路径）。
 			if (ctx.req.method === "GET" && (url === "/.well-known/agent-card.json" || url === "/.well-known/agent.json")) {
-				const rawHost = ctx.req.headers.host?.trim();
-				const safeHost = rawHost && SAFE_HOST_RE.test(rawHost) ? rawHost : `${opts.bind}:${opts.port}`;
-				const endpoint = `http://${safeHost}`;
+				const endpoint = opts.publicUrl || (() => {
+					const rawHost = ctx.req.headers.host?.trim();
+					const safeHost = rawHost && SAFE_HOST_RE.test(rawHost) ? rawHost : formatHostPort(opts.bind, opts.port);
+					const proto = forwardedProto(ctx.req.headers["x-forwarded-proto"]) ?? "http";
+					return `${proto}://${safeHost}`;
+				})();
 				respondJson(ctx, 200, JSON.stringify(agentCard(endpoint)));
 				return;
 			}

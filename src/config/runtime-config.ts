@@ -214,6 +214,22 @@ const INT_IN = (min: number, max: number) => (v: unknown): boolean =>
 	typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
 /** 角色化模型键（"provider/id"，与 models.enabled 条目同格式；多模型自适应切换 2026-12）。 */
 const ROLE_KEY = (v: unknown): boolean => typeof v === "string" && /^[^/\s]+\/\S+$/.test(v);
+const NON_EMPTY_HOST = (v: unknown): boolean => typeof v === "string" && v.trim().length > 0 && v.length <= 253 && !/\s/.test(v);
+const HTTP_URL_NO_AT = (v: unknown): boolean => {
+	if (typeof v !== "string" || !/^https?:\/\/\S+$/.test(v) || v.includes("@")) return false;
+	try { const u = new URL(v); return (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.hostname); }
+	catch { return false; }
+};
+const A2A_AGENT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/;
+const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+const A2A_AGENTS_ARRAY = (v: unknown): boolean => Array.isArray(v) && v.every((item) => {
+	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+	const rec = item as Record<string, unknown>;
+	if (typeof rec.name !== "string" || !A2A_AGENT_NAME_RE.test(rec.name)) return false;
+	if (!HTTP_URL_NO_AT(rec.baseUrl)) return false;
+	if (rec.tokenEnv !== undefined && (typeof rec.tokenEnv !== "string" || !ENV_NAME_RE.test(rec.tokenEnv))) return false;
+	return true;
+});
 
 interface SectionSpec { [key: string]: (v: unknown) => boolean }
 
@@ -239,13 +255,19 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },
-	// BRD-015：Gateway 治理段（并发/限流/暴露名单/Origin/Prompts 投影）。
+	// BRD-015：Gateway 治理与监听段（端口/绑定/对外 URL/并发/限流/暴露名单/Origin/Prompts 投影）。
 	// token 不在白名单内：validateConfigJson 对 gateway 段任何 *token* 键显式报错（明文凭据禁写盘）。
 	gateway: {
+		a2aServerPort: INT_IN(0, 65535), a2aServerBind: NON_EMPTY_HOST, a2aPublicUrl: HTTP_URL_NO_AT,
+		mcpServerPort: INT_IN(0, 65535), mcpServerBind: NON_EMPTY_HOST,
 		maxConcurrency: INT_IN(1, 4), rateLimit: POSITIVE_INT, skills: STR_ARRAY,
 		a2aSkills: STR_ARRAY, mcpSkills: STR_ARRAY, allowedOrigins: STR_ARRAY, exposePrompts: BOOL,
 		// BRD-021 R4：入站单请求超时（默认 600000；独立于聊天轮超时）。
 		requestTimeoutMs: POSITIVE_INT,
+	},
+	// A2A 出站远端 agent 白名单（`minipibot setup a2a` 维护；凭据仅以 tokenEnv 引用 env，拒写明文 token）。
+	a2a: {
+		agents: A2A_AGENTS_ARRAY,
 	},
 	runtime: {},
 	// ---- BRD-008 B 批六段（02 §5.2；fail-closed：已知键类型非法拒启）----
@@ -343,6 +365,20 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 		if (section === "gateway") {
 			for (const key of Object.keys(value as Record<string, unknown>)) {
 				if (/token/i.test(key)) errors.push(`gateway.${key} 拒绝明文凭据：token 仅允许经环境变量（MINIPIBOT_GATEWAY_TOKEN / 协议独立 token）提供`);
+			}
+		}
+		// A2A 出站 agents 同样严禁在 config.json 写明文 token（仅允许 tokenEnv 引用环境变量）。
+		if (section === "a2a") {
+			const secObj = value as Record<string, unknown>;
+			for (const key of Object.keys(secObj)) {
+				if (/token/i.test(key)) errors.push(`a2a.${key} 拒绝明文凭据：请使用环境变量或 agents[].tokenEnv 引用`);
+			}
+			if (Array.isArray(secObj.agents)) {
+				secObj.agents.forEach((item, idx) => {
+					if (item && typeof item === "object" && !Array.isArray(item) && "token" in (item as Record<string, unknown>)) {
+						errors.push(`a2a.agents[${idx}].token 拒绝明文凭据：请使用 tokenEnv 引用环境变量`);
+					}
+				});
 			}
 		}
 	}

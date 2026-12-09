@@ -189,13 +189,16 @@ test("Bearer 认证：配置 token 后未带/错 token 均 401；对则放行（
 });
 
 test("单并发 busy：执行中第二个请求 -32000", async (t) => {
+	let entered!: () => void;
+	const enteredPromise = new Promise<void>((r) => { entered = r; });
 	let release!: () => void;
 	const gate = new Promise<void>((r) => { release = r; });
 	const h = await startServer({
-		executors: { runPrompt: async () => { await gate; return "slow"; } },
+		executors: { runPrompt: async () => { entered(); await gate; return "slow"; } },
 	});
-	t.after(() => h.close());
+	t.after(() => { release(); return h.close(); });
 	const first = h.send(messageSend("skill weather 慢任务"));
+	await enteredPromise;
 	const second = await h.send(messageSend("skill weather 第二个"));
 	assert.equal(second.json.error.code, -32000);
 	assert.match(second.json.error.message, /busy/);

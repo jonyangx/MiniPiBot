@@ -11,6 +11,55 @@ const result = (text: string, isError = false) => ({
 
 export interface A2AAgentConfig { name: string; baseUrl: string; token?: string }
 
+/**
+ * A2A 0.3/0.2 共享出站发送原语（a2a_call 与 message_agent 共用）：
+ * 1) 探测 /.well-known/agent-card.json（0.3）→ /.well-known/agent.json（0.2）；
+ * 2) 校验 card.url 与配置 baseUrl 同源（SSRF 防护）；
+ * 3) POST JSON-RPC message/send（blocking: true），合并 signal 与超时预算；
+ * 4) 校验 HTTP 状态、rpc.error、rpc.id 回显与 rpc.result 非空。
+ */
+export async function sendA2aMessage(
+	target: A2AAgentConfig,
+	message: string,
+	signal?: AbortSignal,
+	timeoutMs = 60_000,
+): Promise<string> {
+	const abort = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+	const headers: Record<string, string> = { "content-type": "application/json" };
+	if (target.token) headers.authorization = `Bearer ${target.token}`;
+	const base = new URL(target.baseUrl);
+	// card 探测（两个 well-known 路径都 404/不可达时按不可达处理）
+	const card = await (async () => {
+		for (const location of [".well-known/agent-card.json", ".well-known/agent.json"]) {
+			try {
+				const res = await fetch(new URL(location, base), { headers, signal: abort, redirect: "error" });
+				if (res.status === 404) continue;
+				if (!res.ok) throw new Error(`agent card HTTP ${res.status}`);
+				return (await res.json()) as { url?: string };
+			} catch (err) {
+				if ((err as Error).message.startsWith("agent card")) throw err;
+			}
+		}
+		return undefined;
+	})();
+	if (!card) throw new Error("agent card 不可达");
+	const endpoint = new URL(card.url ?? base.href, base);
+	if (endpoint.origin !== base.origin) throw new Error("agent card endpoint 必须与配置地址同源");
+	const id = randomUUID();
+	const response = await fetch(endpoint, {
+		method: "POST", headers, signal: abort, redirect: "error",
+		body: JSON.stringify({ jsonrpc: "2.0", id, method: "message/send", params: {
+			configuration: { blocking: true },
+			message: { kind: "message", role: "user", messageId: randomUUID(), parts: [{ kind: "text", text: message }] },
+		} }),
+	});
+	if (!response.ok) throw new Error(`message/send HTTP ${response.status}`);
+	const rpc = await response.json() as { id?: string; error?: { message?: string }; result?: unknown };
+	if (rpc.error) throw new Error(`a2a error: ${rpc.error.message}`);
+	if (rpc.id !== id || rpc.result === undefined) throw new Error("无效的 JSON-RPC 响应");
+	return JSON.stringify(rpc.result);
+}
+
 /** A2A 0.3 JSON-RPC client. A task response is returned with its status, not claimed completed. */
 export function createA2ATool(agents: A2AAgentConfig[]): ToolDefinition {
 	// SAFETY: plain JSON Schema is accepted by the SDK tool adapter.
@@ -23,41 +72,8 @@ export function createA2ATool(agents: A2AAgentConfig[]): ToolDefinition {
 			if (typeof params?.agent !== "string" || typeof params.message !== "string" || !params.message.trim()) return result("ERROR: agent 与 message 必填", true);
 			const target = agents.find(a => a.name === params.agent);
 			if (!target) return result("ERROR: 未知 agent", true);
-			const abort = signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000);
-			const headers: Record<string, string> = { "content-type": "application/json" };
-			if (target.token) headers.authorization = `Bearer ${target.token}`;
 			try {
-				const base = new URL(target.baseUrl);
-			// card 探测（两个 well-known 路径都 404/不可达时按不可达处理）
-			const card = await (async () => {
-				for (const location of [".well-known/agent-card.json", ".well-known/agent.json"]) {
-					try {
-						const res = await fetch(new URL(location, base), { headers, signal: abort, redirect: "error" });
-						if (res.status === 404) continue;
-						if (!res.ok) throw new Error(`agent card HTTP ${res.status}`);
-						return (await res.json()) as { url?: string };
-					} catch (err) {
-						if ((err as Error).message.startsWith("agent card")) throw err;
-					}
-				}
-				return undefined;
-			})();
-			if (!card) throw new Error("agent card 不可达");
-				const endpoint = new URL(card.url ?? base.href, base);
-				if (endpoint.origin !== base.origin) throw new Error("agent card endpoint 必须与配置地址同源");
-				const id = randomUUID();
-				const response = await fetch(endpoint, {
-					method: "POST", headers, signal: abort, redirect: "error",
-					body: JSON.stringify({ jsonrpc: "2.0", id, method: "message/send", params: {
-						configuration: { blocking: true },
-						message: { kind: "message", role: "user", messageId: randomUUID(), parts: [{ kind: "text", text: params.message }] },
-					} }),
-				});
-				if (!response.ok) throw new Error(`message/send HTTP ${response.status}`);
-				const rpc = await response.json() as { id?: string; error?: { message?: string }; result?: unknown };
-				if (rpc.error) throw new Error(`a2a error: ${rpc.error.message}`);
-				if (rpc.id !== id || rpc.result === undefined) throw new Error("无效的 JSON-RPC 响应");
-				return result(JSON.stringify(rpc.result));
+				return result(await sendA2aMessage(target, params.message, signal));
 			} catch (error) { return result(`ERROR: a2a_call 失败: ${(error as Error).message}`, true); }
 		},
 	} as unknown as ToolDefinition;

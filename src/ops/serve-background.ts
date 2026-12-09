@@ -110,8 +110,9 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 
 	const startGateway = async (): Promise<GatewayHandle | undefined> => {
 		if (!(config.a2aServerPort > 0 || config.mcpServerPort > 0)) return undefined;
-		const oneShot = createOneShotAsk(config, runtime);
-		const scriptOpts = { tmpDir: config.tmpDir, cwd: config.stateDir, timeoutMs: config.turnTimeoutMs, ...scriptGuards };
+		// BRD-021 R4：Gateway 入站执行器统一采用独立的 gatewayRequestTimeoutMs 预算（与聊天轮 turnTimeoutMs 解耦）。
+		const oneShot = createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs });
+		const scriptOpts = { tmpDir: config.tmpDir, cwd: config.stateDir, timeoutMs: config.gatewayRequestTimeoutMs, ...scriptGuards };
 		const catalog = new CapabilityCatalog({
 			skills: [...new Set([...config.a2aSkills, ...config.mcpSkills])],
 			resolver: createFileSkillResolver(config),
@@ -136,6 +137,7 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 				token: config.a2aServerToken || config.gatewayToken,
 				skills: config.a2aSkills, allowedOrigins: config.gatewayAllowedOrigins,
 				tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN",
+				publicUrl: config.a2aPublicUrl,
 			},
 			mcp: {
 				port: config.mcpServerPort, bind: config.mcpServerBind,

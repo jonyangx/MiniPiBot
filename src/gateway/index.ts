@@ -21,6 +21,8 @@ export interface GatewayProtocolConfig {
 	allowedOrigins: string[];
 	/** 该协议的独立 token 环境变量名（fail-closed 报错指名） */
 	tokenEnv: string;
+	/** 可选对外公网/反代 URL（A2A agent card url 覆盖） */
+	publicUrl?: string;
 }
 
 export interface GatewayDeps {
@@ -71,7 +73,7 @@ export function createGateway(deps: GatewayDeps): { start(): Promise<GatewayHand
 	if (deps.a2a.port > 0) {
 		enabled.push({
 			protocol: "a2a", cfg: deps.a2a,
-			adapter: createA2aAdapter({ skills: deps.a2a.skills, catalog: deps.catalog, concurrency: deps.concurrency, version: deps.version, bind: deps.a2a.bind, port: deps.a2a.port }),
+			adapter: createA2aAdapter({ skills: deps.a2a.skills, catalog: deps.catalog, concurrency: deps.concurrency, version: deps.version, bind: deps.a2a.bind, port: deps.a2a.port, publicUrl: deps.a2a.publicUrl }),
 		});
 	}
 	// MCP 适配器仅在端口启用时创建（SDK 在适配器 handle 内懒加载——未启用零加载）。

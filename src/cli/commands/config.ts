@@ -37,6 +37,7 @@ import { completePairing, pairedAdmins, removePairedAdmin } from "../../config/p
 import { readConfigJson, validateConfigObject, writeConfigJson } from "../../config/runtime-config.ts";
 import { loadSandboxConfig, sandboxCapabilities, sandboxStatusLine } from "../../../tools/coding-sandbox.ts";
 import { setupProject } from "../../config/setup-project.ts";
+import { setupA2a } from "../../config/setup-a2a.ts";
 import { gatewaySummary } from "../../gateway/describe.ts";
 
 /* ================= 领域分发（自 src/config/setup-cli.ts 迁入；setup 兼容语法共用） ================= */
@@ -80,6 +81,8 @@ export function dispatchSetup(config: AppConfig, argv: string[]): SetupOutcome {
 		case "gateway":
 			// BRD-015：Gateway 查看视图（只读——token 仅经 env 提供无需写盘）。
 			return { summary: gatewaySummary(config) };
+		case "a2a":
+			return setupA2a(config, rest);
 		default:
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help 或 minipibot setup --help）`);
 	}
@@ -254,6 +257,11 @@ export const SETTABLE_KEYS = new Set([
 	"media.enabled", "media.provider", "media.apiKeyEnv", "media.timeoutMs",
 	"media.maxConcurrentPerProvider", "media.maxCostPerActionUsd", "media.maxActionsPerDay",
 	"media.maxUploadBytes", "media.voiceTranscribe", "media.generateApproval",
+	// gateway 段（非凭据配置项；*token* 键由 validateConfigObject 严格拒绝写盘）
+	"gateway.a2aServerPort", "gateway.a2aServerBind", "gateway.a2aPublicUrl",
+	"gateway.mcpServerPort", "gateway.mcpServerBind",
+	"gateway.maxConcurrency", "gateway.rateLimit", "gateway.requestTimeoutMs",
+	"gateway.skills", "gateway.a2aSkills", "gateway.mcpSkills", "gateway.allowedOrigins", "gateway.exposePrompts",
 ]);
 
 export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, tmp.maxTotalMiB, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns";
@@ -459,8 +467,8 @@ export function adminRemove(stateDir: string, userid: string): string {
  *  进入分步配置向导（provider/模型/角色键）；非 TTY / --json 保持一次性命令行为（脚本兼容）。 */
 export const setupCommand: CliCommand = {
 	name: "setup",
-	summary: "兼容入口：模型/通道/任务/钩子/项目/config 配置（TTY 直接运行进入分步向导）",
-	usage: "[wizard | --set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway ...]",
+	summary: "兼容入口：模型/通道/任务/钩子/项目/A2A/config 配置（TTY 直接运行进入分步向导）",
+	usage: "[wizard | --set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway|a2a ...]",
 	run: async (ctx) => {
 		const interactive = ctx.io.isTTY && !ctx.flags.json && (ctx.args.length === 0 || ctx.args[0] === "wizard");
 		if (interactive) {

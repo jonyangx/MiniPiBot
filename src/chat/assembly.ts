@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
@@ -15,7 +14,7 @@ import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
-import { createA2ATool } from "../../tools/agent-calls.ts";
+import { createA2ATool, sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
@@ -586,24 +585,10 @@ export async function createChatResource(
 					registry: msgRegistry,
 					timeoutMs: platformConfig.messageAgentTimeoutMs,
 					a2aSend: async (target, message, signal) => {
-						// 传输复用 a2a_call 管道（agent-calls.ts 同形态——A2A 0.3 JSON-RPC POST）。
+						// 传输复用 sendA2aMessage 同一原语（agent card 探测 + 同源校验 + AbortSignal.any 超时 + rpc.id/result 校验）。
 						const agent = config.a2aAgents.find((a) => a.name === target);
 						if (!agent) throw new Error(`agent「${target}」不在 A2A 白名单`);
-						const headers: Record<string, string> = { "content-type": "application/json" };
-						if (agent.token) headers.authorization = `Bearer ${agent.token}`;
-						const base = new URL(agent.baseUrl);
-						const endpoint = new URL(base.href);
-						const response = await fetch(endpoint, {
-							method: "POST", headers, signal: signal ?? AbortSignal.timeout(60_000), redirect: "error",
-							body: JSON.stringify({ jsonrpc: "2.0", id: randomUUID(), method: "message/send", params: {
-								configuration: { blocking: true },
-								message: { kind: "message", role: "user", messageId: randomUUID(), parts: [{ kind: "text", text: message }] },
-							} }),
-						});
-						if (!response.ok) throw new Error(`message/send HTTP ${response.status}`);
-						const rpc = await response.json() as { error?: { message?: string }; result?: unknown };
-						if (rpc.error) throw new Error(`a2a error: ${rpc.error.message}`);
-						return JSON.stringify(rpc.result);
+						return await sendA2aMessage(agent, message, signal, platformConfig.messageAgentTimeoutMs);
 					},
 				}));
 			}
