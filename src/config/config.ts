@@ -6,6 +6,7 @@ import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { platformId, restrictToOwner } from "../infra/platform.ts";
 import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
 import { resolveChannelEnv } from "./setup.ts";
+import type { AcpEngineConfig } from "../../tools/acp-client.ts";
 import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
 
 /**
@@ -205,7 +206,9 @@ export interface AppConfig {
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
-	codingCli?: { claude: string; agy: string };
+	codingCli?: { claude: string; agy: string; codex?: string };
+	/** ACP 外部编码代理注册表（config.json acp.engines；如 agy / codex 等） */
+	acpEngines?: Record<string, AcpEngineConfig>;
 	/** BRD-008 B（R04）：网页搜索提供方（none = 未配置：工具不声明、零外呼）。 */
 	webSearchProvider: "none" | "searxng";
 	/** R04：searxng JSON API 端点（运营者 config.json 明示的集成端点；URL 禁内嵌凭据）。 */
@@ -657,7 +660,27 @@ export function loadConfig(): AppConfig {
 		codingCli: {
 			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),
 			agy: envf("MINIPIBOT_CODING_AGY_BIN", ""),
+			codex: envf("MINIPIBOT_CODING_CODEX_BIN", ""),
 		},
+		acpEngines: (() => {
+			const raw = fromJson("acp", "engines");
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+			const out: Record<string, AcpEngineConfig> = {};
+			for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
+				const rec = entry as AcpEngineConfig;
+				out[name] = {
+					protocol: rec.protocol,
+					command: rec.command.trim(),
+					args: [...rec.args],
+					...(rec.autoApprove !== undefined ? { autoApprove: rec.autoApprove } : {}),
+					...(rec.gate !== undefined ? { gate: rec.gate } : {}),
+					...(rec.envAllow?.length ? { envAllow: [...rec.envAllow] } : {}),
+					...(rec.homeMode !== undefined ? { homeMode: rec.homeMode } : {}),
+					...(rec.timeoutMs !== undefined ? { timeoutMs: rec.timeoutMs } : {}),
+				};
+			}
+			return out;
+		})(),
 		// ---- BRD-008 B 批新增段（02 §5.2/§5.3；分层 env > .env > config.json > 默认）----
 		// R04 网页搜索提供方（未配置 = none：工具不声明、零外呼）。
 		webSearchProvider: (() => {

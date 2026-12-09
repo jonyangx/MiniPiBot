@@ -29,7 +29,7 @@ export function setupProject(config: AppConfig, rest: string[]): { summary: stri
 				"  add <name> --repo <目录> [--branch-base <分支>] [--build-cmd <命令>]",
 				"      [--test-cmd <命令>] [--install-cmd <命令>] [--restart-cmd <命令>]",
 				"      [--verify-cmd <命令>] [--rollback-cmd <命令>]",
-				"      [--protected <逗号分隔路径>] [--apply-mode full|patch-only] [--engine pi|claude|agy]",
+				"      [--protected <逗号分隔路径>] [--apply-mode full|patch-only] [--engine pi|claude|agy|codex]",
 				"  list / show <name> / remove <name>",
 			].join("\n") };
 	}
@@ -51,7 +51,7 @@ function addProject(config: AppConfig, args: string[]): { summary: string } {
 	const applyMode = flagValueSafe(args, "--apply-mode");
 	if (applyMode && applyMode !== "full" && applyMode !== "patch-only") throw new Error(`--apply-mode 仅支持 full|patch-only：${applyMode}`);
 	const engine = flagValueSafe(args, "--engine");
-	if (engine && engine !== "pi" && engine !== "claude" && engine !== "agy") throw new Error(`--engine 仅支持 pi|claude|agy：${engine}`);
+	if (engine && engine !== "pi" && engine !== "claude" && engine !== "agy" && engine !== "codex") throw new Error(`--engine 仅支持 pi|claude|agy|codex：${engine}`);
 	const protectedList = flagValueSafe(args, "--protected").split(",").map((s) => s.trim()).filter(Boolean);
 	const project: ProjectConfig = {
 		name,

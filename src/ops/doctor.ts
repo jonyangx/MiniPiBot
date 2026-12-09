@@ -10,6 +10,7 @@ import { permissionChecks, platformDoctorChecks, platformLine, serviceStatusChec
 import { appVersionDoctorCheck, runtimeHealthChecks, selfRepairChecks } from "./doctor-runtime.ts";
 import { runToolAuditQuery, toolsDoctorChecks, type ToolAuditQueryResult } from "./doctor-tools.ts";
 import { claudeSdkDoctorChecks } from "./doctor-claude.ts";
+import { resolveExecutable } from "../infra/platform.ts";
 
 export { doctorExitCode, platformLine, runToolAuditQuery };
 export type { CheckStatus, DoctorCheck, DoctorContext, ToolAuditQueryResult };
@@ -85,10 +86,49 @@ export async function runDoctor(
 	checks.push(...selfRepairChecks(config, ctx));
 	checks.push(...gatewayDoctorChecks(config));
 	checks.push(...claudeSdkDoctorChecks(config, ctx));
+	checks.push(...acpEnginesDoctorChecks(config));
 
 	if (opts.fix) {
 		for (const c of checks) {
 			if (c.fix && !c.fixedNote) c.fixedNote = c.fix();
+		}
+	}
+	return checks;
+}
+
+/** ACP 外部编码代理体检：校验 config.json acp.engines 配置的可执行文件是否存在且可执行。 */
+export function acpEnginesDoctorChecks(config: AppConfig): DoctorCheck[] {
+	const engines = config.acpEngines ?? {};
+	const entries = Object.entries(engines);
+	if (!entries.length) {
+		return [{ id: "acp-engines", label: "ACP 编码代理", status: "info", detail: "未配置（可用 minipibot setup acp add agy / codex 添加）" }];
+	}
+	const checks: DoctorCheck[] = [];
+	for (const [name, entry] of entries) {
+		let ok = false;
+		let reason = "";
+		try {
+			const resolved = resolveExecutable(entry.command);
+			fs.accessSync(resolved.cmd, fs.constants.X_OK);
+			ok = true;
+		} catch (err) {
+			reason = (err as Error).message;
+		}
+		if (ok) {
+			checks.push({
+				id: `acp-engine-${name}`,
+				label: `ACP 引擎 ${name}`,
+				status: "ok",
+				detail: `${entry.protocol} · ${entry.command}${entry.args.length ? ` ${entry.args.join(" ")}` : ""}（home=${entry.homeMode ?? "isolated"}）`,
+			});
+		} else {
+			checks.push({
+				id: `acp-engine-${name}`,
+				label: `ACP 引擎 ${name}`,
+				status: "error",
+				detail: `可执行文件不可用：${entry.command}（${reason}）`,
+				suggestion: `确认已安装并通过 minipibot setup acp add ${name} --command <路径> 修正路径`,
+			});
 		}
 	}
 	return checks;

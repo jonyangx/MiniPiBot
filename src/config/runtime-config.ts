@@ -221,7 +221,25 @@ const HTTP_URL_NO_AT = (v: unknown): boolean => {
 	catch { return false; }
 };
 const A2A_AGENT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/;
+const ACP_ENGINE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+const ACP_ENGINES_MAP = (v: unknown): boolean => {
+	if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+	for (const [name, entry] of Object.entries(v as Record<string, unknown>)) {
+		if (!ACP_ENGINE_NAME_RE.test(name) || name === "pi") return false;
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+		const rec = entry as Record<string, unknown>;
+		if (rec.protocol !== "acp" && rec.protocol !== "codex-exec" && rec.protocol !== "cli") return false;
+		if (typeof rec.command !== "string" || !rec.command.trim() || /[\r\n]/.test(rec.command)) return false;
+		if (!STR_ARRAY(rec.args)) return false;
+		if (rec.autoApprove !== undefined && typeof rec.autoApprove !== "boolean") return false;
+		if (rec.gate !== undefined && typeof rec.gate !== "boolean") return false;
+		if (rec.envAllow !== undefined && (!Array.isArray(rec.envAllow) || !rec.envAllow.every((k) => typeof k === "string" && ENV_NAME_RE.test(k)))) return false;
+		if (rec.homeMode !== undefined && rec.homeMode !== "isolated" && rec.homeMode !== "inherit") return false;
+		if (rec.timeoutMs !== undefined && !POSITIVE_INT(rec.timeoutMs)) return false;
+	}
+	return true;
+};
 const A2A_AGENTS_ARRAY = (v: unknown): boolean => Array.isArray(v) && v.every((item) => {
 	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
 	const rec = item as Record<string, unknown>;
@@ -268,6 +286,10 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	// A2A 出站远端 agent 白名单（`minipibot setup a2a` 维护；凭据仅以 tokenEnv 引用 env，拒写明文 token）。
 	a2a: {
 		agents: A2A_AGENTS_ARRAY,
+	},
+	// ACP 外部编码代理配置段（`minipibot setup acp` 维护，支持 agy / codex 等；严禁明文密钥写盘）。
+	acp: {
+		engines: ACP_ENGINES_MAP,
 	},
 	runtime: {},
 	// ---- BRD-008 B 批六段（02 §5.2；fail-closed：已知键类型非法拒启）----
@@ -379,6 +401,23 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 						errors.push(`a2a.agents[${idx}].token 拒绝明文凭据：请使用 tokenEnv 引用环境变量`);
 					}
 				});
+			}
+		}
+		// ACP 外部编码代理段同样严禁明文凭据写盘（凭据仅通过 envAllow 引用环境变量）。
+		if (section === "acp") {
+			const secObj = value as Record<string, unknown>;
+			for (const key of Object.keys(secObj)) {
+				if (/token|secret|apikey|api_key/i.test(key)) errors.push(`acp.${key} 拒绝明文凭据：请通过 envAllow 引用环境变量`);
+			}
+			if (secObj.engines && typeof secObj.engines === "object" && !Array.isArray(secObj.engines)) {
+				for (const [name, entry] of Object.entries(secObj.engines as Record<string, unknown>)) {
+					if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+					for (const k of Object.keys(entry as Record<string, unknown>)) {
+						if (/token|secret|apikey|api_key/i.test(k)) {
+							errors.push(`acp.engines.${name}.${k} 拒绝明文凭据：请通过 envAllow 引用环境变量`);
+						}
+					}
+				}
 			}
 		}
 	}

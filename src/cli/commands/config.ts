@@ -38,6 +38,7 @@ import { readConfigJson, validateConfigObject, writeConfigJson } from "../../con
 import { loadSandboxConfig, sandboxCapabilities, sandboxStatusLine } from "../../../tools/coding-sandbox.ts";
 import { setupProject } from "../../config/setup-project.ts";
 import { setupA2a } from "../../config/setup-a2a.ts";
+import { setupAcp } from "../../config/setup-acp.ts";
 import { gatewaySummary } from "../../gateway/describe.ts";
 
 /* ================= 领域分发（自 src/config/setup-cli.ts 迁入；setup 兼容语法共用） ================= */
@@ -83,6 +84,8 @@ export function dispatchSetup(config: AppConfig, argv: string[]): SetupOutcome {
 			return { summary: gatewaySummary(config) };
 		case "a2a":
 			return setupA2a(config, rest);
+		case "acp":
+			return setupAcp(config, rest);
 		default:
 			throw new Error(`未知 setup 参数: ${flag}（见 minipibot help 或 minipibot setup --help）`);
 	}
@@ -467,8 +470,8 @@ export function adminRemove(stateDir: string, userid: string): string {
  *  进入分步配置向导（provider/模型/角色键）；非 TTY / --json 保持一次性命令行为（脚本兼容）。 */
 export const setupCommand: CliCommand = {
 	name: "setup",
-	summary: "兼容入口：模型/通道/任务/钩子/项目/A2A/config 配置（TTY 直接运行进入分步向导）",
-	usage: "[wizard | --set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway|a2a ...]",
+	summary: "兼容入口：模型/通道/任务/钩子/项目/A2A/ACP/config 配置（TTY 直接运行进入分步向导）",
+	usage: "[wizard | --set <provider> <modelId> | --add-provider <name> | --add-model <provider> <modelId> | --import-models <文件> | --remove <provider> | job|hook|channel|config|project|gateway|a2a|acp ...]",
 	run: async (ctx) => {
 		const interactive = ctx.io.isTTY && !ctx.flags.json && (ctx.args.length === 0 || ctx.args[0] === "wizard");
 		if (interactive) {

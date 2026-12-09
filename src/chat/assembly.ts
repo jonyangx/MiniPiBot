@@ -41,7 +41,7 @@ import { MessageAgentRegistry, createMessageAgentTool, readPlatformConfig } from
 import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from "../../tools/web-search.ts";
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { createPackArchiveTool, createReadDocumentTool, packArchivePath, readDocumentPath, type DocToolOptions } from "../../tools/doc-read.ts";
-import { runExternalCoding } from "../../tools/external-coding.ts";
+import { availableExternalEngines, runExternalCoding } from "../../tools/external-coding.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
 
 /**
@@ -728,7 +728,11 @@ export async function createChatResource(
 				// 原因由 doctor / /status Platform 行呈现——能力与认知一致）。
 				coding: workspace && codingAllowed ? {
 					workspace,
-					executeExternal: (engine, task) => workspace.run((root) => runExternalCoding(config, root, engine, task)),
+					availableEngines: () => ["pi", ...availableExternalEngines(config)],
+					executeExternal: (engine, task, hooks) => workspace.run((root) => runExternalCoding(config, root, engine, task, {
+						signal: hooks?.signal,
+						onProgress: hooks?.onProgress,
+					})),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
 					runPi: (task, hooks) => runPiCodingAgent(
 						{ config, runtime, workspace, bashGate: codingBashGate },

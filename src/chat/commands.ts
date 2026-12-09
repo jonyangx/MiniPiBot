@@ -262,16 +262,17 @@ const codeCommand: BotCommand = {
 	barrier: true,
 	execute: async (ctx, text) => {
 		if (!ctx.coding || ctx.isGroup) return codingDenied;
+		const engines = ctx.coding.availableEngines?.() ?? ["pi", "claude", "agy"];
 		const body = text.trim().slice("/code".length).trim();
-		if (!body) return "用法：/code <任务> 或 /code --engine <pi|claude|agy> <任务>";
+		if (!body) return `用法：/code <任务> 或 /code --engine <${engines.join("|")}> <任务>`;
 		const explicit = /^--engine(?:\s|=|$)/.test(body);
 		const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(body);
 		const engine = match?.[1]?.toLowerCase() ?? (explicit ? "" : "pi");
 		const task = explicit ? (match?.[2]?.trim() ?? "") : body;
-		if (engine !== "pi" && engine !== "claude" && engine !== "agy") return "可用引擎为 pi、claude 和 agy。";
+		if (!engines.includes(engine)) return `可用引擎为 ${engines.join("、")}。`;
 		if (!task) return "请在引擎名称后写明编码任务。";
 		try {
-			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task);
+			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal });
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
 			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal }) : "Pi 编码会话未启用。";
 		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }

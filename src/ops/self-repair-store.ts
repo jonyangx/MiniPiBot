@@ -189,8 +189,8 @@ export interface ProjectConfig {
 	protectedPaths?: string[];
 	/** full = 完整安装重启闭环；patch-only = 只交付分支/补丁（R8）。 */
 	applyMode: "full" | "patch-only";
-	/** 修复子阶段委派引擎（R8.3；默认 pi）。 */
-	repairEngine?: "pi" | "claude" | "agy";
+	/** 修复子阶段委派引擎（R8.3；默认 pi，支持 claude / agy / codex）。 */
+	repairEngine?: "pi" | "claude" | "agy" | "codex";
 }
 
 export interface ResolvedProject extends ProjectConfig {
@@ -235,7 +235,7 @@ function validateProjectEntry(entry: unknown, index: number): ProjectConfig {
 	if (e.applyMode !== undefined && e.applyMode !== "full" && e.applyMode !== "patch-only") {
 		throw new Error(`projects.json[${index}].applyMode 非法：${String(e.applyMode)}`);
 	}
-	if (e.repairEngine !== undefined && e.repairEngine !== "pi" && e.repairEngine !== "claude" && e.repairEngine !== "agy") {
+	if (e.repairEngine !== undefined && e.repairEngine !== "pi" && e.repairEngine !== "claude" && e.repairEngine !== "agy" && e.repairEngine !== "codex") {
 		throw new Error(`projects.json[${index}].repairEngine 非法：${String(e.repairEngine)}`);
 	}
 	return {
