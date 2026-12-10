@@ -499,14 +499,19 @@ test("e2e: 多模型角色键装配面——vision 解析走真目录、media �
 	const unconfigured = resolveVisionModel({ ...config, visionModel: undefined }, runtime.modelRuntime);
 	assert.equal(unconfigured, undefined, "未配置角色键 → undefined（回归钉：行为与现状一致）");
 
-	// media 工具：imageGen 角色键 + models.json provider 条目 + media.enabled → admin 单聊可见。
+	// media 工具：imageGen 角色键 + models.json provider 条目 + media.enabled → admin 单聊注册
+	//（P2 低频宽化：deferred——默认不声明，tool_search 检索激活后同会话可用）。
 	const toolset = buildChatToolset(config);
 	const admin = await createChatResource(config, runtime, {
 		key: "roles:u:admin", meta: { fromUserid: "admin", isGroup: false }, trust: "admin", toolset,
 	});
 	try {
 		const names = (admin.session as AgentSession).getActiveToolNames();
-		assert.ok(names.includes("media"), `imageGen 就绪时 admin 单聊应有 media 工具: ${names.join(",")}`);
+		const all = (admin.session as AgentSession).getAllTools();
+		const media = all.find((tool) => tool.name === "media");
+		assert.ok(media, `imageGen 就绪时 admin 单聊应注册 media 工具: ${all.map((tool) => tool.name).join(",")}`);
+		assert.equal(media.exposure, "deferred", "media 为 deferred（P2：低频重 schema 宽化，检索激活）");
+		assert.ok(!names.includes("media"), "media 不在默认声明集合（deferred 语义）");
 	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
 
 	// 回归钉（provider 决策）：未配角色键 → openai-images 不注册，provider 维持缺省 fake；
@@ -530,5 +535,66 @@ test("e2e: 多模型角色键装配面——vision 解析走真目录、media �
 	try {
 		const names = (bareResource.session as AgentSession).getActiveToolNames();
 		assert.ok(!names.includes("media"), "media.enabled 缺省 false 时不应注入 media 工具（现状不变）");
+		const bareAll = (bareResource.session as AgentSession).getAllTools();
+		assert.ok(!bareAll.some((tool) => tool.name === "media"), "未启用 media 时连 deferred 注册也不应有（readiness 门 0 声明）");
 	} finally { bareResource.detach?.(); await bareResource.session.dispose(); bareResource.shutdown?.(); }
+});
+
+test("e2e: P1/P2 token 效率装配——privileged 会话 codemode 激活、群聊恒无；低频工具 deferred 注册", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-efficiency-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+
+	// P1：admin 单聊——codemode 经 SDK 原厂扩展挂载并在收窄后追加激活（可声明可调用）。
+	const admin = await createChatResource(config, runtime, {
+		key: "eff:u:admin", meta: { fromUserid: "admin", isGroup: false }, trust: "admin", toolset,
+	});
+	try {
+		const session = admin.session as AgentSession;
+		const names = session.getActiveToolNames();
+		assert.ok(names.includes("codemode"), `privileged 会话应激活 codemode: ${names.join(",")}`);
+		// 执行链取证：QuickJS 沙盒真实跑脚本（并发编排 → 聚合输出），只回传结果不回传中间过程。
+		// 沙盒 worker 首次调用才加载（懒加载——未用 codemode 的会话零内存开销）。
+		const codemodeTool = session.agent.state.tools.find((tool: { name: string }) => tool.name === "codemode");
+		assert.ok(codemodeTool, "codemode 工具已注册进会话");
+		const executed = await codemodeTool.execute("probe", { code: "const a = await Promise.all([1,2,3].map(async n => n*2));\nreturn a.join(String.fromCharCode(45));" }) as { content: { text?: string }[] };
+		const output = JSON.stringify(executed.content?.map((c) => c.text));
+		assert.match(output ?? "", /2-4-6/, `codemode 沙盒并发编排真实执行: ${output}`);
+		// P1 负面钉：内建工具不因 codemode 回流。
+		for (const builtin of ["read", "bash", "edit", "write"]) {
+			assert.ok(!names.includes(builtin), `内建 ${builtin} 仍不暴露: ${names.join(",")}`);
+		}
+		// P2：低频工具 deferred——不在默认声明集合，但已注册（exposure:"deferred"，检索激活后可用）。
+		assert.ok(!names.includes("tool_result_read"), "tool_result_read 不在默认声明集合（P2 deferred）");
+		const all = session.getAllTools();
+		const deferredNames = new Set(all.filter((tool) => tool.exposure === "deferred").map((tool) => tool.name));
+		assert.ok(deferredNames.has("tool_result_read"), `tool_result_read 应注册为 deferred: ${[...deferredNames].join(",")}`);
+		assert.ok(deferredNames.has("session_search") && deferredNames.has("skill_view"), "既有 deferred 工具语义不变");
+		// P2 反向钉：高频/管理工具保持 direct 声明。
+		for (const keepDirect of ["skills_list", "clarify", "todo_list"]) {
+			assert.ok(names.includes(keepDirect), `${keepDirect} 保持 direct: ${names.join(",")}`);
+		}
+	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
+
+	// P1 负面钉：群聊（trust none）——无任何工具、无 codemode（装配不变量不受开关影响）。
+	const group = await createChatResource(config, runtime, {
+		key: "eff:g:group", meta: { fromUserid: "someone", isGroup: true }, trust: "none", toolset,
+	});
+	try {
+		const names = (group.session as AgentSession).getActiveToolNames();
+		// 空集断言已涵盖「无 codemode」（群聊装配不变量：零工具，不受 codemode 开关影响）。
+		assert.deepEqual(names, [], "群聊应无任何工具（含 codemode）");
+	} finally { group.detach?.(); await group.session.dispose(); group.shutdown?.(); }
+
+	// P1 kill-switch：codemodeEnabled=false → privileged 会话不挂载（运营者 Pi 内存顾虑逃生口）。
+	const offConfig = { ...config, codemodeEnabled: false };
+	const off = await createChatResource(offConfig, runtime, {
+		key: "eff:u:admin2", meta: { fromUserid: "admin", isGroup: false }, trust: "admin", toolset: buildChatToolset(offConfig),
+	});
+	try {
+		const names = (off.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("codemode"), "codemodeEnabled=false 时 privileged 会话无 codemode");
+	} finally { off.detach?.(); await off.session.dispose(); off.shutdown?.(); }
 });

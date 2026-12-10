@@ -113,3 +113,52 @@ test("角色化模型键分层：env > config.json > 未配置；格式非法 fa
 	fsWrite(path.join(dir, "config.json"), JSON.stringify({ models: { imageGen: "/no-provider" } }));
 	assert.throws(() => loadConfig(), /models\.imageGen/);
 });
+
+test("P1/P3 token 效率键：codemode 开关与 compaction 触发水位分层（env > config.json > 默认）", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-config-efficiency-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const saved = { MINIPIBOT_CODEMODE: process.env.MINIPIBOT_CODEMODE, MINIPIBOT_COMPACTION_RESERVE_TOKENS: process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS };
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+	delete process.env.MINIPIBOT_CODEMODE;
+	delete process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS;
+	process.env.MINIPIBOT_STATE_DIR = dir;
+
+	// P1：codemode 缺省开（privileged/编码子会话挂载；群聊/普通单聊装配恒关不受此键影响）。
+	assert.equal(loadConfig().codemodeEnabled, true);
+	// env kill-switch。
+	process.env.MINIPIBOT_CODEMODE = "0";
+	assert.equal(loadConfig().codemodeEnabled, false);
+	// config.json tools.codemode 同义；env 优先。
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ tools: { codemode: false } }));
+	assert.equal(loadConfig().codemodeEnabled, false);
+	delete process.env.MINIPIBOT_CODEMODE;
+	assert.equal(loadConfig().codemodeEnabled, false);
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ tools: { codemode: true } }));
+	assert.equal(loadConfig().codemodeEnabled, true);
+	// 非布尔键 schema 拒启（fail-closed）。
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ tools: { codemode: "yes" } }));
+	assert.throws(() => loadConfig(), /tools\.codemode/);
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ tools: { codemode: true } }));
+
+	// P3：compaction 触发水位——缺省 16384（= SDK DEFAULT，settings 不下发）。
+	assert.equal(loadConfig().compactionReserveTokens, 16384);
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ session: { compactionReserveTokens: 32768 } }));
+	assert.equal(loadConfig().compactionReserveTokens, 32768, "config.json session.compactionReserveTokens 生效");
+	// env 覆盖。
+	process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS = "65536";
+	assert.equal(loadConfig().compactionReserveTokens, 65536);
+	delete process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS;
+	// 越界（schema 2048..131072）config.json 拒启；env 越界由 layeredIntInRange 拒启。
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ session: { compactionReserveTokens: 1024 } }));
+	assert.throws(() => loadConfig(), /session\.compactionReserveTokens/);
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ session: { compactionReserveTokens: 16384 } }));
+	process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS = "999999";
+	assert.throws(() => loadConfig(), /MINIPIBOT_COMPACTION_RESERVE_TOKENS/);
+	delete process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS;
+	assert.equal(loadConfig().compactionReserveTokens, 16384, "等于 SDK 缺省值合法（settings 层省略下发）");
+});

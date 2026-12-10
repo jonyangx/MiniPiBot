@@ -46,6 +46,16 @@ test("装配：resizeImages 未定义不下发 images 键；显式值透传", ()
 	assert.deepEqual(createSessionSettings({ resizeImages: false }).images, { autoResize: false });
 });
 
+test("装配：compactionReserveTokens 未传/等于 SDK 缺省不下发；显式覆写透传（P3 水位前移）", () => {
+	// 未传 → 形状与历史逐字节一致（SDK DEFAULT 16384 生效，见下方钉值测试）。
+	assert.equal("reserveTokens" in createSessionSettings().compaction, false);
+	assert.equal("reserveTokens" in createSessionSettings({ compactionReserveTokens: 16384 }).compaction, false);
+	// 显式覆写（config session.compactionReserveTokens / MINIPIBOT_COMPACTION_RESERVE_TOKENS）→ 透传。
+	assert.equal(createSessionSettings({ compactionReserveTokens: 32768 }).compaction.reserveTokens, 32768);
+	// 边界值（schema 2048..131072 两端在 config 层校验；settings 工厂只做等值省略）。
+	assert.equal(createSessionSettings({ compactionReserveTokens: 2048 }).compaction.reserveTokens, 2048);
+});
+
 /* ================= ② SDK 阈值数学与切点语义 ================= */
 
 test("DEFAULT_COMPACTION_SETTINGS 钉值（触发线漂移即红）", () => {

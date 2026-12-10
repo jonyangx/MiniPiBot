@@ -185,6 +185,9 @@ export async function runPiCodingTurn(
 			// （pi-coding.ts 对 <stateDir>/skills 只读放行，写入仍限工作区）。
 			loadSkills: true,
 			webAccess: false,
+			// P1（token 效率）：编码子会话挂载 codemode——多工具并发编排 + 沙盒内过滤大输出，
+			// 几十轮工具调用场景省 token/请求数最明显（readOnly 时沙盒只能调 readOnly 工具集）。
+			codemode: config.codemodeEnabled,
 			customTools,
 			// 方案一：任务引用已安装 skill 时，宿主把 SKILL.md 流程正文注入委派提示（严格按 ease skill 走流程）。
 			extraPrompt: [CODING_AGENT_PROMPT, opts.readOnly ? READ_ONLY_PROMPT_NOTICE : undefined, skillWorkflowPrompt(config, trimmed)].filter(Boolean).join("\n\n") || undefined,

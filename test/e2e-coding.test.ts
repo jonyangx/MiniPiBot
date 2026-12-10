@@ -229,6 +229,56 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
+// P1：编码子会话挂载 codemode（config.codemodeEnabled → createBotSession opts 透传；
+// 真子会话探测激活成功）。kill-switch 关闭时不透传。
+test("e2e: 编码子会话 codemode 装配（P1 token 效率）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-codemode-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-codemode";
+	const workspace = new CodingWorkspace(config, key);
+	const seen: { codemode?: boolean } = {};
+	const factory: CodingSessionFactory = async (opts) => {
+		seen.codemode = opts.codemode;
+		// 真子会话探测：codemode 经 SDK 扩展注册 + 收窄后追加激活（可声明可调用）。
+		const probe = await createBotSession(opts);
+		try {
+			assert.ok((probe as AgentSession).getActiveToolNames().includes("codemode"), "编码子会话应激活 codemode");
+		} finally { await probe.dispose(); }
+		return codingSessionStub(stubTools(opts.customTools ?? []), async () => {}, "done");
+	};
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, workspace, codingSessionFactory: factory });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "pi_code_agent")!;
+		const result = await tool.execute("id", { task: "codemode 装配探针" }) as { content: { text: string }[] };
+		assert.match(result.content[0].text, /done/, "委派正常完成");
+		assert.equal(seen.codemode, true, "子会话 opts.codemode = true（config.codemodeEnabled 缺省开）");
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+
+	// kill-switch：codemodeEnabled=false → 子会话 opts.codemode = false（真探测无 codemode）。
+	const offConfig = { ...config, codemodeEnabled: false };
+	const offSeen: { codemode?: boolean } = {};
+	const offFactory: CodingSessionFactory = async (opts) => {
+		offSeen.codemode = opts.codemode;
+		const probe = await createBotSession(opts);
+		try {
+			assert.ok(!(probe as AgentSession).getActiveToolNames().includes("codemode"), "关闭时子会话无 codemode");
+		} finally { await probe.dispose(); }
+		return codingSessionStub(stubTools(opts.customTools ?? []), async () => {}, "done");
+	};
+	const offResource = await createChatResource(offConfig, runtime, { key: "bot:u:admin-codemode-off", meta, trust: "admin", toolset: buildChatToolset(offConfig), workspace: new CodingWorkspace(offConfig, "bot:u:admin-codemode-off"), codingSessionFactory: offFactory });
+	try {
+		const session = offResource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "pi_code_agent")!;
+		await tool.execute("id", { task: "kill-switch 探针" }) as { content: { text: string }[] };
+		assert.equal(offSeen.codemode, false, "关闭时子会话 opts.codemode = false");
+	} finally { offResource.detach?.(); await offResource.session.dispose(); offResource.shutdown?.(); }
+});
+
 // BRD-003 R3：群聊同样注入编码任务边界规则（无编码工具、不贴脚本、引导配对）
 test("e2e: 群聊系统提示含编码边界规则且无 pi_code_agent（BRD-003 R3）", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-boundary-"));

@@ -30,6 +30,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		modelProvider: "anthropic", modelId: "claude-haiku-4-5", sessionIdleTtlMs: 900000,
 		turnTimeoutMs: 120000, codingTimeoutMs: 600000, codingBackend: "local", wslDistro: "", sandboxMode: "off", sandboxNet: true, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		sessionRetentionDays: 90,
+		compactionReserveTokens: 16384, codemodeEnabled: true,
 		queueMax: 8,
 		thinkingLevel: "medium", toolCallLimit: 20, toolResultMaxChars: 100_000,
 		approvalMode: "admin", approvalResume: true, execReviewerSideEffects: [], memoryExtraction: false, memoryCandidates: false, memoryHistory: false, skillReflection: true, skillReflectionTurns: 10, skillReflectionToolCalls: 10, skillReflectionTraceCooldownMin: 120, skillReflectionDailyProposals: 2, skillReflectionSkipCooldownHours: 24, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],

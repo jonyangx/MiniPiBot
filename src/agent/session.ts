@@ -282,18 +282,30 @@ export function toolBreakerFor(session: TurnSession): TurnToolBreaker | undefine
  * 抽出为纯形状工厂以便单测钉死（test/agent/compaction.test.ts）：compaction 兜底开 /
  * cacheWarming off（闲置保温烧钱）/ retry 3；resizeImages 未定义时不下发 images 键
  *（SDK 缺省行为）。改任何一项都必须过 compaction.test.ts 的装配断言。
+ *
+ * compactionReserveTokens（BRD-018 后 P3 优化，2026-12）：压缩触发水位 = contextWindow − reserve。
+ * 未传 / 等于 SDK 缺省 16384 时不下发（形状与历史逐字节一致）；显式覆写（config.json
+ * session.compactionReserveTokens / env MINIPIBOT_COMPACTION_RESERVE_TOKENS，schema 限
+ * 2048..131072）时透传给 SDK——水位前移让长会话更早做小压缩，替代临界一次性大压缩。
  */
+export const SDK_DEFAULT_COMPACTION_RESERVE_TOKENS = 16384;
+
 export interface BotSessionSettings {
 	cacheWarming: "off";
-	compaction: { enabled: true };
+	compaction: { enabled: true; reserveTokens?: number };
 	retry: { enabled: true; maxRetries: 3 };
 	images?: { autoResize: boolean };
 }
 
-export function createSessionSettings(opts: { resizeImages?: boolean } = {}): BotSessionSettings {
+export function createSessionSettings(opts: { resizeImages?: boolean; compactionReserveTokens?: number } = {}): BotSessionSettings {
 	return {
 		cacheWarming: "off",
-		compaction: { enabled: true },
+		compaction: {
+			enabled: true,
+			...(opts.compactionReserveTokens !== undefined && opts.compactionReserveTokens !== SDK_DEFAULT_COMPACTION_RESERVE_TOKENS
+				? { reserveTokens: opts.compactionReserveTokens }
+				: {}),
+		},
 		retry: { enabled: true, maxRetries: 3 },
 		...(opts.resizeImages === undefined ? {} : { images: { autoResize: opts.resizeImages } }),
 	};
@@ -326,6 +338,15 @@ export async function createBotSession(opts: {
 	discovery?: DiscoveryHostOptions;
 	/** BRD-008 §4.1：会话构造后收窄活动集合（宿主过滤后的 direct ∪ tool_search）。 */
 	afterCreate?: (session: AgentSession) => void;
+	/**
+	 * P1（2026-12，token 效率）：挂载 SDK 原厂 codemode 扩展（QuickJS 沙盒脚本编排工具——
+	 * 并发调用 + 沙盒内过滤聚合，只回传输出）。仅 privileged 会话与编码子会话由调用方开启
+	 * （群聊/普通单聊/定时/one-shot 恒 false——装配不变量：工具只在有权会话注入）。
+	 * 激活不走 defaultTools 设置（sdk.js:148：noTools 传参时 defaultTools 整体忽略），
+	 * 在收窄之后按名字追加激活（exposure "model-only" 可声明；沙盒内 tools.<name>() 经
+	 * 会话工具执行链——熔断/门禁/授权复查全部继承）。
+	 */
+	codemode?: boolean;
 }): Promise<AgentSession> {
 	const { config } = opts;
 	const sdk = await loadSdk(config.stateDir);
@@ -387,7 +408,10 @@ export async function createBotSession(opts: {
 		}
 	}
 	await installModelWorkBudget(opts.modelRuntime, sdk);
-	const settings = SettingsManager.inMemory(createSessionSettings({ resizeImages: opts.resizeImages }));
+	const settings = SettingsManager.inMemory(createSessionSettings({
+		resizeImages: opts.resizeImages,
+		compactionReserveTokens: config.compactionReserveTokens,
+	}));
 
 	const loader = new DefaultResourceLoader({
 		cwd: opts.cwd ?? config.stateDir,
@@ -412,6 +436,9 @@ export async function createBotSession(opts: {
 			discoveryHandle?.factory,
 			sdkMcpFactory,
 			opts.mcp?.factory,
+			// P1：SDK 原厂 codemode（QuickJS 沙盒脚本编排工具）；mode "on" 保守档——常规工具
+			// 保持声明，codemode 并列新增（"only" 会隐藏全部工具，激进档不用）。
+			opts.codemode ? sdk.createCodemodeExtension({ mode: "on" }) : undefined,
 			...(opts.extensionFactories ?? []),
 		].filter((factory): factory is InlineExtension => Boolean(factory)),
 		skillsOverride: opts.webAccess ? undefined : (base) => ({
@@ -487,6 +514,18 @@ export async function createBotSession(opts: {
 	//（SDK 注册即自激活）；deferred 经 tool_search 按需激活（守卫激活过滤见 discovery）。
 	discoveryHandle?.narrowAfterCreate(session);
 	opts.afterCreate?.(session);
+	// P1：codemode 激活——必须在收窄（整集替换）之后按名字追加，否则会被 activeNames
+	// 替换集冲掉（codemode 注册时 defaultActive:false，defaultTools 设置又在 noTools 下被
+	// SDK 忽略，故唯一激活路径 = 构造后显式激活；无 discovery 的会话此追加是幂等 no-op）。
+	if (opts.codemode) {
+		try {
+			const current = session.getActiveToolNames();
+			if (!current.includes("codemode")) session.setActiveToolsByName([...current, "codemode"]);
+		} catch (err) {
+			// fail-open：codemode 激活失败只降级该编排能力（工具面照常），不阻塞会话。
+			log.warn("[session] codemode activation failed:", (err as Error).message);
+		}
+	}
 	return session;
 }
 

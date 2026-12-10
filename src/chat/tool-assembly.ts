@@ -156,7 +156,9 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 	};
 	const scopeRef = managedScopeRef(scopeRefBase, invocationScope);
 	try {
-		direct.push(createToolResultReadTool({ results: assembled.results, scopeRef }));
+		// P2（2026-12，token 效率）：低频重 schema 工具转 deferred——注册进会话但默认不声明，
+		// tool_search 检索激活后同会话可用（省每轮 schema 成本；激活后整会话免重复检索）。
+		deferred.push(createToolResultReadTool({ results: assembled.results, scopeRef }));
 		deferred.push(createSessionSearchTool({ stateDir: options.config.stateDir, chatKey: options.chatKey }));
 		const [skillsList, skillView] = createSkillViewTools({ catalog: assembled.skillCatalog, scope: skillScope });
 		direct.push(skillsList);
@@ -171,7 +173,8 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 		}));
 		direct.push(...createInteractionTools({ interactions: assembled.interactions, chatKey: options.chatKey }));
 		if (options.cronjob) {
-			direct.push(createCronjobManageTool({
+			// 定时工作流管理是间歇性操作（配置/启停时才用）——deferred（P2）。
+			deferred.push(createCronjobManageTool({
 				manage: options.cronjob.manage,
 				owner: options.fromUserid,
 				botId: options.scope.botId,

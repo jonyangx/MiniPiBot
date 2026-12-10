@@ -81,8 +81,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/skill_manage", name: "skill_manage", group: "skills", exposure: "direct", summary: "技能安装/更新/归档/回退（需审批）" },
 			{ id: "minipibot/clarify", name: "clarify", group: "interaction", exposure: "direct", summary: "带标识澄清问题" },
 			{ id: "minipibot/todo_list", name: "todo_list", group: "interaction", exposure: "direct", summary: "跨轮任务 Todo" },
-			{ id: "minipibot/cronjob_manage", name: "cronjob_manage", group: "schedule", exposure: "direct", summary: "定时工作流模型侧管理" },
-			{ id: "minipibot/tool_result_read", name: "tool_result_read", group: "results", exposure: "direct", summary: "受管结果分页回读" },
+			{ id: "minipibot/cronjob_manage", name: "cronjob_manage", group: "schedule", exposure: "deferred", summary: "定时工作流模型侧管理（P2 缺省 deferred：检索激活）" },
+			{ id: "minipibot/tool_result_read", name: "tool_result_read", group: "results", exposure: "deferred", summary: "受管结果分页回读（P2 缺省 deferred：检索激活）" },
 			{ id: "minipibot/session_search", name: "session_search", group: "history", exposure: "deferred", summary: "本会话历史检索（缺省 deferred）" },
 			{ id: "minipibot/skill_view", name: "skill_view", group: "skills", exposure: "deferred", summary: "技能正文/配套文件预览（缺省 deferred）" },
 			// ---- BRD-008 B 批（02 §4.9 矩阵；web 组就绪性实时门控，其余 privileged 直接声明）----
@@ -484,6 +484,8 @@ export async function createChatResource(
 			tools.push(createDelegateTaskTool({ registry: delegateRegistry, chatKey: opts.key, subject: opts.meta.fromUserid }));
 		}
 		const botId = opts.key.includes(":") ? opts.key.slice(0, opts.key.indexOf(":")) : "minipibot";
+		// P2：六族 deferred 能力名单（函数层声明——discoveryOptions.deferredNames 消费）。
+		const deferredCapabilityNames: string[] = [];
 		const cScope: import("../agent/tool-invocation.ts").InvocationScope = {
 			botId,
 			subject: opts.meta.fromUserid,
@@ -553,17 +555,25 @@ export async function createChatResource(
 				mediaTransport: opts.mediaTransport,
 				deliveryGuard: opts.deliveryGuard,
 			};
+			// P2（2026-12，token 效率）：六族低频重 schema 工具转 deferred——注册但默认不声明，
+			// tool_search 检索激活后同会话可用（激活一次整会话有效；activeNames 按 exposure 过滤，
+			// 名单经 deferredCapabilityNames 进 discovery 的激活白名单）。
 			// browser 组（readiness 门：enabled + endpoint + tokenEnv）。
 			if (browserReadiness(readBrowserConfig(config.stateDir)).ready) {
-				tools.push(...createBrowserTools({
+				const browserTools = createBrowserTools({
 					...cDeps,
 					adapter: undefined, // ControlledBrowserAdapter 缺省（真实端点适配待环境签收）
 					sensitivePatterns: config.sensitivePatterns,
-				}));
+				}).map((tool) => {
+					deferredCapabilityNames.push(tool.name);
+					return { ...tool, exposure: "deferred" as const };
+				});
+				tools.push(...browserTools);
 			}
 			// desktop（readiness 门：enabled + endpoint）。
 			if (desktopReadiness(readDesktopConfig(config.stateDir)).ready) {
-				tools.push(createDesktopTool(cDeps));
+				tools.push({ ...createDesktopTool(cDeps), exposure: "deferred" });
+				deferredCapabilityNames.push("desktop");
 			}
 			// media（readiness 门：enabled + provider）。openai-images provider 按 models.imageGen
 			// 角色键解析注册（多模型自适应切换）；provider 缺省经 effectiveMediaConfig 指向它。
@@ -574,11 +584,13 @@ export async function createChatResource(
 			if (imagesProvider) mediaProviders[imagesProvider.id] = imagesProvider;
 			const mediaConfig = effectiveMediaConfig(config);
 			if (mediaReadiness(mediaConfig, mediaProviders).ready) {
-				tools.push(createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) }));
+				tools.push({ ...createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) }), exposure: "deferred" });
+				deferredCapabilityNames.push("media");
 			}
 			// connectors（readiness 门：servers 非空）。
 			if (connectorsReadiness(readConnectorsSection(config.stateDir)).ready) {
-				tools.push(createConnectorsTool(cDeps));
+				tools.push({ ...createConnectorsTool(cDeps), exposure: "deferred" });
+				deferredCapabilityNames.push("connectors");
 			}
 			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界）。
 			const platformConfig = readPlatformConfig(config.stateDir);
@@ -681,7 +693,8 @@ export async function createChatResource(
 			? {
 				...managed.discovery,
 				activeNames: () => [...tools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name), ...(mcpHandle?.activeToolNames() ?? [])],
-				deferredNames: () => [...managed.discovery!.deferredNames(), ...(mcpHandle?.deferredToolNames() ?? [])],
+				// P2：六族 deferred 名单并入激活白名单（browser/desktop/media/connectors 检索激活放行）。
+				deferredNames: () => [...managed.discovery!.deferredNames(), ...deferredCapabilityNames, ...(mcpHandle?.deferredToolNames() ?? [])],
 				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),
 			}
 			: undefined;
@@ -693,6 +706,8 @@ export async function createChatResource(
 			sessionManager,
 			loadExtensions: privileged,
 			webAccess: privileged,
+			// P1（token 效率）：privileged 会话挂载 codemode 编排工具（QuickJS 沙盒；群聊/普通单聊恒关）。
+			codemode: privileged && config.codemodeEnabled,
 			hint: opts.trust === "none" ? CAPABILITY_HINT : undefined,
 			// 无 read/bash 工具的会话：已采纳 skills 正文由宿主注入（SDK 只在有 read/bash 时才列 skills）；
 			// admin/operator 有 pi coding 工具，走 SDK 原生 skills 机制，不重复注入。

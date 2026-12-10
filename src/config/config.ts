@@ -99,6 +99,19 @@ export interface AppConfig {
 	sessionMaxBytes: number;
 	/** BRD-017 R1：会话目录保留天数（0 = 关闭；默认 90）。到期且非活跃的 sessions/<chatKey>/ 整目录删除，每日随 tmp-cleanup 时刻执行 */
 	sessionRetentionDays: number;
+	/**
+	 * P3（2026-12，token 效率）：compaction 触发水位 reserve tokens（contextWindow − reserve
+	 * 即触发线；SDK 缺省 16384）。显式调大 → 长会话更早做小压缩；等于缺省时不下发 SDK
+	 *（形状与历史一致）。schema 限 2048..131072，session.* 需重启。
+	 */
+	compactionReserveTokens: number;
+	/**
+	 * P1（2026-12，token 效率）：privileged 会话与编码子会话挂载 SDK 原厂 codemode
+	 *（QuickJS 沙盒脚本编排工具——并发调用 + 沙盒内过滤聚合）。群聊/普通单聊/定时/one-shot
+	 * 不受此键影响（装配不变量：工具只在有权会话注入）。默认开；`tools.codemode=false` /
+	 * `MINIPIBOT_CODEMODE=0` 关闭（Pi 内存实测顾虑时的 kill-switch）。
+	 */
+	codemodeEnabled: boolean;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
 	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
@@ -504,6 +517,10 @@ export function loadConfig(): AppConfig {
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
 		// BRD-017 R1：0 = 关闭保留期清理（保留天数上限 10 年防手滑）。
 		sessionRetentionDays: layeredIntInRange("MINIPIBOT_SESSION_RETENTION_DAYS", "session", "retentionDays", 90, 0, 3650),
+		// P3：compaction 触发水位（session.* 需重启；等于 SDK 缺省 16384 时 settings 不下发该键）。
+		compactionReserveTokens: layeredIntInRange("MINIPIBOT_COMPACTION_RESERVE_TOKENS", "session", "compactionReserveTokens", 16384, 2048, 131072),
+		// P1：codemode 编排工具（privileged/编码子会话；tools.codemode / MINIPIBOT_CODEMODE kill-switch）。
+		codemodeEnabled: layeredBool("MINIPIBOT_CODEMODE", "tools", "codemode", true),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",

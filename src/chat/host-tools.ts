@@ -9,7 +9,8 @@ import type { ManagedInvocation, InvocationScope, ActionPlan } from "../agent/to
  * BRD-008 A：宿主受管工具集合（§4.5/4.6/4.7 模型侧入口）。
  *
  * - 全部工具只在有权会话注入（chatToolsFor 单点；群聊/普通单聊零工具不变）。
- * - session_search / skill_view 缺省 deferred（发现后同会话可用）；其余缺省 direct。
+ * - session_search / skill_view / tool_result_read / cronjob_manage 缺省 deferred（P2 低频宽化：
+ *   发现后同会话可用）；其余缺省 direct。
  * - skill_manage 走受管调用收口（invoke）：申请/决定/开始三处审计持久确认后才出卡，
  *   显式 ID 批准后执行；无人审通道回 approval_unavailable 且 0 写入。
  * - 参数 schema 为纯 JSON Schema（TypeBox 兼容投影，与既有工具同款结构 cast）。
