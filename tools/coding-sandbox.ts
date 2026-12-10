@@ -328,6 +328,9 @@ export class MountAuthority {
 
 /* ---------------- R2：bwrap 挂载构造（顺序即语义） ---------------- */
 
+/** bwrap 二进制路径（探测与执行单源；apt/deb 安装位）。 */
+const BWRAP_BIN = "/usr/bin/bwrap";
+
 /** 基础只读层（旧沙箱层清单复用）：存在才挂；resolv.conf 仅 share-net 时需要。 */
 const BASE_READ_ONLY_DIRS = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/ssl/certs", "/etc/hosts", "/etc/nsswitch.conf"];
 
@@ -362,7 +365,10 @@ export function isMaskedName(name: string, maskPatterns: string[]): boolean {
  */
 export function bwrapInvocation(req: BwrapRequest): { program: string; args: string[]; env: NodeJS.ProcessEnv } {
 	const external = req.external;
-	const args = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"];
+	// spawn 契约：program 单独返回，args 不含 program——bwrap 把首个非 `--` 开头的参数当
+	// 沙箱内命令（`bwrap [OPTION…] COMMAND…`），program 混进 args 会让全部挂载选项被当成
+	// 命令参数吞掉，最终 execvp /usr/bin/bwrap: No such file or directory。
+	const args = ["--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"];
 	if (!req.net) args.push("--unshare-net");
 	// 第 1 层：基础只读系统层。
 	for (const dir of BASE_READ_ONLY_DIRS) {
@@ -423,7 +429,7 @@ export function bwrapInvocation(req: BwrapRequest): { program: string; args: str
 	};
 	if (npmCacheMounted) env.npm_config_cache = "/ext/cache/npm";
 	if (pipCacheMounted) env.PIP_CACHE_DIR = "/ext/cache/pip";
-	return { program: args[0]!, args, env };
+	return { program: BWRAP_BIN, args, env };
 }
 
 /* ---------------- R6：平台探测、降级与可观测 ---------------- */
@@ -462,7 +468,7 @@ export function probeBwrap(platform: string = platformId(), deps?: {
 		? deps.exists()
 		: (() => {
 			try {
-				fs.accessSync("/usr/bin/bwrap", fs.constants.X_OK);
+				fs.accessSync(BWRAP_BIN, fs.constants.X_OK);
 				return true;
 			} catch {
 				return false;
@@ -477,7 +483,7 @@ export function probeBwrap(platform: string = platformId(), deps?: {
 		const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 5_000 });
 		return { status: res.status, stderr: res.stderr };
 	});
-	const smoke = run("/usr/bin/bwrap", ["--ro-bind", "/", "/", "--", "/bin/true"]);
+	const smoke = run(BWRAP_BIN, ["--ro-bind", "/", "/", "--", "/bin/true"]);
 	if ((smoke.status ?? 1) === 0) {
 		probedBwrap = { available: true, reason: "bubblewrap 可用（最小沙箱试跑通过）" };
 		return probedBwrap;

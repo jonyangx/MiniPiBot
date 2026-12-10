@@ -141,8 +141,12 @@ test("R2: 四层挂载顺序即语义——基础只读层、workspace、授权�
 	});
 	const args = invocation.args;
 	// 第 1 层：基础只读 + proc/dev/tmpfs，绝不挂 /home
-	assert.equal(args[0], "/usr/bin/bwrap");
-	assert.ok(args.includes("--die-with-parent") && args.includes("--unshare-user") && args.includes("--cap-drop"));
+	// spawn 契约：program 单独传、args 不含 program——bwrap 把首个非选项参数当沙箱内命令，
+	// program 混进 args 会让全部挂载选项被吞成命令参数，最终 execvp /usr/bin/bwrap 失败。
+	assert.equal(invocation.program, "/usr/bin/bwrap");
+	assert.ok(!args.includes("/usr/bin/bwrap"), "program 不重复进 args");
+	assert.equal(args[0], "--die-with-parent");
+	assert.ok(args.includes("--unshare-user") && args.includes("--cap-drop"));
 	const homeBind = args.findIndex((arg, i) => (arg === "--ro-bind" || arg === "--bind") && (args[i + 1] === os.homedir() || args[i + 2] === os.homedir()));
 	assert.equal(homeBind, -1, "绝不挂 /home");
 	assert.ok(args.includes("--proc") && args.includes("--dev") && args.includes("--tmpfs"));
