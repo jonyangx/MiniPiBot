@@ -326,3 +326,77 @@ test("纯图（无 caption）与文档附件不走 handoff", async (t) => {
 	assert.equal(handoffs, 0, "非图片附件不交接");
 	assert.match(doc, /已收到附件「报告.txt」/);
 });
+
+test("纯图选项 A：canEdit 展示菜单 5；固定指令 1/2/4 留附件流；自由文本交接主会话且后续追问不劫持", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-edit-"));
+	const handoffs: string[] = [];
+	const answered: string[] = [];
+	const saved: string[] = [];
+	const { box, ready } = inbox(t, imageInboxOptions({
+		tmpDir: dir,
+		image: {
+			unavailable: () => undefined,
+			canEdit: () => true,
+			answer: async (_file, request) => { answered.push(request); return `图片回答:${request}`; },
+			save: async (_file, request) => { saved.push(request); return "图片已保存"; },
+		},
+		onVisionHandoff: async (job) => {
+			handoffs.push(job.caption);
+			return `主会话已处理:${job.caption}`;
+		},
+	}));
+	const pureImage: WeComAttachment = { url: "https://example.com/pic.png", aesKey: "example", kind: "image" };
+	const menu = await ready(pureImage);
+	assert.match(menu, /5️⃣ 🎨 编辑\/换背景/, "canEdit=true 时菜单展示第 5 项");
+
+	// resolveImage 按 chatKey 隔离返回当前附件
+	const resolved = box.resolveImage(message.chatKey);
+	assert.ok(resolved);
+	assert.equal(resolved!.mime, "image/png");
+	assert.equal(box.resolveImage("bot:u:other"), undefined, "跨会话隔离");
+	assert.equal(box.resolveImage(message.chatKey, "00000000-0000-0000-0000-000000000000"), undefined, "不匹配 ID 返回 undefined");
+
+	// 5 仅提示用户输入编辑要求
+	const prompt5 = await box.handleText(message, "5");
+	assert.match(prompt5 ?? "", /请直接回复你的编辑或换背景要求/);
+	assert.equal(handoffs.length, 0);
+
+	// 固定指令 1/2 留附件流，不走 handoff
+	await box.handleText(message, "1");
+	await box.handleText(message, "2");
+	assert.equal(handoffs.length, 0);
+	assert.equal(answered.length, 2);
+
+	// 自由文本（换背景）走主会话交接，并标记 handedOffToMain
+	const editReply = await box.handleText(message, "把背景换成海边日落");
+	assert.equal(editReply, "主会话已处理:把背景换成海边日落");
+	assert.deepEqual(handoffs, ["把背景换成海边日落"]);
+
+	// 交接后普通追问返回 null（放回主会话 router.handle），不再被附件流劫持
+	const followup = await box.handleText(message, "背景再虚化一点");
+	assert.equal(followup, null, "handedOffToMain 后普通文本放回主会话");
+
+	// 但显式「保存」仍由附件流接管
+	const saveReply = await box.handleText(message, "保存");
+	assert.equal(saveReply, "图片已保存");
+	assert.deepEqual(saved, ["保存"]);
+});
+
+test("纯图自由文本 handoff 返回 null 或抛错 → 回退附件问答流", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-inbox-fb-"));
+	const answered: string[] = [];
+	const { box, ready } = inbox(t, imageInboxOptions({
+		tmpDir: dir,
+		image: {
+			unavailable: () => undefined,
+			canEdit: () => true,
+			answer: async (_file, request) => { answered.push(request); return `回退回答:${request}`; },
+			save: async () => "图片已保存",
+		},
+		onVisionHandoff: async () => null,
+	}));
+	await ready({ url: "https://example.com/pic.png", aesKey: "example", kind: "image" });
+	const reply = await box.handleText(message, "图里有什么？");
+	assert.equal(reply, "回退回答:图里有什么？");
+	assert.deepEqual(answered, ["图里有什么？"]);
+});

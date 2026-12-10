@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
@@ -9,6 +9,8 @@ import { updateRuntimeSection } from "../../src/config/runtime-config.ts";
 import {
 	createOpenAIImagesMediaProvider,
 	effectiveMediaConfig,
+	isMediaEditReady,
+	isMinimaxImagesEndpoint,
 	readMediaConfig,
 	resolveImagesMediaProvider,
 	OPENAI_IMAGES_PROVIDER_ID,
@@ -156,7 +158,7 @@ test("resolveImagesMediaProvider：角色键 + models.json provider 条目解析
 	const provider = resolveImagesMediaProvider(config);
 	assert.ok(provider);
 	assert.equal(provider!.id, OPENAI_IMAGES_PROVIDER_ID);
-	assert.deepEqual([...provider!.capabilities], ["generate_image"]);
+	assert.deepEqual([...provider!.capabilities], ["generate_image", "edit_image"]);
 	// $ENV 指向的 env 不存在 → undefined（凭据解析为空 fail-closed）
 	delete process.env[envKey];
 	assert.equal(resolveImagesMediaProvider(config), undefined);
@@ -196,4 +198,96 @@ test("effectiveMediaConfig：显式 provider 优先；缺省 fake + openai-image
 	// 显式指向 openai-images 也尊重配置
 	updateRuntimeSection(dir, "media", () => ({ provider: OPENAI_IMAGES_PROVIDER_ID }));
 	assert.equal(effectiveMediaConfig(config).provider, OPENAI_IMAGES_PROVIDER_ID);
+});
+
+test("edit_image：MiniMax 端点走 JSON /images/edits（data URI + area=2K）；OpenAI 端点走 multipart/form-data", async (t) => {
+	const dir = tmpState(t);
+	const mediaDir = path.join(dir, "media");
+	const inputPng = path.join(dir, "subject.png");
+	const srcBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+	writeFileSync(inputPng, srcBytes);
+
+	assert.equal(isMinimaxImagesEndpoint("https://api.minimaxi.com/v1", "MiniMax-H3-Image"), true);
+	assert.equal(isMinimaxImagesEndpoint("https://api.minimax.cn/v1", "custom"), true);
+	assert.equal(isMinimaxImagesEndpoint("https://proxy.example.com/v1", "MiniMax-H3-Image-Highspeed"), true);
+	assert.equal(isMinimaxImagesEndpoint("https://api.openai.com/v1", "gpt-image-1"), false);
+
+	// 1) MiniMax 端点：JSON body + data:image/png;base64,...
+	const mmRequests: Array<{ url: string; init: RequestInit }> = [];
+	const mmProvider = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.minimaxi.com/v1/",
+		apiKey: "sk-mm",
+		model: "MiniMax-H3-Image",
+		tmpDir: mediaDir,
+		fetchImpl: async (url, init) => {
+			mmRequests.push({ url: String(url), init: init ?? {} });
+			return new Response(pngBody(Buffer.from("edited-mm").toString("base64")), { status: 200 });
+		},
+	});
+	const mmRes = await mmProvider.run(
+		{ kind: "edit_image", prompt: "把背景换成海边日落，保持人物不变", inputPath: inputPng, inputMime: "image/png" },
+		{ signal: new AbortController().signal, timeoutMs: 5000 },
+	);
+	assert.equal(mmRes.ok, true, mmRes.text);
+	assert.equal(mmRequests.length, 1);
+	assert.equal(mmRequests[0]!.url, "https://api.minimaxi.com/v1/images/edits");
+	const mmBody = JSON.parse(String(mmRequests[0]!.init.body)) as { model: string; prompt: string; images: Array<{ image_url: string }>; area: string; response_format: string };
+	assert.equal(mmBody.model, "MiniMax-H3-Image");
+	assert.equal(mmBody.area, "2K");
+	assert.equal(mmBody.response_format, "b64_json");
+	assert.equal(mmBody.images[0]!.image_url, `data:image/png;base64,${srcBytes.toString("base64")}`);
+	assert.match(mmRes.text, /已编辑图片/);
+	assert.equal(readFileSync(mmRes.artifactPath!, "utf8"), "edited-mm");
+
+	// 2) 标准 OpenAI 端点：FormData multipart
+	const oaiRequests: Array<{ url: string; init: RequestInit }> = [];
+	const oaiProvider = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.openai.com/v1",
+		apiKey: "sk-oai",
+		model: "gpt-image-1",
+		tmpDir: mediaDir,
+		fetchImpl: async (url, init) => {
+			oaiRequests.push({ url: String(url), init: init ?? {} });
+			return new Response(pngBody(Buffer.from("edited-oai").toString("base64")), { status: 200 });
+		},
+	});
+	const oaiRes = await oaiProvider.run(
+		{ kind: "edit_image", prompt: "white studio background", inputPath: inputPng, inputMime: "image/png", size: "1024x1024", background: "opaque" },
+		{ signal: new AbortController().signal, timeoutMs: 5000 },
+	);
+	assert.equal(oaiRes.ok, true, oaiRes.text);
+	assert.equal(oaiRequests[0]!.url, "https://api.openai.com/v1/images/edits");
+	assert.ok(oaiRequests[0]!.init.body instanceof FormData, "标准 OpenAI 端点使用 FormData");
+	const form = oaiRequests[0]!.init.body as FormData;
+	assert.equal(form.get("model"), "gpt-image-1");
+	assert.equal(form.get("size"), "1024x1024");
+	assert.equal(form.get("background"), "opaque");
+	assert.ok(form.get("image") instanceof Blob);
+
+	// 3) 不支持格式（GIF）与缺失原图拒绝
+	const gifRes = await mmProvider.run(
+		{ kind: "edit_image", prompt: "换背景", inputPath: inputPng, inputMime: "image/gif" },
+		{ signal: new AbortController().signal, timeoutMs: 5000 },
+	);
+	assert.equal(gifRes.ok, false);
+	assert.match(gifRes.text, /JPEG、PNG 或 WebP/);
+
+	const noInput = await mmProvider.run(
+		{ kind: "edit_image", prompt: "换背景" },
+		{ signal: new AbortController().signal, timeoutMs: 5000 },
+	);
+	assert.equal(noInput.ok, false);
+	assert.match(noInput.text, /缺少原图/);
+});
+
+test("isMediaEditReady：复用 models.imageGen + media.enabled 联动", (t) => {
+	const dir = tmpState(t);
+	const config = fakeConfig(dir);
+	writeJsonAtomic(path.join(dir, "models.json"), {
+		providers: { minimax: { baseUrl: "https://api.minimaxi.com/v1", apiKey: "sk-lit", api: "openai-completions", models: [{ id: "MiniMax-H3-Image" }] } },
+	});
+	config.imageGenModel = "minimax/MiniMax-H3-Image";
+	assert.equal(isMediaEditReady(config), false, "media.enabled=false 缺省不就绪");
+	updateRuntimeSection(dir, "media", () => ({ enabled: true }));
+	assert.equal(isMediaEditReady(config), true, "models.imageGen + media.enabled=true 即就绪 edit_image");
 });

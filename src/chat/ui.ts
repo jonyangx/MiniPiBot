@@ -54,6 +54,7 @@ export const ICON = {
 	source: "📄", // 来源 / 文档
 	identity: "🪪", // 身份 / 元信息
 	list: "🧾", // 清单 / 明细
+	image: "🎨", // 图片编辑 / 换背景
 } as const;
 
 export type IconName = keyof typeof ICON;
@@ -101,6 +102,7 @@ export const NUM = {
 	"2": "2️⃣",
 	"3": "3️⃣",
 	"4": "4️⃣",
+	"5": "5️⃣",
 } as const;
 
 /** 选项符：审批卡操作 → emoji。 */

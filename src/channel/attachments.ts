@@ -68,6 +68,8 @@ interface InboxOptions {
 		unavailable: (message: AttachmentMessage) => string | undefined;
 		answer: (file: ReceivedAttachment, request: string, message: AttachmentMessage, signal: AbortSignal) => Promise<string>;
 		save: (file: ReceivedAttachment, request: string, message: AttachmentMessage, signal: AbortSignal) => Promise<string>;
+		/** 图片编辑/换背景是否就绪（true 时纯图菜单展示编辑项，且无视觉模型时也能交接主会话编辑）。 */
+		canEdit?: (message: AttachmentMessage) => boolean;
 	};
 	/**
 	 * mixed 图文消息主会话带图轮交接（多模型自适应切换 2026-12）：
@@ -90,6 +92,8 @@ interface AttachmentJob {
 	handedOffToMain?: boolean;
 	markdown?: string;
 	expires: number;
+	/** 附件最近就绪/活跃时间戳（用于与会话近期生成图比较最新原图）。 */
+	updatedAt: number;
 }
 
 function safeName(original?: string): string {
@@ -252,6 +256,32 @@ export class AttachmentInbox {
 		this.jobs.clear();
 	}
 
+	/**
+	 * 受控查找当前会话未过期的图片附件（供 media edit_image 宿主解析使用）。
+	 * id 省略时返回该 chatKey 当前有效图片附件；传 id 时须严格匹配当前 job.id。
+	 * 命中时顺延 15 分钟 TTL，确保连续多轮换背景/精修期间原图不过期。
+	 */
+	resolveImage(chatKey: string, id?: string): { id: string; file: string; mime: AttachmentImageMime; name: string; bytes: number; updatedAt: number } | undefined {
+		if (this.closed) return undefined;
+		const job = this.jobs.get(chatKey);
+		if (!job || !job.ready?.imageMime || job.controller.signal.aborted) return undefined;
+		if (!job.work && job.expires <= this.now()) return undefined;
+		if (id && job.id !== id) return undefined;
+		try {
+			this.setExpiry(job, Math.max(job.expires, this.now() + ATTACHMENT_TTL_MS));
+		} catch {
+			/* 续期失败不阻塞读取 */
+		}
+		return {
+			id: job.id,
+			file: job.ready.file,
+			mime: job.ready.imageMime,
+			name: job.ready.name,
+			bytes: job.ready.bytes,
+			updatedAt: job.updatedAt,
+		};
+	}
+
 	/** 只恢复已提交的文件，未完成的下载和过期任务在启动时清理。 */
 	async restore(): Promise<void> {
 		const folders = await readdir(this.root(), { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
@@ -289,7 +319,7 @@ export class AttachmentInbox {
 		const file = payloadPath(dir, name);
 		const info = await stat(file);
 		if (!info.isFile() || info.size !== bytes) return;
-		return { id, dir, message, controller: new AbortController(), expires, ready: { id, dir, file, name, bytes, sha256, imageMime } };
+		return { id, dir, message, controller: new AbortController(), expires, updatedAt: info.mtimeMs || this.now(), ready: { id, dir, file, name, bytes, sha256, imageMime } };
 	}
 
 	private setExpiry(job: AttachmentJob, expires: number): void {
@@ -314,7 +344,7 @@ export class AttachmentInbox {
 		}
 		if (prior) void this.retire(prior);
 		const id = randomUUID();
-		const job: AttachmentJob = { id, dir: path.join(this.root(), id), message, controller: new AbortController(), expires: this.now() + ATTACHMENT_TTL_MS };
+		const job: AttachmentJob = { id, dir: path.join(this.root(), id), message, controller: new AbortController(), expires: this.now() + ATTACHMENT_TTL_MS, updatedAt: this.now() };
 		this.jobs.set(message.chatKey, job);
 		this.downloading++;
 		void this.track(job, nextTurn().then(async () => {
@@ -365,6 +395,7 @@ export class AttachmentInbox {
 			await rename(temporary, file);
 			signal.throwIfAborted();
 			job.ready = { id: job.id, dir, file, name, bytes, sha256, imageMime };
+			job.updatedAt = this.now();
 			this.setExpiry(job, this.now() + ATTACHMENT_TTL_MS);
 			return job.ready;
 		} catch (error) {
@@ -384,13 +415,22 @@ export class AttachmentInbox {
 		const { name, bytes } = file;
 		if (file.imageMime) {
 			const received = `${ICON.note} 已收到图片「${name}」（${formatBytes(bytes)}）。`;
+			const canEdit = this.options.image?.canEdit?.(job.message) === true;
 			const unavailable = this.options.image?.unavailable(job.message);
-			if (unavailable) return `${received}\n\n${unavailable} 回复「取消」可删除图片。`;
+			if (unavailable && !canEdit) return `${received}\n\n${unavailable} 回复「取消」可删除图片。`;
+			if (unavailable && canEdit) {
+				return `${received}\n\n`
+					+ `${ICON.warn} ${unavailable}\n\n`
+					+ `${NUM["5"]} ${ICON.image} 编辑/换背景（直接回复要求，如「把背景换成海边日落」）\n`
+					+ `${NUM["0"]} ${ICON.trash} 取消并删除\n\n`
+					+ "回复编辑/换背景要求即可直接处理，15 分钟内有效。";
+			}
 			return `${received}\n\n`
 				+ `${NUM["1"]} ${ICON.write} 提取文字为 Markdown\n`
 				+ `${NUM["2"]} ${ICON.steps} 总结图片\n`
 				+ `${NUM["3"]} ${ICON.question} 直接提问（回复你的问题）\n`
 				+ `${NUM["4"]} ${ICON.save} 将识别结果保存到知识库（回复「保存」或「保存到 目录名」）\n`
+				+ (canEdit ? `${NUM["5"]} ${ICON.image} 编辑/换背景（直接回复要求，如「把背景换成海边日落」）\n` : "")
 				+ `${NUM["0"]} ${ICON.trash} 取消并删除\n\n`
 				+ "回复编号或直接描述需求，15 分钟内有效。";
 		}
@@ -431,9 +471,21 @@ export class AttachmentInbox {
 		if (status) return this.menu(job, file);
 		if (file.imageMime) {
 			// 已交接给主会话的带图轮：普通后续文本放回主会话（主会话已持有图片上下文与全部工具），
-			// 仅明确保存请求（parseSaveRequest）或 /attachment 菜单由附件模块接管。
-			if (job.handedOffToMain && !parseSaveRequest(input)) return null;
+			// 仅明确保存请求（SAVE_RE）或 /attachment 菜单由附件模块接管。
+			if (job.handedOffToMain && !SAVE_RE.test(input)) return null;
 			if (intent === "3") return `${ICON.info} ${this.options.image?.unavailable(message) ?? "请直接输入你的问题，我会根据当前图片回答。"}`;
+			if (intent === "5") {
+				return this.options.image?.canEdit?.(message)
+					? `${ICON.info} 请直接回复你的编辑或换背景要求（例如「把背景换成海边日落」「换成纯白证件照底色」）。`
+					: `${ICON.info} 当前未开启图片编辑（需配置 models.imageGen 并在 config.json 开启 media.enabled=true）。`;
+			}
+			// 选项 A：纯图后的固定快捷指令（1 OCR / 2 总结 / 4 保存）维持确定性附件流；
+			// 其余自由文本统一尝试交接主会话（主会话具备视觉切模与 media edit_image 工具，可自动判断问答或换背景），
+			// 交接不可用/返回 null/异常时无缝回退附件问答流程。
+			const isFixedImageAction = intent === "4" || SAVE_RE.test(input) || SUMMARY_WORDS.has(intent) || MARKDOWN_WORDS.has(intent);
+			if (!isFixedImageAction && this.options.onVisionHandoff) {
+				return this.track(job, this.handoffOrProcessImage(job, file, input, intent));
+			}
 			return this.track(job, this.processImage(job, file, input, intent));
 		}
 		if (intent === "3") return `${ICON.info} 请直接输入你的问题，我会基于当前附件回答。`;
@@ -441,6 +493,23 @@ export class AttachmentInbox {
 		const indexed = reader?.supports(file.name) ? reader : undefined;
 		if (indexed && SUMMARY_WORDS.has(intent)) return this.startSummary(job, file, indexed.summarize);
 		return this.track(job, this.process(job, file, input, intent, indexed));
+	}
+
+	private async handoffOrProcessImage(job: AttachmentJob, file: ReceivedAttachment, input: string, intent: string): Promise<string> {
+		const signal = job.controller.signal;
+		this.setExpiry(job, Math.max(job.expires, this.now() + ATTACHMENT_TTL_MS));
+		try {
+			const handoffReply = await this.options.onVisionHandoff!({ message: job.message, file, caption: input, signal });
+			if (handoffReply !== null && handoffReply !== undefined) {
+				job.handedOffToMain = true;
+				return handoffReply;
+			}
+		} catch (error) {
+			if (signal.aborted) return `${ICON.warn} 图片处理已取消。`;
+			log.warn("[attachment] image follow-up handoff failed; falling back to attachment flow:", (error as Error).message);
+		}
+		if (signal.aborted) return `${ICON.warn} 图片处理已取消。`;
+		return await this.processImage(job, file, input, intent);
 	}
 
 	private async processImage(job: AttachmentJob, file: ReceivedAttachment, input: string, intent?: string): Promise<string> {

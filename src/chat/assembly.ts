@@ -105,7 +105,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: "browser 未启用" } },
 			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "direct", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
 				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
-			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（视觉/语音/生成——计费缺省 disabled 三 0）",
+			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（图片生成/编辑/换背景/视觉/语音——计费缺省 disabled 三 0）",
 				check: () => {
 					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
 					const images = resolveImagesMediaProvider(config);
@@ -358,7 +358,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; authorize?: () => boolean; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -554,6 +554,7 @@ export async function createChatResource(
 				pushMarkdown: opts.panelPush,
 				mediaTransport: opts.mediaTransport,
 				deliveryGuard: opts.deliveryGuard,
+				resolveAttachmentImage: opts.resolveAttachmentImage,
 			};
 			// P2（2026-12，token 效率）：六族低频重 schema 工具转 deferred——注册但默认不声明，
 			// tool_search 检索激活后同会话可用（激活一次整会话有效；activeNames 按 exposure 过滤，

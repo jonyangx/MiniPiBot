@@ -15,14 +15,24 @@ import { createMinimaxImageProvider } from "./media-minimax.ts";
  * fake provider 完成参数校验/预算/取消/产物隔离验收；真实 provider 按账户逐家签收（待环境）。
  */
 
-export type MediaActionKind = "analyze_image" | "analyze_video" | "transcribe" | "tts" | "generate_image" | "generate_video";
+export type MediaActionKind = "analyze_image" | "analyze_video" | "transcribe" | "tts" | "generate_image" | "edit_image" | "generate_video";
 
 export interface MediaAction {
 	kind: MediaActionKind;
 	inputArtifactId?: string;
+	/** 宿主收口校验后的原图真实路径（edit_image 使用——不接受模型任意路径）。 */
 	inputPath?: string;
+	/** 原图 MIME（image/jpeg | image/png | image/webp）。 */
+	inputMime?: string;
 	prompt?: string;
+	/** 可选输出尺寸（如 "1024x1024" / "auto"；未指定时按 provider 缺省）。 */
+	size?: string;
+	/** 可选背景模式（"auto" | "transparent" | "opaque"；仅 OpenAI multipart 端点透传）。 */
+	background?: "auto" | "transparent" | "opaque";
 }
+
+/** 云端图片编辑允许的输入格式（MiniMax / OpenAI 均不支持动图 GIF）。 */
+export const SUPPORTED_EDIT_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 export interface MediaOutcome {
 	ok: boolean;
@@ -117,8 +127,8 @@ export function incrementDailyUsage(stateDir: string, dateKey: string): void {
 export function createFakeMediaProvider(): MediaProvider {
 	return {
 		id: "fake",
-		capabilities: ["analyze_image", "analyze_video", "transcribe", "tts", "generate_image", "generate_video"],
-		estimatedCostUsd: (action) => (action.kind.startsWith("generate") ? 0.04 : 0.01),
+		capabilities: ["analyze_image", "analyze_video", "transcribe", "tts", "generate_image", "edit_image", "generate_video"],
+		estimatedCostUsd: (action) => (action.kind.startsWith("generate") || action.kind === "edit_image" ? 0.04 : 0.01),
 		async run(action, opts) {
 			opts.signal.throwIfAborted();
 			const text = `fake-${action.kind}：${action.prompt ?? action.inputArtifactId ?? "media"}`;
@@ -198,6 +208,47 @@ export function confineMediaArtifact(stateDir: string, artifactPath: string): { 
 		return { ok: true, realPath: realFile };
 	} catch {
 		return { ok: false, reason: `产物文件不可读：${path.basename(artifactPath)}` };
+	}
+}
+
+const ATTACHMENT_UUID_RE = /^[a-f\d-]{36}$/;
+
+/** 附件图片路径收口（仅允许 <stateDir>/tmp/wecom-attachments/<uuid>/ 内的常规非符号链接文件）。 */
+export function confineAttachmentImage(stateDir: string, id: string, filePath: string): { ok: true; realPath: string } | { ok: false; reason: string } {
+	if (!ATTACHMENT_UUID_RE.test(id)) return { ok: false, reason: "附件图片 ID 非法" };
+	if (!filePath || !filePath.trim()) return { ok: false, reason: "附件图片路径为空" };
+	const root = path.resolve(stateDir, "tmp", "wecom-attachments", id);
+	let realRoot: string;
+	try {
+		realRoot = fs.realpathSync(root);
+	} catch {
+		return { ok: false, reason: "原图片已过期或已清理，请重新发送图片" };
+	}
+	const resolved = path.resolve(filePath);
+	const relFromRoot = path.relative(root, resolved);
+	const relFromReal = path.relative(realRoot, resolved);
+	const insideRoot = Boolean(relFromRoot && !relFromRoot.startsWith("..") && !path.isAbsolute(relFromRoot));
+	const insideReal = Boolean(relFromReal && !relFromReal.startsWith("..") && !path.isAbsolute(relFromReal));
+	const rel = insideReal ? relFromReal : insideRoot ? relFromRoot : "";
+	if (!rel) return { ok: false, reason: "原图片路径超出附件目录边界" };
+	let cursor = realRoot;
+	for (const part of rel.split(path.sep)) {
+		cursor = path.join(cursor, part);
+		let st: fs.Stats;
+		try { st = fs.lstatSync(cursor); }
+		catch { return { ok: false, reason: "原图片文件不存在或已过期，请重新发送图片" }; }
+		if (st.isSymbolicLink()) return { ok: false, reason: "拒绝读取符号链接图片路径" };
+	}
+	try {
+		const realFile = fs.realpathSync(cursor);
+		const realRel = path.relative(realRoot, realFile);
+		if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+			return { ok: false, reason: "原图片真实路径超出附件目录边界" };
+		}
+		if (!fs.lstatSync(realFile).isFile()) return { ok: false, reason: "原图片路径不是常规文件" };
+		return { ok: true, realPath: realFile };
+	} catch {
+		return { ok: false, reason: "原图片不可读" };
 	}
 }
 
@@ -349,22 +400,38 @@ export interface OpenAIImagesProviderOptions {
 	fetchImpl?: typeof fetch;
 	/** url 形态响应的下载上限（字节）；缺省 10 MiB。 */
 	maxDownloadBytes?: number;
+	/** edit_image 输入原图读取上限（字节）；缺省 10 MiB。 */
+	maxUploadBytes?: number;
 	timeoutMs?: number;
 }
 
 export const DEFAULT_IMAGE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
 
 /**
- * 通用 OpenAI 兼容图片生成 provider：POST {baseUrl}/images/generations，
- * 解析 data[0].b64_json（直落盘）或 data[0].url（流式下载，限大小）。
- * 不传 response_format（gpt-image-1 恒返 b64_json、dall-e 系缺省可解析——兼容面最大）。
- * MiniMax 等提供 OpenAI 兼容端点的服务商均适用；端点不兼容时在 models.json
- * 另建 provider 条目把 baseUrl 指到兼容网关即可，无需改代码。
+ * 识别 MiniMax 图像端点/模型：MiniMax-H3-Image 的 /v1/images/edits 采用 JSON 协议
+ * （`images: [{ image_url: "data:<mime>;base64,..." }]`），而非 OpenAI multipart/form-data。
+ */
+export function isMinimaxImagesEndpoint(baseUrl: string, model: string): boolean {
+	if (/^minimax-/iu.test(model.trim())) return true;
+	const host = URL.parse(baseUrl)?.hostname.toLowerCase() ?? "";
+	return host === "api.minimax.cn" || host.endsWith(".minimax.cn")
+		|| host === "api.minimaxi.com" || host.endsWith(".minimaxi.com")
+		|| host === "api.minimax.io" || host.endsWith(".minimax.io");
+}
+
+/**
+ * 通用 OpenAI 兼容图片生成与编辑 provider：
+ * - generate_image：POST {baseUrl}/images/generations（不传 response_format，兼容面最大）；
+ * - edit_image：POST {baseUrl}/images/edits（MiniMax 端点走 JSON data URI 协议；
+ *   其余 OpenAI 兼容端点走标准 multipart/form-data）；
+ * 响应统一解析 data[0].b64_json（直落盘）或 data[0].url（受限流式下载）。
  */
 export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOptions): MediaProvider {
 	const doFetch = opts.fetchImpl ?? fetch;
 	const maxDownload = opts.maxDownloadBytes ?? DEFAULT_IMAGE_DOWNLOAD_BYTES;
+	const maxUpload = opts.maxUploadBytes ?? DEFAULT_IMAGE_DOWNLOAD_BYTES;
 	const timeoutMs = opts.timeoutMs ?? 600_000;
+	const cleanBase = opts.baseUrl.replace(/\/+$/u, "");
 	const save = (data: Buffer): string => {
 		fs.mkdirSync(opts.tmpDir, { recursive: true, mode: 0o700 });
 		const ext = data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff
@@ -380,32 +447,84 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 	};
 	return {
 		id: OPENAI_IMAGES_PROVIDER_ID,
-		capabilities: ["generate_image"],
-		estimatedCostUsd: () => 0.04,
+		capabilities: ["generate_image", "edit_image"],
+		estimatedCostUsd: (action) => (action.kind === "generate_image" || action.kind === "edit_image" ? 0.04 : 0),
 		async run(action, runOpts) {
 			runOpts.signal.throwIfAborted();
-			if (action.kind !== "generate_image" || !action.prompt) {
-				return { ok: false, text: "openai-images provider 仅支持 generate_image（需要 prompt）。", costUsd: 0 };
+			const isEdit = action.kind === "edit_image";
+			if ((action.kind !== "generate_image" && !isEdit) || !action.prompt?.trim()) {
+				return { ok: false, text: "openai-images provider 仅支持 generate_image / edit_image（需要 prompt）。", costUsd: 0 };
 			}
+			const verbLabel = isEdit ? "图片编辑" : "图片生成";
 			const signal = AbortSignal.any([runOpts.signal, AbortSignal.timeout(runOpts.timeoutMs || timeoutMs)]);
-			let payload: { data?: Array<{ b64_json?: string; url?: string }> };
+			let payload: { data?: Array<{ b64_json?: string; url?: string; error?: { message?: string } }> };
 			try {
-				const response = await doFetch(`${opts.baseUrl.replace(/\/+$/u, "")}/images/generations`, {
-					method: "POST",
-					headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.apiKey}` },
-					body: JSON.stringify({ model: opts.model, prompt: action.prompt, n: 1, size: "1024x1024" }),
-					signal,
-				});
+				let response: Response;
+				if (isEdit) {
+					if (!action.inputPath) {
+						return { ok: false, text: "图片编辑缺少原图输入（inputPath）。", costUsd: 0 };
+					}
+					const mime = action.inputMime || mimeFromArtifactPath(action.inputPath);
+					if (!SUPPORTED_EDIT_IMAGE_MIMES.has(mime)) {
+						return { ok: false, text: `图片编辑仅支持 JPEG、PNG 或 WebP 格式（当前 ${mime}），请转换后重试。`, costUsd: 0 };
+					}
+					const oversize = validateUploadSize(action.inputPath, maxUpload);
+					if (oversize) return { ok: false, text: `原图不可用：${oversize}`, costUsd: 0 };
+					const imageBuf = await fs.promises.readFile(action.inputPath, { signal });
+					if (isMinimaxImagesEndpoint(opts.baseUrl, opts.model)) {
+						const body: Record<string, unknown> = {
+							model: opts.model,
+							prompt: action.prompt.trim(),
+							images: [{ image_url: `data:${mime};base64,${imageBuf.toString("base64")}` }],
+							response_format: "b64_json",
+						};
+						if (action.size && action.size !== "auto") body.size = action.size;
+						else body.area = "2K";
+						response = await doFetch(`${cleanBase}/images/edits`, {
+							method: "POST",
+							headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.apiKey}` },
+							body: JSON.stringify(body),
+							signal,
+						});
+					} else {
+						const form = new FormData();
+						form.append("model", opts.model);
+						form.append("prompt", action.prompt.trim());
+						form.append("n", "1");
+						const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
+						form.append("image", new Blob([imageBuf], { type: mime }), `input.${ext}`);
+						if (action.size) form.append("size", action.size);
+						if (action.background) form.append("background", action.background);
+						response = await doFetch(`${cleanBase}/images/edits`, {
+							method: "POST",
+							headers: { Authorization: `Bearer ${opts.apiKey}` },
+							body: form,
+							signal,
+						});
+					}
+				} else {
+					const genBody: Record<string, unknown> = { model: opts.model, prompt: action.prompt, n: 1, size: action.size || "1024x1024" };
+					response = await doFetch(`${cleanBase}/images/generations`, {
+						method: "POST",
+						headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.apiKey}` },
+						body: JSON.stringify(genBody),
+						signal,
+					});
+				}
 				if (!response.ok) {
 					const detail = (await response.text().catch(() => "")).slice(0, 200);
-					return { ok: false, text: `图片生成失败（HTTP ${response.status}）：${detail}`, costUsd: 0 };
+					return { ok: false, text: `${verbLabel}失败（HTTP ${response.status}）：${detail}`, costUsd: 0 };
 				}
 				payload = await response.json() as typeof payload;
 			} catch (err) {
-				if (signal.aborted) return { ok: false, text: runOpts.signal.aborted ? "图片生成已中止。" : "图片生成超时。", costUsd: 0 };
-				return { ok: false, text: `图片生成请求失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+				if (signal.aborted) return { ok: false, text: runOpts.signal.aborted ? `${verbLabel}已中止。` : `${verbLabel}超时。`, costUsd: 0 };
+				return { ok: false, text: `${verbLabel}请求失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
 			}
 			const item = payload.data?.[0];
+			if (item?.error) {
+				return { ok: false, text: `${verbLabel}失败：${item.error.message?.slice(0, 200) ?? "服务端拒绝"}`, costUsd: 0 };
+			}
+			const donePrefix = isEdit ? "已编辑图片" : "已生成图片";
 			try {
 				if (item?.b64_json) {
 					const maxB64 = Math.ceil((maxDownload * 4) / 3) + 64;
@@ -417,7 +536,7 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 						return { ok: false, text: `图片 ${buffer.byteLength}B 超过下载上限 ${maxDownload}B。`, costUsd: 0 };
 					}
 					const file = save(buffer);
-					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
+					return { ok: true, text: `${donePrefix}：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
 				}
 				if (item?.url) {
 					const dl = await downloadBoundedMedia({
@@ -429,9 +548,9 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 					});
 					if (!dl.ok) return { ok: false, text: dl.error, costUsd: 0 };
 					const file = save(dl.buffer);
-					return { ok: true, text: `已生成图片：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
+					return { ok: true, text: `${donePrefix}：${file}`, artifactPath: file, costUsd: this.estimatedCostUsd(action) };
 				}
-				return { ok: false, text: "图片生成响应不含可用数据（b64_json/url 均缺失）。", costUsd: 0 };
+				return { ok: false, text: `${verbLabel}响应不含可用数据（b64_json/url 均缺失）。`, costUsd: 0 };
 			} catch (err) {
 				return { ok: false, text: `图片保存失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
 			}
@@ -440,7 +559,7 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 }
 
 /**
- * imageGen 角色键 + models.json provider 条目 → openai-images provider。
+ * imageGen 角色键 + models.json provider 条目 → openai-images provider（同时承担 generate_image 与 edit_image）。
  * 任一前提缺失（键未配 / models.json 不可读 / 条目缺 baseUrl / apiKey 解析为空）返回 undefined。
  * apiKey 支持 "$ENV_NAME" 插值（与 models.json 其余凭据同语义）；字面量直用。
  */
@@ -458,5 +577,23 @@ export function resolveImagesMediaProvider(config: AppConfig): MediaProvider | u
 	const rawKey = typeof entry.apiKey === "string" ? entry.apiKey : "";
 	const apiKey = rawKey.startsWith("$") ? process.env[rawKey.slice(1)] ?? "" : rawKey;
 	if (!apiKey) return undefined;
-	return createOpenAIImagesMediaProvider({ baseUrl, apiKey, model, tmpDir: path.join(config.tmpDir, "media"), timeoutMs: readMediaConfig(config.stateDir).timeoutMs });
+	const mediaCfg = readMediaConfig(config.stateDir);
+	return createOpenAIImagesMediaProvider({
+		baseUrl,
+		apiKey,
+		model,
+		tmpDir: path.join(config.tmpDir, "media"),
+		maxUploadBytes: mediaCfg.maxUploadBytes,
+		timeoutMs: mediaCfg.timeoutMs,
+	});
+}
+
+/** 当前配置是否已就绪图片编辑（media.enabled=true 且生效 provider 声明支持 edit_image）。 */
+export function isMediaEditReady(config: AppConfig): boolean {
+	const providers: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
+	const images = resolveImagesMediaProvider(config);
+	if (images) providers[images.id] = images;
+	const cfg = effectiveMediaConfig(config);
+	if (!mediaReadiness(cfg, providers).ready) return false;
+	return providers[cfg.provider]?.capabilities.includes("edit_image") === true;
 }

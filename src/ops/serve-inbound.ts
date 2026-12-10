@@ -1,5 +1,6 @@
 import { resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import { stopCodingJobs } from "../../tools/job-process.ts";
+import { isMediaEditReady } from "../../tools/media.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -89,14 +90,21 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		visionModel: () => resolveVisionModel(config, runtime.modelRuntime),
 		visionTurn: async ({ message, file, caption, signal }) => {
 			if (message.isGroup || clearing || isStopping()) return null;
+			if (!file.imageMime) return null;
 			const vision = resolveVisionModel(config, runtime.modelRuntime);
-			if (!vision || !file.imageMime) return null;
-			const data = await fs.promises.readFile(file.file, { signal, encoding: "base64" });
+			const canEdit = isMediaEditReady(config);
+			if (!vision && !canEdit) return null;
+			const images = vision
+				? [{ type: "image" as const, mimeType: file.imageMime, data: await fs.promises.readFile(file.file, { signal, encoding: "base64" }) }]
+				: undefined;
 			if (signal?.aborted || clearing || isStopping()) return null;
 			refreshTrust(message);
 			if (trustFor(message, config) !== "admin") return null;
-			return await router.handle(message.chatKey, caption, { isGroup: false, fromUserid: message.fromUserid }, {
-				images: [{ type: "image", mimeType: file.imageMime, data }], signal,
+			const input = canEdit && !caption.trimStart().startsWith("/")
+				? `【当前会话附件图片 · 宿主注入】ref=att:${file.id}（${file.imageMime}，${Math.max(1, Math.round(file.bytes / 1024))} KB）。如需换背景或编辑图片，请先通过 tool_search 查找 media 工具再调用 media(op="edit_image", sourceImage="att:${file.id}", prompt="...")；若仅询问图片内容请直接回答。\n\n${caption}`
+				: caption;
+			return await router.handle(message.chatKey, input, { isGroup: false, fromUserid: message.fromUserid }, {
+				...(images ? { images } : {}), signal,
 			});
 		},
 	}) : undefined;

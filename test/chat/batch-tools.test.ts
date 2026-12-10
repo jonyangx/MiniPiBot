@@ -4,7 +4,7 @@
  * fail-closed / media 额度+投递 / connectors 双用户授权 / panel repeat 周期推进。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -404,5 +404,82 @@ test("自动投递失败/撤权不否定生成（执行终态与投递终态独�
 	} catch (err) {
 		rmSync(dir, { recursive: true, force: true });
 		throw err;
+	}
+});
+
+test("edit_image：att:<id> / latest / media:<文件名> 受控解析、自动投递、多轮精修与任意路径安全拒收", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-media-edit-"));
+	try {
+		const mediaDir = path.join(dir, "tmp", "media");
+		const attId = "11111111-2222-3333-4444-555555555555";
+		const attDir = path.join(dir, "tmp", "wecom-attachments", attId);
+		mkdirSync(mediaDir, { recursive: true });
+		mkdirSync(attDir, { recursive: true });
+		const attFile = path.join(attDir, "payload.png");
+		writeFileSync(attFile, Buffer.from("orig-png"));
+		mediaConfig(dir, { enabled: true, provider: "fakeedit", maxActionsPerDay: 5 });
+
+		const seenActions: Array<{ kind: string; inputPath?: string; inputMime?: string; prompt?: string }> = [];
+		const sends: Array<{ chatid: string; mediaType: string; mediaId: string }> = [];
+		let editSeq = 0;
+		const editProvider: MediaProvider = {
+			id: "fakeedit",
+			capabilities: ["generate_image", "edit_image"],
+			estimatedCostUsd: () => 0.04,
+			async run(action, opts) {
+				opts.signal.throwIfAborted();
+				seenActions.push({ kind: action.kind, inputPath: action.inputPath, inputMime: action.inputMime, prompt: action.prompt });
+				editSeq++;
+				const out = path.join(mediaDir, `edited-${editSeq}.png`);
+				writeFileSync(out, Buffer.from(`edited-${editSeq}`));
+				return { ok: true, text: `已编辑图片：${out}`, artifactPath: out, costUsd: 0.04 };
+			},
+		};
+
+		const { tool, approvals } = mediaHarness(dir, {
+			mediaProviders: { fakeedit: editProvider },
+			resolveAttachmentImage: (chatKey, id) => (chatKey === "demo:u:admin" && (!id || id === attId))
+				? { id: attId, file: attFile, mime: "image/png", updatedAt: Date.now() - 5000 }
+				: undefined,
+			deliveryGuard: () => true,
+			mediaTransport: {
+				uploadMedia: async () => `MEDIA_EDIT_${editSeq}`,
+				sendMedia: async (chatid, mediaType, mediaId) => { sends.push({ chatid, mediaType, mediaId }); },
+				resolveTarget: (chatKey) => chatKey.split(":u:")[1],
+			},
+		});
+
+		// 1) 任意路径 / URL / 跨会话 media 句柄一律拒绝，0 次调用 provider
+		const arbPath = await call(tool, { op: "edit_image", sourceImage: "/etc/passwd", prompt: "换背景" });
+		assert.match(arbPath.content[0]!.text, /REJECTED:.*禁止传入任意文件路径/);
+		const urlRef = await call(tool, { op: "edit_image", sourceImage: "https://evil.example/a.png", prompt: "换背景" });
+		assert.match(urlRef.content[0]!.text, /REJECTED:.*禁止传入任意文件路径/);
+		const foreignMedia = await call(tool, { op: "edit_image", sourceImage: "media:not-mine.png", prompt: "换背景" });
+		assert.match(foreignMedia.content[0]!.text, /REJECTED:.*不属于当前会话/);
+		assert.equal(seenActions.length, 0, "非法 sourceImage 0 次触发 provider");
+
+		// 2) att:<uuid> 正常换背景 → 免审批 + 自动投递 + 返回 ref=media:edited-1.png
+		const first = await call(tool, { op: "edit_image", sourceImage: `att:${attId}`, prompt: "背景换成海边日落" });
+		assert.equal(approvals.length, 0, "额度内免审批");
+		assert.match(first.content[0]!.text, /已编辑图片/);
+		assert.match(first.content[0]!.text, /ref=media:edited-1\.png/);
+		assert.match(first.content[0]!.text, /已投递 image 到 admin/);
+		assert.equal(seenActions[0]!.inputMime, "image/png");
+		assert.ok(seenActions[0]!.inputPath?.endsWith("payload.png"));
+		assert.equal(sends.length, 1);
+
+		// 3) 连续精修：sourceImage 省略（latest）优先命中更新的 edited-1.png，也可显式传 media:edited-1.png
+		const second = await call(tool, { op: "edit_image", prompt: "背景再调暗一点" });
+		assert.match(second.content[0]!.text, /ref=media:edited-2\.png/);
+		assert.ok(seenActions[1]!.inputPath?.endsWith("edited-1.png"), "latest 自动命中更新的产物图");
+		assert.equal(sends.length, 2);
+
+		// 4) generateApproval=true 时 edit_image 切回逐次审批卡
+		mediaConfig(dir, { enabled: true, provider: "fakeedit", generateApproval: true });
+		const gated = await call(tool, { op: "edit_image", sourceImage: `att:${attId}`, prompt: "换白底" });
+		assert.match(gated.content[0]!.text, /审批卡/);
+		assert.equal(approvals.length, 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

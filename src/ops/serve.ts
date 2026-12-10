@@ -284,6 +284,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, approvalGate, scriptGuards });
 	const { workflowManager, scheduler, workflows, jobsInFlight } = bg;
 
+	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
+
 	const router: ChatRouter = new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
 		maxActiveSessions: config.maxActiveSessions,
@@ -371,6 +373,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 					resolveTarget: (chatKey) => client.resolveDeliveryTarget(chatKey),
 				} : undefined,
 				deliveryGuard: () => trustFor({ isGroup: false, fromUserid: meta.fromUserid }, config) === "admin",
+				resolveAttachmentImage: (chatKey, id) => inbox?.resolveImage(chatKey, id),
 			});
 		},
 	});
@@ -379,7 +382,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	notifyRecoveredApprovals = approval.notifyRecovered;
 	gatewayHandle = await bg.startGateway();
 
-	const { inbox } = await startInboundChannel({
+	const inbound = await startInboundChannel({
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
 		sessionIndex,
@@ -389,6 +392,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		isCandidateBoot: () => candidateStateDir !== undefined,
 		emitHook,
 	});
+	inbox = inbound.inbox;
 	log.info(client ? "[wecom] WebSocket connecting" : "[wecom] disabled; scheduler only");
 
 	// BRD-012 R6：异步等待通道认证就绪后再写 boot-ready 握手或推送回滚告警，不阻塞 sweeper/控制通道/信号注册。

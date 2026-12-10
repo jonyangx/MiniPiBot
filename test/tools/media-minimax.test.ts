@@ -26,7 +26,7 @@ test('defaultMediaProviders 新增 minimax 不覆盖 fake（BRD-008 FR-5 真实 
 	assert.ok(providers.fake, 'fake 保留');
 	assert.ok(providers.minimax, 'minimax 新增');
 	assert.equal(providers.minimax.id, 'minimax');
-	assert.deepEqual(providers.minimax.capabilities, ['generate_image']);
+	assert.deepEqual(providers.minimax.capabilities, ['generate_image', 'edit_image']);
 	assert.ok(providers.fake.capabilities.includes('generate_image'), 'fake 能力面不变');
 });
 
@@ -127,5 +127,47 @@ test('generate_image：非生成动作/缺凭据/空 prompt 拒绝；费用预�
 		delete process.env.MINIMAX_TEST_KEY;
 	}
 	assert.equal(provider.estimatedCostUsd({ kind: 'generate_image' }), 0.03);
+	assert.equal(provider.estimatedCostUsd({ kind: 'edit_image' }), 0.03);
 	assert.equal(provider.estimatedCostUsd({ kind: 'analyze_image' }), 0);
+});
+
+test('edit_image：MiniMax /images/edits JSON data URI 协议与产物落盘、GIF 拒绝', async () => {
+	const dir = tmpDir();
+	const src = path.join(dir, 'portrait.jpg');
+	const srcBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+	fs.writeFileSync(src, srcBytes);
+	const log: Array<{ url: string; init?: RequestInit }> = [];
+	process.env.MINIMAX_TEST_KEY = 'sk-mm-edit';
+	try {
+		const provider = createMinimaxImageProvider({
+			apiKeyEnv: 'MINIMAX_TEST_KEY',
+			artifactDir: dir,
+			fetchFn: fakeFetch([{ body: JSON.stringify({ data: [{ b64_json: Buffer.from('edited-jpg').toString('base64'), size: '1440x1920' }], output_format: 'jpeg' }) }], log),
+		});
+		const outcome = await provider.run(
+			{ kind: 'edit_image', prompt: '把背景换成蓝天白云，人物保持不变', inputPath: src, inputMime: 'image/jpeg' },
+			{ signal: AbortSignal.timeout(5000), timeoutMs: 5000 },
+		);
+		assert.ok(outcome.ok, outcome.text);
+		assert.equal(log.length, 1);
+		assert.equal(log[0].url, 'https://api.minimax.cn/v1/images/edits');
+		const body = JSON.parse(String(log[0].init?.body)) as { model: string; prompt: string; images: Array<{ image_url: string }>; area: string; response_format: string };
+		assert.equal(body.model, MINIMAX_IMAGE_MODEL);
+		assert.equal(body.area, '2K');
+		assert.equal(body.response_format, 'b64_json');
+		assert.equal(body.images[0].image_url, `data:image/jpeg;base64,${srcBytes.toString('base64')}`);
+		assert.ok(path.basename(String(outcome.artifactPath)).startsWith('h3edit-'));
+		assert.equal(fs.readFileSync(String(outcome.artifactPath), 'utf8'), 'edited-jpg');
+		assert.ok(outcome.text.includes('已编辑'));
+
+		const gifDenied = await provider.run(
+			{ kind: 'edit_image', prompt: '换背景', inputPath: src, inputMime: 'image/gif' },
+			{ signal: AbortSignal.timeout(5000), timeoutMs: 5000 },
+		);
+		assert.equal(gifDenied.ok, false);
+		assert.ok(gifDenied.text.includes('JPEG、PNG 或 WebP'));
+	} finally {
+		delete process.env.MINIMAX_TEST_KEY;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

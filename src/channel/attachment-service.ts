@@ -9,6 +9,7 @@ import { log } from "../infra/logger.ts";
 import { loadSdk } from "../infra/sdk.ts";
 import { documentMarkdown } from "../../tools/doc-read.ts";
 import { createFallbackDnsResolver, downloadAttachmentToFile, type FetchUrlOptions } from "../../tools/fetch-url.ts";
+import { isMediaEditReady } from "../../tools/media.ts";
 import { prepareAttachmentDocument, readAttachmentText, supportsAttachmentIndex } from "./attachment-document.ts";
 import { answerAttachmentQuestion, summarizeAttachment, type AttachmentAsk } from "./attachment-reading.ts";
 import { AttachmentInbox, AttachmentInputError, isAttachmentImageMime, MAX_ATTACHMENT_BYTES, MAX_IMAGE_BYTES, parseSaveRequest, saveToKnowledge, type AttachmentMessage, type ReceivedAttachment } from "./attachments.ts";
@@ -115,6 +116,8 @@ export function createAttachmentInbox(config: AppConfig, runtime: AttachmentRunt
 	visionModel?: () => BotModel | undefined;
 	/** 主会话带图轮交接（serve 注入 router.handle+images）；未注入/返回 null = 走 inbox 默认流程。 */
 	visionTurn?: (job: VisionTurnJob) => Promise<string | null>;
+	/** 图片编辑/换背景就绪判定（缺省按 isMediaEditReady(config) 实时判定）。 */
+	canEditImage?: () => boolean;
 }): AttachmentInbox {
 	const ask = deps.ask ?? attachmentAsk(config, runtime);
 	const maxBytes = (config.attachmentMaxMiB ?? MAX_ATTACHMENT_BYTES / (1024 * 1024)) * 1024 * 1024;
@@ -200,6 +203,7 @@ export function createAttachmentInbox(config: AppConfig, runtime: AttachmentRunt
 		save,
 		image: {
 			unavailable: (message) => imageModel(message).input.includes("image") ? undefined : imageHelp(),
+			canEdit: () => (deps.canEditImage ? deps.canEditImage() : isMediaEditReady(config)),
 			answer: askImage,
 			save: async (file, request, message, signal) => {
 				const { dir, extra } = parseSaveRequest(request);
