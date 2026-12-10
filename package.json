@@ -1,6 +1,6 @@
 {
   "name": "minipibot",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Low-resource Raspberry Pi bot on the pi coding agent SDK: WeCom AI bot channel (WebSocket), scheduled jobs, ops assistant",
   "type": "module",
   "bin": {
