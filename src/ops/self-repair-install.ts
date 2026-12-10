@@ -5,7 +5,7 @@ import { withRuntimeLock, installRuntime } from "./pi-runtime.ts";
 import { hasPendingUpdate, restoreRuntimePointer } from "./update-recovery.ts";
 import { currentRuntime } from "../infra/sdk.ts";
 import { log } from "../infra/logger.ts";
-import { atomicReplace } from "../infra/platform.ts";
+import { atomicReplace, platformId } from "../infra/platform.ts";
 import {
 	assertGitRepo, diffNameStatus, ffMerge, headCommit, hostExec, isClean,
 	normalizeCommit, resetTo, NPM_TIMEOUT_MS, GIT_TIMEOUT_MS,
@@ -177,7 +177,8 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 			} else {
 				await run("bash", ["scripts/build-bin.sh", `--outfile=${stage}`], NPM_TIMEOUT_MS, buildCwd);
 			}
-			await run(stage, ["help"], 30_000, config.stateDir); // 冒烟
+			// 冒烟经 node（产物是 node shebang 的 JS 文件——win32 无法直接 execFile；node 忽略 shebang）。
+			await run(process.execPath, [stage, "help"], 30_000, config.stateDir);
 		} catch (err) {
 			fs.rmSync(stage, { force: true });
 			return fail(config, { ...tx, fromCommit, toCommit }, `二进制构建/冒烟失败：${(err as Error).message.slice(0, 300)}`);
@@ -197,6 +198,11 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 		try {
 			if (toCommit && toCommit !== fromCommit) await ffMerge(run, tx.repoDir, toCommit);
 			copyAndAtomicReplace(stage, executable);
+			// win32：.exe → .mjs 内容替换令既有计划任务 Command 失效，按新 XML 幂等重注册。
+			if (platformId() === "win32") {
+				const { refreshWindowsTask } = await import("./service-install.ts");
+				await refreshWindowsTask(config);
+			}
 		} catch (error) {
 			return rollbackInstall(deps, next, error);
 		} finally {
@@ -302,6 +308,11 @@ async function rollbackTransaction(deps: InstallDeps, target: RepairTransaction,
 			const executable = target.binaryPath ?? process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 			if (!executable) throw new Error("无法确定需要恢复的二进制路径。");
 			copyAndAtomicReplace(target.backupBinary, executable);
+			// win32：产物类型随备份切换（.exe↔.mjs），计划任务 Command 需按恢复后形态幂等重注册。
+			if (platformId() === "win32") {
+				const { refreshWindowsTask } = await import("./service-install.ts");
+				await refreshWindowsTask(deps.config);
+			}
 		}
 		if (target.fromCommit) {
 			await assertGitRepo(run, target.repoDir);

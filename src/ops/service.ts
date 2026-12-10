@@ -176,9 +176,11 @@ async function startDaemon(config: AppConfig, executable: string | undefined, wi
 		return 0;
 	}
 	clearPidFile(config);
-	// 启动器将应用解包到临时文件。重启时执行当前安装的启动器，包含 /update 替换的新版本。
+	// 产物是 node shebang 的 JS 文件：POSIX 直接执行，win32 spawn 无法按关联执行 .mjs，
+	// 显式经 node 启动。重启时执行当前安装的产物，包含 /update 替换的新版本。
 	const args = executable ? ["run"] : ["--experimental-strip-types", sourceEntry(config, "index.ts")];
-	const child = spawn(executable ?? process.execPath, args, {
+	const viaNode = executable !== undefined && platformId() === "win32";
+	const child = spawn(viaNode ? process.execPath : executable ?? process.execPath, viaNode ? [executable, ...args] : args, {
 		detached: true,
 		stdio: "ignore",
 		cwd: fs.existsSync(config.repoDir) ? config.repoDir : undefined,
@@ -189,7 +191,7 @@ async function startDaemon(config: AppConfig, executable: string | undefined, wi
 	const launcher = windowsLauncher && executable ? launcherPidPath(config) : undefined;
 	const launcherIdentity = launcher ? processIdentity(child.pid) : null;
 	if (launcher && launcherIdentity && executable) {
-		fs.writeFileSync(launcher, [child.pid, launcherIdentity, path.basename(executable, ".exe")].join(" "));
+		fs.writeFileSync(launcher, [child.pid, launcherIdentity, path.basename(executable).replace(/\.(mjs|exe)$/i, "")].join(" "));
 	} else {
 		writePidFile(config, child.pid); // BRD-013 R2：<pid> <identity>（防 pid 复用盲杀）
 	}
@@ -370,7 +372,11 @@ export function spawnRestart(config: AppConfig, opts: { targetPid?: number; exec
 	const target = opts.targetPid === undefined ? undefined : { pid: opts.targetPid, identity: processIdentity(opts.targetPid) ?? undefined };
 	const plan: RestartPlan = { target, update: opts.update, script: opts.script };
 	const env = { ...serviceEnv(config, executable), MINIPIBOT_RESTART_PLAN: JSON.stringify(plan) };
-	return spawnLogged(config, executable ?? process.execPath, args, fs.existsSync(config.repoDir) ? config.repoDir : process.cwd(), env);
+	// win32 spawn 无法按关联执行 .mjs 产物——显式经 node 启动（POSIX shebang 直接执行）。
+	const viaNode = executable !== undefined && platformId() === "win32";
+	const command = viaNode ? process.execPath : executable ?? process.execPath;
+	const commandArgs = viaNode ? [executable, ...args] : args;
+	return spawnLogged(config, command, commandArgs, fs.existsSync(config.repoDir) ? config.repoDir : process.cwd(), env);
 }
 
 /**
@@ -415,10 +421,12 @@ export function recordServiceDeployment(config: AppConfig, executable = process.
 	try {
 		const identity = processIdentity(process.pid);
 		if (!identity) return;
+		// 产物即应用进程（node 解释 shebang JS），无包装进程——不记 ppid：
+		// 新世界 ppid 是服务管理器/交互 shell，重启器等它死会永久挂起。
 		writeJsonAtomic(deploymentPath(config), {
 			pid: process.pid,
 			identity,
-			...(executable ? { executable, launcherPid: process.ppid } : {}),
+			...(executable ? { executable } : {}),
 		});
 	} catch (error) {
 		log.warn("[service] 无法记录服务启动入口", (error as Error).message);
@@ -675,8 +683,10 @@ export function resolveRestartStrategy(
 ): RestartStrategy {
 	const platform = deps.platform ?? platformId();
 	const launcher = isLauncherManaged(config, deps) ? readLauncherPidEntry(config) : null;
+	// 产物即应用进程（无包装启动器）——currentService 场景 pid 就是自身，与 source 模式一致；
+	// 绝不记 ppid（那是服务管理器/交互 shell，误当托管入口会误判/误杀）。
 	const deployment = deps.currentService
-		? { pid: process.pid, launcherPid: compiledExecutable ? process.ppid : undefined }
+		? { pid: process.pid }
 		: resolveRunningDeployment(config);
 	const ownsService = (pid: number): boolean => deployment
 		? pid === deployment.pid || pid === deployment.launcherPid

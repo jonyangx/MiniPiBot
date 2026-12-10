@@ -51,8 +51,6 @@ test("systemd strategy requires ownership of the running service", (t) => {
 	const options = { currentService: true, platform: "linux", identityOf: identityOfSeeded(process.pid) };
 	assert.deepEqual(resolveRestartStrategy(config, executable, { ...options, systemdPid: () => process.pid }),
 		{ mode: "systemd" });
-	assert.deepEqual(resolveRestartStrategy(config, executable, { ...options, systemdPid: () => process.ppid }),
-		{ mode: "systemd" });
 	assert.deepEqual(resolveRestartStrategy(config, executable, { ...options, systemdPid: () => process.pid + 1 }),
 		{ mode: "launcher-script", script });
 	assert.deepEqual(resolveRestartStrategy(config, executable, { ...options, systemdPid: () => undefined }),
@@ -61,13 +59,13 @@ test("systemd strategy requires ownership of the running service", (t) => {
 		{ mode: "systemd" });
 });
 
-test("launchd strategy recognizes a supervised compiled launcher", (t) => {
+test("launchd strategy recognizes the supervised serve process (产物即应用进程，无包装启动器)", (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-restart-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
 	const executable = path.join(dir, "bin", "minipibot");
 	assert.equal(resolveRestartStrategy(config, executable, {
-		currentService: true, platform: "darwin", launchdPid: () => process.ppid,
+		currentService: true, platform: "darwin", launchdPid: () => process.pid,
 	}).mode, "launchd");
 });
 

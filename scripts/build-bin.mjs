@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// BRD-013 R7：构建脚本迁为 Node 实现（bash 版 build-bin.sh 保留薄包装）——Windows/macOS
-// 无 /bin/sh 也能构建五平台产物（R7.2 发布矩阵）。逻辑与 bash 版逐段对应：
-// bun 打包应用（src/cli/bin-entry.ts，define 注入 fetch-url skill 正文）→ bin-launcher.mjs
-// 包装 → bun compile 单文件 → macOS ad-hoc codesign（未签名新二进制 SIGKILL exit 137）。
-// 用法: npm run build:bin [-- --target=bun-linux-x64] [-- --outfile=dist/minipibot]
+// 构建独立可执行产物：bun build 打包应用（src/cli/bin-entry.ts，define 注入 fetch-url skill 正文，
+// claude-agent-sdk 外置——BRD-022 D6 平台原生二进制绝不内联）→ 前置 node shebang + 0755。
+// 产物是可直接执行的 JS 文件（POSIX `dist/minipibot` / win32 `dist/minipibot.mjs`），
+// 由系统 Node（>=22.19）运行；不再使用 bun --compile 包装（旧 58MB 产物 95% 是作为
+// 自解压外壳的 bun 运行时，而 Node 本就是必备前置）。全平台单一产物，无交叉编译。
+// 用法: npm run build:bin [-- --outfile=dist/minipibot]（需 bun >=1.2 作打包器）
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir as os_tmpdir } from "node:os";
@@ -13,18 +14,21 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(root);
 
+const win32 = process.platform === "win32";
+const shellOpt = { encoding: "utf8", shell: win32 };
+
 const which = (name) => {
-	const res = spawnSync(name, ["--version"], { encoding: "utf8", shell: process.platform === "win32" });
+	const res = spawnSync(name, ["--version"], shellOpt);
 	return res.status === 0;
 };
 
 // 版本实校（>=1.2）：旧版 bun 只报存在性会走到 bun build 里静默 exit 1。
 const bunVersion = (() => {
-	const res = spawnSync("bun", ["--version"], { encoding: "utf8", shell: process.platform === "win32" });
+	const res = spawnSync("bun", ["--version"], shellOpt);
 	return res.status === 0 ? res.stdout.trim() : "";
 })();
 if (!bunVersion) {
-	console.error("[build:bin] 需要 bun（>=1.2）: https://bun.sh");
+	console.error("[build:bin] 需要 bun（>=1.2，仅作打包器）: https://bun.sh");
 	process.exit(1);
 }
 const [bunMajor, bunMinor] = bunVersion.split(".").map(Number);
@@ -35,7 +39,7 @@ if (bunMajor < 1 || (bunMajor === 1 && bunMinor < 2)) {
 
 // 捕获输出：bun build 失败时把 stderr 带进报错（inherit 模式下静默 exit 1 无法定位根因）。
 const runBun = (args, step) => {
-	const res = spawnSync("bun", args, { encoding: "utf8", shell: process.platform === "win32" });
+	const res = spawnSync("bun", args, shellOpt);
 	if (res.status !== 0) {
 		const detail = [res.stderr, res.stdout].filter(Boolean).join("\n").trim();
 		console.error(`[build:bin] bun ${step} 失败（exit ${res.status}${res.error ? `，${res.error.message}` : ""}）`);
@@ -46,46 +50,42 @@ const runBun = (args, step) => {
 };
 
 // 解析构建参数（构建脚本入口 src/cli/bin-entry.ts 使用无守卫的 main()）。
-const extraArgs = [];
-let out = path.join("dist", process.platform === "win32" ? "minipibot.exe" : "minipibot");
+let out = path.join("dist", win32 ? "minipibot.mjs" : "minipibot");
 for (const arg of process.argv.slice(2)) {
 	if (arg.startsWith("--outfile=")) out = arg.slice("--outfile=".length);
-	else if (arg.startsWith("--target=") || arg.startsWith("--compile-executable-path=")) extraArgs.push(arg);
+	else if (arg.startsWith("--target=") || arg.startsWith("--compile-executable-path=")) {
+		// 旧交叉编译参数：产物现为全平台单一 JS 文件，忽略并提示。
+		console.warn(`[build:bin] 忽略 ${arg.split("=")[0]}=（产物为全平台单一 JS 文件，不再交叉编译）`);
+	}
 }
 
 fs.mkdirSync(path.dirname(out), { recursive: true });
 const buildDir = fs.mkdtempSync(path.join(os_tmpdir(), "minipibot-build-"));
 try {
 	const fetchUrlSkillJson = JSON.stringify(fs.readFileSync(path.join(root, "skills", "fetch-url", "SKILL.md"), "utf8"));
+	const staged = path.join(buildDir, "app.mjs");
 	runBun([
 		"build", path.join(root, "src", "cli", "bin-entry.ts"),
-		"--target=node", "--format=esm", `--outfile=${path.join(buildDir, "app.mjs")}`,
+		"--target=node", "--format=esm", `--outfile=${staged}`,
 		`--define=MINIPIBOT_FETCH_URL_SKILL=${fetchUrlSkillJson}`,
 		// BRD-022 D6：Claude Agent SDK 外置不进 bundle——平台原生二进制 optionalDependencies
-		// 绝不内联（BUNFS 虚拟路径解析必坏）；二进制部署经私有运行时目录文件路径 import。
+		// 绝不内联；二进制部署经私有运行时目录文件路径 import。
 		"--external=@anthropic-ai/claude-agent-sdk",
 	], "build app");
-	fs.copyFileSync(path.join(root, "scripts", "bin-launcher.mjs"), path.join(buildDir, "launcher.mjs"));
-	runBun([
-		"build", path.join(buildDir, "launcher.mjs"),
-		"--compile", "--target=bun", `--outfile=${out}`,
-		...extraArgs,
-	], "compile binary");
+	// 前置 node shebang 并加执行位：产物可被直接执行（launchd/systemd/start.sh/
+	// 终端冒烟均按可执行文件对待），实际运行时由系统 Node 解释。
+	fs.writeFileSync(staged, `#!/usr/bin/env node\n${fs.readFileSync(staged, "utf8")}`);
+	if (!win32) fs.chmodSync(staged, 0o755);
+	fs.renameSync(staged, out);
 } finally {
 	fs.rmSync(buildDir, { recursive: true, force: true });
 }
 
-// macOS 对未签名新二进制会 SIGKILL（exit 137）—— ad-hoc 签名即可，无需开发者证书。
-if (process.platform === "darwin") {
-	const res = spawnSync("codesign", ["-s", "-", out], { encoding: "utf8" });
-	if ((res.status ?? 1) !== 0) console.error(`[build:bin] codesign 失败，运行时可能需手动: codesign -s - ${out}`);
-}
-
 const size = (fs.statSync(out).size / 1024 / 1024).toFixed(1);
-console.log(`[build:bin] 已生成 ${out} (${size}MB)`);
+console.log(`[build:bin] 已生成 ${out} (${size}MB, Node >=22.19 运行)`);
 
-// bun --compile 偶发在 cwd 留下 <hash>-00000000.bun-build 临时产物（Mach-O/ELF 残段），
-// 会把 git 工作树弄脏进而挡住 /update 的干净树守卫——构建前后各清一次。
+// bun build 偶发在 cwd 留下 <hash>-00000000.bun-build 临时产物，
+// 会把 git 工作树弄脏进而挡住 /update 的干净树守卫——构建后清一次。
 for (const leftover of fs.readdirSync(root)) {
 	if (/\.bun-build$/.test(leftover)) {
 		try { fs.rmSync(path.join(root, leftover), { force: true }); }

@@ -181,6 +181,7 @@ test("installSelfBinary：构建→冒烟→同步主仓→备份→原子替换
 		execFileSync("git", ["reset", "--hard", "HEAD"], { cwd: repo, stdio: "ignore" });
 
 		let buildCalls = 0;
+		const smokeCalls: string[][] = [];
 		const fakeRun = async (cmd: string, args: string[], timeoutMs: number, cwd?: string) => {
 			if (cmd === "git") return run(cmd, args, timeoutMs, cwd);
 			if ((cmd === "bash" && args[0]?.endsWith("build-bin.sh")) || (cmd === process.execPath && args[0]?.endsWith("build-bin.mjs"))) {
@@ -189,11 +190,13 @@ test("installSelfBinary：构建→冒烟→同步主仓→备份→原子替换
 				writeFileSync(outfile, "#!/bin/sh\necho new\n");
 				return { stdout: "built", stderr: "" };
 			}
-			return { stdout: "help ok", stderr: "" }; // 冒烟 stage help
+			if (cmd === process.execPath && args[1] === "help") smokeCalls.push([...args]);
+			return { stdout: "help ok", stderr: "" }; // 冒烟 stage help（经 node 执行产物）
 		};
 		const installed = await installSelfBinary({ config, run: fakeRun }, tx);
 		assert.equal(installed.phase, "installing");
 		assert.equal(buildCalls, 1);
+		assert.equal(smokeCalls.length, 1, "冒烟应恰一次且经 node 执行 stage help");
 		assert.equal(installed.fromCommit, baseCommit);
 		assert.ok(installed.toCommit && installed.toCommit !== baseCommit);
 		assert.equal(await headCommit(run, repo), installed.toCommit, "二进制安装应同步 ff-merge 主仓 HEAD");

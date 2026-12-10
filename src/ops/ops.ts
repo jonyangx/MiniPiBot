@@ -345,9 +345,10 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			step = "构建 MiniPiBot 二进制";
 			const dir = updateBinStage(tx);
 			fs.mkdirSync(dir, { mode: 0o700 });
-			candidate = path.join(dir, platformId() === "win32" ? "minipibot.exe" : "minipibot");
+			candidate = path.join(dir, platformId() === "win32" ? "minipibot.mjs" : "minipibot");
 			await runMutation(process.execPath, [path.join(deps.repoDir, "scripts/build-bin.mjs"), `--outfile=${candidate}`], NPM_TIMEOUT_MS, deps.repoDir);
-			await runMutation(candidate, ["help"], 30_000, deps.repoDir);
+			// 产物是 node shebang 的 JS 文件——经 node 冒烟（win32 无法直接 execFile .mjs；node 忽略 shebang）。
+			await runMutation(process.execPath, [candidate, "help"], 30_000, deps.repoDir);
 			tx.executableBefore = fileStamp(executable);
 			fs.copyFileSync(executable, path.join(dir, "previous"), fs.constants.COPYFILE_EXCL);
 			tx.scripts = backupOpsScripts(deps.repoDir, path.dirname(executable), dir);
@@ -367,6 +368,12 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 					writeUpdateTransaction(stateDir, pending);
 					if (executable && candidate) {
 						atomicReplace(candidate, executable);
+						// win32：.exe → .mjs 内容替换令既有计划任务 Command 失效，按新 XML 幂等重注册。
+						if (platformId() === "win32" && stateDir) {
+							const { refreshWindowsTask } = await import("./service-install.ts");
+							const refreshed = await refreshWindowsTask({ stateDir });
+							if (refreshed.code !== 0) steps.push(`${ICON.warn} 计划任务重注册失败：${refreshed.output}`);
+						}
 						const installDir = path.dirname(executable);
 						const scripts = OPS_SCRIPTS.filter((name) => pending.scripts?.[name] !== undefined);
 						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);

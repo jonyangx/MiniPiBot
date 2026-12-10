@@ -301,8 +301,12 @@ export const SCHTASKS_TASK = "MiniPiBot";
 /** 任务 XML（纯函数便于金表测试）：登录/开机触发、失败重启 ×3、无时限、交互令牌+最低权限。 */
 export function schtasksTaskXml(config: AppConfig): string {
 	const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
-	const command = executable ?? process.execPath;
-	const args = executable ? "run" : `--experimental-strip-types "${path.resolve(import.meta.dirname ?? ".", "../index.ts")}" run`;
+	// 产物是 node shebang 的 JS 文件：任务计划程序无法按文件关联执行 .mjs，
+	// Command 恒为 node，产物路径作为首个带引号参数（xmlEscape 转义内嵌引号）。
+	const command = process.execPath;
+	const args = executable
+		? `"${executable}" run`
+		: `--experimental-strip-types "${path.resolve(import.meta.dirname ?? ".", "../index.ts")}" run`;
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 \t<Triggers>
@@ -335,6 +339,16 @@ function schtasks(args: string[]): string {
 	const res = spawnSync("schtasks", args, { encoding: "utf8", timeout: 20_000, windowsHide: true });
 	if ((res.status ?? 1) !== 0) throw new Error(`schtasks ${args[0]} 失败（exit ${res.status}）: ${(res.stderr ?? res.stdout ?? "").trim().slice(0, 200)}`);
 	return res.stdout ?? "";
+}
+
+/**
+ * win32 原地替换产物后重注册计划任务（幂等 /F 覆盖）：
+ * 旧版 .exe → 新版 .mjs 的内容替换使既有任务 Command 指向的文件类型失效，
+ * 必须按新 XML（Command=node）重建。仅 win32 调用。
+ * install 后端仅触碰 stateDir（XML 落盘路径），故接受结构化子集。
+ */
+export async function refreshWindowsTask(config: Pick<AppConfig, "stateDir">): Promise<{ code: number; output: string }> {
+	return schtasksBackend.install(config as AppConfig);
 }
 
 export const schtasksBackend: ServiceBackend = {

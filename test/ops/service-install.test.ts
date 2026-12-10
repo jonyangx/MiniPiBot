@@ -71,6 +71,40 @@ test("launchdPlist: 金表——label/KeepAlive/RunAtLoad/stateDir 日志路径/
 	}
 });
 
+test("launchdPlist: 编译产物分支——产物为 ProgramArguments[0]，无 --experimental-strip-types", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-svc-"));
+	const saved = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	const artifact = path.join(dir, "bin", "minipibot");
+	process.env.MINIPIBOT_COMPILED_EXECUTABLE = artifact;
+	try {
+		const plist = launchdPlist(fakeConfig(dir));
+		assert.ok(plist.includes(`<string>${artifact}</string>\n\t\t<string>run</string>`), "产物为第一个程序参数，run 随后");
+		assert.ok(!plist.includes("--experimental-strip-types"), "编译形态不经 TS 剥离直跑（node shebang 产物）");
+	} finally {
+		if (saved === undefined) delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+		else process.env.MINIPIBOT_COMPILED_EXECUTABLE = saved;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("schtasksTaskXml: 编译产物分支——Command=node，产物为带引号首参（空格/& 转义）", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-svc-"));
+	const saved = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+	const artifact = path.join(dir, "A&B bins", "minipibot.mjs");
+	process.env.MINIPIBOT_COMPILED_EXECUTABLE = artifact;
+	try {
+		const xml = schtasksTaskXml(fakeConfig(dir));
+		assert.ok(xml.includes(`<Command>${process.execPath}</Command>`), "Command 恒为 node（任务计划程序无法按关联执行 .mjs）");
+		const escapedArtifact = artifact.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+		assert.ok(xml.includes(`<Arguments>&quot;${escapedArtifact}&quot; run</Arguments>`), "产物作为带引号首参且经 XML 转义");
+		assert.ok(!xml.includes("<Arguments>run</Arguments>"), "不再裸传 run");
+	} finally {
+		if (saved === undefined) delete process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+		else process.env.MINIPIBOT_COMPILED_EXECUTABLE = saved;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("schtasksTaskXml: 金表——触发器/重启策略/无时限/最低权限/动作", () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-svc-"));
 	try {

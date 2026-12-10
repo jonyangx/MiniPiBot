@@ -191,7 +191,7 @@ export function resolveOperatorExecutable(config: AppConfig): string | undefined
 	// 调用点现读（与 service.ts 各 spawn 点同口径）：显式设置压过启发式发现。
 	const compiled = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 	if (compiled) return compiled;
-	const exe = platformId() === "win32" ? "minipibot.exe" : "minipibot";
+	const exe = platformId() === "win32" ? "minipibot.mjs" : "minipibot";
 	return [
 		recordedDeploymentExecutable(config),
 		path.join(config.stateDir, "bin", exe),

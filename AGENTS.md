@@ -264,7 +264,7 @@ const { session } = await createAgentSession();
 ```bash
 npm install        # 依赖
 npm run build      # tsc --noEmit 类型检查（必须过）
-npm run build:bin  # 独立二进制 dist/minipibot（需 bun；Pi 端 /update 重编译需要）
+npm run build:bin  # 独立产物 dist/minipibot（node shebang JS 全平台单文件 ~3.6MB；bun 仅构建期打包器；Pi 端 /update 重编译需要）
 npm test           # node --test（含真实本地 SDK 装配用例，非全部 fake）
 npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```

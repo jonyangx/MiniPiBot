@@ -61,7 +61,7 @@ minipibot service uninstall
 
 ## 安装到 `~/.minipibot/bin`
 
-在构建机的仓库根目录执行。macOS 构建脚本会自动进行 ad-hoc 签名。
+在构建机的仓库根目录执行。产物是带 node shebang 的 JS 文件（全平台单一产物，无交叉编译），由系统 Node（≥22.19，需在 PATH）运行。
 
 ```bash
 npm ci
@@ -70,13 +70,13 @@ install -d -m 755 "$HOME/.minipibot/bin"
 install -m 755 dist/minipibot scripts/start.sh scripts/stop.sh scripts/restart.sh "$HOME/.minipibot/bin/"
 ```
 
-跨机器部署时，复制目标平台对应的 `dist/minipibot` 和三个脚本到目标用户的 `~/.minipibot/bin/`。从 macOS 为 64 位树莓派构建时，使用 `npm run build:bin -- --target=bun-linux-arm64`。
+跨机器部署时，复制 `dist/minipibot` 和三个脚本到目标用户的 `~/.minipibot/bin/`——产物与平台无关，任何机器构建一份即可。
 
-Windows 构建机执行 `npm run build:bin` 生成 `dist/minipibot.exe`，用 PowerShell 复制：
+Windows 构建机执行 `npm run build:bin` 生成 `dist/minipibot.mjs`，用 PowerShell 复制：
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.minipibot\bin" | Out-Null
-Copy-Item dist\minipibot.exe scripts\start.bat scripts\stop.bat scripts\restart.bat scripts\start.ps1 "$env:USERPROFILE\.minipibot\bin\"
+Copy-Item dist\minipibot.mjs scripts\start.bat scripts\stop.bat scripts\restart.bat scripts\start.ps1 "$env:USERPROFILE\.minipibot\bin\"
 ```
 
 `.bat` 是操作入口（双击或命令行均可，自带 `-ExecutionPolicy Bypass`）；进程 PID 捕获与身份校验的引擎逻辑在同目录 `start.ps1`——纯 batch 无法获取分离进程的 PID，`wmic` 在 Windows 11 24H2+ 已移除。
@@ -235,7 +235,7 @@ minipibot doctor              # 「编码沙箱」项报告 bwrap 可用性
 
 **脱离源码部署**时，先用 `stop.sh` 停止服务，复制新编译的 `minipibot` 和脚本到安装目录，执行新二进制的 `pi update --extensions`，再用 `start.sh` 启动。
 
-**保留 Git 工作树**时，企微单聊管理员和本机终端操作员可发送 `/update`。更新会检查工作树、拉取 `origin/<MINIPIBOT_UPDATE_REF>`、按需安装应用依赖、构建并更新已部署的二进制和运维脚本，再按 `deploy/pi-runtime.json` 刷新私有运行时。启用源码自修时保留开发依赖。工作树需对更新进程可写，仓库位置由 `MINIPIBOT_REPO_DIR` 指定，编译版还需要 Bun 和可替换的启动器路径。
+**保留 Git 工作树**时，企微单聊管理员和本机终端操作员可发送 `/update`。更新会检查工作树、拉取 `origin/<MINIPIBOT_UPDATE_REF>`、按需安装应用依赖、构建并更新已部署的二进制和运维脚本，再按 `deploy/pi-runtime.json` 刷新私有运行时。启用源码自修时保留开发依赖。工作树需对更新进程可写，仓库位置由 `MINIPIBOT_REPO_DIR` 指定，编译部署使用 `/update` 还需要 Bun（仅作构建期打包器）与可写的产物路径。
 
 企微会先发送安装结果，再按当前服务的托管方式重启。脚本托管执行 `restart.sh`，systemd 和 launchd 由各自的服务管理器继续托管，其他部署由 Node 重启器停止旧实例并启动新实例。更新备份保留到新服务通过启动验证，启用企微时还须完成认证。更新失败时恢复先前的应用和运行时。`minipibot update --no-restart` 可以仅安装，供运营者稍后重启。
 
@@ -258,7 +258,7 @@ bash scripts/install-pi.sh --ref main
 
 安装后编辑 `/home/minipibot/.minipibot/.env`，配置模型和企微凭据。该脚本会启用并尝试启动服务，完成配置后执行 `sudo systemctl restart minipibot`。
 
-如果已有 `/opt/minipibot` 部署目录并希望使用编译产物，把 Linux ARM64 版本放在 `/opt/minipibot/dist/minipibot`，以服务用户运行其 `pi install`。再按 `deploy/minipibot.service` 注释把 `ExecStart` 切换为 `/opt/minipibot/dist/minipibot run`，执行 `sudo systemctl daemon-reload` 后重启。源码部署也可按单元中已有的 `ExecStart` 继续运行。
+如果已有 `/opt/minipibot` 部署目录并希望使用编译产物，把 `dist/minipibot` 放在 `/opt/minipibot/dist/minipibot`（产物与构建机平台无关），以服务用户运行其 `pi install`。再按 `deploy/minipibot.service` 注释把 `ExecStart` 切换为 `/opt/minipibot/dist/minipibot run`，执行 `sudo systemctl daemon-reload` 后重启。源码部署也可按单元中已有的 `ExecStart` 继续运行。
 
 ```bash
 sudo systemctl start minipibot
@@ -299,7 +299,7 @@ bin/minipibot.js pi install
 MINIPIBOT_WECOM_ENABLED=0 npm start
 ```
 
-源码入口 `bin/minipibot.js` 与 `src/` 一起使用。要单独分发应用，使用 `npm run build:bin` 生成的 `dist/minipibot`。
+源码入口 `bin/minipibot.js` 与 `src/` 一起使用。要单独分发应用，使用 `npm run build:bin` 生成的 `dist/minipibot`（node shebang JS，由系统 Node 解释运行）。
 
 ### 在 git worktree 中开发
 

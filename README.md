@@ -81,7 +81,7 @@ Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送
 
 - **私有 Pi SDK 和扩展**用 `~/.minipibot/bin/minipibot pi update --extensions` 更新，再运行 `restart.sh` 或用 systemd 重启。服务启动后会清理闲置的旧运行时。
 - **从二进制部署的应用**可替换 `~/.minipibot/bin/minipibot`，随后更新私有 Pi 运行时并重启。
-- **保留 Git 工作树的部署**可以由企业微信单聊管理员发 `/update`，统一升级应用和私有 Pi。二进制部署若要使用 `/update`，还需要 Bun 和可写的启动器路径。
+- **保留 Git 工作树的部署**可以由企业微信单聊管理员发 `/update`，统一升级应用和私有 Pi。二进制部署若要使用 `/update`，还需要 Bun（仅作构建期打包器）和可写的产物路径。
 
 ## 配置速查
 
@@ -114,7 +114,7 @@ bin/minipibot.js pi install
 MINIPIBOT_WECOM_ENABLED=0 npm start
 ```
 
-`bin/minipibot.js` 是源码入口。构建输出 `dist/minipibot` 用于脱离仓库分发，`scripts/start.sh`、`stop.sh` 和 `restart.sh` 可一同分发。
+`bin/minipibot.js` 是源码入口。构建输出 `dist/minipibot`（node shebang 的 JS 产物，全平台单一文件，需系统 Node ≥22.19 运行）用于脱离仓库分发，`scripts/start.sh`、`stop.sh` 和 `restart.sh` 可一同分发。
 
 ## License
 

@@ -368,10 +368,15 @@ function updateFixture(root: string) {
 			writeFileSync(path.join(modules, ".package-lock.json"), "{}");
 			installs++;
 		} else if (cmd === process.execPath) {
-			assert.match(args[0]!, /scripts[\\/]build-bin\.mjs$/);
-			const output = args[1]!.slice("--outfile=".length);
-			writeFileSync(output, "candidate");
-			builds++;
+			if (/scripts[\\/]build-bin\.mjs$/.test(String(args[0]))) {
+				const output = args[1]!.slice("--outfile=".length);
+				writeFileSync(output, "candidate");
+				builds++;
+			} else {
+				// 冒烟：经 node 执行产物 help（产物是 node shebang JS，node 忽略 shebang）
+				assert.equal(args[1], "help");
+				assert.match(String(args[0]), /minipibot(\.mjs)?$/);
+			}
 		} else assert.deepEqual(args, ["help"]);
 		return { stdout: "", stderr: "" };
 	};

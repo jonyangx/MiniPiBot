@@ -9,15 +9,16 @@ MiniPiBot Windows 运维脚本（scripts/start.sh 的 Windows 对应物）。
   start.ps1 restart    重启（先停后起）
 
 约定与 POSIX 版一致:
-  二进制        %USERPROFILE%\.minipibot\bin\minipibot.exe
+  二进制        %USERPROFILE%\.minipibot\bin\minipibot.mjs（或 MINIPIBOT_COMPILED_EXECUTABLE；
+                node shebang JS 产物，经 node 运行，需 Node >=22.19 在 PATH）
   状态目录      MINIPIBOT_STATE_DIR（缺省 %USERPROFILE%\.minipibot）
   PID 文件      <stateDir>\launcher.pid（内容: pid 起始Ticks 进程名——起始时间用于 PID 复用防护）
   控制台镜像    <stateDir>\logs\launcher.out.log / launcher.err.log（启动前轮换保留一代 .old）
   串行化        <stateDir>\.launcher.lock（操作期间独占，防并发启动/停止）
 
 与 POSIX 版的差异:
-  - Windows 无跨进程信号，stop 用 taskkill /F /T 强杀整棵进程树（启动器 exe 及其 node
-    子进程）。应用按崩溃容忍设计（会话可从 JSONL 恢复），等价于一次崩溃退出。
+  - Windows 无跨进程信号，stop 用 taskkill /F /T 强杀进程树（产物即应用 node 进程，
+    无包装启动器）。应用按崩溃容忍设计（会话可从 JSONL 恢复），等价于一次崩溃退出。
   - Start-Process 分离进程（对应 nohup），退出终端后继续运行；重定向只支持覆写，
     故启动前把上一代日志轮换为 .old。
 #>
@@ -26,7 +27,9 @@ param([ValidateSet("start", "stop", "restart")][string]$Action = "start")
 
 $ErrorActionPreference = "Stop"
 
-$bin = Join-Path $env:USERPROFILE ".minipibot\bin\minipibot.exe"
+# 产物是 node shebang 的 JS 文件，Start-Process 无法按文件关联执行——显式经 node 启动。
+$bin = if ($env:MINIPIBOT_COMPILED_EXECUTABLE) { $env:MINIPIBOT_COMPILED_EXECUTABLE } else { Join-Path $env:USERPROFILE ".minipibot\bin\minipibot.mjs" }
+$nodeExe = try { (Get-Command node -ErrorAction Stop).Source } catch { $null }
 $stateDir = if ($env:MINIPIBOT_STATE_DIR) { $env:MINIPIBOT_STATE_DIR } else { Join-Path $env:USERPROFILE ".minipibot" }
 $logsDir = Join-Path $stateDir "logs"
 $pidFile = Join-Path $stateDir "launcher.pid"
@@ -66,6 +69,10 @@ function Start-MiniPiBot {
 		Write-Error "找不到可执行文件 $bin。"
 		return $false
 	}
+	if ($null -eq $nodeExe) {
+		Write-Error "未找到 node——产物 $bin 是 JS 文件，需要 Node.js >=22.19 在 PATH。"
+		return $false
+	}
 	New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 	$outLog = Join-Path $logsDir "launcher.out.log"
 	$errLog = Join-Path $logsDir "launcher.err.log"
@@ -73,7 +80,7 @@ function Start-MiniPiBot {
 	foreach ($log in @($outLog, $errLog)) {
 		if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log -Destination "$log.old" -Force }
 	}
-	$proc = Start-Process -FilePath $bin -ArgumentList "run" -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+	$proc = Start-Process -FilePath $nodeExe -ArgumentList "`"$bin`" run" -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 	$startTicks = "$($proc.StartTime.Ticks)"
 	Start-Sleep -Seconds 1
 	if ($proc.HasExited) {

@@ -70,27 +70,22 @@
       "id": "run-compiled-launcher",
       "state": "observed",
       "confidence": "high",
-      "summary": "build:bin 用 Bun 先生成面向 Node 的 ESM 应用，再编译带应用负载的启动器，macOS 构建执行临时签名。启动器在临时目录写出负载，调用 PATH 上的 node 执行并传递原执行文件路径。二进制部署仍依赖 Node 和状态目录内的私有 Pi 运行时。",
+      "summary": "build:bin 用 Bun 打包出面向 Node 的 ESM 应用并前置 node shebang（全平台单一 JS 产物，无交叉编译），由系统 Node（≥22.19，需在 PATH）直接执行；产物启动时自声明 MINIPIBOT_COMPILED_EXECUTABLE 为自身路径。二进制部署仍依赖 Node 和状态目录内的私有 Pi 运行时。",
       "evidence": [
         {
           "type": "source",
-          "location": "scripts/build-bin.sh:28",
+          "location": "scripts/build-bin.mjs:67",
           "symbol": "bun build"
         },
         {
           "type": "source",
-          "location": "scripts/build-bin.sh:38",
-          "symbol": "codesign"
+          "location": "scripts/build-bin.mjs:77",
+          "symbol": "shebang"
         },
         {
           "type": "source",
-          "location": "scripts/bin-launcher.mjs:8",
-          "symbol": "mkdtempSync"
-        },
-        {
-          "type": "source",
-          "location": "scripts/bin-launcher.mjs:12",
-          "symbol": "spawn"
+          "location": "src/cli/bin-entry.ts:13",
+          "symbol": "MINIPIBOT_COMPILED_EXECUTABLE"
         },
         {
           "type": "source",
@@ -466,12 +461,8 @@
       "source": "bin/minipibot.js:1"
     },
     {
-      "asset": "scripts/bin-launcher.mjs",
-      "source": "scripts/bin-launcher.mjs:1"
-    },
-    {
-      "asset": "scripts/build-bin.sh",
-      "source": "scripts/build-bin.sh:1"
+      "asset": "scripts/build-bin.mjs",
+      "source": "scripts/build-bin.mjs:1"
     },
     {
       "asset": "scripts/install-pi.sh",
