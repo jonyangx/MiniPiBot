@@ -425,7 +425,22 @@ export function atomicReplace(tmp: string, target: string, opts?: {
 	const rename = opts?.rename ?? ((a: string, b: string) => fs.renameSync(a, b));
 	const sleep = opts?.sleep ?? sleepSync;
 	if (platform !== "win32") {
-		rename(tmp, target);
+		try {
+			rename(tmp, target);
+		} catch (err) {
+			// EXDEV：tmp 与目标跨文件系统（如 /tmp tmpfs）——复制到目标同目录暂存再落位，
+			// 最终 rename 仍同设备原子；保留源文件权限位（产物执行位不因兜底丢失）。
+			if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+			const staged = path.join(path.dirname(path.resolve(target)), `.${path.basename(target)}.exdev-${process.pid}-${Date.now()}`);
+			fs.copyFileSync(tmp, staged);
+			fs.chmodSync(staged, fs.statSync(tmp).mode & 0o777);
+			try {
+				rename(staged, target);
+			} catch (retryErr) {
+				try { fs.rmSync(staged, { force: true }); } catch { /* 尽力清理 */ }
+				throw retryErr;
+			}
+		}
 		return;
 	}
 	const longTmp = toWin32LongPath(tmp);

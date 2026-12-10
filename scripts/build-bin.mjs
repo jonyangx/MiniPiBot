@@ -7,7 +7,6 @@
 // 用法: npm run build:bin [-- --outfile=dist/minipibot]（需 bun >=1.2 作打包器）
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { tmpdir as os_tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -60,7 +59,10 @@ for (const arg of process.argv.slice(2)) {
 }
 
 fs.mkdirSync(path.dirname(out), { recursive: true });
-const buildDir = fs.mkdtempSync(path.join(os_tmpdir(), "minipibot-build-"));
+// 暂存目录必须建在目标同目录：最终 rename 只能同文件系统（/tmp 常为 tmpfs，
+// 跨设备 rename 抛 EXDEV——Pi 部署实际踩过），同目录暂存结构性消除该失败面。
+const targetDir = path.dirname(path.resolve(out));
+const buildDir = fs.mkdtempSync(path.join(targetDir, ".minipibot-build-"));
 try {
 	const fetchUrlSkillJson = JSON.stringify(fs.readFileSync(path.join(root, "skills", "fetch-url", "SKILL.md"), "utf8"));
 	const staged = path.join(buildDir, "app.mjs");

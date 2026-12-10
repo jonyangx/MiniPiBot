@@ -159,6 +159,38 @@ test("atomicReplace: posix 单次 rename", () => {
 	assert.deepEqual(calls, [["t1", "t2"]]);
 });
 
+test("atomicReplace: posix EXDEV 跨设备兜底——复制到目标同目录暂存再落位，保留权限位", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-exdev-"));
+	try {
+		const tmp = path.join(dir, "candidate");
+		fs.writeFileSync(tmp, "new content\n");
+		fs.chmodSync(tmp, 0o755);
+		const target = path.join(dir, "sub", "minipibot");
+		fs.mkdirSync(path.dirname(target));
+		const exdev = Object.assign(new Error("cross-device link not permitted"), { code: "EXDEV" });
+		let renames = 0;
+		atomicReplace(tmp, target, {
+			platform: "linux",
+			rename: (a, b) => {
+				renames++;
+				if (renames === 1) throw exdev;
+				fs.renameSync(a, b);
+			},
+		});
+		assert.equal(fs.readFileSync(target, "utf8"), "new content\n");
+		assert.equal(fs.statSync(target).mode & 0o777, 0o755, "产物执行位不因兜底丢失");
+		// 暂存文件已落位为目标；目录内不残留 .exdev-* 残段
+		assert.equal(fs.readdirSync(path.dirname(target)).filter((n) => n.includes(".exdev-")).length, 0);
+		// 结构性错误（非 EXDEV）仍然立即抛
+		assert.throws(() => atomicReplace(tmp, path.join(dir, "other"), {
+			platform: "linux",
+			rename: () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); },
+		}), /gone/);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("atomicReplace: win32 EPERM 重试后成功", () => {
 	let attempts = 0;
 	const sleeps: number[] = [];
