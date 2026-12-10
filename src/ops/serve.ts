@@ -37,6 +37,7 @@ import { withRuntimeLock } from "./pi-runtime.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
 import { GovernanceStore, IssueStore, readTransaction } from "./self-repair-store.ts";
 import { buildApprovalStack } from "./serve-approval.ts";
+import { shutdownCodingJobs } from "../../tools/job-process.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
 import { recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript } from "./service.ts";
@@ -280,7 +281,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		notify: notifyChat,
 	});
 
-	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, scriptGuards });
+	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, approvalGate, scriptGuards });
 	const { workflowManager, scheduler, workflows, jobsInFlight } = bg;
 
 	const router: ChatRouter = new ChatRouter({
@@ -355,6 +356,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			registerWorkspace(key, workspace);
 			return createChatResource(config, runtime, {
 				key, meta, trust, toolset, workspace, approvalGate, skillReflection,
+				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
 				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
@@ -417,6 +419,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		resolveChannelReady?.(false);
 		log.info(`[minipibot] ${signal}, shutting down`);
 		scheduler.stop();
+		shutdownCodingJobs(config);
 		clearInterval(sweeper);
 		try { controlChannel?.close(); } catch { /* 已关 */ }
 		const approvalShutdown = approvalGate?.close();
@@ -474,7 +477,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		log.info("[ops] 更新后服务就绪");
 	}
 
-	const removed = await withRuntimeLock(config.stateDir, async () => pruneOldRuntimes(config.stateDir))
+	const removed = await withRuntimeLock(config.stateDir, async () => pruneOldRuntimes(config.stateDir, readTransaction(config.stateDir)?.runtimeBefore))
 		.catch((error) => { log.warn("[sdk] 本次启动未清理旧 Pi 运行时:", error); return 0; });
 	if (removed) log.info(`[sdk] 已清理 ${removed} 个旧 Pi 运行时`);
 }

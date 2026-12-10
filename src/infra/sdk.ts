@@ -65,11 +65,12 @@ function removeUnusedRelease(release: string): boolean {
 }
 
 /** 服务加载 SDK 后，在安装锁内删除未被使用的旧版本。 */
-export function pruneOldRuntimes(stateDir: string): number {
+export function pruneOldRuntimes(stateDir: string, rollbackRuntime?: string | null): number {
 	try {
 		const current = currentRuntime(stateDir);
 		if (!current) return 0;
-		return managedReleases(current).filter((release) => release !== current && removeUnusedRelease(release)).length;
+		const protectedRelease = rollbackRuntime ? fs.realpathSync(rollbackRuntime) : undefined;
+		return managedReleases(current).filter((release) => release !== current && release !== protectedRelease && removeUnusedRelease(release)).length;
 	} catch (error) {
 		log.warn("[sdk] 检查旧 Pi 运行时失败:", error);
 		return 0;

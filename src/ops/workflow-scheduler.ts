@@ -17,6 +17,7 @@ type Job = Request & WorkflowInput & { id: string; owner: string; botId: string;
 type Draft = WorkflowInput & { id: string; request: Request; tested: boolean; expires: number; replacement?: string; trialRunId?: string };
 
 export interface WorkflowContext extends WorkflowInput {
+	publicRead?: boolean;
 	id: string;
 	chatKey: string;
 	/** BRD-008 §4.7：retry 为手动重试运行（同一 createWorkflowRunner）。 */

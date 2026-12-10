@@ -20,8 +20,9 @@ import { GatewayConcurrency } from "../gateway/concurrency.ts";
 import { createGateway, type GatewayHandle } from "../gateway/index.ts";
 import { log } from "../infra/logger.ts";
 import { resolveCodingBackend } from "../../tools/coding-backend.ts";
-import { runShellScript } from "../../tools/script-shell.ts";
-import { WorkflowManager } from "./cronjob-manage.ts";
+import { executeShellScript } from "../../tools/script-shell.ts";
+import { sweepCodingJobs } from "../../tools/job-process.ts";
+import { WorkflowManager, describeSchedule } from "./cronjob-manage.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createSessionPruner } from "./session-retention.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
@@ -39,6 +40,7 @@ export interface BackgroundDeps {
 	runtime: { modelRuntime: ModelRuntime; model: BotModel };
 	toolset: ChatToolset;
 	client: WeComBotClient | null;
+	approvalGate?: ApprovalGate;
 	scriptGuards: { sensitivePatterns: string[]; hardDeny: string[] };
 }
 
@@ -52,28 +54,46 @@ export interface BackgroundServices {
 
 /** 装配后台常驻服务：WorkflowManager / Scheduler / WorkflowScheduler / Gateway。 */
 export function buildBackgroundServices(deps: BackgroundDeps): BackgroundServices {
-	const { config, appVersion, runtime, toolset, client, scriptGuards } = deps;
+	const { config, appVersion, runtime, toolset, client, approvalGate, scriptGuards } = deps;
 	const { botId, notifyChatid } = config.wecom;
 
-	const workflowManager = new WorkflowManager({
+	const workflowManager: WorkflowManager = new WorkflowManager({
 		stateDir: config.stateDir,
 		timezone: config.workflowTimezone ?? "Asia/Shanghai",
 		botId,
 		run: createWorkflowRunner(config, runtime),
-		notify: async (owner, text) => {
-			if (client) await client.pushMarkdown(stripDmPrefix(owner), text);
+		requestEnableApproval: approvalGate && (async ({ draftId, revision, trialRunId, scope, approve }) => {
+			const chatKey = `${botId}:u:${scope.owner}`;
+			if (scope.botId !== botId || scope.chatKey !== chatKey) return `${ICON.deny} 只能在原单聊确认启用。`;
+			const draft = workflowManager.draftFor(scope.owner, draftId);
+			if (!draft) return `${ICON.warn} 草稿已失效。`;
+			const card = [
+				`${ICON.job} 启用定时任务 ${draftId}（修订 ${revision}）`,
+				`成功试跑：${trialRunId.slice(0, 8)} · 时区：${draft.timezone}`,
+				`调度：${describeSchedule(draft.request, draft.timezone)}`,
+				`权限：${draft.executionScope === "fetch_or_text" ? "可读取公开网页" : "仅文字处理"} · 目标：${draft.target === "original_dm" ? "原单聊" : "本地输出"}`,
+				`任务：${draft.prompt}`,
+			].join("\n");
+			return await approvalGate.request({ chatKey, fromUserid: scope.owner, isGroup: false }, `启用定时任务 ${draftId}`,
+				{ kind: "managed", card, allowedScopes: ["once"], executeManaged: approve }) ?? `${ICON.warn} 无法创建启用审批。`;
+		}),
+		notify: async (owner, text, target) => {
+			if (client && target === "original_dm") await client.pushMarkdown(stripDmPrefix(owner), text);
 			else log.info("[workflow]", text);
 		},
-		isAllowed: (scope) => trustFor({ isGroup: false, fromUserid: scope.owner }, config) === "admin",
+		isAllowed: (scope) => scope.botId === botId && trustFor({ isGroup: false, fromUserid: scope.owner }, config) === "admin",
 		deliveryGuard: (run) => {
 			if (trustFor({ isGroup: false, fromUserid: run.owner }, config) !== "admin") return { ok: false, reasonCode: "owner_not_admin" };
-			const managed = workflowManager.runStore.load().managedJobs?.find((job) => (job as { id?: unknown }).id === run.jobId) as { status?: string } | undefined;
-			if (run.phase === "scheduled" && managed?.status !== "active") return { ok: false, reasonCode: "workflow_inactive" };
-			return { ok: true, targetRef: run.delivery.targetRef ?? `dm:${run.owner}`, authorizationRef: "original_dm" };
+			const managed = workflowManager.runStore.load().managedJobs?.find((job) => job.id === run.jobId
+				&& job.owner === run.owner && job.botId === botId && job.revision === run.revision);
+			if (managed?.status !== "active" || managed.target !== "original_dm") return { ok: false, reasonCode: "workflow_inactive" };
+			return { ok: true };
 		},
 		deliver: async (run, sendKey) => {
 			if (!client) return { ack: "unconfirmed", reasonCode: "no_channel" };
-			const target = stripDmPrefix(run.delivery.targetRef ?? run.owner);
+			const targetRef = run.delivery.targetRef;
+			if (!targetRef) return { ack: "failed", reasonCode: "delivery_not_authorized" };
+			const target = stripDmPrefix(targetRef);
 			await client.pushMarkdown(target, run.summary ? `${ICON.job} 定时任务 ${run.jobId}\n\n${run.summary}` : `${ICON.job} 定时任务 ${run.jobId} 执行完成`);
 			void sendKey;
 			return { ack: "delivered", ackRef: `wecom:${target}` };
@@ -118,7 +138,11 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 			resolver: createFileSkillResolver(config),
 			describe: (name) => fileSkillDescription(config, name),
 			executors: {
-				runScript: (_skillName, script, signal) => runShellScript(scriptOpts, script, signal),
+				runScript: async (_skillName, script, signal) => {
+					const result = await executeShellScript(scriptOpts, script, signal);
+					if (result.status !== "ok") throw new Error(result.text);
+					return result.text;
+				},
 				runPrompt: (skillName, body, instruction, signal) => oneShot(
 					`你是 MiniPiBot 的 skill「${skillName}」执行器（Gateway 远端调用，无工具、纯文本应答）。\n\n` +
 					`严格按以下 skill 指引处理用户指令，不得执行任何系统命令、不得编造能力：\n\n${body}\n\n用户指令：\n${instruction}`,
@@ -178,6 +202,7 @@ export function startSweeper(opts: {
 	const sessionPruner = createSessionPruner(config, router);
 
 	return setInterval(() => {
+		sweepCodingJobs(config);
 		router.sweep();
 		try {
 			const hotKeys = reloadHotConfig(config.stateDir, config);

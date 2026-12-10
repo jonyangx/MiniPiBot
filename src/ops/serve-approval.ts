@@ -15,9 +15,11 @@ import { logEvolution } from "../chat/evolution.ts";
 import type { ChatRouter } from "../chat/router.ts";
 import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { TaskWorkOrders } from "../chat/task-workorder.ts";
+import { cancelUnapprovedWorkOrders } from "../chat/workorder-store.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
+import { hostShellEnv } from "../infra/platform.ts";
 import type { CodingWorkspace } from "../infra/workspaces.ts";
 import { resolveEffectiveCodingBackend, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { gateOnlyApprovalNote, resolveCodingSandbox, type CodingSandbox } from "../../tools/coding-sandbox.ts";
@@ -103,8 +105,9 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 	// BRD-004：编码沙箱（静态 sandbox.json 加载 + 授权表；invalid 配置此处抛错拒启——fail-closed）。
 	const sandbox = resolveCodingSandbox(config);
 
-	const resolveApprovalBackend = (snapshot: ExecutionSnapshot, signal?: AbortSignal) => {
-		const backend = resolveEffectiveCodingBackend(config);
+	const resolveApprovalBackend = (snapshot: ExecutionSnapshot, signal?: AbortSignal, chatKey?: string) => {
+		const access = chatKey ? { chatKey, workspaceRoot: snapshot.workspaceRoot } : undefined;
+		const backend = resolveEffectiveCodingBackend(config, access);
 		return backend.bindApprovalTarget?.(snapshot.cwd, signal) ?? backend;
 	};
 	const codingBackendChanged = (snapshot: ExecutionSnapshot, backend: ReturnType<typeof resolveEffectiveCodingBackend>): boolean =>
@@ -117,15 +120,15 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			pendingTtlMs: config.approvalTtlMs,
 			sandboxNote: () => gateOnlyApprovalNote(config),
 			push: pushApprovalCard,
-			validateCodingBackend: async (snapshot, signal) =>
-				codingBackendChanged(snapshot, await resolveApprovalBackend(snapshot, signal)) ? "执行后端或发行版已变更" : undefined,
-			executeCoding: async (command, snapshot, signal) => {
+			validateCodingBackend: async (snapshot, signal, chatKey) =>
+				codingBackendChanged(snapshot, await resolveApprovalBackend(snapshot, signal, chatKey)) ? "执行后端或发行版已变更" : undefined,
+			executeCoding: async (command, snapshot, signal, chatKey) => {
 				try {
 					if (signal?.aborted || classifyScript(command, scriptGuards) !== "run") {
 						return { exitCode: 1, reply: `${ICON.warn} 命令已取消或被当前执行规则拒绝，未执行。` };
 					}
 					const chunks: Buffer[] = [];
-					const backend = await resolveApprovalBackend(snapshot, signal);
+					const backend = await resolveApprovalBackend(snapshot, signal, chatKey);
 					if (codingBackendChanged(snapshot, backend)) {
 						return { exitCode: 1, reply: `${ICON.warn} 审批已通过，但执行后端或发行版已变更，未执行。请在当前环境重新发起审批。` };
 					}
@@ -180,11 +183,15 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				return workOrders?.start(taskId) ?? `${ICON.warn} 任务工作单未启用。`;
 			},
 			executeRepair: async (repairId) => getSelfRepair()?.executeTask(repairId) ?? `${ICON.warn} 自修流水线未启用。`,
-			mountGranted: (host) => sandbox.authority.isGranted(host),
+			mountGranted: (host, chatKey, workspaceRoot, mode) => sandbox.authority.isGranted(host, workspaceRoot ? { chatKey, workspaceRoot } : undefined, mode),
 			executeMount: async (mount) => {
-				const rule = sandbox.authority.grant(mount.command, mount.mode, { scope: mount.scope });
+				if (!sandbox.active || !mount.workspaceRoot || workspaceRegistry.get(mount.chatKey)?.root() !== mount.workspaceRoot) {
+					throw new Error("沙箱或原工作区已变化，请重新申请挂载。");
+				}
+				const access = { chatKey: mount.chatKey, workspaceRoot: mount.workspaceRoot };
+				const rule = sandbox.authority.grant(mount.command, mount.mode, { scope: mount.scope, access });
 				const scopeLabel = mount.scope === "always" ? "永久" : mount.scope === "session" ? "本会话" : "本次";
-				return `${ICON.ok} 已授权挂载：${mount.command} → ${rule.sandbox}（${mount.mode === "rw" ? "读写" : "只读"}，${scopeLabel}）。沙箱内以 ${rule.sandbox} 访问；目录内敏感文件仍被遮蔽。`;
+				return `${ICON.ok} 已授权挂载：${mount.command} → ${rule.sandbox}（${mount.mode === "rw" ? "读写" : "只读"}，${scopeLabel}）。沙箱内以 ${rule.sandbox} 访问；已识别的敏感路径会在启动时遮蔽。`;
 			},
 			executeScript: (script) => executeShellScript({
 				tmpDir: config.tmpDir,
@@ -197,7 +204,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				try {
 					const { stdout, stderr } = await execP(command, {
 						timeout: config.turnTimeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
-						cwd: config.stateDir, windowsHide: true,
+						cwd: config.stateDir, env: hostShellEnv(config.stateDir), windowsHide: true,
 					});
 					return formatExecutedReply({
 						command, output: `${stdout}${stderr}`.trimEnd(), ok: true,
@@ -230,6 +237,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 					log.info("[workorder] notification", { chatKey, text: text.slice(0, 200) });
 				}
 			},
+			authorize: (fromUserid) => trustFor({ isGroup: false, fromUserid }, config) === "admin",
 			bashGateFor: (chatKey, fromUserid) => createCodingBashGate(config, runtime, approvalGate, { chatKey, fromUserid, isGroup: false }),
 		});
 	}
@@ -238,6 +246,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 	const recoveryNotices: Array<{ chatKey: string; text: string }> = [];
 	let notifyingRecovery = false;
 	const restoreOnBoot = (): void => {
+		cancelUnapprovedWorkOrders(config);
 		if (!approvalGate || !client) return;
 		const recovery = approvalGate.restorePersisted();
 		const byChat = new Map<string, string[]>();

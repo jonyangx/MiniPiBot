@@ -4,7 +4,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
-import { redactText } from "../src/infra/redact.ts";
+import { redactText, scopeRefOf } from "../src/infra/redact.ts";
+import { killTree, platformId } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
 import { isReadOnlyCommand } from "./coding-exec.ts";
 import { codingEnv } from "./coding-exec.ts";
@@ -71,6 +72,10 @@ export interface SubmitInput {
 	command: string;
 	scope: { botId: string; subject: string; entry: string; chatKey: string; taskId?: string };
 	workspaceRoot: string;
+	backendName?: () => string;
+	gate?: CodingBashGate;
+	authorize?: () => boolean;
+	signal?: AbortSignal;
 	/** submit 经受管管道（OBSP-4：审计三事件）；缺省直跑仅测试用。 */
 	invokeSubmit?: (input: { needsApproval: boolean; why?: string; execute: () => Promise<{ text: string; error?: string }>; planArgs: Record<string, unknown> }) => Promise<{ callId?: string; status: string; reasonCode?: string; summary: string }>;
 }
@@ -82,11 +87,40 @@ const LOG_PAGE_BYTES = 8192;
 /** 溢出落盘上限（与产物存储预留额度同量级；超限停止追加并标 truncated）。 */
 const OUT_FILE_MAX_BYTES = 64 * 1024 * 1024;
 
+const registries = new WeakMap<AppConfig, JobRegistry>();
+
+export function codingJobs(config: AppConfig): JobRegistry {
+	const existing = registries.get(config);
+	if (existing) return existing;
+	const registry = new JobRegistry({
+		config, codingTimeoutMs: config.codingTimeoutMs, backend: { name: "local" },
+		scopeRefOf: (parts) => scopeRefOf(config.stateDir, parts),
+		sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny,
+	});
+	registries.set(config, registry);
+	return registry;
+}
+
+export function stopCodingJobs(config: AppConfig, chatKey?: string): number {
+	return registries.get(config)?.stopChat(chatKey) ?? 0;
+}
+
+export function shutdownCodingJobs(config: AppConfig): void {
+	registries.get(config)?.shutdown();
+}
+
+export function sweepCodingJobs(config: AppConfig): void {
+	registries.get(config)?.stopUnauthorized();
+}
+
 export class JobRegistry {
+	private closing = false;
 	private readonly options: JobProcessOptions;
 	/** spawnJob 的 record 字面量需与此内部类型一致（child/outFd/drain/timer 以 undefined 起始后赋值）。 */
 	private readonly jobs = new Map<string, JobRecord & {
 		child?: ChildProcess;
+		chatKey: string;
+		authorize?: () => boolean;
 		ring: Buffer;
 		ringStart: number; // 环形缓冲丢弃后的全局起始偏移
 		totalWritten: number;
@@ -129,8 +163,8 @@ export class JobRegistry {
 		}
 	}
 
-	ownerScopeOf(scope: SubmitInput["scope"]): string {
-		return this.options.scopeRefOf([scope.botId, scope.subject, scope.entry, scope.chatKey, scope.taskId]);
+	ownerScopeOf(scope: SubmitInput["scope"], workspaceRoot: string): string {
+		return this.options.scopeRefOf([scope.botId, scope.subject, scope.entry, scope.chatKey, scope.taskId, fs.realpathSync(workspaceRoot)]);
 	}
 
 	/**
@@ -140,7 +174,16 @@ export class JobRegistry {
 	async submit(input: SubmitInput): Promise<{ ok: true; jobId: string; status: string; needsApproval?: boolean } | { ok: false; reason: string; reasonCode?: string }> {
 		this.sweepExpired();
 		const command = input.command.trim();
-		const ownerScope = this.ownerScopeOf(input.scope);
+		if (command.includes("\0")) return { ok: false, reason: "命令包含无效字符。", reasonCode: "invalid_command" };
+		const ownerScope = this.ownerScopeOf(input.scope, input.workspaceRoot);
+		const backendName = input.backendName?.() ?? this.backendName();
+		if (backendName !== "local" || platformId() === "win32") {
+			return { ok: false, reason: `后端 ${backendName} 不支持后台作业，请使用前台编码工具。`, reasonCode: "backend_unsupported" };
+		}
+		const isAuthorized = () => !this.closing && !input.signal?.aborted && input.authorize?.() !== false;
+		if (!isAuthorized()) return { ok: false, reason: "作业启动权限已失效。", reasonCode: "authorization_revoked" };
+		const reviewCommand = input.gate?.review ?? this.options.review;
+		const approvalAvailable = Boolean(input.gate?.requestApproval ?? this.options.requestApproval);
 		// 1. 敏感/硬拒（任何配置不可越过；0 进程创建）。
 		const gateVerdict = classifyScript(command, { sensitivePatterns: this.options.sensitivePatterns, hardDeny: this.options.hardDeny });
 		if (gateVerdict !== "run") {
@@ -153,26 +196,32 @@ export class JobRegistry {
 		let needsApproval = false;
 		let why: string | undefined;
 		if (!isReadOnlyCommand(command)) {
-			if (this.options.review) {
-				const review = await this.options.review(command);
+			if (reviewCommand) {
+				const review = await reviewCommand(command);
 				if (review.verdict === "deny") {
 					return { ok: false, reason: `DENY: 自动审查拒绝该后台作业${review.reason ? `（${review.reason}）` : ""}。`, reasonCode: "reviewer_deny" };
 				}
 				if (review.verdict === "ask") {
-					if (!this.options.requestApproval) {
+					if (!approvalAvailable) {
 						return { ok: false, reason: "DENIED: 该命令有副作用需人工确认，但当前无审批通道。", reasonCode: "approval_unavailable" };
 					}
 					needsApproval = true;
 					why = review.reason;
 				}
-			} else if (this.options.requestApproval) {
+			} else if (approvalAvailable || input.backendName) {
 				needsApproval = true;
 			}
 		}
-		// 3. 经受管管道提交（审计三事件 + 审批卡 managed；OP-4：submit callId 补记）。
-		const backendName = this.options.backend.name ?? "local";
+		if (needsApproval && (!approvalAvailable || !input.invokeSubmit)) {
+			return { ok: false, reason: "该后台作业需要人工确认，当前无可用审批通道。", reasonCode: "approval_unavailable" };
+		}
+		// 审批可能晚于原轮结束。启动时重查权限、后端、工作区和进程级并发槽。
 		const execute = async (): Promise<{ text: string; error?: string }> => {
-			const spawned = this.spawnJob(command, input.workspaceRoot, ownerScope, backendName, input.scope.taskId);
+			if (!isAuthorized() || this.ownerScopeOf(input.scope, input.workspaceRoot) !== ownerScope || (input.backendName && input.backendName() !== backendName)) {
+				return { text: "", error: "作业权限、工作区或后端已变化。" };
+			}
+			if (this.activeCount >= this.options.config.jobsMaxActive) return { text: "", error: "并发作业已达上限。" };
+			const spawned = this.spawnJob(command, input.workspaceRoot, ownerScope, backendName, input.scope.chatKey, input.authorize);
 			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。` };
 		};
 		if (input.invokeSubmit) {
@@ -185,18 +234,19 @@ export class JobRegistry {
 			if (job && receipt.callId) job.submitCallId = receipt.callId; // OP-4：审计映射补记
 			return job ? { ok: true, jobId: job.jobId, status: job.status } : { ok: false, reason: "作业注册失败。" };
 		}
-		const spawned = execute().then((result) => /作业 (\S+) 已在后台启动/.exec(result.text)?.[1]);
-		const jobId = await spawned;
+		const result = await execute();
+		if (result.error) return { ok: false, reason: result.error };
+		const jobId = /作业 (\S+) 已在后台启动/.exec(result.text)?.[1];
 		return jobId ? { ok: true, jobId, status: "running" } : { ok: false, reason: "作业注册失败。" };
 	}
 
 	/** runProcess 同款语义的后台化 spawn：detached 进程组、超时/停止 SIGKILL、输出捕获 + 流式落盘。 */
-	private spawnJob(command: string, cwd: string, ownerScope: string, backendName: string, taskId?: string): { jobId: string } {
+	private spawnJob(command: string, cwd: string, ownerScope: string, backendName: string, chatKey: string, authorize?: () => boolean): { jobId: string } {
 		const jobId = `job_${randomUUID().slice(0, 8)}`;
 		const outPath = path.join(this.options.config.stateDir, "tmp", "jobs", `${jobId}.out`);
 		const record = {
 			jobId,
-			ownerScope,
+			ownerScope, chatKey, authorize,
 			workspaceRoot: cwd,
 			backend: backendName,
 			commandDigest: digestOf(command),
@@ -226,7 +276,7 @@ export class JobRegistry {
 			log.warn("[jobs] 输出落盘打开失败（回退环形缓冲）:", (err as Error).message);
 			record.outFd = undefined;
 		}
-		const timeoutMs = this.options.config.jobsTimeoutMs;
+		const timeoutMs = Math.min(this.options.config.jobsTimeoutMs, this.options.codingTimeoutMs);
 		const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", command], {
 			cwd,
 			env: codingEnv(cwd),
@@ -236,7 +286,7 @@ export class JobRegistry {
 		record.child = child;
 		const terminateGroup = (): void => {
 			if (!child.pid) return;
-			try { process.kill(-child.pid, "SIGKILL"); } catch { /* 进程组可能已退出 */ }
+			killTree(child.pid);
 		};
 		const timer = setTimeout(() => {
 			if (!record.finalSettled) {
@@ -302,7 +352,6 @@ export class JobRegistry {
 			if (!record.finalSettled) this.settle(record, "failed", null);
 		});
 		record.child = child;
-		void taskId;
 		return { jobId };
 	}
 
@@ -431,11 +480,33 @@ export class JobRegistry {
 		if ("error" in verdict) return verdict.error;
 		const record = verdict.record;
 		if (record.status !== "running") return `作业 ${jobId} 已${record.status}。`;
+		if (record.child?.pid) killTree(record.child.pid);
 		this.settle(record, "stopped", null);
-		if (record.child?.pid) {
-			try { process.kill(-record.child.pid, "SIGKILL"); } catch { /* 进程组已退出 */ }
-		}
 		return `作业 ${jobId} 已停止（SIGKILL 进程组）；执行槽已释放。`;
+	}
+
+	stopChat(chatKey?: string): number {
+		let stopped = 0;
+		for (const job of this.jobs.values()) {
+			if (job.status !== "running" || (chatKey !== undefined && chatKey !== job.chatKey)) continue;
+			this.stop(job.jobId, job.ownerScope);
+			stopped++;
+		}
+		return stopped;
+	}
+
+	stopUnauthorized(): void {
+		for (const job of this.jobs.values()) {
+			if (job.status !== "running" || !job.authorize) continue;
+			let allowed = false;
+			try { allowed = job.authorize(); } catch { /* 权限无法校验时停止 */ }
+			if (!allowed) this.stop(job.jobId, job.ownerScope);
+		}
+	}
+
+	shutdown(): void {
+		this.closing = true;
+		this.stopChat();
 	}
 
 	close(jobId: string, ownerScope: string, publish: (content: Buffer, ref: string) => string | undefined): string {
@@ -458,7 +529,7 @@ export class JobRegistry {
 		if (artifactId) {
 			record.artifactId = artifactId;
 			try { fs.rmSync(record.outPath, { force: true }); } catch { /* 尽力清理 */ }
-			return `作业 ${jobId} 输出已发布为授权产物 ${artifactId.slice(0, 24)}…（3 天 TTL；用 tool_result_read 分页读取）。`;
+			return `作业 ${jobId} 输出已发布为授权产物 ${artifactId}（3 天 TTL；用 tool_result_read 分页读取）。`;
 		}
 		// 发布失败：保留 .out（落盘失败回退语义，不阻塞）。
 		return `作业 ${jobId} 输出留存于 ${record.outPath}${record.truncated ? "（已截断）" : ""}；产物发布失败，可稍后重试 close。`;

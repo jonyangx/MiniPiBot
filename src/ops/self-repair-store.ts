@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { readConfigObject, writeJsonAtomic } from "../config/config-files.ts";
+import { writeJsonDurable } from "../config/durable-write.ts";
 import { containsPath } from "../infra/workspaces.ts";
 import { log } from "../infra/logger.ts";
 
@@ -466,7 +467,7 @@ export class GovernanceStore {
 
 export type RepairPhase =
 	| "analyzing" | "fixing" | "gating" | "pending-approval" | "installing"
-	| "restarting" | "verifying" | "verified" | "rolling-back" | "rolled-back"
+	| "restarting" | "verifying" | "verified" | "rolling-back" | "rolled-back" | "rollback-failed"
 	| "failed" | "delivered" | "cancelled";
 
 export interface RepairTransaction {
@@ -480,8 +481,15 @@ export interface RepairTransaction {
 	fromCommit: string;
 	toCommit?: string;
 	/** 备份产物（node_modules / 旧二进制），回滚用；boot-guard.sh 按 grep 解析，字段保持扁平。 */
+	installPrepared?: boolean;
 	backupNodeModules?: string;
+	nodeModulesBaseline?: { dev: number; ino: number };
+	nodeModulesWasAbsent?: boolean;
 	backupBinary?: string;
+	binaryPath?: string;
+	runtimeBefore?: string | null;
+	externalMayHaveChanged?: boolean;
+	rollbackCommand?: string;
 	chatKey: string;
 	owner: string;
 	phase: RepairPhase;
@@ -494,6 +502,8 @@ export interface RepairTransaction {
 	/** 人工回滚标记（区分自动回滚，不触发连续回滚熔断）。 */
 	manualRollback?: boolean;
 	rollbackReason?: string;
+	rollbackVerified?: boolean;
+	interruptedInstallRecovery?: boolean;
 	startedAt: number;
 	updatedAt: number;
 }
@@ -515,7 +525,8 @@ export function readTransaction(stateDir: string): RepairTransaction | undefined
 }
 
 export function writeTransaction(stateDir: string, tx: RepairTransaction): void {
-	writeStore(transactionPath(stateDir), { ...tx, updatedAt: Date.now() });
+	const written = writeJsonDurable(transactionPath(stateDir), { ...tx, updatedAt: Date.now() });
+	if (written.kind !== "committed") throw new Error(`自修恢复日志未能确认写入：${written.reason}`);
 }
 
 export function clearTransaction(stateDir: string): void {
@@ -528,8 +539,9 @@ export function archiveTransaction(stateDir: string, tx: RepairTransaction): voi
 		writeStore(selfRepairPath(stateDir, "history", `${tx.repairId}.json`), tx);
 	} catch (err) {
 		log.warn("[self-repair] 事务归档失败:", (err as Error).message);
+		return;
 	}
-	clearTransaction(stateDir);
+	if (readTransaction(stateDir)?.repairId === tx.repairId) clearTransaction(stateDir);
 }
 
 /** 读发布历史（人工回滚 /reflect rollback 用；新在前；损坏文件隔离跳过）。 */

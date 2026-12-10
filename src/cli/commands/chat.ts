@@ -1,3 +1,4 @@
+import { shutdownCodingJobs } from "../../../tools/job-process.ts";
 /**
  * BRD-016 R5：终端对话（chat）与非交互单轮问答（ask）。
  * 两个命令都加载 Pi SDK / ModelRuntime（heavy=true，冷启动保证不覆盖）；
@@ -160,10 +161,15 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			: null,
 		onProgress: (hint: string) => process.stdout.write(`\n${hint}\n`),
 	});
-	await chat.run(
-		`MiniPiBot 终端对话 — ${model.provider}/${model.id}；会话: ${path.join(config.stateDir, "sessions")}\n`
-		+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
-	);
+	try {
+		await chat.run(
+			`MiniPiBot 终端对话 — ${model.provider}/${model.id}；会话: ${path.join(config.stateDir, "sessions")}\n`
+			+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
+		);
+	} finally {
+		shutdownCodingJobs(config);
+		await terminalWorkflowManager?.close();
+	}
 	await skillReflection.waitForBuilds();
 	log.info("[cli] terminal chat ended");
 	return 0;

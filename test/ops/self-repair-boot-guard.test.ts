@@ -144,3 +144,27 @@ test("boot-guard.sh：TS CLI 不可用时纯 shell git 兜底仍回滚 HEAD、�
 	assert.equal(readTransaction(stateDir)?.phase, "rolled-back", "active.json 应被改写为 rolled-back");
 	assert.ok(!existsSync(bootReadyPath(stateDir)), "旧 boot-ready.json 应被清除");
 });
+
+test("boot-guard: 新回滚事务应使用当前源码处理，保留旧二进制直到核验恢复", {
+	...skipUnless(hasUnixShell && !isWindows, "boot-guard.sh 需 POSIX /bin/sh"),
+}, (t) => {
+	const { root, stateDir, repo, fromCommit, toCommit } = setupRepo(t);
+	const repairId = "rep-bg-current-cli";
+	const bin = path.join(root, "minipibot");
+	const backup = path.join(root, "old");
+	writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	writeFileSync(backup, "#!/bin/sh\nexit 0\n# previous binary\n", { mode: 0o755 });
+	const cli = path.join(repo, "src", "cli", "index.ts");
+	mkdirSync(path.dirname(cli), { recursive: true });
+	writeFileSync(cli, `export { main } from ${JSON.stringify(CLI_INDEX_TS)};\n`);
+	writeTransaction(stateDir, makeTx(repo, fromCommit, toCommit, repairId, { deployMode: "binary", installPrepared: true, binaryPath: bin, backupBinary: backup }));
+	const res = spawnSync("/bin/sh", [BOOT_GUARD_SH], {
+		env: { ...process.env, MINIPIBOT_STATE_DIR: stateDir, MINIPIBOT_BIN: bin,
+			MINIPIBOT_COMPILED_EXECUTABLE: bin, MINIPIBOT_BOOT_FAILED_FAST: "1", INVOCATION_ID: "test-systemd" },
+		encoding: "utf8", timeout: 15_000,
+	});
+	assert.equal(res.status, 1);
+	assert.equal(headOf(repo), fromCommit);
+	assert.equal(readTransaction(stateDir)?.phase, "rolled-back");
+	assert.equal(readFileSync(bin, "utf8"), readFileSync(backup, "utf8"));
+});

@@ -1,0 +1,64 @@
+import type { ImageContent } from "@earendil-works/pi-ai";
+import type { BotModel, TurnSession } from "../agent/session.ts";
+import type { CodingWorkspace } from "../infra/workspaces.ts";
+import type { ExternalCodingEngine } from "../../tools/external-coding.ts";
+import type { MemoryAdmin } from "./memory-admin.ts";
+import type { ProgressSink } from "./progress.ts";
+
+/** handle 的第 4 参（可选；兼容旧形态——直接传 onDelta 函数）。 */
+export interface HandleOptions {
+	onDelta?: (delta: string) => void;
+	signal?: AbortSignal;
+	/** 带图轮（多模型自适应切换）：图片随本轮/批次首条消息进入主会话，视觉模型可用时整轮切视觉模型。 */
+	images?: ImageContent[];
+}
+
+export interface ChatMeta {
+	isGroup: boolean;
+	fromUserid: string;
+	/** 轮次进度提示回调（思考中 / 检索中…）；由通道注入，router 只负责转发。 */
+	onProgress?: ProgressSink;
+	/** 工具收束回调（BRD-019 R5：终端状态行以状态族符号收束）；通道注入，router 只负责转发。 */
+	onToolEnd?: (toolName: string, isError: boolean) => void;
+}
+/** /code pi 宿主直委派的进度/流式回调（透传 runTurn）。 */
+export interface CodingPiHooks {
+	signal?: AbortSignal;
+	onDelta?: (delta: string) => void;
+	onProgress?: ProgressSink;
+}
+export interface CodingAccess {
+	workspace: CodingWorkspace;
+	executeExternal: (engine: ExternalCodingEngine, task: string, hooks?: { signal?: AbortSignal; onProgress?: ProgressSink }) => Promise<string>;
+	/** 可用引擎列表（含内置 pi/claude/agy 及 config.json acp.engines 配置的 codex 等）。 */
+	availableEngines?: () => string[];
+	/** BRD-003 R2 方案 A：/code pi 不经主会话 LLM，宿主直接委派 pi_code_agent 子会话。 */
+	runPi?: (task: string, hooks?: CodingPiHooks) => Promise<string>;
+}
+export interface WebAccess {
+	read: (url: string) => Promise<string>;
+	summarize: (page: string) => Promise<string>;
+}
+export interface DocsAccess {
+	read: (path: string, member?: string) => Promise<string>;
+	pack: (source: string, output?: string) => Promise<string>;
+}
+export interface ChatResource {
+	session: TurnSession;
+	/** 会话 key（资源自描述：失败采集等按 key 归属）。 */
+	key?: string;
+	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
+	trust?: string;
+	web?: WebAccess;
+	coding?: CodingAccess;
+	docs?: DocsAccess;
+	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
+	detach?: () => void;
+	shutdown?: () => void;
+	/** 定时检查存储变更，供空闲会话回收（R3「下一轮生效」由 pollChanged→sweeper→retire 单点承担）。 */
+	pollExternalMemory?: () => boolean | Promise<boolean>;
+	/** BRD-011 R3：本会话私有记忆的管理入口。 */
+	memoryAdmin?: () => MemoryAdmin | undefined;
+	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
+	transcriptFile?: () => string | undefined;
+}

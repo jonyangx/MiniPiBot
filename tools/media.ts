@@ -6,7 +6,7 @@ import { writeJsonAtomic } from "../src/config/config-files.ts";
 import { readModelsJson } from "../src/config/setup.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { guardDelivery, settleDelivery } from "../src/ops/delivery-receipt.ts";
-import { validateUrlTarget } from "./fetch-url.ts";
+import { downloadPublicAttachment } from "./fetch-url.ts";
 import { createMinimaxImageProvider } from "./media-minimax.ts";
 
 /**
@@ -219,7 +219,7 @@ export function mimeFromArtifactPath(filePath: string): string {
 	}
 }
 
-/** 受限媒体 URL 流式下载：默认 fetch 强制 HTTPS + 逐跳 SSRF 校验；全程流式计字节超限即中止（防 OOM）。 */
+/** 生产下载复用附件的 HTTPS、逐跳校验、地址绑定和流式上限。 */
 export async function downloadBoundedMedia(opts: {
 	url: string;
 	maxBytes: number;
@@ -227,37 +227,25 @@ export async function downloadBoundedMedia(opts: {
 	fetchFn: typeof fetch;
 	validatePublic: boolean;
 }): Promise<{ ok: true; buffer: Buffer } | { ok: false; error: string }> {
-	let currentUrl = opts.url;
-	let response: Response | undefined;
-	for (let hop = 0; hop <= 5; hop++) {
-		let parsed: URL;
-		try { parsed = new URL(currentUrl); } catch { return { ok: false, error: "图片 URL 非法" }; }
-		if (parsed.protocol !== "https:" && (opts.validatePublic || parsed.protocol !== "http:")) {
-			return { ok: false, error: `拒绝非 HTTPS 图片下载协议：${parsed.protocol}` };
+	if (opts.validatePublic) {
+		try {
+			const { buffer } = await downloadPublicAttachment(opts.url, opts.maxBytes, {}, opts.signal);
+			return { ok: true, buffer };
+		} catch (error) {
+			return { ok: false, error: `图片下载失败：${(error as Error).message}` };
 		}
-		if (opts.validatePublic) {
-			try { await validateUrlTarget(parsed.href); } catch (err) {
-				return { ok: false, error: `图片下载目标被安全策略拒绝：${(err as Error).message}` };
-			}
-		}
-		response = await opts.fetchFn(parsed.href, {
-			signal: opts.signal,
-			redirect: opts.validatePublic ? "manual" : "follow",
-		});
-		if (opts.validatePublic && response.status >= 300 && response.status < 400) {
-			const loc = response.headers.get("location");
-			if (!loc) return { ok: false, error: `图片下载重定向缺少 location（HTTP ${response.status}）` };
-			currentUrl = new URL(loc, parsed).href;
-			if (hop === 5) return { ok: false, error: "图片下载重定向超过 5 次上限" };
-			continue;
-		}
-		break;
 	}
-	if (!response || !response.ok) {
-		return { ok: false, error: `图片下载失败（HTTP ${response?.status ?? 0}）。` };
+	// Injected transport is used by provider tests.
+	const parsed = URL.parse(opts.url);
+	if (!parsed || !["http:", "https:"].includes(parsed.protocol)) return { ok: false, error: "图片 URL 非法" };
+	const response = await opts.fetchFn(parsed.href, { signal: opts.signal });
+	if (!response.ok) {
+		await response.body?.cancel().catch(() => {});
+		return { ok: false, error: `图片下载失败（HTTP ${response.status}）。` };
 	}
 	const contentLen = Number(response.headers.get("content-length"));
 	if (Number.isFinite(contentLen) && contentLen > opts.maxBytes) {
+		await response.body?.cancel().catch(() => {});
 		return { ok: false, error: `图片 ${contentLen}B 超过下载上限 ${opts.maxBytes}B。` };
 	}
 	const reader = response.body?.getReader();
@@ -277,12 +265,12 @@ export async function downloadBoundedMedia(opts: {
 			if (!value) continue;
 			total += value.byteLength;
 			if (total > opts.maxBytes) {
-				await reader.cancel().catch(() => {});
 				return { ok: false, error: `图片 ${total}B 超过下载上限 ${opts.maxBytes}B。` };
 			}
 			chunks.push(Buffer.from(value));
 		}
 	} finally {
+		void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
 	return { ok: true, buffer: Buffer.concat(chunks, total) };

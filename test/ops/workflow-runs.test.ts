@@ -212,3 +212,13 @@ test("运行保留：每任务最近 20 条已结束 + 在途保留（TC-31）",
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("本地输出缺少原单聊授权时不进入投递队列", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-local-delivery-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const store = new WorkflowRunStore({ file: path.join(dir, "scheduled-workflows.json") });
+	const claim = store.claimOccurrence({ jobId: "local", owner: "a", botId: "b", occurrence: 1000, nextAt: 2000, targetRef: "local_stdout" });
+	assert.ok(claim.run);
+	store.settleRunWithDelivery({ runId: claim.run.id, execution: "succeeded", summary: "local result" });
+	assert.equal(store.getRun(claim.run.id)?.delivery.state, "not_applicable");
+});

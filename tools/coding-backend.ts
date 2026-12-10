@@ -4,10 +4,10 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
-import { defaultShell, platformId, windowsToWslPath, type PlatformId } from "../src/infra/platform.ts";
+import { defaultShell, hostShellEnv, platformId, windowsToWslPath, type PlatformId } from "../src/infra/platform.ts";
 import { codingEnv, runProcess } from "./coding-exec.ts";
 import { readRemoteConfig, remoteReadiness, createSshRemoteBackend } from "./remote-backend.ts";
-import { createSandboxCodingBackend, resolveCodingSandbox } from "./coding-sandbox.ts";
+import { createSandboxCodingBackend, resolveCodingSandbox, type MountAccess } from "./coding-sandbox.ts";
 
 /**
  * 编码执行后端抽象（参照 Hermes terminal.backend；docker 容器后端已于 2026-12 应用户要求移除）：
@@ -168,7 +168,7 @@ export function createWslCodingBackend(opts: WslBackendOptions = {}): CodingExec
 				throw new Error("WSL 编码后端仅支持 Windows 宿主（POSIX 部署请用 MINIPIBOT_CODING_BACKEND=local）");
 			}
 			const runner: BackendCliRunner = opts.runner ?? ((args, runOpts2) => runProcess(wslCli, args, {
-				cwd: runOpts.cwd, timeoutMs: runOpts2.timeoutMs, signal: runOpts2.signal, onData: runOpts2.onData, env: { ...process.env },
+				cwd: runOpts.cwd, timeoutMs: runOpts2.timeoutMs, signal: runOpts2.signal, onData: runOpts2.onData, env: hostShellEnv(runOpts.cwd),
 			}));
 			await probe(runner, runOpts.timeoutMs);
 			let cwdWsl: string;
@@ -237,14 +237,30 @@ function targetFingerprint(parts: unknown[]): string {
 	return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-export function resolveEffectiveCodingBackend(config: AppConfig): CodingExecutionBackend {
+export function codingEntryGate(config: AppConfig, external = false): { allowed: boolean; reason?: string } {
+	const sandbox = resolveCodingSandbox(config);
+	if (config.sandboxMode === "on" && (external || !sandbox.active)) {
+		return { allowed: false, reason: external ? "强制沙箱模式禁止启动未隔离的外部引擎。" : `强制沙箱不可用：${sandbox.reason}` };
+	}
+	return windowsCodingFaceGate({ backend: external ? "local" : config.codingBackend, confirm: process.env.MINIPIBOT_CODING_NATIVE_CONFIRM });
+}
+
+export function resolveEffectiveCodingBackend(config: AppConfig, access?: MountAccess): CodingExecutionBackend {
+	const gate = codingEntryGate(config);
+	if (!gate.allowed) throw new Error(gate.reason);
 	const backend = resolveCodingBackend(config);
 	if (backend.name !== "local") return backend;
 	const sandbox = resolveCodingSandbox(config);
 	if (!sandbox.active) return backend;
+	const fingerprint = () => targetFingerprint([sandbox.authority.active(access), sandbox.net, sandbox.authority.config.mask]);
+	const active = createSandboxCodingBackend(sandbox.authority, { net: sandbox.net, access });
+	const approvalTarget = fingerprint();
 	return {
-		...createSandboxCodingBackend(sandbox.authority, { net: sandbox.net }),
-		approvalTarget: targetFingerprint([sandbox.authority.active(), sandbox.net, sandbox.authority.config.mask]),
+		...active, approvalTarget,
+		async run(command, opts) {
+			if (fingerprint() !== approvalTarget) throw new Error("沙箱挂载授权已变化，请重新提交命令。");
+			return active.run(command, opts);
+		},
 	};
 }
 

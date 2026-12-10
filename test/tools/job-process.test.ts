@@ -19,7 +19,6 @@ interface ScopeParts {
 function makeRegistry(opts?: { maxActive?: number; sensitive?: string[]; hardDeny?: string[]; review?: ConstructorParameters<typeof JobRegistry>[0]["review"]; requestApproval?: ConstructorParameters<typeof JobRegistry>[0]["requestApproval"]; ringBytes?: number }): { registry: JobRegistry; dir: string; scopeRef: (parts: ScopeParts) => string } {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-jobs-"));
 	const config = { ...fakeConfig(dir), jobsMaxActive: opts?.maxActive ?? 4, jobsTimeoutMs: 60_000, jobsRingBufferBytes: opts?.ringBytes ?? 512 * 1024, jobsSpillEnabled: true };
-	const scopeRef = (parts: ScopeParts) => scopeRefOf(dir, [parts.botId, parts.subject, parts.entry, parts.chatKey, parts.taskId]);
 	const registry = new JobRegistry({
 		config,
 		codingTimeoutMs: 600_000,
@@ -31,7 +30,7 @@ function makeRegistry(opts?: { maxActive?: number; sensitive?: string[]; hardDen
 		hardDeny: opts?.hardDeny ?? [],
 		now: () => Date.now(),
 	});
-	return { registry, dir, scopeRef };
+	return { registry, dir, scopeRef: (parts) => registry.ownerScopeOf(parts, dir) };
 }
 
 const SCOPE_A: ScopeParts = { botId: "demo", subject: "u-a", entry: "wecom", chatKey: "demo:u:a" };
@@ -68,7 +67,7 @@ test("submit 门禁链：硬拒/敏感 0 进程创建；只读免审直启；rev
 	const allowed = await allowRegistry.submit({ command: "rm -rf ./build", scope: SCOPE_A, workspaceRoot: dir });
 	assert.ok(allowed.ok, `reviewer allow 应放行：${!allowed.ok && "reason" in allowed ? allowed.reason : ""}`);
 	if (allowed.ok) {
-		allowRegistry.stop(allowed.jobId, scopeRef(SCOPE_A));
+		allowRegistry.stop(allowed.jobId, allowRegistry.ownerScopeOf(SCOPE_A, dir));
 	}
 	// 进程残留 0：探针（jobs tmp 目录下无活动进程可查——以 status 槽数为证）。
 	assert.equal(allowRegistry.activeCount >= 0, true);
@@ -194,4 +193,20 @@ test("作业元数据 24h 保留（惰性清理）；jobs 目录存在（落盘 
 	// jobs 目录在 tmp 清理范围内（路径约定）。
 	assert.ok(readdirSync(path.join(dir, "tmp", "jobs")).includes(`${started.jobId}.out`));
 	rmSync(dir, { recursive: true, force: true });
+});
+
+test("后台作业拒绝不支持的后端和缺失的审批接线", async (t) => {
+	const { registry, dir } = makeRegistry({
+		review: async () => ({ verdict: "ask", reason: "人工确认" }),
+		requestApproval: async () => "approval",
+	});
+	t.after(() => { registry.shutdown(); rmSync(dir, { recursive: true, force: true }); });
+	const input = { scope: SCOPE_A, workspaceRoot: dir };
+	const unsupported = await registry.submit({ ...input, command: "echo ok", backendName: () => "sandbox" });
+	assert.ok(!unsupported.ok && unsupported.reasonCode === "backend_unsupported");
+	if (process.platform === "win32") return;
+	const missing = await registry.submit({ ...input, command: "echo ok > review.txt" });
+	assert.ok(!missing.ok && missing.reasonCode === "approval_unavailable");
+	assert.equal(registry.activeCount, 0);
+	assert.equal(existsSync(path.join(dir, "review.txt")), false);
 });

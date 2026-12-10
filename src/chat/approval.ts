@@ -3,7 +3,7 @@ import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-she
 import { sameExecutionSnapshot, snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { assessRisk, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
 import { log } from "../infra/logger.ts";
-import { ICON, NUM, RISK } from "./ui.ts";
+import { ICON, RISK } from "./ui.ts";
 import {
 	APPROVAL_ID_RE,
 	DEFAULT_PENDING_MAX,
@@ -15,11 +15,13 @@ import {
 	SUMMARY_MERGE_WINDOW_MS,
 	approvalAck,
 	approvalOutcomeNote,
+	describePendingCommands,
 	formatExecutedReply,
 	normalizeScript,
 	parseDuration,
 	planApprovalCard,
 	relativeTime,
+	renderManagedQuery,
 	renderPendingCard,
 	scriptApprovalCard,
 	shouldResumeOnApproval,
@@ -42,6 +44,7 @@ interface ApprovalRequest {
 	snapshot?: ExecutionSnapshot; verdict?: "allow" | "deny" | "ask";
 	plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string };
 	approvalId?: string;
+	mountWorkspaceRoot?: string;
 	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
 	denyManaged?: () => void;
 	allowedScopes?: Array<"once" | "session" | "always">;
@@ -168,17 +171,6 @@ export class ApprovalGate {
 		this.summaryTimers.clear();
 	}
 
-	private managedQueryReply(pending: PendingCommand, isDeny = false): string {
-		const remaining = Math.max(0, Math.round((pending.expires - this.now()) / 1000));
-		const display = pending.command.replaceAll("`", "'").slice(0, 200);
-		const id = pending.approvalId ?? "";
-		return `${ICON.queue} 当前有一条待批操作等待确认：${display}\n` +
-			`${ICON.timer} 约 ${remaining} 秒后自动取消。\n` +
-			`${ICON.ok} 批准请回复：/approve${id ? `（显式带上审批 ID：/approve ${id}）` : ""}\n` +
-			`${NUM["0"]} 取消请回复：/deny${id ? ` ${id}` : ""}\n` +
-			`（裸 ${isDeny ? "/deny" : "/approve"} 不结算该受管操作；本回复不改变待批状态与期限。）`;
-	}
-
 	private async assessPendingRisk(command: string, snapshot?: ExecutionSnapshot): Promise<{ risk: PendingCommand["risk"]; impact?: string }> {
 		const segments = parseCommandSegments(command);
 		const risk = assessRisk(segments);
@@ -212,7 +204,7 @@ export class ApprovalGate {
 			return `${ICON.warn} 命令含无效字符或超过 ${MAX_APPROVAL_COMMAND_CHARS} 字符，请调整后重新提交。`;
 		}
 		if (kind === "mount") {
-			if (this.options.mountGranted?.(normalized)) return null;
+			if (this.options.mountGranted?.(normalized, meta.chatKey, opts?.mountWorkspaceRoot, opts?.mode)) return null;
 		} else if ((kind !== "command" || !requiresIndividualApproval(assessRisk(parseCommandSegments(normalized))))
 			&& this.store.scopeGranted(meta.chatKey, kind, normalized, opts?.snapshot)) return null;
 
@@ -241,7 +233,8 @@ export class ApprovalGate {
 		} else {
 			const duplicate = kind === "managed"
 				? this.pendingsOf(meta.chatKey).find((p) => p.kind === "managed" && !!opts?.approvalId && p.approvalId === opts.approvalId)
-				: this.pendingsOf(meta.chatKey).find((p) => p.kind === kind && p.command === normalized && sameExecutionSnapshot(p.snapshot, opts?.snapshot));
+				: this.pendingsOf(meta.chatKey).find((p) => p.kind === kind && p.command === normalized && p.mode === opts?.mode
+					&& p.mountWorkspaceRoot === opts?.mountWorkspaceRoot && sameExecutionSnapshot(p.snapshot, opts?.snapshot));
 			if (duplicate) {
 				duplicate.expires = now + ttlMs;
 				onPending?.(duplicate);
@@ -263,7 +256,7 @@ export class ApprovalGate {
 		const pending: PendingCommand = {
 			chatKey: meta.chatKey,
 			seq: this.nextSeq(meta.chatKey),
-			command: normalized, kind, mode: opts?.mode,
+			command: normalized, kind, mode: opts?.mode, mountWorkspaceRoot: opts?.mountWorkspaceRoot,
 			expires: now + ttlMs, createdAt: now, ttlMs,
 			goal: opts?.goal, extensions: 0,
 			risk, impact, snapshot: opts?.snapshot, verdict: opts?.verdict,
@@ -356,7 +349,7 @@ export class ApprovalGate {
 			if (list.length > 1) {
 				return `${ICON.info} 当前有 ${list.length} 项待批（${list.map((p) => `#${p.seq}`).join("、")}）——请带编号回复（如 /approve ${list[0]!.seq}）或 /approve all。`;
 			}
-			if (list[0]!.kind === "managed") return this.managedQueryReply(list[0]!, input === "0");
+			if (list[0]!.kind === "managed") return renderManagedQuery(list[0]!, this.now(), input === "0");
 			if (input === "1") return this.decideSingle(meta, list[0]!, "once");
 			if (input === "2") return this.decideSingle(meta, list[0]!, "session");
 			return this.decideDeny(meta, list[0]!);
@@ -437,7 +430,7 @@ export class ApprovalGate {
 	}
 
 	private async decideSingle(meta: ApprovalMessage, pending: PendingCommand, scope: "once" | "session" | "always", viaId = false): Promise<string> {
-		if (pending.kind === "managed" && !viaId) return this.managedQueryReply(pending);
+		if (pending.kind === "managed" && !viaId) return renderManagedQuery(pending, this.now());
 		if (pending.kind === "command" && pending.pushedAt === undefined && this.summaryTimers.has(meta.chatKey)) {
 			return `${ICON.info} #${pending.seq} 正在等待汇总卡。请查看卡片后再批准。`;
 		}
@@ -465,7 +458,7 @@ export class ApprovalGate {
 			let reason = workspaceInvalidReason();
 			if (!reason && this.options.validateCodingBackend) {
 				try {
-					reason = (await this.options.validateCodingBackend(snapshot, pending.waiter?.signal)) ?? workspaceInvalidReason();
+					reason = (await this.options.validateCodingBackend(snapshot, pending.waiter?.signal, pending.chatKey)) ?? workspaceInvalidReason();
 				} catch (error) {
 					reason = (error as Error).message;
 				}
@@ -501,7 +494,7 @@ export class ApprovalGate {
 	}
 
 	private async decideDeny(meta: ApprovalMessage, pending: PendingCommand, viaId = false): Promise<string> {
-		if (pending.kind === "managed" && !viaId) return this.managedQueryReply(pending, true);
+		if (pending.kind === "managed" && !viaId) return renderManagedQuery(pending, this.now(), true);
 		this.removePending(pending);
 		this.settleWithoutRun(pending, "denied");
 		this.options.telemetry?.recordDecision("denied", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
@@ -732,22 +725,7 @@ export class ApprovalGate {
 	pendingCount(chatKey: string): number { return this.pendingsOf(chatKey).length; }
 
 	describePending(chatKey: string): string | undefined {
-		const list = this.pendingsOf(chatKey);
-		if (!list.length) return undefined;
-		const render = (p: PendingCommand): string => {
-			const remaining = Math.max(0, Math.round((p.expires - this.now()) / 1000));
-			const display = p.command.replaceAll("`", "'").slice(0, 100);
-			const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "repair" ? "自修发布" : p.kind === "plan" ? "任务计划" : p.kind === "managed" ? "受管操作" : "命令";
-			const idSuffix = p.kind === "managed" && p.approvalId ? `；批准/取消需显式回复 /approve ${p.approvalId}（裸 /approve 不结算）` : "";
-			return `#${p.seq} ${kindLabel} \`${display}\`（约 ${remaining} 秒后自动取消）${idSuffix}`;
-		};
-		if (list.length === 1) {
-			const p = list[0]!;
-			return `${ICON.queue} 当前有一条待批审批等待用户处理：${render(p)}。` +
-				`若用户本轮消息与此相关，请勿重复提交同一请求，可提醒用户回复 /approve（或 /approve ${p.seq}）；与此无关则正常回答用户的问题。`;
-		}
-		return `${ICON.queue} 当前有 ${list.length} 项待批审批等待用户处理：\n${list.map(render).join("\n")}。` +
-			"若用户本轮消息与此相关，请勿重复提交同一请求，可提醒用户回复 /approve all（不含高风险）或逐条 /approve <编号>；与此无关则正常回答用户的问题。";
+		return describePendingCommands(this.pendingsOf(chatKey), () => this.now());
 	}
 
 	async close(): Promise<void> {

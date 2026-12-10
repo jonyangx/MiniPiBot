@@ -362,8 +362,8 @@ export class MemoryHistory {
 		return this.clearDerived(sanitizeId(chatKey));
 	}
 
-	async clearAll(): Promise<string> {
-		return this.clearDerived();
+	async clearAll(strict = false): Promise<string> {
+		return this.clearDerived(undefined, strict);
 	}
 
 	/** Publish an empty, verified index. Authorized searches resume reconstruction from JSONL. */
@@ -506,11 +506,12 @@ export class MemoryHistory {
 		}
 	}
 
-	private clearDerived(scope?: string): string {
+	private clearDerived(scope?: string, strict = false): string {
 		let marked = false;
 		try {
 			if (!sqliteModule()) {
 				this.writeMarker(scope);
+				if (strict && directory(this.indexDir)) throw new HistoryFault("SQLite 不可用，派生索引待清理");
 				return "已保存历史清除记录。SQLite 不可用，派生索引待清理。";
 			}
 			this.withLock((sqlite) => {
@@ -535,6 +536,7 @@ export class MemoryHistory {
 			return "已清除派生历史记录。";
 		} catch (error) {
 			this.fault = issueFor(error);
+			if (strict) throw error;
 			return marked ? `清除记录已保存，派生索引待清理（${this.fault}）。` : `派生历史清除失败（${this.fault}）。`;
 		}
 	}

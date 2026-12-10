@@ -101,9 +101,9 @@ export interface WorkflowManagerDeps {
 	/** 工作流执行（复用既有只读 runner；返回脱敏摘要）。 */
 	run: (prompt: string, signal: AbortSignal, context: WorkflowContext) => Promise<string>;
 	/** 主动推送（原单聊/运营目标；终端 local_stdout 时宿主回本地输出）。 */
-	notify: (owner: string, text: string) => Promise<void>;
+	notify: (owner: string, text: string, target: WorkflowTarget) => Promise<void>;
 	/** 启用确认（一次性审批 ID 出卡；宿主接线 ApprovalGate managed）。 */
-	requestEnableApproval?: (req: { draftId: string; revision: string; trialRunId: string; owner: string; approve: () => Promise<string> }) => string;
+	requestEnableApproval?: (req: { draftId: string; revision: string; trialRunId: string; scope: WorkflowManageScope; approve: () => Promise<string> }) => string | Promise<string>;
 	now?: () => number;
 	/** 授权复查（撤权/资格）。 */
 	isAllowed: (scope: WorkflowManageScope) => boolean;
@@ -344,7 +344,7 @@ export class WorkflowManager {
 		const claim = this.runs.claimOccurrence({ jobId: draft.id, owner: scope.owner, botId: scope.botId, revision: draft.revision, occurrence: this.now() + this.trialSeq++, nextAt: this.now(), phase: "trial", targetRef: draft.target === "original_dm" ? `dm:${scope.owner}` : "local_stdout" });
 		if (!claim.committed || !claim.run) return `${ICON.warn} 试跑记录无法持久化，请稍后重试。`;
 		const run = claim.run;
-		this.runs.setExecution(run.id, "running");
+		if (!this.runs.setExecution(run.id, "running").committed) return `${ICON.warn} 试跑状态无法保存，未开始执行。`;
 		const runCtrl = new AbortController();
 		this.runControllers.set(run.id, runCtrl);
 		const work = (async () => {
@@ -356,6 +356,7 @@ export class WorkflowManager {
 					chatKey: scope.chatKey,
 					phase: "trial",
 					checks: draft.checks,
+					publicRead: draft.executionScope === "fetch_or_text",
 					revision: draft.revision,
 					setRunId: () => {},
 				});
@@ -365,15 +366,14 @@ export class WorkflowManager {
 				draft.tested = true;
 				draft.trialRunId = run.id;
 				draft.expires = this.now() + DRAFT_TTL_MS;
-				if (draft.target === "original_dm") {
-					await this.deps.notify(scope.owner, `${ICON.job} 试跑成功（运行 ${run.id.slice(0, 8)}）\n\n${result}\n\n确认后启用（request_enable → 原单聊 /schedule enable）。`);
-				} else {
-					await this.deps.notify(scope.owner, `${ICON.job} 本地试跑成功（运行 ${run.id.slice(0, 8)}，无外部推送）\n\n${result}`);
-				}
+				const reply = draft.target === "original_dm"
+					? `${ICON.job} 试跑成功（运行 ${run.id.slice(0, 8)}）\n\n${result}\n\n请申请启用确认，在原单聊按审批卡上的 ID 批准。`
+					: `${ICON.job} 本地试跑成功（运行 ${run.id.slice(0, 8)}，无外部推送）\n\n${result}`;
+				await this.deps.notify(scope.owner, reply, draft.target).catch((err) => log.warn("[workflow] trial receipt delivery failed", err));
 			} catch (error) {
 				const message = error instanceof Error ? error.message.slice(0, 200) : "任务执行出错";
 				this.runs.settleRunWithDelivery({ runId: run.id, execution: "failed", summary: message, failureFacts: { exitConfirmed: true, effects: "none", messageSubmitted: "no" }, retryable: false, retryReason: "trial_failure" });
-				await this.deps.notify(scope.owner, `${ICON.warn} 试跑失败：${message}`).catch(() => {});
+				await this.deps.notify(scope.owner, `${ICON.warn} 试跑失败：${message}`, draft.target).catch(() => {});
 			} finally {
 				this.runControllers.delete(run.id);
 				this.inFlight = undefined;
@@ -384,7 +384,7 @@ export class WorkflowManager {
 	}
 
 	/** request_enable：模型返回候选 + 一次性确认；未通过试跑无法启用。 */
-	private requestEnable(scope: WorkflowManageScope, input: Extract<WorkflowManageInput, { op: "request_enable" }>): string {
+	private async requestEnable(scope: WorkflowManageScope, input: Extract<WorkflowManageInput, { op: "request_enable" }>): Promise<string> {
 		this.pruneDrafts();
 		const draft = [...this.drafts.values()].find((candidate) => candidate.id === input.draftId && candidate.owner === scope.owner && candidate.botId === scope.botId);
 		if (!draft) return `${ICON.info} 未找到该草稿。`;
@@ -394,12 +394,19 @@ export class WorkflowManager {
 		}
 		if (this.isTerminal(scope)) {
 			// 终端模型无人审通道：需人审启用动作拒绝且无生效任务（执行数 0）。
-			return `${ICON.deny} 启用需要人工确认：终端请由运营者显式执行 /schedule enable（或 minipibot setup job 管理本机任务）。`;
+			return `${ICON.deny} 启用需要人工确认：终端本机任务请由运营者使用 minipibot setup job 管理。`;
 		}
 		if (!this.deps.requestEnableApproval) return `${ICON.warn} 当前会话无法提交启用确认。`;
-		const approve = async (): Promise<string> => this.enableDraft(draft);
-		const ack = this.deps.requestEnableApproval({ draftId: draft.id, revision: draft.revision, trialRunId: input.trialRunId, owner: scope.owner, approve });
-		return ack;
+		const approve = async (): Promise<string> => {
+			this.pruneDrafts();
+			const current = this.drafts.get(input.draftId);
+			if (!this.deps.isAllowed(scope) || current?.owner !== scope.owner || current.botId !== scope.botId
+				|| current.revision !== input.revision || current.trialRunId !== input.trialRunId) {
+				return `${ICON.warn} 草稿、试跑或启用权限已变化，请重新申请确认。`;
+			}
+			return this.enableDraft(current);
+		};
+		return this.deps.requestEnableApproval({ draftId: draft.id, revision: draft.revision, trialRunId: input.trialRunId, scope, approve });
 	}
 
 	/** 宿主确认后的启用：同修订/试跑键检查 + 从当前时间算下次。 */
@@ -432,15 +439,6 @@ export class WorkflowManager {
 		this.drafts.delete(draft.id);
 		const next = new Intl.DateTimeFormat("zh-CN", { timeZone: job.timezone, dateStyle: "short", timeStyle: "short" }).format(job.nextAt);
 		return `${ICON.ok} 已启用任务 ${job.id}（修订 ${job.revision}）。下次运行 ${next}（${job.timezone}），结果发送到原单聊。`;
-	}
-
-	/** 显式宿主启用入口（/schedule enable 等价）：选择当前已成功试跑的草稿。 */
-	enableFromCommand(owner: string, botId: string): string {
-		this.pruneDrafts();
-		const draft = [...this.drafts.values()].filter((candidate) => candidate.owner === owner && candidate.botId === botId && candidate.tested)
-			.sort((a, b) => b.createdAt - a.createdAt)[0];
-		if (!draft) return `${ICON.info} 请先创建草稿并完成 /schedule test 试跑。`;
-		return this.enableDraft(draft);
 	}
 
 	private setPaused(scope: WorkflowManageScope, input: { workflowId: string; revision: string }, paused: boolean): string {
@@ -534,11 +532,11 @@ export class WorkflowManager {
 		}
 		const run = outcome.run!;
 		// 执行恰 1 次（受 inFlight 串行保护，并通过 deliverRun 统一走投递状态机防重复投递）。
+		if (!this.runs.setExecution(run.id, "running").committed) return `${ICON.warn} 重试状态无法保存，未开始执行。`;
 		const runCtrl = new AbortController();
 		this.runControllers.set(run.id, runCtrl);
 		let reply = `${ICON.ok} 已创建关联重试运行 ${run.id.slice(0, 8)}（原运行 ${failed.id.slice(0, 8)}）并执行 1 次；重复确认不新增执行。`;
 		const work = (async () => {
-			this.runs.setExecution(run.id, "running");
 			try {
 				const signal = AbortSignal.any([this.controller.signal, runCtrl.signal]);
 				const result = await this.deps.run(job.prompt, signal, {
@@ -546,6 +544,7 @@ export class WorkflowManager {
 					chatKey: scope.chatKey,
 					phase: "retry",
 					checks: job.checks,
+					publicRead: job.executionScope === "fetch_or_text",
 					revision: job.revision,
 					setRunId: () => {},
 				});
@@ -558,8 +557,8 @@ export class WorkflowManager {
 				});
 				if (job.target === "original_dm" && settle.committed) {
 					await this.deliverRun(run.id, scope);
-				} else if (job.target !== "local_stdout") {
-					await this.deps.notify(scope.owner, `${ICON.job} 重试成功（原运行 ${failed.id.slice(0, 8)}）\n\n${result}`);
+				} else if (job.target === "local_stdout" && settle.committed) {
+					await this.deps.notify(scope.owner, `${ICON.job} 本地重试成功\n\n${result}`, job.target);
 				}
 			} catch (error) {
 				const message = error instanceof Error ? error.message.slice(0, 200) : "重试执行失败";
@@ -585,7 +584,7 @@ export class WorkflowManager {
 		const now = this.now();
 		// SAFETY: managedJobs 仅由本模块写入（ManagedWorkflow JSON 投影）；到期过滤在宿主权威状态上。
 		const workflows = (this.runs.load().managedJobs ?? []).map((raw) => raw as unknown as ManagedWorkflow);
-		const due = workflows.filter((job) => job.status === "active" && job.nextAt <= now);
+		const due = workflows.filter((job) => job.botId === this.deps.botId && job.status === "active" && job.nextAt <= now);
 		if (!due.length) return;
 		const work = (async () => {
 			for (const job of due) {
@@ -602,13 +601,9 @@ export class WorkflowManager {
 					occurrence,
 					nextAt,
 					targetRef: job.target === "original_dm" ? `dm:${job.owner}` : "local_stdout",
-					updateJobNextAt: bumpManagedNextAt(job.id, nextAt),
-					updateManagedNextAt: bumpManagedNextAt(job.id, nextAt),
+					managed: { expectedNextAt: job.nextAt, skip: occurrence > now || now - occurrence >= CATCHUP_GRACE_MS },
 				});
-				if (!claim.committed) continue;
-				// 错过窗口：达 5 分钟即跳过（不再补跑），nextAt 已推进。
-				if (occurrence > now || now - occurrence >= CATCHUP_GRACE_MS) continue;
-				await this.executeRun(claim.run!, scope, job);
+				if (claim.committed && claim.run) await this.executeRun(claim.run, scope, job);
 			}
 		})();
 		this.inFlight = work.finally(() => {
@@ -619,10 +614,10 @@ export class WorkflowManager {
 
 	/** 单次运行执行 + 结算 + 投递（trial/正式/重试共用；§4.8 执行段）。 */
 	async executeRun(run: WorkflowRun, scope: WorkflowManageScope, job: Pick<ManagedWorkflow, "prompt" | "checks" | "executionScope" | "target" | "timezone">): Promise<void> {
+		if (!this.runs.setExecution(run.id, "running").committed) return;
 		const runCtrl = new AbortController();
 		this.runControllers.set(run.id, runCtrl);
 		const signal = AbortSignal.any([this.controller.signal, runCtrl.signal]);
-		this.runs.setExecution(run.id, "running");
 		try {
 			signal.throwIfAborted();
 			const result = await this.deps.run(job.prompt, signal, {
@@ -630,6 +625,7 @@ export class WorkflowManager {
 				chatKey: scope.chatKey,
 				phase: run.phase === "trial" ? "trial" : "scheduled",
 				checks: job.checks,
+				publicRead: job.executionScope === "fetch_or_text",
 				revision: run.revision,
 				setRunId: () => {},
 			});
@@ -645,7 +641,7 @@ export class WorkflowManager {
 			}
 			if (run.phase !== "trial" && job.target !== "original_dm") {
 				// local_stdout：宿主本地输出回执（终端）。
-				await this.deps.notify(scope.owner, `${ICON.job} 定时任务 ${run.jobId} 执行完成\n\n${result}`);
+				await this.deps.notify(scope.owner, `${ICON.job} 定时任务 ${run.jobId} 执行完成\n\n${result}`, job.target);
 			}
 		} catch (error) {
 			if (signal.aborted) {
@@ -678,7 +674,14 @@ export class WorkflowManager {
 	 * 完成时投递与恢复投递共用本路径；一次最多一个 transport 调用在途。
 	 */
 	async deliverRun(runId: string, scope: WorkflowManageScope): Promise<{ state?: string } | undefined> {
-		const claim = this.runs.beginDelivery(runId, () => this.deps.deliveryGuard?.(this.runs.getRun(runId)!) ?? { ok: true, targetRef: `dm:${scope.owner}`, authorizationRef: "original_dm" });
+		const claim = this.runs.beginDelivery(runId, () => {
+			const run = this.runs.getRun(runId);
+			if (run?.owner !== scope.owner || run.botId !== scope.botId || run.botId !== this.deps.botId
+				|| run.delivery.targetRef !== `dm:${scope.owner}` || run.delivery.authorizationRef !== "original_dm") {
+				return { ok: false, reasonCode: "delivery_not_authorized" };
+			}
+			return this.deps.deliveryGuard?.(run) ?? { ok: true };
+		});
 		if (claim.sendKey) {
 			const run = this.runs.getRun(runId)!;
 			if (!this.deps.deliver) {
@@ -707,7 +710,7 @@ export class WorkflowManager {
 	 * 完成时的投递与恢复共用 deliverRun 同一条串行路径；通道未就绪时保留 pending。
 	 */
 	async deliverPendingAll(): Promise<void> {
-		const candidates = this.runs.pendingDeliveries();
+		const candidates = this.runs.pendingDeliveries().filter((run) => run.botId === this.deps.botId);
 		for (const run of candidates) {
 			if (this.controller.signal.aborted) return;
 			const scope: WorkflowManageScope = { owner: run.owner, botId: run.botId, chatKey: `${run.botId}:u:${run.owner}` };
@@ -740,19 +743,10 @@ export class WorkflowManager {
 	}
 }
 
-function describeSchedule(schedule: ManagedWorkflowDraft["request"], timezone: string): string {
+export function describeSchedule(schedule: ManagedWorkflowDraft["request"], timezone: string): string {
 	if (schedule.kind === "interval") return `每 ${Math.round(schedule.intervalMs / MINUTE)} 分钟`;
 	const time = [schedule.hour, schedule.minute].map((n) => String(n).padStart(2, "0")).join(":");
 	return `${schedule.kind === "daily" ? "每天" : `每周${"日一二三四五六"[schedule.weekday]}`} ${time}（${timezone}）`;
-}
-
-/**
- * 认领同快照推进同 id 条目的 nextAt。
- * SAFETY: jobs[]/managedJobs[] 元素为宿主写入的 JSON 记录（legacy Job / ManagedWorkflow 投影），
- * 两者都以 `id` 字段标识——按 id 匹配、仅改 nextAt，其余字段原样保留。
- */
-function bumpManagedNextAt(jobId: string, nextAt: number): (raw: Record<string, unknown>, at: number) => Record<string, unknown> {
-	return (raw) => ((raw as { id?: unknown }).id === jobId ? { ...raw, nextAt } as Record<string, unknown> : raw);
 }
 
 /** 下次触发推进（间隔沿 advanceJob 语义；非间隔取时区首个未来点）。 */

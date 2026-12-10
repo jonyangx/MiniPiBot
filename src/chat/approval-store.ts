@@ -28,6 +28,7 @@ interface PersistedPending {
 	recoverable?: boolean;
 	approvalId?: string;
 	mode?: "ro" | "rw";
+	mountWorkspaceRoot?: string;
 	expires: number;
 	createdAt: number;
 	ttlMs?: number;
@@ -193,7 +194,7 @@ export class ApprovalStore {
 				const recoverable = isPersistedKind(p.kind) && !p.test;
 				doc.pendings.push({
 					chatKey: p.chatKey, seq: p.seq, command: recoverable ? p.command : p.command.slice(0, 160), kind: p.kind,
-					recoverable, approvalId: p.approvalId, mode: p.mode, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
+					recoverable, approvalId: p.approvalId, mode: p.mode, mountWorkspaceRoot: p.mountWorkspaceRoot, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
 					goal: p.goal, extensions: p.extensions, reminded: p.reminded, pushedAt: p.pushedAt,
 					risk: p.risk, impact: p.impact, snapshot: p.snapshot,
 				});
@@ -232,7 +233,7 @@ export class ApprovalStore {
 				}
 				const pending: PendingCommand = {
 					chatKey: p.chatKey, seq: p.seq, command: p.command, kind: p.kind,
-					mode: p.mode, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
+					mode: p.mode, mountWorkspaceRoot: p.mountWorkspaceRoot, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
 					goal: p.goal, extensions: p.extensions, reminded: p.reminded, pushedAt: p.pushedAt,
 					risk: isPendingRisk(p.risk), impact: p.impact, snapshot: p.snapshot, approvalId: p.approvalId,
 				};

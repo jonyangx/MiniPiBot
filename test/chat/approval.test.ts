@@ -427,6 +427,7 @@ test("BRD-004 R3：挂载授权——卡直推、always 进 config.json sandbox.
 	const ext = mkdtempSync(path.join(tmpdir(), "mpb-mount-ext-"));
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-mount-state-"));
 	t.after(() => { rmSync(ext, { recursive: true, force: true }); rmSync(state, { recursive: true, force: true }); });
+	const access = { chatKey: "bot:u:admin", workspaceRoot: state };
 	const authority = new MountAuthority({ stateDir: state, config: { ro: [], rw: [], mask: [] } });
 	const pushes: string[] = [];
 	const outcomes: ApprovalOutcomeEvent[] = [];
@@ -436,9 +437,9 @@ test("BRD-004 R3：挂载授权——卡直推、always 进 config.json sandbox.
 		execute: async () => "x",
 		push: async (_chatKey, text) => { pushes.push(text); },
 		onOutcome: (e) => outcomes.push(e),
-		mountGranted: (host) => authority.isGranted(host),
+		mountGranted: (host) => authority.isGranted(host, access),
 		executeMount: async (mount) => {
-			const rule = authority.grant(mount.command, mount.mode, { scope: mount.scope });
+			const rule = authority.grant(mount.command, mount.mode, { scope: mount.scope, access });
 			return `已授权挂载：${mount.command} → ${rule.sandbox}（${mount.mode}）`;
 		},
 	});

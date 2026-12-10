@@ -5,6 +5,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { writeJsonAtomic } from "../../src/config/config-files.ts";
 import { sanitizeId } from "../../src/config/config.ts";
+import { CodingWorkspace } from "../../src/infra/workspaces.ts";
 import { fakeConfig } from "../helpers.ts";
 import { ApprovalGate } from "../../src/chat/approval.ts";
 import { ChatRouter } from "../../src/chat/router.ts";
@@ -147,7 +148,7 @@ test("R1：/approve 批准整单 → 目标目录进入授权表 + 编排执行�
 	await h.workOrders.command().execute(h.ctx(), `/task run --skill fake-review --target ${h.target}`);
 	const approve = await h.gate.handleText({ ...META, chatKey: KEY }, "/approve");
 	assert.match(approve ?? "", /已批准，开始逐阶段执行/);
-	assert.ok(h.sandbox.authority.isGranted(h.target), "目标目录进入沙箱授权表（rw）");
+	assert.ok(h.sandbox.authority.isGranted(h.target, { chatKey: KEY, workspaceRoot: new CodingWorkspace(h.config, KEY).root() }), "目标目录进入沙箱授权表（rw）");
 	// 编排完成（异步；等 in-flight 收尾）
 	await h.workOrders.close();
 	assert.equal(h.calls.length, 3, "三阶段全部委派");

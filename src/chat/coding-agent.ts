@@ -6,10 +6,11 @@ import type { AppConfig } from "../config/config.ts";
 import { loadSdk } from "../infra/sdk.ts";
 import type { WorkspaceLike } from "../infra/workspaces.ts";
 import { stripFrontmatter } from "./skill-reflection.ts";
-import { createPiCodingTools, type CodingBashGate } from "../../tools/pi-coding.ts";
+import { createPiCodingTools, type CodingBashGate, type PiCodingInvocation } from "../../tools/pi-coding.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
 import { emitDiagnostic } from "../infra/diagnostics.ts";
+import { codingEntryGate } from "../../tools/coding-backend.ts";
 
 /**
  * pi_code_agent 编码委派（BRD-003 R2 方案 A，2026-12 用户拍板）。
@@ -52,6 +53,9 @@ export interface PiCodingAgentDeps {
 	config: AppConfig;
 	runtime: Pick<BotRuntime, "modelRuntime" | "model">;
 	workspace: WorkspaceLike;
+	chatKey?: string;
+	authorize?: () => boolean;
+	coding?: () => PiCodingInvocation | undefined;
 	/** 编码 bash 门禁链（assembly 按 privileged/审批模式构建；undefined = 终端 operator 无审批通道语义）。 */
 	bashGate?: CodingBashGate;
 }
@@ -141,20 +145,35 @@ export interface PiCodingAgentRunOptions {
  *
  * BRD-014 R2：同步等待时暂停委派及其调用方的轮超时，/stop 经 signal 中止等待。
  */
-export async function runPiCodingAgent(
+export async function runPiCodingAgent(deps: PiCodingAgentDeps, task: string, opts?: PiCodingAgentRunOptions): Promise<string> {
+	return (await runPiCodingTurn(deps, task, opts)).text;
+}
+
+export async function runPiCodingTurn(
 	deps: PiCodingAgentDeps,
 	task: string,
 	opts: PiCodingAgentRunOptions = {},
-): Promise<string> {
-	const { config, workspace } = deps;
+): Promise<{ status: "ok" | "failed" | "cancelled" | "timed_out"; text: string }> {
+	const { config, workspace, authorize } = deps;
 	const trimmed = task.trim();
-	if (!trimmed) return `${ICON.warn} 请写明编码任务。`;
+	if (!trimmed) return { status: "failed", text: `${ICON.warn} 请写明编码任务。` };
+	const gate = codingEntryGate(config);
+	if (!opts.readOnly && !gate.allowed) return { status: "failed", text: `${ICON.deny} ${gate.reason}` };
 	// workspace.run 锁：委派互斥（同 workspace 的委派与 /doc pack 等共享目录操作串行）。
 	// router 整轮锁（prompt 的 resource.coding.workspace.run(run)）之下为同链重入——
 	// withWorkspaceRootLock 直接放行，不再自撞自己持有的锁文件（EEXIST 自锁已修）。
 	return await workspace.run(async (root) => {
-		const allTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.codingTimeoutMs, opts.readOnly ? undefined : deps.bashGate);
-		const customTools = opts.readOnly ? allTools.filter((tool) => READ_ONLY_TOOL_NAMES.has(tool.name)) : allTools;
+		if (opts.signal?.aborted || authorize?.() === false) return { status: "cancelled", text: `${ICON.stop} 编码任务已取消或权限已变化。` };
+		const allTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.codingTimeoutMs,
+			opts.readOnly ? undefined : deps.bashGate, undefined, { chatKey: deps.chatKey, authorize, jobInvocation: deps.coding?.() });
+		const selected = opts.readOnly ? allTools.filter((tool) => READ_ONLY_TOOL_NAMES.has(tool.name)) : allTools;
+		const customTools = authorize ? selected.map((tool): ToolDefinition => ({
+			...tool,
+			execute: (...args) => {
+				if (!authorize()) throw new Error("当前会话已无编码权限。");
+				return tool.execute(...args);
+			},
+		})) : selected;
 		const session = await (opts.createSession ?? createBotSession)({
 			config,
 			modelRuntime: deps.runtime.modelRuntime,
@@ -180,15 +199,15 @@ export async function runPiCodingAgent(
 			const header = `${ICON.agent} 工作区 ${root}\n\n`;
 			if (answer.stopped) {
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被停止（任务前 120 字：${trimmed.slice(0, 120)}）` });
-				return `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。`;
+				return { status: "cancelled", text: `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。` };
 			}
-			if (answer.text) return header + answer.text;
 			if (answer.timedOut) {
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派超时（${Math.round(config.codingTimeoutMs / 1000)}s，任务前 120 字：${trimmed.slice(0, 120)}）` });
-				return `${header}${ICON.warn} 编码任务超时（${Math.round(config.codingTimeoutMs / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。`;
+				return { status: "timed_out", text: `${header}${ICON.warn} 编码任务超时（${Math.round(config.codingTimeoutMs / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。` + (answer.text ? `\n\n部分输出：\n${answer.text}` : "") };
 			}
+			if (answer.text) return { status: "ok", text: header + answer.text };
 			emitDiagnostic({ kind: "coding-failure", summary: `编码委派未返回有效结果（任务前 120 字：${trimmed.slice(0, 120)}）` });
-			return `${header}${ICON.warn} 编码任务未返回有效结果，请重新委派并补充任务细节。`;
+			return { status: "failed", text: `${header}${ICON.warn} 编码任务未返回有效结果，请重新委派并补充任务细节。` };
 		} finally {
 			await session.dispose();
 		}

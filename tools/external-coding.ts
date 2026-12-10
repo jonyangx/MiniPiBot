@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { codingEnv } from "../src/infra/platform.ts";
+import { codingEntryGate } from "./coding-backend.ts";
 import { runAcpTask, runCodexExecTask, type AcpEngineConfig } from "./acp-client.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
 import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask } from "./claude-sdk.ts";
@@ -169,9 +170,15 @@ export async function runExternalCoding(
 	input: string,
 	opts?: ExternalCodingRunOptions,
 ): Promise<string> {
+	const gate = codingEntryGate(config, true);
+	if (!gate.allowed) throw new Error(gate.reason);
 	// 1. config.json acp.engines 显式配置优先（支持 agy / codex / 任意自定义 ACP 引擎）
 	const configuredAcp = config.acpEngines?.[engine];
 	if (configuredAcp) {
+		if (config.sandboxMode !== "off" && configuredAcp.protocol === "codex-exec"
+			&& configuredAcp.args?.includes("--dangerously-bypass-approvals-and-sandbox")) {
+			throw new Error("Codex 仍配置为跳过隔离与审批，请更新引擎参数后重试。");
+		}
 		return await runConfiguredEngine(config, root, engine, configuredAcp, input, opts);
 	}
 	// 2. 内置 claude（BRD-022 官方 Agent SDK）
@@ -181,8 +188,8 @@ export async function runExternalCoding(
 		return await runConfiguredEngine(config, root, "codex", {
 			protocol: "codex-exec",
 			command: config.codingCli.codex,
-			args: ["--dangerously-bypass-approvals-and-sandbox"],
-			autoApprove: true,
+			args: [],
+			autoApprove: false,
 			homeMode: "inherit",
 			envAllow: ["OPENAI_API_KEY"],
 		}, input, opts);

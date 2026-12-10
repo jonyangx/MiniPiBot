@@ -1,3 +1,5 @@
+import { resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
+import { stopCodingJobs } from "../../tools/job-process.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -63,22 +65,38 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
 	} = deps;
 
+	const refreshTrust = (m: { chatKey: string; isGroup: boolean; fromUserid: string }) => {
+		const prior = lastTrust.get(m.chatKey);
+		if (!prior || m.isGroup) return;
+		const current = trustFor(m, config);
+		if (prior === current) return;
+		if (current === "admin") {
+			if (router.retireIfIdle(m.chatKey)) lastTrust.delete(m.chatKey);
+		} else if (prior === "admin" || prior === "all-users") {
+			router.revoke(m.chatKey);
+			stopCodingJobs(config, m.chatKey);
+			resolveCodingSandbox(config).authority.revokeChat(m.chatKey);
+			lastTrust.delete(m.chatKey);
+			approvalEnvelopes?.end(m.chatKey);
+			workOrders?.stop(m.chatKey);
+			selfRepair?.stop(m.chatKey);
+		}
+	};
+
 	const inbox = client ? createAttachmentInbox(config, runtime, {
 		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
 		selectedModel: ({ chatKey }) => router.selectedModel(chatKey),
 		visionModel: () => resolveVisionModel(config, runtime.modelRuntime),
 		visionTurn: async ({ message, file, caption, signal }) => {
-			if (message.isGroup) return null;
+			if (message.isGroup || clearing || isStopping()) return null;
 			const vision = resolveVisionModel(config, runtime.modelRuntime);
 			if (!vision || !file.imageMime) return null;
 			const data = await fs.promises.readFile(file.file, { signal, encoding: "base64" });
-			if (signal?.aborted) return null;
-			const priorTrust = lastTrust.get(message.chatKey);
-			if (priorTrust && priorTrust !== "admin" && trustFor(message, config) === "admin") {
-				if (router.retireIfIdle(message.chatKey)) lastTrust.delete(message.chatKey);
-			}
+			if (signal?.aborted || clearing || isStopping()) return null;
+			refreshTrust(message);
+			if (trustFor(message, config) !== "admin") return null;
 			return await router.handle(message.chatKey, caption, { isGroup: false, fromUserid: message.fromUserid }, {
-				images: [{ type: "image", mimeType: file.imageMime, data }],
+				images: [{ type: "image", mimeType: file.imageMime, data }], signal,
 			});
 		},
 	}) : undefined;
@@ -93,6 +111,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		if (isCandidateBoot?.()) return `${ICON.info} 更新后正在启动，请稍后重试。`;
 		const started = Date.now();
 		try {
+			refreshTrust(m);
 			const approvalReply = await approvalGate?.handleText(m, m.text);
 			if (approvalReply != null) return approvalReply;
 			const scheduledReply = await workflows?.handleText(m, m.text);
@@ -104,7 +123,8 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const stoppedOrder = workOrders?.stop(m.chatKey) ?? false;
 				const stoppedRepair = selfRepair?.stop(m.chatKey) ?? false;
 				const stoppedTurn = router.stop(m.chatKey);
-				if (stoppedOrder || stoppedRepair || stoppedTurn) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
+				const stoppedJobs = stopCodingJobs(config, m.chatKey);
+				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
 				return `${ICON.info} 当前没有正在处理的任务。`;
 			}
 
@@ -112,10 +132,14 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				if (m.isGroup) return `${ICON.warn} /clear 仅单聊管理员可用。`;
 				const admins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
 				if (!admins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可执行 /clear。`;
+				if (clearing) return `${ICON.warn} 正在清空会话，请稍候重试。`;
 				clearing = true;
 				try {
-					await router.clearAll();
+					const draining = router.clearAll();
 					approvalGate?.clear();
+					stopCodingJobs(config);
+					resolveCodingSandbox(config).authority.clearTemporary();
+					await draining;
 					router.clearNotes();
 					approvalEnvelopes?.voidAll();
 					memoryCandidates.invalidateAll();
@@ -123,13 +147,19 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					lastTrust.clear();
 					// BRD-017 R2：sessions/ 清盘后同步作废索引内存——防下次 flush 复活已删数据。
 					sessionIndex?.clear();
-					try { await memoryHistory?.clearAll(); }
-					catch (error) { log.warn("[ops] /clear history index cleanup failed:", error); }
 					const sessionsDir = path.join(config.stateDir, "sessions");
 					try {
 						fs.rmSync(sessionsDir, { recursive: true, force: true });
 						fs.mkdirSync(sessionsDir, { recursive: true });
-					} catch { /* 盘清理失败不影响内存已清 */ }
+					} catch (error) {
+						log.warn("[ops] /clear session files cleanup failed:", error);
+						return `${ICON.warn} 内存会话已清理，持久化记录删除失败，请重试。`;
+					}
+					try { await memoryHistory?.clearAll(true); }
+					catch (error) {
+						log.warn("[ops] /clear history index cleanup failed:", error);
+						return `${ICON.warn} 会话记录已清理，历史索引清理失败，请重试。`;
+					}
 					log.info("[ops] /clear executed", { by: m.fromUserid });
 					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
 					return `${ICON.ok} 已清空所有会话（在途轮已收尾、持久化记录已删除）。下一条消息将开启全新会话。`;
@@ -182,10 +212,6 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				}
 			}
 
-			const priorTrust = lastTrust.get(m.chatKey);
-			if (!m.isGroup && priorTrust && priorTrust !== "admin" && trustFor(m, config) === "admin") {
-				if (router.retireIfIdle(m.chatKey)) lastTrust.delete(m.chatKey);
-			}
 			const answer = await router.handle(m.chatKey, m.text, m);
 			emitHook({ event: "turn_end", text: m.text, answer, chatKey: m.chatKey, isGroup: m.isGroup });
 			return answer;

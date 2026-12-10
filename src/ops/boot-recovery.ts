@@ -57,6 +57,7 @@ export function surveyBootState(config: AppConfig, pidAlive: (pid: number) => bo
 			return { kind: "resume-verify", tx };
 		case "rolled-back":
 			return { kind: "rolled-back-alarm", tx };
+		case "installing":
 		case "rolling-back":
 			return { kind: "finish-rollback", tx };
 		case "verifying": {
@@ -66,8 +67,7 @@ export function surveyBootState(config: AppConfig, pidAlive: (pid: number) => bo
 			return { kind: "stale-verifying", tx };
 		}
 		default:
-			// installing / restarting 以外的非终态残留（进程崩溃于安装中）→ 由调用方按需告警；
-			// terminal 阶段（verified/failed/delivered/cancelled）不应留在 active.json。
+			// 启动薄壳会阻止 rollback-failed 进入服务装配。
 			return undefined;
 	}
 }

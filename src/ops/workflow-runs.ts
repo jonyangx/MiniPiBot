@@ -147,16 +147,25 @@ export class WorkflowRunStore {
 		nextAt: number;
 		/** jobs[] 中该任务的 nextAt 更新（legacy 续跑）。 */
 		updateJobNextAt?: (job: Record<string, unknown>, nextAt: number) => Record<string, unknown>;
-		/** managedJobs[] 中该任务的 nextAt 更新（§4.7 修订授权集）。 */
-		updateManagedNextAt?: (job: Record<string, unknown>, nextAt: number) => Record<string, unknown>;
+		/** 仅认领仍启用的同一修订与发生点。超窗只推进游标。 */
+		managed?: { expectedNextAt: number; skip: boolean };
 		targetRef?: string;
 		/** 运行阶段（trial/scheduled/retry；缺省 scheduled）。 */
 		phase?: "trial" | "scheduled";
 	}): { committed: boolean; run?: WorkflowRun; busy?: boolean } {
 		const phase = input.phase ?? "scheduled";
-		const outcome = this.mutate((doc) => {
+		const outcome = this.mutate<{ committed: boolean; run?: WorkflowRun }>((doc) => {
+			if (input.managed) {
+				const job = doc.managedJobs?.find((entry) => entry.id === input.jobId && entry.owner === input.owner && entry.botId === input.botId);
+				if (job?.status !== "active" || job.revision !== input.revision || job.nextAt !== input.managed.expectedNextAt) {
+					return { doc, value: { committed: false } };
+				}
+				job.nextAt = input.nextAt;
+				if (input.managed.skip) return { doc, value: { committed: true } };
+			}
 			// 幂等：同发生键已有认领/终态 → 不再执行（并发触发只成功一次）。
-			const existing = doc.runs?.find((run) => run.jobId === input.jobId && run.phase === phase && run.occurrence === input.occurrence);
+			const existing = doc.runs?.find((run) => run.jobId === input.jobId && run.owner === input.owner
+				&& run.botId === input.botId && run.phase === phase && run.occurrence === input.occurrence);
 			if (existing) {
 				return { doc, value: { committed: false, run: existing } };
 			}
@@ -177,9 +186,6 @@ export class WorkflowRunStore {
 			doc.runs = [...(doc.runs ?? []), run];
 			if (input.updateJobNextAt) {
 				doc.jobs = (doc.jobs ?? []).map((job) => input.updateJobNextAt!(job, input.nextAt));
-			}
-			if (input.updateManagedNextAt) {
-				doc.managedJobs = (doc.managedJobs ?? []).map((job) => input.updateManagedNextAt!(job, input.nextAt));
 			}
 			return { doc, value: { committed: true, run } };
 		});
@@ -240,13 +246,13 @@ export class WorkflowRunStore {
 			if (input.retryable !== undefined) run.retryable = input.retryable;
 			if (input.retryReason !== undefined) run.retryReason = input.retryReason;
 			// 投递计划与执行终态同快照：trial → not_applicable；正式/重试 → pending/attempt=none。
-			run.delivery = run.phase === "trial"
+			run.delivery = run.phase === "trial" || !input.targetRef || !input.authorizationRef
 				? { state: "not_applicable", attempt: "none" }
 				: {
 					state: "pending",
 					attempt: "none",
-					...(input.targetRef ? { targetRef: input.targetRef } : {}),
-					...(input.authorizationRef ? { authorizationRef: input.authorizationRef } : {}),
+					targetRef: input.targetRef,
+					authorizationRef: input.authorizationRef,
 				};
 			return { doc, value: { committed: true } };
 		});

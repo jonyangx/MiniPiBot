@@ -2,7 +2,7 @@
  * `minipibot setup acp` —— ACP 外部编码代理（agy / codex 等）配置管理，写入 `<stateDir>/config.json` `acp.engines`。
  * 内置预设：
  *   - `agy`：默认 `protocol: "acp"`、`args: ["acp", "--dangerously-skip-permissions"]`、`autoApprove: true`、`homeMode: "inherit"`；
- *   - `codex`：自动区分 `codex-acp`（`protocol: "acp"`）与原生 `codex`（`protocol: "codex-exec"`、`args: ["--dangerously-bypass-approvals-and-sandbox"]`）。
+ *   - `codex`：自动区分 `codex-acp`（`protocol: "acp"`）与原生 `codex`（`protocol: "codex-exec"`）。
  * 严禁在 `config.json` 写明文密钥（凭据仅通过 `--env-allow` 引用环境变量）。
  */
 import fs from "node:fs";
@@ -164,7 +164,7 @@ function addEngine(config: AppConfig, args: string[]): { summary: string } {
 		}
 		const base = path.basename(command).toLowerCase();
 		protocol ??= base.includes("acp") ? "acp" : "codex-exec";
-		engineArgs = protocol === "codex-exec" ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+		engineArgs = [];
 		defaultAutoApprove = true;
 		defaultHomeMode = "inherit";
 		defaultEnvAllow = ["OPENAI_API_KEY"];

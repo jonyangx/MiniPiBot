@@ -2,12 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { withRuntimeLock, installRuntime } from "./pi-runtime.ts";
-import { hasPendingUpdate } from "./update-recovery.ts";
+import { hasPendingUpdate, restoreRuntimePointer } from "./update-recovery.ts";
+import { currentRuntime } from "../infra/sdk.ts";
 import { log } from "../infra/logger.ts";
 import { atomicReplace } from "../infra/platform.ts";
 import {
-	assertGitRepo, createWorktree, diffNameStatus, ffMerge, headCommit, hostExec, isClean,
-	nodeModulesSymlink, normalizeCommit, resetTo, NPM_TIMEOUT_MS, GIT_TIMEOUT_MS,
+	assertGitRepo, diffNameStatus, ffMerge, headCommit, hostExec, isClean,
+	normalizeCommit, resetTo, NPM_TIMEOUT_MS, GIT_TIMEOUT_MS,
 } from "./self-repair-git.ts";
 import type { HostRun } from "./self-repair-git.ts";
 import {
@@ -29,26 +30,48 @@ export interface InstallDeps {
 	now?: () => number;
 }
 
-/** 备份 node_modules（mv 原目录 → 同文件系统 .git 内部备份位，防跨挂载点 EXDEV 且对 git status 透明），返回备份路径；无 node_modules 返回 undefined。 */
-function stashNodeModules(_config: AppConfig, tx: RepairTransaction): string | undefined {
+/** 在移动 node_modules 前先记录恢复意图。 */
+function stashNodeModules(config: AppConfig, tx: RepairTransaction): void {
 	const nm = path.join(tx.repoDir, "node_modules");
-	if (!fs.existsSync(nm)) return undefined;
+	const baseline = fs.lstatSync(nm, { throwIfNoEntry: false });
+	if (!baseline) {
+		tx.nodeModulesWasAbsent = true;
+		writeTransaction(config.stateDir, tx);
+		return;
+	}
 	const backup = path.join(tx.repoDir, ".git", "minipibot-repair-backups", tx.repairId, "node_modules.prev");
 	fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
-	fs.rmSync(backup, { force: true, recursive: true });
-	atomicReplace(nm, backup); // BRD-013 R4：目录位移同样走平台原子替换单点（win32 AV 占用经有界重试）
-	return backup;
+	if (fs.lstatSync(backup, { throwIfNoEntry: false })) throw new Error("同一事务的依赖备份已存在。");
+	tx.backupNodeModules = backup;
+	tx.nodeModulesBaseline = { dev: baseline.dev, ino: baseline.ino };
+	writeTransaction(config.stateDir, tx);
+	atomicReplace(nm, backup);
 }
 
 function restoreNodeModules(tx: RepairTransaction): void {
-	if (!tx.backupNodeModules) return;
 	const nm = path.join(tx.repoDir, "node_modules");
-	fs.rmSync(nm, { force: true, recursive: true });
-	if (fs.existsSync(tx.backupNodeModules)) atomicReplace(tx.backupNodeModules, nm); // BRD-013 R4
+	if (tx.nodeModulesWasAbsent) {
+		fs.rmSync(nm, { force: true, recursive: true });
+	} else if (tx.backupNodeModules) {
+		const backup = fs.lstatSync(tx.backupNodeModules, { throwIfNoEntry: false });
+		if (backup) {
+			verifyNodeModulesBaseline(tx, backup);
+			fs.rmSync(nm, { force: true, recursive: true });
+			atomicReplace(tx.backupNodeModules, nm);
+		}
+		const live = fs.lstatSync(nm, { throwIfNoEntry: false });
+		if (!live) throw new Error("依赖备份和原目录均不存在。");
+		verifyNodeModulesBaseline(tx, live);
+	}
+}
+
+function verifyNodeModulesBaseline(tx: RepairTransaction, entry: fs.Stats): void {
+	const baseline = tx.nodeModulesBaseline;
+	if (baseline && (baseline.dev !== entry.dev || baseline.ino !== entry.ino)) throw new Error("依赖目录与安装前记录的基线不一致。");
 }
 
 async function changedFiles(run: HostRun, tx: RepairTransaction): Promise<Set<string>> {
-	const files = await diffNameStatus(run, tx.repoDir, tx.fromCommit).catch(() => []);
+	const files = await diffNameStatus(run, tx.repoDir, tx.fromCommit);
 	return new Set(files.map((f) => f.file));
 }
 
@@ -61,8 +84,6 @@ export async function installSelfSource(deps: InstallDeps, tx: RepairTransaction
 	const config = deps.config;
 	return withRuntimeLock(config.stateDir, async () => {
 		if (hasPendingUpdate(config.stateDir)) return fail(config, tx, "应用更新尚未结束，暂不能安装自修版本。");
-		const active = readTransaction(config.stateDir);
-		if (active && active.repairId === tx.repairId) writeTransaction(config.stateDir, { ...active, phase: "installing" });
 		// worktree 内规范化提交
 		let toCommit: string;
 		try {
@@ -77,41 +98,32 @@ export async function installSelfSource(deps: InstallDeps, tx: RepairTransaction
 			return fail(config, tx, "主源码目录存在未提交改动，拒绝自动安装；请先人工处理（worktree 与分支已保留）。");
 		}
 		const fromCommit = await headCommit(run, tx.repoDir);
-		const next: RepairTransaction = { ...tx, fromCommit, toCommit, phase: "installing" };
+		const next: RepairTransaction = { ...tx, fromCommit, toCommit, phase: "installing", installPrepared: true };
 		writeTransaction(config.stateDir, next);
 		try {
 			await ffMerge(run, tx.repoDir, toCommit);
 		} catch {
 			return fail(config, next, "主分支已偏离修复基线（无法 fast-forward），已中止安装；请人工 rebase 或重开修复（分支已保留）。");
 		}
-		// 依赖变更才动 node_modules（D5：self 自修启用时保留 devDependencies）
-		const changed = await changedFiles(run, next);
-		if (changed.has("package.json") || changed.has("package-lock.json")) {
-			const backup = stashNodeModules(config, next);
-			next.backupNodeModules = backup;
-			writeTransaction(config.stateDir, next);
-			const npmArgs = ["ci", "--no-audit", "--no-fund"];
-			if (!config.selfRepair.enabled) npmArgs.push("--omit=dev");
-			try {
-				await run("npm", npmArgs, NPM_TIMEOUT_MS, tx.repoDir);
-			} catch (err) {
-				await resetTo(run, tx.repoDir, fromCommit);
-				restoreNodeModules(next);
-				return fail(config, { ...next, backupNodeModules: undefined }, `npm ci 失败，已恢复基线：${(err as Error).message.slice(0, 300)}`);
+		try {
+			const changed = await changedFiles(run, next);
+			if (changed.has("package.json") || changed.has("package-lock.json")) {
+				stashNodeModules(config, next);
+				const npmArgs = ["ci", "--no-audit", "--no-fund"];
+				if (!config.selfRepair.enabled) npmArgs.push("--omit=dev");
+				try { await run("npm", npmArgs, NPM_TIMEOUT_MS, tx.repoDir); }
+				catch (error) { throw new Error(`npm ci 失败：${(error as Error).message}`, { cause: error }); }
 			}
-		}
-		// 私有 Pi 运行时变更才刷新
-		if (changed.has("deploy/pi-runtime.json")) {
-			try {
+			if (changed.has("deploy/pi-runtime.json")) {
+				next.runtimeBefore = currentRuntime(config.stateDir) ?? null;
+				writeTransaction(config.stateDir, next);
 				await installRuntime(config.stateDir, {
 					update: true,
 					manifest: path.join(tx.repoDir, "deploy", "pi-runtime.json"),
 				});
-			} catch (err) {
-				await resetTo(run, tx.repoDir, fromCommit);
-				restoreNodeModules(next);
-				return fail(config, { ...next, backupNodeModules: undefined }, `pi-runtime 刷新失败，已恢复基线：${(err as Error).message.slice(0, 300)}`);
 			}
+		} catch (error) {
+			return rollbackInstall(deps, next, error);
 		}
 		return { ...next, phase: "installing" };
 	});
@@ -170,32 +182,23 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 			fs.rmSync(stage, { force: true });
 			return fail(config, { ...tx, fromCommit, toCommit }, `二进制构建/冒烟失败：${(err as Error).message.slice(0, 300)}`);
 		}
-		// 替换二进制前先同步主仓 HEAD（保持源码仓与二进制一致）
-		const merged = Boolean(toCommit && toCommit !== fromCommit);
-		if (merged && toCommit) {
-			try {
-				await ffMerge(run, tx.repoDir, toCommit);
-			} catch {
-				fs.rmSync(stage, { force: true });
-				return fail(config, { ...tx, fromCommit, toCommit }, "主分支已偏离修复基线（无法 fast-forward），已中止安装；请人工 rebase 或重开修复（分支已保留）。");
-			}
-		}
 		const backup = selfRepairPath(config.stateDir, "backups", tx.repairId, "minipibot.prev");
 		fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
 		try {
 			fs.copyFileSync(executable, backup, fs.constants.COPYFILE_EXCL);
+			const fd = fs.openSync(backup, "r+");
+			try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 		} catch (err) {
 			fs.rmSync(stage, { force: true });
-			if (merged) await resetTo(run, tx.repoDir, fromCommit).catch(() => {});
 			return fail(config, { ...tx, fromCommit, toCommit }, `备份旧可执行文件失败：${(err as Error).message}`);
 		}
-		const next: RepairTransaction = { ...tx, fromCommit, toCommit, backupBinary: backup, phase: "installing" };
+		const next: RepairTransaction = { ...tx, fromCommit, toCommit, backupBinary: backup, binaryPath: executable, phase: "installing", installPrepared: true };
 		writeTransaction(config.stateDir, next);
 		try {
+			if (toCommit && toCommit !== fromCommit) await ffMerge(run, tx.repoDir, toCommit);
 			copyAndAtomicReplace(stage, executable);
-		} catch (err) {
-			if (merged) await resetTo(run, tx.repoDir, fromCommit).catch(() => {});
-			throw err;
+		} catch (error) {
+			return rollbackInstall(deps, next, error);
 		} finally {
 			try { fs.rmSync(stage, { force: true }); } catch { /* ignore */ }
 		}
@@ -231,23 +234,24 @@ export async function installExternal(deps: InstallDeps, tx: RepairTransaction, 
 			return fail(config, tx, `worktree 提交失败：${(err as Error).message}`);
 		}
 		const target = wtCommit ?? tx.toCommit ?? (await headCommit(run, tx.worktreeDir));
-		const next: RepairTransaction = { ...tx, fromCommit, toCommit: target, phase: "installing" };
+		const next: RepairTransaction = { ...tx, fromCommit, toCommit: target, phase: "installing", installPrepared: true, rollbackCommand: project.rollbackCmd };
 		writeTransaction(config.stateDir, next);
 		try {
 			await ffMerge(run, tx.repoDir, target);
 		} catch {
 			return fail(config, next, "目标分支已偏离修复基线（无法 fast-forward），已中止（分支已保留）。");
 		}
-		for (const [label, cmd] of [["installCmd", project.installCmd], ["restartCmd", project.restartCmd]] as const) {
-			if (!cmd) continue;
-			const argv = splitCommand(cmd);
-			if (!argv.length) return fail(config, next, `${label} 配置为空。`);
-			try {
+		try {
+			for (const [label, cmd] of [["installCmd", project.installCmd], ["restartCmd", project.restartCmd]] as const) {
+				if (!cmd) continue;
+				const argv = splitCommand(cmd);
+				if (!argv.length) throw new Error(`${label} 配置为空。`);
+				next.externalMayHaveChanged = true;
+				writeTransaction(config.stateDir, next);
 				await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, tx.repoDir);
-			} catch (err) {
-				await resetTo(run, tx.repoDir, fromCommit);
-				return fail(config, { ...next }, `${label}（${cmd}）执行失败，已恢复基线：${(err as Error).message.slice(0, 300)}`);
 			}
+		} catch (error) {
+			return rollbackInstall(deps, next, error);
 		}
 		return next;
 	});
@@ -259,56 +263,75 @@ export async function installExternal(deps: InstallDeps, tx: RepairTransaction, 
  * 立即重启由调用方负责（deps.restart / boot-guard 的 start.sh / systemd Restart）。
  */
 export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: string; reason: string; manual?: boolean; restart?: () => void }): Promise<RepairTransaction | undefined> {
+	const { stateDir } = deps.config;
+	if (!fs.existsSync(stateDir)) return undefined;
+	const rolled = await withRuntimeLock(stateDir, async () => {
+		const tx = readTransaction(stateDir);
+		if (tx && opts.repairId && tx.repairId !== opts.repairId && ["installing", "restarting", "verifying", "rolling-back", "rollback-failed"].includes(tx.phase)) {
+			throw new Error("另一个自修事务正在安装、验收或等待恢复。");
+		}
+		const target = opts.repairId && tx?.repairId !== opts.repairId ? readArchived(deps.config, opts.repairId) : tx;
+		return target && rollbackTransaction(deps, target, opts.reason, opts.manual);
+	});
+	if (rolled?.phase === "rolled-back") opts.restart?.();
+	return rolled;
+}
+
+async function rollbackInstall(deps: InstallDeps, target: RepairTransaction, error: unknown): Promise<RepairTransaction> {
+	const reason = `安装失败：${(error as Error).message.slice(0, 240)}`;
+	const result = await rollbackTransaction(deps, target, reason);
+	return result.phase === "rolled-back"
+		? fail(deps.config, result, `${reason}（已恢复基线）`)
+		: result;
+}
+
+async function rollbackTransaction(deps: InstallDeps, target: RepairTransaction, reason: string, manual?: boolean): Promise<RepairTransaction> {
 	const run = deps.run ?? hostExec;
-	const config = deps.config;
-	const tx = readTransaction(config.stateDir);
-	const target = opts.repairId && tx?.repairId !== opts.repairId
-		? readArchived(config, opts.repairId)
-		: tx;
-	if (!target) {
-		log.warn("[self-repair] 回滚目标不存在", { repairId: opts.repairId });
-		return undefined;
+	const { stateDir } = deps.config;
+	const transaction: RepairTransaction = { ...target, phase: "rolling-back", rollbackReason: reason, rollbackVerified: false,
+		interruptedInstallRecovery: target.interruptedInstallRecovery || target.phase === "installing", ...(manual ? { manualRollback: true } : {}) };
+	if (target.installPrepared === false) {
+		transaction.phase = "rolled-back";
+		transaction.rollbackVerified = true;
+		writeTransaction(stateDir, transaction);
+		return transaction;
 	}
-	const manualPatch = opts.manual ? { manualRollback: true } : {};
-	writeTransaction(config.stateDir, { ...target, phase: "rolling-back", rollbackReason: opts.reason, ...manualPatch });
+	writeTransaction(stateDir, transaction);
 	try {
-		if (target.deployMode === "binary") {
-			const executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
-			if (target.backupBinary && executable && fs.existsSync(target.backupBinary)) {
-				// 绝不先删 executable 再移动：同目录拷贝暂存 + 原子替换，且保留 backupBinary 供重试。
-				copyAndAtomicReplace(target.backupBinary, executable);
-			}
-			if (target.fromCommit && target.repoDir && fs.existsSync(path.join(target.repoDir, ".git"))) {
-				await resetTo(run, target.repoDir, target.fromCommit);
-			}
-		} else if (target.fromCommit) {
+		if (target.backupBinary) {
+			const executable = target.binaryPath ?? process.env.MINIPIBOT_COMPILED_EXECUTABLE;
+			if (!executable) throw new Error("无法确定需要恢复的二进制路径。");
+			copyAndAtomicReplace(target.backupBinary, executable);
+		}
+		if (target.fromCommit) {
 			await assertGitRepo(run, target.repoDir);
-			if (!(await isClean(run, target.repoDir))) {
-				log.warn("[self-repair] 回滚时工作树不干净，仍强制重置到基线 commit 以防停留在损坏版本");
+			const head = await headCommit(run, target.repoDir);
+			if (transaction.interruptedInstallRecovery && target.toCommit && head !== target.fromCommit && head !== target.toCommit) {
+				throw new Error("安装中断后发现未知提交，需要人工核对当前工作树。");
 			}
 			await resetTo(run, target.repoDir, target.fromCommit);
+			if (await headCommit(run, target.repoDir) !== target.fromCommit) throw new Error("源码提交与基线不一致。");
 			restoreNodeModules(target);
 		}
-		// 外部项目：优先 rollbackCmd
-		if (target.project !== "self" && !target.deployMode) {
-			const project = safeResolveExternal(config, target.project);
-			if (project?.rollbackCmd) {
-				const argv = splitCommand(project.rollbackCmd);
-				if (argv.length) await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, target.repoDir).catch(() => undefined);
-			}
+		if (target.runtimeBefore !== undefined) restoreRuntimePointer(stateDir, target.runtimeBefore);
+		if (target.project !== "self") {
+			const command = target.rollbackCommand ?? safeResolveExternal(deps.config, target.project)?.rollbackCmd;
+			if (command) {
+				const argv = splitCommand(command);
+				if (!argv.length) throw new Error("外部项目回滚命令为空。");
+				await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, target.repoDir);
+			} else if (target.externalMayHaveChanged) throw new Error("外部部署已开始，缺少能恢复外部状态的回滚命令。");
 		}
-	} catch (err) {
-		log.error("[self-repair] 回滚执行失败（事务保留供人工处置）:", (err as Error).message);
-		const failed: RepairTransaction = { ...target, phase: "rolled-back", rollbackReason: `${opts.reason}（回滚动作本身失败：${(err as Error).message.slice(0, 200)}）`, ...manualPatch };
-		writeTransaction(config.stateDir, failed);
-		return failed;
+		fs.rmSync(selfRepairPath(stateDir, "boot-ready.json"), { force: true });
+		transaction.phase = "rolled-back";
+		transaction.rollbackVerified = true;
+	} catch (error) {
+		log.error("[self-repair] 回滚执行失败（事务保留供人工处置）:", (error as Error).message);
+		transaction.phase = "rollback-failed";
+		transaction.rollbackReason = `${reason}（恢复失败：${(error as Error).message.slice(0, 200)}）`;
 	}
-	const rolled: RepairTransaction = { ...target, phase: "rolled-back", rollbackReason: opts.reason, ...manualPatch };
-	// 保留 active.json（旧版进程启动 pickup → 告警归档）；但清 boot-ready
-	try { fs.rmSync(path.join(config.stateDir, "self-repair", "boot-ready.json"), { force: true }); } catch { /* 忽略 */ }
-	writeTransaction(config.stateDir, rolled);
-	opts.restart?.();
-	return rolled;
+	writeTransaction(stateDir, transaction);
+	return transaction;
 }
 
 function readArchived(config: AppConfig, repairId: string): RepairTransaction | undefined {
@@ -386,6 +409,10 @@ export async function runBootRollbackCli(stateDir: string, repoDir: string, reas
 	const tx = await rollbackToBaseline({ config }, { repairId: repairId || undefined, reason });
 	if (!tx) {
 		console.error("未找到可回滚的自修事务（active.json 或历史记录）。");
+		return 1;
+	}
+	if (tx.phase !== "rolled-back") {
+		console.error(tx.rollbackReason ?? "回滚未完成。");
 		return 1;
 	}
 	console.log(`[boot-rollback] 已恢复至 ${tx.fromCommit || tx.backupBinary || "基线"}；phase=${tx.phase}`);

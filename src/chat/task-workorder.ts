@@ -11,11 +11,13 @@ import { emitDiagnostic } from "../infra/diagnostics.ts";
 import type { ChatRouter } from "./router.ts";
 import type { ApprovalGate } from "./approval.ts";
 import type { BotCommand, CommandContext } from "./commands.ts";
-import { runPiCodingAgent } from "./coding-agent.ts";
+import { runPiCodingTurn } from "./coding-agent.ts";
 import { stripFrontmatter } from "./skill-reflection.ts";
 import { ICON, NUM, OPT, STATE } from "./ui.ts";
 import type { CodingBashGate } from "../../tools/pi-coding.ts";
 import { sandboxAlias, type CodingSandbox } from "../../tools/coding-sandbox.ts";
+import { listWorkOrders, MAX_ORDERS_PER_KEY, orderFile, readOrderFile, tasksDir } from "./workorder-store.ts";
+export { listWorkOrders } from "./workorder-store.ts";
 
 /**
  * BRD-005 任务工作单（Task Work Order）：宿主编排器把「人当调度器」换成「宿主当调度器」。
@@ -91,6 +93,7 @@ export interface TaskWorkOrderDeps {
 	push: (chatKey: string, text: string) => Promise<void> | void;
 	/** 编码 bash 门禁链工厂（按工作单 chatKey/owner 构造 assembly 同款：reviewer 缓存 + 审批通道）。 */
 	bashGateFor?: (chatKey: string, fromUserid: string) => CodingBashGate | undefined;
+	authorize?: (owner: string) => boolean;
 	/** 测试注入：阶段委派执行器（缺省真委派 runPiCodingAgent）。 */
 	runPhase?: PhaseRunner;
 	/** 测试注入：工作区实例工厂（默认按 chatKey 新建）。 */
@@ -130,40 +133,6 @@ export function parseSkillSteps(body: string): string[] {
 function shortInstruction(instruction: string, max = 60): string {
 	const oneLine = instruction.replace(/\s+/g, " ").trim();
 	return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine;
-}
-
-/* ---------------- 持久化（<stateDir>/tasks/） ---------------- */
-
-const MAX_ORDERS_PER_KEY = 10;
-
-function tasksDir(config: AppConfig): string {
-	return path.join(config.stateDir, "tasks");
-}
-
-function orderFile(config: AppConfig, id: string): string {
-	return path.join(tasksDir(config), `${id}.json`);
-}
-
-function readOrderFile(file: string): WorkOrderRecord | undefined {
-	try {
-		const doc = JSON.parse(fs.readFileSync(file, "utf8")) as WorkOrderRecord;
-		if (!doc || typeof doc.id !== "string" || !Array.isArray(doc.phases) || typeof doc.chatKey !== "string") return undefined;
-		if (typeof doc.owner !== "string") doc.owner = "";
-		return doc;
-	} catch { return undefined; }
-}
-
-/** 列出某 chatKey 的工作单（新→旧）。 */
-export function listWorkOrders(config: AppConfig, chatKey: string): WorkOrderRecord[] {
-	const prefix = `${sanitizeId(chatKey)}-`;
-	let names: string[] = [];
-	try { names = fs.readdirSync(tasksDir(config)); } catch { return []; }
-	return names
-		.filter((name) => name.startsWith(prefix) && name.endsWith(".json"))
-		.map((name) => readOrderFile(path.join(tasksDir(config), name)))
-		.filter((order): order is WorkOrderRecord => order !== undefined)
-		// createdAt 同毫秒时 readdir 顺序不确定：按 id 序号降序 tie-break，最新单恒在首位。
-		.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 }
 
 /* ---------------- 工作单管理器 ---------------- */
@@ -335,7 +304,7 @@ export class TaskWorkOrders {
 		// R1：目标挂载随工作单批准生效（session 作用域 + 每阶段续期；不写 always，结束自然过期）。
 		if (order.target) {
 			try {
-				this.deps.sandbox.authority.grant(order.target, "rw", { scope: "session" });
+				this.grantTarget(order, order.target);
 			} catch (error) {
 				order.status = "failed";
 				order.reason = `目标目录挂载失败：${(error as Error).message}`;
@@ -370,12 +339,21 @@ export class TaskWorkOrders {
 					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）预算耗尽：${order.reason}` });
 					break;
 				}
+				if (this.deps.authorize?.(order.owner) === false) {
+					order.status = "cancelled";
+					order.reason = "发起人权限已撤销。";
+					break;
+				}
 				const index = order.currentPhase;
 				const phase = order.phases[index]!;
 				// R5：目标挂载续期（session 作用域 30min TTL，长工作单靠每阶段续期保活）。
 				if (order.target) {
-					try { this.deps.sandbox.authority.grant(order.target, "rw", { scope: "session" }); }
-					catch (error) { log.warn("[workorder] mount renewal failed:", (error as Error).message); }
+					try { this.grantTarget(order, order.target); }
+					catch (error) {
+						order.status = "failed";
+						order.reason = `目标目录授权续期失败：${(error as Error).message}`;
+						break;
+					}
 				}
 				log.info("[workorder] phase starting", { id: order.id, phase: index + 1, total: order.phases.length });
 				const started = this.now();
@@ -383,6 +361,7 @@ export class TaskWorkOrders {
 				try {
 					result = await this.runPhaseWithLockRetry(order, index, abort.signal);
 				} catch (error) {
+					if (abort.signal.aborted) break;
 					order.status = "failed";
 					order.failedPhase = index;
 					order.reason = `阶段 ${index + 1} 委派异常：${(error as Error).message.slice(0, 300)}`;
@@ -450,18 +429,21 @@ export class TaskWorkOrders {
 		const workspace = this.workspaceFor(order.chatKey, order.workspaceAlias);
 		// 门禁链按工作单归属构造（审批卡路由到发起人会话；无注入 = 终端 operator 语义）。
 		const bashGate = this.deps.bashGateFor?.(order.chatKey, order.owner);
-		const text = await runPiCodingAgent(
-			{ config: this.deps.config, runtime: this.deps.runtime, workspace, bashGate },
+		const turn = await runPiCodingTurn(
+			{ config: this.deps.config, runtime: this.deps.runtime, workspace, bashGate, chatKey: order.chatKey,
+				authorize: () => this.deps.authorize?.(order.owner) !== false },
 			phaseTask(order, index, this.deps.sandbox.active),
 			{ signal },
 		);
-		// 委派失败形态由 coding-agent 固定前缀标注（超时/空回复/停止）——视为阶段失败（默认终止策略）。
-		const failed = /编码任务超时|编码任务未返回有效结果/.test(text);
-		const stopped = /编码任务已停止/.test(text);
-		return { text, failed: failed || stopped, reason: failed ? "委派超时或未返回有效结果" : stopped ? "已中止" : undefined };
+		return { text: turn.text, failed: turn.status !== "ok", reason: turn.status === "ok" ? undefined : turn.text };
 	}
 
 	/** 工作区实例（--workspace 别名；缺省 scratch）。 */
+	private grantTarget(order: WorkOrderRecord, target: string): void {
+		const workspaceRoot = this.workspaceFor(order.chatKey, order.workspaceAlias).root();
+		this.deps.sandbox.authority.grant(target, "rw", { scope: "session", access: { chatKey: order.chatKey, workspaceRoot } });
+	}
+
 	private workspaceFor(chatKey: string, alias?: string): CodingWorkspace {
 		if (this.deps.createWorkspace) return this.deps.createWorkspace(chatKey);
 		const workspace = new WorkspaceCtor(this.deps.config, chatKey);

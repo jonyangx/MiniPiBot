@@ -83,6 +83,7 @@ test("启动时清理未使用的旧版本，仍被会话占用的版本保留�
 
 	child.stdin.end();
 	assert.deepEqual(await exited, [0, null]);
+	assert.equal(pruneOldRuntimes(dir, old), 0, "在途自修事务引用的基线仍可用于回滚");
 	assert.ok(fs.existsSync(old));
 	assert.equal(pruneOldRuntimes(dir), 1);
 	assert.equal(fs.existsSync(old), false);

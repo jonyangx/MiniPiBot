@@ -470,6 +470,16 @@ export function codingPath(opts?: { platform?: PlatformId; systemRoot?: string }
 	].join(";");
 }
 
+/** Environment for host shell tools. Never inherit service credentials or the caller's PATH. */
+export function hostShellEnv(cwd = process.cwd()): NodeJS.ProcessEnv {
+	const { SystemRoot, ComSpec, PATHEXT, windir } = process.env;
+	return {
+		PATH: codingPath({ systemRoot: SystemRoot }),
+		HOME: cwd, TMPDIR: cwd, LANG: "C.UTF-8",
+		...(platformId() === "win32" ? { SystemRoot, ComSpec, PATHEXT, windir, TEMP: cwd, TMP: cwd } : {}),
+	};
+}
+
 const WIN32_BASH_CANDIDATES = [
 	"C:\\Program Files\\Git\\bin\\bash.exe",
 	"C:\\Program Files (x86)\\Git\\bin\\bash.exe",

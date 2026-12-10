@@ -63,11 +63,11 @@ test("setup acp：预设添加 agy（acp + --dangerously-skip-permissions）与 
 		assert.match(rAgy.stdout, /protocol: acp/);
 		assert.match(rAgy.stdout, /acp --dangerously-skip-permissions/);
 
-		// 2. 添加原生 codex 预设（自动选 codex-exec + --dangerously-bypass-approvals-and-sandbox）
+		// 2. 添加原生 codex 预设（自动选 codex-exec，保留引擎原生安全策略）
 		const rCodex = await run(["setup", "acp", "add", "codex", "--command", "/opt/homebrew/bin/codex"]);
 		assert.equal(rCodex.code, EXIT.ok, rCodex.stderr);
 		assert.match(rCodex.stdout, /protocol: codex-exec/);
-		assert.match(rCodex.stdout, /--dangerously-bypass-approvals-and-sandbox/);
+		assert.doesNotMatch(rCodex.stdout, /--dangerously-bypass-approvals-and-sandbox/);
 
 		// 3. 添加 codex-acp 预设（自动识别 protocol: acp）
 		const rCodexAcp = await run(["setup", "acp", "add", "codex-acp-bot", "--command", "/usr/local/bin/codex-acp", "--auto-approve", "--home", "inherit"]);
@@ -84,7 +84,7 @@ test("setup acp：预设添加 agy（acp + --dangerously-skip-permissions）与 
 		assert.deepEqual(doc.acp?.engines?.codex, {
 			protocol: "codex-exec",
 			command: "/opt/homebrew/bin/codex",
-			args: ["--dangerously-bypass-approvals-and-sandbox"],
+			args: [],
 			autoApprove: true,
 			envAllow: ["OPENAI_API_KEY"],
 			homeMode: "inherit",

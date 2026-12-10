@@ -10,7 +10,8 @@ import { resolveCodingBackend, resolveEffectiveCodingBackend, type ExecutionSnap
 import { runCodingCommand } from "./coding-exec.ts";
 import { applyPatchAllOrNothing, parseUnifiedDiff } from "./workspace-patch.ts";
 import { WorkspaceStateManager, isSensitivePath } from "./workspace-state.ts";
-import { JobRegistry } from "./job-process.ts";
+import { codingJobs, type JobRegistry } from "./job-process.ts";
+import { formatApprovalCommand } from "../src/chat/approval-cards.ts";
 import { executeCodeScript } from "./execute-code.ts";
 import { ManagedInvocation, type Effect, type InvocationScope } from "../src/agent/tool-invocation.ts";
 import { scopeRefOf } from "../src/infra/redact.ts";
@@ -100,6 +101,9 @@ interface ExtendedDeps {
 	bashGate?: CodingBashGate;
 	state: WorkspaceStateManager;
 	registry: JobRegistry;
+	backendFor: (root: string) => ReturnType<typeof resolveEffectiveCodingBackend>;
+	authorize?: () => boolean;
+	chatKey?: string;
 	coding?: PiCodingInvocation;
 	/** 当前 workspace root（外层 execute 每次调用注入——per-call root 语义）。 */
 	rootBox: { value: string };
@@ -110,6 +114,7 @@ interface ExtendedDeps {
 /** B 批自定义工具（patch/checkpoint_rollback/process_manage/execute_code/tool_result_read）。 */
 function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 	const { config, state, registry, coding } = deps;
+	const resultScope = scopeRefOf(config.stateDir, [coding?.scope.botId, coding?.scope.subject, coding?.scope.entry, coding?.scope.chatKey, coding?.scope.taskId]);
 	const inv = coding?.invocation;
 	const scope = coding?.scope;
 	const withRoot = async (actual: (root: string) => Promise<ToolResult>): Promise<ToolResult> => {
@@ -224,28 +229,30 @@ function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 			const input = (rawInput ?? {}) as { op?: unknown; jobId?: unknown; command?: unknown; cursor?: unknown; stdin?: unknown; waitMs?: unknown };
 			const op = typeof input.op === "string" ? input.op : "";
 			const jobId = typeof input.jobId === "string" ? input.jobId : "";
-			const effScope = scope ?? { botId: "local", subject: "operator", entry: "terminal", chatKey: "terminal-coding" };
-			const ownerScope = registry.ownerScopeOf(effScope);
+			const effScope = scope ?? { botId: "local", subject: "operator", entry: "terminal", chatKey: deps.chatKey ?? "terminal-coding" };
 			const effect: Effect = op === "submit" || op === "stop" || op === "close" || op === "write" ? "write" : "read";
 			return await deps.runManaged({
 				toolName: "process_manage", effect, verb: op || "unknown",
 				args: { op, ...(jobId ? { jobId } : {}), ...(op === "submit" ? { commandBytes: Buffer.byteLength(String(input.command ?? ""), "utf8") } : {}), ...(typeof input.cursor === "string" ? { cursor: input.cursor } : {}) },
 				target: jobId || undefined, signal,
 				actual: () => withRoot(async (root) => {
+					const ownerScope = registry.ownerScopeOf(effScope, root);
 					switch (op) {
 						case "submit": {
 							const command = typeof input.command === "string" ? input.command : "";
-							if (!command.trim()) return textResult("参数无效：submit 需要 command。", true);
+							if (!command.trim() || Buffer.byteLength(command) > 4096) return textResult("后台命令不能为空或超过 4096 字节。", true);
 							const result = await registry.submit({
 								command,
 								scope: effScope,
 								workspaceRoot: root,
+								gate: deps.bashGate, authorize: deps.authorize, signal,
+								backendName: () => deps.backendFor(root).name ?? "unavailable",
 								invokeSubmit: inv
 									? async ({ needsApproval, why, execute, planArgs }) => {
 										const receipt = await inv.invoke(
-											{ toolId: "minipibot/process_manage", verb: "submit", effectiveArgs: planArgs, target: String(planArgs.workspaceRoot ?? root), backend: registry.backendName(), effect: "write" },
+											{ toolId: "minipibot/process_manage", verb: "submit", effectiveArgs: planArgs, target: String(planArgs.workspaceRoot ?? root), backend: deps.backendFor(root).name ?? "local", effect: "write" },
 											effScope,
-											{ needsApproval, why: why ?? "后台作业启动", signal, execute },
+											{ needsApproval, why: `${why ?? "后台作业启动"}\n\n${formatApprovalCommand(command)}`, allowedScopes: ["once"], signal, execute },
 										);
 										return { callId: receipt.callId, status: receipt.status === "succeeded" ? "succeeded" : receipt.reasonCode ?? receipt.status, reasonCode: receipt.reasonCode, summary: receipt.summary };
 									}
@@ -285,7 +292,7 @@ function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 							const publish = (content: Buffer, ref: string): string | undefined => {
 								const store = coding?.results;
 								if (!store) return undefined;
-								const stored = store.store({ callId: `${ref}-${Date.now()}`, scopeRef: ownerScope, content });
+								const stored = store.store({ callId: `${ref}-${Date.now()}`, scopeRef: resultScope, content });
 								return stored.ok && stored.artifactId ? stored.artifactId : undefined;
 							};
 							return textResult(registry.close(jobId, ownerScope, publish));
@@ -322,7 +329,7 @@ function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 					if (!script.trim()) return textResult("参数无效：script 为空。", true);
 					if (Buffer.byteLength(script, "utf8") > MAX_SCRIPT_BYTES) return textResult("脚本超过 64KiB 上限。", true);
 					const output = await executeCodeScript(
-						{ config, cwd: root, backend: resolveEffectiveCodingBackend(config), bashGate: deps.bashGate, timeoutMs: Math.min(deps.timeoutMs, config.jobsTimeoutMs) },
+						{ config, cwd: root, backend: deps.backendFor(root), bashGate: deps.bashGate, timeoutMs: Math.min(deps.timeoutMs, config.jobsTimeoutMs) },
 						{ script, language: input.language === "bash" ? "bash" : undefined, timeoutMs: typeof input.timeoutMs === "number" ? input.timeoutMs : undefined },
 						signal,
 					);
@@ -350,7 +357,7 @@ function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 			if (!store) return textResult("产物存储未接线（当前会话无受管管道）。", true);
 			const artifactId = typeof input.artifactId === "string" ? input.artifactId : "";
 			if (!artifactId) return textResult("参数无效：需要 artifactId。", true);
-			const page = store.readPage(artifactId, { scopeRef: scopeRefOf(config.stateDir, [scope?.botId, scope?.subject, scope?.entry, scope?.chatKey, scope?.taskId]), cursor: typeof input.cursor === "string" ? input.cursor : null });
+			const page = store.readPage(artifactId, { scopeRef: resultScope, cursor: typeof input.cursor === "string" ? input.cursor : null });
 			if (!page.ok) {
 				const reason = page.reason === "unauthorized" ? "该产物不属于当前主体（越权读取返回零数据）" : page.reason === "expired" ? "产物已过期" : page.reason === "not_found" ? "产物不存在或已清理" : page.reason === "invalid_cursor" ? "引用或游标无效" : "读取失败";
 				return textResult(`读取失败：${reason}`, true);
@@ -380,18 +387,19 @@ export function createPiCodingTools(
 	timeoutMs: number,
 	bashGate?: CodingBashGate,
 	coding?: PiCodingInvocation,
+	access?: { chatKey?: string; authorize?: () => boolean; jobInvocation?: PiCodingInvocation },
 ): ToolDefinition[] {
 	const state = new WorkspaceStateManager({ config });
-	const registry = new JobRegistry({
-		config,
-		codingTimeoutMs: timeoutMs,
-		backend: { name: resolveCodingBackend(config).name ?? "local" },
-		review: bashGate?.review,
-		requestApproval: bashGate?.requestApproval,
-		scopeRefOf: (parts) => scopeRefOf(config.stateDir, parts),
-		sensitivePatterns: config.sensitivePatterns,
-		hardDeny: config.shellHardDeny,
-	});
+	const registry = codingJobs(config);
+	const chatKey = access?.chatKey ?? coding?.scope.chatKey ?? access?.jobInvocation?.scope.chatKey;
+	const backendFor = (root: string) => {
+		const backend = resolveEffectiveCodingBackend(config, chatKey ? { chatKey, workspaceRoot: root } : undefined);
+		if (!access?.authorize) return backend;
+		return { ...backend, async run(command: string, opts: Parameters<typeof backend.run>[1]) {
+			if (access.authorize?.() === false) throw new Error("当前会话已无编码权限。");
+			return backend.run(command, opts);
+		} };
+	};
 	/** 受管写入核心：敏感检查 → 版本检查 → capture → 实际写 → recordWrite（fail-closed 顺序）。 */
 	const managedWrite = async (root: string, requested: string, content: string): Promise<void> => {
 		const destination = checkedPath(root, requested, true);
@@ -409,11 +417,11 @@ export function createPiCodingTools(
 	};
 	const rootBox = { value: "" };
 	const deps: ExtendedDeps = {
-		config, timeoutMs, bashGate, state, registry, coding, rootBox,
+		config, timeoutMs, bashGate, state, registry, coding: coding ?? access?.jobInvocation, rootBox, backendFor, authorize: access?.authorize, chatKey,
 		runManaged: async ({ toolName, effect, verb, args, target, signal, actual }) => {
 			const inv = coding?.invocation;
 			const scope = coding?.scope;
-			if (!inv || !scope) return await actual(); // 无管道：行为与 A 一致
+			if (!inv || !scope || toolName === "process_manage" && verb === "submit") return await actual();
 			let captured: ToolResult | undefined;
 			const receipt = await inv.invoke(
 				{ toolId: `minipibot/coding_${toolName}`, verb, effectiveArgs: args, target, backend: resolveCodingBackend(config).name ?? "local", effect },
@@ -482,7 +490,7 @@ export function createPiCodingTools(
 			operations: { async exec(command, _cwd, { signal, timeout, onData }) {
 				const effectiveTimeout = timeout && timeout > 0 ? Math.min(timeout * 1000, timeoutMs) : timeoutMs;
 				// BRD-014 R1：执行上下文快照（请求时记录；批准后 gate 按快照执行——工作区/后端/编码超时预算）。
-				const backend = resolveEffectiveCodingBackend(config);
+				const backend = backendFor(root);
 				const snapshot = {
 					workspaceRoot: root, cwd: root,
 					backend: backend.name ?? "local", backendTarget: backend.approvalTarget,

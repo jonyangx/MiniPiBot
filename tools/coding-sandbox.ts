@@ -116,7 +116,7 @@ export function validateMountHost(
  */
 export function loadSandboxConfig(stateDir: string, opts: { repoDir?: string; sensitivePatterns?: string[] } = {}): SandboxConfig {
 	const file = path.join(stateDir, "sandbox.json");
-	const empty: SandboxConfig = { ro: [], rw: [], mask: [] };
+	const empty: SandboxConfig = { ro: [], rw: [], mask: [...new Set(opts.sensitivePatterns ?? [])].filter(Boolean) };
 	if (!fs.existsSync(file)) return empty;
 	let doc: unknown;
 	try { doc = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) {
@@ -173,8 +173,17 @@ export function sandboxAlias(host: string): string {
  * isGranted/active 供沙箱挂载表构建；grant 供审批放行回调（敏感遮蔽 union 语义不因授权失效——
  * 遮蔽在挂载表构建时对全部授权目录追加，见 buildBwrapArgs）。
  */
+export interface MountAccess {
+	chatKey: string;
+	workspaceRoot: string;
+}
+
+function accessKey(access: MountAccess): string {
+	return JSON.stringify([access.chatKey, realpathSyncSafe(access.workspaceRoot)]);
+}
+
 export class MountAuthority {
-	private readonly dynamic = new Map<string, { rule: SandboxMountRule; expires: number }>();
+	private readonly dynamic = new Map<string, { rule: SandboxMountRule; chatKey: string; scopeKey: string; once: boolean; expires: number }>();
 	private persistent: Array<{ host: string; mode: MountMode; at: number }> | undefined;
 	readonly config: SandboxConfig;
 	private readonly stateDir: string;
@@ -221,21 +230,24 @@ export class MountAuthority {
 
 	/** 黑名单/嵌套校验（request_workspace_mount 工具与 grant 共用；通过返回 realpath）。 */
 	validate(host: string): string {
-		return validateMountHost(host, { stateDir: this.stateDir, repoDir: this.repoDir, taken: this.allHosts(), workspaces: workspaceRootsSafe(this.stateDir) });
+		const target = realpathSyncSafe(host);
+		return validateMountHost(host, { stateDir: this.stateDir, repoDir: this.repoDir,
+			taken: this.allHosts().filter((entry) => entry !== target), workspaces: workspaceRootsSafe(this.stateDir) });
 	}
 
 	private allHosts(): string[] {
-		return [...this.config.ro.map((r) => r.host), ...this.config.rw.map((r) => r.host), ...this.loadPersistent().map((g) => g.host), ...[...this.dynamic.values()].map((d) => d.rule.host)];
+		return [...this.config.ro.map((r) => r.host), ...this.config.rw.map((r) => r.host), ...this.loadPersistent().map((g) => g.host),
+			...[...this.dynamic.values()].filter((entry) => entry.expires > this.now()).map((entry) => entry.rule.host)];
 	}
 
 	/** 该 host 当前是否已授权（静态/动态/持久任一覆盖；目录形式授权不递归子路径——授权按目录粒度）。 */
-	isGranted(host: string): boolean {
+	isGranted(host: string, access?: MountAccess, mode: MountMode = "ro"): boolean {
 		const resolved = realpathSyncSafe(host);
-		return this.active().some((rule) => realpathSyncSafe(rule.host) === resolved);
+		return this.active(access).some((rule) => rule.host === resolved && (mode === "ro" || rule.mode === "rw"));
 	}
 
 	/** 授权生效（审批放行回调）。always → 持久化；once/session → TTL 动态。黑名单/与其他目录嵌套命中抛错；同 host 重复授权是更新不是冲突。 */
-	grant(host: string, mode: MountMode, opts: { scope: "once" | "session" | "always" }): SandboxMountRule {
+	grant(host: string, mode: MountMode, opts: { scope: "once" | "session" | "always"; access?: MountAccess }): SandboxMountRule {
 		const target = realpathSyncSafe(host);
 		const resolved = validateMountHost(host, {
 			stateDir: this.stateDir, repoDir: this.repoDir,
@@ -243,7 +255,6 @@ export class MountAuthority {
 			workspaces: workspaceRootsSafe(this.stateDir),
 		});
 		const rule: SandboxMountRule = { host: resolved, sandbox: sandboxAlias(resolved), mode };
-		this.dynamic.delete(resolved);
 		if (opts.scope === "always") {
 			const list = this.loadPersistent();
 			const existing = list.findIndex((g) => g.host === resolved);
@@ -252,27 +263,61 @@ export class MountAuthority {
 			while (list.length > GRANTS_CAP) list.shift();
 			this.savePersistent();
 		} else {
-			this.dynamic.set(resolved, { rule, expires: this.now() + (opts.scope === "session" ? SESSION_TTL_MS : ONCE_TTL_MS) });
+			if (!opts.access) throw new Error("临时挂载必须绑定会话和工作区。");
+			const scopeKey = accessKey(opts.access);
+			const key = JSON.stringify([scopeKey, resolved]);
+			this.dynamic.delete(key);
+			this.dynamic.set(key, { rule, chatKey: opts.access.chatKey, scopeKey, once: opts.scope === "once", expires: this.now() + (opts.scope === "session" ? SESSION_TTL_MS : ONCE_TTL_MS) });
+			while (this.dynamic.size > GRANTS_CAP) {
+				const oldest = this.dynamic.keys().next();
+				if (oldest.done) break;
+				this.dynamic.delete(oldest.value);
+			}
 		}
 		log.info("[coding-sandbox] mount granted", { host: resolved, mode, scope: opts.scope, sandbox: rule.sandbox });
 		return rule;
 	}
 
 	/** 当前生效的授权挂载（静态 + 动态未过期 + 持久；同 host RW 覆盖 RO；去重）。 */
-	active(): SandboxMountRule[] {
+	active(access?: MountAccess): SandboxMountRule[] {
 		const byHost = new Map<string, SandboxMountRule>();
-		for (const rule of this.config.ro) byHost.set(rule.host, rule);
-		for (const grant of this.loadPersistent()) byHost.set(grant.host, { host: grant.host, sandbox: sandboxAlias(grant.host), mode: grant.mode });
-		for (const [host, entry] of this.dynamic) {
-			if (entry.expires <= this.now()) { this.dynamic.delete(host); continue; }
-			byHost.set(host, entry.rule);
+		const add = (rule: SandboxMountRule) => {
+			try {
+				if (fs.realpathSync(rule.host) !== rule.host) return;
+				if (byHost.get(rule.host)?.mode !== "rw") byHost.set(rule.host, rule);
+			} catch { /* 目录消失或已变更 */ }
+		};
+		for (const rule of [...this.config.ro, ...this.config.rw]) add(rule);
+		for (const grant of this.loadPersistent()) {
+			try {
+				validateMountHost(grant.host, { stateDir: this.stateDir, repoDir: this.repoDir, taken: [] });
+				add({ host: grant.host, sandbox: sandboxAlias(grant.host), mode: grant.mode });
+			} catch { /* 旧授权现已不符合挂载策略 */ }
 		}
-		// RW 覆盖 RO：先按 host 聚合再取最强模式。
-		const modes = new Map<string, MountMode>();
-		for (const rule of byHost.values()) {
-			modes.set(rule.host, rule.mode === "rw" || modes.get(rule.host) === "rw" ? "rw" : "ro");
+		const scoped = access && accessKey(access);
+		for (const [key, entry] of this.dynamic) {
+			if (entry.expires <= this.now()) this.dynamic.delete(key);
+			else if (scoped === entry.scopeKey) add(entry.rule);
 		}
-		return [...byHost.values()].map((rule) => ({ ...rule, mode: modes.get(rule.host)! }));
+		return [...byHost.values()];
+	}
+
+	consumeOnce(access: MountAccess, mounts: SandboxMountRule[]): void {
+		const scoped = accessKey(access);
+		for (const mount of mounts) {
+			const key = JSON.stringify([scoped, mount.host]);
+			if (this.dynamic.get(key)?.once) this.dynamic.delete(key);
+		}
+	}
+
+	revokeChat(chatKey: string): void {
+		for (const [key, entry] of this.dynamic) {
+			if (entry.chatKey === chatKey) this.dynamic.delete(key);
+		}
+	}
+
+	clearTemporary(): void {
+		this.dynamic.clear();
 	}
 
 	/** 授权计数（/status Sandbox 行）。 */
@@ -343,19 +388,27 @@ export function bwrapInvocation(req: BwrapRequest): { program: string; args: str
 		}
 		args.push(mount.mode === "ro" ? "--ro-bind" : "--bind", mount.host, mount.sandbox);
 	}
-	// 第 4 层（必须最后）：敏感遮蔽——授权目录内存在才遮（不存在的文件没有可泄内容）。
+	// 第 4 层（必须最后）：启动前扫描授权目录，遮蔽已有敏感路径。扫描不完整则拒绝启动。
+	let inspected = 0;
 	for (const mount of req.mounts) {
-		let entries: fs.Dirent[] = [];
-		try { entries = fs.readdirSync(mount.host, { withFileTypes: true }); } catch { /* 不可枚举即无可枚举遮蔽 */ }
-		for (const entry of entries) {
-			if (!isMaskedName(entry.name, req.maskPatterns)) continue;
-			const target = `${mount.sandbox}/${entry.name}`;
-			if (entry.isDirectory()) args.push("--tmpfs", target);
-			else args.push("--ro-bind", "/dev/null", target);
-		}
-		// RW 授权目录的 .git/hooks 默认 tmpfs（防植入宿主后续执行的钩子）；workspace 自身不遮（项目自有 pre-commit 是合法工作流）。
-		if (mount.mode === "rw" && fs.existsSync(path.join(mount.host, ".git", "hooks"))) {
-			args.push("--tmpfs", `${mount.sandbox}/.git/hooks`);
+		const directories = [""];
+		while (directories.length) {
+			const relative = directories.pop()!;
+			const dir = fs.opendirSync(path.join(mount.host, relative));
+			try {
+				for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+					if (++inspected > 20_000) throw new Error("授权目录包含过多条目，请缩小挂载范围。");
+					const child = relative ? `${relative}/${entry.name}` : entry.name;
+					const mask = isMaskedName(entry.name, req.maskPatterns) || isMaskedName(child, req.maskPatterns)
+						|| (mount.mode === "rw" && (child === ".git/hooks" || child.endsWith("/.git/hooks")));
+					if (mask) {
+						if (entry.isSymbolicLink()) throw new Error(`无法安全遮蔽授权目录内的符号链接：${child}`);
+						const target = `${mount.sandbox}/${child}`;
+						if (entry.isDirectory()) args.push("--tmpfs", target);
+						else args.push("--ro-bind", "/dev/null", target);
+					} else if (entry.isDirectory()) directories.push(child);
+				}
+			} finally { dir.closeSync(); }
 		}
 	}
 	// 引擎：凭据种子 HOME + 引擎二进制（旧沙箱层 /engine-home + /engine 形态复用）。
@@ -465,29 +518,30 @@ export function resetCodingSandboxCache(): void {
 
 let singleton: CodingSandbox | undefined;
 
-/** 沙箱解析（进程内单例）：auto = Linux+bwrap → on；on = 强制（不可用降级 + error 日志）；off = 门禁直跑。 */
+/** auto 允许按宿主能力降级，on 由执行入口强制隔离，off 显式使用门禁。 */
 export function resolveCodingSandbox(config: AppConfig): CodingSandbox {
-	const key = `${config.sandboxMode}:${config.sandboxNet}:${config.stateDir}`;
+	const key = JSON.stringify([config.sandboxMode, config.sandboxNet, config.codingBackend, config.stateDir, config.repoDir, config.sensitivePatterns]);
 	if (singleton && singletonKey === key) return singleton;
 	const probe = probeBwrap();
 	const authority = new MountAuthority({
-		stateDir: config.stateDir,
+		stateDir: config.stateDir, repoDir: config.repoDir,
 		config: loadSandboxConfig(config.stateDir, { repoDir: config.repoDir, sensitivePatterns: config.sensitivePatterns }),
 	});
 	let active = false;
 	let reason = probe.reason;
 	if (config.sandboxMode === "off") {
 		reason = "已关闭（MINIPIBOT_SANDBOX=off）";
+	} else if (config.codingBackend && config.codingBackend !== "local") {
+		reason = `后端 ${config.codingBackend} 不使用本机 bwrap`;
 	} else if (probe.available) {
 		active = true;
 	} else {
-		// auto 降级与 on 强制不可用同路径：记 error（降级可见，不静默）。
-		log.error("[coding-sandbox] degraded to gate-only:", reason);
+		log.error(config.sandboxMode === "on" ? "[coding-sandbox] required sandbox unavailable:" : "[coding-sandbox] degraded to gate-only:", reason);
 	}
 	const sandbox: CodingSandbox = { active, reason, authority, net: config.sandboxNet };
-	log.info("[coding] sandbox:", active ? `bwrap（grants: ${authority.grantCount()}，net: ${sandbox.net ? "on" : "off"}）` : `gate-only（${reason}）`);
 	singletonKey = key;
 	singleton = sandbox;
+	log.info("[coding] sandbox:", sandboxStatusLine(config));
 	return sandbox;
 }
 
@@ -496,7 +550,7 @@ let singletonKey = "";
 /** /status Sandbox 行（R6 可观测）：bwrap 形态 + 授权数，或降级原因。 */
 export function sandboxStatusLine(config: AppConfig): string {
 	const sandbox = resolveCodingSandbox(config);
-	if (!sandbox.active) return `gate-only（degraded：${sandbox.reason}）`;
+	if (!sandbox.active) return config.sandboxMode === "on" ? `执行已阻止（强制沙箱不可用：${sandbox.reason}）` : `gate-only（degraded：${sandbox.reason}）`;
 	return `bwrap（grants: ${sandbox.authority.grantCount()}，net: ${sandbox.net ? "on" : "off"}）`;
 }
 
@@ -518,16 +572,15 @@ export interface SandboxCapabilities {
 
 /** 按沙箱激活状态输出实际能力（激活 = bwrap 全有；gate-only = 仅进程树终止）。 */
 export function sandboxCapabilities(config: AppConfig): SandboxCapabilities {
-	const active = resolveCodingSandbox(config).active;
+	const sandbox = resolveCodingSandbox(config);
 	const killTree = true; // 平台单点 killTree 三平台可用（POSIX 进程组 / win32 taskkill）
-	if (!active) {
-		const reason = probeBwrap().reason;
+	if (!sandbox.active) {
 		return {
 			filesystemView: false,
 			networkIsolated: false,
 			processIsolation: false,
 			killTree,
-			summary: `gate-only（无文件系统围栏；降级原因：${reason}）`,
+			summary: sandboxStatusLine(config),
 		};
 	}
 	const net = config.sandboxNet;
@@ -545,6 +598,7 @@ export function sandboxCapabilities(config: AppConfig): SandboxCapabilities {
  * 知道「批准 = 命令直接跑在宿主，无围栏兜底」；激活时 undefined（卡片不加噪音）。
  */
 export function gateOnlyApprovalNote(config: AppConfig): string | undefined {
+	if (config.sandboxMode === "on" && !resolveCodingSandbox(config).active) return "强制沙箱不可用，编码执行已阻止。";
 	if (resolveCodingSandbox(config).active) return undefined;
 	return "本机无沙箱兜底：命令将在宿主直接执行（gate-only），审批前请仔细核对命令与路径。";
 }
@@ -557,19 +611,24 @@ export function mountsForRoot(mounts: SandboxMountRule[], root: string): Sandbox
 }
 
 /** local 执行路径的 bwrap 后端（门禁链之后的执行段；wsl/ssh 后端在宿主外执行，不走本后端）。 */
-export function createSandboxCodingBackend(authority: MountAuthority, opts: { net: boolean; maskPatterns?: string[] }): CodingExecutionBackendLike {
+export function createSandboxCodingBackend(authority: MountAuthority, opts: { net: boolean; maskPatterns?: string[]; access?: MountAccess }): CodingExecutionBackendLike {
 	return {
 		name: "sandbox",
 		async run(command, runOpts) {
 			const root = fs.realpathSync(runOpts.cwd);
+			const access = opts.access;
+			if (access && root !== realpathSyncSafe(access.workspaceRoot)) throw new Error("挂载授权绑定的工作区已变化。");
+			runOpts.signal?.throwIfAborted();
+			const mounts = mountsForRoot(authority.active(access), root);
 			const invocation = bwrapInvocation({
 				root,
 				command,
-				mounts: mountsForRoot(authority.active(), root),
+				mounts,
 				maskPatterns: opts.maskPatterns ?? authority.config.mask,
 				net: opts.net,
 				cacheMounts: true,
 			});
+			if (access) authority.consumeOnce(access, mounts);
 			const result = await runProcess(invocation.program, invocation.args, {
 				cwd: root, env: invocation.env, timeoutMs: runOpts.timeoutMs, signal: runOpts.signal, onData: runOpts.onData,
 			});
@@ -596,7 +655,8 @@ export function createRequestWorkspaceMountTool(opts: {
 	stateDir: string;
 	repoDir?: string;
 	/** 审批钩子（assembly 注入 approvalGate.request，kind=mount）：返回授权卡/ack 文本，或 null（会话已放行）。 */
-	requestApproval: (host: string, mode: MountMode, why?: string) => Promise<string | null>;
+	access: () => MountAccess;
+	requestApproval: (host: string, mode: MountMode, why: string | undefined, access: MountAccess) => Promise<string | null>;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -614,10 +674,10 @@ export function createRequestWorkspaceMountTool(opts: {
 	return {
 		name: "request_workspace_mount",
 		label: "Request sandbox directory mount (requires user approval)",
-		description: "Request mounting a host directory into the coding sandbox so bash commands can access it (/ext/<alias>). The user must approve via /approve; sensitive files inside are always masked. Use when a task genuinely needs files outside the workspace (read a reference repo, edit an external config).",
+		description: "Request access to a host directory under /ext/<alias>. The user approves the mount. Existing sensitive paths identified by policy are masked at launch.",
 		promptGuidelines: [
 			"任务确需工作区外的目录（参考外部仓库、修改外部配置）时，用本工具申请挂载：path 给宿主绝对目录，mode 按最小权限选 ro/rw，why 简述理由。授权后在沙箱内以 /ext/<别名> 访问，不要使用宿主原路径。",
-			"系统凭据、MiniPiBot 状态目录、docker socket 等受保护路径会被直接拒绝（不出授权卡）。授权目录内的敏感文件始终被遮蔽，申请 RW 也不会解除。",
+			"系统凭据、MiniPiBot 状态目录和容器接口等受保护路径无法授权。启动前扫描授权目录，遮蔽匹配规则的已有路径。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown) {
@@ -628,16 +688,17 @@ export function createRequestWorkspaceMountTool(opts: {
 			if (!host) return textResult("REJECTED: 请提供要挂载的宿主目录绝对路径。");
 			if (!path.isAbsolute(host)) return textResult(`REJECTED: path 必须是宿主绝对路径：${host}`);
 			try {
-				if (opts.authority.isGranted(host)) {
-					const active = opts.authority.active().find((rule) => rule.host === realpathSyncSafe(host));
+				const access = opts.access();
+				if (opts.authority.isGranted(host, access, mode)) {
+					const active = opts.authority.active(access).find((rule) => rule.host === realpathSyncSafe(host));
 					return textResult(`该目录已在授权挂载表中：${active?.host ?? host} → ${active?.sandbox ?? sandboxAlias(host)}（${active?.mode ?? mode}），沙箱内直接以 ${active?.sandbox ?? sandboxAlias(host)} 访问即可。`);
 				}
 				// 预校验（黑名单/嵌套/存在性）：直接拒绝的路径不出授权卡（不可经审批放行）。
 				const resolved = validateMountHost(host, { stateDir: opts.stateDir, repoDir: opts.repoDir, taken: [], workspaces: workspaceRootsSafe(opts.stateDir) });
-				const card = await opts.requestApproval(resolved, mode, why);
+				const card = await opts.requestApproval(resolved, mode, why, access);
 				if (card !== null) return textResult(card);
 				// null = 会话作用域已放行（同目录同会话不再出卡）→ 记会话授权并确认。
-				const rule = opts.authority.grant(resolved, mode, { scope: "session" });
+				const rule = opts.authority.grant(resolved, mode, { scope: "session", access });
 				return textResult(`${"✅"} 已放行（会话作用域）：${rule.host} → ${rule.sandbox}（${rule.mode}）。沙箱内以 ${rule.sandbox} 访问。`);
 			} catch (error) {
 				return textResult(`REJECTED: ${(error as Error).message}`);

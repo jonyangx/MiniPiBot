@@ -20,6 +20,7 @@ import {
 	sandboxCapabilities,
 	validateMountHost,
 } from "../../tools/coding-sandbox.ts";
+import { resolveEffectiveCodingBackend } from "../../tools/coding-backend.ts";
 import { fakeConfig } from "../helpers.ts";
 
 /**
@@ -233,21 +234,22 @@ test("R5: 外部引擎同轨——/engine-home + /engine 形态、HOME 钉 /engi
 test("R3: MountAuthority——once/session TTL、always 持久化、RW 覆盖 RO、黑名单拒、cap 100", (t) => {
 	const { state, ext } = fixture(t);
 	let now = 1000;
+	const access = { chatKey: "bot:u:owner", workspaceRoot: mkdir(state, "workspace") };
 	const authority = new MountAuthority({ stateDir: state, config: { ro: [], rw: [], mask: [] }, now: () => now });
 	const grantDir = mkdir(ext, "g");
-	const rule = authority.grant(grantDir, "ro", { scope: "once" });
-	assert.ok(authority.isGranted(grantDir));
+	const rule = authority.grant(grantDir, "ro", { scope: "once", access });
+	assert.ok(authority.isGranted(grantDir, access));
 	assert.match(rule.sandbox, /^\/ext\//);
 	assert.equal(sandboxAlias(grantDir), rule.sandbox, "同 host 恒定别名");
 	// once TTL 过期
 	now += 10 * 60_000 + 1;
-	assert.equal(authority.isGranted(grantDir), false, "once 超时失效");
+	assert.equal(authority.isGranted(grantDir, access), false, "once 超时失效");
 	// session TTL
-	authority.grant(grantDir, "ro", { scope: "session" });
+	authority.grant(grantDir, "ro", { scope: "session", access });
 	now += 29 * 60_000;
-	assert.ok(authority.isGranted(grantDir));
+	assert.ok(authority.isGranted(grantDir, access));
 	now += 2 * 60_000;
-	assert.equal(authority.isGranted(grantDir), false, "session 30min 失效");
+	assert.equal(authority.isGranted(grantDir, access), false, "session 30min 失效");
 	// always 持久化（BRD-006 R6：config.json sandbox.grants），跨实例生效
 	authority.grant(grantDir, "rw", { scope: "always" });
 	assert.match(fs.readFileSync(path.join(state, "config.json"), "utf8"), /grant/);
@@ -260,10 +262,10 @@ test("R3: MountAuthority——once/session TTL、always 持久化、RW 覆盖 RO
 		stateDir: state,
 		config: { ro: [{ host, sandbox: "/ext/static", mode: "ro" }], rw: [], mask: [] },
 	});
-	roThenRw.grant(grantDir, "rw", { scope: "session" });
-	assert.equal(roThenRw.active().find((r) => r.host === host)?.mode, "rw", "动态 RW 覆盖静态 RO");
+	roThenRw.grant(grantDir, "rw", { scope: "session", access });
+	assert.equal(roThenRw.active(access).find((r) => r.host === host)?.mode, "rw", "动态 RW 覆盖静态 RO");
 	// 黑名单拒（stateDir 自身）
-	assert.throws(() => authority.grant(state, "ro", { scope: "once" }), /黑名单/);
+	assert.throws(() => authority.grant(state, "ro", { scope: "once", access }), /黑名单/);
 	// cap 100：持久化列表截断
 	for (let i = 0; i < 103; i++) authority.grant(mkdir(ext, `g${i}`), "ro", { scope: "always" });
 	const persisted = JSON.parse(fs.readFileSync(path.join(state, "config.json"), "utf8")) as { sandbox?: { grants?: unknown[] } };
@@ -273,6 +275,7 @@ test("R3: MountAuthority——once/session TTL、always 持久化、RW 覆盖 RO
 test("R3: request_workspace_mount 工具——已授权短路、黑名单直拒无卡、出卡、null 记会话", async (t) => {
 	const { state, ext } = fixture(t);
 	const granted = mkdir(ext, "already");
+	const access = { chatKey: "bot:u:owner", workspaceRoot: mkdir(state, "workspace") };
 	const authority = new MountAuthority({
 		stateDir: state,
 		config: { ro: [{ host: fs.realpathSync(granted), sandbox: "/ext/already", mode: "ro" }], rw: [], mask: [] },
@@ -282,6 +285,7 @@ test("R3: request_workspace_mount 工具——已授权短路、黑名单直拒�
 	const tool = createRequestWorkspaceMountTool({
 		authority,
 		stateDir: state,
+		access: () => access,
 		requestApproval: async (host, mode) => {
 			if (nextNull) return null;
 			cards.push({ host, mode });
@@ -309,7 +313,7 @@ test("R3: request_workspace_mount 工具——已授权短路、黑名单直拒�
 	const need2 = mkdir(ext, "need2");
 	const sessionReply = await execute("id", { path: need2, mode: "ro" });
 	assert.match(sessionReply.content[0].text, /会话作用域/);
-	assert.ok(authority.isGranted(need2));
+	assert.ok(authority.isGranted(need2, access));
 	// 相对路径拒
 	const rel = await execute("id", { path: "relative/path", mode: "ro" });
 	assert.match(rel.content[0].text, /REJECTED/);
@@ -428,4 +432,33 @@ test("R5.4: gateOnlyApprovalNote——gate-only 出提示、激活返回 undefin
 	assert.match(gateOnlyApprovalNote(config) ?? "", /无沙箱兜底/);
 	resetCodingSandboxCache();
 	void state;
+});
+
+test("临时挂载绑定原会话和工作区，单次授权只供一次执行", (t) => {
+	const { state, ext } = fixture(t);
+	const authority = new MountAuthority({ stateDir: state, config: loadSandboxConfig(state) });
+	const access = { chatKey: "bot:u:owner", workspaceRoot: mkdir(state, "workspace") };
+	const host = mkdir(ext, "reference");
+	const rule = authority.grant(host, "ro", { scope: "once", access });
+	assert.equal(authority.isGranted(host), false);
+	assert.equal(authority.isGranted(host, { ...access, chatKey: "bot:u:other" }), false);
+	assert.equal(authority.isGranted(host, { ...access, workspaceRoot: mkdir(state, "other") }), false);
+	assert.ok(authority.isGranted(host, access));
+	authority.consumeOnce(access, [rule]);
+	assert.equal(authority.isGranted(host, access), false);
+});
+
+test("缺失沙箱配置仍保留默认遮蔽", (t) => {
+	const { state } = fixture(t);
+	assert.deepEqual(loadSandboxConfig(state, { sensitivePatterns: [".env"] }).mask, [".env"]);
+});
+
+test("强制沙箱在探测失败时拒绝解析执行后端", (t) => {
+	const { state } = fixture(t);
+	resetCodingSandboxCache();
+	t.after(resetCodingSandboxCache);
+	probeBwrap("linux", { exists: () => false });
+	const config = { ...fakeConfig(state), sandboxMode: "on" } as const;
+	assert.throws(() => resolveEffectiveCodingBackend(config), /强制沙箱不可用/);
+	assert.match(sandboxStatusLine(config), /执行已阻止/);
 });

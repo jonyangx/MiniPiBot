@@ -1,0 +1,568 @@
+/** 审批、技能采纳与宿主续跑的装配级验证。 */
+
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
+import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalOutcomeEvent } from "../src/chat/approval.ts";
+import { createBotRuntime, type TurnSession } from "../src/agent/session.ts";
+import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
+import { ChatRouter } from "../src/chat/router.ts";
+import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
+import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
+import { fakeConfig } from "./helpers.ts";
+import { WeComBotClient } from "../src/channel/wecom.ts";
+import { buildApprovalStack } from "../src/ops/serve-approval.ts";
+import { buildBackgroundServices } from "../src/ops/serve-background.ts";
+
+test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-approval-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const executed: string[] = [];
+	const pushed: { chatKey: string; text: string }[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => { executed.push(command); return `ran:${command}`; },
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+		const prompt = await execute("id", { command: "node -v" });
+		// R2：卡片由宿主直推通道；工具结果改简短回执（模型知情但不转述卡体）
+		assert.match(prompt.content[0].text, /审批卡已直接发送给用户/);
+		assert.match(prompt.content[0].text, /\/approve/);
+		assert.doesNotMatch(prompt.content[0].text, /仅本次执行/, "工具结果不含完整卡体");
+		assert.equal(pushed.length, 1, "审批卡直推通道");
+		assert.equal(pushed[0].chatKey, key);
+		assert.match(pushed[0].text, /想执行以下命令，需要你的确认/);
+		assert.match(pushed[0].text, /node -v/);
+		assert.deepEqual(executed, []);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /ran:node -v/);
+		assert.deepEqual(executed, ["node -v"]);
+		// 一次性作用域：同命令再次执行需重新批准
+		assert.match((await execute("id", { command: "node -v" })).content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["node -v"]);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session")) ?? "", /ran:node -v/);
+		assert.deepEqual(executed, ["node -v", "node -v"]);
+		// 会话作用域：同命令免批，由 bash 工具直行（不经 Gate 执行器）
+		const third = await execute("id", { command: "node -v" });
+		assert.doesNotMatch(third.content[0].text, /\/approve/);
+		assert.deepEqual(executed, ["node -v", "node -v"]);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提交修订稿 → 重新审批 → 核验产物", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-script-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const outputFile = path.join(dir, "report.txt");
+	const revised = "printf 'approval-flow-ok\\n' > report.txt\ngrep -Fx approval-flow-ok report.txt";
+	const repairPrompts: string[] = [];
+	const outcomes: ApprovalOutcomeEvent[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		onOutcome: (e) => outcomes.push(e),
+		executeScript: (script) => executeShellScript({ tmpDir: config.tmpDir, cwd: dir, timeoutMs: 5_000 }, script),
+		repairScript: createScriptRepair(async (prompt) => {
+			repairPrompts.push(prompt);
+			return JSON.stringify({ diagnosis: "输入文件不存在，直接生成并检查报告", script: revised });
+		}, {}),
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		assert.equal(resource.trust, "admin", "资源应携带信任档位（/status 展示用）");
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { script: string; goal: string }) => Promise<{ content: { text: string }[] }>;
+		assert.match(session.systemPrompt, /脚本执行异常时/);
+		const card = await execute("id", { script: "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
+		assert.match(card.content[0].text, /想执行以下脚本，需要你的确认/);
+		assert.match(card.content[0].text, /```bash/);
+		assert.equal(existsSync(outputFile), false, "审批前没有产物");
+		const failed = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(failed ?? "", /退出码 1/);
+		assert.match(failed ?? "", /输入文件不存在，直接生成并检查报告/);
+		assert.ok(failed?.includes(revised));
+		assert.match(repairPrompts[0]!, /报告包含 approval-flow-ok/);
+		assert.match(repairPrompts[0]!, /missing-input.*No such file/);
+		assert.equal(readFileSync(outputFile, "utf8"), "", "修订稿在再次批准前尚未执行");
+		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		assert.match(reply ?? "", /脚本已执行完成/);
+		assert.ok(!reply?.includes("approval-flow-ok"), "2026-12 输出纪律：用户直答只发简短回执，不内联脚本输出原文");
+		const executed = outcomes.find((e) => e.kind === "executed" && e.pendingKind === "script");
+		assert.ok(executed?.result?.includes("approval-flow-ok"), "脚本输出经 modelResult 进结局 note（续跑轮模型总结的数据源）");
+		assert.equal(readFileSync(outputFile, "utf8"), "approval-flow-ok\n");
+		assert.equal(repairPrompts.length, 1);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: skill 反思闭环——提案推送 → /skill adopt → 后台构建推送 → 新会话复用", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-skill-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.skillReflectionTurns = 2;
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:u1";
+	const notified: Array<{ chatKey: string; text: string }> = [];
+	const reflection = new SkillReflection({
+		config,
+		ask: async (prompt) => {
+			assert.match(prompt, /查一下深圳天气/);
+			assert.match(prompt, /再查一次深圳天气/);
+			return JSON.stringify({ proposals: [{
+				skillName: "weather-report",
+				title: "天气查询",
+				evidence: "两次用户请求查询深圳天气",
+				summary: "用 open-meteo 固定 API 查询天气并翻译成人话的流程",
+				draft: "## 何时使用\n用户问天气时。\n## 步骤\n1. fetch_url 调 open-meteo\n2. 解析 current 字段并总结\n```bash\necho weather-skill-ok\n```",
+			}] });
+		},
+		notify: async (chatKey, text) => { notified.push({ chatKey, text }); },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, skillReflection: reflection });
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		commands: [...defaultCommands(), skillCommand(reflection)],
+		create: async () => resource,
+	});
+	(resource.session as AgentSession).agent.streamFunction = (model) => {
+		const output = createAssistantMessageEventStream();
+		output.end({
+			role: "assistant", content: [{ type: "text", text: "天气查询结果" }],
+			api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		});
+		return output;
+	};
+	try {
+		assert.equal(await router.handle(key, "查一下深圳天气", meta), "天气查询结果");
+		assert.equal(notified.length, 0);
+		assert.equal(await router.handle(key, "再查一次深圳天气", meta), "天气查询结果");
+		assert.equal(notified.length, 1);
+		assert.match(notified[0]!.text, /weather-report/);
+		assert.match(notified[0]!.text, /\/skill adopt/);
+		const reply = await router.handle(key, "/skill adopt", meta);
+		assert.match(reply, /将在后台构建/);
+		assert.equal(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), false);
+		await reflection.waitForBuilds();
+		assert.equal(notified[1]?.chatKey, key);
+		assert.match(notified[1]?.text ?? "", /已创建 skill「weather-report」/);
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), "宿主应构建 SKILL.md");
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "script.sh")), "带 bash 围栏的草稿应落 script.sh");
+		assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-skill-ok", "脚本哈希绑定可读回");
+		// 4) 复用闭环：新会话自动加载该 skill（进入系统提示，后续对话可直接照做）
+		const fresh = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, fresh: true });
+		try {
+			assert.ok((fresh.session as AgentSession).systemPrompt.includes("weather-report"), "新会话应加载新 skill");
+		} finally { fresh.detach?.(); await fresh.session.dispose(); fresh.shutdown?.(); }
+	} finally { await router.disposeAll(); }
+});
+
+test("e2e: 复杂轮轨迹反思——真实 agent 循环工具调用 ≥ 阈值 → settle 触发复盘 → 轨迹摘要进提案 prompt", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-trace-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.skillReflectionToolCalls = 1; // 单次未知工具调用即过阈值（e2e 可驱动）
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "u1" };
+	const key = "bot:u:u1-trace";
+	const prompts: string[] = [];
+	const notified: Array<{ chatKey: string; text: string }> = [];
+	const reflection = new SkillReflection({
+		config,
+		ask: async (prompt) => {
+			prompts.push(prompt);
+			return JSON.stringify({ proposals: [{
+				skillName: "trace-review-skill",
+				title: "复杂任务复盘",
+				evidence: "单轮工具调用触发轨迹反思",
+				summary: "从执行轨迹提炼的固定流程",
+				draft: "## 何时使用\n同类复杂任务。\n## 注意事项\nghost_tool 不存在，先确认工具名。",
+			}] });
+		},
+		notify: async (chatKey, text) => { notified.push({ chatKey, text }); },
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, skillReflection: reflection });
+	const router = new ChatRouter({
+		ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000,
+		modelRuntime: runtime.modelRuntime,
+		commands: [...defaultCommands()],
+		create: async () => resource,
+	});
+	// 真实 agent 循环：第一次模型请求返回 toolCall（未知工具）→ SDK 执行失败（isError toolResult）
+	// → 循环二次请求 → 返回最终文本。settle 时 transcript 含完整工具轨迹。
+	let modelRequests = 0;
+	(resource.session as AgentSession).agent.streamFunction = (model) => {
+		modelRequests++;
+		const output = createAssistantMessageEventStream();
+		if (modelRequests === 1) {
+			output.end({
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_1", name: "ghost_tool", arguments: {} }],
+				api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse", timestamp: Date.now(),
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			});
+		} else {
+			output.end({
+				role: "assistant", content: [{ type: "text", text: "工具不可用，我直接回答" }],
+				api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			});
+		}
+		return output;
+	};
+	try {
+		const answer = await router.handle(key, "帮我整理这份复杂资料", meta);
+		assert.match(answer, /工具不可用/);
+		assert.equal(modelRequests, 2, "agent 循环两跳：toolCall → 工具失败 → 最终回答");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(prompts.length, 1, "复杂轮 settle 即触发轨迹反思（不等轮数节奏）");
+		assert.match(prompts[0]!, /执行轨迹摘要/);
+		assert.match(prompts[0]!, /"ghost_tool":1/, "transcript 提取的工具计数进 prompt");
+		assert.match(prompts[0]!, /帮我整理这份复杂资料/, "本轮请求作为证据进 prompt");
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(notified.length, 1, "提案经同一管线推送");
+		assert.match(notified[0]!.text, /trace-review-skill/);
+		assert.match(notified[0]!.text, /\/skill adopt/);
+	} finally { await router.disposeAll(); }
+});
+
+test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→ 哈希绑定 → 管理员会话直接执行", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-adopt-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+
+	// 1) 反思产出带 bash 围栏的提案 → 用户采纳（采纳即审批，脚本哈希绑定）
+	const reflection = new SkillReflection({
+		config,
+		ask: async () => JSON.stringify({ proposals: [{
+			skillName: "disk-report",
+			title: "磁盘报告",
+			evidence: "记忆中多次磁盘使用查询",
+			summary: "固定脚本汇总磁盘并输出",
+			draft: "## 步骤\n查询磁盘。\n```bash\necho adopted-skill-ok\n```",
+		}] }),
+		notify: async () => {},
+	});
+	await reflection.reflect(key, { appendSystemPrompt: ["用户每周问磁盘使用"] });
+	assert.match(reflection.adopt(key), /将在后台构建/);
+	await reflection.waitForBuilds();
+	assert.equal(readAdoptedScript(config, "disk-report"), "echo adopted-skill-ok");
+
+	// 2) 审批模式管理员会话：run_adopted_skill 直接执行（无审批卡环节）
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		const result = await execute("id", { skillName: "disk-report" });
+		assert.match(result.content[0].text, /adopted-skill-ok/, "采纳脚本免审批直接执行");
+		// 3) 未采纳名字 → 引导文案（不执行）
+		const miss = await execute("id", { skillName: "not-adopted" });
+		assert.match(miss.content[0].text, /未找到可执行的已采纳脚本/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+
+	// 4) 篡改脚本（内容漂移）→ 哈希不匹配 → 拒绝执行（防 TOCTOU）
+	const script = path.join(dir, "skills", "disk-report", "script.sh");
+	writeFileSync(script, "echo tampered");
+	const gate2 = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const drifted = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate2 });
+	try {
+		const tool = (drifted.session as AgentSession).agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		const result = await execute("id", { skillName: "disk-report" });
+		assert.match(result.content[0].text, /未找到可执行的已采纳脚本.*内容已被修改/);
+		assert.doesNotMatch(result.content[0].text, /tampered/, "漂移脚本不执行");
+	} finally { drifted.detach?.(); await drifted.session.dispose(); drifted.shutdown?.(); }
+});
+
+/**
+ * BRD-001 审批闭环（装配级，serve.ts 同款接线形状）：
+ * R2 卡片宿主直推（轮超时/轮内覆盖场景用户仍可见）→ R3 pending 感知注入下一轮输入
+ * → /approve 执行 → R1 结局回注会话（下一轮模型上下文含回执，不再重提/声称等待批准）。
+ */
+test("e2e: BRD-001 审批闭环——直推卡、pending 感知、结局回注会话", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-brd001-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-brd001";
+	const pushed: { chatKey: string; text: string }[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+		// serve.ts 同款接线（router 在下方声明，回调仅在运行时触发）：R1 结局 → router.note
+		onOutcome: (event) => router.note(event.chatKey, approvalOutcomeNote(event)),
+	});
+	// prompt 输入捕获会话（验证注入文本进入模型上下文 = 会被持久化到 JSONL）
+	const prompts: string[] = [];
+	const listeners = new Set<Parameters<TurnSession["subscribe"]>[0]>();
+	const capture: TurnSession = {
+		sessionManager: { getSessionId: () => "capture", getSessionFile: () => undefined } as never,
+		getContextUsage: () => undefined,
+		messages: [],
+		subscribe: ((h: Parameters<TurnSession["subscribe"]>[0]) => { listeners.add(h); return () => { listeners.delete(h); }; }) as TurnSession["subscribe"],
+		prompt: (async (text: string) => {
+			prompts.push(text);
+			for (const h of listeners) h({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `ack#${prompts.length}` }] } } as Parameters<typeof h>[0]);
+		}) as TurnSession["prompt"],
+		abort: (async () => {}) as TurnSession["abort"],
+		waitForIdle: (async () => {}) as TurnSession["waitForIdle"],
+		dispose: (async () => {}) as TurnSession["dispose"],
+	};
+	// serve.ts 同款接线：pendingNotice → gate.describePending
+	const router = new ChatRouter({
+		ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		pendingNotice: (k) => gate.describePending(k),
+		create: async () => ({ session: capture }),
+	});
+	t.after(() => router.disposeAll());
+
+	// 1) 真实会话的 bash 工具实例发起审批（卡片直推，pending 建立）
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+		const ack = await execute("id", { command: "node -v" });
+		assert.match(ack.content[0].text, /审批卡已直接发送给用户/);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+	assert.equal(pushed.length, 1);
+	assert.match(pushed[0].text, /node -v/, "用户直接收到卡片（不依赖模型转述）");
+
+	// 2) R3：pending 存在时，下一条消息的模型输入带待批感知（摘要+剩余时间）
+	await router.handle(key, "今天天气如何？", meta);
+	assert.equal(prompts.length, 1);
+	assert.match(prompts[0]!, /待批审批等待用户处理/, "pending 感知注入");
+	assert.match(prompts[0]!, /node -v/);
+	assert.match(prompts[0]!, /秒后自动取消/);
+	assert.match(prompts[0]!, /今天天气如何？/);
+
+	// 3) 用户 /approve（serve 形态：门拦截、不经 router）→ 执行 + R1 结局回调 → router.note
+	const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+	assert.match(reply ?? "", /ran:node -v/);
+
+	// 4) R1：下一轮模型上下文包含结局（已批准执行+回执摘要+不重提约束）
+	await router.handle(key, "结果怎么样了？", meta);
+	assert.equal(prompts.length, 2);
+	assert.match(prompts[1]!, /审批动态|已被用户批准并已执行/, "结局摘要注入（approvalOutcomeNote）");
+	assert.match(prompts[1]!, /ran:node -v/, "回执随通知进模型上下文");
+	assert.match(prompts[1]!, /不要重复提交或重新执行该请求/, "明确不重提约束");
+	assert.doesNotMatch(prompts[1]!, /待批审批等待用户处理/, "pending 已处理，不再提示");
+	assert.match(prompts[1]!, /结果怎么样了？/);
+});
+
+/**
+ * BRD-009 审批执行后 resume 自动续跑（装配级，serve.ts 同款接线形状）：
+ * executed（command）→ gate.execute（R3 双形态回执）→ onOutcome → router.note + router.resume
+ * → 空闲 slot 立即起轮 → withNotices 单点注入（结局 note + RESUME_ENVELOPE 信封 + 续跑标签）
+ * 进真实 SDK 会话（JSONL transcript 可验）；denied 仅被动 note——无新轮、transcript 无新增。
+ */
+test("e2e: BRD-009 审批执行后 resume 自动续跑（宿主事件信封注入真实会话）；denied 不唤醒", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-resume-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.bashAllowlist = ["echo *"];
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const pushed: { chatKey: string; text: string }[] = [];
+	const resumed: string[] = [];
+	const resumeSettled: Promise<void>[] = [];
+	let captured: Awaited<ReturnType<typeof createChatResource>> | undefined;
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		// serve.ts 同款 R3 双形态回执（短输出不落盘，modelResult 留空走既有截断链）
+		execute: async (command) => formatExecutedReply({
+			command, output: `ran:${command}`, ok: true,
+			stateDir: dir, maxChars: config.toolResultMaxChars,
+		}),
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+		// BRD-009 R4：ack 文案按唤醒开关如实描述（读点每次取值，热加载即时反映）
+		resumeNotify: () => config.approvalResume,
+		// serve.ts 同款接线（router 在下方声明，回调仅在运行时触发）：R1 结局 → router.note；
+		// BRD-009 R2/R5：分类唤醒（executed: command/script/mount + expired）+ 总开关。
+		onOutcome: (event) => {
+			router.note(event.chatKey, approvalOutcomeNote(event));
+			if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
+			const settled = router.resume(event.chatKey).then((reply) => {
+				if (reply) resumed.push(reply);
+			}).catch(() => {});
+			resumeSettled.push(settled);
+		},
+	});
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 2,
+		timeoutMs: 300, // 无网络轮尽快超时收敛
+		create: async (k, m) => {
+			captured = await createChatResource(config, runtime, { key: k, meta: m, trust: "admin", toolset, approvalGate: gate });
+			return captured;
+		},
+	});
+	t.after(() => router.disposeAll());
+
+	// 1) 命令轮直答建 slot（无 LLM 开销）→ 真会话 bash 工具触发审批卡（R2 直推 + R4 ack 预告续跑）
+	assert.match(await router.handle(key, "/status", meta), /Session ID:/);
+	const session = captured!.session as AgentSession;
+	const tool = session.agent.state.tools.find((tool) => tool.name === "run_whitelisted_command")!;
+	const execute = tool.execute as unknown as
+		(id: string, params: { command: string }) => Promise<{ content: { text: string }[] }>;
+	const ack = await execute("id", { command: "node -v" });
+	assert.match(ack.content[0].text, /审批卡已直接发送给用户/);
+	assert.match(ack.content[0].text, /自动唤醒你一轮/, "R4：唤醒开启时 ack 如实预告自动续跑");
+	assert.equal(pushed.length, 1, "审批卡直推通道");
+	assert.match(pushed[0].text, /node -v/);
+	assert.match(pushed[0].text, /\/approve/);
+
+	// 2) /approve → R3 输出纪律：用户直答只发简短回执 + executed 唤醒 resume 自动起轮（无网络 → 有界文案）
+	const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
+	assert.match(reply ?? "", /已执行：node -v/, "2026-12 输出纪律：用户直答只发简短回执");
+	assert.ok(!reply?.includes("ran:"), "输出原文不再内联给用户（经 modelResult → 结局 note → 续跑轮总结）");
+	await Promise.all(resumeSettled);
+	assert.ok(resumed.length >= 1, "executed 应自动拉起一轮 resume");
+	assert.ok(resumed[0].length > 0, "resume 轮答复非空（超时/空回复兜底文案）");
+
+	// 3) transcript 断言（核心装配级证据）：结局 note + 宿主信封 + 续跑标签经 withNotices 进真实会话 JSONL
+	await new Promise((r) => setTimeout(r, 120)); // 等 abort 收尾写盘落定，取干净基线
+	const transcript = captured!.transcriptFile?.();
+	assert.ok(transcript, "持久会话应有 transcript 文件");
+	const jsonl = readFileSync(transcript, "utf8");
+	assert.match(jsonl, /已被用户批准并已执行/, "approvalOutcomeNote 结局摘要进会话");
+	assert.match(jsonl, /宿主事件通知到达/, "RESUME_ENVELOPE 信封进会话");
+	assert.match(jsonl, /【宿主事件 · 自动续跑，非用户发言】/, "resume 输入标签进会话（withNotices 单点注入）");
+
+	// 4) denied 不唤醒：第二张卡（R5 只读清单外的命令才出卡）→ /deny → 仅被动 note，无新轮
+	const denyAck = await execute("id", { command: "touch denied-probe.tmp" });
+	assert.match(denyAck.content[0].text, /审批卡已直接发送给用户/);
+	assert.equal(pushed.length, 2, "第二张卡直推");
+	const denyReply = await gate.handleText({ ...meta, chatKey: key }, "/deny");
+	assert.match(denyReply ?? "", /已取消/);
+	await Promise.all(resumeSettled); // 无新增，立即返回
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(resumeSettled.length, 1, "denied 不触发 resume");
+	assert.equal(resumed.length, 1, "denied 无新轮");
+	assert.equal(readFileSync(transcript, "utf8"), jsonl, "denied 仅被动 note：transcript 无新增");
+});
+
+test("e2e: 恢复审批在通道就绪后推送原文，并告知试跑和计划已作废", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-approval-boot-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = { ...fakeConfig(dir), adminUserids: ["admin"] };
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const client = new WeComBotClient({ botId: "bot", secret: "test-secret" });
+	const pushes: [string, string][] = [];
+	t.mock.method(client, "pushMarkdown", async (userid: string, message: string) => { pushes.push([userid, message]); });
+	const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
+	const stack = () => buildApprovalStack({
+		config, runtime, client, scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+		getRouter: () => { throw new Error("没有需要唤醒的对话"); },
+		getSelfRepair: () => undefined,
+		emitHook: () => {},
+	});
+	const first = stack();
+	const gate = first.approvalGate!;
+	const command = "printf '%s' 'kept  verbatim'";
+	await gate.request(meta, command, { snapshot: {
+		workspaceRoot: dir, cwd: dir, backend: "wsl", backendTarget: "fixture-target", backendTargetLabel: "Ubuntu Dev", timeoutMs: 1000,
+	} });
+	await gate.request(meta, "示例计划", { kind: "plan", plan: { workspaceRoot: dir, goal: "示例计划", steps: [], expectedCommands: ["npm test"], paths: [] } });
+	await gate.requestScriptTrial(meta, "printf trial", async () => "试跑");
+	await gate.close();
+
+	const restarted = stack();
+	t.after(() => restarted.approvalGate?.close());
+	pushes.length = 0;
+	restarted.restoreOnBoot();
+	assert.equal(restarted.approvalGate?.pendingCount(meta.chatKey), 1);
+	assert.equal(pushes.length, 0, "启动恢复阶段不推送");
+	await restarted.notifyRecovered();
+	assert.equal(pushes.length, 1);
+	assert.equal(pushes[0]![0], "admin");
+	assert.ok(pushes[0]![1].includes(command), "恢复通知保留完整命令");
+	assert.match(pushes[0]![1], /后端 wsl Ubuntu Dev/);
+	assert.match(pushes[0]![1], /plan 已作废/);
+	assert.match(pushes[0]![1], /script 已作废/);
+	await restarted.notifyRecovered();
+	assert.equal(pushes.length, 1, "重复认证不重发成功送达的通知");
+});
+
+test("e2e: 受管定时任务试跑后，经原单聊审批 ID 启用", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-workflow-approval-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["alice", "bob"];
+	config.wecom.botId = "bot";
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const provider = fauxProvider({ provider: "workflow-test" });
+	provider.setResponses([fauxAssistantMessage("试跑结果")]);
+	runtime.modelRuntime.registerNativeProvider(provider.provider);
+	const approvalGate = new ApprovalGate({ stateDir: dir, isAllowed: (meta) => trustFor(meta, config) === "admin", execute: async () => "" });
+	const { workflowManager, scheduler } = buildBackgroundServices({
+		config, appVersion: "test", runtime: { ...runtime, model: provider.getModel() }, toolset: buildChatToolset(config),
+		client: null, approvalGate, scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+	});
+	t.after(async () => { scheduler.stop(); await workflowManager.close(); await approvalGate.close(); });
+	const scope = { owner: "alice", botId: "bot", chatKey: "bot:u:alice" };
+	const created = await workflowManager.manage(scope, { op: "create", schedule: "每天8点整理清单", prompt: "整理清单", executionScope: "text_only" });
+	const draftId = /草稿 (\S{8})/.exec(created)![1];
+	const draft = workflowManager.draftFor(scope.owner, draftId)!;
+	await workflowManager.manage(scope, { op: "trial", draftId, revision: draft.revision });
+	await workflowManager.waitForIdle();
+	assert.ok(draft.trialRunId);
+	const card = await workflowManager.manage(scope, { op: "request_enable", draftId, revision: draft.revision, trialRunId: draft.trialRunId });
+	const approvalId = /\/approve ([0-9a-f-]{36})/.exec(card)?.[1];
+	assert.ok(approvalId);
+	assert.match(await approvalGate.handleText({ chatKey: "bot:u:bob", fromUserid: "bob", isGroup: false }, `/approve ${approvalId}`) ?? "", /无效/);
+	assert.equal(workflowManager.runStore.load().managedJobs?.length ?? 0, 0);
+	assert.match(await approvalGate.handleText({ chatKey: scope.chatKey, fromUserid: scope.owner, isGroup: false }, `/approve ${approvalId}`) ?? "", /已启用/);
+	assert.equal(workflowManager.runStore.load().managedJobs?.[0].executionScope, "text_only");
+});

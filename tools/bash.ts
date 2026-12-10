@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
+import { hostShellEnv, normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
 import { spillResult } from "../src/infra/spillover.ts";
 
 const execFileP = promisify(execFile);
@@ -138,7 +138,7 @@ const READ_ONLY_SIMPLE = new Set([
 	"ls", "pwd", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "free", "ps", "uptime",
 	"who", "w", "whoami", "id", "groups", "uname", "arch", "nproc", "lscpu", "lsblk",
 	"pidof", "pgrep", "vmstat", "iostat", "lsof", "ss", "netstat",
-	"printenv", "which", "whereis", "locale",
+	"which", "whereis", "locale",
 	"echo", "printf", "seq", "sleep", "true", "false",
 	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
 	"md5sum", "sha1sum", "sha256sum", "cksum", "basename", "dirname", "readlink", "realpath",
@@ -283,7 +283,7 @@ export function classifyCommand(
 	command: string,
 	opts: {
 		allowlist: string[]; sensitivePatterns?: string[]; hardDeny?: string[]; needsApproval?: boolean;
-		platform?: ClassifierPlatform;
+		platform?: ClassifierPlatform; allowReadOnly?: boolean;
 	},
 ): CommandVerdict {
 	const platform = opts.platform ?? "posix";
@@ -299,7 +299,7 @@ export function classifyCommand(
 	if (matchesAllowlist(platform === "windows" ? cmd : command, opts.allowlist, platform)) return "run";
 	// R5 内置只读放行（BRD-001）：ls/cat/grep 等无副作用诊断命令免审免卡，
 	// 在白名单与 reviewer/审批之前直接放行；敏感/硬拒/穿越已在上方先行拦截。
-	if (matchesReadOnly(cmd, platform)) return "run";
+	if (opts.allowReadOnly !== false && matchesReadOnly(cmd, platform)) return "run";
 	// 审批模式：白名单外命令不直接拒绝，转交审批层（敏感/硬拒/元字符已在上方先行拦截，不可批）。
 	return opts.needsApproval ? "needs-approval" : "reject";
 }
@@ -315,6 +315,8 @@ export function createBashTool(opts: {
 	timeoutMs?: number;
 	maxOutputChars?: number;
 	cwd?: string;
+	authorize?: () => boolean;
+	allowReadOnly?: boolean;
 	/** BRD-006 R4：溢出落盘目录（<stateDir>）；传入后输出超 toolResultMaxChars 时写 spillover 文件返回桩，不再纯截断。 */
 	stateDir?: string;
 	/** BRD-006 R4：溢出阈值（默认 100K 字符，建议传 config.toolResultMaxChars）。 */
@@ -367,7 +369,7 @@ export function createBashTool(opts: {
 				allowlist: opts.allowlist,
 				sensitivePatterns: opts.sensitivePatterns,
 				hardDeny: opts.hardDeny,
-				needsApproval: opts.needsApprovalVerdict,
+				needsApproval: opts.needsApprovalVerdict, allowReadOnly: opts.allowReadOnly,
 				platform: classifierPlatform(), // BRD-013 R3：分类平台单源（进程生命周期内恒定）
 			});
 			if (verdict === "reject-harddeny") {
@@ -411,10 +413,12 @@ export function createBashTool(opts: {
 				);
 			}
 			try {
+				if (opts.authorize?.() === false) return textResult("DENIED: 当前会话的执行权限已变化。");
 				// 直接执行 argv，不经过 shell，不做变量、通配符或命令替换。
 				const [executable, ...args] = command.split(/\s+/);
 				const { stdout, stderr } = await execFileP(executable, args, {
 					cwd: opts.cwd,
+					env: hostShellEnv(opts.cwd),
 					timeout: timeoutMs,
 					// 超时必杀：忽略 SIGTERM 的子进程不会悬挂 promise（无外部看门狗时关停会被拖住）。
 					killSignal: "SIGKILL",

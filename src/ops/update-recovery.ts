@@ -165,23 +165,21 @@ function restoreUpdateFile(backup: string, dest: string, temp: string): void {
 	atomicReplace(temp, dest);
 }
 
-function restoreRuntime(stateDir: string, tx: UpdateTransaction): void {
-	if (!tx.runtimeMayHaveChanged) return;
+export function restoreRuntimePointer(stateDir: string, runtimeBefore: string | null): void {
 	const root = piRuntimeDir(stateDir);
 	const current = path.join(root, "current");
 	const entry = fs.lstatSync(current, { throwIfNoEntry: false });
 	if (entry && !entry.isSymbolicLink()) throw new Error("Pi 运行时指针不是链接");
-	if (!tx.runtimeBefore) {
+	if (!runtimeBefore) {
 		if (entry) fs.rmSync(current, { force: true, recursive: true });
 		return;
 	}
-	if (currentRuntime(stateDir) === tx.runtimeBefore) return;
-	const release = fs.realpathSync(tx.runtimeBefore);
+	if (currentRuntime(stateDir) === runtimeBefore) return;
+	const release = fs.realpathSync(runtimeBefore);
 	if (path.dirname(release) !== fs.realpathSync(path.join(root, "releases"))) {
 		throw new Error("更新前的 Pi 运行时不在版本目录中");
 	}
-	const pointer = path.join(root, `.rollback-${tx.id}`);
-	fs.rmSync(pointer, { force: true });
+	const pointer = path.join(root, `.rollback-${randomUUID()}`);
 	try {
 		stageRuntimePointer(fs.realpathSync(root), release, pointer);
 		activateRuntimePointer(root, pointer);
@@ -203,7 +201,7 @@ export async function restoreUpdateTransaction(stateDir: string, tx: UpdateTrans
 		try { action(); }
 		catch (error) { failures.push(`${name}：${String(error)}`); }
 	};
-	attempt("Pi 运行时", () => restoreRuntime(stateDir, tx));
+	if (tx.runtimeMayHaveChanged) attempt("Pi 运行时", () => restoreRuntimePointer(stateDir, tx.runtimeBefore));
 	if (tx.executable && tx.executableBackedUp) {
 		const bin = tx.executable;
 		const stage = updateBinStage(tx);

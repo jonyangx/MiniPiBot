@@ -276,8 +276,8 @@ test("installExternal：clean 校验 + ff + installCmd/restartCmd；失败恢复
 		if (cmd === "echo" && args[0] === "installed") throw new Error("install boom");
 		return run(cmd, args, to, cwd);
 	} }, tx2, project);
-	assert.equal(boom.phase, "failed");
-	assert.equal(await headCommit(run, repo), b2, "installCmd 失败应恢复基线");
+	assert.equal(boom.phase, "rollback-failed", "缺少外部回滚命令，不能确认外部状态已经恢复");
+	assert.equal(await headCommit(run, repo), b2, "已恢复 Git 基线");
 });
 
 test("rollbackToBaseline：active 事务回滚（reset + boot-ready 清理 + phase=rolled-back）", async (t) => {
@@ -357,3 +357,32 @@ test("cleanupRepairWorkspace + pruneBackups：worktree 清理与备份环形", a
 function worktreeOf(stateDir: string, repairId: string): string {
 	return selfRepairPath(stateDir, "tmp", repairId);
 }
+
+test("回滚命令失败时保留恢复事务，不重启", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst-failure", "readme");
+	const tx = baseTx(stateDir, repo, "rep-inst-failure", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	await installSelfSource({ config, run }, tx);
+	let restarted = false;
+	const rolled = await rollbackToBaseline({
+		config,
+		run: async (program, args, timeoutMs, cwd) => {
+			if (program === "git" && args[0] === "reset") throw new Error("test disk unavailable");
+			return run(program, args, timeoutMs, cwd);
+		},
+	}, { reason: "验收失败", restart: () => { restarted = true; } });
+	assert.equal(rolled?.phase, "rollback-failed");
+	assert.equal(readTransaction(stateDir)?.phase, "rollback-failed");
+	assert.equal(restarted, false);
+});
+
+test("安装准备阶段中断时保留操作员未提交的文件", async (t) => {
+	const { stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-inst-prerecord", "readme");
+	writeTransaction(stateDir, { ...baseTx(stateDir, repo, "rep-inst-prerecord", baseCommit, worktree, branch), phase: "installing", installPrepared: false });
+	writeFileSync(path.join(repo, "README.md"), "operator work\n");
+	const rolled = await rollbackToBaseline({ config, run }, { reason: "恢复中断事务" });
+	assert.equal(rolled?.phase, "rolled-back");
+	assert.equal(readFileSync(path.join(repo, "README.md"), "utf8"), "operator work\n");
+});

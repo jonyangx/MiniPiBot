@@ -18,8 +18,8 @@ import { createA2ATool, sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
-import { type CodingBashGate } from "../../tools/pi-coding.ts";
-import { type ExecutionSnapshot, windowsCodingFaceGate } from "../../tools/coding-backend.ts";
+import { type CodingBashGate, type PiCodingInvocation } from "../../tools/pi-coding.ts";
+import { type ExecutionSnapshot, codingEntryGate } from "../../tools/coding-backend.ts";
 import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import type { ApprovalEnvelopes } from "./approval-envelope.ts";
@@ -55,6 +55,7 @@ import { CodingWorkspace } from "../infra/workspaces.ts";
 /** Shared operational tools. Coding tools are scoped to a chat's selected workspace. */
 export interface ChatToolset {
 	bashTool: ToolDefinition;
+	whitelistOnlyBashTool?: ToolDefinition;
 	adminExtraTools: ToolDefinition[];
 	/** BRD-008 B（R04）：web_search/web_extract（仅 privileged 注入；webReady 实时门控声明）。 */
 	webTools: ToolDefinition[];
@@ -123,16 +124,14 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 		fallbackResolveHost: createFallbackDnsResolver(config.fetchDnsServers ?? []),
 		timeoutMs: Math.min(config.turnTimeoutMs, 30_000),
 	};
+	const bashOptions = {
+		allowlist: config.bashAllowlist, cwd: config.stateDir,
+		sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny,
+		stateDir: config.stateDir, resultMaxChars: config.toolResultMaxChars,
+	};
 	return {
-		bashTool: createBashTool({
-			allowlist: config.bashAllowlist,
-			cwd: config.stateDir,
-			sensitivePatterns: config.sensitivePatterns,
-			hardDeny: config.shellHardDeny,
-			// BRD-006 R4：超阈值完整输出落盘返回桩（首尾预览+分页读取提示），不再纯截断。
-			stateDir: config.stateDir,
-			resultMaxChars: config.toolResultMaxChars,
-		}),
+		bashTool: createBashTool(bashOptions),
+		whitelistOnlyBashTool: createBashTool({ ...bashOptions, allowReadOnly: false }),
 		adminExtraTools: [createFetchUrlTool(fetchOptions), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
 		webTools: createWebSearchTools({ stateDir: config.stateDir }),
 		webReady: () => webSearchReadiness(readWebSearchSettings(config.stateDir)).ready,
@@ -191,7 +190,7 @@ export function chatToolsFor(meta: ChatMeta, toolset: ChatToolset, trust: ChatTr
 		// 矩阵明文；本分支只服务 privileged 会话）。
 		return [toolset.bashTool, ...toolset.adminExtraTools, ...(toolset.webReady() ? toolset.webTools : [])];
 	}
-	return [toolset.bashTool];
+	return [toolset.whitelistOnlyBashTool ?? toolset.bashTool];
 }
 
 /**
@@ -359,7 +358,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -385,6 +384,7 @@ export async function createChatResource(
 				stateDir: config.stateDir,
 				resultMaxChars: config.toolResultMaxChars,
 				needsApprovalVerdict: true,
+				authorize: opts.authorize,
 				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
 				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
 				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
@@ -430,28 +430,34 @@ export async function createChatResource(
 		// BRD-013 R5：Windows 原生编码执行面闸门（Tier 3 兜底）——无沙箱兜底默认关闭，
 		// MINIPIBOT_CODING_BACKEND=wsl 或 MINIPIBOT_CODING_NATIVE_CONFIRM=1 显式开放；
 		// 关闭时撤 pi_code_agent 与 resource.coding（/code 全引擎）、系统提示退回边界应答。
-		const codingFace = windowsCodingFaceGate({ backend: config.codingBackend, confirm: process.env.MINIPIBOT_CODING_NATIVE_CONFIRM });
+		const codingFace = codingEntryGate(config);
 		const codingAllowed = codingFace.allowed;
+		let codingInvocation: PiCodingInvocation | undefined;
+		const codingDeps = workspace && {
+			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key,
+			authorize: opts.authorize, coding: () => codingInvocation,
+		};
 		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
 		// （黑名单/嵌套校验在宿主，授权卡复用 approvalGate 三级作用域；敏感遮蔽不因授权失效）。
 		const codingSandbox = resolveCodingSandbox(config);
-		if (workspace && codingSandbox.active && approvalGate && config.approvalMode === "admin") {
+		if (workspace && codingAllowed && codingSandbox.active && approvalGate && config.approvalMode === "admin") {
 			tools.push(createRequestWorkspaceMountTool({
 				authority: codingSandbox.authority,
 				stateDir: config.stateDir,
 				repoDir: config.repoDir,
-				requestApproval: (host, mode, why) => approvalGate.request(gateMeta, host, { kind: "mount", mode, why }),
+				access: () => ({ chatKey: opts.key, workspaceRoot: workspace.root() }),
+				requestApproval: (host, mode, why, access) => approvalGate.request(gateMeta, host, { kind: "mount", mode, why, mountWorkspaceRoot: access.workspaceRoot }),
 			}));
 		}
-		if (workspace && codingAllowed) {
+		if (workspace && codingDeps && codingAllowed) {
 			// BRD-003 R2 方案A（2026-12）：主会话不再直接持有编码工具，收敛为 pi_code_agent
 			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。
 			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
 			tools.push(createPiCodeAgentTool(async (task, signal) => {
 				try {
 					return await runPiCodingAgent(
-						{ config, runtime, workspace, bashGate: codingBashGate },
+						codingDeps,
 						task,
 						{ signal, createSession: opts.codingSessionFactory },
 					);
@@ -470,10 +476,10 @@ export async function createChatResource(
 		}
 		// BRD-008 B（R07）：有界委派 + 私有任务面板（管理员单聊/终端操作员；冻结矩阵——
 		// 普通单聊/群聊/定时/子会话不注入：越权 0 执行的结构性保证）。
-		if (privileged && workspace) {
+		if (privileged && codingDeps && codingAllowed) {
 			const delegateRegistry = new DelegateRegistry({
 				config,
-				agent: { config, runtime, workspace, bashGate: codingBashGate },
+				agent: codingDeps,
 			});
 			tools.push(createDelegateTaskTool({ registry: delegateRegistry, chatKey: opts.key, subject: opts.meta.fromUserid }));
 		}
@@ -508,7 +514,7 @@ export async function createChatResource(
 				config: { stateDir: config.stateDir },
 				audit: toolAssemblyFor(config).audit,
 				results: toolAssemblyFor(config).results,
-				authorize: () => ({ ok: true }),
+				authorize: () => opts.authorize?.() === false ? { ok: false, reasonCode: "authorization_revoked" } : { ok: true },
 				execute: async () => ({ text: "" }),
 				requestApproval: approvalGate && config.approvalMode === "admin"
 					? (req) => approvalGate.request(gateMeta, req.display, {
@@ -524,6 +530,7 @@ export async function createChatResource(
 					})
 					: undefined,
 			});
+			codingInvocation = { invocation: cInvocation, scope: cScope, results: toolAssemblyFor(config).results };
 			const cDeps: BatchToolDeps = {
 				stateDir: config.stateDir,
 				scope: cScope,
@@ -641,7 +648,7 @@ export async function createChatResource(
 				config: { stateDir: config.stateDir },
 				audit: toolAssemblyFor(config).audit,
 				results: toolAssemblyFor(config).results,
-				authorize: () => ({ ok: true }),
+				authorize: () => opts.authorize?.() === false ? { ok: false, reasonCode: "authorization_revoked" } : { ok: true },
 				// 守卫走分段原语（begin/record/mark/settle）——invoke 的审批分支不触发；
 				// 出卡单点在守卫 deps.requestApproval（managed 卡宿主直推/覆盖/结局同 A，BRD-001）。
 				execute: async () => ({ text: "" }),
@@ -696,7 +703,13 @@ export async function createChatResource(
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
 			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
-			customTools: tools,
+			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
+				...tool,
+				execute: (...args) => {
+					if (!opts.authorize?.()) throw new Error("当前会话的工具权限已变化。");
+					return tool.execute(...args);
+				},
+			})) : tools,
 			// BRD-011 R3：模型侧仅持 memory_read（写工具全撤——写路径由宿主独占，注入防线）。
 			memory: memory ? { ...memory, tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
 			discovery: discoveryOptions,
@@ -726,16 +739,16 @@ export async function createChatResource(
 				} : undefined,
 				// BRD-013 R5：Windows 原生编码面关闭时 coding 资源不建（/code 直答 codingDenied，
 				// 原因由 doctor / /status Platform 行呈现——能力与认知一致）。
-				coding: workspace && codingAllowed ? {
+				coding: workspace && codingDeps && codingAllowed ? {
 					workspace,
-					availableEngines: () => ["pi", ...availableExternalEngines(config)],
-					executeExternal: (engine, task, hooks) => workspace.run((root) => runExternalCoding(config, root, engine, task, {
-						signal: hooks?.signal,
-						onProgress: hooks?.onProgress,
-					})),
+					availableEngines: () => ["pi", ...(codingEntryGate(config, true).allowed ? availableExternalEngines(config) : [])],
+					executeExternal: (engine, task, hooks) => workspace.run((root) => {
+						if (opts.authorize?.() === false) throw new Error("当前会话已无编码权限。");
+						return runExternalCoding(config, root, engine, task, { signal: hooks?.signal, onProgress: hooks?.onProgress });
+					}),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
 					runPi: (task, hooks) => runPiCodingAgent(
-						{ config, runtime, workspace, bashGate: codingBashGate },
+						codingDeps,
 						task,
 						{ signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory },
 					),

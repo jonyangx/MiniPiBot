@@ -4,7 +4,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AppConfig } from "../config/config.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
 import { sanitizeId } from "../config/config.ts";
-import { runPiCodingAgent, type PiCodingAgentDeps } from "./coding-agent.ts";
+import { runPiCodingTurn, type PiCodingAgentDeps } from "./coding-agent.ts";
 import { ICON } from "./ui.ts";
 
 /**
@@ -105,6 +105,7 @@ export class DelegateRegistry {
 			slot.record.endedAt = this.now();
 			slot.record.resultSummary = result.replaceAll(/\s+/g, " ").slice(0, 400);
 			this.slots.delete(slot.record.taskId);
+			this.pump();
 			this.persistFor(slot.record.chatKey);
 		}).catch((error: unknown) => {
 			const message = (error as Error).message ?? "";
@@ -169,7 +170,12 @@ export class DelegateRegistry {
 			record,
 			task: input.task,
 			signal: input.signal,
-			run: () => (this.options.runOverride ?? ((task, signal) => runPiCodingAgent(this.options.agent, task, { signal })))(input.task, input.signal),
+			run: async () => {
+				if (this.options.runOverride) return this.options.runOverride(slot.task, slot.signal);
+				const turn = await runPiCodingTurn(this.options.agent, slot.task, { signal: slot.signal });
+				if (turn.status !== "ok") throw new Error(turn.text);
+				return turn.text;
+			},
 		};
 		this.slots.set(taskId, slot);
 		this.records.set(taskId, record);

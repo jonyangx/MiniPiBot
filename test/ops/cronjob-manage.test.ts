@@ -215,3 +215,36 @@ test("cronjob_manage：确定失败重试（RQ-02）——安全失败经显式�
 	const history = await fx.manager.manage(fx.scope, { op: "history" });
 	assert.match(history, /运行历史/);
 });
+
+test("错过每日补跑窗口后，下一次到点仍会执行", async (t) => {
+	const fx = fixture();
+	t.after(() => rmSync(fx.dir, { recursive: true, force: true }));
+	const created = await fx.manager.manage(fx.scope, { op: "create", schedule: "每天8点整理日报", prompt: "整理日报" });
+	const draftId = /草稿 (\S{8})/.exec(created)![1];
+	const draft = fx.manager.draftFor("alice", draftId)!;
+	await fx.manager.manage(fx.scope, { op: "trial", draftId, revision: draft.revision });
+	await fx.manager.waitForIdle();
+	await fx.manager.manage(fx.scope, { op: "request_enable", draftId, revision: draft.revision, trialRunId: draft.trialRunId! });
+	assert.match(await fx.approveLastEnable(), /已启用/);
+	const next = () => Number(fx.manager.runStore.load().managedJobs![0].nextAt);
+	fx.advance(next() - fx.now() + CATCHUP_GRACE_MS + 1);
+	await fx.manager.tick();
+	assert.equal(fx.runs.length, 1);
+	fx.advance(next() - fx.now());
+	await fx.manager.tick();
+	assert.equal(fx.runs.length, 2);
+});
+
+test("草稿更新后，先前的启用确认作废", async (t) => {
+	const fx = fixture();
+	t.after(() => rmSync(fx.dir, { recursive: true, force: true }));
+	const created = await fx.manager.manage(fx.scope, { op: "create", schedule: "每天8点整理日报", prompt: "整理日报" });
+	const draftId = /草稿 (\S{8})/.exec(created)![1];
+	const draft = fx.manager.draftFor("alice", draftId)!;
+	await fx.manager.manage(fx.scope, { op: "trial", draftId, revision: draft.revision });
+	await fx.manager.waitForIdle();
+	await fx.manager.manage(fx.scope, { op: "request_enable", draftId, revision: draft.revision, trialRunId: draft.trialRunId! });
+	await fx.manager.manage(fx.scope, { op: "update", workflowId: draftId, expectedRevision: draft.revision, patch: { prompt: "新日报" } });
+	assert.doesNotMatch(await fx.approveLastEnable(), /已启用/);
+	assert.equal(fx.manager.runStore.load().managedJobs?.length ?? 0, 0);
+});

@@ -63,7 +63,7 @@ export class SelfRepairVerifier {
 	}
 
 	/** 外部项目验收（无自重启）；失败自动回滚并归档 active.json 避免下次重启重复计回滚。 */
-	async verifyExternal(record: RepairRecord, project: ResolvedProject): Promise<{ ok: boolean; detail: string }> {
+	async verifyExternal(record: RepairRecord, project: ResolvedProject): Promise<{ ok: boolean; detail: string; restored?: boolean }> {
 		if (!project.verifyCmd) return { ok: true, detail: "（未配置 verifyCmd，跳过自动验收）" };
 		const argv = splitCommand(project.verifyCmd);
 		if (!argv.length) return { ok: true, detail: "（verifyCmd 为空，跳过自动验收）" };
@@ -75,9 +75,12 @@ export class SelfRepairVerifier {
 				{ config: this.deps.config, run: this.deps.run },
 				{ repairId: record.id, reason: `外部项目验收失败：${summarize(String((err as Error).message), 120)}` },
 			);
-			if (rolled) archiveTransaction(this.deps.config.stateDir, { ...rolled, phase: "rolled-back" });
-			this.deps.governance.recordRollback("外部项目验收失败");
-			return { ok: false, detail: summarize(String((err as Error).message), 200) };
+			if (rolled?.phase === "rolled-back") {
+				archiveTransaction(this.deps.config.stateDir, rolled);
+				this.deps.governance.recordRollback("外部项目验收失败");
+				return { ok: false, restored: true, detail: summarize(String((err as Error).message), 200) };
+			}
+			return { ok: false, detail: rolled?.rollbackReason ?? "没有可恢复的发布事务。" };
 		}
 	}
 
@@ -278,6 +281,7 @@ export class SelfRepairVerifier {
 			manual: true,
 		});
 		if (!tx) return `${ICON.warn} 未找到可回滚的发布记录${target ? `（${target}）` : ""}。`;
+		if (tx.phase !== "rolled-back") return `${ICON.error} ${tx.rollbackReason ?? "回滚未完成，事务已保留。"}`;
 		const { logEvolution } = await import("../evolution.ts");
 		logEvolution(this.deps.config, "self-repair-manual-rollback", `人工回滚 ${tx.repairId}（${tx.project}）`);
 		if (tx.project === "self") {

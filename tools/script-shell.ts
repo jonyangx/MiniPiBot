@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { matchesHardDeny, matchesSensitive } from "./bash.ts";
 import { log } from "../src/infra/logger.ts";
-import { defaultShell, decodeConsoleOutput, normalizeScriptNewlines } from "../src/infra/platform.ts";
+import { defaultShell, decodeConsoleOutput, hostShellEnv, normalizeScriptNewlines } from "../src/infra/platform.ts";
 
 const execFileP = promisify(execFile);
 
@@ -115,6 +115,7 @@ export async function executeShellScript(opts: ShellScriptOptions, script: strin
 		log.info("[script] executing approved script", { bytes: script.length, timeoutMs });
 		const { stdout, stderr } = await execFileP(defaultShell(), [file], { // BRD-013 R1：平台抽象层解析 bash（POSIX /bin/bash 不变；win32 git-bash）
 			cwd: opts.cwd,
+			env: hostShellEnv(opts.cwd),
 			timeout: timeoutMs,
 			signal,
 			killSignal: "SIGKILL",

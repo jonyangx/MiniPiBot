@@ -54,7 +54,14 @@ read_pid_file() {
 
 [ -f "$active" ] || exit 0
 phase=$(field phase "$active")
-[ "$phase" = "restarting" ] || exit 0
+project=$(field project "$active")
+[ "${project:-self}" = "self" ] || exit 0
+case "$phase" in
+    restarting) ;;
+    installing|rolling-back) MINIPIBOT_BOOT_FAILED_FAST=1 ;;
+    rollback-failed) exit 1 ;;
+    *) exit 0 ;;
+esac
 
 mkdir -p "$state_dir/logs" 2>/dev/null || true
 
@@ -62,6 +69,9 @@ repair_id=$(field repairId "$active")
 backup_binary=$(field backupBinary "$active")
 from_commit=$(field fromCommit "$active")
 backup_nm=$(field backupNodeModules "$active")
+binary_path=$(field binaryPath "$active")
+modern=0
+if grep -qE '"installPrepared"|"runtimeBefore"|"nodeModulesBaseline"|"binaryPath"' "$active"; then modern=1; fi
 
 active_repo=$(field repoDir "$active")
 if [ -n "$active_repo" ]; then
@@ -150,8 +160,9 @@ else
 fi
 
 # —— 启动失败，回滚 ——
-exec_target="${MINIPIBOT_COMPILED_EXECUTABLE:-$bin}"
-if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "$exec_target" ]; then
+exec_target="${binary_path:-${MINIPIBOT_COMPILED_EXECUTABLE:-$bin}}"
+binary_restored=1
+if [ "$modern" = "0" ] && [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "$exec_target" ]; then
     log "restoring backup binary via same-dir staging + atomic mv (shell-level)"
     tmp_restore="${exec_target}.rollback.$$"
     if cp -f "$backup_binary" "$tmp_restore" && chmod 0755 "$tmp_restore" && mv -f "$tmp_restore" "$exec_target"; then
@@ -159,51 +170,79 @@ if [ -n "$backup_binary" ] && [ -f "$backup_binary" ] && [ -n "$exec_target" ]; 
     else
         rm -f "$tmp_restore" 2>/dev/null || true
         log "binary restore FAILED"
+        binary_restored=0
     fi
+elif [ -n "$backup_binary" ]; then
+    binary_restored=0
 fi
 
 rollback_ok=0
 log "invoking self-repair boot-rollback (TS side)"
-if [ -x "$bin" ]; then
+if [ -f "$repo_dir/src/cli/index.ts" ] && command -v node >/dev/null 2>&1; then
+    # 调用导出的入口。二进制形态有 MINIPIBOT_COMPILED_EXECUTABLE，直接运行 index.ts 会跳过入口。
+    rc=0
+    MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$repo_dir" node --experimental-strip-types --input-type=module --eval '
+        import { pathToFileURL } from "node:url";
+        const [entry, repairId] = process.argv.slice(1);
+        const { main } = await import(pathToFileURL(entry).href);
+        process.exitCode = await main(["self-repair", "boot-rollback", repairId]);
+    ' "$repo_dir/src/cli/index.ts" "$repair_id" >> "$log_file" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then rollback_ok=1; else log "boot-rollback source CLI FAILED (exit $rc)"; fi
+elif [ "$modern" = "0" ] && [ -x "$bin" ]; then
     rc=0
     MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$repo_dir" "$bin" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        rollback_ok=1
-    else
-        log "boot-rollback CLI FAILED (exit $rc)"
-    fi
-elif [ -n "$repo_dir" ] && [ -f "$repo_dir/src/cli/index.ts" ] && command -v node >/dev/null 2>&1; then
-    rc=0
-    MINIPIBOT_STATE_DIR="$state_dir" MINIPIBOT_REPO_DIR="$repo_dir" node --experimental-strip-types "$repo_dir/src/cli/index.ts" self-repair boot-rollback "$repair_id" >> "$log_file" 2>&1 || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        rollback_ok=1
-    else
-        log "boot-rollback node fallback FAILED (exit $rc)"
-    fi
+    if [ "$rc" -eq 0 ]; then rollback_ok=1; else log "boot-rollback CLI FAILED (exit $rc)"; fi
 else
-    log "TS boot-rollback CLI unavailable (bin=$bin, repo=$repo_dir)"
+    log "matching boot-rollback CLI unavailable (repo=$repo_dir)"
+fi
+if [ "$rollback_ok" = "1" ]; then
+    if [ "$(field phase "$active")" != "rolled-back" ] \
+        || [ "$(field repairId "$active")" != "$repair_id" ] \
+        || { [ "$modern" = "1" ] && ! grep -qE '"rollbackVerified"[[:space:]]*:[[:space:]]*true' "$active"; } \
+        || { [ "$modern" = "0" ] && [ -n "$from_commit" ] \
+            && [ "$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null)" != "$from_commit" ]; } \
+        || { [ -n "$backup_binary" ] && ! cmp -s "$backup_binary" "$exec_target"; }; then
+        log "rollback CLI did not verify restoration"
+        rollback_ok=0
+    fi
 fi
 
-if [ "$rollback_ok" = "0" ] && [ -n "$from_commit" ] && [ -d "$repo_dir/.git" ] && command -v git >/dev/null 2>&1; then
+if [ "$rollback_ok" = "0" ] && [ "$modern" = "0" ] && [ "$binary_restored" = "1" ] \
+    && [ "$(field phase "$active")" != "rollback-failed" ] \
+    && [ "${project:-self}" = "self" ] \
+    && ! grep -qE '"nodeModulesWasAbsent"' "$active" \
+    && [ -n "$from_commit" ] && [ -d "$repo_dir/.git" ] && command -v git >/dev/null 2>&1; then
     log "running pure-shell git fallback rollback to $from_commit"
-    if git -C "$repo_dir" reset --hard "$from_commit" >> "$log_file" 2>&1; then
-        if [ -n "$backup_nm" ] && [ -d "$backup_nm" ]; then
-            rm -rf "$repo_dir/node_modules" 2>/dev/null || true
-            mv -f "$backup_nm" "$repo_dir/node_modules" 2>/dev/null || log "node_modules restore FAILED"
+    if git -C "$repo_dir" reset --hard "$from_commit" >> "$log_file" 2>&1 \
+        && [ "$(git -C "$repo_dir" rev-parse HEAD)" = "$from_commit" ]; then
+        if [ -n "$backup_nm" ]; then
+            if [ -e "$backup_nm" ] || [ -L "$backup_nm" ]; then
+                if ! rm -rf "$repo_dir/node_modules" || ! mv -f "$backup_nm" "$repo_dir/node_modules"; then
+                    log "node_modules restore FAILED"
+                    exit 1
+                fi
+            elif [ ! -e "$repo_dir/node_modules" ] && [ ! -L "$repo_dir/node_modules" ]; then
+                log "node_modules backup and target are both missing"
+                exit 1
+            fi
         fi
         tmp_active="${active}.rollback.$$"
-        if sed 's/"phase"[[:space:]]*:[[:space:]]*"restarting"/"phase": "rolled-back"/' "$active" > "$tmp_active" 2>/dev/null; then
-            chmod 0600 "$tmp_active" 2>/dev/null || true
-            mv -f "$tmp_active" "$active" 2>/dev/null || rm -f "$tmp_active" 2>/dev/null || true
+        if sed -E 's/"phase"[[:space:]]*:[[:space:]]*"(restarting|installing|rolling-back)"/"phase": "rolled-back"/' "$active" > "$tmp_active" \
+            && chmod 0600 "$tmp_active" && mv -f "$tmp_active" "$active" \
+            && [ "$(field phase "$active")" = "rolled-back" ]; then
+            rm -f "$ready" 2>/dev/null || true
+            rollback_ok=1
+            log "pure-shell fallback rollback OK"
         else
             rm -f "$tmp_active" 2>/dev/null || true
         fi
-        rm -f "$ready" 2>/dev/null || true
-        rollback_ok=1
-        log "pure-shell fallback rollback OK"
     else
         log "pure-shell git reset FAILED"
     fi
+fi
+if [ "$rollback_ok" != "1" ]; then
+    log "rollback not verified; recovery transaction retained"
+    exit 1
 fi
 
 # 重新拉起旧版本（systemd 环境下由 exit 1 触发 Restart=always，不重复拉起）

@@ -63,14 +63,14 @@ export interface ApprovalGateOptions {
 	stateDir: string;
 	isAllowed: (meta: ApprovalMessage) => boolean;
 	execute: (command: string) => Promise<string | ExecutedReply>;
-	executeCoding?: (command: string, snapshot: ExecutionSnapshot, signal?: AbortSignal) => Promise<string | ExecutedReply>;
+	executeCoding?: (command: string, snapshot: ExecutionSnapshot, signal?: AbortSignal, chatKey?: string) => Promise<string | ExecutedReply>;
 	executeScript?: (script: string) => Promise<ShellScriptResult | string>;
 	repairScript?: ScriptRepair;
 	push?: (chatKey: string, text: string) => Promise<void> | void;
 	onOutcome?: (event: ApprovalOutcomeEvent) => void;
 	resumeNotify?: () => boolean;
-	mountGranted?: (host: string) => boolean;
-	executeMount?: (mount: { command: string; mode: "ro" | "rw"; scope: "once" | "session" | "always" }) => Promise<string>;
+	mountGranted?: (host: string, chatKey: string, workspaceRoot?: string, mode?: "ro" | "rw") => boolean;
+	executeMount?: (mount: { command: string; chatKey: string; workspaceRoot?: string; mode: "ro" | "rw"; scope: "once" | "session" | "always" }) => Promise<string>;
 	executeTask?: (taskId: string) => Promise<string>;
 	executeRepair?: (repairId: string) => Promise<string>;
 	executePlan?: (plan: { chatKey: string; goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }) => Promise<string>;
@@ -79,7 +79,7 @@ export interface ApprovalGateOptions {
 	rules?: ApprovalRules;
 	undo?: ApprovalUndoStore;
 	resolveWorkspaceRoot?: (chatKey: string) => string | undefined;
-	validateCodingBackend?: (snapshot: ExecutionSnapshot, signal?: AbortSignal) => string | undefined | Promise<string | undefined>;
+	validateCodingBackend?: (snapshot: ExecutionSnapshot, signal?: AbortSignal, chatKey?: string) => string | undefined | Promise<string | undefined>;
 	pendingMax?: number;
 	waitLimit?: number;
 	now?: () => number;
@@ -107,6 +107,7 @@ export interface PendingCommand {
 	command: string;
 	kind: PendingKind;
 	mode?: "ro" | "rw";
+	mountWorkspaceRoot?: string;
 	scope?: string;
 	expires: number;
 	createdAt: number;
@@ -347,6 +348,35 @@ export function planApprovalCard(plan: { goal: string; steps: string[]; expected
 		+ `${NUM["1"]} ${OPT.approve} 批准计划：/approve\n`
 		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n\n`
 		+ `${ICON.timer} 期内未回复将自动取消。`;
+}
+
+export function renderManagedQuery(pending: PendingCommand, now: number, isDeny = false): string {
+	const remaining = Math.max(0, Math.round((pending.expires - now) / 1000));
+	const display = pending.command.replaceAll("`", "'").slice(0, 200);
+	const id = pending.approvalId ?? "";
+	return `${ICON.queue} 当前有一条待批操作等待确认：${display}\n` +
+		`${ICON.timer} 约 ${remaining} 秒后自动取消。\n` +
+		`${ICON.ok} 批准请回复：/approve${id ? `（显式带上审批 ID：/approve ${id}）` : ""}\n` +
+		`${NUM["0"]} 取消请回复：/deny${id ? ` ${id}` : ""}\n` +
+		`（裸 ${isDeny ? "/deny" : "/approve"} 不结算该受管操作；本回复不改变待批状态与期限。）`;
+}
+
+export function describePendingCommands(list: PendingCommand[], now: () => number): string | undefined {
+	if (!list.length) return undefined;
+	const render = (p: PendingCommand): string => {
+		const remaining = Math.max(0, Math.round((p.expires - now()) / 1000));
+		const display = p.command.replaceAll("`", "'").slice(0, 100);
+		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "repair" ? "自修发布" : p.kind === "plan" ? "任务计划" : p.kind === "managed" ? "受管操作" : "命令";
+		const idSuffix = p.kind === "managed" && p.approvalId ? `；批准/取消需显式回复 /approve ${p.approvalId}（裸 /approve 不结算）` : "";
+		return `#${p.seq} ${kindLabel} \`${display}\`（约 ${remaining} 秒后自动取消）${idSuffix}`;
+	};
+	if (list.length === 1) {
+		const p = list[0]!;
+		return `${ICON.queue} 当前有一条待批审批等待用户处理：${render(p)}。` +
+			`若用户本轮消息与此相关，请勿重复提交同一请求，可提醒用户回复 /approve（或 /approve ${p.seq}）；与此无关则正常回答用户的问题。`;
+	}
+	return `${ICON.queue} 当前有 ${list.length} 项待批审批等待用户处理：\n${list.map(render).join("\n")}。` +
+		"若用户本轮消息与此相关，请勿重复提交同一请求，可提醒用户回复 /approve all（不含高风险）或逐条 /approve <编号>；与此无关则正常回答用户的问题。";
 }
 
 /** 统一拼装单张审批卡（push 与模型转述共用）。 */

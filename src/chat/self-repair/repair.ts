@@ -511,6 +511,11 @@ export class SelfRepairManager {
 		const tx = this.recordStore.toTx(record);
 		tx.deployMode = project.deployMode;
 		tx.phase = "installing";
+		tx.installPrepared = false;
+		const active = readTransactionSafe(this.config.stateDir);
+		if (active && ["installing", "restarting", "verifying", "rolling-back", "rollback-failed"].includes(active.phase)) {
+			return this.releaseFailed(record, "另一个自修事务仍在安装、验收或等待恢复。");
+		}
 		writeTransaction(this.config.stateDir, tx);
 		let installed: typeof tx;
 		try {
@@ -520,9 +525,12 @@ export class SelfRepairManager {
 		} catch (err) {
 			return this.releaseFailed(record, `安装异常：${(err as Error).message.slice(0, 200)}`);
 		}
+		if (installed.phase === "rollback-failed") {
+			return this.releaseFailed(record, installed.rollbackReason ?? "回滚失败，事务已保留。");
+		}
 		if (installed.phase === "failed") {
 			await this.afterFailedInstall(record, installed);
-			return `${ICON.error} 安装失败：${installed.rollbackReason ?? "未知原因"}（已恢复基线，未重启）`;
+			return `${ICON.error} 安装失败：${installed.rollbackReason ?? "未知原因"}（未重启）`;
 		}
 		if (!project.isSelf) {
 			const verified = await this.verifier.verifyExternal(record, project);
@@ -537,13 +545,13 @@ export class SelfRepairManager {
 				record.status = "failed";
 				record.reason = `外部项目验收失败：${verified.detail}`;
 				this.recordStore.save(record);
-				if (record.issueId) this.issues.markStatus(record.issueId, "rolled-back");
+				if (record.issueId) this.issues.markStatus(record.issueId, verified.restored ? "rolled-back" : "open");
 			}
-			await cleanupRepairWorkspace({ config: this.config, run: this.run }, installed, true);
+			if (verified.ok || verified.restored) await cleanupRepairWorkspace({ config: this.config, run: this.run }, installed, true);
 			void pruneAutofixBranches(this.run, record.repoDir, 10).catch(() => undefined);
 			return verified.ok
 				? `${ICON.ok} 外部项目 ${project.name} 已安装并通过验收。${verified.detail}`
-				: `${ICON.error} 外部项目 ${project.name} 安装后验收失败：${verified.detail}（已回滚基线）`;
+				: `${ICON.error} 外部项目 ${project.name} 安装后验收失败：${verified.detail}${verified.restored ? "（已回滚基线）" : "（恢复事务已保留）"}`;
 		}
 		const bootTimeoutMs = this.config.selfRepair.bootTimeoutS * 1000;
 		this.governance.recordRepairPublished(record.id);

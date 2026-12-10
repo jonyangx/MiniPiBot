@@ -109,7 +109,7 @@ export async function executePending(
 		reply = await options.executePlan({ chatKey: meta.chatKey, ...pending.plan });
 	} else if (kind === "mount") {
 		if (!options.executeMount) throw new Error("当前未启用编码沙箱，目录挂载授权不可用。");
-		reply = await options.executeMount({ command, mode: pending.mode ?? "ro", scope: (pending.scope as "once" | "session" | "always") ?? "once" });
+		reply = await options.executeMount({ command, chatKey: pending.chatKey, workspaceRoot: pending.mountWorkspaceRoot, mode: pending.mode ?? "ro", scope: (pending.scope as "once" | "session" | "always") ?? "once" });
 	} else if (kind !== "script" || !options.executeScript) {
 		let raw: string | ExecutedReply;
 		if (kind === "command" && pending.snapshot && options.executeCoding) {
@@ -120,7 +120,7 @@ export async function executePending(
 			} else {
 				undoId = snapshotForUndo(options, pending);
 				try {
-					raw = await options.executeCoding(command, pending.snapshot, pending.waiter?.signal);
+					raw = await options.executeCoding(command, pending.snapshot, pending.waiter?.signal, pending.chatKey);
 				} finally {
 					// A command can change files before returning an error or being interrupted.
 					if (undoId && !options.undo?.complete(undoId)) undoId = undefined;

@@ -46,9 +46,9 @@ test("surveyBootState：restarting→resume；rolled-back→告警；rolling-bac
 	assert.deepEqual(surveyBootState(config)?.kind, "rolled-back-alarm");
 	writeTransaction(stateDir, txOf(stateDir, "rolling-back"));
 	assert.deepEqual(surveyBootState(config)?.kind, "finish-rollback");
-	// 非验收期残留（安装中崩溃）→ 不动作（调用方告警）
+	// 安装中断进入恢复流程。
 	writeTransaction(stateDir, txOf(stateDir, "installing"));
-	assert.equal(surveyBootState(config), undefined);
+	assert.equal(surveyBootState(config)?.kind, "finish-rollback");
 });
 
 test("surveyBootState：verifying 活 pid 不动；死 pid 接手验收", (t) => {
