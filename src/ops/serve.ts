@@ -437,6 +437,26 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 					client?.stop();
 				}
 			});
+		// 关停组件登记：看门狗超时时报出仍挂起的组件名（卡点自诊断）。
+		const pending = new Map<string, Promise<unknown>>();
+		const track = (name: string, p: unknown): void => {
+			if (!p || typeof (p as { then?: unknown }).then !== "function") return; // 同步 close（void）不登记
+			const promise = p as Promise<unknown>;
+			pending.set(name, promise);
+			promise.then(() => { if (pending.get(name) === promise) pending.delete(name); }, () => { if (pending.get(name) === promise) pending.delete(name); });
+		};
+		track("chat/router+memory", chatShutdown);
+		track("session-index", chatShutdown.then(() => sessionIndex.flush()));
+		// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
+		track("inbox", inbox?.close());
+		track("gateway", gatewayHandle?.close());
+		track("approval", approvalShutdown);
+		track("approval-stats", approvalStats?.close());
+		track("work-orders", workOrders?.close());
+		track("self-repair", selfRepair?.close());
+		track("workflows", workflows?.close());
+		track("workflow-manager", workflowManager.close());
+		track("jobs-in-flight", Promise.all([...jobsInFlight].map((p) => p.catch(() => {}))));
 		void Promise.allSettled([
 			chatShutdown,
 			// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
@@ -452,6 +472,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
 		]).then((settled) => {
+			clearTimeout(shutdownWatchdog);
 			const failure = settled.find((result) => result.status === "rejected");
 			if (failure) log.error("[minipibot] shutdown failed:", failure.reason);
 			if (failure || code) markUncleanShutdown(config, failure ? "shutdown failed" : signal);
@@ -460,6 +481,19 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			log.close();
 			process.exit(failure ? 1 : code);
 		});
+		// 防僵尸看门狗：优雅关停链中任一 promise 挂起会让进程带着 stopping=true 存活——
+		// WS 未关，每条消息都回复「服务正在关闭」（2026-12 设备实发）。30s 先诊断（打挂起组件），
+		// 120s 强制退出（对齐重启器 130s SIGKILL 死线，在其之前先行落位；应用按崩溃容忍设计，
+		// 会话可从 JSONL 恢复）。强制退出按意图关停记 clean，真实卡点经 warn 留痕。
+		const shutdownWatchdog = setTimeout(() => {
+			log.warn("[minipibot] 优雅关停存在挂起组件", { pending: [...pending.keys()] });
+		}, 30_000);
+		setTimeout(() => {
+			log.warn("[minipibot] 优雅关停超时（120s），强制退出", { pending: [...pending.keys()] });
+			try { markCleanShutdown(config, signal); } catch { /* 尽力落位 */ }
+			log.close();
+			process.exit(0);
+		}, 120_000);
 	};
 	requestShutdown = shutdown;
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
