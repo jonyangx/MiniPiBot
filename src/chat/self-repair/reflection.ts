@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/config.ts";
-import { writeJsonAtomic } from "../../config/config-files.ts";
+import { claimDailyRun, writeJsonAtomic } from "../../config/config-files.ts";
 import { log } from "../../infra/logger.ts";
 import { ICON } from "../ui.ts";
 import { readDiagnostics, sampleLogErrors, summarizeDiagnostics, recordDiagnostic } from "../../infra/diagnostics.ts";
@@ -191,12 +191,28 @@ export class SelfReflection {
 		this.config = opts.config;
 	}
 
-	/** 每日低峰自动反思（60s sweeper 调用；selfRepair.enabled 时接管 postmortem 车道）。 */
+	/**
+	 * 每日低峰自动反思（60s sweeper 调用；selfRepair.enabled 时接管 postmortem 车道）。
+	 * 跨进程每日认领（wx 独占 token）：重启窗口双进程并存（旧实例重连中收不到「被顶下线」事件）
+	 * 或状态文件写丢失时，防止同日双跑——两进程对同一证据各推一份相同建议（重复消息根因）。
+	 */
 	async maybeRun(): Promise<boolean> {
 		const now = new Date(this.opts.now?.() ?? Date.now());
 		const day = localDay(now);
 		if (lastRunDay(this.config) === day) return false;
 		if (now.getHours() < this.config.postmortemHour) return false;
+		let claimed: boolean;
+		try {
+			claimed = claimDailyRun(selfRepairPath(this.config.stateDir), "reflection-run", day);
+		} catch (err) {
+			log.warn("[reflect] 当日认领写入失败，退回状态文件语义:", (err as Error).message);
+			claimed = true;
+		}
+		if (!claimed) {
+			markRunDay(this.config, day);
+			log.info("[reflect] 当日反思已由其他进程认领，跳过");
+			return false;
+		}
 		markRunDay(this.config, day);
 		await this.runOnce();
 		return true;

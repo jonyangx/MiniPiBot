@@ -8,6 +8,7 @@ import {
 	collectEvidence, hasEvidence, issueCard, parseFindings, recordTurnFailure, SelfReflection,
 	type Finding,
 } from "../../src/chat/self-repair/reflection.ts";
+import { claimDailyRun } from "../../src/config/config-files.ts";
 import { fingerprintOf, IssueStore } from "../../src/ops/self-repair-store.ts";
 import { diagnosticsFilePath, readDiagnostics, sampleLogErrors } from "../../src/infra/diagnostics.ts";
 
@@ -121,6 +122,52 @@ test("maybeRun：每日一次 + postmortemHour 门控；runNow 手动即时", as
 	// runNow 不受日界限制
 	const text = await ref.runNow();
 	assert.match(text, /反思完成/);
+});
+
+test("maybeRun 跨进程每日认领：他进程已认领当日 token 时不重复运行（重复推送修复）", async (t) => {
+	const dir = fixture(t);
+	let asks = 0;
+	let nowMs = new Date(2026, 11, 3, 10, 0, 0).getTime(); // 本地 10:00 ≥ postmortemHour(4)
+	const config = fakeConfig(dir);
+	const ref = new SelfReflection({
+		config,
+		issues: new IssueStore(dir, () => nowMs),
+		ask: async () => { asks++; return '{"findings":[]}'; },
+		notify: async () => {},
+		now: () => nowMs,
+	});
+	// 模拟另一进程先认领当日（重启窗口双进程并存 / 手动 start 与服务并存）
+	const tokenDir = path.join(dir, "self-repair");
+	const token = path.join(tokenDir, "reflection-run-2026-12-03.token");
+	mkdirSync(tokenDir, { recursive: true });
+	writeFileSync(token, '{"day":"2026-12-03"}\n');
+	assert.equal(await ref.maybeRun(), false, "他进程已认领当日应跳过");
+	assert.equal(asks, 0);
+	// 状态文件已同步当日 → 后续 tick 走快速跳过路径，不再触碰认领
+	assert.equal(await ref.maybeRun(), false);
+	assert.equal(asks, 0);
+	const stateRaw = JSON.parse(readFileSync(path.join(tokenDir, "reflection-state.json"), "utf8")) as { day?: string };
+	assert.equal(stateRaw.day, "2026-12-03");
+	// 次日无认领 → 正常运行一次并留下当日 token
+	nowMs += 86_400_000;
+	assert.equal(await ref.maybeRun(), true);
+	assert.equal(asks, 1);
+	assert.ok(existsSync(path.join(tokenDir, "reflection-run-2026-12-04.token")), "运行后应留下当日认领 token");
+});
+
+test("claimDailyRun：wx 独占认领 + 同日拒绝 + 8 天前旧 token 清理", (t) => {
+	const dir = fixture(t);
+	assert.equal(claimDailyRun(dir, "x-run", "2026-12-12"), true);
+	assert.equal(claimDailyRun(dir, "x-run", "2026-12-12"), false, "同日二次认领应拒绝");
+	writeFileSync(path.join(dir, "x-run-2026-11-20.token"), "{}\n");
+	writeFileSync(path.join(dir, "x-run-2026-12-05.token"), "{}\n");
+	assert.equal(claimDailyRun(dir, "x-run", "2026-12-12"), false);
+	// 换一日认领成功，此时触发旧 token 清理（cutoff=2026-12-05 → 11-20 清理、12-05 保留）
+	assert.equal(claimDailyRun(dir, "x-run", "2026-12-13"), true);
+	assert.ok(!existsSync(path.join(dir, "x-run-2026-11-20.token")), "8 天前 token 应被清理");
+	assert.ok(existsSync(path.join(dir, "x-run-2026-12-05.token")), "8 天内 token 保留");
+	// 不同 prefix 互不干扰
+	assert.equal(claimDailyRun(dir, "y-run", "2026-12-13"), true);
 });
 
 test("issueCard 含修复入口与严重度；recordTurnFailure 双写 failure-queue + 诊断", (t) => {
