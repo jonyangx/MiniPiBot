@@ -24,19 +24,19 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.13.2",
     "@anthropic-ai/claude-agent-sdk": "^0.3.337",
-    "@earendil-works/pi-mcp": "1.7.0",
+    "@earendil-works/pi-mcp": "1.10.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@wecom/aibot-node-sdk": "^1.0.7",
     "zod": "^3.25 || ^4.0"
   },
   "devDependencies": {
     "@amaster.ai/pi-memory": "0.1.42",
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^24",
     "typescript": "^5.8"
   },
   "allowScripts": {
     "esbuild": "true",
-    "@earendil-works/pi-mcp@1.7.0": true
+    "@earendil-works/pi-mcp@1.10.0": true
   }
 }

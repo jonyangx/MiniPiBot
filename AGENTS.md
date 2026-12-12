@@ -18,7 +18,7 @@ MiniPiBot：基于 **pi coding agent SDK** 的、面向**树莓派**长期运行
 
 ## Pi Agent 基础
 
-依赖 `@earendil-works/pi-coding-agent`（package.json 锁 1.7.0）。集成方式：完整 SDK headless 进程内嵌：
+依赖 `@earendil-works/pi-coding-agent`（开发依赖与私有运行时清单均锁定 1.10.0）。集成方式：完整 SDK headless 进程内嵌：
 
 ```typescript
 import { createAgentSession } from "@earendil-works/pi-coding-agent";
