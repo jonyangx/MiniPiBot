@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createCipheriv } from "node:crypto";
-import { EventEmitter } from "node:events";
 import { setImmediate as flush } from "node:timers/promises";
 import path from "node:path";
 import { createServer, type ServerResponse } from "node:http";
@@ -12,22 +11,11 @@ import { createAttachmentInbox, markAnthropicAttachmentPrefix } from "../../src/
 import { createWorkflowRunner } from "../../src/ops/workflow-runner.ts";
 import { WorkflowScheduler } from "../../src/ops/workflow-scheduler.ts";
 import { fakeConfig } from "../helpers.ts";
+import { FakeWeComTransport } from "../fixtures/wecom-transport.ts";
 import { chunkUtf8, extractTextMessage, STREAM_CHUNK_BYTES, WeComBotClient, type IncomingTextMessage } from "../../src/channel/wecom.ts";
 
-class FakeTransport extends EventEmitter {
-	connects = 0;
-	disconnects = 0;
-	replies: { frame: unknown; id: string; content: string; finish?: boolean }[] = [];
-	pushes: { chatid: string; body: Record<string, unknown> }[] = [];
-	welcomes: unknown[] = [];
-	connect() { this.connects++; }
-	disconnect() { this.disconnects++; }
-	async replyStream(frame: unknown, id: string, content: string, finish?: boolean) { this.replies.push({ frame, id, content, finish }); }
-	async sendMessage(chatid: string, body: Record<string, unknown>) { this.pushes.push({ chatid, body }); }
-	async replyWelcome(frame: unknown, body: Record<string, unknown>) { this.welcomes.push({ frame, body }); }
-}
 function setup() {
-	const transport = new FakeTransport();
+	const transport = new FakeWeComTransport();
 	let sequence = 0;
 	let fatals = 0;
 	const client = new WeComBotClient({ botId: "bot1", secret: "test", transport,

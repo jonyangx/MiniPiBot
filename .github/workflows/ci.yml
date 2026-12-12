@@ -33,6 +33,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm run test:mutation
       # BRD-013 R9：Tier 1 额外跑 bwrap 真实沙箱 e2e——runner 装 bubblewrap 并放开 userns。
       - if: startsWith(matrix.os, 'ubuntu')
         run: |

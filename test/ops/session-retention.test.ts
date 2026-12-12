@@ -106,6 +106,25 @@ test("dry-run：列出候选但不动盘", () => {
 	}
 });
 
+test("retention keeps the exact cutoff and uses the newest transcript", (t) => {
+	const stateDir = tmpStateDir();
+	t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+	const cutoff = NOW - 90 * DAY;
+	const expired = makeSessionDir(stateDir, "bot:u:past-cutoff", cutoff - 1000);
+	const exact = makeSessionDir(stateDir, "bot:u:at-cutoff", cutoff);
+	const current = makeSessionDir(stateDir, "bot:u:recently-rotated", cutoff + 1000);
+	const rotated = path.join(current, "chat.old");
+	fs.writeFileSync(rotated, "previous transcript\n");
+	fs.utimesSync(rotated, new Date(cutoff - DAY), new Date(cutoff - DAY));
+
+	const result = pruneSessions({ stateDir, retentionDays: 90, now: () => NOW });
+	assert.deepEqual(result.candidates.map(({ dir }) => dir), [path.basename(expired)]);
+	assert.equal(result.pruned, 1);
+	assert.equal(fs.existsSync(expired), false);
+	assert.ok(fs.existsSync(exact));
+	assert.ok(fs.existsSync(current));
+});
+
 test("活动判定只看 transcript（index.json 新 mtime 不续命；chat.old 算 transcript）", () => {
 	const stateDir = tmpStateDir();
 	try {

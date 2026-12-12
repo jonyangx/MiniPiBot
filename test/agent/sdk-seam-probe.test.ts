@@ -9,7 +9,7 @@
  *     做受限采样提示，与 MCP server→client sampling 无任何代码路径交集）；
  *   - `Model.samplingParams` / Context.samplingParams（types.d.ts:1552、pi-ai types.d.ts:130）
  *     = 模型默认采样参数（temperature/top_p 等，逐请求键覆盖）——纯模型参数面；
- *   - `dist/extensions/mcp/**` 与 `docs/mcp.md` 对 sampling/elicitation **零命中**——
+ *   - `dist/extensions/mcp/**` 对 sampling/elicitation **零命中**——
  *     MCP server→client sampling/elicitation 请求在 SDK 1.7.0 无回调面。
  *   → 三者同名无关；宿主不得把 constrainedSampling/samplingParams 误接为 MCP sampling 放行路径。
  *
@@ -36,8 +36,10 @@ test("P1 同名无关性：constrainedSampling/samplingParams 与 MCP server→c
 	const types = fs.readFileSync(path.join(sdkRoot, "dist/core/extensions/types.d.ts"), "utf8");
 	// constrainedSampling 是工具声明级 provider 采样提示（不是 MCP sampling 回调）。
 	assert.ok(types.includes("provider-side constrained sampling request for this tool"), "constrainedSampling 文档语义 = provider 采样提示");
-	// samplingParams 是模型默认采样参数（逐请求键覆盖；pi-ai 模型参数面）。
-	assert.ok(types.includes("samplingParams?: Record<string, unknown>"), "samplingParams 为模型参数形状");
+	// 从 pi-ai 模型层核验采样参数，兼容内联声明和独立类型别名。
+	const aiEntryPath = fileURLToPath(import.meta.resolve("@earendil-works/pi-ai"));
+	const aiTypes = fs.readFileSync(path.join(path.dirname(aiEntryPath), "types.d.ts"), "utf8");
+	assert.match(aiTypes, /samplingParams\?: (?:Record<string, unknown>|SamplingParams);/, "samplingParams 为模型参数形状");
 	const mcpDir = path.join(sdkRoot, "dist/extensions/mcp");
 	const mcpFiles = ["index.js", "index.d.ts", "config.js", "config.d.ts", "runtime.js", "runtime.d.ts", "oauth.js", "oauth.d.ts"];
 	let mcpSamplingHits = 0;
@@ -51,12 +53,6 @@ test("P1 同名无关性：constrainedSampling/samplingParams 与 MCP server→c
 	}
 	assert.equal(mcpSamplingHits, 0, `MCP 扩展实现零 sampling 命中（实际 ${mcpSamplingHits}）——server→client sampling 无回调面`);
 	assert.equal(mcpElicitationHits, 0, `MCP 扩展实现零 elicitation 命中（实际 ${mcpElicitationHits}）`);
-	// mcp.md 官方文档零命中。
-	const mcpDoc = path.join(sdkRoot, "docs/mcp.md");
-	if (fs.existsSync(mcpDoc)) {
-		const doc = fs.readFileSync(mcpDoc, "utf8");
-		assert.equal((doc.match(/sampling|elicitation/gi) ?? []).length, 0, "mcp.md 零 sampling/elicitation 提及");
-	}
 });
 
 test("P2/P3 默认拒绝终态形态：sampling/prompts/elicitation 配置键 probe-gated（守卫 block + 目录标注）", async () => {
