@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 /**
  * 外部编码代理 ACP（Agent Client Protocol）与 codex-exec 统一客户端：
  * - 官方 `@agentclientprotocol/sdk` 按需懒加载（未使用 ACP 引擎时零加载、零内存开销）；
@@ -376,7 +377,7 @@ export async function runAcpTask(opts: AcpTaskOptions): Promise<AcpTaskResult> {
 		return result;
 	} catch (err) {
 		if (abortError) throw abortError;
-		const detail = (err as Error).message || String(err);
+		const detail = readableError(err);
 		const suffix = stderrTail.trim() ? `（stderr: ${stderrTail.trim().slice(-300)}）` : "";
 		throw new Error(`${opts.engineName} ACP 执行失败：${detail}${suffix}`);
 	} finally {
@@ -403,7 +404,7 @@ export async function probeAcpEngine(opts: {
 	try {
 		spec = engineSpawnSpec(opts.engine.command, opts.engine.args);
 	} catch (err) {
-		return { ok: false, error: (err as Error).message };
+		return { ok: false, error: readableError(err) };
 	}
 	const child = spawn(spec.program, spec.args, {
 		cwd: cwdReal, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
@@ -441,7 +442,7 @@ export async function probeAcpEngine(opts: {
 			protocolVersion: init.protocolVersion,
 		};
 	} catch (err) {
-		return { ok: false, error: (err as Error).message };
+		return { ok: false, error: readableError(err) };
 	} finally {
 		if (timer) clearTimeout(timer);
 		conn.close();

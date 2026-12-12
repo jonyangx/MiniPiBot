@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -318,7 +319,7 @@ export function createDelegateTaskTool(options: DelegateTaskToolOptions): ToolDe
 				if (op === "continue") return { content: [{ type: "text", text: options.registry.continue(taskId) }], details: undefined };
 				return { content: [{ type: "text", text: "参数无效：op 需要 spawn | list | steer | stop | continue。" }], details: undefined };
 			} catch (error) {
-				return { content: [{ type: "text", text: `${ICON.warn} 委派失败：${(error as Error).message}` }], details: undefined };
+				return { content: [{ type: "text", text: `${ICON.warn} 委派失败：${readableError(error)}` }], details: undefined };
 			}
 		},
 	};

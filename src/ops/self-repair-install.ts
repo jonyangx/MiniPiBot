@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
@@ -91,7 +92,7 @@ export async function installSelfSource(deps: InstallDeps, tx: RepairTransaction
 				message: tx.issueId ? `fix(${tx.issueId}): self-repair ${tx.repairId}` : `fix: self-repair ${tx.repairId}`,
 			});
 		} catch (err) {
-			return fail(config, tx, `worktree 提交失败：${(err as Error).message}`);
+			return fail(config, tx, `worktree 提交失败：${readableError(err)}`);
 		}
 		// 主仓核验干净（防覆盖人工现场）
 		if (!(await isClean(run, tx.repoDir))) {
@@ -112,7 +113,7 @@ export async function installSelfSource(deps: InstallDeps, tx: RepairTransaction
 				const npmArgs = ["ci", "--no-audit", "--no-fund"];
 				if (!config.selfRepair.enabled) npmArgs.push("--omit=dev");
 				try { await run("npm", npmArgs, NPM_TIMEOUT_MS, tx.repoDir); }
-				catch (error) { throw new Error(`npm ci 失败：${(error as Error).message}`, { cause: error }); }
+				catch (error) { throw new Error(`npm ci 失败：${readableError(error)}`, { cause: error }); }
 			}
 			if (changed.has("deploy/pi-runtime.json")) {
 				next.runtimeBefore = currentRuntime(config.stateDir) ?? null;
@@ -164,7 +165,7 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 					?? toCommit
 					?? (await headCommit(run, tx.worktreeDir));
 			} catch (err) {
-				return fail(config, { ...tx, fromCommit }, `worktree 提交失败：${(err as Error).message}`);
+				return fail(config, { ...tx, fromCommit }, `worktree 提交失败：${readableError(err)}`);
 			}
 		}
 		const stage = selfRepairPath(config.stateDir, "tmp-stage", `${tx.repairId}.bin`);
@@ -181,7 +182,7 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 			await run(process.execPath, [stage, "help"], 30_000, config.stateDir);
 		} catch (err) {
 			fs.rmSync(stage, { force: true });
-			return fail(config, { ...tx, fromCommit, toCommit }, `二进制构建/冒烟失败：${(err as Error).message.slice(0, 300)}`);
+			return fail(config, { ...tx, fromCommit, toCommit }, `二进制构建/冒烟失败：${readableError(err).slice(0, 300)}`);
 		}
 		const backup = selfRepairPath(config.stateDir, "backups", tx.repairId, "minipibot.prev");
 		fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
@@ -191,7 +192,7 @@ export async function installSelfBinary(deps: InstallDeps, tx: RepairTransaction
 			try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 		} catch (err) {
 			fs.rmSync(stage, { force: true });
-			return fail(config, { ...tx, fromCommit, toCommit }, `备份旧可执行文件失败：${(err as Error).message}`);
+			return fail(config, { ...tx, fromCommit, toCommit }, `备份旧可执行文件失败：${readableError(err)}`);
 		}
 		const next: RepairTransaction = { ...tx, fromCommit, toCommit, backupBinary: backup, binaryPath: executable, phase: "installing", installPrepared: true };
 		writeTransaction(config.stateDir, next);
@@ -237,7 +238,7 @@ export async function installExternal(deps: InstallDeps, tx: RepairTransaction, 
 		try {
 			wtCommit = await ensureWorktreeCommit(run, tx.worktreeDir, `fix: self-repair ${tx.repairId} (${project.name})`);
 		} catch (err) {
-			return fail(config, tx, `worktree 提交失败：${(err as Error).message}`);
+			return fail(config, tx, `worktree 提交失败：${readableError(err)}`);
 		}
 		const target = wtCommit ?? tx.toCommit ?? (await headCommit(run, tx.worktreeDir));
 		const next: RepairTransaction = { ...tx, fromCommit, toCommit: target, phase: "installing", installPrepared: true, rollbackCommand: project.rollbackCmd };
@@ -284,7 +285,7 @@ export async function rollbackToBaseline(deps: InstallDeps, opts: { repairId?: s
 }
 
 async function rollbackInstall(deps: InstallDeps, target: RepairTransaction, error: unknown): Promise<RepairTransaction> {
-	const reason = `安装失败：${(error as Error).message.slice(0, 240)}`;
+	const reason = `安装失败：${readableError(error).slice(0, 240)}`;
 	const result = await rollbackTransaction(deps, target, reason);
 	return result.phase === "rolled-back"
 		? fail(deps.config, result, `${reason}（已恢复基线）`)
@@ -339,7 +340,7 @@ async function rollbackTransaction(deps: InstallDeps, target: RepairTransaction,
 	} catch (error) {
 		log.error("[self-repair] 回滚执行失败（事务保留供人工处置）:", (error as Error).message);
 		transaction.phase = "rollback-failed";
-		transaction.rollbackReason = `${reason}（恢复失败：${(error as Error).message.slice(0, 200)}）`;
+		transaction.rollbackReason = `${reason}（恢复失败：${readableError(error).slice(0, 200)}）`;
 	}
 	writeTransaction(stateDir, transaction);
 	return transaction;

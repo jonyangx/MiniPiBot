@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import path from "node:path";
@@ -251,7 +252,7 @@ export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) 
 			} catch (error) {
 				// 工作区锁互斥（同 workspace 第二笔委派）、编码后端不可用等：友好文本进工具结果，
 				// 模型可向用户转述并稍后重试，不让整轮以异常收场。
-				return textResult(`${ICON.warn} ${(error as Error).message}`);
+				return textResult(`${ICON.warn} ${readableError(error)}`);
 			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。

@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -199,7 +200,7 @@ export async function restoreUpdateTransaction(stateDir: string, tx: UpdateTrans
 	const failures: string[] = [];
 	const attempt = (name: string, action: () => void): void => {
 		try { action(); }
-		catch (error) { failures.push(`${name}：${String(error)}`); }
+		catch (error) { failures.push(`${name}：${readableError(error)}`); }
 	};
 	if (tx.runtimeMayHaveChanged) attempt("Pi 运行时", () => restoreRuntimePointer(stateDir, tx.runtimeBefore));
 	if (tx.executable && tx.executableBackedUp) {
@@ -224,7 +225,7 @@ export async function restoreUpdateTransaction(stateDir: string, tx: UpdateTrans
 			const head = stdout.trim();
 			if (head === tx.revision) await runGit(["reset", "--keep", tx.base]);
 			else if (head !== tx.base) throw new Error(`HEAD 已被其他进程更改为 ${head}`);
-		} catch (error) { failures.push(`Git：${String(error)}`); }
+		} catch (error) { failures.push(`Git：${readableError(error)}`); }
 	}
 	if (tx.modulesExisted !== undefined) {
 		attempt("应用依赖", () => {

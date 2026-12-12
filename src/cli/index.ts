@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 /**
  * BRD-016 R1/R2：CLI 主入口——全局参数解析 → 懒加载分发 → 退出码收口。
  *
@@ -166,7 +167,7 @@ export async function main(argv: string[], io: CliIo = defaultIo()): Promise<num
 	try {
 		config = loadConfig();
 	} catch (err) {
-		return out.error(`配置无效（检查 MINIPIBOT_* 环境变量）: ${(err as Error).message}`);
+		return out.error(`配置无效（检查 MINIPIBOT_* 环境变量）: ${readableError(err)}`);
 	}
 	// 重命令不静默库日志（chat/ask/job run 本身有输出语义）；轻命令在 --json/--quiet 下隔离。
 	if (!matched.command.heavy) await quietLogs(config, flags);
@@ -179,7 +180,7 @@ export async function main(argv: string[], io: CliIo = defaultIo()): Promise<num
 			path: matched.trail,
 		});
 	} catch (err) {
-		return out.error(`minipibot ${(matched.trail.join(" "))} 异常: ${(err as Error).message}`);
+		return out.error(`minipibot ${(matched.trail.join(" "))} 异常: ${readableError(err)}`);
 	}
 }
 

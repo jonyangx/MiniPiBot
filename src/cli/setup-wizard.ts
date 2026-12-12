@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 /**
  * setup 分步配置向导（provider / 模型 / 角色键）——`minipibot setup` 在交互终端（TTY）
  * 直接运行时进入；每步改动即时经领域函数落盘（addProvider/ensureModel/setModel/
@@ -377,7 +378,7 @@ export async function runSetupWizard(ctx: CliContext): Promise<number> {
 				}
 			} catch (err) {
 				// 领域校验失败（如 vision 条目未声明 image）就地回显，回到菜单（fail-closed 可见，不中断向导）。
-				write(`  ${STATE.failed} 操作失败: ${(err as Error).message}`);
+				write(`  ${STATE.failed} 操作失败: ${readableError(err)}`);
 			}
 			write("");
 		}

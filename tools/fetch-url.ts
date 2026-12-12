@@ -1,3 +1,4 @@
+import { readableError, readableHttpError } from "../src/infra/error-message.ts";
 import { createHash } from "node:crypto";
 import { lookup, Resolver } from "node:dns/promises";
 import { open, rm } from "node:fs/promises";
@@ -207,7 +208,7 @@ async function withPublicResponse<T>(raw: string, opts: FetchUrlOptions, signal:
 				raw = new URL(location, url).href;
 				continue;
 			}
-			if (!response.ok) throw new Error(`HTTP ${response.status}（${url.hostname}）`);
+			if (!response.ok) throw new Error(readableHttpError(response.status, url.hostname));
 			return await consume(response, url);
 		} finally { void response.body?.cancel().catch(() => {}); }
 	}
@@ -398,7 +399,7 @@ export function createFetchUrlTool(opts: FetchUrlOptions = {}) {
 				const text = await readPublicPage(url, opts, signal, limit);
 				return { content: [{ type: "text", text }], details: undefined };
 			} catch (error) {
-				return { content: [{ type: "text", text: `网页读取失败：${(error as Error).message}` }], details: undefined, isError: true };
+				return { content: [{ type: "text", text: `网页读取失败：${readableError(error)}` }], details: undefined, isError: true };
 			}
 		},
 	} satisfies ToolDefinition;

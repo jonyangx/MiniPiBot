@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { readConfigObject, writeJsonAtomic } from "../config/config-files.ts";
@@ -263,7 +264,7 @@ export class WorkflowScheduler {
 			if (this.drafts.get(owner) !== draft) return `${ICON.warn} 草稿已经更换，请重新选择。`;
 			this.drafts.set(owner, { ...draft, ...update, tested: false, trialRunId: undefined });
 			return `${ICON.ok} 已更新草稿的${update.skill ? `绑定版本 ${update.skill.name}@${update.skill.version}` : "验收规则"}，请用 /schedule test 重新试跑。`;
-		} catch (error) { return `${ICON.warn} ${error instanceof Error ? error.message : "配置无效。"}`; }
+		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	}
 
 	private chatKey(owner: string): string { return `${this.options.botId}:u:${owner}`; }
@@ -287,7 +288,7 @@ export class WorkflowScheduler {
 				}
 			} catch (error) {
 				if (this.drafts.get(owner) !== draft || signal.aborted || !this.allowed(owner)) return;
-				await this.options.notify(owner, `${ICON.warn} 试跑失败：${error instanceof Error ? error.message.slice(0, 200) : "任务执行出错"}。可修改草稿或重试。`);
+				await this.options.notify(owner, `${ICON.warn} 试跑失败：${readableError(error).slice(0, 200)}。可修改草稿或重试。`);
 			}
 		});
 		return `${ICON.job} 定时任务试跑中，完成后会推送结果。`;

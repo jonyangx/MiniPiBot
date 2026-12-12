@@ -291,3 +291,15 @@ test("isMediaEditReady：复用 models.imageGen + media.enabled 联动", (t) => 
 	updateRuntimeSection(dir, "media", () => ({ enabled: true }));
 	assert.equal(isMediaEditReady(config), true, "models.imageGen + media.enabled=true 即就绪 edit_image");
 });
+
+test("图片请求保留 fetch cause，并返回网络故障的缓解措施", async (t) => {
+	const provider = createOpenAIImagesMediaProvider({
+		baseUrl: "https://api.example.com/v1", apiKey: "k", model: "m", tmpDir: tmpState(t),
+		fetchImpl: async () => { throw new Error("fetch failed", { cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED" }) }); },
+	});
+	const result = await provider.run(genAction(), { signal: new AbortController().signal, timeoutMs: 5000 });
+	assert.equal(result.ok, false);
+	assert.match(result.text, /检查服务是否启动/);
+	assert.match(result.text, /ECONNREFUSED/);
+	assert.equal(result.costUsd, 0);
+});

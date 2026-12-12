@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -76,7 +77,7 @@ export class SkillEvolution {
 			if (!NAME.test(name)) return `${ICON.info} 请提供 Skill 名称。`;
 			return await this.change(meta, command, name, text, gate);
 		} catch (error) {
-			return `${ICON.warn} ${error instanceof Error ? error.message : "Skill 操作失败。"}`;
+			return `${ICON.warn} ${readableError(error)}`;
 		}
 	}
 

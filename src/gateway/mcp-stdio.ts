@@ -109,7 +109,7 @@ async function forward(cfg: BridgeConfig, line: string, negotiated: string | nul
 			signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS), redirect: "error",
 		});
 	} catch (error) {
-		rpcError(-32603, `MiniPiBot Gateway MCP 端口不可达（${cfg.host}:${cfg.port}/mcp）：${(error as Error).message.slice(0, 200)}`);
+		rpcError(-32603, `MiniPiBot Gateway MCP 端口不可达，请运行 minipibot gateway status 检查服务与端口配置（${cfg.host}:${cfg.port}/mcp）：${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
 		return;
 	}
 	const contentType = res.headers.get("content-type") ?? "";
@@ -158,7 +158,7 @@ export async function runMcpStdioBridge(argv: string[]): Promise<number> {
 		} catch (error) {
 			let id: unknown = null;
 			try { id = (JSON.parse(trimmed) as { id?: unknown })?.id ?? null; } catch { /* 保持 null */ }
-			write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: `mcp-stdio 转发失败：${(error as Error).message.slice(0, 200)}` } }));
+			write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: `mcp-stdio 转发失败，请检查 Gateway 服务状态；重试前先确认原操作是否已完成：${(error instanceof Error ? error.message : String(error)).slice(0, 200)}` } }));
 		}
 	}
 	return 0;

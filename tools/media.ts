@@ -1,3 +1,4 @@
+import { readableError, readableHttpError } from "../src/infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -283,7 +284,7 @@ export async function downloadBoundedMedia(opts: {
 			const { buffer } = await downloadPublicAttachment(opts.url, opts.maxBytes, {}, opts.signal);
 			return { ok: true, buffer };
 		} catch (error) {
-			return { ok: false, error: `图片下载失败：${(error as Error).message}` };
+			return { ok: false, error: `图片下载失败：${readableError(error)}` };
 		}
 	}
 	// Injected transport is used by provider tests.
@@ -292,7 +293,7 @@ export async function downloadBoundedMedia(opts: {
 	const response = await opts.fetchFn(parsed.href, { signal: opts.signal });
 	if (!response.ok) {
 		await response.body?.cancel().catch(() => {});
-		return { ok: false, error: `图片下载失败（HTTP ${response.status}）。` };
+		return { ok: false, error: `图片下载失败：${readableHttpError(response.status, "下载服务返回错误")}` };
 	}
 	const contentLen = Number(response.headers.get("content-length"));
 	if (Number.isFinite(contentLen) && contentLen > opts.maxBytes) {
@@ -366,7 +367,7 @@ export async function deliverMedia(opts: {
 /** 投递链错误消息提取：企微 SDK 对 ack 错误 reject 的是原始帧对象（errcode/errmsg，非 Error 实例），
  * 直接 (err as Error).message 会得 undefined 再 .slice 抛 TypeError 掩盖真实原因（2026-12 实测）。 */
 export function mediaErrorMessage(err: unknown): string {
-	if (err instanceof Error && err.message) return err.message;
+	if (err instanceof Error && err.message) return readableError(err);
 	if (typeof err === "object" && err !== null) {
 		const e = err as { errmsg?: unknown; errcode?: unknown; message?: unknown };
 		if (typeof e.errmsg === "string" && e.errmsg) {
@@ -513,12 +514,12 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 				}
 				if (!response.ok) {
 					const detail = (await response.text().catch(() => "")).slice(0, 200);
-					return { ok: false, text: `${verbLabel}失败（HTTP ${response.status}）：${detail}`, costUsd: 0 };
+					return { ok: false, text: `${verbLabel}失败：${readableHttpError(response.status, detail)}`, costUsd: 0 };
 				}
 				payload = await response.json() as typeof payload;
 			} catch (err) {
 				if (signal.aborted) return { ok: false, text: runOpts.signal.aborted ? `${verbLabel}已中止。` : `${verbLabel}超时。`, costUsd: 0 };
-				return { ok: false, text: `${verbLabel}请求失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+				return { ok: false, text: `${verbLabel}请求失败：${readableError(err).slice(0, 200)}`, costUsd: 0 };
 			}
 			const item = payload.data?.[0];
 			if (item?.error) {
@@ -552,7 +553,7 @@ export function createOpenAIImagesMediaProvider(opts: OpenAIImagesProviderOption
 				}
 				return { ok: false, text: `${verbLabel}响应不含可用数据（b64_json/url 均缺失）。`, costUsd: 0 };
 			} catch (err) {
-				return { ok: false, text: `图片保存失败：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+				return { ok: false, text: `图片保存失败：${readableError(err).slice(0, 200)}`, costUsd: 0 };
 			}
 		},
 	};

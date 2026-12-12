@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { parseLegacyYamlObject } from "../config/config-files.ts";
@@ -47,7 +48,7 @@ export function runtimeHealthChecks(config: AppConfig, ctx: DoctorContext): Doct
 		} else {
 			checks.push({
 				id: "jobs", label: "定时任务", status: "error",
-				detail: `jobs.json 解析失败: ${(err as Error).message}`,
+				detail: `jobs.json 解析失败: ${readableError(err)}`,
 				suggestion: "修正 JSON 语法",
 			});
 		}
@@ -170,7 +171,7 @@ export function selfRepairChecks(config: AppConfig, ctx: DoctorContext): DoctorC
 				validateProjectRepo(p.repoDir, config.stateDir);
 				out.push({ id: "self-repair-projects", label: `项目 ${p.name}`, status: "ok", detail: `${p.repoDir}（${p.applyMode}）` });
 			} catch (err) {
-				out.push({ id: "self-repair-projects", label: `项目 ${p.name}`, status: "error", detail: (err as Error).message, suggestion: `minipibot setup project remove ${p.name} 后重新注册` });
+				out.push({ id: "self-repair-projects", label: `项目 ${p.name}`, status: "error", detail: readableError(err), suggestion: `minipibot setup project remove ${p.name} 后重新注册` });
 			}
 		}
 	} catch { /* 注册表缺文件 */ }

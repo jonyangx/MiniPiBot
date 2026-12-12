@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -118,7 +119,7 @@ export const systemdBackend: ServiceBackend = {
 			fs.mkdirSync(unitDir, { recursive: true });
 			fs.writeFileSync(unit, systemdUnit(), { mode: 0o644 });
 		} catch (err) {
-			return { code: 1, output: `unit 写入失败（需要 root）：${(err as Error).message}` };
+			return { code: 1, output: `systemd 服务文件写入失败：${readableError(err)}` };
 		}
 		const code = run(["systemctl", "daemon-reload"], ["systemctl", "--user", "daemon-reload"]);
 		void config;
@@ -127,7 +128,7 @@ export const systemdBackend: ServiceBackend = {
 	async uninstall() {
 		const unit = `/etc/systemd/system/${SERVICE_NAME}.service`;
 		try { fs.rmSync(unit, { force: true }); } catch (err) {
-			return { code: 1, output: `unit 删除失败（需要 root）：${(err as Error).message}` };
+			return { code: 1, output: `systemd 服务文件删除失败：${readableError(err)}` };
 		}
 		run(["systemctl", "daemon-reload"], ["systemctl", "--user", "daemon-reload"]);
 		return { code: 0, output: `unit 已删除：${unit}` };
@@ -221,12 +222,12 @@ export const launchdBackend: ServiceBackend = {
 			fs.mkdirSync(path.dirname(plist), { recursive: true });
 			fs.writeFileSync(plist, launchdPlist(config), { mode: 0o644 });
 		} catch (err) {
-			return { code: 1, output: `plist 写入失败：${(err as Error).message}` };
+			return { code: 1, output: `plist 写入失败：${readableError(err)}` };
 		}
 		try {
 			bootstrapLaunchd(plist);
 		} catch (err) {
-			return { code: 1, output: `plist 已写入但加载失败：${(err as Error).message}` };
+			return { code: 1, output: `plist 已写入但加载失败：${readableError(err)}` };
 		}
 		return { code: 0, output: `LaunchAgent 已安装并加载：${plist}` };
 	},
@@ -234,7 +235,7 @@ export const launchdBackend: ServiceBackend = {
 		const plist = launchdPlistPath(config);
 		try { bootoutLaunchd(LAUNCHD_LABEL); } catch { /* 未加载视作已卸载 */ }
 		try { fs.rmSync(plist, { force: true }); } catch (err) {
-			return { code: 1, output: `plist 删除失败：${(err as Error).message}` };
+			return { code: 1, output: `plist 删除失败：${readableError(err)}` };
 		}
 		return { code: 0, output: `LaunchAgent 已卸载：${plist}` };
 	},
@@ -244,7 +245,7 @@ export const launchdBackend: ServiceBackend = {
 			return { code: 0, output: `已启动 ${LAUNCHD_LABEL}` };
 		} catch (err) {
 			void config;
-			return { code: 1, output: `启动失败（先 install）：${(err as Error).message}` };
+			return { code: 1, output: `启动失败（先 install）：${readableError(err)}` };
 		}
 	},
 	async stop() {
@@ -252,7 +253,7 @@ export const launchdBackend: ServiceBackend = {
 			launchctl(["kill", "SIGTERM", `gui/${currentUid()}/${LAUNCHD_LABEL}`]);
 			return { code: 0, output: "已发送 SIGTERM（launchd KeepAlive 会等待退出，不自动拉起 kill 中的实例）" };
 		} catch (err) {
-			return { code: 1, output: `停止失败：${(err as Error).message}` };
+			return { code: 1, output: `停止失败：${readableError(err)}` };
 		}
 	},
 	async restart(config) {
@@ -361,7 +362,7 @@ export const schtasksBackend: ServiceBackend = {
 			fs.writeFileSync(xmlPath, Buffer.from(`\uFEFF${schtasksTaskXml(config)}`, "utf16le"));
 			schtasks(["/Create", `/TN`, SCHTASKS_TASK, "/F", `/XML`, xmlPath]);
 		} catch (err) {
-			return { code: 1, output: `任务注册失败：${(err as Error).message}` };
+			return { code: 1, output: `任务注册失败：${readableError(err)}` };
 		}
 		return { code: 0, output: `计划任务已注册（登录/开机自启，失败重启 ×3）：${SCHTASKS_TASK}` };
 	},
@@ -369,7 +370,7 @@ export const schtasksBackend: ServiceBackend = {
 		try {
 			schtasks(["/Delete", `/TN`, SCHTASKS_TASK, "/F"]);
 		} catch (err) {
-			return { code: 1, output: `任务删除失败：${(err as Error).message}` };
+			return { code: 1, output: `任务删除失败：${readableError(err)}` };
 		}
 		return { code: 0, output: `计划任务已删除：${SCHTASKS_TASK}` };
 	},
@@ -378,7 +379,7 @@ export const schtasksBackend: ServiceBackend = {
 			schtasks(["/Run", `/TN`, SCHTASKS_TASK]);
 			return { code: 0, output: `已启动 ${SCHTASKS_TASK}` };
 		} catch (err) {
-			return { code: 1, output: `启动失败（先 install）：${(err as Error).message}` };
+			return { code: 1, output: `启动失败（先 install）：${readableError(err)}` };
 		}
 	},
 	// BRD-013 R2：控制通道优先优雅关停（/End 是 TerminateProcess 强杀）；15s 未退 /End + recordForcedStop。
@@ -399,7 +400,7 @@ export const schtasksBackend: ServiceBackend = {
 		try {
 			schtasks(["/End", `/TN`, SCHTASKS_TASK]);
 		} catch (err) {
-			return { code: 1, output: `停止失败：${(err as Error).message}` };
+			return { code: 1, output: `停止失败：${readableError(err)}` };
 		}
 		const pid = readPidFile(config);
 		if (pid && isPidAlive(pid)) recordForcedStop(config, "schtasks /End 强制终止", { pid });

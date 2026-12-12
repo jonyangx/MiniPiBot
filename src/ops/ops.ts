@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -179,7 +180,7 @@ function restartReply(deps: OpsDeps): string {
 
 function restartError(error: unknown): string {
 	log.error("[ops] restart failed", error);
-	return `${ICON.error} 无法重启服务：${error instanceof Error ? error.message : String(error)}`;
+	return `${ICON.error} 无法重启服务：${readableError(error)}`;
 }
 
 function restartRefusal(deps: OpsDeps): string | undefined {
@@ -240,7 +241,7 @@ export async function runUpdate(deps: OpsDeps): Promise<string> {
 		}
 		return `${ICON.ok} 更新完成：\n${steps.join("\n")}\n${ICON.retry} 重启中${via}，服务将在数秒内重启。`;
 	} catch (error) {
-		return `${ICON.error} 无法开始更新：${error instanceof Error ? error.message : String(error)}`;
+		return `${ICON.error} 无法开始更新：${readableError(error)}`;
 	} finally {
 		updateInFlight = false;
 	}
@@ -396,13 +397,13 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		}
 	} catch (err) {
 		const detail = err as { stderr?: string; stdout?: string; message?: string };
-		const text = [detail.stderr, detail.stdout, detail.message].filter(Boolean).join("\n");
+		const text = readableError(err) + "\n" + [detail.stderr, detail.stdout].filter(Boolean).join("\n");
 		let recovery = "";
 		try {
 			if (stateDir && tx) await restoreUpdateTransaction(stateDir, tx, deps.run ? git : undefined);
 			else if (restoreHead) await git(["reset", "--keep", restoreHead]);
 		} catch (rollbackError) {
-			recovery = `\n回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
+			recovery = `\n回滚失败：${readableError(rollbackError)}`;
 		}
 		log.error("[ops] update failed", { step, detail: truncate(text, 500), recovery });
 		return `${ICON.error} 更新在「${step}」失败，未重启：\n\`\`\`\n${truncate(text)}${recovery}\n\`\`\``;

@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { nextWorkflowRun, parseScheduleRequest, type WorkflowContext } from "./workflow-scheduler.ts";
 import { validateResultChecks, type ResultCheck } from "./task-acceptance.ts";
@@ -221,7 +222,7 @@ export class WorkflowManager {
 		try {
 			checks = input.checks === undefined ? undefined : validateResultChecks(input.checks);
 		} catch (err) {
-			return `${ICON.warn} 验收规则无效：${(err as Error).message}`;
+			return `${ICON.warn} 验收规则无效：${readableError(err)}`;
 		}
 		const timezone = input.timezone ?? this.deps.timezone;
 		try {
@@ -295,7 +296,7 @@ export class WorkflowManager {
 			try {
 				nextChecks = validateResultChecks(input.patch.checks);
 			} catch (err) {
-				return `${ICON.warn} 验收规则无效：${(err as Error).message}`;
+				return `${ICON.warn} 验收规则无效：${readableError(err)}`;
 			}
 		}
 		const nextTimezone = input.patch.timezone ?? draft.timezone;
@@ -371,7 +372,7 @@ export class WorkflowManager {
 					: `${ICON.job} 本地试跑成功（运行 ${run.id.slice(0, 8)}，无外部推送）\n\n${result}`;
 				await this.deps.notify(scope.owner, reply, draft.target).catch((err) => log.warn("[workflow] trial receipt delivery failed", err));
 			} catch (error) {
-				const message = error instanceof Error ? error.message.slice(0, 200) : "任务执行出错";
+				const message = readableError(error).slice(0, 200);
 				this.runs.settleRunWithDelivery({ runId: run.id, execution: "failed", summary: message, failureFacts: { exitConfirmed: true, effects: "none", messageSubmitted: "no" }, retryable: false, retryReason: "trial_failure" });
 				await this.deps.notify(scope.owner, `${ICON.warn} 试跑失败：${message}`, draft.target).catch(() => {});
 			} finally {
@@ -561,7 +562,7 @@ export class WorkflowManager {
 					await this.deps.notify(scope.owner, `${ICON.job} 本地重试成功\n\n${result}`, job.target);
 				}
 			} catch (error) {
-				const message = error instanceof Error ? error.message.slice(0, 200) : "重试执行失败";
+				const message = readableError(error).slice(0, 200);
 				this.runs.settleRunWithDelivery({ runId: run.id, execution: "failed", summary: message, failureFacts: { exitConfirmed: true, effects: "unknown", messageSubmitted: "unknown" }, retryable: false, retryReason: "retry_failure_unverified" });
 				reply = `${ICON.warn} 重试执行失败：${message}`;
 			} finally {
@@ -648,7 +649,7 @@ export class WorkflowManager {
 				this.runs.setExecution(run.id, "cancelled", { finish: true, summary: "已取消" });
 				return;
 			}
-			const message = error instanceof Error ? error.message.slice(0, 300) : "任务执行出错";
+			const message = readableError(error).slice(0, 300);
 			// 确定失败事实（RQ-02）：受控数据源失败且执行确认退出才可重试；网络/进程未知按待核实。
 			const retryable = false;
 			const settle = this.runs.settleRunWithDelivery({

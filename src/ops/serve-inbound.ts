@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import { stopCodingJobs } from "../../tools/job-process.ts";
 import { isMediaEditReady } from "../../tools/media.ts";
@@ -173,7 +174,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					return `${ICON.ok} 已清空所有会话（在途轮已收尾、持久化记录已删除）。下一条消息将开启全新会话。`;
 				} catch (error) {
 					log.error("[ops] /clear failed:", error);
-					return `${ICON.error} 清理会话失败：${(error as Error).message.slice(0, 200)}`;
+					return `${ICON.error} 清理会话失败：${readableError(error).slice(0, 200)}`;
 				} finally {
 					clearing = false;
 				}

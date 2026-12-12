@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readConfigJson, operatorValue } from "../src/config/runtime-config.ts";
 import { log } from "../src/infra/logger.ts";
@@ -221,7 +222,7 @@ export function createWebSearchTools(deps: WebSearchToolDeps): ToolDefinition[] 
 				return { content: [{ type: "text" as const, text: body }], details: { provider: provider.id, count: results.length } };
 			} catch (error) {
 				log.warn("[web-search] 搜索失败:", (error as Error).message);
-				return { content: [{ type: "text" as const, text: `搜索失败：${(error as Error).message}（不静默换源；请检查提供方配置或稍后重试。）` }], details: undefined, isError: true };
+				return { content: [{ type: "text" as const, text: `搜索失败：${readableError(error)}（不静默换源；请检查提供方配置或稍后重试。）` }], details: undefined, isError: true };
 			}
 		},
 	};
@@ -263,7 +264,7 @@ export function createWebSearchTools(deps: WebSearchToolDeps): ToolDefinition[] 
 						safe,
 					].filter(Boolean).join("\n"));
 				} catch (error) {
-					outcomes.push(`[${index + 1}] 失败：${(error as Error).message.slice(0, 200)}（0 内容返回）`);
+					outcomes.push(`[${index + 1}] 失败：${readableError(error).slice(0, 200)}（0 内容返回）`);
 				}
 			}
 			return { content: [{ type: "text" as const, text: outcomes.join("\n\n") }], details: { requested: urls.length } };

@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -133,7 +134,7 @@ export function createWslCodingBackend(opts: WslBackendOptions = {}): CodingExec
 				throw new Error(unavailable);
 			}
 		} catch (err) {
-			unavailable ??= `WSL 编码后端不可用：${(err as Error).message}；绝不回退 local`;
+			unavailable ??= `WSL 编码后端不可用：${readableError(err)}；绝不回退 local`;
 			throw new Error(unavailable);
 		}
 	}
@@ -175,7 +176,7 @@ export function createWslCodingBackend(opts: WslBackendOptions = {}): CodingExec
 			try {
 				cwdWsl = windowsToWslPath(runOpts.cwd);
 			} catch (err) {
-				throw new Error(`WSL 编码后端：工作区路径无法映射进发行版（UNC 不支持）: ${(err as Error).message}`);
+				throw new Error(`WSL 编码后端：工作区路径无法映射进发行版（UNC 不支持）: ${readableError(err)}`);
 			}
 			const result = await runner(wslCommandArgs(opts.distro || undefined, cwdWsl, command), {
 				timeoutMs: runOpts.timeoutMs, signal: runOpts.signal, onData: runOpts.onData,

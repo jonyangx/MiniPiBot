@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -62,7 +63,7 @@ function managed(deps: BatchToolDeps, input: {
 					const text = await input.actual();
 					return { text };
 				} catch (err) {
-					return { text: "", error: (err as Error).message };
+					return { text: "", error: readableError(err) };
 				}
 			},
 		},

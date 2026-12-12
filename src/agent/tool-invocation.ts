@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { log } from "../infra/logger.ts";
 import { redactText, scopeRefOf } from "../infra/redact.ts";
@@ -424,7 +425,7 @@ export class ManagedInvocation {
 		try {
 			result = await (execOverride ?? this.deps.execute)(plan, scope, signal);
 		} catch (err) {
-			result = { text: "", error: (err as Error).message };
+			result = { text: "", error: readableError(err) };
 		}
 		const durationMs = Math.max(0, this.now() - startedTick);
 		const decision = approved ? "approved" : "not_applicable";
@@ -432,7 +433,7 @@ export class ManagedInvocation {
 			return this.settle(plan, scope, callId, approved?.approvalId ?? null, {
 				status: signal?.aborted ? "cancelled" : "failed",
 				reasonCode: signal?.aborted ? "cancelled" : "backend_failed",
-				summary: redactText(`执行失败：${result.error}`.slice(0, 400)),
+				summary: redactText(`执行失败：${readableError(result.error)}`.slice(0, 400)),
 				decision,
 				durationMs,
 			});

@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -143,7 +144,7 @@ export class WorkspaceStateManager {
 			this.prune(dir);
 			return { checkpointId: String(seq) };
 		} catch (err) {
-			return { error: (err as Error).message };
+			return { error: readableError(err) };
 		}
 	}
 
@@ -261,7 +262,7 @@ export class WorkspaceStateManager {
 					this.postWriteShas.set(`${manifest.seq}\u0000${entry.path}`, entry.sha256);
 					restored.push({ path: entry.path, checkpointId: String(manifest.seq) });
 				} catch (err) {
-					keptUserVersion.push({ path: entry.path, reason: `恢复写入失败：${(err as Error).message}` });
+					keptUserVersion.push({ path: entry.path, reason: `恢复写入失败：${readableError(err)}` });
 				}
 			} else {
 				keptUserVersion.push({

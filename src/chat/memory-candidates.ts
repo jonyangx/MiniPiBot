@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
@@ -293,7 +294,7 @@ export class MemoryCandidates {
 			await this.opts.persist(chatKey, text);
 		} catch (err) {
 			log.error("[memory-candidates] persist failed:", err);
-			return `${ICON.error} 写入失败（${(err as Error).message}），候选保留可重试。`;
+			return `${ICON.error} 写入失败（${readableError(err)}），候选保留可重试。`;
 		} finally {
 			this.accepting.delete(cand.id);
 		}

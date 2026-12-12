@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -74,7 +75,7 @@ export function createA2ATool(agents: A2AAgentConfig[]): ToolDefinition {
 			if (!target) return result("ERROR: 未知 agent", true);
 			try {
 				return result(await sendA2aMessage(target, params.message, signal));
-			} catch (error) { return result(`ERROR: a2a_call 失败: ${(error as Error).message}`, true); }
+			} catch (error) { return result(`ERROR: a2a_call 失败: ${readableError(error)}`, true); }
 		},
 	} as unknown as ToolDefinition;
 }
@@ -119,7 +120,7 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 				requested = path.join(opts.taskWorkspace, `task-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
 				fs.mkdirSync(requested);
 			} catch (err) {
-				return result(`ERROR: 任务工作区创建失败: ${(err as Error).message}`, true);
+				return result(`ERROR: 任务工作区创建失败: ${readableError(err)}`, true);
 			}
 		} else {
 			requested = path.resolve(params.workdir ?? opts.workdirs[0]);
@@ -140,7 +141,7 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 				})) return result("ERROR: workdir 不在白名单内（符号链接）", true);
 			} catch (err) {
 				// 竞态：目录在校验与 realpath 间被删/权限变化；realpathSync 抛错不能冒泡出工具边界。
-				return result(`ERROR: 工作目录不可访问: ${(err as Error).message}`, true);
+				return result(`ERROR: 工作目录不可访问: ${readableError(err)}`, true);
 			}
 			if (busy) return result("ERROR: Claude 正在执行其他任务，请稍后重试", true);
 			// bin 预检放在 busy 锁外：早返回不复位锁会把工具进程级永久卡死（评审 finding）。
@@ -180,7 +181,7 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 					return result(`ERROR: Claude 任务未正常完成（${r.subtype}）${r.errorMessage ? `：${r.errorMessage}` : ""}`, true);
 				}
 				return result(JSON.stringify({ result: r.result, workdir: cwd, permissionDenials: r.permissionDenials, isError: r.isError }), r.isError);
-			} catch (error) { return result(`ERROR: ${(error as Error).message}`, true); }
+			} catch (error) { return result(`ERROR: ${readableError(error)}`, true); }
 			finally { busy = false; }
 		},
 	} as unknown as ToolDefinition;

@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { readRuntimeSection } from "../config/runtime-config.ts";
 
 /**
@@ -252,7 +253,7 @@ export function createMessageAgentTool(opts: {
 			opts.scope,
 			{ needsApproval: input.needsApproval ?? false, signal: input.signal, execute: async () => {
 				try { return { text: await input.actual() }; }
-				catch (err) { return { text: "", error: (err as Error).message }; }
+				catch (err) { return { text: "", error: readableError(err) }; }
 			} },
 		);
 		if (receipt.status === "succeeded") {

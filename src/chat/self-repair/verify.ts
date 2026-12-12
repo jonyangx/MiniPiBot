@@ -1,3 +1,4 @@
+import { readableError } from "../../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/config.ts";
@@ -73,12 +74,12 @@ export class SelfRepairVerifier {
 		} catch (err) {
 			const rolled = await rollbackToBaseline(
 				{ config: this.deps.config, run: this.deps.run },
-				{ repairId: record.id, reason: `外部项目验收失败：${summarize(String((err as Error).message), 120)}` },
+				{ repairId: record.id, reason: `外部项目验收失败：${summarize(String(readableError(err)), 120)}` },
 			);
 			if (rolled?.phase === "rolled-back") {
 				archiveTransaction(this.deps.config.stateDir, rolled);
 				this.deps.governance.recordRollback("外部项目验收失败");
-				return { ok: false, restored: true, detail: summarize(String((err as Error).message), 200) };
+				return { ok: false, restored: true, detail: summarize(String(readableError(err)), 200) };
 			}
 			return { ok: false, detail: rolled?.rollbackReason ?? "没有可恢复的发布事务。" };
 		}
@@ -112,7 +113,7 @@ export class SelfRepairVerifier {
 			try {
 				currentHead = await headCommit(this.deps.run, tx.repoDir);
 			} catch (err) {
-				return { ok: false, detail: `HEAD 校验失败：${summarize((err as Error).message, 200)}` };
+				return { ok: false, detail: `HEAD 校验失败：${summarize(readableError(err), 200)}` };
 			}
 			if (currentHead !== tx.toCommit) {
 				return { ok: false, detail: `HEAD 校验失败：当前 ${currentHead.slice(0, 10)} 与目标提交 ${tx.toCommit.slice(0, 10)} 不一致` };
@@ -127,7 +128,7 @@ export class SelfRepairVerifier {
 				ctx: { modelProbe: async () => ({ provider: this.deps.config.modelProvider, id: this.deps.config.modelId }) },
 			});
 		} catch (err) {
-			return { ok: false, detail: `doctor 执行失败：${summarize((err as Error).message, 200)}` };
+			return { ok: false, detail: `doctor 执行失败：${summarize(readableError(err), 200)}` };
 		}
 		const errors = checks.filter((c) => c.status === "error");
 		details.push(`doctor：${checks.length} 项（${errors.length} 个 error）`);

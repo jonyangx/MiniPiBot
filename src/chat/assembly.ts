@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -350,7 +351,7 @@ export function createProposePlanTool(opts: {
 				if (card === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
 				return textResult(`任务计划卡已直接发送给用户等待批准。批准后信封内命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的有副作用命令。`);
 			} catch (error) {
-				return textResult(`计划提交失败：${(error as Error).message.slice(0, 160)}`);
+				return textResult(`计划提交失败：${readableError(error).slice(0, 160)}`);
 			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。

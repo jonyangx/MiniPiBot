@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +15,7 @@ import {
 	schtasksTaskXml,
 	serviceBackendForTopLevel,
 	systemdUnit,
+	systemdBackend,
 } from "../../src/ops/service-install.ts";
 
 /**
@@ -159,3 +161,14 @@ test("runServiceCommand: 未知动词返回 1", async (t) => {
 	assert.equal(await runServiceCommand(fakeConfig(dir), "bogus"), 1);
 	assert.equal(await runServiceCommand(fakeConfig(dir), ""), 1);
 });
+
+for (const [code, expected] of [["ENOSPC", /磁盘已满/], ["EACCES", /权限不足/]] as const) {
+	test(`systemd install：${code} 给出实际原因和恢复措施，不执行 systemctl`, async (t) => {
+		t.mock.method(fs, "mkdirSync", () => { throw Object.assign(new Error("mkdir failed"), { code }); });
+		const result = await systemdBackend.install(fakeConfig("/unused"));
+		assert.equal(result.code, 1);
+		assert.match(result.output, expected);
+		assert.ok(result.output.includes(code));
+		assert.ok(!result.output.includes("需要 root"));
+	});
+}

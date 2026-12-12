@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import { createHash } from "node:crypto";
 import type { WaitOutcome } from "../src/chat/approval-cards.ts";
 import fs from "node:fs";
@@ -158,7 +159,7 @@ function assembleExtended(deps: ExtendedDeps): NativeTool[] {
 					try {
 						content = (await readFile(root, requested)).toString("utf8");
 					} catch (err) {
-						return textResult(`读取目标失败：${(err as Error).message}`, true);
+						return textResult(`读取目标失败：${readableError(err)}`, true);
 					}
 					const applied = applyPatchAllOrNothing(content, parsed);
 					if (!applied.ok) {

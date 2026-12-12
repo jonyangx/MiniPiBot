@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { sameExecutionSnapshot, snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
@@ -460,7 +461,7 @@ export class ApprovalGate {
 				try {
 					reason = (await this.options.validateCodingBackend(snapshot, pending.waiter?.signal, pending.chatKey)) ?? workspaceInvalidReason();
 				} catch (error) {
-					reason = (error as Error).message;
+					reason = readableError(error);
 				}
 				if (this.pending.get(meta.chatKey)?.get(pending.seq) !== pending) return this.missReply(meta.chatKey, pending.seq);
 				if (this.now() >= pending.expires) {
@@ -476,7 +477,7 @@ export class ApprovalGate {
 		}
 		if (scope === "always" && (pending.kind === "command" || pending.kind === "script")) {
 			try { this.store.addAlways(pending.command); }
-			catch (err) { return `${ICON.warn} 未保存放行配置，请重试：${(err as Error).message}`; }
+			catch (err) { return `${ICON.warn} 未保存放行配置，请重试：${readableError(err)}`; }
 		} else if (scope === "session" && pending.kind !== "managed") {
 			this.store.grantSession(meta.chatKey, pending.command, pending.kind, pending.snapshot);
 		}
@@ -536,7 +537,7 @@ export class ApprovalGate {
 				const reply = await this.track(this.run(meta, pending));
 				receipts.push(`#${pending.seq} ${reply}`);
 			} catch (err) {
-				receipts.push(`#${pending.seq} ${ICON.error} ${(err as Error).message.slice(0, 160)}`);
+				receipts.push(`#${pending.seq} ${ICON.error} ${readableError(err).slice(0, 160)}`);
 			}
 		}
 		const skipNote = skipped.length ? `\n\n${ICON.warn} 未包含（高风险/计划类需逐条确认）：${skipped.map((p) => `#${p.seq} \`${p.command.replaceAll("`", "'").slice(0, 80)}\``).join("、")}。` : "";
@@ -692,7 +693,7 @@ export class ApprovalGate {
 			return reply;
 		} catch (error) {
 			const kind = pending.kind;
-			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "repair" ? "自修发布" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${(error as Error).message.slice(0, 240)}`;
+			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "repair" ? "自修发布" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${readableError(error).slice(0, 240)}`;
 			this.waiters.settle(pending, { status: "approved", output: reply, exitCode: 1 });
 			this.emit(meta.chatKey, "executed", pending, reply);
 			return reply;

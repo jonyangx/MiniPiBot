@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -422,7 +423,7 @@ export class ChatRouter {
 	/** 批次结算：首条拿完整答复，其余拿合并提示；整批失败则每条回错误文案。 */
 	private settleBatch(batch: BufferedMessage[], reply: string | Error): void {
 		if (reply instanceof Error) {
-			const msg = `${ERROR_PREFIX}: ${reply.message}`;
+			const msg = `${ERROR_PREFIX}: ${readableError(reply)}`;
 			for (const m of batch) m.resolve(msg);
 			return;
 		}

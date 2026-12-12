@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
@@ -171,7 +172,7 @@ export async function sendControlCommand(
 			});
 		} catch (err) {
 			clearTimeout(timer);
-			done({ ok: false, detail: `控制通道连接失败: ${(err as Error).message}` });
+			done({ ok: false, detail: `控制通道连接失败: ${readableError(err)}` });
 			return;
 		}
 		let buffer = "";

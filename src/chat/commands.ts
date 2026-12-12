@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "../agent/session.ts";
@@ -253,7 +254,7 @@ const workCommand: BotCommand = {
 		if (!ctx.coding || ctx.isGroup) return codingDenied;
 		const alias = text.trim().slice("/work".length).trim();
 		try { return alias ? ctx.coding.workspace.select(alias) : ctx.coding.workspace.status(); }
-		catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+		catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };
 
@@ -275,7 +276,7 @@ const codeCommand: BotCommand = {
 			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal });
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
 			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal }) : "Pi 编码会话未启用。";
-		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };
 
@@ -297,7 +298,7 @@ const fetchCommand: BotCommand = {
 		try {
 			const content = await ctx.web.read(url);
 			return summarize ? await ctx.web.summarize(content) : content;
-		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };
 
@@ -315,7 +316,7 @@ const docCommand: BotCommand = {
 		if (!target) return `${ICON.info} 用法：/doc <文件|压缩包> [--member 成员名]（支持 txt/md、docx、xlsx、pdf；zip/7z/tar/gz 列表与成员预览）`;
 		try {
 			return await ctx.docs.read(target, member);
-		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };
 
@@ -329,7 +330,7 @@ const packCommand: BotCommand = {
 		if (!source) return `${ICON.info} 用法：/pack <文件|目录> [输出.zip|输出.gz|输出.7z]`;
 		try {
 			return await ctx.docs.pack(source, output);
-		} catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };
 
@@ -361,7 +362,7 @@ const thinkingCommand: BotCommand = {
 				? `${ICON.ok} 已设置思考档位：${level}（即时生效）`
 				: `${ICON.ok} 已设置思考档位：${level}，受模型能力限制实际生效：${effective}`;
 		} catch (err) {
-			return `${ICON.error} 思考档位设置失败：${(err as Error).message}`;
+			return `${ICON.error} 思考档位设置失败：${readableError(err)}`;
 		}
 	},
 };
@@ -577,7 +578,7 @@ export function modelCommands(): BotCommand[] {
 					ctx.setSelectedModel(model);
 					return `${ICON.ok} 已切换模型：${model.provider}/${model.id}`;
 				} catch (err) {
-					return `${ICON.error} 模型切换失败：${(err as Error).message}`;
+					return `${ICON.error} 模型切换失败：${readableError(err)}`;
 				}
 			},
 		},

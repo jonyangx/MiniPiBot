@@ -158,7 +158,7 @@ test("web_extract：逐条成功/失败；范围（字符数/截断）；重定�
 		const text = result.content[0]!.text;
 		assert.match(text, /\[1\] 成功/);
 		assert.match(text, /提取范围：\d+ 字符/);
-		assert.match(text, /\[2\] 失败：HTTP 404/);
+		assert.match(text, /\[2\] 失败：目标资源不存在。请检查链接、接口地址或模型名称。\n原始错误：HTTP 404/);
 		assert.match(text, /\[3\] 失败：重定向超过 5 次/);
 		assert.ok(text.includes("正文内容 hello"), "成功条目应含正文");
 		// 超过 extractMaxUrls（3）拒绝。

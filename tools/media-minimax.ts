@@ -1,3 +1,4 @@
+import { readableError, readableHttpError } from "../src/infra/error-message.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -93,13 +94,13 @@ export function createMinimaxImageProvider(opts?: MinimaxImageProviderOptions): 
 				});
 				const bodyText = await res.text();
 				if (!res.ok) {
-					return { ok: false, text: `${verbLabel}失败（HTTP ${res.status}）：${bodyText.slice(0, 200)}`, costUsd: 0 };
+					return { ok: false, text: `${verbLabel}失败：${readableHttpError(res.status, bodyText.slice(0, 200))}`, costUsd: 0 };
 				}
 				payload = JSON.parse(bodyText) as typeof payload;
 			} catch (err) {
 				if (runOpts.signal.aborted) throw err;
 				if (signal.aborted) return { ok: false, text: `${verbLabel}超时。`, costUsd: 0 };
-				return { ok: false, text: `${verbLabel}请求异常：${(err as Error).message.slice(0, 200)}`, costUsd: 0 };
+				return { ok: false, text: `${verbLabel}请求异常：${readableError(err).slice(0, 200)}`, costUsd: 0 };
 			}
 			const item = payload.data?.[0];
 			if (!item || item.error) {

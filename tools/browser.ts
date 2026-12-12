@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readBrowserConfig, browserReadiness, browserProfileRef, ControlledBrowserAdapter, type BrowserAdapter, type BrowserSession } from "./browser-adapter.ts";
 import { ManagedInvocation, type InvocationScope } from "../src/agent/tool-invocation.ts";
@@ -98,7 +99,7 @@ export function createBrowserTools(deps: BrowserToolDeps): ToolDefinition[] {
 						resultText = await input.actual();
 						return { text: "" };
 					} catch (err) {
-						resultError = (err as Error).message;
+						resultError = readableError(err);
 						return { text: "", error: resultError };
 					}
 				},

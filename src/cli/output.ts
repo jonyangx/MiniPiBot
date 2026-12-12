@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 /**
  * BRD-016 R1/R8：统一输出通道——stdout/stderr 注入、--json 封套（{ok,data}/{ok:false,error}）、
  * 脱敏掩码（src/infra/redact.ts 单一来源）。`--json` 时 stdout 只输出可 JSON.parse 的载荷，
@@ -46,6 +47,7 @@ export class Out {
 
 	/** 机器可读错误载荷 + stderr 诊断；code 由调用方给（默认 1，参数错 2）。 */
 	error(message: string, code = 1): number {
+		message = readableError(message);
 		if (this.jsonMode) {
 			this.io.stdout.write(`${JSON.stringify({ ok: false, error: maskSecretsInText(message) }, null, 2)}\n`);
 		} else {

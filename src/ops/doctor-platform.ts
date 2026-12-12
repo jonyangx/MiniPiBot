@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,7 +86,7 @@ export function platformDoctorChecks(config: AppConfig, ctx: DoctorContext): Doc
 		return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
 	});
 	const safeRun = (cmd: string, args: string[]): { status: number | null; stdout: string; stderr: string } => {
-		try { return runProbe(cmd, args); } catch (err) { return { status: null, stdout: "", stderr: (err as Error).message }; }
+		try { return runProbe(cmd, args); } catch (err) { return { status: null, stdout: "", stderr: readableError(err) }; }
 	};
 
 	if (ctx.platform === "darwin") {
@@ -129,7 +130,7 @@ export function platformDoctorChecks(config: AppConfig, ctx: DoctorContext): Doc
 			checks.push({ id: "win-shell", label: "git-bash", status: "ok", detail: `bash: ${defaultShell({ platform: "win32" })}` });
 		} catch (err) {
 			checks.push({
-				id: "win-shell", label: "git-bash", status: "warn", detail: (err as Error).message,
+				id: "win-shell", label: "git-bash", status: "warn", detail: readableError(err),
 				suggestion: "安装 Git for Windows（编码命令与脚本执行依赖 bash）",
 			});
 		}

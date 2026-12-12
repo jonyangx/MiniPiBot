@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -245,11 +246,11 @@ export class TaskWorkOrders {
 		let resolvedTarget: string | undefined;
 		if (target) {
 			try { resolvedTarget = this.deps.sandbox.authority.validate(target); }
-			catch (error) { return `${ICON.deny} 目标目录不可用：${(error as Error).message}`; }
+			catch (error) { return `${ICON.deny} 目标目录不可用：${readableError(error)}`; }
 		}
 		if (alias) {
 			try { this.workspaceFor("probe", alias).select(alias); }
-			catch (error) { return `${ICON.warn} ${(error as Error).message}`; }
+			catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 		}
 		const seq = listWorkOrders(this.deps.config, ctx.key).length + 1;
 		const id = `${sanitizeId(ctx.key)}-${String(seq).padStart(3, "0")}`;
@@ -307,7 +308,7 @@ export class TaskWorkOrders {
 				this.grantTarget(order, order.target);
 			} catch (error) {
 				order.status = "failed";
-				order.reason = `目标目录挂载失败：${(error as Error).message}`;
+				order.reason = `目标目录挂载失败：${readableError(error)}`;
 				this.save(order);
 				return `${ICON.deny} ${order.reason}`;
 			}
@@ -351,7 +352,7 @@ export class TaskWorkOrders {
 					try { this.grantTarget(order, order.target); }
 					catch (error) {
 						order.status = "failed";
-						order.reason = `目标目录授权续期失败：${(error as Error).message}`;
+						order.reason = `目标目录授权续期失败：${readableError(error)}`;
 						break;
 					}
 				}
@@ -364,7 +365,7 @@ export class TaskWorkOrders {
 					if (abort.signal.aborted) break;
 					order.status = "failed";
 					order.failedPhase = index;
-					order.reason = `阶段 ${index + 1} 委派异常：${(error as Error).message.slice(0, 300)}`;
+					order.reason = `阶段 ${index + 1} 委派异常：${readableError(error).slice(0, 300)}`;
 					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）${order.reason}` });
 					break;
 				}

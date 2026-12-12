@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import fsp from "node:fs/promises";
 import type { Stats } from "node:fs";
 import path from "node:path";
@@ -293,7 +294,7 @@ export function createReadDocumentTool(opts: DocToolOptions) {
 				});
 				return { content: [{ type: "text", text }], details: undefined };
 			} catch (error) {
-				return { content: [{ type: "text", text: `文档读取失败：${(error as Error).message}` }], details: undefined, isError: true };
+				return { content: [{ type: "text", text: `文档读取失败：${readableError(error)}` }], details: undefined, isError: true };
 			}
 		},
 	} satisfies ToolDefinition;
@@ -324,7 +325,7 @@ export function createPackArchiveTool(opts: DocToolOptions) {
 				);
 				return { content: [{ type: "text", text }], details: undefined };
 			} catch (error) {
-				return { content: [{ type: "text", text: `打包失败：${(error as Error).message}` }], details: undefined, isError: true };
+				return { content: [{ type: "text", text: `打包失败：${readableError(error)}` }], details: undefined, isError: true };
 			}
 		},
 	} satisfies ToolDefinition;

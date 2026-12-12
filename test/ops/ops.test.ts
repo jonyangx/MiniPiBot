@@ -589,3 +589,16 @@ test("runUpdate: 二进制未解析时如实披露跳过构建（不静默成功
 	assert.ok(calls.some((c) => c.cmd === "npm"));
 	assert.ok(!calls.some((c) => c.args.some((a) => String(a).includes("build-bin"))), "不应出现二进制构建调用");
 });
+
+test("runUpdate：磁盘写满保留缓解措施和错误码，失败后不重启", async () => {
+	const { deps, state, cleanup } = makeDeps();
+	try {
+		mkdirSync(path.join(deps.repoDir, ".git"));
+		const reply = await runUpdate({ ...deps, run: fakeRun({ head: "aaa", remote: "bbb", npmError: Object.assign(new Error("write failed"), { code: "ENOSPC" }) }) });
+		assert.match(reply, /磁盘已满/);
+		assert.match(reply, /清理/);
+		assert.match(reply, /ENOSPC/);
+		assert.match(reply, /未重启/);
+		assert.equal(state.restarts, 0);
+	} finally { cleanup(); }
+});

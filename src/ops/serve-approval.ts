@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { exec } from "node:child_process";
 import fs from "node:fs";
 import { promisify } from "node:util";
@@ -145,7 +146,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 					});
 					return { ...receipt, exitCode: result.exitCode };
 				} catch (error) {
-					return { exitCode: 1, reply: `${ICON.error} 编码命令执行失败：${(error as Error).message.slice(0, 200)}` };
+					return { exitCode: 1, reply: `${ICON.error} 编码命令执行失败：${readableError(error).slice(0, 200)}` };
 				}
 			},
 			resolveWorkspaceRoot: (chatKey) => {

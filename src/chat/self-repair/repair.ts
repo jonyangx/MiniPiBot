@@ -1,3 +1,4 @@
+import { readableError } from "../../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/config.ts";
@@ -202,7 +203,7 @@ export class SelfRepairManager {
 			try {
 				project = resolveProject(this.config, projectName);
 			} catch (err) {
-				return `${ICON.warn} ${(err as Error).message}`;
+				return `${ICON.warn} ${readableError(err)}`;
 			}
 
 			const fingerprint = issue?.fingerprint ?? fingerprintOf(description ?? rest);
@@ -236,7 +237,7 @@ export class SelfRepairManager {
 			try {
 				await createWorktree(this.run, { repoDir: project.repoDir, worktreeDir, branch, baseCommit });
 			} catch (err) {
-				return `${ICON.warn} worktree 创建失败：${(err as Error).message}`;
+				return `${ICON.warn} worktree 创建失败：${readableError(err)}`;
 			}
 			nodeModulesSymlink(worktreeDir, project.repoDir, { isSelf: project.isSelf });
 			const record: RepairRecord = {
@@ -333,7 +334,7 @@ export class SelfRepairManager {
 					return;
 				}
 				log.error("[self-repair] 编排失败:", err);
-				await this.failRepair(record, `编排异常：${summarize(String((err as Error).message ?? err), 200)}`);
+				await this.failRepair(record, `编排异常：${summarize(String(readableError(err) ?? err), 200)}`);
 			} finally {
 				record.spentMs += this.now() - startedAt;
 				this.recordStore.save(record);
@@ -367,7 +368,7 @@ export class SelfRepairManager {
 				const text = await runExternalCoding(this.config, ctx.record.worktreeDir, ctx.project.repairEngine, task);
 				return { text };
 			} catch (err) {
-				return { text: (err as Error).message, failed: true };
+				return { text: readableError(err), failed: true };
 			}
 		}
 		const deps: PiCodingAgentDeps = {
@@ -502,7 +503,7 @@ export class SelfRepairManager {
 		try {
 			project = resolveProject(this.config, record.project);
 		} catch (err) {
-			return this.releaseFailed(record, (err as Error).message);
+			return this.releaseFailed(record, readableError(err));
 		}
 		if (record.patchOnly) return this.deliverPatch(record, { passed: true, steps: record.gateSteps ?? [] });
 		if (this.deps.codingBusy?.()) {
@@ -523,7 +524,7 @@ export class SelfRepairManager {
 			else if (project.isSelf) installed = await installSelfSource({ config: this.config, run: this.run }, tx);
 			else installed = await installExternal({ config: this.config, run: this.run }, tx, project);
 		} catch (err) {
-			return this.releaseFailed(record, `安装异常：${(err as Error).message.slice(0, 200)}`);
+			return this.releaseFailed(record, `安装异常：${readableError(err).slice(0, 200)}`);
 		}
 		if (installed.phase === "rollback-failed") {
 			return this.releaseFailed(record, installed.rollbackReason ?? "回滚失败，事务已保留。");
@@ -585,7 +586,7 @@ export class SelfRepairManager {
 			const { stdout } = await this.run("git", ["diff", record.baseCommit], GIT_TIMEOUT_MS, record.worktreeDir);
 			fs.writeFileSync(patchFile, stdout, { mode: 0o600 });
 		} catch (err) {
-			return `${ICON.warn} 补丁导出失败：${(err as Error).message}（分支 ${record.branch} 已保留）`;
+			return `${ICON.warn} 补丁导出失败：${readableError(err)}（分支 ${record.branch} 已保留）`;
 		}
 		this.governance.recordRepairPublished(record.id);
 		if (record.issueId) this.issues.markStatus(record.issueId, "pending-release");

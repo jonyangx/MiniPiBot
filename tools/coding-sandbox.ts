@@ -1,3 +1,4 @@
+import { readableError } from "../src/infra/error-message.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -88,7 +89,7 @@ export function validateMountHost(
 	const exists = fs.existsSync(host);
 	if (!exists) throw new Error(`挂载目录不存在：${host}`);
 	let resolved: string;
-	try { resolved = fs.realpathSync(host); } catch (error) { throw new Error(`挂载目录不可解析：${host}（${(error as Error).message}）`); }
+	try { resolved = fs.realpathSync(host); } catch (error) { throw new Error(`挂载目录不可解析：${host}（${readableError(error)}）`); }
 	if (!fs.statSync(resolved).isDirectory()) throw new Error(`挂载目标必须是目录：${host}`);
 	const blacklist = sandboxBlacklist(opts.stateDir, opts.repoDir);
 	for (const banned of blacklist) {
@@ -120,7 +121,7 @@ export function loadSandboxConfig(stateDir: string, opts: { repoDir?: string; se
 	if (!fs.existsSync(file)) return empty;
 	let doc: unknown;
 	try { doc = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) {
-		throw new Error(`sandbox.json 不是有效 JSON：${(error as Error).message}`);
+		throw new Error(`sandbox.json 不是有效 JSON：${readableError(error)}`);
 	}
 	if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("sandbox.json 必须是对象（ro/rw/mask）");
 	const record = doc as Record<string, unknown>;
@@ -702,7 +703,7 @@ export function createRequestWorkspaceMountTool(opts: {
 				const rule = opts.authority.grant(resolved, mode, { scope: "session", access });
 				return textResult(`${"✅"} 已放行（会话作用域）：${rule.host} → ${rule.sandbox}（${rule.mode}）。沙箱内以 ${rule.sandbox} 访问。`);
 			} catch (error) {
-				return textResult(`REJECTED: ${(error as Error).message}`);
+				return textResult(`REJECTED: ${readableError(error)}`);
 			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。

@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 /**
  * BRD-016 R2.3：自 cli.ts 拆出的终端对话 REPL（可独立单测——test/cli.test.ts 原断言不变）。
  * BRD-019 R5：TTY 忙时状态行（braille spinner + 进度提示 + 计时）；prompt 取 ui.ts 词典。
@@ -74,7 +75,7 @@ export class TerminalChat {
 						return;
 					}
 				} catch (err) {
-					this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
+					this.io.output.write(`${ICON.error} 出错了: ${readableError(err)}\n`);
 					prompt();
 					return;
 				}
@@ -113,7 +114,7 @@ export class TerminalChat {
 						}
 					})
 					.catch((err: unknown) => {
-						this.io.output.write(`${ICON.error} 出错了: ${(err as Error).message}\n`);
+						this.io.output.write(`${ICON.error} 出错了: ${readableError(err)}\n`);
 					});
 			} finally {
 				this.statusLine.stop();

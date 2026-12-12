@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 /**
  * BRD-017 R1：会话保留期清理——补上 sessions/ 最后一个无界写盘点。
  *
@@ -116,7 +117,7 @@ export function pruneSessions(opts: PruneOptions): PruneResult {
 			result.pruned += 1;
 			result.freedBytes += bytes;
 		} catch (err) {
-			result.errors.push(`${name}: ${(err as Error).message}`);
+			result.errors.push(`${name}: ${readableError(err)}`);
 		}
 	}
 	return result;

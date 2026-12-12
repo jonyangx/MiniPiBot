@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { staleLegacyFiles, validateConfigJson } from "../config/runtime-config.ts";
@@ -47,7 +48,7 @@ export async function modelDoctorChecks(config: AppConfig, ctx: DoctorContext): 
 		} catch (err) {
 			checks.push({
 				id: "models-json", label: "models.json", status: "error",
-				detail: `${config.modelsJsonPath} 解析失败: ${(err as Error).message}`,
+				detail: `${config.modelsJsonPath} 解析失败: ${readableError(err)}`,
 				suggestion: "修正 JSON 语法（参考 deploy/models.example.json）",
 			});
 		}
@@ -68,7 +69,7 @@ export async function modelDoctorChecks(config: AppConfig, ctx: DoctorContext): 
 	} catch (err) {
 		checks.push({
 			id: "model-probe", label: "模型可用", status: "error",
-			detail: `模型解析失败: ${(err as Error).message}`,
+			detail: `模型解析失败: ${readableError(err)}`,
 			suggestion: "检查凭据 / MINIPIBOT_MODEL_PROVIDER+MODEL_ID / models.json 后重启",
 		});
 	}

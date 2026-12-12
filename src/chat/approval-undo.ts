@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { atomicReplace } from "../infra/platform.ts";
@@ -224,7 +225,7 @@ export class ApprovalUndoStore {
 			fs.rmSync(dir, { recursive: true, force: true });
 		} catch (err) {
 			log.warn("[approval-undo] restore failed:", (err as Error).message);
-			return `${ICON.error} 撤销失败：${(err as Error).message.slice(0, 160)}。请用工作区 git 手工核对。`;
+			return `${ICON.error} 撤销失败：${readableError(err).slice(0, 160)}。请用工作区 git 手工核对。`;
 		}
 		this.entries.delete(id);
 		return `${ICON.ok} 已撤销：恢复 ${restored} 个文件${deleted ? `、删除 ${deleted} 个本次新建文件` : ""}（工作区 ${entry.workspaceRoot}）。`;

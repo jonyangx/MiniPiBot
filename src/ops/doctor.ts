@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
@@ -112,7 +113,7 @@ export function acpEnginesDoctorChecks(config: AppConfig): DoctorCheck[] {
 			fs.accessSync(resolved.cmd, fs.constants.X_OK);
 			ok = true;
 		} catch (err) {
-			reason = (err as Error).message;
+			reason = readableError(err);
 		}
 		if (ok) {
 			checks.push({

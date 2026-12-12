@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -156,7 +157,7 @@ export async function installSkill(config: AppConfig, source: string): Promise<s
 		lines.push("", `${ICON.warn} 提示：SKILL.md 内容会进入后续会话的系统提示；它没有脚本执行面（免审批脚本执行仅限「反思采纳」的 skill），请自行确认来源可信。`);
 		return lines.join("\n");
 	} catch (error) {
-		const message = (error as Error).message?.slice(0, 300) ?? "未知错误";
+		const message = readableError(error).slice(0, 300);
 		log.warn("[skill-install] failed:", message);
 		// fail-closed：失败不留半装目录（文件/大小超限可能复制到一半）。
 		if (target) await fsp.rm(target, { recursive: true, force: true }).catch(() => {});

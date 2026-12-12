@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -542,7 +543,7 @@ export class AttachmentInbox {
 	private startSummary(job: AttachmentJob, file: ReceivedAttachment, summarize: NonNullable<InboxOptions["reader"]>["summarize"]): string {
 		if (this.summarizing) return `${ICON.queue} 有一份附件正在总结，请稍后重试。`;
 		try { this.setExpiry(job, this.now() + SUMMARY_TTL_MS); }
-		catch { return `${ICON.warn} 无法保存总结任务状态，请稍后重试。`; }
+		catch (error) { return `${ICON.warn} 无法保存总结任务状态：${failureText(job, error)}`; }
 		this.summarizing = true;
 		job.summarizing = true;
 		void this.track(job, nextTurn().then(async () => {
@@ -584,4 +585,4 @@ const SUMMARY_WORDS = new Set(["2", "总结", "总结全文", "全文总结"]);
 const jobLabel = (job: AttachmentJob): string => job.id.slice(0, 8);
 const payloadPath = (dir: string, name: string): string => path.join(dir, `payload${path.extname(name).toLowerCase()}`);
 const failureText = (job: AttachmentJob, error: unknown): string =>
-	error instanceof Error ? error.message.replaceAll(job.dir, "临时目录").slice(0, 240) : "未知错误";
+	readableError(error).replaceAll(job.dir, "临时目录").slice(0, 240);

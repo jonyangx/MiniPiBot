@@ -1,3 +1,4 @@
+import { readableError } from "../infra/error-message.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -349,7 +350,7 @@ export class SkillCatalog {
 			const rolled = await this.deps.store.rollback(scope.chatKey, name) as { version?: string } | undefined;
 			return { ok: true, version: rolled?.version, detail: "已回退到上一获准版本并校验文件指纹。" };
 		} catch (err) {
-			return { ok: false, reason: "failed", detail: (err as Error).message.slice(0, 200) };
+			return { ok: false, reason: "failed", detail: readableError(err).slice(0, 200) };
 		}
 	}
 
