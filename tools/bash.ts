@@ -365,8 +365,9 @@ export function createBashTool(opts: {
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();
+			const allowlist = opts.allowlist;
 			const verdict = classifyCommand(command, {
-				allowlist: opts.allowlist,
+				allowlist,
 				sensitivePatterns: opts.sensitivePatterns,
 				hardDeny: opts.hardDeny,
 				needsApproval: opts.needsApprovalVerdict, allowReadOnly: opts.allowReadOnly,
@@ -395,7 +396,7 @@ export function createBashTool(opts: {
 				}
 				if (!allowed) {
 					if (!opts.onNeedsApproval) {
-						return textResult(`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`);
+						return textResult(`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`);
 					}
 					// ask 判决理由随命令进审批卡（Hermes 式 Why it was flagged）。
 					const prompt = await opts.onNeedsApproval(command, reviewReason);
@@ -404,12 +405,12 @@ export function createBashTool(opts: {
 				}
 				if (!allowed) {
 					return textResult(
-						`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
+						`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`,
 					);
 				}
 			} else if (verdict !== "run") {
 				return textResult(
-					`REJECTED: command not in allowlist. Allowed patterns: ${opts.allowlist.join("; ")}`,
+					`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`,
 				);
 			}
 			try {

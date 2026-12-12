@@ -79,7 +79,7 @@ const agentMessage = (text: string): { kind: "message"; role: "agent"; messageId
 });
 
 const respondJson = (ctx: GatewayRequestContext, status: number, body: string): void => {
-	if (ctx.res.writableEnded) return;
+	if (ctx.res.destroyed || ctx.res.writableEnded || ctx.res.headersSent) return;
 	ctx.res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
 	ctx.res.end(body);
 };

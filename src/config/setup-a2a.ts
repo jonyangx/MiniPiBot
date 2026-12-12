@@ -12,7 +12,7 @@ import { SKILL_NAME_RE } from "../gateway/catalog.ts";
 import { isLoopback } from "../gateway/middleware.ts";
 import type { AppConfig } from "./config.ts";
 import { readEnvFile, writeEnvFile } from "./env-file.ts";
-import { readConfigJson, validateConfigObject, writeConfigJson } from "./runtime-config.ts";
+import { readConfigJson, updateConfigJson } from "./runtime-config.ts";
 
 const AGENT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
@@ -146,12 +146,6 @@ function readConfiguredAgents(doc: Record<string, unknown>): A2aAgentRecord[] {
 		}));
 }
 
-function saveValidatedConfig(stateDir: string, candidate: Record<string, unknown>): void {
-	const errors = validateConfigObject(candidate);
-	if (errors.length) throw new Error(`config.json 校验失败：${errors.join("；")}`);
-	writeConfigJson(stateDir, candidate);
-}
-
 function writeDotenvKey(stateDir: string, key: string, value: string): string {
 	const dotenvPath = path.join(stateDir, ".env");
 	const env = readEnvFile(dotenvPath);
@@ -229,86 +223,83 @@ function configureServer(config: AppConfig, args: string[]): { summary: string }
 		return formatStatus(config);
 	}
 
-	const doc = readConfigJson(config.stateDir);
-	const gw = readSectionObject(doc, "gateway");
+	const patch: Record<string, unknown> = {};
 	const changes: string[] = [];
 
 	if (booleans.has("--disable")) {
-		gw.a2aServerPort = 0;
+		patch.a2aServerPort = 0;
 		changes.push("gateway.a2aServerPort = 0（关闭入站 A2A）");
 	}
 	if (values.has("--port")) {
 		const port = parseIntStrict(values.get("--port")!, "--port", 0, 65535);
-		gw.a2aServerPort = port;
+		patch.a2aServerPort = port;
 		changes.push(`gateway.a2aServerPort = ${port}`);
 	}
 	if (values.has("--bind")) {
 		const bind = values.get("--bind")!.trim();
 		if (!bind || /\s/.test(bind) || bind.length > 253) throw new Error(`--bind 非法：${values.get("--bind")}`);
-		gw.a2aServerBind = bind;
+		patch.a2aServerBind = bind;
 		changes.push(`gateway.a2aServerBind = "${bind}"`);
 	}
 	if (booleans.has("--clear-public-url")) {
-		delete gw.a2aPublicUrl;
 		changes.push("已移除 gateway.a2aPublicUrl");
 	} else if (values.has("--public-url")) {
 		const url = validateHttpUrl(values.get("--public-url")!, "--public-url");
-		gw.a2aPublicUrl = url;
+		patch.a2aPublicUrl = url;
 		changes.push(`gateway.a2aPublicUrl = "${url}"`);
 	}
 	if (booleans.has("--clear-skills")) {
-		gw.a2aSkills = [];
+		patch.a2aSkills = [];
 		changes.push("gateway.a2aSkills = []");
 	} else if (values.has("--skills")) {
 		const raw = values.get("--skills")!.split(",").map((s) => s.trim()).filter(Boolean);
 		const normalized = [...new Set(raw.map(validateSkillName))];
-		gw.a2aSkills = normalized;
+		patch.a2aSkills = normalized;
 		changes.push(`gateway.a2aSkills = [${normalized.join(", ")}]`);
 	}
 	if (values.has("--origins")) {
 		const origins = [...new Set(values.get("--origins")!.split(",").map((s) => s.trim()).filter(Boolean))];
-		gw.allowedOrigins = origins;
+		patch.allowedOrigins = origins;
 		changes.push(`gateway.allowedOrigins = [${origins.join(", ")}]`);
 	}
 	if (values.has("--concurrency")) {
 		const c = parseIntStrict(values.get("--concurrency")!, "--concurrency", 1, 4);
-		gw.maxConcurrency = c;
+		patch.maxConcurrency = c;
 		changes.push(`gateway.maxConcurrency = ${c}`);
 	}
 	if (values.has("--rate-limit")) {
 		const r = parseIntStrict(values.get("--rate-limit")!, "--rate-limit", 1, 100_000);
-		gw.rateLimit = r;
+		patch.rateLimit = r;
 		changes.push(`gateway.rateLimit = ${r}`);
 	}
 	if (values.has("--timeout-ms")) {
 		const ms = parseIntStrict(values.get("--timeout-ms")!, "--timeout-ms", 1000, 3_600_000);
-		gw.requestTimeoutMs = ms;
+		patch.requestTimeoutMs = ms;
 		changes.push(`gateway.requestTimeoutMs = ${ms}`);
 	}
 
-	let tokenWritten = false;
-	let dotenvPath = "";
-	if (values.has("--token")) {
-		const tok = values.get("--token")!.trim();
-		if (!tok) throw new Error("--token 不能为空");
-		if (/[\r\n]/.test(tok)) throw new Error("--token 不能包含换行符");
-		dotenvPath = writeDotenvKey(config.stateDir, "MINIPIBOT_A2A_SERVER_TOKEN", tok);
-		tokenWritten = true;
-		changes.push(`MINIPIBOT_A2A_SERVER_TOKEN 已写入 ${dotenvPath}（0600，不写 config.json）`);
-	} else if (booleans.has("--generate-token")) {
-		const generated = randomBytes(32).toString("hex");
-		dotenvPath = writeDotenvKey(config.stateDir, "MINIPIBOT_A2A_SERVER_TOKEN", generated);
-		tokenWritten = true;
-		changes.push(`已生成 256-bit 随机 MINIPIBOT_A2A_SERVER_TOKEN 并写入 ${dotenvPath}（0600，不写 config.json、不回显明文）`);
-	}
-
-	const candidate = { ...doc, gateway: gw };
-	saveValidatedConfig(config.stateDir, candidate);
+	const generated = booleans.has("--generate-token");
+	const token = generated ? randomBytes(32).toString("hex") : values.get("--token")?.trim();
+	if (token === "") throw new Error("--token 不能为空");
+	if (token && /[\r\n]/.test(token)) throw new Error("--token 不能包含换行符");
+	const gw = updateConfigJson(config.stateDir, (doc, save) => {
+		const gateway = { ...readSectionObject(doc, "gateway"), ...patch };
+		if (booleans.has("--clear-public-url")) delete gateway.a2aPublicUrl;
+		if (token) {
+			const dotenvPath = writeDotenvKey(config.stateDir, "MINIPIBOT_A2A_SERVER_TOKEN", token);
+			changes.push(generated
+				? `已生成 256-bit 随机 MINIPIBOT_A2A_SERVER_TOKEN 并写入 ${dotenvPath}（0600，不写 config.json、不回显明文）`
+				: `MINIPIBOT_A2A_SERVER_TOKEN 已写入 ${dotenvPath}（0600，不写 config.json）`);
+		}
+		doc.gateway = gateway;
+		save();
+		return gateway;
+	});
 
 	const effectivePort = typeof gw.a2aServerPort === "number" ? gw.a2aServerPort : config.a2aServerPort;
 	const effectiveBind = typeof gw.a2aServerBind === "string" ? gw.a2aServerBind : config.a2aServerBind;
 	const warnings: string[] = [];
-	if (effectivePort > 0 && !isLoopback(effectiveBind) && !tokenWritten && !hasEffectiveServerToken(config, config.stateDir)) {
+	if (effectivePort > 0 && !isLoopback(effectiveBind) && !token && !hasEffectiveServerToken(config, config.stateDir)) {
 		warnings.push(`${ICON.warn} 非 loopback 绑定（${effectiveBind}:${effectivePort}）尚未配置认证 token；请追加 --token / --generate-token 或在运行环境设置 MINIPIBOT_A2A_SERVER_TOKEN，否则服务启动将 fail-closed 拒绝。`);
 	}
 	if (effectivePort > 0 && Array.isArray(gw.a2aSkills) && gw.a2aSkills.length === 0) {
@@ -328,12 +319,7 @@ function addSkill(config: AppConfig, args: string[]): { summary: string } {
 	const rawNames = args.filter((a) => !a.startsWith("--"));
 	if (!rawNames.length) throw new Error("用法: minipibot setup a2a add-skill <name...>");
 	const names = rawNames.map(validateSkillName);
-	const doc = readConfigJson(config.stateDir);
-	const gw = readSectionObject(doc, "gateway");
-	const current = Array.isArray(gw.a2aSkills) ? (gw.a2aSkills as unknown[]).map((s) => String(s)) : [];
-	const merged = [...new Set([...current, ...names])];
-	gw.a2aSkills = merged;
-	saveValidatedConfig(config.stateDir, { ...doc, gateway: gw });
+	const merged = updateGatewaySkills(config.stateDir, (current) => [...new Set([...current, ...names])]);
 
 	const missing = names.filter((n) => !fs.existsSync(path.join(config.stateDir, "skills", n, "SKILL.md")));
 	const lines = [
@@ -350,16 +336,25 @@ function removeSkill(config: AppConfig, args: string[]): { summary: string } {
 	const rawName = args.find((a) => !a.startsWith("--"));
 	if (!rawName) throw new Error("用法: minipibot setup a2a remove-skill <name>");
 	const name = validateSkillName(rawName);
-	const doc = readConfigJson(config.stateDir);
-	const gw = readSectionObject(doc, "gateway");
-	const current = Array.isArray(gw.a2aSkills) ? (gw.a2aSkills as unknown[]).map((s) => String(s)) : [];
-	if (!current.includes(name)) throw new Error(`gateway.a2aSkills 中没有 skill：${name}`);
-	const next = current.filter((s) => s !== name);
-	gw.a2aSkills = next;
-	saveValidatedConfig(config.stateDir, { ...doc, gateway: gw });
+	const next = updateGatewaySkills(config.stateDir, (current) => {
+		if (!current.includes(name)) throw new Error(`gateway.a2aSkills 中没有 skill：${name}`);
+		return current.filter((s) => s !== name);
+	});
 	return {
 		summary: `${ICON.ok} 已从 config.json gateway.a2aSkills 移除 ${name}；当前名单：[${next.join(", ")}]（重启服务后生效）。`,
 	};
+}
+
+function updateGatewaySkills(stateDir: string, update: (current: string[]) => string[]): string[] {
+	return updateConfigJson(stateDir, (doc, save) => {
+		const gw = readSectionObject(doc, "gateway");
+		const current = Array.isArray(gw.a2aSkills) ? gw.a2aSkills.map(String) : [];
+		const next = update(current);
+		gw.a2aSkills = next;
+		doc.gateway = gw;
+		save();
+		return next;
+	});
 }
 
 function addAgent(config: AppConfig, args: string[]): { summary: string } {
@@ -378,25 +373,28 @@ function addAgent(config: AppConfig, args: string[]): { summary: string } {
 		throw new Error(`--token-env 须为合法环境变量名（${ENV_NAME_RE}）：${tokenEnv}`);
 	}
 	const notes: string[] = [];
+	let secret: string | undefined;
 	if (values.has("--token")) {
-		const secret = values.get("--token")!.trim();
+		secret = values.get("--token")!.trim();
 		if (!secret) throw new Error("--token 不能为空");
 		if (/[\r\n]/.test(secret)) throw new Error("--token 不能包含换行符");
 		tokenEnv = tokenEnv ?? defaultAgentTokenEnv(name);
-		const dotenvPath = writeDotenvKey(config.stateDir, tokenEnv, secret);
-		notes.push(`凭据已写入 ${dotenvPath}（${tokenEnv}，0600）；config.json 仅保存 tokenEnv 引用`);
 	}
 
-	const doc = readConfigJson(config.stateDir);
-	const a2a = readSectionObject(doc, "a2a");
-	const agents = readConfiguredAgents(doc);
 	const entry: A2aAgentRecord = { name, baseUrl, ...(tokenEnv ? { tokenEnv } : {}) };
-	const idx = agents.findIndex((a) => a.name === name);
-	const existed = idx >= 0;
-	if (existed) agents[idx] = entry;
-	else agents.push(entry);
-	a2a.agents = agents;
-	saveValidatedConfig(config.stateDir, { ...doc, a2a });
+	const existed = updateConfigJson(config.stateDir, (doc, save) => {
+		const agents = readConfiguredAgents(doc);
+		const idx = agents.findIndex((a) => a.name === name);
+		if (idx >= 0) agents[idx] = entry;
+		else agents.push(entry);
+		if (secret && tokenEnv) {
+			const dotenvPath = writeDotenvKey(config.stateDir, tokenEnv, secret);
+			notes.push(`凭据已写入 ${dotenvPath}（${tokenEnv}，0600）；config.json 仅保存 tokenEnv 引用`);
+		}
+		doc.a2a = { ...readSectionObject(doc, "a2a"), agents };
+		save();
+		return idx >= 0;
+	});
 
 	return {
 		summary: [
@@ -410,16 +408,17 @@ function addAgent(config: AppConfig, args: string[]): { summary: string } {
 function removeAgent(config: AppConfig, args: string[]): { summary: string } {
 	const name = args.find((a) => !a.startsWith("--"))?.trim();
 	if (!name) throw new Error("用法: minipibot setup a2a remove-agent <name>");
-	const doc = readConfigJson(config.stateDir);
-	const a2a = readSectionObject(doc, "a2a");
-	const agents = readConfiguredAgents(doc);
-	const idx = agents.findIndex((a) => a.name === name);
-	if (idx < 0) throw new Error(`config.json a2a.agents 中未找到 agent：${name}`);
-	const [removed] = agents.splice(idx, 1);
-	a2a.agents = agents;
-	saveValidatedConfig(config.stateDir, { ...doc, a2a });
+	const removed = updateConfigJson(config.stateDir, (doc, save) => {
+		const agents = readConfiguredAgents(doc);
+		const idx = agents.findIndex((a) => a.name === name);
+		if (idx < 0) throw new Error(`config.json a2a.agents 中未找到 agent：${name}`);
+		const [entry] = agents.splice(idx, 1);
+		doc.a2a = { ...readSectionObject(doc, "a2a"), agents };
+		save();
+		return entry!;
+	});
 	return {
-		summary: `${ICON.ok} 已从 config.json a2a.agents 移除 ${removed!.name}（${removed!.baseUrl}；重启生效）。`,
+		summary: `${ICON.ok} 已从 config.json a2a.agents 移除 ${removed.name}（${removed.baseUrl}；重启生效）。`,
 	};
 }
 

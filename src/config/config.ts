@@ -7,7 +7,7 @@ import { platformId, restrictToOwner } from "../infra/platform.ts";
 import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
 import { resolveChannelEnv } from "./setup.ts";
 import type { AcpEngineConfig } from "../../tools/acp-client.ts";
-import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigJson } from "./runtime-config.ts";
+import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigObject } from "./runtime-config.ts";
 
 /**
  * repoDir 缺省解析（MINIPIBOT_REPO_DIR 未设时）：从 cwd 逐级上溯找 .git 仓库根。
@@ -438,11 +438,11 @@ export function loadConfig(): AppConfig {
 	// BRD-010：run-state.json 退出 config.json（一次性反向迁移，幂等；遥测 fail-open，
 	// 失败不阻塞启动——config 段残留无害，下次启动重试）。
 	migrateRunStateOut(stateDir);
-	const schemaErrors = validateConfigJson(stateDir);
+	const configDoc = readConfigJson(stateDir);
+	const schemaErrors = validateConfigObject(configDoc);
 	if (schemaErrors.length) throw new Error(`config.json 校验失败：${schemaErrors.join("；")}`);
 	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
 	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
-	const configDoc = readConfigJson(stateDir);
 	const fromJson = (section: string, key: string): import("./runtime-config.ts").OperatorKeyValue | undefined => operatorValue(configDoc, section, key);
 	const envKey = (name: string): string | undefined => {
 		const v = process.env[name];

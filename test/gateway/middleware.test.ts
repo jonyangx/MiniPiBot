@@ -145,3 +145,27 @@ test("R2：/healthz 免认证免限流（业务请求仍受限流约束）", asy
 	const second = await h.post({}, { authorization: "Bearer k" });
 	assert.equal(second.status, 429, "业务请求仍受限流约束");
 });
+
+test("响应开始后超过预算时取消流，监听器继续服务", async (t) => {
+	let sawAbort = false;
+	const listener = createGatewayListener({
+		protocol: "test", bind: "127.0.0.1", port: 0, version: "test", token: "",
+		allowedOrigins: [], rateLimitPerMin: 60, requestTimeoutMs: 300,
+		handle: async ({ res, signal }) => {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.write("stream started\n");
+			await new Promise<void>((resolve) => signal.addEventListener("abort", () => {
+				sawAbort = true;
+				resolve();
+			}, { once: true }));
+		},
+	});
+	const { port } = await listener.start();
+	t.after(() => listener.close());
+	const base = `http://127.0.0.1:${port}`;
+	const res = await fetch(base, { signal: AbortSignal.timeout(3_000) });
+	assert.equal(res.status, 200);
+	await assert.rejects(res.text());
+	assert.ok(sawAbort);
+	assert.equal((await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(3_000) })).status, 200);
+});

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { readRuntimeSection, updateRuntimeSection } from "../src/config/runtime-config.ts";
+import { readRuntimeSection, updateConfigJson } from "../src/config/runtime-config.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { containsPath, workspaceRoots } from "../src/infra/workspaces.ts";
@@ -182,9 +182,20 @@ function accessKey(access: MountAccess): string {
 	return JSON.stringify([access.chatKey, realpathSyncSafe(access.workspaceRoot)]);
 }
 
+function parsePersistentGrants(section: unknown): Array<{ host: string; mode: MountMode; at: number }> {
+	const grants = (section as { grants?: unknown } | null | undefined)?.grants;
+	if (!Array.isArray(grants)) return [];
+	const result: Array<{ host: string; mode: MountMode; at: number }> = [];
+	for (const item of grants as Array<{ host?: unknown; mode?: unknown; at?: unknown } | null>) {
+		if (typeof item?.host !== "string" || (item.mode !== "ro" && item.mode !== "rw")) continue;
+		result.push({ host: item.host, mode: item.mode, at: typeof item.at === "number" ? item.at : 0 });
+		if (result.length >= GRANTS_CAP) break;
+	}
+	return result;
+}
+
 export class MountAuthority {
 	private readonly dynamic = new Map<string, { rule: SandboxMountRule; chatKey: string; scopeKey: string; once: boolean; expires: number }>();
-	private persistent: Array<{ host: string; mode: MountMode; at: number }> | undefined;
 	readonly config: SandboxConfig;
 	private readonly stateDir: string;
 	private readonly repoDir?: string;
@@ -198,34 +209,7 @@ export class MountAuthority {
 	}
 
 	private loadPersistent(): Array<{ host: string; mode: MountMode; at: number }> {
-		if (this.persistent) return this.persistent;
-		let grants: Array<{ host: string; mode: MountMode; at: number }> = [];
-		try {
-			// BRD-006 R6：持久授权存 config.json sandbox.grants（旧 sandbox-grants.json 已迁移）。
-			const doc = readRuntimeSection<{ grants?: unknown }>(this.stateDir, "sandbox", {});
-			if (Array.isArray(doc.grants)) {
-				for (const item of doc.grants) {
-					const host = (item as Record<string, unknown>).host;
-					const mode = (item as Record<string, unknown>).mode;
-					if (typeof host === "string" && (mode === "ro" || mode === "rw")) {
-						grants.push({ host, mode, at: typeof (item as Record<string, unknown>).at === "number" ? (item as Record<string, unknown>).at as number : 0 });
-					}
-				}
-			}
-		} catch { /* 缺失或损坏按空处理 */ }
-		grants = grants.slice(0, GRANTS_CAP);
-		this.persistent = grants;
-		return grants;
-	}
-
-	private savePersistent(): void {
-		// BRD-006 R6：写 config.json sandbox 段（重读全文件 → 只改 grants → 原子写回，运营者键不丢）。
-		updateRuntimeSection(this.stateDir, "sandbox", (current) => {
-			const base = (current && typeof current === "object" && !Array.isArray(current)
-				? { ...(current as Record<string, unknown>) } : {});
-			base.grants = this.persistent ?? [];
-			return base;
-		});
+		return parsePersistentGrants(readRuntimeSection(this.stateDir, "sandbox", {}));
 	}
 
 	/** 黑名单/嵌套校验（request_workspace_mount 工具与 grant 共用；通过返回 realpath）。 */
@@ -235,8 +219,8 @@ export class MountAuthority {
 			taken: this.allHosts().filter((entry) => entry !== target), workspaces: workspaceRootsSafe(this.stateDir) });
 	}
 
-	private allHosts(): string[] {
-		return [...this.config.ro.map((r) => r.host), ...this.config.rw.map((r) => r.host), ...this.loadPersistent().map((g) => g.host),
+	private allHosts(persistent = this.loadPersistent()): string[] {
+		return [...this.config.ro.map((r) => r.host), ...this.config.rw.map((r) => r.host), ...persistent.map((g) => g.host),
 			...[...this.dynamic.values()].filter((entry) => entry.expires > this.now()).map((entry) => entry.rule.host)];
 	}
 
@@ -249,23 +233,34 @@ export class MountAuthority {
 	/** 授权生效（审批放行回调）。always → 持久化；once/session → TTL 动态。黑名单/与其他目录嵌套命中抛错；同 host 重复授权是更新不是冲突。 */
 	grant(host: string, mode: MountMode, opts: { scope: "once" | "session" | "always"; access?: MountAccess }): SandboxMountRule {
 		const target = realpathSyncSafe(host);
-		const resolved = validateMountHost(host, {
-			stateDir: this.stateDir, repoDir: this.repoDir,
-			taken: this.allHosts().filter((h) => realpathSyncSafe(h) !== target),
-			workspaces: workspaceRootsSafe(this.stateDir),
-		});
-		const rule: SandboxMountRule = { host: resolved, sandbox: sandboxAlias(resolved), mode };
+		const mountRule = (persistent: ReturnType<typeof parsePersistentGrants>): SandboxMountRule => {
+			const resolved = validateMountHost(host, {
+				stateDir: this.stateDir, repoDir: this.repoDir,
+				taken: this.allHosts(persistent).filter((h) => realpathSyncSafe(h) !== target),
+				workspaces: workspaceRootsSafe(this.stateDir),
+			});
+			return { host: resolved, sandbox: sandboxAlias(resolved), mode };
+		};
+		let rule: SandboxMountRule;
 		if (opts.scope === "always") {
-			const list = this.loadPersistent();
-			const existing = list.findIndex((g) => g.host === resolved);
-			if (existing >= 0) list[existing] = { host: resolved, mode, at: this.now() };
-			else list.push({ host: resolved, mode, at: this.now() });
-			while (list.length > GRANTS_CAP) list.shift();
-			this.savePersistent();
+			rule = updateConfigJson(this.stateDir, (doc, save) => {
+				const current = doc.sandbox;
+				const section = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+				const grants = parsePersistentGrants(section);
+				const mount = mountRule(grants);
+				const existing = grants.findIndex((g) => g.host === mount.host);
+				const entry = { host: mount.host, mode, at: this.now() };
+				if (existing >= 0) grants[existing] = entry;
+				else grants.push(entry);
+				doc.sandbox = { ...section, grants: grants.slice(-GRANTS_CAP) };
+				save();
+				return mount;
+			});
 		} else {
+			rule = mountRule(this.loadPersistent());
 			if (!opts.access) throw new Error("临时挂载必须绑定会话和工作区。");
 			const scopeKey = accessKey(opts.access);
-			const key = JSON.stringify([scopeKey, resolved]);
+			const key = JSON.stringify([scopeKey, rule.host]);
 			this.dynamic.delete(key);
 			this.dynamic.set(key, { rule, chatKey: opts.access.chatKey, scopeKey, once: opts.scope === "once", expires: this.now() + (opts.scope === "session" ? SESSION_TTL_MS : ONCE_TTL_MS) });
 			while (this.dynamic.size > GRANTS_CAP) {
@@ -274,7 +269,7 @@ export class MountAuthority {
 				this.dynamic.delete(oldest.value);
 			}
 		}
-		log.info("[coding-sandbox] mount granted", { host: resolved, mode, scope: opts.scope, sandbox: rule.sandbox });
+		log.info("[coding-sandbox] mount granted", { host: rule.host, mode, scope: opts.scope, sandbox: rule.sandbox });
 		return rule;
 	}
 

@@ -57,6 +57,32 @@ test("sendControlCommand: 错误 token 被拒（服务不下发 shutdown）", { 
 	assert.deepEqual(reasons, [], "shutdown 回调未被触发");
 });
 
+test("控制通道保留跨块 UTF-8 字符且只处理首帧", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ctrl-"));
+	const config = fakeConfig(dir);
+	const reasons: Array<string | undefined> = [];
+	const channel = await startControlChannel(config, { onShutdown: (reason) => reasons.push(reason) });
+	t.after(() => { channel.close(); rmSync(dir, { recursive: true, force: true }); });
+	const token = readFileSync(path.join(dir, "ctrl-token"), "utf8").trim();
+	const first = Buffer.from(`${JSON.stringify({ token, cmd: "shutdown", reason: "维护" })}\n`);
+	const second = Buffer.from(`${JSON.stringify({ token, cmd: "shutdown", reason: "duplicate" })}\n`);
+	const split = first.indexOf(Buffer.from("维")) + 1;
+	const reply = await new Promise<string>((resolve, reject) => {
+		let received = "";
+		const socket = net.connect(controlEndpoint(config), () => {
+			socket.write(first.subarray(0, split));
+			setImmediate(() => socket.write(Buffer.concat([first.subarray(split), second])));
+		});
+		socket.setTimeout(3_000, () => socket.destroy(new Error("控制通道测试超时")));
+		socket.setEncoding("utf8");
+		socket.on("data", (chunk: string) => { received += chunk; });
+		socket.on("error", reject);
+		socket.on("close", () => resolve(received));
+	});
+	assert.deepEqual(JSON.parse(reply), { ok: true });
+	assert.deepEqual(reasons, ["维护"]);
+});
+
 test("sendControlCommand: token 缺失（服务未运行）→ ok:false + 引导", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ctrl-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -8,7 +8,8 @@ import versions from "../../deploy/pi-runtime.json" with { type: "json" };
 import { installBundledSkills } from "../infra/bundled-skills.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { currentRuntime, MEMORY_PACKAGE, piRuntimeDir, runtimePackageDir, SDK_PACKAGE } from "../infra/sdk.ts";
-import { platformId, processIdentity } from "../infra/platform.ts";
+import { platformId } from "../infra/platform.ts";
+import { acquireDirectoryLock } from "../infra/directory-lock.ts";
 import { log } from "../infra/logger.ts";
 
 const exec = promisify(execFile);
@@ -104,68 +105,14 @@ export function localConflicts(declared: Dependencies, staged: Dependencies): st
 	return Object.keys(staged).filter((name) => name in declared && staged[name].startsWith("file:") && !declared[name].startsWith("file:"));
 }
 
-function lockOwnerAlive(pid: number, identity?: string): boolean {
-	try { process.kill(pid, 0); }
-	catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
-	const currentIdentity = identity ? processIdentity(pid) : null;
-	return currentIdentity === null || currentIdentity === identity;
-}
-
-function reapRuntimeLock(lock: string): boolean {
-	try {
-		if (!fs.lstatSync(lock).isDirectory()) {
-			const legacy = fs.readFileSync(lock, "utf8").trim();
-			if (!/^[1-9]\d*$/.test(legacy) || lockOwnerAlive(Number(legacy))) return false;
-			fs.unlinkSync(lock);
-			return true;
-		}
-		const entries = fs.readdirSync(lock);
-		if (entries.length) {
-			const [entry] = entries;
-			const pid = Number(/^owner-([1-9]\d*)-[a-f0-9-]+$/.exec(entry)?.[1]);
-			if (entries.length !== 1 || !Number.isSafeInteger(pid)) return false;
-			const owner = path.join(lock, entry);
-			if (lockOwnerAlive(pid, fs.readFileSync(owner, "utf8").trim())) return false;
-			fs.unlinkSync(owner);
-		}
-		// A concurrent acquirer publishes its directory with a unique owner already inside.
-		// rmdir only removes an empty directory and cannot remove that acquirer's lock.
-		fs.rmdirSync(lock);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
-	}
-}
-
 export async function withRuntimeLock<T>(stateDir: string, action: () => Promise<T>): Promise<T> {
 	const lock = path.join(stateDir, ".pi-runtime.lock");
-	const stage = fs.mkdtempSync(path.join(stateDir, ".pi-runtime-lock-"));
-	const owner = `owner-${process.pid}-${randomUUID()}`;
-	let held = false;
+	const release = acquireDirectoryLock(lock, true);
+	if (!release) throw new Error(`已有 MiniPiBot 安装或更新在进行（${lock}）`);
 	try {
-		fs.writeFileSync(path.join(stage, owner), processIdentity(process.pid) ?? "", { mode: 0o600 });
-		for (let attempt = 0; attempt < 4; attempt++) {
-			try {
-				fs.renameSync(stage, lock);
-				held = true;
-				break;
-			} catch (error) {
-				if (!["EEXIST", "ENOTEMPTY", "ENOTDIR", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-				if (!reapRuntimeLock(lock)) break;
-			}
-		}
-		if (!held) throw new Error(`已有 MiniPiBot 安装或更新在进行（${lock}）`);
 		return await action();
 	} finally {
-		try {
-			if (held) {
-				fs.unlinkSync(path.join(lock, owner));
-				try { fs.rmdirSync(lock); }
-				catch (error) {
-					if (!["ENOENT", "ENOTEMPTY", "EEXIST", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-				}
-			} else fs.rmSync(stage, { recursive: true, force: true });
-		} catch (error) { log.warn("[pi] 安装锁清理失败", error); }
+		release();
 	}
 }
 

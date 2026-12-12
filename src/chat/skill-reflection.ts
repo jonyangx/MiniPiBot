@@ -536,15 +536,13 @@ export class SkillReflection {
 	}
 
 	private mutateState(chatKey: string, mutate: (s: ChatReflectionState) => void): void {
-		const chats = this.readChats();
-		const state = chats[chatKey] ?? { adopted: [], rejected: [] };
-		mutate(state);
-		chats[chatKey] = state;
-		// 写回运行段（保留运营者 reflection.enabled/turns 与其他键）。
 		updateRuntimeSection(this.opts.config.stateDir, "reflection", (current) => {
 			const base = (current && typeof current === "object" && !Array.isArray(current)
 				? { ...(current as Record<string, unknown>) } : {});
-			base.state = chats;
+			const currentChats = base.state as Record<string, ChatReflectionState> | undefined;
+			const state = currentChats?.[chatKey] ?? { adopted: [], rejected: [] };
+			mutate(state);
+			base.state = { ...currentChats, [chatKey]: state };
 			return base;
 		});
 	}

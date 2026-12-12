@@ -146,6 +146,7 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 				}
 			}
 			const { McpServer, StreamableHTTPServerTransport, McpError, z, SUPPORTED_PROTOCOL_VERSIONS, LATEST_PROTOCOL_VERSION } = await loadSdk();
+			ctx.signal.throwIfAborted();
 			// BRD-021 R1.1 逐请求版本门禁：声明（_meta 主 / 头辅）不在支持列表 → HTTP 200 JSON-RPC error
 			// -32022（data.supported/requested，规范形态，客户端从 supported 择一重试）；notification 声明
 			// → 202 空回执吞掉不执行（fail-closed）。声明缺失 = legacy 请求，直通 SDK 不变。
@@ -264,10 +265,9 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 				}
 			}
 			const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-			ctx.res.on("close", () => {
+			ctx.res.once("close", () => {
 				void transport.close().catch(() => undefined);
 			});
-			await server.connect(transport);
 			// BRD-021 R1.3：现代请求成功响应注入缓存提示——实例级 send 包装（Protocol 层唯一出站口；
 			// enableJsonResponse 的 JSON 序列化在其下游，注入先于序列化）。error 响应与通知原样透传。
 			if (isModern && ctx.req.method === "POST" && parsedBody !== null && typeof parsedBody === "object"
@@ -284,6 +284,8 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 				};
 			}
 			try {
+				await server.connect(transport);
+				ctx.signal.throwIfAborted();
 				await transport.handleRequest(ctx.req, ctx.res, parsedBody);
 			} finally {
 				await transport.close().catch(() => undefined);

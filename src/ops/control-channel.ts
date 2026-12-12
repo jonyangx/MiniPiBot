@@ -6,6 +6,9 @@ import { platformId, type PlatformId } from "../infra/platform.ts";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
 
+const CONTROL_FRAME_MAX_BYTES = 4096;
+const CONTROL_TIMEOUT_MS = 5_000;
+
 /**
  * 本机控制通道（BRD-013 R2）：服务进程监听一个本机端点，运营者 CLI（stop/restart
  * 的前置优雅关停）经它下发指令——补上 Windows「外部 SIGTERM 强杀不进 handler、
@@ -68,29 +71,48 @@ export async function startControlChannel(config: AppConfig, opts: StartControlC
 	const platform = opts?.platform ?? platformId();
 	const token = ensureToken(config);
 	if (platform !== "win32") fs.rmSync(endpoint, { force: true }); // 清理崩溃残留的 stale socket
+	const sockets = new Set<net.Socket>();
 	const server = net.createServer((socket) => {
-		let buffer = "";
-		socket.on("data", (chunk: Buffer) => {
-			buffer += chunk.toString("utf8");
-			const nl = buffer.indexOf("\n");
-			if (nl < 0) {
-				if (buffer.length > 4096) socket.destroy(); // 无换行的超长输入：断开
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
+		socket.setTimeout(CONTROL_TIMEOUT_MS, () => socket.destroy());
+		const chunks: Buffer[] = [];
+		let bytes = 0;
+		const readFrame = (chunk: Buffer): void => {
+			const newline = chunk.indexOf(0x0a);
+			const end = newline < 0 ? chunk.length : newline;
+			bytes += end;
+			if (bytes > CONTROL_FRAME_MAX_BYTES) { socket.destroy(); return; }
+			if (end) chunks.push(chunk.subarray(0, end));
+			if (newline < 0) return;
+			socket.off("data", readFrame);
+			let parsed: unknown;
+			try { parsed = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")); }
+			catch { socket.destroy(); return; }
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { socket.destroy(); return; }
+			const msg = parsed as { token?: unknown; cmd?: unknown; reason?: unknown };
+			if (msg.cmd !== "shutdown" || (msg.reason !== undefined && typeof msg.reason !== "string")) {
+				socket.destroy();
 				return;
 			}
-			const line = buffer.slice(0, nl);
-			let msg: { token?: unknown; cmd?: unknown; reason?: unknown };
-			try { msg = JSON.parse(line) as typeof msg; } catch { socket.destroy(); return; }
 			if (typeof msg.token !== "string" || !tokenMatches(token, msg.token)) {
 				socket.destroy(); // token 不匹配：静默断开（不回错误细节，避免探测面）
 				return;
 			}
-			if (msg.cmd !== "shutdown") { socket.destroy(); return; }
-			const reason = typeof msg.reason === "string" ? msg.reason : undefined;
-			// 回执先行（客户端据此区分「服务确认关停」与「不可达」），再断开；shutdown 回调异步触发。
-			socket.end(`${JSON.stringify({ ok: true })}\n`, () => socket.destroy());
-			log.info("[control] shutdown via control channel", { reason });
-			opts.onShutdown?.(reason);
-		});
+			const reason = msg.reason;
+			// 先写回执。若客户端提前断开，已认证的请求也只触发一次。
+			const shutdown = (): void => {
+				socket.off("close", shutdown);
+				socket.off("finish", shutdown);
+				socket.destroy();
+				log.info("[control] shutdown via control channel", { reason });
+				opts.onShutdown?.(reason);
+			};
+			socket.once("close", shutdown);
+			socket.once("finish", shutdown);
+			socket.end(`${JSON.stringify({ ok: true })}\n`);
+		};
+		socket.on("data", readFrame);
 		socket.on("error", () => { /* 客户端半途断开：忽略 */ });
 	});
 	await new Promise<void>((resolve, reject) => {
@@ -100,6 +122,7 @@ export async function startControlChannel(config: AppConfig, opts: StartControlC
 	return {
 		close(): void {
 			server.close();
+			for (const socket of sockets) socket.destroy();
 			if (platform !== "win32") fs.rmSync(endpoint, { force: true });
 		},
 	};
@@ -127,7 +150,7 @@ export async function sendControlCommand(
 	} catch {
 		return { ok: false, detail: "无控制通道凭据（服务未运行或从未启动）" };
 	}
-	const timeoutMs = opts.timeoutMs ?? 5_000;
+	const timeoutMs = opts.timeoutMs ?? CONTROL_TIMEOUT_MS;
 	const connect = opts.connect ?? net.connect;
 	return await new Promise<ControlSendResult>((resolve) => {
 		let settled = false;

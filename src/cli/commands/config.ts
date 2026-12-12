@@ -34,7 +34,7 @@ import { loadJobs } from "../../ops/scheduler.ts";
 import { containsPath } from "../../infra/workspaces.ts";
 import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../../ops/hooks.ts";
 import { completePairing, pairedAdmins, removePairedAdmin } from "../../config/pairing.ts";
-import { readConfigJson, validateConfigObject, writeConfigJson } from "../../config/runtime-config.ts";
+import { readConfigJson, updateConfigJson, updateRuntimeSection } from "../../config/runtime-config.ts";
 import { loadSandboxConfig, sandboxCapabilities, sandboxStatusLine } from "../../../tools/coding-sandbox.ts";
 import { setupProject } from "../../config/setup-project.ts";
 import { setupA2a } from "../../config/setup-a2a.ts";
@@ -287,29 +287,23 @@ export function setConfigKey(config: AppConfig, dotted: string, value: unknown):
 		throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
 	}
 	const [section, key] = dotted.split(".");
-	const doc = readConfigJson(config.stateDir);
-	const current = (doc[section] && typeof doc[section] === "object" && !Array.isArray(doc[section])
-		? { ...(doc[section] as Record<string, unknown>) } : {});
-	current[key] = value;
-	const candidate = { ...doc, [section]: current };
-	const errors = validateConfigObject(candidate);
-	if (errors.length) {
-		throw new Error(`配置值校验失败：${errors.join("；")}`);
-	}
-	writeConfigJson(config.stateDir, candidate);
+	updateRuntimeSection(config.stateDir, section, (current) => {
+		const base = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+		return { ...base, [key]: value };
+	});
 	return { summary: `已设置 ${dotted} = ${JSON.stringify(value)}（写入 config.json；热键 60s 内生效，其余需重启）。` };
 }
 
 export function unsetConfigKey(config: AppConfig, dotted: string): SetupOutcome {
 	if (!SETTABLE_KEYS.has(dotted)) throw new Error(`不可操作的键：${dotted}`);
 	const [section, key] = dotted.split(".");
-	const doc = readConfigJson(config.stateDir);
-	const current = (doc[section] && typeof doc[section] === "object" && !Array.isArray(doc[section])
-		? (doc[section] as Record<string, unknown>) : undefined);
-	if (!current || !(key in current)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
-	delete current[key];
-	writeConfigJson(config.stateDir, doc);
-	return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
+	return updateConfigJson(config.stateDir, (doc, save) => {
+		const current = doc[section] as Record<string, unknown> | undefined;
+		if (!current || !Object.hasOwn(current, key)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
+		delete current[key];
+		save();
+		return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
+	});
 }
 
 export function getConfigKey(config: AppConfig, dotted: string): unknown {
@@ -433,16 +427,17 @@ export function sandboxMounts(config: AppConfig): { staticMounts: Array<{ sandbo
 }
 
 export function sandboxRevoke(config: AppConfig, target: string): string {
-	const doc = readConfigJson(config.stateDir);
-	const section = (doc.sandbox ?? {}) as { grants?: Array<{ host: string; mode: string; at: number }> };
-	const grants = section.grants ?? [];
 	const normalized = path.resolve(target);
-	const remaining = grants.filter((g) => g.host !== target && g.host !== normalized);
-	if (remaining.length === grants.length) throw new Error(`没有命中 ${target} 的永久挂载授权（minipibot sandbox mounts 查看）`);
-	section.grants = remaining;
-	doc.sandbox = section;
-	writeConfigJson(config.stateDir, doc);
-	return `已撤销永久挂载授权：${target}（${grants.length - remaining.length} 条；运行中会话的已生效挂载不受追溯）。`;
+	return updateConfigJson(config.stateDir, (doc, save) => {
+		const section = (doc.sandbox ?? {}) as { grants?: Array<{ host: string; mode: string; at: number }> };
+		const grants = section.grants ?? [];
+		const remaining = grants.filter((g) => g.host !== target && g.host !== normalized);
+		if (remaining.length === grants.length) throw new Error(`没有命中 ${target} 的永久挂载授权（minipibot sandbox mounts 查看）`);
+		section.grants = remaining;
+		doc.sandbox = section;
+		save();
+		return `已撤销永久挂载授权：${target}（${grants.length - remaining.length} 条；运行中会话的已生效挂载不受追溯）。`;
+	});
 }
 
 /* ================= R4.3：admin 管理 ================= */

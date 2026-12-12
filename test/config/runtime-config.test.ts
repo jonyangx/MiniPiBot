@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,11 +12,14 @@ import {
 	readRuntimeSection,
 	reloadHotConfig,
 	staleLegacyFiles,
+	updateConfigJson,
 	updateRuntimeSection,
 	validateConfigJson,
 } from "../../src/config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../../src/config/config.ts";
 import { runSetupCommand } from "../../src/cli/commands/setup-compat.ts";
+import { defaultAllowlist } from "../../tools/guard-defaults.ts";
+import { platformId } from "../../src/infra/platform.ts";
 
 function tmp(t: TestContext): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-cfg-"));
@@ -52,7 +56,7 @@ test("readConfigJson：缺失返回 {}；空文件返回 {}；损坏 JSON 抛错
 	assert.throws(() => readConfigJson(dir), /必须是对象/);
 });
 
-test("updateRuntimeSection：只改目标段、保留运营者键与未知键（last-write-wins 不吞噬）", (t) => {
+test("updateRuntimeSection：只改目标段、保留运营者键与未知键", (t) => {
 	const dir = tmp(t);
 	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
 		bash: { allowlist: ["uptime"] },
@@ -70,6 +74,33 @@ test("updateRuntimeSection：只改目标段、保留运营者键与未知键（
 	updateRuntimeSection(dir, "sandbox", () => ({ grants: [] }));
 	assert.deepEqual((doc2(readConfigJson(dir)).pairing as { admins: string[] }).admins, ["u1"]);
 	function doc2(d: Record<string, unknown>) { return d; }
+});
+
+test("配置事务：并发进程明确收到忙，重试保留先提交的变更", (t) => {
+	const dir = tmp(t);
+	const configModule = new URL("../../src/config/runtime-config.ts", import.meta.url);
+	const child = () => spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `
+		import { updateRuntimeSection } from ${JSON.stringify(configModule.href)};
+		updateRuntimeSection(process.argv[1], "pairing", () => ({ admins: ["operator"], pending: [] }));
+	`, dir], { encoding: "utf8", timeout: 5_000 });
+	updateConfigJson(dir, (doc, save) => {
+		doc.gateway = { a2aSkills: [] };
+		save();
+		const blocked = child();
+		assert.ifError(blocked.error);
+		assert.equal(blocked.status, 1);
+		assert.match(blocked.stderr, /config\.json 正在更新/);
+		assert.deepEqual(readConfigJson(dir), {});
+	});
+	const retry = child();
+	assert.ifError(retry.error);
+	assert.equal(retry.status, 0, retry.stderr);
+	assert.deepEqual(readConfigJson(dir), {
+		gateway: { a2aSkills: [] },
+		pairing: { admins: ["operator"], pending: [] },
+	});
+	assert.throws(() => updateRuntimeSection(dir, "gateway", () => ({ a2aServerPort: -1 })), /gateway\.a2aServerPort/);
+	assert.deepEqual(readConfigJson(dir).gateway, { a2aSkills: [] });
 });
 
 test("readRuntimeSection：缺失段返回 fallback；损坏容错返回 fallback", (t) => {
@@ -385,7 +416,7 @@ test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒�
 test("reloadHotConfig approval.resume：config.json 变更原地更新（返回变更键）；重跑无变更；env 显式设置不覆盖", (t) => {
 	const dir = tmp(t);
 	const config: Pick<AppConfig, "bashAllowlist" | "tmpCleanup" | "toolCallLimit" | "toolResultMaxChars" | "skillReflection" | "skillReflectionTurns" | "skillReflectionToolCalls" | "skillReflectionTraceCooldownMin" | "skillReflectionDailyProposals" | "skillReflectionSkipCooldownHours" | "approvalResume" | "webSearchMaxResults" | "webExtractMaxUrls" | "jobsMaxActive" | "jobsTimeoutMs" | "jobsRingBufferBytes" | "checkpointMaxFiles" | "checkpointMaxTotalBytes" | "panelMaxActiveTasks" | "panelRetentionDays" | "maxParallelSubtasks" | "mcpMaxInFlight"> = {
-		bashAllowlist: ["uptime"],
+		bashAllowlist: defaultAllowlist(platformId()),
 		tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		toolCallLimit: 20,
 		toolResultMaxChars: 100_000,

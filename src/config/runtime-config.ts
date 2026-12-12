@@ -3,6 +3,9 @@ import path from "node:path";
 import { writeJsonAtomic } from "./config-files.ts";
 import { isRecoveryRecord, MAX_RECOVERY_RECORDS, RECOVERY_FILE } from "../ops/recovery.ts";
 import { log } from "../infra/logger.ts";
+import { acquireDirectoryLock } from "../infra/directory-lock.ts";
+import { platformId } from "../infra/platform.ts";
+import { defaultAllowlist } from "../../tools/guard-defaults.ts";
 
 /**
  * BRD-006 R6：`<stateDir>/config.json` —— 单一配置载体（运营配置 + 系统状态段）。
@@ -21,8 +24,7 @@ import { log } from "../infra/logger.ts";
  * 恢复独立载体（遥测 fail-open 与配置 fail-closed 的故障域分离；存量段由
  * migrateRunStateOut 一次性反向迁出，幂等）。
  *
- * 写入纪律：运行段由服务进程写（配对码/永久放行/skill 采纳/模型启用）——
- * 一律经 updateRuntimeConfig（重读全文件 → 改目标段 → 原子写回），运营者键不丢。
+ * 服务、CLI 和迁移共用配置锁。修改在锁内读取、校验并原子提交，保留其他段与未知键。
  */
 
 /** 配置载体文件名。 */
@@ -57,11 +59,39 @@ export function readConfigJson(stateDir: string): Record<string, unknown> {
 	return doc as Record<string, unknown>;
 }
 
-/** 原子写整个 config.json（600；运营段与运行段同文件）。 */
-export function writeConfigJson(stateDir: string, doc: Record<string, unknown>): void {
+function withConfigLock<T>(stateDir: string, action: () => T): T {
 	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+	const release = acquireDirectoryLock(path.join(stateDir, ".config-json.lock"));
+	if (!release) throw new Error("config.json 正在更新，请重试。");
+	try { return action(); } finally { release(); }
+}
+
+function replaceConfigJson(stateDir: string, doc: Record<string, unknown>): void {
 	writeJsonAtomic(configJsonPath(stateDir), doc);
 	try { fs.chmodSync(configJsonPath(stateDir), 0o600); } catch { /* 权限收紧失败不致命 */ }
+}
+
+/** 原子替换整份配置，供初始化和测试使用。增量写入走 updateConfigJson。 */
+export function writeConfigJson(stateDir: string, doc: Record<string, unknown>): void {
+	withConfigLock(stateDir, () => replaceConfigJson(stateDir, doc));
+}
+
+/** 在锁内读取最新配置。调用 save 后，回调正常返回时校验并提交；未调用 save 时只读取。 */
+export function updateConfigJson<T>(
+	stateDir: string,
+	update: (doc: Record<string, unknown>, save: () => void) => T,
+): T {
+	return withConfigLock(stateDir, () => {
+		const doc = readConfigJson(stateDir);
+		let changed = false;
+		const result = update(doc, () => { changed = true; });
+		if (changed) {
+			const errors = validateConfigObject(doc);
+			if (errors.length) throw new Error(`config.json 校验失败：${errors.join("；")}`);
+			replaceConfigJson(stateDir, doc);
+		}
+		return result;
+	});
 }
 
 /**
@@ -80,14 +110,15 @@ export function readRuntimeSection<T>(stateDir: string, section: string, fallbac
 }
 
 /**
- * 运行段写入：重读全文件 → 只改目标段 → 原子写回。
- * 运营者同时编辑 config.json 时 last-write-wins，但互不吞噬对方段落（保留未知键）。
- * 写失败抛错（调用方决定是否致命：审批放行/skill 采纳属功能路径，应让用户看到失败）。
+ * 运行段写入：锁内按当前段计算新值，保留同文件其他段。未变化时可返回原值。
  */
 export function updateRuntimeSection(stateDir: string, section: string, mutator: (current: unknown) => unknown): void {
-	const doc = readConfigJson(stateDir);
-	doc[section] = mutator(doc[section]);
-	writeConfigJson(stateDir, doc);
+	updateConfigJson(stateDir, (doc, save) => {
+		const updated = mutator(doc[section]);
+		if (updated === doc[section]) return;
+		doc[section] = updated;
+		save();
+	});
 }
 
 /* ---------------- 一次性迁移（旧文件 → config.json / run-state 逆向迁出） ---------------- */
@@ -109,10 +140,21 @@ function readLegacyJson(stateDir: string, name: string): LegacyConfigDocument | 
  * 返回导入的段名列表（供启动日志/doctor）。
  */
 export function migrateLegacyConfig(stateDir: string): string[] {
-	const migrated: string[] = [];
 	let doc: Record<string, unknown>;
 	try { doc = readConfigJson(stateDir); }
 	catch (err) { throw new Error(`迁移中止：${(err as Error).message}`); }
+	if (!importLegacySections(stateDir, doc).length) return [];
+	const migrated = updateConfigJson(stateDir, (current, save) => {
+		const sections = importLegacySections(stateDir, current);
+		if (sections.length) save();
+		return sections;
+	});
+	if (migrated.length) log.info("[config] 旧文件已迁入 config.json", { sections: migrated.join(",") });
+	return migrated;
+}
+
+function importLegacySections(stateDir: string, doc: Record<string, unknown>): string[] {
+	const migrated: string[] = [];
 	const importIf = (section: string, name: string, extract: (raw: unknown) => unknown): void => {
 		if (doc[section] !== undefined) return; // 已迁移或已手工配置
 		const raw = readLegacyJson(stateDir, name);
@@ -132,7 +174,7 @@ export function migrateLegacyConfig(stateDir: string): string[] {
 	});
 	importIf("pairing", "pairings.json", (raw) => {
 		const doc2 = raw as { admins?: unknown; pending?: unknown };
-		return { admins: Array.isArray(doc2?.admins) ? doc2.admins : [], pending: Array.isArray(doc2?.pending) ? doc2.pending : [] };
+		return { admins: Array.isArray(doc2?.admins) ? doc2.admins.filter((id): id is string => typeof id === "string") : [], pending: Array.isArray(doc2?.pending) ? doc2.pending : [] };
 	});
 	importIf("models", "models.enabled.json", (raw) => {
 		const models = (raw as { models?: unknown })?.models;
@@ -142,12 +184,6 @@ export function migrateLegacyConfig(stateDir: string): string[] {
 		const chats = (raw as { chats?: unknown })?.chats;
 		return chats && typeof chats === "object" ? { state: chats } : undefined;
 	});
-	if (migrated.length) {
-		// 合并进已有段（不覆盖运营者已配置的同段其他键）。
-		const merged: Record<string, unknown> = { ...doc };
-		writeConfigJson(stateDir, merged);
-		log.info("[config] 旧文件已迁入 config.json", { sections: migrated.join(",") });
-	}
 	return migrated;
 }
 
@@ -164,38 +200,44 @@ export function migrateLegacyConfig(stateDir: string): string[] {
  * 返回是否修改了 config.json（供启动日志）。
  */
 export function migrateRunStateOut(stateDir: string): boolean {
-	let doc: Record<string, unknown>;
-	try { doc = readConfigJson(stateDir); }
-	catch { return false; }
+	try {
+		if (!legacyRuntime(readConfigJson(stateDir))) return false;
+	} catch { return false; }
+	try {
+		const moved = updateConfigJson(stateDir, (doc, save) => {
+			const rt = legacyRuntime(doc);
+			if (!rt) return false;
+			exportRunState(stateDir, rt.runState);
+			delete rt.runState;
+			if (Object.keys(rt).length === 0) delete doc.runtime;
+			save();
+			return true;
+		});
+		if (moved) log.info("[config] runtime.runState 已迁出 config.json（BRD-010：run-state.json 恢复独立遥测文件）");
+		return moved;
+	} catch (err) {
+		log.warn("[config] run-state 反向迁移失败（残留无害，下次重试）:", (err as Error).message);
+		return false;
+	}
+}
+
+function legacyRuntime(doc: Record<string, unknown>): Record<string, unknown> | undefined {
 	const runtime = doc.runtime;
-	if (!runtime || typeof runtime !== "object" || Array.isArray(runtime)) return false;
-	const rt = runtime as Record<string, unknown>;
-	if (!("runState" in rt)) return false;
-	const runs = (rt.runState as { runs?: unknown } | undefined)?.runs;
+	if (runtime && typeof runtime === "object" && !Array.isArray(runtime) && Object.hasOwn(runtime, "runState")) {
+		return runtime as Record<string, unknown>;
+	}
+	return undefined;
+}
+
+function exportRunState(stateDir: string, runState: unknown): void {
+	const runs = (runState as { runs?: unknown } | undefined)?.runs;
 	const target = path.join(stateDir, RECOVERY_FILE);
 	if (Array.isArray(runs) && !fs.existsSync(target)) {
 		const valid = (runs as unknown[]).filter(isRecoveryRecord).slice(-MAX_RECOVERY_RECORDS);
 		if (valid.length) {
-			try {
-				writeJsonAtomic(target, { runs: valid });
-				try { fs.chmodSync(target, 0o600); } catch { /* 权限收紧失败不致命 */ }
-			} catch (err) {
-				// 导出失败不删段——先保证遥测数据落地，下次启动重试。
-				log.warn("[config] run-state 反向迁移导出失败（残留无害，下次重试）:", (err as Error).message);
-				return false;
-			}
+			writeJsonAtomic(target, { runs: valid });
 		}
 	}
-	delete rt.runState;
-	if (Object.keys(rt).length === 0) delete doc.runtime;
-	try {
-		writeConfigJson(stateDir, doc);
-	} catch (err) {
-		log.warn("[config] run-state 反向迁移写回 config.json 失败（残留无害，下次重试）:", (err as Error).message);
-		return false;
-	}
-	log.info("[config] runtime.runState 已迁出 config.json（BRD-010：run-state.json 恢复独立遥测文件）");
-	return true;
 }
 
 /** doctor：哪些旧文件仍存在（迁移后为陈旧副本，可安全删除）。 */
@@ -532,13 +574,13 @@ export function reloadHotConfig(stateDir: string, config: {
 	};
 	// bash.allowlist
 	if (!envSet("bash.allowlist")) {
+		const bash = doc.bash;
 		const list = operatorValue(doc, "bash", "allowlist");
-		if (Array.isArray(list) && list.every((s) => typeof s === "string")) {
-			const next = list as string[];
-			if (JSON.stringify(next) !== JSON.stringify(config.bashAllowlist)) {
-				config.bashAllowlist = next;
-				changed.push("bash.allowlist");
-			}
+		const validSection = bash === undefined || (bash !== null && typeof bash === "object" && !Array.isArray(bash));
+		const next = list === undefined && validSection ? defaultAllowlist(platformId()) : list;
+		if (STR_ARRAY(next) && JSON.stringify(next) !== JSON.stringify(config.bashAllowlist)) {
+			config.bashAllowlist = next as string[];
+			changed.push("bash.allowlist");
 		}
 	}
 	// tmp.*

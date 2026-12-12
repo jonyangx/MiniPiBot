@@ -261,7 +261,10 @@ export function enabledModelsPath(stateDir: string): string {
 /** 读生效列表（stateDir）：解析失败/条目非法（无 provider 前缀等）的条目跳过，不抛错。 */
 export function readEnabledModels(stateDir: string): string[] {
 	const section = readRuntimeSection<{ enabled?: unknown }>(stateDir, "models", {});
-	const models = section?.enabled;
+	return modelKeys(section?.enabled);
+}
+
+function modelKeys(models: unknown): string[] {
 	if (!Array.isArray(models)) return [];
 	return models.filter((m): m is string => typeof m === "string" && /^[^/\s]+\/\S+$/.test(m));
 }
@@ -270,11 +273,11 @@ export function readEnabledModels(stateDir: string): string[] {
 export function enableModel(stateDir: string, provider: string, modelId: string): void {
 	assertValidIdentifier("provider", provider);
 	if (typeof modelId !== "string" || !modelId.trim()) throw new Error(`模型 id 非法："${modelId}"`);
-	const current = new Set(readEnabledModels(stateDir));
-	current.add(`${provider}/${modelId.trim()}`);
 	updateRuntimeSection(stateDir, "models", (cur) => {
 		const base = (cur && typeof cur === "object" && !Array.isArray(cur)
 			? { ...(cur as Record<string, unknown>) } : {});
+		const current = new Set(modelKeys(base.enabled));
+		current.add(`${provider}/${modelId.trim()}`);
 		base.enabled = [...current].sort();
 		return base;
 	});

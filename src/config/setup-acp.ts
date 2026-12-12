@@ -11,7 +11,7 @@ import path from "node:path";
 import type { AcpEngineConfig, AcpEngineProtocol } from "../../tools/acp-client.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "./config.ts";
-import { readConfigJson, validateConfigObject, writeConfigJson } from "./runtime-config.ts";
+import { readConfigJson, updateConfigJson } from "./runtime-config.ts";
 
 const ENGINE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
@@ -58,15 +58,15 @@ function readAcpEngines(doc: Record<string, unknown>): Record<string, AcpEngineC
 	return { ...(engines as Record<string, AcpEngineConfig>) };
 }
 
-function saveEngines(stateDir: string, doc: Record<string, unknown>, engines: Record<string, AcpEngineConfig>): void {
-	const acpSec = doc.acp && typeof doc.acp === "object" && !Array.isArray(doc.acp)
-		? { ...(doc.acp as Record<string, unknown>) }
-		: {};
-	acpSec.engines = engines;
-	const candidate = { ...doc, acp: acpSec };
-	const errors = validateConfigObject(candidate);
-	if (errors.length) throw new Error(`config.json 校验失败：${errors.join("；")}`);
-	writeConfigJson(stateDir, candidate);
+function updateEngines<T>(stateDir: string, update: (engines: Record<string, AcpEngineConfig>) => T): T {
+	return updateConfigJson(stateDir, (doc, save) => {
+		const engines = readAcpEngines(doc);
+		const result = update(engines);
+		const acp = doc.acp && typeof doc.acp === "object" && !Array.isArray(doc.acp) ? doc.acp : {};
+		doc.acp = { ...acp, engines };
+		save();
+		return result;
+	});
 }
 
 function formatStatus(config: AppConfig): { summary: string } {
@@ -213,9 +213,6 @@ function addEngine(config: AppConfig, args: string[]): { summary: string } {
 		timeoutMs = Number(raw);
 	}
 
-	const doc = readConfigJson(config.stateDir);
-	const engines = readAcpEngines(doc);
-	const existed = Object.hasOwn(engines, name);
 	const entry: AcpEngineConfig = {
 		protocol,
 		command,
@@ -226,8 +223,11 @@ function addEngine(config: AppConfig, args: string[]): { summary: string } {
 		homeMode,
 		...(timeoutMs !== undefined ? { timeoutMs } : {}),
 	};
-	engines[name] = entry;
-	saveEngines(config.stateDir, doc, engines);
+	const existed = updateEngines(config.stateDir, (engines) => {
+		const found = Object.hasOwn(engines, name);
+		engines[name] = entry;
+		return found;
+	});
 
 	const warnMissing = path.isAbsolute(command) && !fs.existsSync(command)
 		? `\n  ${ICON.warn} 当前路径尚不存在：${command}（请确认已安装后再使用）`
@@ -247,11 +247,10 @@ function addEngine(config: AppConfig, args: string[]): { summary: string } {
 function removeEngine(config: AppConfig, args: string[]): { summary: string } {
 	const name = (args.find((a) => !a.startsWith("--")) ?? "").trim().toLowerCase();
 	if (!name) throw new Error("用法: minipibot setup acp remove <name>");
-	const doc = readConfigJson(config.stateDir);
-	const engines = readAcpEngines(doc);
-	if (!Object.hasOwn(engines, name)) throw new Error(`config.json acp.engines 中未找到引擎：${name}`);
-	delete engines[name];
-	saveEngines(config.stateDir, doc, engines);
+	updateEngines(config.stateDir, (engines) => {
+		if (!Object.hasOwn(engines, name)) throw new Error(`config.json acp.engines 中未找到引擎：${name}`);
+		delete engines[name];
+	});
 	return { summary: `${ICON.ok} 已从 config.json acp.engines 移除引擎「${name}」（重启服务生效）。` };
 }
 

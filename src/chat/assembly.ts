@@ -124,14 +124,16 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 		fallbackResolveHost: createFallbackDnsResolver(config.fetchDnsServers ?? []),
 		timeoutMs: Math.min(config.turnTimeoutMs, 30_000),
 	};
-	const bashOptions = {
-		allowlist: config.bashAllowlist, cwd: config.stateDir,
+	const sharedBashTool = (allowReadOnly: boolean) => createBashTool({
+		get allowlist() { return config.bashAllowlist; },
+		cwd: config.stateDir,
 		sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny,
 		stateDir: config.stateDir, resultMaxChars: config.toolResultMaxChars,
-	};
+		allowReadOnly,
+	});
 	return {
-		bashTool: createBashTool(bashOptions),
-		whitelistOnlyBashTool: createBashTool({ ...bashOptions, allowReadOnly: false }),
+		bashTool: sharedBashTool(true),
+		whitelistOnlyBashTool: sharedBashTool(false),
 		adminExtraTools: [createFetchUrlTool(fetchOptions), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
 		webTools: createWebSearchTools({ stateDir: config.stateDir }),
 		webReady: () => webSearchReadiness(readWebSearchSettings(config.stateDir)).ready,
@@ -377,7 +379,7 @@ export async function createChatResource(
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
 			if (index >= 0) tools[index] = createBashTool({
-				allowlist: config.bashAllowlist,
+				get allowlist() { return config.bashAllowlist; },
 				cwd: config.stateDir,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,

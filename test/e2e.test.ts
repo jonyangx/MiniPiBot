@@ -6,7 +6,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
+import { buildChatToolset, chatToolsFor, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
@@ -23,9 +23,12 @@ import { listEvolution } from "../src/chat/evolution.ts";
 import { ensureSoul } from "../src/chat/soul.ts";
 import { sanitizeId } from "../src/config/config.ts";
 import { fakeConfig } from "./helpers.ts";
-import { readConfigJson, writeConfigJson } from "../src/config/runtime-config.ts";
+import { readConfigJson, reloadHotConfig, writeConfigJson } from "../src/config/runtime-config.ts";
 import { resolveVisionModel } from "../src/chat/model-roles.ts";
 import { effectiveMediaConfig } from "../tools/media.ts";
+import { unsetConfigKey } from "../src/cli/commands/config.ts";
+import { defaultAllowlist } from "../tools/guard-defaults.ts";
+import { platformId } from "../src/infra/platform.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -55,6 +58,34 @@ test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory�
 	} finally {
 		await group.dispose();
 	}
+});
+
+test("e2e: 白名单热收紧覆盖普通单聊与管理员、定时任务共享的 bash 工具", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-bash-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const oldOverride = process.env.MINIPIBOT_BASH_ALLOWLIST;
+	delete process.env.MINIPIBOT_BASH_ALLOWLIST;
+	t.after(() => { if (oldOverride !== undefined) process.env.MINIPIBOT_BASH_ALLOWLIST = oldOverride; });
+	config.bashAllowlist = ["date"];
+	const toolset = buildChatToolset(config);
+	const [ordinary] = chatToolsFor({ isGroup: false, fromUserid: "operator" }, toolset, "all-users");
+	assert.ok(ordinary);
+	const tools = [ordinary, toolset.bashTool];
+	const execute = (tool: typeof ordinary) => tool.execute("policy", { command: "date" }, undefined, undefined, {} as never);
+	for (const tool of tools) {
+		const result = await execute(tool);
+		assert.doesNotMatch(JSON.stringify(result.content), /REJECTED/);
+	}
+	writeConfigJson(dir, { bash: { allowlist: [] } });
+	assert.deepEqual(reloadHotConfig(dir, config), ["bash.allowlist"]);
+	for (const tool of tools) {
+		const result = await execute(tool);
+		assert.match(JSON.stringify(result.content), /REJECTED/);
+	}
+	unsetConfigKey(config, "bash.allowlist");
+	assert.deepEqual(reloadHotConfig(dir, config), ["bash.allowlist"]);
+	assert.deepEqual(config.bashAllowlist, defaultAllowlist(platformId()));
 });
 
 test("e2e: 系统提示含记忆快照（写后刷新）；无 memory 时不注入", async (t) => {

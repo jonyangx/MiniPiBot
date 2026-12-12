@@ -81,7 +81,7 @@ export interface GatewayListener {
 }
 
 const rpcJson = (status: number, res: ServerResponse, payload: unknown): void => {
-	if (res.writableEnded) return;
+	if (res.destroyed || res.writableEnded || res.headersSent) return;
 	res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
 	res.end(JSON.stringify(payload));
 };
@@ -138,45 +138,53 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 			return;
 		}
 
-		// body 读取（上限 413 + destroy）；客户端断连 / 单请求超时（覆盖慢速 body 上传）→ abort 透传。
+		// 请求体上限与超时共用收尾路径。响应已开始时关闭连接，由适配器清理流。
 		const abort = new AbortController();
 		const chunks: Buffer[] = [];
 		let size = 0;
-		let aborted = false;
+		const fail = (status: number, code: number, message: string): void => {
+			if (res.destroyed || res.writableEnded) return;
+			if (res.headersSent) {
+				res.destroy();
+				return;
+			}
+			if (!req.readableEnded) {
+				req.pause();
+				res.setHeader("connection", "close");
+			}
+			rpcJson(status, res, { error: { code, message } });
+		};
 		const timer = setTimeout(() => {
-			aborted = true;
+			fail(504, -32000, `gateway timeout：请求处理超过 ${opts.requestTimeoutMs}ms 预算`);
 			abort.abort();
-			rpcJson(504, res, { error: { code: -32000, message: `gateway timeout：请求处理超过 ${opts.requestTimeoutMs}ms 预算` } });
-			req.destroy();
 		}, opts.requestTimeoutMs);
 		timer.unref?.();
 		const clearTimer = (): void => { clearTimeout(timer); };
 		res.on("finish", clearTimer);
 		req.on("data", (chunk: Buffer) => {
+			if (abort.signal.aborted) return;
 			size += chunk.length;
 			if (size > bodyLimit) {
-				aborted = true;
+				fail(413, -32602, `请求体超过上限 ${bodyLimit} 字节`);
 				abort.abort();
 				clearTimer();
-				rpcJson(413, res, { error: { code: -32602, message: `请求体超过上限 ${bodyLimit} 字节` } });
-				req.destroy();
 				return;
 			}
 			chunks.push(chunk);
 		});
 		req.on("error", () => {
-			aborted = true;
 			abort.abort();
 			clearTimer();
+			res.destroy();
 		});
 		// 客户端断连检测必须挂在 res（连接级）而非 req——Node ≥16 的 req 'close' 在 body 读完
 		// 即触发（执行还在进行），会在正常处理中途误杀（abort）请求。
 		res.on("close", () => {
 			clearTimer();
-			if (!res.writableEnded) abort.abort();
+			if (!res.writableFinished) abort.abort();
 		});
 		req.on("end", () => {
-			if (aborted || res.writableEnded) return;
+			if (abort.signal.aborted || res.destroyed || res.writableEnded) return;
 			const ctx: GatewayRequestContext = {
 				req, res, pathname, requestId,
 				callerId: callerIdOf(authHeader),
@@ -184,12 +192,13 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 				signal: abort.signal,
 			};
 			ctxRef = ctx;
-			void opts.handle(ctx).catch((error: unknown) => {
-				if (!res.writableEnded) {
+				void Promise.resolve().then(() => opts.handle(ctx)).catch((error: unknown) => {
+				if (!abort.signal.aborted) {
 					const msg = String((error as { message?: unknown })?.message ?? error).slice(0, 200);
-					rpcJson(500, res, { error: { code: -32603, message: `internal: ${msg}` } });
+					fail(500, -32603, `internal: ${msg}`);
+					abort.abort();
 				}
-			}).finally(clearTimer);
+			});
 		});
 	});
 	server.headersTimeout = 10_000;
