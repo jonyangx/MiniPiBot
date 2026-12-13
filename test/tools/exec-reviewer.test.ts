@@ -1,35 +1,51 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
+import { annotateVerdictReason, createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { fakeConfig } from "../helpers.ts";
 
 // 单测注入 fake ask：不拉真 SDK 会话；runtime 形参仅为对齐签名。
 const fakeRuntime = { modelRuntime: {} as never, model: {} as never };
 
-test("exec-reviewer：allow/deny/ask 判决正确解析，prompt 含命令与判决标准", async () => {
+test("exec-reviewer：allow/deny/ask 判决正确解析，prompt 含命令、判决标准与证据标注要求", async () => {
 	const prompts: string[] = [];
 	const review = createExecReviewer(fakeConfig("/tmp/x"), fakeRuntime, {
 		ask: async (p) => {
 			prompts.push(p);
-			return '无关前缀 {"verdict":"allow","reason":"只读查询"} 尾巴';
+			return '无关前缀 {"verdict":"allow","basis":"readonly","reason":"只读查询"} 尾巴';
 		},
 	});
 	const verdict = await review("date");
-	assert.deepEqual(verdict, { verdict: "allow", reason: "只读查询" });
+	// BRD-031 R2：basis 保留 + allow note 带证据前缀（推断·只读形态）。
+	assert.deepEqual(verdict, { verdict: "allow", basis: "readonly", reason: "【推断·只读形态】只读查询" });
 	assert.ok(prompts[0].includes("命令安全审查员"));
 	assert.ok(prompts[0].includes("命令：date"));
 	assert.ok(prompts[0].includes('"verdict"'));
+	assert.ok(prompts[0].includes("basis"), "prompt 应要求证据标注 basis");
+	assert.match(prompts[0]!, /指认不出就判 ask/);
 });
 
-test("exec-reviewer：deny 判决带理由；ask 判决原样返回", async () => {
+test("exec-reviewer：basis 非法/缺失回落 inferred（不因缺失改判）；deny 无理由 fail-closed 转 ask", async () => {
+	const noBasis = createExecReviewer(fakeConfig("/tmp/x"), fakeRuntime, {
+		ask: async () => '{"verdict":"allow","reason":"应该没问题"}',
+	});
+	const verdict = await noBasis("whatever");
+	assert.deepEqual(verdict, { verdict: "allow", basis: "inferred", reason: "【推断】应该没问题" });
+	const emptyDeny = createExecReviewer(fakeConfig("/tmp/x"), fakeRuntime, {
+		ask: async () => '{"verdict":"deny","basis":"readonly","reason":""}',
+	});
+	assert.equal((await emptyDeny("bad")).verdict, "ask", "deny 无理由不可核查 → ask");
+});
+
+test("exec-reviewer：deny 判决带理由；ask 判决原样返回（不加证据前缀）", async () => {
 	const review = createExecReviewer(fakeConfig("/tmp/x"), fakeRuntime, {
 		ask: async (cmd) => cmd.includes("denier")
-			? '{"verdict":"deny","reason":"破坏性命令，建议改用 ls 查看后再决定"}'
+			? '{"verdict":"deny","basis":"inferred","reason":"破坏性命令，建议改用 ls 查看后再决定"}'
 			: '{"verdict":"ask","reason":"有副作用"}',
 	});
 	const deny = await review("denier");
 	assert.equal(deny.verdict, "deny");
 	assert.match(deny.reason, /破坏性/);
+	assert.ok(!deny.reason.includes("【"), "deny/ask 不加 allow 专属前缀");
 	assert.deepEqual(await review("other"), { verdict: "ask", reason: "有副作用" });
 });
 

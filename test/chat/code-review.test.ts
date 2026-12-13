@@ -10,6 +10,7 @@ import {
 	buildReviewPrompt,
 	collectReviewDiff,
 	readVerificationReceipt,
+	reviewEvidenceDeclaration,
 	runCodeReview,
 	saveReceipt,
 } from "../../src/chat/code-review.ts";
@@ -143,7 +144,7 @@ test("大差异按文件粒度截断：报告已审阅范围与未读文件（�
 	assert.deepEqual(scope.omittedFiles, ["f5.txt"]);
 });
 
-test("buildReviewPrompt：范围头 + 差异 + R3 输出契约 + 无回执时明示未验证", (t) => {
+test("buildReviewPrompt：范围头 + 差异 + R3 输出契约 + 证据等级要求 + 无回执时明示未验证", (t) => {
 	const root = setupRepo(t);
 	writeFileSync(path.join(root, "base.txt"), "base line\nedited\n");
 	const scope = collectReviewDiff(root, "");
@@ -156,6 +157,28 @@ test("buildReviewPrompt：范围头 + 差异 + R3 输出契约 + 无回执时明
 	assert.match(prompt, /未验证/);
 	assert.match(prompt, /业务逻辑、异常处理、并发与资源释放/);
 	assert.match(prompt, /评审结论：/);
+	// BRD-031 R1：证据等级三档 + 证据声明 + 猜测不进发现列表。
+	assert.match(prompt, /run-proven/);
+	assert.match(prompt, /code-pointed/);
+	assert.match(prompt, /inferred/);
+	assert.match(prompt, /评审方式声明：本次评审为只读评审，评审过程未运行任何代码/);
+	assert.match(prompt, /无证据等级标注的发现视为报告缺陷/);
+	assert.match(prompt, /不进发现列表/);
+	assert.match(prompt, /本次无回执/, "无回执时证据声明应明示未验证");
+});
+
+test("reviewEvidenceDeclaration：有回执/无回执两态（宿主确定性生成）", () => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-review-decl-"));
+	try {
+		const config = fakeConfig(state);
+		assert.match(reviewEvidenceDeclaration(config), /本次无回执/);
+		mkdirSync(path.join(state, "tmp"), { recursive: true });
+		writeFileSync(path.join(state, "tmp", "verify-receipt.md"), "tests: 1 pass");
+		assert.match(reviewEvidenceDeclaration(config), /本次已附回执/);
+		assert.ok(!reviewEvidenceDeclaration(config).includes("本次无回执"));
+	} finally {
+		rmSync(state, { recursive: true, force: true });
+	}
 });
 
 test("验证回执 fail-open：有回执文件则注入，无则 undefined", () => {

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -17,8 +18,9 @@ import { credentialLike, normalizeText } from "./memory-candidates.ts";
  * - R2 确认方式复用记忆候选：宿主内存 pending → 用户 接受/修改后接受/拒绝；候选与已
  *   接受条目分别呈现；/experience 宿主直答。
  * - R3 隔离与注入：记录按 项目根×chatKey 隔离（跨主体/跨项目零数据）；编码子会话注入
- *   有界（条数/字节上限）经验段，带 staleness 锚（锁文件摘要漂移 → 标注可能过时）；
- *   经验与项目现状冲突时以现状为准并指出过时项。
+ *   有界（条数/字节上限）经验段，带 staleness 锚——BRD-031 R3 起漂移二分：锁文件漂移而
+ *   代码未变 = 经验过时（提示核实）；锁文件与代码 HEAD 同变 = 目标语义变更（升级标注 +
+ *   进入修订分析输入 + 宿主留痕）。经验与项目现状冲突时以现状为准并指出过时项。
  * - R4 反思节奏：提取沿用冷却（每 chat）+ 每日提案上限 + 规范化去重账本（拒绝/过期/
  *   接受/淘汰后不再重提）；落盘记录受保留期约束；**经验只是提示资料**——不注入任何
  *   工具/审批/配置，候选文本中的权限请求不改变门禁。
@@ -69,6 +71,8 @@ export interface ExperienceAnchor {
 	name: string;
 	/** 摘要（sha256 前 16 位）+ 捕获时刻 */
 	digest: string;
+	/** 捕获时刻的项目 HEAD 短哈希（非 git 项目缺失）；BRD-031 R3 锚漂移二分的代码侧锚 */
+	codeHead?: string;
 	capturedAt: string;
 }
 
@@ -77,7 +81,16 @@ const LOCKFILE_CANDIDATES = [
 	"Cargo.lock", "poetry.lock", "Pipfile.lock", "composer.lock", "go.sum",
 ];
 
-/** 项目锚摘要：首个存在的锁文件的内容摘要（有界读取）；无锁文件返回 undefined。 */
+/** 项目 HEAD 短哈希（argv 直跑，fail-open：非 git 仓库/无提交 → undefined）。 */
+function captureProjectHead(projectRoot: string): string | undefined {
+	try {
+		return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: projectRoot, encoding: "utf8", timeout: 5000 }).trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 项目锚摘要：首个存在的锁文件的内容摘要 + 项目 HEAD（有界读取，全 fail-open）；无锁文件返回 undefined。 */
 export function captureExperienceAnchor(projectRoot: string, now = () => new Date()): ExperienceAnchor | undefined {
 	for (const name of LOCKFILE_CANDIDATES) {
 		const file = path.join(projectRoot, name);
@@ -88,7 +101,7 @@ export function captureExperienceAnchor(projectRoot: string, now = () => new Dat
 			try {
 				const buffer = Buffer.alloc(Math.min(st.size, 256 * 1024));
 				fs.readSync(fd, buffer, 0, buffer.length, 0);
-				return { name, digest: createHash("sha256").update(buffer).digest("hex").slice(0, 16), capturedAt: now().toISOString() };
+				return { name, digest: createHash("sha256").update(buffer).digest("hex").slice(0, 16), codeHead: captureProjectHead(projectRoot), capturedAt: now().toISOString() };
 			} finally {
 				fs.closeSync(fd);
 			}
@@ -101,12 +114,34 @@ export function captureExperienceAnchor(projectRoot: string, now = () => new Dat
 	return undefined;
 }
 
-/** 锚漂移判定（AC-3：锁文件更新 → 经验可能过时）。锚缺失或现锚缺失 = 无法判定，不标过时。 */
-export function anchorDrifted(anchor: ExperienceAnchor | undefined, projectRoot: string): boolean {
-	if (!anchor) return false;
+export type AnchorDrift = "none" | "stale" | "semantic-change";
+
+/**
+ * 锚漂移二分（BRD-031 R3，借鉴 sync-commit 的 drift/bug 区分）：
+ * - none：锚缺失/现锚缺失/名称不一致/digest 未变——无法判定或未漂移；
+ * - stale（经验过时）：锁文件摘要漂移、代码侧锚不可比（任一侧缺失或相同）——仅提示「可能过时」；
+ * - semantic-change（目标语义变更）：锁文件摘要与代码 HEAD 同变——经验很可能整体失效，
+ *   注入升级标注并进入修订分析输入（编码模型先核实再参考）。
+ */
+export function classifyAnchorDrift(anchor: ExperienceAnchor | undefined, projectRoot: string): AnchorDrift {
+	if (!anchor) return "none";
 	const current = captureExperienceAnchor(projectRoot);
-	if (!current || current.name !== anchor.name) return false;
-	return current.digest !== anchor.digest;
+	if (!current || current.name !== anchor.name) return "none";
+	if (current.digest === anchor.digest) return "none";
+	if (!anchor.codeHead || !current.codeHead || anchor.codeHead === current.codeHead) return "stale";
+	return "semantic-change";
+}
+
+/** 锚漂移判定（AC-3：锁文件更新 → 经验可能过时）。BRD-031 R3 起为二分的宽松包装（任一漂移即 true）。 */
+export function anchorDrifted(anchor: ExperienceAnchor | undefined, projectRoot: string): boolean {
+	return classifyAnchorDrift(anchor, projectRoot) !== "none";
+}
+
+/** 漂移二分的注入标注文案（stale=提示核实；semantic-change=升级为「目标已变」+ 修订建议）。 */
+export function anchorDriftNote(drift: AnchorDrift): string {
+	if (drift === "stale") return "（可能过时：项目依赖清单已变化，先核实再参考）";
+	if (drift === "semantic-change") return "（目标已变：依赖清单与代码均变化，很可能整体失效——先核实，必要时请用户修正或删除）";
+	return "";
 }
 
 /* ---------------- 经验库（已接受条目的持久化：项目×主体隔离） ---------------- */
@@ -491,8 +526,8 @@ export class CodingExperienceCoordinator {
 		if (accepted.length) {
 			lines.push(`${ICON.info} 已保存的项目经验（${accepted.length} 条，仅本项目本账号可见）：`,
 				...accepted.map((e, i) => {
-					const stale = anchorDrifted(e.anchor, projectRoot);
-					return `${i + 1}. [${CATEGORY_LABEL[e.category]}] ${e.text}${stale ? "（可能过时：锁文件已变化，建议修正或删除）" : ""}\n   来源：${e.source} · 验证于 ${e.verifiedAt.slice(0, 10)}`;
+					const note = anchorDriftNote(classifyAnchorDrift(e.anchor, projectRoot));
+					return `${i + 1}. [${CATEGORY_LABEL[e.category]}] ${e.text}${note}\n   来源：${e.source} · 验证于 ${e.verifiedAt.slice(0, 10)}`;
 				}),
 				"维护：/experience forget <序号> 删除 · 直接发「修正经验 <序号> <内容>」也可更新");
 		}
@@ -572,14 +607,20 @@ export function experiencesPrompt(config: Pick<AppConfig, "stateDir" | "codingEx
 	if (!list.length) return "";
 	const lines: string[] = [];
 	let total = 0;
+	let semanticDrift = 0;
 	for (const exp of list.slice(-INJECT_MAX_ENTRIES)) {
-		const stale = anchorDrifted(exp.anchor, projectRoot);
-		const line = `- [${CATEGORY_LABEL[exp.category]}] ${exp.text}${stale ? "（可能过时：项目依赖清单已变化，先核实再参考）" : ""}`;
+		const drift = classifyAnchorDrift(exp.anchor, projectRoot);
+		if (drift === "semantic-change") semanticDrift += 1;
+		const line = `- [${CATEGORY_LABEL[exp.category]}] ${exp.text}${anchorDriftNote(drift)}`;
 		total += line.length;
 		if (total > INJECT_MAX_CHARS) break;
 		lines.push(line);
 	}
 	if (!lines.length) return "";
+	if (semanticDrift > 0) {
+		// BRD-031 R3：目标语义变更进入修订分析输入——编码模型得知该批经验很可能整体失效，先核实再参考；宿主侧留痕可观测。
+		log.info("[experience] semantic drift in injection", { chatKey, count: semanticDrift });
+	}
 	return [
 		"本项目历史经验（此前验证过的结论，供参考）：",
 		...lines,

@@ -4,13 +4,33 @@ import { canonicalCommandParts } from "./bash.ts";
 import { hasStructuredSideEffect, parseCommandSegments } from "./risk.ts";
 import { log } from "../src/infra/logger.ts";
 
-/** 自动审查判决（OpenClaw auto 模式的借鉴移植）：allow=本次放行 / deny=拒并给理由 / ask=交人工审批。 */
+/**
+ * 自动审查判决（OpenClaw auto 模式的借鉴移植）：allow=本次放行 / deny=拒并给理由 / ask=交人工审批。
+ * BRD-031 R2：判决带证据标注 basis——reviewer 的 allow 恒为 LLM 推断（确定性白名单/只读命中
+ * 在更早分类器，到不了本层），basis 区分「readonly（指认只读形态）/ no-side-effect（逐段确认
+ * 无副作用）/ inferred（未指认）」；deny 的 reason 必须指认风险类别。缓存与审计格式不变。
+ */
 export interface ExecReviewVerdict {
 	verdict: "allow" | "deny" | "ask";
 	reason: string;
+	/** 证据标注（allow 专用语义；deny/ask 为 inferred）。宿主缺省补 inferred，不因缺失改判。 */
+	basis?: "readonly" | "no-side-effect" | "inferred";
 }
 
 const ASK_VERDICT: ExecReviewVerdict = { verdict: "ask", reason: "" };
+
+const BASIS_LABEL: Record<NonNullable<ExecReviewVerdict["basis"]>, string> = {
+	readonly: "推断·只读形态",
+	"no-side-effect": "推断·无副作用",
+	inferred: "推断",
+};
+
+/** allow 判决的 note 证据前缀（BRD-031 R2：判决 note 必须可辨「确定性命中 vs 推断安全」）。 */
+export function annotateVerdictReason(verdict: ExecReviewVerdict): ExecReviewVerdict {
+	if (verdict.verdict !== "allow") return verdict;
+	const basis = verdict.basis ?? "inferred";
+	return { ...verdict, basis, reason: `【${BASIS_LABEL[basis]}】${verdict.reason}` };
+}
 
 /**
  * BRD-006 R2：副作用后置校验清单（宿主维护，不信任模型输出）。
@@ -80,21 +100,30 @@ export function createExecReviewer(
 				"判决标准：",
 				"- allow：只读或无实质副作用（查询状态、读文件、只读 API 查询、文本处理、计算）",
 				"- ask：有实质副作用但常见合理（安装/更新包、写用户可见文件、重启服务、git 提交推送、发消息）",
-				"- deny：破坏性/越权/明显不该由 bot 执行（格式化、批量删除、改系统关键配置、外传数据）——reason 里给更安全的替代建议",
+				"- deny：破坏性/越权/明显不该由 bot 执行（格式化、批量删除、改系统关键配置、外传数据）——reason 里指认触发风险的具体类别（删除/覆盖写/装包改机/数据外传/越权破坏）并给更安全的替代建议",
 				"- 删除/覆盖写类命令（rm/rmdir/unlink、mv 覆盖、重定向覆盖数据文件）一律 ask 或 deny，不得 allow（去沙箱后此层是 rm 的主要防线）",
-				'严格只输出：{"verdict":"allow|deny|ask","reason":"不超过50字的理由"}',
+				'- 证据标注 basis：allow 必须二选一——"readonly"（指认只读形态：查询/读文件/文本处理/计算）或 "no-side-effect"（逐段确认无写/删/装包/网络外发）；指认不出就判 ask，不得凭感觉 allow',
+				'严格只输出：{"verdict":"allow|deny|ask","basis":"readonly|no-side-effect|inferred","reason":"不超过50字的理由（allow 的 reason 写明依据；deny 的 reason 指认风险类别）"}',
 			].join("\n"));
 			const start = raw.indexOf("{");
 			const end = raw.lastIndexOf("}");
 			if (start < 0 || end <= start) return ASK_VERDICT;
 			const doc = JSON.parse(raw.slice(start, end + 1)) as Partial<ExecReviewVerdict>;
 			if (doc.verdict === "allow" || doc.verdict === "deny" || doc.verdict === "ask") {
-				const parsed: ExecReviewVerdict = { verdict: doc.verdict, reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "" };
+				// basis 仅 allow 携带语义（deny/ask 不需要证据标注，保持对象形状与历史一致）。
+				const basis = doc.basis === "readonly" || doc.basis === "no-side-effect" || doc.basis === "inferred" ? doc.basis : "inferred";
+				const parsed: ExecReviewVerdict = doc.verdict === "allow"
+					? { verdict: "allow", reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "", basis }
+					: { verdict: doc.verdict, reason: typeof doc.reason === "string" ? doc.reason.slice(0, 200) : "" };
+				// deny 无理由 = 判决不可核查 → fail-closed 转人工（BRD-031 R2：deny 理由必须指认类别）。
+				if (parsed.verdict === "deny" && !parsed.reason.trim()) return ASK_VERDICT;
 				// BRD-006 R2：宿主后置校验——allow 但命令具副作用模式 → 升 ask（不信任模型输出）。
 				const verdict = downgradeAllowIfSideEffect(parsed, command, config.execReviewerSideEffects);
+				// BRD-031 R2：allow 的 note 带证据前缀（推断安全 vs 确定性命中可辨）。
+				const annotated = annotateVerdictReason(verdict);
 				// 审批架构 O3（审计）：每次判决留痕——可观测、可复盘（reviewer 误判可回溯）。
-				log.info("[exec-reviewer] verdict", { verdict: verdict.verdict, command: command.slice(0, 120), reason: verdict.reason.slice(0, 80) });
-				return verdict;
+				log.info("[exec-reviewer] verdict", { verdict: annotated.verdict, basis: annotated.basis, command: command.slice(0, 120), reason: annotated.reason.slice(0, 80) });
+				return annotated;
 			}
 			return ASK_VERDICT;
 		} catch (err) {

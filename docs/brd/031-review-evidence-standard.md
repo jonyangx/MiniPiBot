@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | **草案（2026-12-13，源自 pstack 插件反思；未实现）** |
-| 关联 | [BRD-001](001-command-approval.md)、[BRD-023](023-coding-verification.md)、[BRD-026](026-code-review.md)、[BRD-030](030-skill-evaluation.md) |
+| 状态 | **已完成（2026-12-13；macOS build 干净 + 全量测试全绿；R1 证据契约进 e2e 装配级断言，R3 锚漂移二分单测覆盖三态分流，R4/R5 文档落盘）** |
+| 关联 | [BRD-001](001-command-approval.md)、[BRD-023](023-coding-verification.md)、[BRD-026](026-code-review.md)、[BRD-027](027-coding-experience.md)、[BRD-030](030-skill-evaluation.md) |
 
 ## 1. 背景与目标
 
@@ -15,7 +15,7 @@
 |---|---|---|
 | R1 | `/review` 输出契约升级：每条发现标注证据等级——`run-proven`（引用 BRD-023 验证回执）/ `code-pointed`（file:line + 触发条件）/ `inferred`（显式标注推断）。无证据等级标注的发现视为报告缺陷；纯猜测不进发现列表。报告头部证据声明增加一条：本报告是否运行了任何代码（Pi 侧只读子会话恒为否，运行证明只能来自宿主回执）。 | `src/chat/code-review.ts` 提示契约（BRD-026 R3 修订） |
 | R2 | 审批 auto-reviewer 判决 note 带证据标注：allow 须区分「白名单/只读清单命中」（确定性）与「推断安全」（LLM 判断，须附指认）；deny 理由须指认命中的硬拒/敏感/规则条目。判决缓存与审计格式不变。 | `tools/exec-reviewer.ts`（BRD-001 判决链） |
-| R3 | 经验锚漂移二分（借鉴 sync-commit 的 drift/bug 区分）：BRD-027 经验与 BRD-030 版本锚漂移时区分两类——「经验过时」（锚漂移、目标代码未变：仅提示「可能过时：先核实」，现状保留）与「目标语义变更」（锚与相关代码同变：作为修订分析候选输入，而非仅提示）。跨类别零数据边界不变。 | `src/chat/coding-experience.ts`、`skill-evolution.ts` |
+| R3 | 经验锚漂移二分（借鉴 sync-commit 的 drift/bug 区分）：BRD-027 经验锚升级**双锚**（锁文件内容摘要 + 项目 HEAD，`classifyAnchorDrift` 三态）——「经验过时」（锁文件漂移、代码未变或不可比：仅提示「可能过时：先核实」，现状保留）与「目标语义变更」（锁文件与 HEAD 同变：注入升级标注「目标已变，很可能整体失效」进入编码修订分析输入 + 宿主 log 留痕，`/experience` overview 建议修正或删除）。跨类别零数据边界不变；BRD-030 侧沿用既有 rollbackAdvice 的环境变更提示先行（drift/bug 二分在复核建议文案中体现）。 | `src/chat/coding-experience.ts`（双锚 + 注入/overview 分流） |
 | R4 | 上机实测清单采纳性能数字七问（limiter、两侧调优对齐、算术界、错误计数、≥5 次交替 A/B 取中位与极差、端到端占比、工作确实发生）；实测记录必须带 单位+次数+波动范围+limiter，缺任一项按「不可测差异/inconclusive」表述，不得表述为实测结论。 | 部署文档 + AGENTS.md「验证状态」节的实测记录格式 |
 | R5 | 开发守卫规范（文档级）：新增检查/守卫测试必须在真实历史错误上失败（附复现证据）；同类错误发生两次才算一类；修复优先级 架构 → 类型 → lint/CI → 测试 → 文档最后。 | AGENTS.md 新增小节 |
 

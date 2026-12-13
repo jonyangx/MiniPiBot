@@ -830,10 +830,11 @@ test("e2e: BRD-026 code_review 注入 privileged 会话；/review 宿主采集�
 	const tools = (resource.session as AgentSession).getActiveToolNames();
 	assert.ok(tools.includes("code_review"), "BRD-026 code_review 应注入 privileged 会话");
 	assert.ok(tools.includes("pi_code_agent"));
-	// /review 默认当前变更：宿主采集差异注入只读子会话，报告头为确定性范围声明。
+	// /review 默认当前变更：宿主采集差异注入只读子会话，报告头为确定性范围声明 + 证据声明（BRD-031 R1）。
 	const report = await router.handle("local:u:operator", "/review", meta);
 	assert.match(report, /评审范围：基线 HEAD@[0-9a-f]+；含暂存 1 文件 \+ 未暂存 1 文件 \+ 未跟踪 1 文件/);
 	assert.match(report, /评审结论：通过/);
+	assert.match(report, /评审方式声明：本次评审为只读评审，评审过程未运行任何代码/, "报告头应含宿主确定性证据声明");
 	// 子会话工具集仅只读检索：物理移除写入与执行面（R2 验收）。
 	assert.ok(reviewedToolNames.includes("read"), "评审子会话应持 read");
 	for (const banned of ["write", "edit", "bash", "process_manage", "execute_code", "checkpoint_rollback", "patch", "pi_code_agent"]) {
@@ -844,6 +845,12 @@ test("e2e: BRD-026 code_review 注入 privileged 会话；/review 宿主采集�
 	assert.match(capturedPrompt, /评审范围：基线 HEAD@/);
 	assert.match(capturedPrompt, /高→中→低/);
 	assert.match(capturedPrompt, /未验证/);
+	// BRD-031 R1 装配级：证据等级三档进子会话提示契约 + 证据声明。
+	assert.match(capturedPrompt, /证据：run-proven/);
+	assert.match(capturedPrompt, /证据：code-pointed/);
+	assert.match(capturedPrompt, /证据：inferred/);
+	assert.match(capturedPrompt, /评审方式声明：本次评审为只读评审，评审过程未运行任何代码/);
+	assert.match(capturedPrompt, /无证据等级标注的发现视为报告缺陷/);
 	// 回执落盘 <stateDir>/tmp/reviews（R4：供后续任务引用）。
 	const reviewsDir = path.join(config.stateDir, "tmp", "reviews");
 	const receiptFiles = readdirSync(reviewsDir).filter((file) => file.endsWith(".md"));

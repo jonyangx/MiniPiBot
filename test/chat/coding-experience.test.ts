@@ -1,13 +1,15 @@
 /** BRD-027：编码经验学习——隔离/锚过时/候选确认/节奏配额/注入有界/宿主命令。 */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { defaultCommands, type CommandContext } from "../../src/chat/commands.ts";
 import {
-	CodingExperienceCoordinator, CodingExperienceStore, anchorDrifted, captureExperienceAnchor, experiencesPrompt,
+	CodingExperienceCoordinator, CodingExperienceStore,
+	anchorDrifted, anchorDriftNote, captureExperienceAnchor, classifyAnchorDrift, experiencesPrompt,
 } from "../../src/chat/coding-experience.ts";
 import { fakeConfig } from "../helpers.ts";
 
@@ -95,7 +97,44 @@ test("BRD-027 store：保留期清理（R4，0=关）", async (t) => {
 	assert.equal(store.retireExpired(0, Date.now()), 0, "0=关");
 });
 
-test("BRD-027 anchor：锁文件漂移识别为可能过时（AC-3）", async (t) => {
+test("BRD-031 anchor 二分：锁文件+代码同变 = 目标语义变更；仅锁文件变 = 经验过时（stale）", async (t) => {
+	const { state, project } = fixture(t);
+	// git 仓库 fixture：init + 提交，使 codeHead 可比。
+	const git = (args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: project, encoding: "utf8" });
+	git(["init"]);
+	fs.writeFileSync(path.join(project, "pnpm-lock.yaml"), "lockfileVersion: 1\n");
+	fs.writeFileSync(path.join(project, "src.ts"), "export {};\n");
+	execFileSync("git", ["add", "."], { cwd: project });
+	git(["commit", "-m", "base"]);
+	const anchor = captureExperienceAnchor(project);
+	assert.ok(anchor && anchor.name === "pnpm-lock.yaml" && anchor.codeHead, "git 项目锚应捕获 codeHead");
+	assert.equal(classifyAnchorDrift(anchor, project), "none", "未漂移");
+	assert.equal(anchorDriftNote("none"), "");
+	// 仅锁文件变（代码未动，HEAD 不变）→ stale：仅提示核实。
+	fs.writeFileSync(path.join(project, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
+	assert.equal(classifyAnchorDrift(anchor, project), "stale");
+	assert.equal(anchorDrifted(anchor, project), true, "二分的宽松包装：任一漂移即 true");
+	assert.match(anchorDriftNote("stale"), /可能过时/);
+	// 锁文件与代码同变（新提交）→ semantic-change：升级标注。
+	fs.writeFileSync(path.join(project, "src.ts"), "export const changed = true;\n");
+	execFileSync("git", ["add", "."], { cwd: project });
+	git(["commit", "-m", "change code"]);
+	assert.equal(classifyAnchorDrift(anchor, project), "semantic-change");
+	assert.match(anchorDriftNote("semantic-change"), /目标已变/);
+	// 注入标注两档分流 + 语义漂移进入修订分析输入（编码子会话提示含升级标注）。
+	const { store, config, coord } = coordinator(state);
+	store.add(project, "bot:u:alice", { category: "build-test", text: "依赖安装用 pnpm 而非 npm", source: "s", chatKey: "bot:u:alice", verifiedAt: "", anchor });
+	const prompt = experiencesPrompt(config, project, "bot:u:alice");
+	assert.match(prompt, /目标已变：依赖清单与代码均变化/);
+	// overview 同款两档标注（用户修订入口可见）。
+	const overview = coord.renderOverview("bot:u:alice", project, store);
+	assert.match(overview, /目标已变：依赖清单与代码均变化/);
+	// 捕获时刻 HEAD 回滚不可比（一侧缺失）→ stale 兜底。
+	assert.equal(classifyAnchorDrift({ ...anchor, codeHead: undefined }, project), "stale");
+	assert.equal(classifyAnchorDrift(undefined, project), "none");
+});
+
+test("BRD-027 anchor：锁文件漂移识别为可能过时（AC-3，非 git 项目 = stale）", async (t) => {
 	const { state, project } = fixture(t);
 	fs.writeFileSync(path.join(project, "pnpm-lock.yaml"), "lockfileVersion: 1\n");
 	const anchor = captureExperienceAnchor(project);

@@ -319,6 +319,17 @@ function verificationSection(config: AppConfig): string {
 		: "## 测试覆盖\n无宿主验证回执（BRD-023 验证闭环未启用或未运行）——测试是否通过属**未验证**状态：测试缺口按差异推断并明确标注「未验证」，不得陈述为「测试通过」。";
 }
 
+/* ---------------- BRD-031 R1：证据等级与证据声明 ---------------- */
+
+/**
+ * 证据声明（宿主确定性生成，进报告头与评审提示）：只读评审未运行任何代码；
+ * 发现按三级证据标注，运行级证明只能引用宿主验证回执。
+ */
+export function reviewEvidenceDeclaration(config: AppConfig): string {
+	const hasReceipt = readVerificationReceipt(config) !== undefined;
+	return `评审方式声明：本次评审为只读评审，评审过程未运行任何代码。每条发现必须标注证据等级（run-proven / code-pointed / inferred）；run-proven 只能引用宿主验证回执（${hasReceipt ? "本次已附回执" : "本次无回执——涉及测试状态均为未验证"}）。`;
+}
+
 /* ---------------- 评审提示（R3 输出契约） ---------------- */
 
 export const REVIEW_FOCUS_AREAS = "业务逻辑、异常处理、并发与资源释放、兼容性、测试缺口、Pi 资源影响（低内存长驻进程、SD 写放大、事件循环阻塞）";
@@ -328,9 +339,10 @@ export function buildReviewPrompt(scope: ReviewScope, config: AppConfig): string
 		"你是独立代码评审员，在只读模式下评审宿主采集的差异。差异是评审范围的唯一权威边界：只评审下方差异涉及的文件，工作区内其他文件仅可用于查证上下文（被调方/调用方/类型定义），不得评审其本身。",
 		`## 评审范围（宿主采集）\n${scope.header}\n\n### 差异\n\`\`\`diff\n${scope.diffText}\n\`\`\``,
 		verificationSection(config),
+		reviewEvidenceDeclaration(config),
 		[
 			"## 输出要求（固定结构）",
-			"1. 发现（按严重程度 高→中→低 排序）：每条含 `文件:行号`（以差异/文件实际内容为准，禁止虚构行号）、触发条件（什么输入/时序会触发）、后果、修复建议。只报告有差异或文件证据支撑的发现；查证上下文后再下结论。",
+			"1. 发现（按严重程度 高→中→低 排序）：每条含 `文件:行号`（以差异/文件实际内容为准，禁止虚构行号）、触发条件（什么输入/时序会触发）、后果、修复建议，且末尾必须标注证据等级：`证据：run-proven`（引用宿主验证回执的具体条目）/ `证据：code-pointed`（file:line 与触发条件构成代码证据）/ `证据：inferred`（显式声明为推断）。无证据等级标注的发现视为报告缺陷；无代码指认的猜测不进发现列表（如需提及写入检查局限）。只报告有差异或文件证据支撑的发现；查证上下文后再下结论。",
 			"2. 无发现（或仅有低风险提示）时输出：实际审阅范围、检查局限（差异截断/无测试回执/未运行程序等）、未验证项清单。",
 			`3. 评审关注面：${REVIEW_FOCUS_AREAS}。`,
 			"4. 末行给结论：`评审结论：通过` / `评审结论：有 N 项发现（高 x / 中 y / 低 z）` / `评审结论：范围受限（原因）`。",
@@ -369,10 +381,11 @@ export async function runCodeReview(deps: CodeReviewDeps, arg: string, opts: Cod
 			...(reviewModel ? { model: reviewModel } : {}),
 		});
 		if (answer.status === "cancelled") return answer.text;
-		if (answer.status === "timed_out") return `${scope.header}\n\n${ICON.warn} 评审超时已中止：${answer.text}`;
+		if (answer.status === "timed_out") return `${scope.header}\n\n${reviewEvidenceDeclaration(config)}\n\n${ICON.warn} 评审超时已中止：${answer.text}`;
+		// BRD-031 R1：报告头 = 确定性范围声明 + 证据声明（均宿主生成，不依赖模型转述）。
 		const report = answer.text
-			? `${scope.header}\n\n${answer.text}`
-			: `${scope.header}\n\n${ICON.warn} 评审子会话未返回有效结论（检查局限：评审未能完成），请重试或缩小评审范围。`;
+			? `${scope.header}\n${reviewEvidenceDeclaration(config)}\n\n${answer.text}`
+			: `${scope.header}\n${reviewEvidenceDeclaration(config)}\n\n${ICON.warn} 评审子会话未返回有效结论（检查局限：评审未能完成），请重试或缩小评审范围。`;
 		saveReceipt(config, report);
 		return report;
 	});
