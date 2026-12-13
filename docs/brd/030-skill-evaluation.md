@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 已实现（R1–R6、R8 完成，serve/终端接线已接；R7 达成率统计口径已落地（task-performance reportRow：达成率=已验证/已启动正式运行，取消/拒绝出分母单列，trial 单列，retry 顶替，新旧对比+回退建议随 /skill stats）；R7 主动回退建议推送车道 P1 延后） |
+| 状态 | 已实现（R1–R8 完成，serve/终端接线已接；R7 达成率统计口径（task-performance reportRow §4）与回退建议车道（复核信号触发确定性判定，零模型调用，不自动回退）已落地） |
 | 目标用户 | 企微管理员单聊、终端操作员 |
 | 关联 | [BRD-012 反思与自修](012-reflection-self-repair.md)、[BRD-028 Shell 验收](028-shell-task-verification.md)、[BRD-029 任务复盘](029-task-reflection.md) |
 

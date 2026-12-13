@@ -623,6 +623,27 @@ export class TaskPerformance {
 		}), trace, () => trace.cleanup());
 	}
 
+	/** BRD-030 R7：同主体各版本达成率（§4 正式口径）——回退建议判定的数据源（跨可见 scope 合并，与 report 同口径）。 */
+	acceptanceByVersion(chatKey: string, name: string): Promise<Array<{ version: string; verified: number; denominator: number }>> {
+		return this.transaction((ledger) => {
+			const perVersion = new Map<string, Run[]>();
+			for (const scope of ledger.scopes) {
+				for (const track of scope.tracks) {
+					if (track.subject.kind === "shell" || track.subject.name !== name) continue;
+					if (!visible(track.subject, chatKey)) continue;
+					const key = taskKey(track.subject);
+					const list = perVersion.get(track.subject.version) ?? [];
+					list.push(...scope.runs.filter((run) => run.key === key));
+					perVersion.set(track.subject.version, list);
+				}
+			}
+			return { result: [...perVersion.entries()].map(([version, runs]) => {
+				const rate = acceptanceRate(officialRuns(runs));
+				return { version, verified: rate.verified, denominator: rate.denominator };
+			}) };
+		});
+	}
+
 	report(chatKey: string): Promise<string> {
 		return this.transaction((ledger, now) => {
 			const rows = new Map<string, { track: Track; runs: Run[]; count: number }>();

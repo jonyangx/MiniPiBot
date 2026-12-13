@@ -9,6 +9,7 @@ import type { ShellScriptResult } from "../../tools/script-shell.ts";
 
 const alice = "bot:u:alice";
 const PROMPT_DRAFT = "收集并汇总根分区巡检结果。";
+const PROMPT_DRAFT_V2 = "收集并汇总根分区巡检结果（修订版，含单位换算）。";
 const SCRIPT_DRAFT = "步骤：\n```bash\nprintf 'disk ok'\n```";
 type EvolutionOptions = ConstructorParameters<typeof SkillEvolution>[0];
 
@@ -376,6 +377,45 @@ test("R7 每日修订分析：复核信号产出候选并通知；R1 关停等�
 	await review2;
 	assert.equal(g.notify.length, 0, "关停后不再产出修订通知");
 	assert.equal(await g.evolution.versions.pending(alice, "disk-check"), undefined);
+});
+
+test("R7 回退建议车道：新版正式达成率低于更早版本（各 ≥5 次）→ 确定性回退建议零模型调用；无对照走修订分析", async (t) => {
+	const f = await setup(t);
+	// 旧版 5/5 达成。
+	const v1 = await stageTrialEnable(f, adminMeta(), "disk-check", PROMPT_DRAFT, "巡检");
+	for (let i = 0; i < 5; i++) {
+		await f.evolution.record(alice, { kind: "skill", name: "disk-check", version: v1.version, owner: alice },
+			performance.now(), { retries: 0 }, undefined, undefined, {});
+	}
+	// 新版 0/5（连续 5 次失败触发复核信号）。
+	const v2 = await stageTrialEnable(f, adminMeta(), "disk-check", PROMPT_DRAFT_V2, "巡检");
+	for (let i = 0; i < 5; i++) {
+		await f.evolution.record(alice, { kind: "skill", name: "disk-check", version: v2.version, owner: alice },
+			performance.now(), { retries: 0 }, "execution-error", undefined, {});
+	}
+	await f.evolution.reviewDaily(4, "Asia/Shanghai", Date.parse("2026-06-01T05:30:00+08:00"));
+	assert.equal(f.asks.length, 0, "回退建议零模型调用");
+	assert.equal(f.notify.length, 1);
+	assert.match(f.notify[0]!, /正式达成率 0\/5，低于版本 \S+ 的 5\/5/);
+	assert.match(f.notify[0]!, /\/skill rollback disk-check/);
+	assert.match(f.notify[0]!, /不会自动回退/);
+	assert.equal(await f.evolution.performance.candidate(alice), undefined, "建议推送后复核游标推进（不重复推送）");
+	// 无更优旧版（旧版也失败）→ 回落 LLM 修订分析。
+	const g = await setup(t);
+	const w1 = await stageTrialEnable(g, adminMeta(), "disk-check", PROMPT_DRAFT, "巡检");
+	for (let i = 0; i < 5; i++) {
+		await g.evolution.record(alice, { kind: "skill", name: "disk-check", version: w1.version, owner: alice },
+			performance.now(), { retries: 0 }, "execution-error", undefined, {});
+	}
+	const w2 = await stageTrialEnable(g, adminMeta(), "disk-check", PROMPT_DRAFT_V2, "巡检");
+	for (let i = 0; i < 5; i++) {
+		await g.evolution.record(alice, { kind: "skill", name: "disk-check", version: w2.version, owner: alice },
+			performance.now(), { retries: 0 }, "execution-error", undefined, {});
+	}
+	g.setAsk(() => Promise.resolve("修订后的巡检正文"));
+	await g.evolution.reviewDaily(4, "Asia/Shanghai", Date.parse("2026-06-01T05:30:00+08:00"));
+	assert.ok(g.asks.length > 0, "无更优旧版 → 走 LLM 修订分析");
+	assert.match(g.notify[0]!, /修订提案/);
 });
 
 function eventsInclude(events: { kind: string; summary: string }[], kind: string, fragment: string): boolean {
