@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 草案，待评审与排期 |
+| 状态 | **已实现（2026-12，三批次流水线终态：A/B GATE3 PASS、C CONDITIONAL-DONE）**——受管工具体系三段管道（§4.1 目录→投影→受管 invoke 收口）与 R01–R11 能力族适配器落地（fake/离线先行取证；`src/agent/tool-catalog.ts` 等，见 AGENTS.md「受管工具体系」）；批次 C 放行条件待补：真实浏览器/桌面/远端主机/媒体云 provider/企微真实 Bot 等真实后端环境签收与 Pi 4 实测；逐项签收基线见 [能力对照](008-tools-module-inventory.md) |
 | 日期 | 2026-12-02 |
 | 目标 | 基于 Pi Agent，在 MiniPiBot 中覆盖 Hermes 工具系统的全部能力族。用户能在获授权的入口发现、执行和追踪工具，运营者能按场景启用工具及其后端。 |
 | 对齐基线 | Hermes `2ec6d6b36735b3d67b60c638ec1df351bb88a774`，MiniPiBot `7dda314`，Pi SDK `1.7.0`。工具名、源码位置、现状与目标见配套清单。 [能力对照](008-tools-module-inventory.md) |

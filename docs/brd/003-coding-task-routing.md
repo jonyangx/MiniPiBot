@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 状态 | 已实现（R1–R6 全部落地：R1–R4 原有 + R3/R2 补用例、R5 文档、R6 后端抽象含 docker/local 双后端；决策点 D1 门禁链保留、D2 每 workspace 容器、D3 用户自备镜像；实现笔记见 AGENTS.md「编码 bash 门禁」段与 git 历史） |
+| 状态 | 已实现（R1–R6 全部落地：R1–R4 原有 + R3/R2 补用例、R5 文档、R6 后端抽象含 docker/local 双后端；决策点 D1 门禁链保留、D2 每 workspace 容器、D3 用户自备镜像。**2026-12 更正：docker 后端已移除**——现行 local/wsl/ssh，见 `tools/coding-backend.ts`，D2/D3 容器决策随之失效；实现笔记见 AGENTS.md「编码委派与执行」段与 git 历史） |
 | 日期 | 2026-12-01（重构：并入 Hermes Agent 参照方案） |
 | 范围 | 编码链路（`src/chat/coding-agent.ts`、`src/chat/assembly.ts`、`src/chat/commands.ts` /code、`src/chat/router.ts` CodingAccess、`tools/pi-coding.ts`、`tools/coding-exec.ts`、`src/infra/workspaces.ts`） |
 | 需求一句话 | 编码任务确定性走 pi_code_agent 委派（inMemory 子会话 + 工作区落盘验证 + 交代产物）；命令执行边界以「执行后端」抽象承载——默认 local（门禁链直跑宿主），可选 docker 持久容器（Hermes 式默认加固） |

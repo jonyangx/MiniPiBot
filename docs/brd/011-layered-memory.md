@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 需求草案，待评审 |
+| 状态 | **已实现（2026-12：P0 分层记忆全量落地——per-chatKey 私有 memory（`@amaster.ai/pi-memory` Mode 2 宿主控制）+ `memory_*` 工具 + `/memory` 宿主直答；P1 历史检索（`node:sqlite` FTS5 trigram，保留 30 天）与记忆候选已实现、默认关——`MINIPIBOT_MEMORY_HISTORY` / `MINIPIBOT_MEMORY_CANDIDATES` / `MINIPIBOT_MEMORY_EXTRACTION`；模型侧仅 memory_read，写路径宿主独占（装配级过滤）；见 AGENTS.md「记忆与权限策略」）** |
 | 目标用户 | 企业微信单聊用户、本机终端操作员、MiniPiBot 运营者 |
 | 已确认方向 | 参考 Hermes Agent 的分层记忆，复用 `@amaster.ai/pi-memory` 作为 MiniPiBot 的外部记忆提供方 |
 | 会话存储提案 | Pi SDK 的 JSONL 为会话正本，候选采用 Node 内置 `node:sqlite` 与 FTS5 提供可重建的历史索引 |
