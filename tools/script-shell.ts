@@ -57,8 +57,12 @@ export type ShellScriptOptions = {
 };
 
 export type ShellScriptResult = {
-	status: "ok" | "failed" | "timeout" | "rejected";
+	status: "ok" | "failed" | "timeout" | "cancelled" | "rejected";
 	text: string;
+	/** BRD-028 R3：结构化退出码（number=正常结束；null=被信号终止；undefined=未知/未启动）。缺失退出码保留未知，禁止从回执文案推测。 */
+	exitCode?: number | null;
+	/** 输出是否被截断（截断可能导致关键字段缺失——验收判定须保留未验证项）。 */
+	truncated?: boolean;
 };
 
 export type ScriptRepair = (script: string, failure: ShellScriptResult, goal?: string) => Promise<{ diagnosis: string; script?: string }>;
@@ -99,7 +103,8 @@ export async function runShellScript(opts: ShellScriptOptions, script: string, s
 
 /** 工具和审批共用的执行入口，运行前再次扫描脚本，保留状态用于失败诊断。 */
 export async function executeShellScript(opts: ShellScriptOptions, script: string, signal?: AbortSignal): Promise<ShellScriptResult> {
-	if (signal?.aborted) return { status: "timeout", text: "脚本执行已中止。" };
+	// BRD-028：执行前中止是用户取消，不再误归为超时（cancelled 与 timeout 语义分离）。
+	if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: "脚本执行已中止。" };
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
 	const verdict = classifyScript(script, opts);
@@ -126,13 +131,20 @@ export async function executeShellScript(opts: ShellScriptOptions, script: strin
 		const stdoutText = decodeConsoleOutput(stdout as Buffer);
 		const stderrText = decodeConsoleOutput(stderr as Buffer);
 		const output = [stdoutText, stderrText].filter(Boolean).join("\n") || "(no output)";
-		return { status: "ok", text: `脚本已执行完成：\n${truncate(output, maxOutputChars)}` };
+		return {
+			status: "ok", exitCode: 0,
+			truncated: output.length > maxOutputChars,
+			text: `脚本已执行完成：\n${truncate(output, maxOutputChars)}`,
+		};
 	} catch (err) {
 		const e = err as { stdout?: string; stderr?: string; killed?: boolean; code?: string | number; message?: string };
-		const output = truncate([e.stderr, e.stdout, e.message].filter(Boolean).join("\n") || "(no output)", maxOutputChars);
-		if (e.killed) return { status: "timeout", text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
-		const reason = e.code !== undefined && e.code !== "" ? `退出码 ${e.code}` : "未知错误";
-		return { status: "failed", text: `脚本执行失败（${reason}）：\n${output}` };
+		const raw = [e.stderr, e.stdout, e.message].filter(Boolean).join("\n") || "(no output)";
+		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
+		const output = truncate(raw, maxOutputChars);
+		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
+		// execFile 非 shell 下 code 为 number；字符串 code = 启动失败（未知退出码）。
+		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
+		return { status: "failed", exitCode: undefined, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
 	} finally {
 		try { fs.rmSync(file, { force: true }); } catch { /* 清理失败不影响结果 */ }
 	}

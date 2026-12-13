@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | 已实现（R1–R6、R8 完成，serve/终端接线已接；R7 达成率统计口径与回退建议 P1 延后） |
 | 目标用户 | 企微管理员单聊、终端操作员 |
 | 关联 | [BRD-012 反思与自修](012-reflection-self-repair.md)、[BRD-028 Shell 验收](028-shell-task-verification.md)、[BRD-029 任务复盘](029-task-reflection.md) |
 

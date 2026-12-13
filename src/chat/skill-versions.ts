@@ -14,6 +14,8 @@ export interface SkillVersionInput {
 	readonly scope: SkillScope;
 	readonly examples?: readonly string[];
 	readonly checks?: readonly unknown[];
+	/** BRD-030 R2：提案的证据来源（来源任务/请求的摘要，随版本固化并在 draft 展示；对非所有者脱敏）。 */
+	readonly evidence?: string;
 }
 
 export interface SkillVersion extends SkillVersionInput {
@@ -100,7 +102,8 @@ function copyChecks(checks: readonly unknown[]): readonly unknown[] {
 
 function view(version: SkillVersion, chatKey: string): SkillVersion {
 	if (version.owner !== chatKey) {
-		const { testResult: _testResult, lastUsedAt: _lastUsedAt, ...publicVersion } = version;
+		// BRD-030：证据来源与试跑结果、用量一样属于所有者私有材料，非所有者视图一并脱敏。
+		const { testResult: _testResult, lastUsedAt: _lastUsedAt, evidence: _evidence, ...publicVersion } = version;
 		version = { ...publicVersion, examples: [] };
 	}
 	freezeTree(version);
@@ -205,7 +208,9 @@ export class SkillVersionStore {
 		const examples = [...(input.examples ?? [])];
 		for (const example of examples) requireText(example, "example");
 		const checks = input.checks === undefined ? undefined : copyChecks(input.checks);
-		const sourceHash = hash(JSON.stringify([name, owner, scope, title, summary, draft, checks]));
+		const evidence = input.evidence?.trim() || undefined;
+		if (evidence) requireText(evidence, "evidence");
+		const sourceHash = hash(JSON.stringify([name, owner, scope, title, summary, draft, evidence, checks]));
 		return this.change((state) => {
 			const { privateHistory, globalHistory } = historiesFor(state, owner, name);
 			let history = scope === "chat" ? privateHistory : globalHistory;
@@ -223,7 +228,7 @@ export class SkillVersionStore {
 			}
 			const revision: SkillVersion = {
 				name, title, summary, draft, owner, scope, version: randomUUID(), sourceHash,
-				examples, ...(checks === undefined ? {} : { checks }), createdAt: this.now(),
+				examples, ...(checks === undefined ? {} : { checks }), ...(evidence ? { evidence } : {}), createdAt: this.now(),
 			};
 			history.versions.push(revision);
 			return view(revision, owner);

@@ -4,10 +4,12 @@ import path from "node:path";
 import { isPosix } from "../infra/platform.ts";
 import { TaskTrace, type TaskTraceEvent, type TraceCheckpoint } from "./task-trace.ts";
 
-export type TaskFailure = "timeout" | "source-unavailable" | "output-missing" | "execution-error";
+export type TaskFailure = "timeout" | "source-unavailable" | "output-missing" | "execution-error"
+	// BRD-029：Shell 任务终态映射（BRD-028 结果判定；denied/cancelled 单列，永不作为待消除失败）。
+	| "goal-unmet" | "unverified" | "denied" | "cancelled" | "launch-failed";
 
 export interface TaskSubject {
-	kind: "skill" | "workflow";
+	kind: "skill" | "workflow" | "shell";
 	name: string;
 	version: string;
 	/** Full owning chat key. An omitted owner makes aggregate metrics visible across chats. */
@@ -34,6 +36,8 @@ export interface TaskRun {
 	missingChecks?: readonly string[];
 	phase?: "trial" | "scheduled" | "retry" | "manual";
 	relatedRunId?: string;
+	/** BRD-029：Shell 任务类型（诊断/变更）——只读流程提案的分组依据之一。 */
+	taskType?: "diagnosis" | "mutation";
 }
 
 export interface TaskCandidate {
@@ -41,6 +45,20 @@ export interface TaskCandidate {
 	reason: string;
 	samples: readonly TaskSample[];
 	correction?: string;
+}
+
+/** BRD-029：Shell 任务脱敏证据投影（复盘引擎输入；无命令原文/输出样本）。 */
+export interface ShellTaskEvidence {
+	traceId: string;
+	at: number;
+	/** 脱敏归一目标标签（同目标分组键）。 */
+	goal: string;
+	success: boolean;
+	failure?: TaskFailure;
+	taskType?: "diagnosis" | "mutation";
+	retries: number;
+	elapsedMs: number;
+	missingChecks?: readonly string[];
 }
 
 interface Feedback {
@@ -63,6 +81,7 @@ interface Run {
 	missingChecks?: readonly string[];
 	phase?: TaskRun["phase"];
 	relatedRunId?: string;
+	taskType?: TaskRun["taskType"];
 	feedback?: Feedback;
 }
 
@@ -109,8 +128,9 @@ const STALE_AGE = 30 * DAY;
 const SOURCE_FAILURE_THRESHOLD = 2;
 const FAILURE_LABELS: Record<TaskFailure, string> = {
 	timeout: "超时", "source-unavailable": "来源不可用", "output-missing": "缺少输出", "execution-error": "执行错误",
-};
-const queues = new Map<string, Promise<void>>();
+	// BRD-029：Shell 终态类别（denied/cancelled 单列——安全拦截与用户中止不是待消除失败）。
+	"goal-unmet": "目标未达成", unverified: "未验证", denied: "审批拒绝", cancelled: "已中止", "launch-failed": "启动失败",
+};const queues = new Map<string, Promise<void>>();
 
 function object(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -133,9 +153,11 @@ function isFailure(value: unknown): value is TaskFailure {
 }
 
 function isSubject(value: unknown): value is TaskSubject {
-	return object(value) && (value.kind === "skill" || value.kind === "workflow")
+	// BRD-029：shell 主体必须有 owner（私有记录强制绑定所有者，禁止混入全局聚合）。
+	return object(value) && (value.kind === "skill" || value.kind === "workflow" || value.kind === "shell")
 		&& boundedText(value.name, MAX_LABEL) && boundedText(value.version, MAX_LABEL)
-		&& (value.owner === undefined || boundedText(value.owner, MAX_CHAT_KEY));
+		&& (value.owner === undefined || boundedText(value.owner, MAX_CHAT_KEY))
+		&& (value.kind !== "shell" || boundedText(value.owner, MAX_CHAT_KEY));
 }
 
 function isFingerprint(value: unknown): value is string {
@@ -147,6 +169,7 @@ function isRun(value: unknown): value is Run {
 		|| !nonnegative(value.elapsedMs) || !natural(value.retries) || (value.cost !== undefined && !nonnegative(value.cost))
 		|| (value.failure !== undefined && !isFailure(value.failure)) || (value.traceId !== undefined && !validRunId(value.traceId))
 		|| (value.sampleConfirmed !== undefined && typeof value.sampleConfirmed !== "boolean")
+		|| (value.taskType !== undefined && value.taskType !== "diagnosis" && value.taskType !== "mutation")
 		|| (value.relatedRunId !== undefined && !validRunId(value.relatedRunId))) return false;
 	const { sample, feedback, missingChecks, phase } = value;
 	return (phase === undefined || phase === "trial" || phase === "scheduled" || phase === "retry" || phase === "manual")
@@ -271,7 +294,7 @@ function visible(subject: TaskSubject, chatKey: string): boolean {
 
 // Samples are opt-in excerpts. Discard fields containing common credential or PII
 // markers before truncating; arbitrary unlabeled secrets cannot be detected reliably.
-function sampleText(text: string | undefined): string | undefined {
+export function sampleText(text: string | undefined): string | undefined {
 	if (!text || text.length > 4_096) return;
 	const inspected = text.normalize("NFKC");
 	if (/\b(?:api[ _-]?key|client[ _-]?secret|password|passwd|secret|token|authorization|cookie|credential)\s*[:=]|(?:密钥|密码|令牌)\s*[:=]|\b(?:bearer|basic)\s+[\w+/=-]+|-----BEGIN |\b(?:sk-[\w-]{8,}|gh[pousr]_[\w-]+|github_pat_[\w-]+|xox[baprs]-[\w-]+|AKIA[A-Z\d]{16})|[A-Z\d_+/=-]{32}|[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?:\/\/\S*[?@#]/iu.test(inspected)) return;
@@ -310,7 +333,7 @@ function reportLabel(value: string): string {
 
 function reportRow(track: Track, runs: Run[], total: number, now: number): string {
 	const { subject } = track;
-	const kind = subject.kind === "skill" ? "Skill" : "工作流";
+	const kind = subject.kind === "skill" ? "Skill" : subject.kind === "workflow" ? "工作流" : "Shell 任务";
 	const head = `- ${kind} ${reportLabel(subject.name)}（${reportLabel(subject.version)}）｜最近 ${runs.length} 次`;
 	const ageDays = Math.floor(Math.max(0, now - track.lastAt) / DAY);
 	const summary = `，累计 ${total} 次，距最近运行 ${ageDays} 天`;
@@ -367,7 +390,9 @@ function validRunId(value: unknown): value is string {
 function usableRun(run: TaskRun): boolean {
 	return isSubject(run.subject) && boundedText(run.chatKey, MAX_CHAT_KEY) && visible(run.subject, run.chatKey)
 		&& typeof run.success === "boolean" && nonnegative(run.elapsedMs) && natural(run.retries)
-		&& (run.cost === undefined || nonnegative(run.cost));
+		&& (run.cost === undefined || nonnegative(run.cost))
+		// BRD-029：shell 私有记录强制绑定所有者（owner 必须等于 chatKey，禁止全局聚合）。
+		&& (run.subject.kind !== "shell" || run.subject.owner === run.chatKey);
 }
 
 function sanitizeRun(run: TaskRun): TaskRun {
@@ -387,11 +412,12 @@ function sanitizeRun(run: TaskRun): TaskRun {
 	return { subject, chatKey: run.chatKey, success: run.success, elapsedMs: run.elapsedMs, retries: run.retries,
 		cost: run.cost, failure, sample, sampleConfirmed: sample && run.sampleConfirmed === true ? true : undefined,
 		missingChecks: missingChecks.length ? missingChecks : undefined, phase,
+		taskType: run.taskType === "diagnosis" || run.taskType === "mutation" ? run.taskType : undefined,
 		relatedRunId: validRunId(run.relatedRunId) ? run.relatedRunId : undefined };
 }
 
 function recordRun(ledger: Ledger, traceId: string, at: number, run: TaskRun): void {
-	const { subject, chatKey, failure, elapsedMs, cost, retries, sample, sampleConfirmed, missingChecks, phase, relatedRunId } = run;
+	const { subject, chatKey, failure, elapsedMs, cost, retries, sample, sampleConfirmed, missingChecks, phase, taskType, relatedRunId } = run;
 	const key = taskKey(subject);
 	const scope = ledger.scopes.find((item) => item.chatKey === chatKey) ?? { chatKey, runs: [], tracks: [] };
 	if (scope.runs.some((item) => item.traceId === traceId)) return;
@@ -405,7 +431,7 @@ function recordRun(ledger: Ledger, traceId: string, at: number, run: TaskRun): v
 	};
 	scope.tracks = [track, ...scope.tracks.filter((item) => item !== previousTrack)].slice(0, MAX_TRACKS);
 	const liveKeys = new Set(scope.tracks.map((item) => taskKey(item.subject)));
-	scope.runs = [{ id, traceId, at, key, elapsedMs, retries, cost, failure, sample, sampleConfirmed, missingChecks, phase, relatedRunId },
+	scope.runs = [{ id, traceId, at, key, elapsedMs, retries, cost, failure, sample, sampleConfirmed, missingChecks, phase, taskType, relatedRunId },
 		...scope.runs.filter((item) => liveKeys.has(item.key))].slice(0, MAX_RUNS);
 	ledger.scopes = [scope, ...ledger.scopes.filter((item) => item !== scope)].slice(0, MAX_SCOPES);
 }
@@ -422,7 +448,9 @@ function applyEvent(ledger: Ledger, event: TaskTraceEvent, now: number): void {
 }
 
 function scopeCandidate(scope: Scope) {
-	const candidates = latestVersions(scope.tracks.filter((track) => visible(track.subject, scope.chatKey))).flatMap((track) => {
+	// BRD-029：shell 主体不进 skill-evolution 候选流——同类信号由独立复盘引擎按不同阈值处理。
+	const candidates = latestVersions(scope.tracks.filter((track) => track.subject.kind !== "shell"
+		&& visible(track.subject, scope.chatKey))).flatMap((track) => {
 		const key = taskKey(track.subject);
 		const eligible = scope.runs.filter((run) => run.key === key && run.id > track.reviewedThrough);
 		return signals(eligible).map((signal) => ({ ...signal, track }));
@@ -471,13 +499,14 @@ export class TaskPerformance {
 		});
 	}
 
-	async record(run: TaskRun): Promise<string> {
+	async record(run: TaskRun, runId?: string): Promise<string> {
 		if (!usableRun(run)) throw new Error("Invalid task performance run");
-		const runId = randomUUID();
+		// BRD-029：可选显式 runId（shell 任务按任务 ID 反馈/去重重放终态）。非法或重复由记录层去重。
+		const id = runId !== undefined ? (validRunId(runId) ? runId : randomUUID()) : randomUUID();
 		const safe = sanitizeRun(run);
 		return this.serialize(async () => {
-			await this.trace.append({ type: "run", runId, at: this.now(), run: safe });
-			return runId;
+			await this.trace.append({ type: "run", runId: id, at: this.now(), run: safe });
+			return id;
 		});
 	}
 
@@ -578,10 +607,39 @@ export class TaskPerformance {
 
 	reviewDue(chatKey: string): Promise<TaskSubject[]> {
 		return this.transaction((ledger, now) => {
-			const tracks = ledger.scopes.flatMap((scope) => scope.tracks.filter((track) => visible(track.subject, chatKey)));
+			// BRD-029：shell 主体不走 skill-evolution 的过期复核（自有复盘节奏）。
+			const tracks = ledger.scopes.flatMap((scope) => scope.tracks.filter((track) => track.subject.kind !== "shell" && visible(track.subject, chatKey)));
 			const due = latestVersions(tracks).filter((track) => now - track.lastAt >= STALE_AGE
 				|| track.sourceFailures >= SOURCE_FAILURE_THRESHOLD);
 			return { result: due.map((track) => track.subject) };
+		});
+	}
+
+	/** BRD-029：Shell 任务脱敏证据投影（无命令原文/脚本/输出样本——仅统计、终态与检查标签）。 */
+	shellRuns(chatKey: string, sinceDays: number): Promise<ShellTaskEvidence[]> {
+		return this.transaction((ledger, now) => {
+			const cutoff = now - sinceDays * DAY;
+			const scope = ledger.scopes.find((item) => item.chatKey === chatKey);
+			const empty: ShellTaskEvidence[] = [];
+			if (!scope) return { result: empty };
+			const goals = new Map<string, string>();
+			for (const track of scope.tracks) {
+				if (track.subject.kind === "shell") goals.set(taskKey(track.subject), track.subject.name);
+			}
+			const result = scope.runs
+				.filter((run) => goals.has(run.key) && run.at >= cutoff)
+				.map((run) => ({
+					traceId: run.traceId ?? String(run.id),
+					at: run.at,
+					goal: goals.get(run.key)!,
+					success: run.failure === undefined,
+					failure: run.failure,
+					taskType: run.taskType,
+					retries: run.retries,
+					elapsedMs: run.elapsedMs,
+					missingChecks: run.missingChecks,
+				}));
+			return { result };
 		});
 	}
 }

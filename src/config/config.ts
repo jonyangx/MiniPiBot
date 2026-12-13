@@ -156,6 +156,8 @@ export interface AppConfig {
 	skillReflectionDailyProposals: number;
 	/** /skill skip 提案冷却（小时）：跳过后该会话冷却期内不再反思（持久化，跨重启生效）；0 = 关闭（跳过不记忆）；默认 24 */
 	skillReflectionSkipCooldownHours: number;
+	/** BRD-029：Shell 任务复盘与建议分流（证据驱动的只读流程提案/运维建议），默认关（reflection.taskReflection） */
+	taskReflection: boolean;
 	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
 	execReviewer: boolean;
 	/** BRD-006 R2：副作用后置校验追加清单（union 只增不减；空值回落默认）。 */
@@ -566,6 +568,8 @@ export function loadConfig(): AppConfig {
 		skillReflectionTraceCooldownMin: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN", "reflection", "traceCooldownMin", 120, 0, 1440),
 		skillReflectionDailyProposals: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS", "reflection", "dailyProposals", 2, 0, 50),
 		skillReflectionSkipCooldownHours: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS", "reflection", "skipCooldownHours", 24, 0, 720),
+		// BRD-029：Shell 任务复盘（证据驱动建议分流；reflection.taskReflection / MINIPIBOT_TASK_REFLECTION，默认关）。
+		taskReflection: layeredBool("MINIPIBOT_TASK_REFLECTION", "reflection", "taskReflection", false),
 		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
 		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
 		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),

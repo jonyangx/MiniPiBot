@@ -339,6 +339,23 @@ export class SkillReflection {
 		}
 	}
 
+	/** BRD-029：外部证据驱动的提案注入（Shell 任务复盘引擎）。沿用每日提案上限、skip 冷却与
+	 * 拒绝名单（/skill never），已有待决提案时不覆盖；产提案后走同一条通知管线。 */
+	async offerExternal(chatKey: string, proposal: SkillProposal): Promise<void> {
+		if (!this.enabled()) return;
+		const cap = this.opts.config.skillReflectionDailyProposals;
+		if (cap > 0 && this.dailyProposalCount(chatKey) >= cap) return;
+		const live = this.pending.get(chatKey);
+		if (live && live.expiresAt > this.now()) return;
+		const state = this.readChats()[chatKey];
+		if (state?.rejected.includes(proposal.skillName)) return;
+		const skipHours = this.opts.config.skillReflectionSkipCooldownHours;
+		if (skipHours > 0 && typeof state?.skippedAt === "number" && this.now() - state.skippedAt < skipHours * 3_600_000) return;
+		this.pending.set(chatKey, { proposal, expiresAt: this.now() + PENDING_TTL_MS });
+		this.recordProposal(chatKey);
+		await this.notify(chatKey, this.proposalText(proposal));
+	}
+
 	/** 用户批准当前草稿，立即确认并在后台发布文件。 */
 	adopt(chatKey: string): string {
 		const running = this.builds.get(chatKey);

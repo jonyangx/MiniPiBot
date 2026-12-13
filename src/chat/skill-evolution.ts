@@ -4,12 +4,13 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { log } from "../infra/logger.ts";
-import { TaskResultError, checkTaskResult, validateResultChecks } from "../ops/task-acceptance.ts";
+import { TaskResultError, checkTaskResult, validateResultChecks, type ResultCheck } from "../ops/task-acceptance.ts";
 import { TaskPerformance, type TaskSubject } from "../ops/task-performance.ts";
 import type { createWorkflowRunner } from "../ops/workflow-runner.ts";
 import type { WorkflowContext } from "../ops/workflow-scheduler.ts";
 import type { ShellScriptResult } from "../../tools/script-shell.ts";
 import type { ApprovalGate, ApprovalMessage } from "./approval.ts";
+import { logEvolution } from "./evolution.ts";
 import { extractSkillScript, type SkillProposal } from "./skill-reflection.ts";
 import { SkillVersionStore, type SkillVersion } from "./skill-versions.ts";
 import { ICON } from "./ui.ts";
@@ -53,9 +54,16 @@ export class SkillEvolution {
 
 	async stageProposal(chatKey: string, proposal: SkillProposal): Promise<string> {
 		const staged = await this.versions.stage({ name: proposal.skillName, title: proposal.title, owner: chatKey,
-			summary: proposal.summary, draft: proposal.draft, scope: "chat", examples: [], checks: validateResultChecks(proposal.checks) });
+			summary: proposal.summary, draft: proposal.draft, scope: "chat", evidence: proposal.evidence, examples: [],
+			checks: validateResultChecks(proposal.checks) });
+		// BRD-030 R8：账本关联提案与来源任务；对象版本随事件可追溯（/evolution forget 只删记录，不撤销对象）。
+		logEvolution(this.ledger(), "skill-staged",
+			`私有 Skill「${staged.name}」暂存版本 ${staged.version}（待试跑验收；来源：${oneLine(proposal.evidence, 120) || "未提供"}）`, chatKey);
 		return `${ICON.ok} 已构建私有 Skill「${staged.name}」版本 ${staged.version}。发送 /skill trial ${staged.name} <代表性输入> 试跑，查看结果后再启用。`;
 	}
+
+	/** logEvolution 只需要 stateDir（结构化 Pick<AppConfig,"stateDir">）。 */
+	private ledger(): { stateDir: string } { return { stateDir: this.options.stateDir }; }
 
 	async prompt(chatKey: string): Promise<string> {
 		const skills = await this.versions.list(chatKey);
@@ -104,21 +112,12 @@ export class SkillEvolution {
 
 	private async change(meta: Session, command: string, name: string, text: string, gate?: ApprovalGate): Promise<string> {
 		const { chatKey } = meta;
-		if (command === "enable") {
-			const version = await this.versions.activate(chatKey, name, text);
-			return `${ICON.ok} 已启用 ${name} ${version.version}。\n验收：${version.testResult ?? "通过"}`;
-		}
-		if (command === "rollback") {
-			const version = await this.versions.rollback(chatKey, name);
-			return `${ICON.ok} 已回退 ${name} 到 ${version.version}。`;
-		}
-		if (command === "archive") {
-			await this.versions.archive(chatKey, name);
-			return `${ICON.ok} 已归档 ${name}。已绑定的定时任务仍使用其验收版本。`;
-		}
+		if (command === "enable") return this.enable(chatKey, name, text);
+		if (command === "rollback") return this.rollback(chatKey, name);
+		if (command === "archive") return this.archive(chatKey, name);
 		if (command === "run") {
 			const version = await this.versions.get(chatKey, name);
-			if (!version) return `${ICON.info} 当前没有可运行的 ${name}。`;
+			if (!version) return `${ICON.info} 当前没有可运行的 ${name}。可先 /skill draft ${name} 查看待试跑版本，或用 /skill versions 查看全部版本。`;
 			if (extractSkillScript(version.draft)) return `${ICON.info} 此 Skill 使用固定脚本，请在管理员单聊通过 run_adopted_skill 执行。`;
 			return await this.runSkill(chatKey, version, text || version.summary);
 		}
@@ -126,28 +125,121 @@ export class SkillEvolution {
 		const active = await this.versions.get(chatKey, name);
 		if (command === "draft") {
 			if (!pending) return `${ICON.info} 没有待试跑的 ${name}。`;
-			return `${pending.name} ${pending.version} · ${pending.scope}\n\n${pending.draft}\n\n验收规则：${JSON.stringify(pending.checks ?? [])}\n试跑结果：${pending.testResult ?? "待试跑"}`;
+			return this.draftView(pending, active);
 		}
 		if (command === "trial") return pending ? this.trial(meta, pending, text, gate) : `${ICON.info} 没有待试跑的 ${name}。`;
 		const source = pending ?? active;
 		if (!source || source.owner !== chatKey) return `${ICON.deny} 找不到你可修改的 Skill。`;
 		if (command === "share" && !meta.canPublish) return `${ICON.deny} 仅管理员或本机操作员可以提议发布全局 Skill。`;
 		if (command === "share" && extractSkillScript(source.draft)) return `${ICON.deny} 含固定脚本的 Skill 只能在原单聊使用。`;
-		const checks = command === "checks" ? validateResultChecks(JSON.parse(text)) : validateResultChecks(source.checks);
-		const staged = await this.versions.stage({ ...source, checks, scope: command === "share" ? "global" : source.scope });
-		return `${ICON.ok} 已暂存 ${name} ${staged.version}。用 /skill draft ${name} 审核内容，并用 /skill trial ${name} <样例> 试跑。`;
+		let checks: ResultCheck[];
+		if (command === "checks") {
+			try { checks = validateResultChecks(JSON.parse(text)); }
+			catch (error) { return `${ICON.info} 用法：/skill checks ${name} <JSON 数组>，例如 [{"kind":"contains","text":"结果必须包含的文字"}]（${readableError(error)}）`; }
+		} else {
+			checks = validateResultChecks(source.checks);
+		}
+		const scope = command === "share" ? "global" as const : source.scope;
+		const staged = await this.versions.stage({ ...source, checks, scope });
+		const what = command === "share" ? "全局候选" : "按新验收规则修订";
+		logEvolution(this.ledger(), "skill-staged", `Skill「${staged.name}」${what}暂存版本 ${staged.version}（待试跑验收）`, chatKey);
+		const note = command === "share"
+			? "全局版本仍须试跑验收后由你显式启用。"
+			: "当前生效版本不受影响。";
+		return `${ICON.ok} 已暂存 ${name} ${staged.version}（${what}）。${note}用 /skill draft ${name} 审核差异，并用 /skill trial ${name} <样例> 试跑；通过后才可 /skill enable。`;
+	}
+
+	/** R2：草稿展示差异、证据来源、验收条件与撤销方式（适用平台/输入限制/预期副作用由草稿正文承载）。 */
+	private draftView(pending: SkillVersion, active: SkillVersion | undefined): string {
+		const lines = [`${pending.name} ${pending.version} · ${pending.scope === "chat" ? "本单聊私有" : "全局候选"}`];
+		if (pending.evidence) lines.push("", `证据来源：${oneLine(pending.evidence, 400)}`);
+		if (active && active.version !== pending.version) {
+			const diff = lineDiff(active.draft, pending.draft);
+			lines.push("", `与当前生效版本 ${active.version} 的差异：`, ...(diff.length ? diff : ["（正文无差异）"]));
+		}
+		lines.push("", pending.draft, "", `验收规则：${JSON.stringify(pending.checks ?? [])}`,
+			`试跑结果：${pending.testResult ?? "待试跑"}`,
+			`撤销方式：未启用前无需撤销；启用后可 /skill rollback ${pending.name} 回退上一生效版，或 /skill archive ${pending.name} 归档下线。`);
+		return lines.join("\n");
+	}
+
+	/** R5：试跑通过后由所有者显式指定版本启用；启用前说明固定脚本后续调用的授权范围。 */
+	private async enable(chatKey: string, name: string, version: string): Promise<string> {
+		if (!version) {
+			const pending = await this.versions.pending(chatKey, name);
+			const active = await this.versions.get(chatKey, name);
+			return [
+				`${ICON.info} 请指定要启用的版本号：/skill enable ${name} <版本>（版本号见 /skill draft ${name}）。`,
+				...(pending ? [`待验收版本：${pending.version}（${pending.testResult ?? "未试跑"}）`] : []),
+				...(active ? [`当前生效版本：${active.version}`] : []),
+			].join("\n");
+		}
+		const from = await this.versions.get(chatKey, name);
+		let activated: SkillVersion;
+		try {
+			activated = await this.versions.activate(chatKey, name, version);
+		} catch (error) {
+			if (error instanceof Error && /tested/i.test(error.message)) {
+				return `${ICON.info} ${name} ${version} 尚未通过试跑验收，不能启用。请先 /skill trial ${name} <代表性输入>。`;
+			}
+			if (error instanceof Error && /unavailable/i.test(error.message)) {
+				return `${ICON.info} 没有找到你可启用的版本 ${version}。请用 /skill draft ${name} 或 /skill versions 确认版本号。`;
+			}
+			throw error;
+		}
+		logEvolution(this.ledger(), "skill-enabled",
+			`Skill「${name}」启用版本 ${activated.version}${from && from.version !== activated.version ? `（替换 ${from.version}）` : "（首次启用）"}`, chatKey);
+		const scriptNote = extractSkillScript(activated.draft)
+			? "\n授权范围：固定脚本后续按本版本内容哈希免审批执行（内容被修改即拒绝），仍受硬拒与敏感扫描约束；不进入全局分享，也不会被定时工作流调用。"
+			: "";
+		return `${ICON.ok} 已启用 ${name} ${activated.version}。\n验收：${activated.testResult ?? "通过"}${scriptNote}\n回退：/skill rollback ${name}。`;
+	}
+
+	/** R6：回退上一生效版；无旧版时提示归档。回退只切换版本指针，不撤销历史执行的外部影响，也不动工作流绑定。 */
+	private async rollback(chatKey: string, name: string): Promise<string> {
+		const from = await this.versions.get(chatKey, name);
+		let version: SkillVersion;
+		try {
+			version = await this.versions.rollback(chatKey, name);
+		} catch (error) {
+			if (error instanceof Error && /previous active/i.test(error.message)) {
+				return `${ICON.info} ${name} 没有可回退的上一生效版本。若要下线该 Skill，请用 /skill archive ${name}。`;
+			}
+			throw error;
+		}
+		logEvolution(this.ledger(), "skill-rolled-back", `Skill「${name}」版本回退：${from?.version ?? "?"} → ${version.version}`, chatKey);
+		return `${ICON.ok} 已回退 ${name} 到 ${version.version}（原 ${from?.version ?? "?"}）。` +
+			"回退只切换生效版本：历史执行产生的外部影响不会被撤销；已绑定的工作流仍使用其绑定版本。";
+	}
+
+	private async archive(chatKey: string, name: string): Promise<string> {
+		const current = await this.versions.get(chatKey, name);
+		await this.versions.archive(chatKey, name);
+		logEvolution(this.ledger(), "skill-archived", `Skill「${name}」归档（原生效版本 ${current?.version ?? "无"}；工作流绑定保留）`, chatKey);
+		return `${ICON.ok} 已归档 ${name}。已绑定的定时任务仍使用其绑定版本；归档后不能再通过会话调用。`;
 	}
 
 	private async trial(meta: Session, version: SkillVersion, input: string, gate?: ApprovalGate): Promise<string> {
 		const { chatKey } = meta;
+		// R3：无有效检查时不得显示已验证——试跑结果无法判定，先要求定义验收规则（fail-closed，不执行不记录）。
+		const checks = validateResultChecks(version.checks);
+		if (!checks.length) {
+			return `${ICON.info} ${version.name} ${version.version} 未定义有效验收规则，试跑结果无法判定（不会标记为已验证）。` +
+				`请先用 /skill checks ${version.name} <JSON 数组> 定义规则，再重新试跑。`;
+		}
 		const script = extractSkillScript(version.draft);
 		if (script) {
-			if (!gate || !meta.canPublish) return `${ICON.deny} 固定脚本版本须在管理员单聊重新审批试跑。`;
+			// R4：固定脚本真实试跑必须在管理员单聊单独审批；无审批通道 fail-closed 拒绝。
+			if (!gate || !meta.canPublish) return `${ICON.deny} 固定脚本版本须在管理员单聊单独审批试跑（当前会话没有脚本审批通道）。`;
 			return gate.requestScriptTrial(meta, script, async (result) => {
-				const missing = checkTaskResult(result.text, validateResultChecks(version.checks));
-				if (result.status !== "ok" || missing.length) return `${result.text}\n${missing.join("；")}\n该版本试跑未通过。`;
-				await this.versions.markTested(chatKey, version.name, version.version, result.text.slice(0, 1000));
-				return this.trialResult(version, result.text);
+				const missing = checkTaskResult(result.text, checks);
+				if (result.status !== "ok" || missing.length) {
+					const missText = missing.length ? `\n${missing.join("；")}` : "";
+					return `${result.text}${missText}\n该版本真实试跑未通过。`;
+				}
+				// testResult 受版本库 2000 字节限制：按字节截断，CJK 输出也不会在 markTested 处失败。
+				await this.versions.markTested(chatKey, version.name, version.version, `真实试跑通过 · ${clampBytes(result.text, 1800)}`);
+				return this.trialResult(version, result.text, "真实试跑通过（固定脚本，已单次审批）");
 			});
 		}
 		if (!input) return `${ICON.info} 请提供一个代表性样例：/skill trial ${version.name} <输入>`;
@@ -155,21 +247,21 @@ export class SkillEvolution {
 		let usage: { cost?: number; retries: number } = { retries: 0 };
 		try {
 			const result = await this.options.run(input, this.controller.signal, {
-				instructions: version.draft, checks: validateResultChecks(version.checks), publicRead: false, onUsage: (value: { cost?: number; retries: number }) => { usage = value; },
+				instructions: version.draft, checks, publicRead: false, onUsage: (value: { cost?: number; retries: number }) => { usage = value; },
 			});
-			const missing = checkTaskResult(result, validateResultChecks(version.checks));
+			const missing = checkTaskResult(result, checks);
 			if (missing.length) throw new TaskResultError("output-missing", `试跑未通过验收：${missing.join("；")}`, result);
 			const id = await this.record(chatKey, this.subject(version), started, usage, undefined, undefined, { phase: "trial" });
-			await this.versions.markTested(chatKey, version.name, version.version, id ? `验收通过 · runId ${id}` : "验收通过");
-			return this.trialResult(version, result, id);
+			await this.versions.markTested(chatKey, version.name, version.version, id ? `试跑通过 · runId ${id}` : "试跑通过");
+			return this.trialResult(version, result, "试跑通过（代表性输入）", id);
 		} catch (error) {
 			await this.record(chatKey, this.subject(version), started, usage, failureOf(error), safeSample(error), { phase: "trial" });
 			throw error;
 		}
 	}
 
-	private trialResult(version: SkillVersion, result: string, id?: string): string {
-		return `${ICON.ok} ${version.name} ${version.version} 试跑通过。\n\n${withRunId(result, id)}\n\n确认后发送 /skill enable ${version.name} ${version.version}。`;
+	private trialResult(version: SkillVersion, result: string, label: string, id?: string): string {
+		return `${ICON.ok} ${version.name} ${version.version} ${label}。\n\n${withRunId(result, id)}\n\n确认后发送 /skill enable ${version.name} ${version.version} 启用。`;
 	}
 
 	private async runSkill(chatKey: string, skill: SkillVersion, input: string): Promise<string> {
@@ -298,10 +390,76 @@ export class SkillEvolution {
 		finally { if (this.reviewDay) this.dailyDone = true; }
 	}
 
-	async close(): Promise<void> { this.controller.abort(); }
+	/** 关停：先中止在途分析（中止后不再产出修订/通知），再等待在途修订工作结算——关停等待不丢尾巴。 */
+	async close(): Promise<void> {
+		this.controller.abort();
+		await Promise.allSettled([...this.active.values()]);
+	}
 }
 
 function withRunId(text: string, id?: string): string { return id ? `${text}\n\n运行编号：${id}` : text; }
+
+/** 展示用单行化：折叠空白，超长截断。 */
+function oneLine(text: string, max: number): string {
+	return text.replace(/\s+/gu, " ").trim().slice(0, max);
+}
+
+/** 按字节截断（UTF-8 不切半个码点）。 */
+function clampBytes(text: string, maxBytes: number): string {
+	let bytes = 0;
+	let end = 0;
+	for (const ch of text) {
+		const width = Buffer.byteLength(ch);
+		if (bytes + width > maxBytes) break;
+		bytes += width;
+		end += ch.length;
+	}
+	return text.slice(0, end);
+}
+
+const DIFF_LIMIT = 400;
+const DIFF_OUTPUT_LIMIT = 60;
+
+/** 展示用行级差异（LCS，输入超限截断）：变更两侧保留最多 2 行上下文，超出 DIFF_OUTPUT_LIMIT 截断。 */
+function lineDiff(before: string, after: string): string[] {
+	if (before === after) return [];
+	const a = before.split("\n");
+	const b = after.split("\n");
+	const clipped = a.length > DIFF_LIMIT || b.length > DIFF_LIMIT;
+	const rows = Math.min(a.length, DIFF_LIMIT);
+	const cols = Math.min(b.length, DIFF_LIMIT);
+	// LCS 表按行存储；差分仅用于展示，不影响执行语义。
+	const table = new Uint32Array((rows + 1) * (cols + 1));
+	for (let i = rows - 1; i >= 0; i--) {
+		for (let j = cols - 1; j >= 0; j--) {
+			table[i * (cols + 1) + j] = a[i] === b[j]
+				? table[(i + 1) * (cols + 1) + j + 1] + 1
+				: Math.max(table[(i + 1) * (cols + 1) + j], table[i * (cols + 1) + j + 1]);
+		}
+	}
+	const ops: string[] = [];
+	let i = 0;
+	let j = 0;
+	while (i < rows && j < cols) {
+		if (a[i] === b[j]) { ops.push(`  ${a[i]}`); i++; j++; }
+		else if (table[(i + 1) * (cols + 1) + j] >= table[i * (cols + 1) + j + 1]) { ops.push(`- ${a[i]}`); i++; }
+		else { ops.push(`+ ${b[j]}`); j++; }
+	}
+	while (i < rows) { ops.push(`- ${a[i]!}`); i++; }
+	while (j < cols) { ops.push(`+ ${b[j]!}`); j++; }
+	const out: string[] = [];
+	let context: string[] = [];
+	for (const op of ops) {
+		if (op.startsWith("  ")) { context.push(op); if (context.length > 2) context.shift(); continue; }
+		if (context.length && out.length) out.push("  …");
+		out.push(...context);
+		context = [];
+		out.push(op);
+		if (out.length >= DIFF_OUTPUT_LIMIT) return [...out.slice(0, DIFF_OUTPUT_LIMIT), "…（差异展示截断）"];
+	}
+	if (clipped) out.push("…（超长草稿，差异仅覆盖前 400 行）");
+	return out;
+}
 function withFailureRunId(error: unknown, id?: string): unknown {
 	if (!id || !(error instanceof Error)) return error;
 	return new TaskResultError(failureOf(error), withRunId(error.message, id), error instanceof TaskResultError ? error.partialOutput : undefined);

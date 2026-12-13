@@ -34,7 +34,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		reviewAfterCoding: false,
 		queueMax: 8,
 		thinkingLevel: "medium", toolCallLimit: 20, toolResultMaxChars: 100_000,
-		approvalMode: "admin", approvalResume: true, execReviewerSideEffects: [], memoryExtraction: false, memoryCandidates: false, memoryHistory: false, skillReflection: true, skillReflectionTurns: 10, skillReflectionToolCalls: 10, skillReflectionTraceCooldownMin: 120, skillReflectionDailyProposals: 2, skillReflectionSkipCooldownHours: 24, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],
+		approvalMode: "admin", approvalResume: true, execReviewerSideEffects: [], memoryExtraction: false, memoryCandidates: false, memoryHistory: false, skillReflection: true, skillReflectionTurns: 10, skillReflectionToolCalls: 10, skillReflectionTraceCooldownMin: 120, skillReflectionDailyProposals: 2, skillReflectionSkipCooldownHours: 24, taskReflection: false, execReviewer: false, attachmentMaxChars: 200_000, correctionLearning: true, correctionTurns: 5, commitmentTracking: true, postmortemHour: 4, adminUserids: [], toolsForAllUsers: false, bashAllowlist: ["echo *"],
 		selfRepair: { enabled: false, timeoutMs: 1_200_000, bootTimeoutS: 30, reviewTtlMs: 900_000, dailyQuota: 3, cooldownDays: 7, maxPerFingerprint: 2, verifyTimeoutS: 60, strictProtectedDeny: false, selfApplyMode: "patch-only" },
 		verify: { checks: [], fixAttempts: 2, checkTimeoutMs: 300_000 },
 		logMaxBytes: 100 * 1024 * 1024, logFiles: 3, tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },

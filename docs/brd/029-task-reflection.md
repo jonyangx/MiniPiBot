@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | 已实现 |
 | 目标用户 | 企微管理员单聊、终端操作员 |
 | 关联 | [BRD-011 分层记忆](011-layered-memory.md)、[BRD-012 反思与自修](012-reflection-self-repair.md)、[BRD-027 编码经验](027-coding-experience.md)、[BRD-028 Shell 验收](028-shell-task-verification.md)、[BRD-030 Skill 评估](030-skill-evaluation.md) |
 

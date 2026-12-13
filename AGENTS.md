@@ -189,11 +189,19 @@ const { session } = await createAgentSession();
 
 - **独立代码评审**（BRD-026，`src/chat/code-review.ts`）：`/review` 宿主直答 + 受管工具 `code_review`（privileged 编码面，与 pi_code_agent 同注入面免审批——评审只读无副作用）。目标四形态：空=当前变更（暂存+未暂存+未跟踪）／`--staged`=仅暂存／`--base <引用>`=差异基线／`<提交引用>`=指定提交／`<文件>`=单文件；**范围由宿主 git 采集单点保证**（读取范围与请求一致），报告头部为确定性范围声明（实际基线@sha、三类计数、截断时未读文件清单，差异总量上限 80K 按文件粒度截断）。评审在只读子会话（runPiCodingTurn readOnly，仅 read/ls/find/grep 检索，即用即弃）；R3 输出契约注入提示：发现按严重度排序（文件:行号/触发条件/后果/建议，禁虚构行号），无发现时输出审阅范围/检查局限/未验证项；关注面：业务逻辑/异常处理/并发与资源释放/兼容性/测试缺口/Pi 资源影响。测试覆盖以宿主验证回执为准（读 `<stateDir>/tmp` 回执 fail-open，未启用 BRD-023 时明示「未验证」）；评审回执落盘 `tmp/reviews/`（随 tmp 清理）。可选独立模型角色 `models.review`（env `MINIPIBOT_REVIEW_MODEL`，`model set-review` 写 config.json）；`review.afterCoding`（env `MINIPIBOT_REVIEW_AFTER_CODING`，缺省关）编码验证成功后自动评审当前变更，与编码串行（workspace 锁）。
 
+- **Shell 运维任务执行与验收**（BRD-028，`src/chat/shell-task.ts`）：受管工具 `shell_task`（privileged 管理面）——模型一次提交结构化多步任务（goal ≤500 字、≤8 步、command/script 二选一、dependsOn 先决、受限 check：output-contains/exit-zero/numeric-ge|le（label+target±unit，正则禁用），fail-closed 解析）。**统一启动器**（`tools/shell-launcher.ts` `launchValidatedCommand`）：直跑与审批后执行共用同一 argv 直跑路径（不经 shell 解释），结构化 exitCode/aborted/killed/truncated——退出码非零/信号终止/截断绝不判成功。八类结果判定（verified/acceptance_failed/executed_unverified/partial/not_executed/launch_failed/exec_failed/terminated）**单终态一次写入**（先到先得不被覆盖）；诊断任务构造性零变更（每步必须 matchesReadOnly）；verifyCommand 过只读门禁（curl 等拒后保留未验证项，不虚报）；只读步超时原预算内自动重试恰一次；硬拒/敏感/无审批通道 → not_executed + 明示禁止换工具拆段重试；脚本审批卡只出一次、超时 → terminated + 核对现场；任务 ID `st-*` 跨主体零数据（chatKey 绑定）。记录 `<stateDir>/shell-tasks/<id>.json`（fail-open、保留 30 天每日随 sweeper 清理）；等待审批步由 serve-approval `onOutcome` 全局对账结算（deny/expire → not_executed）。R7 结论四段渲染（结论/关键数值/未完成项/下一步）。R8 任务面板接入（/shell status|stop）P1 延后。
+
+- **任务复盘与建议分流**（BRD-029，`src/chat/task-reflection.ts`，默认关 `reflection.taskReflection` / env `MINIPIBOT_TASK_REFLECTION`）：Shell 任务终态（BRD-028 store `onTerminal`，进程内同终态重放只计一次）→ TaskPerformance 证据（**TaskTrace/TaskPerformance 扩展 shell 主体**——owner 强制绑定 chatKey 私有记录，禁全局聚合；TaskFailure 扩展 goal-unmet/unverified/denied/cancelled/launch-failed，denied/cancelled 单列不是待消除失败；证据只存脱敏目标标签+检查标签+终态+计数，**绝不存命令原文/脚本/输出**）。每日低峰（postmortemHour 后）跨进程认领复盘：同目标分组 → 14 天 ≥3 次已验证只读流程 → 私有 Skill 提案（一次性无工具 LLM，**全进程每日 ≤2 次模型调用**、每次 ≤8 条摘要/4000 字符，命中才调用；经 `SkillReflection.offerExternal` 沿用 /skill adopt|skip|never 与每日提案上限）；7 天 ≥2 次同类未达成 → 运维建议（零模型调用，7 天冷却）；拒绝/中止/未验证单列零推送。R6 `/evolution feedback <任务ID> <有用|需要修正> [说明]`（按任务 ID 关联，一任务一份有效反馈，补充评价不覆盖宿主事实）；R7 `/evolution summary`（本会话摘要：处理数/单列过滤原因/待决/已采纳）+ `/evolution pause|resume`（暂停自动分析不影响执行与手动管理）。R1：企微形态补齐 corrections 传入会话装配 + `/correct` `/evolution` 命令注册（终端原已有，双入口同权）。状态 `<stateDir>/task-reflection.json`；sweeper 60s 驱动 `maybeRun`。
+
 **脚本与技能**
 
 - `run_shell_script`（审批模式管理员单聊）：模型提交完整 bash（≤16KB）→ 审批卡 → 0600 临时脚本执行（超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行。
-- `run_adopted_skill`：反思采纳时提取 bash 围栏落盘 `script.sh` + sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。
+- `run_adopted_skill`：反思采纳时提取 bash 围栏落盘 `script.sh` + sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。接入版本库（BRD-030）后经 `resolveVersion` 解析该 chatKey 生效版本的固化脚本（按版本内容哈希 pin），结果经 `scriptOutcome` 记录验收（subject=skill 版本）。
 - **skill 反思**（`skill-reflection.ts`）：轮数节奏（默认 20 轮）+ 复杂轮轨迹复盘（≥15 工具调用）双车道 → 提案推送 → `/skill adopt|skip|never`；提频三道闸（轨迹冷却 120min/每日 2 提案上限/skip 冷却 24h，全部热键）。`/skill install <目录|git URL>`：宿主固定动作（clone/复制、frontmatter 校验、同名冲突拒、SHA-256 指纹报告）；仅 admin/operator。
+- **Skill 版本生命周期与效果评估**（BRD-030，`skill-evolution.ts` + `skill-versions.ts`，serve/cli 双入口接线）：版本库 `<stateDir>/skill-versions.json`（单文件 ≤4MiB，128 skills × 8 版本，工作流版本 pin 绑定 ≤32）。
+  - 生命周期 draft→trial→enable：`/skill adopt` 经 `stage` 钩子**暂存私有草稿版本**（不再直接发布；`skill-staged` 入账本）；`/skill draft <名>` 展示与生效版差异（LCS 行级 diff）/证据来源/验收规则/撤销方式；`/skill trial <名> <样例>` 试跑——提示型=一次性无工具会话按草稿执行+验收检查；**固定脚本=管理员单聊单独审批**（`requestScriptTrial`；无审批通道 fail-closed 拒，终端零脚本试跑）；**无有效验收规则试跑被拒**（fail-closed，不标已验证）；`/skill enable <名> <版本>` 显式启用已试跑版本（activate 只放行 tested；脚本启用时明示授权范围：按内容哈希免审批、不全局分享、不进定时工作流、硬拒/敏感仍生效）。
+  - 修订与下线：`/skill checks <JSON>` 定义验收规则（变化→新版本、旧试跑失效）；`/skill rollback` 回退上一生效版（只切指针，不撤历史外部影响）；无旧版 `/skill archive` 归档（工作流绑定保留、会话调用禁止）；`/skill share` 全局候选（admin/operator、脚本禁全局）；`/skill versions|draft|stats|feedback|review` 版本列表/草稿/按版本统计（正式运行与试跑独立计数）/反馈（绑定运行 ID，一运行一份）/复核提示（30 天闲置或 reviewDue）。
+  - 运行记录与修订分析：`/skill run` 与工作流运行经 `runWorkflow` 按绑定版本执行（无绑定语义不变）并记录 TaskPerformance（subject kind=skill/workflow，owner 绑定 chatKey；跨主体零数据）；每日低峰 `maybeDailyReview` 按 TaskPerformance 复核信号（连续 2 次失败/同类纠正，游标先行防重放）——skill 主体一次性无工具 LLM 产出最小修订 → 暂存新版本 notify（**不自动启用**）；workflow 主体推复核建议卡（零自动变更）。账本事件 skill-staged/enabled/rolled-back/archived（R8：`/evolution forget` 只删记录不撤销对象）。关停 `close()` 中止在途分析并等待结算。
 - **自我进化**：SOUL 人格（SOUL.md 注入）+ 纠错学习（每 N 轮自动提取 + `/correct`）+ 能力自述（实际注入工具×技能×记忆）+ 承诺跟踪（到期主动推送）+ 失败复盘（每日低峰）+ 进化账本（evolution.jsonl 可回滚）。宪法约束：进化产物全部是提示层/数据层，不可触碰工具/审批/配置；自动学习 notify 用户。
 
 **能力说明与输出规范**
@@ -281,7 +289,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/shell-tasks/task-traces（task-performance.json/task-reflection.json）/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
 | `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 企微定时工作流 IANA 时区 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0`=离线模式（不连企微，仅跑定时任务） |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企微智能机器人凭据（channels.json 可持久化，真实 env 优先；勿入库） |
@@ -332,6 +340,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_ATTACHMENT_MAX_MIB` / `_MAX_CHARS` | `100` / `200000` | 附件大小 / 兼容解析器字符上限 |
 | `MINIPIBOT_CORRECTION_LEARNING` / `_CORRECTION_TURNS` | `1` / `5` | 纠错学习开关 / 提取周期 |
 | `MINIPIBOT_SKILL_REFLECTION`（`_TURNS`/`_TOOL_CALLS`/`_TRACE_COOLDOWN_MIN`/`_DAILY_PROPOSALS`/`_SKIP_COOLDOWN_HOURS`） | `1`（`20`/`15`/`120`/`2`/`24`） | skill 反思总开关与节奏（config.json `reflection.*` 热键） |
+| `MINIPIBOT_TASK_REFLECTION` | `0` | BRD-029 Shell 任务复盘与建议分流开关（config.json `reflection.taskReflection` 同义；证据记录恒开，提案默认关） |
 | `MINIPIBOT_COMMITMENT_TRACKING` | `1` | 承诺跟踪 |
 | `MINIPIBOT_POSTMORTEM_HOUR` | `4` | 失败复盘时刻（self-repair 启用时接管） |
 | `MINIPIBOT_SELF_REPAIR` | `0` | `1`=反思驱动自我修复闭环（BRD-012） |

@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | 已实现（R1–R7；R8 任务面板接入 P1 延后） |
 | 目标用户 | 企微管理员单聊、终端操作员，限各入口已有权限 |
 | 关联 | [BRD-009 审批续跑](009-approval-event-resume.md)、[BRD-014 智能审批](014-smart-approve.md)、[BRD-023 编码验证](023-coding-verification.md) |
 

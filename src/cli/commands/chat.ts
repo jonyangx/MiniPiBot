@@ -91,17 +91,38 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		config,
 		ask: reflectionAsk(config, { modelRuntime, model }),
 		notify: async (_key, text) => { process.stdout.write(`\n${text}\n`); },
+		// BRD-030 R2：采纳反思提案不再直接发布，暂存为版本草稿（须 /skill trial + /skill enable）。
+		stage: (key, proposal) => skillEvolution.stageProposal(key, proposal),
 	});
-	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); memoryCandidates.sweep(); }, 60_000);
+	// BRD-029：终端同权接入 Shell 任务复盘（证据记录恒开；建议默认关 taskReflection）。
+	const { ShellTaskReflection, taskReflectionExtras } = await import("../../chat/task-reflection.ts");
+	const { TaskPerformance } = await import("../../ops/task-performance.ts");
+	const taskReflection = new ShellTaskReflection({
+		config,
+		perf: new TaskPerformance(config.stateDir),
+		ask: createOneShotAsk(config, { modelRuntime, model }),
+		notify: notifyTerminal,
+		offerSkill: (key, proposal) => skillReflection.offerExternal(key, proposal),
+	});
+	// BRD-030：Skill 版本生命周期（draft→trial→enable）与版本统计；采纳提案暂存版本。
+	const { SkillEvolution } = await import("../../chat/skill-evolution.ts");
+	const { createWorkflowRunner } = await import("../../ops/workflow-runner.ts");
+	const skillEvolution = new SkillEvolution({
+		stateDir: config.stateDir,
+		run: createWorkflowRunner(config, { modelRuntime, model }),
+		ask: createOneShotAsk(config, { modelRuntime, model }),
+		notify: notifyTerminal,
+	});
+	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); memoryCandidates.sweep(); void taskReflection.maybeRun().catch(() => {}); void skillEvolution.maybeDailyReview().catch(() => {}); }, 60_000);
 	sweeper.unref();
 	// BRD-008 §4.7：终端本地工作流管理（诊断 + 无投递草稿/试跑；本地 stdout 回执）。
 	const { WorkflowManager } = await import("../../ops/cronjob-manage.ts");
-	const { createWorkflowRunner } = await import("../../ops/workflow-runner.ts");
 	const terminalWorkflowManager = new WorkflowManager({
 		stateDir: config.stateDir,
 		timezone: config.workflowTimezone ?? "Asia/Shanghai",
 		botId: "terminal",
-		run: createWorkflowRunner(config, { modelRuntime, model }),
+		// BRD-030：本地工作流运行按 skill 绑定版本执行并记录结果（无绑定语义不变）。
+		run: (prompt, signal, context) => skillEvolution.runWorkflow(prompt, signal, context),
 		notify: async (_owner, text) => { process.stdout.write(`\n${text}\n`); },
 		isAllowed: () => true,
 		isTerminalScope: () => true,
@@ -116,7 +137,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		modelRuntime,
 		configuredModels: () => configuredModelList(config),
 		sessionMaxBytes: config.sessionMaxBytes,
-		commands: [...defaultCommands(), skillCommand(skillReflection, config), correctionCommand(corrections), commitmentCommand(commitments), evolutionCommand(config)],
+		commands: [...defaultCommands(), skillCommand(skillReflection, config, skillEvolution), correctionCommand(corrections), commitmentCommand(commitments), evolutionCommand(config, taskReflectionExtras(taskReflection))],
 		platformStatus: () => "终端（本机 REPL）",
 		platformLine: () => platformLine(config),
 		appVersion: () => appVersion,
@@ -140,6 +161,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			trust: "operator",
 			toolset,
 			skillReflection,
+			evolution: skillEvolution,
 			correctionLearning: corrections,
 			commitments,
 			// BRD-008 §4.7：终端真会话的本地草稿/试跑（local_stdout；无外部推送）。
@@ -169,6 +191,8 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	} finally {
 		shutdownCodingJobs(config);
 		await terminalWorkflowManager?.close();
+		// BRD-030：中止在途修订分析并等待结算，不丢尾巴。
+		await skillEvolution.close();
 	}
 	await skillReflection.waitForBuilds();
 	log.info("[cli] terminal chat ended");

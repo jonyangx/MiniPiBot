@@ -1,8 +1,6 @@
 import { approvedVerifyChecks } from "../chat/project-verify.ts";
 import { readableError } from "../infra/error-message.ts";
-import { exec } from "node:child_process";
 import fs from "node:fs";
-import { promisify } from "node:util";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createOneShotAsk, type BotModel } from "../agent/session.ts";
 import type { WeComBotClient } from "../channel/wecom.ts";
@@ -21,14 +19,13 @@ import { cancelUnapprovedWorkOrders } from "../chat/workorder-store.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
-import { hostShellEnv } from "../infra/platform.ts";
 import type { CodingWorkspace } from "../infra/workspaces.ts";
+import { launchValidatedCommand } from "../../tools/shell-launcher.ts";
 import { resolveEffectiveCodingBackend, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
 import { gateOnlyApprovalNote, resolveCodingSandbox, type CodingSandbox } from "../../tools/coding-sandbox.ts";
 import { classifyScript, createScriptRepair, executeShellScript } from "../../tools/script-shell.ts";
+import { settleAwaitingShellTasks, ShellTaskStore } from "../chat/shell-task.ts";
 import type { HookPayload } from "./hooks.ts";
-
-const execP = promisify(exec);
 
 export interface ApprovalStackDeps {
 	config: AppConfig;
@@ -48,6 +45,8 @@ export interface ApprovalStack {
 	approvalUndo?: ApprovalUndoStore;
 	approvalGate?: ApprovalGate;
 	workOrders?: TaskWorkOrders;
+	/** BRD-028：Shell 任务记录存储（全局单点；onOutcome 对账 + 会话装配注入）。 */
+	shellTaskStore: ShellTaskStore;
 	pushApprovalCard?: (chatKey: string, text: string) => void;
 	registerWorkspace: (key: string, workspace: CodingWorkspace) => void;
 	restoreOnBoot: () => void;
@@ -102,6 +101,9 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			workspaceRegistry.delete(oldest);
 		}
 	};
+
+	// BRD-028：Shell 任务记录存储（全局单点；gate.onOutcome 对账 + 会话装配经 ApprovalStack 传递）。
+	const shellTaskStore = new ShellTaskStore(config.stateDir);
 
 	let workOrders: TaskWorkOrders | undefined;
 	// BRD-004：编码沙箱（静态 sandbox.json 加载 + 授权表；invalid 配置此处抛错拒启——fail-closed）。
@@ -175,6 +177,8 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				router.note(event.chatKey, approvalOutcomeNote(event));
 				workOrders?.handleApprovalOutcome(event);
 				getSelfRepair()?.handleApprovalOutcome(event);
+				// BRD-028：审批 deny/expire/supersede → 结算等待中的 Shell 任务步（任务 ID 关联事实）。
+				settleAwaitingShellTasks(shellTaskStore, event);
 				if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
 				void router.resume(event.chatKey).then((reply) => {
 					if (!reply) return;
@@ -205,24 +209,39 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			}, script),
 			repairScript: createScriptRepair(createOneShotAsk(config, runtime), scriptGuards),
 			execute: async (command) => {
-				try {
-					const { stdout, stderr } = await execP(command, {
-						timeout: config.turnTimeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
-						cwd: config.stateDir, env: hostShellEnv(config.stateDir), windowsHide: true,
-					});
-					return formatExecutedReply({
-						command, output: `${stdout}${stderr}`.trimEnd(), ok: true,
-						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
-					});
-				} catch (error) {
-					const err = error as { stdout?: string; stderr?: string; code?: string | number; killed?: boolean; message?: string };
-					if (err.killed) return `${ICON.error} 命令执行超时已终止。`;
-					return formatExecutedReply({
-						command, output: `${err.stdout ?? ""}${err.stderr ?? ""}`.trimEnd(), ok: false,
-						reason: err.code !== undefined && err.code !== "" ? `退出码 ${err.code}` : (err.message ?? "未知错误").slice(0, 200),
-						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
-					});
+				// BRD-028 R2：审批后执行与直跑共用统一已校验 argv 启动器（原 execP 走 shell 解释——
+				// 与 run_whitelisted_command 参数语义不一致；此处命令均先经 classifyCommand 门禁，
+				// 元字符已在上游拒绝，按 argv 直跑安全）。
+				const result = await launchValidatedCommand(command, {
+					cwd: config.stateDir,
+					timeoutMs: config.turnTimeoutMs,
+					maxBuffer: 4 * 1024 * 1024,
+				});
+				if (result.aborted) {
+					return { reply: `${ICON.warn} 命令已中止，未产生完整回执。`, exitCode: undefined, terminal: "cancelled" as const };
 				}
+				const output = result.output.trimEnd();
+				if (result.killed) {
+					return { reply: `${ICON.error} 命令执行超时已终止。`, exitCode: null, terminal: "timed_out" as const };
+				}
+				if (result.exitCode !== 0) {
+					return {
+						...formatExecutedReply({
+							command, output, ok: false,
+							reason: result.exitCode === null ? "进程被信号终止" : `退出码 ${result.exitCode}`,
+							stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
+						}),
+						exitCode: result.exitCode,
+						...(result.exitCode === null ? { terminal: "tool_error" as const } : {}),
+					};
+				}
+				return {
+					...formatExecutedReply({
+						command, output, ok: true,
+						stateDir: config.stateDir, maxChars: config.toolResultMaxChars,
+					}),
+					exitCode: 0,
+				};
 			},
 		})
 		: undefined;
@@ -294,6 +313,6 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 
 	return {
 		sandbox, approvalStats, approvalRules, approvalEnvelopes, approvalUndo,
-		approvalGate, workOrders, pushApprovalCard, registerWorkspace, restoreOnBoot, notifyRecovered,
+		approvalGate, workOrders, shellTaskStore, pushApprovalCard, registerWorkspace, restoreOnBoot, notifyRecovered,
 	};
 }

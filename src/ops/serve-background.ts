@@ -29,7 +29,7 @@ import { createCodingExperiencePruner } from "../chat/coding-experience.ts";
 import { createSessionPruner } from "./session-retention.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
-import { WorkflowScheduler } from "./workflow-scheduler.ts";
+import { WorkflowScheduler, type WorkflowContext } from "./workflow-scheduler.ts";
 
 /** 去掉 WorkflowManager 目标前缀 "dm:"，还原企微 pushMarkdown 需要的原始 userid。 */
 function stripDmPrefix(target: string): string {
@@ -44,6 +44,8 @@ export interface BackgroundDeps {
 	client: WeComBotClient | null;
 	approvalGate?: ApprovalGate;
 	scriptGuards: { sensitivePatterns: string[]; hardDeny: string[] };
+	/** BRD-030：Skill 演化引擎（工作流运行经其按绑定版本执行并记录 TaskPerformance；未注入回落裸 runner）。 */
+	evolution?: { runWorkflow: (prompt: string, signal: AbortSignal, context: WorkflowContext) => Promise<string> };
 }
 
 export interface BackgroundServices {
@@ -56,14 +58,17 @@ export interface BackgroundServices {
 
 /** 装配后台常驻服务：WorkflowManager / Scheduler / WorkflowScheduler / Gateway。 */
 export function buildBackgroundServices(deps: BackgroundDeps): BackgroundServices {
-	const { config, appVersion, runtime, toolset, client, approvalGate, scriptGuards } = deps;
+	const { config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution } = deps;
 	const { botId, notifyChatid } = config.wecom;
+	// BRD-030 R6/R7：工作流运行按 skill 绑定版本取草稿执行（无绑定语义不变），并记录运行结果供版本统计/修订分析。
+	const workflowRun: (prompt: string, signal: AbortSignal, context: WorkflowContext) => Promise<string>
+		= evolution?.runWorkflow.bind(evolution) ?? createWorkflowRunner(config, runtime);
 
 	const workflowManager: WorkflowManager = new WorkflowManager({
 		stateDir: config.stateDir,
 		timezone: config.workflowTimezone ?? "Asia/Shanghai",
 		botId,
-		run: createWorkflowRunner(config, runtime),
+		run: workflowRun,
 		requestEnableApproval: approvalGate && (async ({ draftId, revision, trialRunId, scope, approve }) => {
 			const chatKey = `${botId}:u:${scope.owner}`;
 			if (scope.botId !== botId || scope.chatKey !== chatKey) return `${ICON.deny} 只能在原单聊确认启用。`;
@@ -126,7 +131,7 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 	const workflows = client ? new WorkflowScheduler({
 		stateDir: config.stateDir, botId, timezone: config.workflowTimezone ?? "Asia/Shanghai",
 		isAllowed: (message) => trustFor(message, config) === "admin",
-		run: createWorkflowRunner(config, runtime),
+		run: workflowRun,
 		notify: (owner, text) => client.pushMarkdown(owner, text),
 	}) : undefined;
 
@@ -196,8 +201,14 @@ export function startSweeper(opts: {
 	workflowManager: WorkflowManager;
 	/** BRD-017 R2：会话索引（每 tick 节流 flush；BRD-017 R1 每日保留期清理一并驱动）。 */
 	sessionIndex?: SessionIndexStore;
+	/** BRD-028：Shell 任务记录保留期清理（每日低峰随 tmp-cleanup 时刻）。 */
+	shellTaskStore?: { prune: () => number };
+	/** BRD-029：Shell 任务复盘引擎（每日低峰认领；未启用/暂停时零模型调用）。 */
+	taskReflection?: { maybeRun: () => Promise<void> };
+	/** BRD-030：Skill 版本修订分析（每日低峰一次；经 TaskPerformance 复核信号筛选候选）。 */
+	skillEvolution?: { maybeDailyReview: () => Promise<void> };
 }): ReturnType<typeof setInterval> {
-	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager, sessionIndex } = opts;
+	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager, sessionIndex, shellTaskStore, taskReflection, skillEvolution } = opts;
 	const tempCleaner = createTempCleaner(config);
 	const codingBackend = resolveCodingBackend(config);
 	const globalMemoryChanged = createGlobalMemoryWatch(config);
@@ -225,6 +236,11 @@ export function startSweeper(opts: {
 		void Promise.resolve(sessionPruner.maybeRun()).catch((err: unknown) => log.warn("[session-retention] run failed:", err));
 		void Promise.resolve(codingTaskPruner.maybeRun()).catch((err: unknown) => log.warn("[coding-tasks] retention run failed:", err));
 		void Promise.resolve(experiencePruner.maybeRun()).catch((err: unknown) => log.warn("[experience] retention run failed:", err));
+		try { shellTaskStore?.prune(); } catch (err) { log.warn("[shell-task] retention run failed:", err); }
+		// BRD-029：每日低峰任务复盘（内部按日认领/配额/暂停自门禁；未命中零模型调用）。
+		void Promise.resolve(taskReflection?.maybeRun()).catch((err: unknown) => log.warn("[task-reflection] run failed:", err));
+		// BRD-030：每日低峰 Skill 修订/复核分析（内部按日认领；候选不足零模型调用）。
+		void Promise.resolve(skillEvolution?.maybeDailyReview()).catch((err: unknown) => log.warn("[skill-evolution] daily review failed:", err));
 		// BRD-017 R2：usage/血缘每轮进内存，这里节流落盘（60s 一次 SD 写，写放大保护）。
 		void Promise.resolve(sessionIndex?.flush()).catch((err: unknown) => log.warn("[session-index] flush failed:", err));
 		void Promise.resolve(codingBackend.sweep?.()).catch((err: unknown) => log.warn("[coding-backend] sweep failed:", err));

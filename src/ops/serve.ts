@@ -3,7 +3,7 @@ import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { buildChatToolset, configuredModelList, createChatResource, createCodingBashGate, trustFor } from "../chat/assembly.ts";
-import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
+import { correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
@@ -14,8 +14,11 @@ import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
 import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
+import { ICON } from "../chat/ui.ts";
 import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
+import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
+import { TaskPerformance } from "../ops/task-performance.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
@@ -155,7 +158,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		getSelfRepair: () => selfRepair,
 		emitHook,
 	});
-	const { approvalStats, approvalRules, approvalEnvelopes, approvalGate, workOrders, registerWorkspace } = approval;
+	const { approvalStats, approvalRules, approvalEnvelopes, approvalGate, workOrders, shellTaskStore, registerWorkspace } = approval;
 
 	// 部署形态触发时懒解析（launcher.pid 在进程稳定窗口后才写，装配期解析会把脚本托管误判 daemon）。
 	const restartStrategy = () => resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE, { currentService: true });
@@ -202,12 +205,44 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		}
 	};
 	ensureSoul(config);
-	new CorrectionLearning({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
+	// BRD-029 R1：企微形态补齐纠错/进化接线——corrections 传入会话装配（correctionsPrompt 注入）
+	// 并注册 /correct、/evolution 宿主命令（终端形态本就有，原企微缺失）。
+	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	new CommitmentTracker({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	const postmortem = new Postmortem({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
+	// BRD-029：Shell 任务证据 → 复盘引擎（建议默认关 taskReflection；证据记录恒开，供反馈/摘要）。
+	const taskPerf = new TaskPerformance(config.stateDir);
+	const taskReflection = new ShellTaskReflection({
+		config,
+		perf: taskPerf,
+		ask: createOneShotAsk(config, runtime),
+		notify: notifyChat,
+		offerSkill: (chatKey, proposal) => skillReflection.offerExternal(chatKey, proposal),
+	});
+	// BRD-030：Skill 试跑与效果评估（版本生命周期 draft→trial→enable + 版本统计 + 每日修订分析）。
+	// 采纳的反思提案改走 stageProposal 暂存版本（试跑验收后显式 enable，不再直接发布）。
+	const { createWorkflowRunner } = await import("./workflow-runner.ts");
+	const { SkillEvolution } = await import("../chat/skill-evolution.ts");
+	const skillEvolution = new SkillEvolution({
+		stateDir: config.stateDir,
+		run: createWorkflowRunner(config, runtime),
+		ask: createOneShotAsk(config, runtime),
+		notify: notifyChat,
+	});
+	// BRD-030 R7：定时任务复核信号（连续失败/同类纠正）→ 推送复核建议；零自动变更（当前任务保持不变）。
+	skillEvolution.setWorkflowReviewer(async (chatKey, candidate) => {
+		await notifyChat(chatKey, [
+			`${ICON.note} 定时任务 ${candidate.subject.name} 复核建议`,
+			candidate.reason,
+			"请检查数据源与任务描述后重新创建或调整该任务；当前任务保持不变，不会被自动修改。",
+		].join("\n"));
+		return true;
+	});
 	const skillReflection = new SkillReflection({
 		config,
 		ask: reflectionAsk(config, runtime),
+		// BRD-030 R2：采纳的反思提案不再直接发布，暂存为版本草稿（/skill trial 试跑 → /skill enable 显式启用）。
+		stage: (chatKey, proposal) => skillEvolution.stageProposal(chatKey, proposal),
 		notify: async (chatKey, text) => {
 			if (client && chatKey.includes(":u:")) {
 				await client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
@@ -281,7 +316,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		notify: notifyChat,
 	});
 
-	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, approvalGate, scriptGuards });
+	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution: skillEvolution });
 	const { workflowManager, scheduler, workflows, jobsInFlight } = bg;
 
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
@@ -312,7 +347,12 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			fallbackValid: Boolean(config.fallbackModel && resolveRoleModel(runtime.modelRuntime, config.fallbackModel, { label: "fallback" })),
 			reviewValid: Boolean(config.reviewModel && resolveReviewModel(config, runtime.modelRuntime)),
 		}),
-		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : [])],
+		commands: [
+			...defaultCommands(), pairingCommand(config),
+			skillCommand(skillReflection, config, skillEvolution, approvalGate),
+			correctionCommand(corrections), evolutionCommand(config, taskReflectionExtras(taskReflection)),
+			...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : []),
+		],
 		sessionMaxBytes: config.sessionMaxBytes,
 		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
 		appVersion: () => appVersion,
@@ -360,6 +400,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			registerWorkspace(key, workspace);
 			return createChatResource(config, runtime, {
 				key, meta, trust, toolset, workspace, approvalGate, skillReflection,
+				evolution: skillEvolution,
+				shellTaskStore,
+				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
+				correctionLearning: corrections,
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
@@ -386,6 +430,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 
 	approval.restoreOnBoot();
+	// BRD-029：Shell 任务终态 → 证据桥（重放同一终态只计一次；store 内进程内去重）。
+	approval.shellTaskStore.onTerminal = (record) => taskReflection.recordShellTask(record);
 	notifyRecoveredApprovals = approval.notifyRecovered;
 	gatewayHandle = await bg.startGateway();
 
@@ -415,6 +461,9 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		config, router, client, inbox, approvalGate,
 		memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager,
 		sessionIndex,
+		shellTaskStore,
+		taskReflection,
+		skillEvolution,
 	});
 
 	let controlChannel: Awaited<ReturnType<typeof startControlChannel>> | undefined;
@@ -463,6 +512,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		track("self-repair", selfRepair?.close());
 		track("workflows", workflows?.close());
 		track("workflow-manager", workflowManager.close());
+		// BRD-030：先中止在途修订分析，再等待其结算——关停等待不丢尾巴。
+		track("skill-evolution", skillEvolution.close());
 		track("jobs-in-flight", Promise.all([...jobsInFlight].map((p) => p.catch(() => {}))));
 		void Promise.allSettled([
 			chatShutdown,

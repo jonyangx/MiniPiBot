@@ -527,8 +527,17 @@ export function correctionCommand(corrections: CorrectionLearning): BotCommand {
 
 /**
  * /evolution：进化账本（自我进化的可解释性与回滚）。admin/operator only——账本含全局摘要。
+ * BRD-029 注入 extras 后增加任务复盘子命令：feedback <任务ID> <有用|需要修正> [说明]（R6，
+ * 只补充评价不覆盖宿主事实）、summary（R7 本会话复盘摘要）、pause/resume（暂停自动复盘）。
  */
-export function evolutionCommand(config: AppConfig): BotCommand {
+export interface EvolutionExtras {
+	feedback: (chatKey: string, taskId: string, rating: string, note?: string) => Promise<string>;
+	summary: (chatKey: string) => Promise<string>;
+	pause: (chatKey: string) => string;
+	resume: (chatKey: string) => string;
+}
+
+export function evolutionCommand(config: AppConfig, extras?: EvolutionExtras): BotCommand {
 	return {
 		matches: (text) => /^\/evolution(?:\s|$)/.test(text.trim()),
 		barrier: true,
@@ -538,6 +547,17 @@ export function evolutionCommand(config: AppConfig): BotCommand {
 				return `${ICON.deny} 进化账本是全局记录，仅管理员可查。发送「配对」可申请管理员。`;
 			}
 			const arg = text.trim().slice("/evolution".length).trim();
+			const feedback = /^feedback\s+(\S+)\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(arg);
+			if (feedback) {
+				if (!extras) return `${ICON.info} 本入口未接入任务反馈。`;
+				return await extras.feedback(ctx.key, feedback[1]!, feedback[2]!, feedback[3]?.trim() || undefined);
+			}
+			if (arg === "summary") {
+				if (!extras) return `${ICON.info} 本入口未接入任务复盘摘要。`;
+				return await extras.summary(ctx.key);
+			}
+			if (arg === "pause") return extras ? extras.pause(ctx.key) : `${ICON.info} 本入口未接入任务复盘。`;
+			if (arg === "resume") return extras ? extras.resume(ctx.key) : `${ICON.info} 本入口未接入任务复盘。`;
 			const forget = /^forget\s+([0-9a-f]{8})$/i.exec(arg);
 			if (forget) {
 				const removed = forgetEvolution(config, forget[1]!.toLowerCase());
@@ -552,8 +572,11 @@ ${soul.slice(0, 4000)}`;
 				} catch { return `${ICON.warn} SOUL.md 尚不存在。`; }
 			}
 			const events = listEvolution(config, 20);
-			if (!events.length) return `${ICON.info} 进化账本还是空的。我会从这些途径学习：/correct 教我规则、对话中自动提取纠正、skill 采纳、/skill install。`;
-			return [`${ICON.info} 最近的进化（${events.length} 条，新→旧）：`, ...events.map((e) => `[${e.id}] ${e.kind}：${e.summary.slice(0, 80)}（${e.at.slice(0, 10)}）`), '', '撤销：/evolution forget <id>（账本层）；/correct forget <序号>（规则层）'].join("\n");
+			const usage = extras
+				? "子命令：/evolution feedback <任务ID> <有用|需要修正> [说明] · /evolution summary · /evolution pause|resume · /evolution forget <id>"
+				: "撤销：/evolution forget <id>（账本层）；/correct forget <序号>（规则层）";
+			if (!events.length) return `${ICON.info} 进化账本还是空的。我会从这些途径学习：/correct 教我规则、对话中自动提取纠正、skill 采纳、/skill install。\n${usage}`;
+			return [`${ICON.info} 最近的进化（${events.length} 条，新→旧）：`, ...events.map((e) => `[${e.id}] ${e.kind}：${e.summary.slice(0, 80)}（${e.at.slice(0, 10)}）`), "", usage].join("\n");
 		},
 	};
 }

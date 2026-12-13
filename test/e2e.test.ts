@@ -273,23 +273,77 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 	config.adminUserids = ["paired-admin"];
 	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin",
 		execute: async (c) => `ran:${c}` });
-	const admin = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	// BRD-028：shell_task 注入门 = shellTaskStore（serve 全局单例注入）+ 审批模式管理员单聊。
+	const { ShellTaskStore } = await import("../src/chat/shell-task.ts");
+	const admin = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate, shellTaskStore: new ShellTaskStore(dir) });
 	try {
 		const session = admin.session as AgentSession;
 		const names = session.getActiveToolNames();
 		assert.ok(names.includes("run_shell_script"), `审批模式管理员会话应有 run_shell_script: ${names}`);
+		assert.ok(names.includes("shell_task"), `注入 shellTaskStore 后管理员会话应有 shell_task（BRD-028）: ${names}`);
 		assert.ok(names.includes("run_whitelisted_command"));
 		assert.ok(names.includes("run_adopted_skill"), "审批模式管理员会话应有 run_adopted_skill（采纳即审批，免重批）");
 		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
 		assert.ok(session.systemPrompt.includes("命令输出汇报规范"), "带执行工具会话应含命令输出汇报规范（回复用户只给结论，不贴原始输出）");
 	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }
 
-	// 4) 无审批门禁 → 不注入 run_shell_script（白名单 bash 保持）
+	// 4) 无审批门禁 → 不注入 run_shell_script（白名单 bash 保持）；未注入 shellTaskStore → 无 shell_task
 	const noGate = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset });
 	try {
 		const names = (noGate.session as AgentSession).getActiveToolNames();
 		assert.ok(!names.includes("run_shell_script"), `无门禁不应注入脚本工具: ${names}`);
+		const allNames = (noGate.session as AgentSession).getAllTools().map((tool) => tool.name);
+		assert.ok(!allNames.includes("shell_task"), "未注入 shellTaskStore 时连 deferred 注册也不应有 shell_task（BRD-028 注入门）");
 	} finally { noGate.detach?.(); await noGate.session.dispose(); noGate.shutdown?.(); }
+});
+
+test("e2e: BRD-030 装配面——版本化 skill 系统提示注入（evolution 接线）与版本解析（run_adopted_skill resolveVersion）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-skill-evolution-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["u"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const key = "evo:u:admin";
+	const meta = { isGroup: false, fromUserid: "admin" };
+
+	const { SkillEvolution } = await import("../src/chat/skill-evolution.ts");
+	const evolution = new SkillEvolution({ stateDir: dir, run: async () => "ok", ask: async () => "", notify: async () => {} });
+	const staged = await evolution.versions.stage({
+		name: "e2e-versioned", title: "版本化巡检", summary: "重复验证的只读巡检流程。",
+		draft: "# 版本化巡检\n1. 查看占用\n2. 校验可用空间", owner: key, scope: "chat",
+	});
+	await evolution.versions.markTested(key, "e2e-versioned", staged.version, "试跑通过");
+	await evolution.versions.activate(key, "e2e-versioned", staged.version);
+
+	// 注入面：evolution 接线后，该 chatKey 的活跃版本化 skill 标题与 /skill run 引导进入系统提示。
+	const withEvolution = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, evolution });
+	try {
+		const prompt = (withEvolution.session as AgentSession).systemPrompt;
+		assert.ok(prompt.includes("版本化巡检"), `活跃版本化 skill 应注入系统提示（BRD-030 R5/R7）: ${prompt.slice(-400)}`);
+		assert.ok(prompt.includes("/skill run"), "系统提示应含 /skill run 执行引导");
+	} finally { withEvolution.detach?.(); await withEvolution.session.dispose(); withEvolution.shutdown?.(); }
+
+	// 回归钉：未接线 evolution → 无版本化 skill 注入（行为与历史一致）。
+	const bare = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset });
+	try {
+		const prompt = (bare.session as AgentSession).systemPrompt;
+		assert.ok(!prompt.includes("版本化巡检"), "未接 evolution 不应注入版本化 skill");
+	} finally { bare.detach?.(); await bare.session.dispose(); bare.shutdown?.(); }
+
+	// 版本解析缝：evolution.script 只对本主体（chat scope + owner 匹配）放行固化脚本；
+	// 固定脚本（bash 围栏）版本可解析，纯提示型返回 null。
+	const scripted = await evolution.versions.stage({
+		name: "e2e-scripted", title: "脚本化巡检", summary: "s",
+		draft: "# 脚本化巡检\n```bash\ndf -h\n```\n验收：输出包含文件系统。", owner: key, scope: "chat",
+	});
+	await evolution.versions.markTested(key, "e2e-scripted", scripted.version, "试跑通过");
+	await evolution.versions.activate(key, "e2e-scripted", scripted.version);
+	const resolved = await evolution.script(key, "e2e-scripted");
+	assert.ok(resolved?.script?.includes("df -h"), "本主体固定脚本版本应可解析（resolveVersion 缝）");
+	assert.equal(resolved?.version?.name, "e2e-scripted");
+	const promptOnly = await evolution.script(key, "e2e-versioned");
+	assert.equal(promptOnly?.script ?? null, null, "提示型 skill 无固化脚本（script 返回 null，仍带版本）");
 });
 
 test("e2e: /thinking 在真实会话即时切换思考档位（命令直答不触网络）", async (t) => {

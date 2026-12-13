@@ -59,15 +59,22 @@ function nonnegative(value: unknown): value is number {
 function isRun(value: unknown): value is TaskRun {
 	if (!object(value) || !text(value.chatKey) || typeof value.success !== "boolean"
 		|| !nonnegative(value.elapsedMs) || !nonnegative(value.retries) || !Number.isSafeInteger(value.retries)
-		|| (value.cost !== undefined && !nonnegative(value.cost))) return false;
+		|| (value.cost !== undefined && !nonnegative(value.cost))
+		// BRD-029：Shell 任务类型（诊断/变更）可选字段。
+		|| (value.taskType !== undefined && value.taskType !== "diagnosis" && value.taskType !== "mutation")) return false;
 	const { subject, sample, failure } = value;
-	return object(subject) && (subject.kind === "skill" || subject.kind === "workflow")
+	// BRD-029：shell 主体必须有 owner（私有记录强制绑定所有者）。
+	return object(subject) && (subject.kind === "skill" || subject.kind === "workflow" || subject.kind === "shell")
 		&& text(subject.name) && text(subject.version) && (subject.owner === undefined || text(subject.owner))
+		&& (subject.kind !== "shell" || text(subject.owner))
 		&& (sample === undefined || (object(sample)
 			&& (sample.input === undefined || typeof sample.input === "string")
 			&& (sample.output === undefined || typeof sample.output === "string")))
 		&& (failure === undefined || failure === "timeout" || failure === "source-unavailable"
-			|| failure === "output-missing" || failure === "execution-error");
+			|| failure === "output-missing" || failure === "execution-error"
+			// BRD-029：Shell 终态类别（denied/cancelled 单列——安全拦截与用户中止不是待消除失败）。
+			|| failure === "goal-unmet" || failure === "unverified" || failure === "denied"
+			|| failure === "cancelled" || failure === "launch-failed");
 }
 
 function isEvent(value: unknown): value is TaskTraceEvent {

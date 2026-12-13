@@ -1,10 +1,7 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { hostShellEnv, normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
+import { launchValidatedCommand } from "./shell-launcher.ts";
+import { normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
 import { spillResult } from "../src/infra/spillover.ts";
-
-const execFileP = promisify(execFile);
 
 /* ------------------------------------------------------------------ */
 /* BRD-013 R3：分类器平台化（默认 posix → 现路径行为逐字节不变）           */
@@ -416,18 +413,17 @@ export function createBashTool(opts: {
 			try {
 				if (opts.authorize?.() === false) return textResult("DENIED: 当前会话的执行权限已变化。");
 				// 直接执行 argv，不经过 shell，不做变量、通配符或命令替换。
-				const [executable, ...args] = command.split(/\s+/);
-				const { stdout, stderr } = await execFileP(executable, args, {
-					cwd: opts.cwd,
-					env: hostShellEnv(opts.cwd),
-					timeout: timeoutMs,
-					// 超时必杀：忽略 SIGTERM 的子进程不会悬挂 promise（无外部看门狗时关停会被拖住）。
-					killSignal: "SIGKILL",
-					signal: signal ?? undefined,
-					maxBuffer: 4 * 1024 * 1024,
-					encoding: "utf8",
+				// BRD-028 R2：与审批后执行共用统一启动器（同一份已校验 argv 启动）。
+				const result = await launchValidatedCommand(command, {
+					cwd: opts.cwd, timeoutMs, signal: signal ?? undefined, maxBuffer: 4 * 1024 * 1024,
 				});
-				return textResult(withSpillover([stdout, stderr].filter(Boolean).join("\n") || "(no output)"));
+				if (result.aborted) return textResult(`ABORTED\n${truncate(result.output)}`);
+				if (result.killed) return textResult(`TIMEOUT after ${timeoutMs}ms\n${truncate(result.output)}`);
+				if (result.exitCode !== 0) {
+					const reason = result.exitCode === null ? "进程被信号终止" : `退出码 ${result.exitCode}`;
+					return textResult(`命令执行失败（${reason}）：\n${truncate(result.output || "(unknown error)")}`);
+				}
+				return textResult(withSpillover(result.output || "(no output)"));
 			} catch (err) {
 				const e = err as { stdout?: string; stderr?: string; killed?: boolean; code?: string | number; message?: string };
 				const output = [e.stderr, e.stdout, e.message].filter(Boolean).join("\n");
