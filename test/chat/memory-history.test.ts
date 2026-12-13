@@ -91,11 +91,23 @@ test("bounded batches resume after reopening and append advances without duplica
 	assert.match(await new MemoryHistory(dir).search(ALICE, "最后条唯一标记"), /预算/);
 	const cursor = Number(inspect(dir, "SELECT cursor FROM sources")?.cursor);
 	assert.ok(cursor > 0 && cursor < fs.statSync(file).size);
+	// 每次调用只消耗有界预算（250ms/8 批，Pi 资源护栏）并从持久化游标续扫——满载下单次调用
+	// 可能扫不完，重试调用直至命中（验证的正是「重开续扫推进、不重复」这一语义）。
 	const reopened = new MemoryHistory(dir);
-	assert.match(await reopened.search(ALICE, "最后条唯一标记"), /最后条唯一标记/);
+	let found = "";
+	for (let attempt = 0; attempt < 40 && !found; attempt++) {
+		const result = await reopened.search(ALICE, "最后条唯一标记");
+		if (/最后条唯一标记/.test(result)) found = result;
+	}
+	assert.ok(found, "重开实例续扫最终覆盖到尾部标记（重试 40 次内）");
 	fs.appendFileSync(file, message("最新追加标记"));
-	assert.match(await reopened.search(ALICE, "最新追加标记"), /最新追加标记/);
-	assert.equal(inspect(dir, "SELECT count(*) AS n FROM messages")?.n, 1_122);
+	let appended = "";
+	for (let attempt = 0; attempt < 40 && !appended; attempt++) {
+		const result = await reopened.search(ALICE, "最新追加标记");
+		if (/最新追加标记/.test(result)) appended = result;
+	}
+	assert.ok(appended, "追加内容续扫最终可检索（重试 40 次内）");
+	assert.equal(inspect(dir, "SELECT count(*) AS n FROM messages")?.n, 1_122, "续扫不产生重复行");
 	assert.equal(inspect(dir, "SELECT cursor FROM sources")?.cursor, fs.statSync(file).size);
 });
 

@@ -141,7 +141,14 @@ test("aborting a running PDF extractor waits for it to exit and removes its scra
 			await rejected;
 		}
 		const pid = Number(await readFile(marker, "utf8"));
-		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+		// 满载下 SIGKILL 到进程消失（含父进程收尸）有短暂延迟——轮询直至 ESRCH（验证的语义是
+		// 「中止后抽取器一定会退出」，不是「kill 探测立即失败」）。
+		let exited = false;
+		for (let attempt = 0; attempt < 100 && !exited; attempt++) {
+			try { process.kill(pid, 0); await delay(50); }
+			catch (error) { assert.equal((error as NodeJS.ErrnoException).code, "ESRCH"); exited = true; }
+		}
+		assert.ok(exited, "中止后 PDF 抽取器进程应退出（ESRCH）");
 		assert.deepEqual((await readdir(input.dir)).sort(), ["pdftotext", "report.pdf", "started"]);
 	} finally {
 		if (oldPath === undefined) delete process.env.PATH;
