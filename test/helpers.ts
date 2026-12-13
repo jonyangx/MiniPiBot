@@ -52,6 +52,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 	jobsMaxActive: 4, jobsTimeoutMs: 600_000, jobsRingBufferBytes: 512 * 1024, jobsSpillEnabled: true,
 	checkpointEnabled: true, checkpointMaxFiles: 20, checkpointMaxTotalBytes: 64 * 1024 * 1024,
 	codingTasks: { retentionDays: 30, maxPerChat: 10 },
+	codingExperience: { enabled: true, retentionDays: 90, maxPerProject: 64 },
 	panelMaxActiveTasks: 100, panelRetentionDays: 30, panelDueActions: true,
 	maxParallelSubtasks: 2, mcpMaxInFlight: 4,
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },

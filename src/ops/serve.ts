@@ -369,6 +369,11 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
 					return undefined;
 				} : undefined,
+				// BRD-027：经验候选就绪推送（与记忆候选同款通道形态）。
+				experienceNotify: client ? (chatKey, text) => {
+					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+					return undefined;
+				} : undefined,
 				mediaTransport: client ? {
 					uploadMedia: (buffer, mediaType, filename) => client.uploadMedia(buffer, mediaType, filename),
 					sendMedia: (chatid, mediaType, mediaId) => client.sendMediaMessage(chatid, mediaType, mediaId),

@@ -120,6 +120,10 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		const declared = (opts.customTools ?? []).map((tool) => (tool as { name: string }).name);
 		assert.ok(declared.includes("multi_patch"), "multi_patch 进子会话");
 		assert.ok(declared.includes("checkpoint_manage"), "checkpoint_manage 进子会话");
+		// BRD-027 R3：已验证项目经验注入子会话委派提示（有界 + 冲突以现状为准声明）。
+		assert.ok((opts.extraPrompt ?? "").includes("本项目历史经验"), "经验注入段进入委派提示（BRD-027）");
+		assert.ok((opts.extraPrompt ?? "").includes("make test"), "经验文本随注入下发");
+		assert.ok((opts.extraPrompt ?? "").includes("以当前证据为准"), "注入含冲突处理声明");
 		return codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
 	};
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset, codingSessionFactory: factory });
@@ -146,6 +150,12 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.match(await router.handle(key, "/doc packed.zip --member 报告.txt", meta), /文档正文/);
 		assert.match(await router.handle(key, "/code --engine unknown do work", meta), /可用引擎/);
 
+		// BRD-027：预置一条已接受经验（root 用 realpath 对齐 workspace.root()；fakeConfig 默认开启 experience）。
+		const { CodingExperienceStore } = await import("../src/chat/coding-experience.ts");
+		new CodingExperienceStore(config).add(realpathSync(project), "local:u:coding", {
+			category: "build-test", text: "测试统一用 make test（BRD-027 e2e 种子）", source: "任务 ct-e2e-seed", chatKey: "local:u:coding", verifiedAt: "",
+		});
+
 		// /code（pi 引擎）→ runPi 直委派：编码过程不进主会话 transcript。
 		const reply = await router.handle(key, "/code Compare Claude and Agy, then write a local file", meta);
 		assert.match(reply, /工作区/, "R4：结果宿主标注工作区路径");
@@ -160,6 +170,12 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 			assert.match(status, /1 已确认/, "变更面对账计数");
 			// 文件级明细走 /code diff。
 			assert.match(await router.handle(key, "/code diff", meta), /index\.txt/, "diff 对账含受管写入产物");
+		}
+		{
+			// BRD-027：/experience 直答呈现已接受条目（候选区空；项目×主体隔离由单测覆盖）。
+			const overview = await router.handle(key, "/experience", meta);
+			assert.match(overview, /已保存的项目经验/, "经验直答呈现已接受条目");
+			assert.match(overview, /make test/);
 		}
 		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
 		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });

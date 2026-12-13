@@ -2,7 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
+import { createBotSession, createOneShotAsk, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
@@ -32,6 +32,7 @@ import {
 	type PiCodingAgentDeps,
 } from "./coding-agent.ts";
 import { CodingTaskStore } from "./coding-task-store.ts";
+import { CodingExperienceCoordinator, CodingExperienceStore } from "./coding-experience.ts";
 import { createCodeReviewTool, runCodeReview, withPostCodingReview } from "./code-review.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
@@ -381,7 +382,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; authorize?: () => boolean; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -459,11 +460,22 @@ export async function createChatResource(
 		let codingInvocation: PiCodingInvocation | undefined;
 		// BRD-025：编码任务持久化存储（chatKey 绑定授权；装配即建，磁盘惰性）。
 		const codingTaskStore = workspace && codingAllowed && opts.key ? new CodingTaskStore({ config }) : undefined;
+		// BRD-027：编码经验学习（默认关）。协调器持有候选确认状态与提取节奏；store 承接已接受条目。
+		const experienceStore = workspace && codingAllowed && opts.key ? new CodingExperienceStore(config) : undefined;
+		const experienceCoordinator = workspace && codingAllowed && opts.key && config.codingExperience.enabled
+			? new CodingExperienceCoordinator({
+				config,
+				ask: createOneShotAsk(config, runtime),
+				persist: (projectRoot, chatKey, entry) => experienceStore!.add(projectRoot, chatKey, entry),
+				notify: opts.experienceNotify,
+			})
+			: undefined;
 		const codingDeps = workspace && {
 			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key,
 			owner: opts.meta.fromUserid,
 			authorize: opts.authorize, coding: () => codingInvocation,
 			...(codingTaskStore ? { taskStore: codingTaskStore } : {}),
+			...(experienceCoordinator ? { experience: experienceCoordinator } : {}),
 		};
 		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
@@ -811,6 +823,13 @@ export async function createChatResource(
 					// BRD-025：/code 任务子命令单点分派（status/diff/checkpoints/rollback/resume/cancel）。
 					// 授权：store.load 按 chatKey 绑定（跨主体零数据）；对账读走 workspace 锁（与在途委派串行）。
 					taskCommand: codingTaskStore ? (sub, arg, flags) => dispatchCodingTaskCommand(codingTaskStore, codingDeps, sub, arg, flags ?? {}) : undefined,
+					// BRD-027：/experience 宿主直答（候选确认 + 已接受维护；项目根 = 当前工作区，主体 = chatKey）。
+					experience: experienceCoordinator && experienceStore ? {
+						overview: (chatKey) => experienceCoordinator.renderOverview(chatKey, workspace.root(), experienceStore),
+						accept: (chatKey, idOrIndex, editedText) => experienceCoordinator.accept(chatKey, idOrIndex, editedText),
+						reject: (chatKey, idOrIndex) => experienceCoordinator.reject(chatKey, idOrIndex),
+						forget: (chatKey, idOrIndex) => experienceStore.remove(workspace.root(), chatKey, idOrIndex),
+					} : undefined,
 				} : undefined,
 				detach,
 				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时

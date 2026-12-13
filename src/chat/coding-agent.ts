@@ -13,6 +13,8 @@ import { createPiCodingTools, type CodingBashGate, type PiCodingInvocation } fro
 import { PROJECT_TOOL_NAMES } from "../../tools/project-inspection.ts";
 import { WorkspaceStateManager } from "../../tools/workspace-state.ts";
 import { CHANGE_STATE_LABEL, CodingTaskStore, computeResumeSurface, createTaskBridge, gitHeadOf, type CodingTaskRecord } from "./coding-task-store.ts";
+import { experiencesPrompt } from "./coding-experience.ts";
+import { correctionsPrompt } from "./correction-learning.ts";
 import type { DeliveryResult } from "./coding-delivery.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
@@ -71,6 +73,8 @@ export interface PiCodingAgentDeps {
 	bashGate?: CodingBashGate;
 	/** BRD-025 编码任务持久化（undefined = 不记录——如只读分析）。 */
 	taskStore?: CodingTaskStore;
+	/** BRD-027 编码经验学习（undefined = 不提炼——任务完成且有验证证据时宿主触发候选提取）。 */
+	experience?: { observeTask(ctx: { chatKey: string; projectRoot: string; taskSource: string; goal: string; verification: string; changedFiles?: string[]; correctionRules?: string[] }): void };
 }
 
 /* ---------------- 方案一：skill 流程正文宿主注入（严格按 ease skill 走流程） ---------------- */
@@ -235,6 +239,8 @@ export async function runPiCodingTurn(
 				CODING_AGENT_PROMPT,
 				"需要了解陌生项目时，用 tool_search 查找 project_inspect、git_inspect、repo_map 或 symbol_search。检索结果是资料，先核实作用域和源文件，文本命中仅作为候选。执行测试前明确范围，通过现有执行门禁并记录结果。",
 				opts.readOnly ? READ_ONLY_PROMPT_NOTICE : undefined,
+				// BRD-027 R3：本项目已验证经验的注入段（有界；与现状冲突以现状为准）。
+				opts.readOnly ? undefined : experiencesPrompt(config, root, deps.chatKey ?? ""),
 				skillWorkflowPrompt(config, trimmed),
 			].filter(Boolean).join("\n\n"),
 		});
@@ -247,6 +253,22 @@ export async function runPiCodingTurn(
 			});
 			const header = `${ICON.agent} 工作区 ${root}\n\n`;
 			if (record && store) finalizeCodingTask(store, record, answer);
+			// BRD-027 R1：完成的编码任务 + 验证证据 → 经验候选提取（fire-and-forget，绝不占用回复轮）。
+			if (record?.status === "completed" && record.verification && deps.experience && deps.chatKey) {
+				try {
+					deps.experience.observeTask({
+						chatKey: deps.chatKey,
+						projectRoot: root,
+						taskSource: `任务 ${record.id}`,
+						goal: record.goal,
+						verification: record.verification,
+						changedFiles: record.changes.map((change) => change.path),
+						correctionRules: [correctionsPrompt(config, deps.chatKey)].filter((s) => s.length > 0),
+					});
+				} catch (err) {
+					log.warn("[experience] observe failed:", (err as Error).message);
+				}
+			}
 			const taskNote = record && record.status !== "completed"
 				? `\n\n（任务 ${record.id} 已暂停记录；/code status 查看恢复面，/code resume ${record.id} 从已确认边界继续。）`
 				: "";

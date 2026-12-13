@@ -282,6 +282,8 @@ export interface AppConfig {
 	checkpointMaxTotalBytes: number;
 	/** BRD-025 R6：编码任务记录保留天数（0..3650，0=关；缺省 30）。 */
 	codingTasks: { retentionDays: number; maxPerChat: number };
+	/** BRD-027：编码经验学习（默认关；候选→确认→注入；项目×主体隔离）。 */
+	codingExperience: { enabled: boolean; retentionDays: number; maxPerProject: number };
 	/** R07 FR-7：每主体活跃面板任务上限（1..500，缺省 100）。 */
 	panelMaxActiveTasks: number;
 	/** R07 FR-7：终态任务保留天数（1..365，缺省 30）。 */
@@ -787,6 +789,12 @@ export function loadConfig(): AppConfig {
 		codingTasks: {
 			retentionDays: layeredIntInRange("MINIPIBOT_CODING_TASK_RETENTION_DAYS", "codingTasks", "retentionDays", 30, 0, 3650),
 			maxPerChat: layeredIntInRange("MINIPIBOT_CODING_TASK_MAX_PER_CHAT", "codingTasks", "maxPerChat", 10, 1, 100),
+		},
+		// BRD-027：编码经验学习（默认关，与记忆候选同款开关语义；记录按 项目×主体 隔离，保留期约束）。
+		codingExperience: {
+			enabled: layeredBool("MINIPIBOT_CODING_EXPERIENCE", "codingExperience", "enabled", false),
+			retentionDays: layeredIntInRange("MINIPIBOT_CODING_EXPERIENCE_RETENTION_DAYS", "codingExperience", "retentionDays", 90, 0, 3650),
+			maxPerProject: layeredIntInRange("MINIPIBOT_CODING_EXPERIENCE_MAX_PER_PROJECT", "codingExperience", "maxPerProject", 64, 1, 500),
 		},
 		// R07 FR-7 任务面板。
 		panelMaxActiveTasks: layeredIntInRange("MINIPIBOT_PANEL_MAX_ACTIVE", "panel", "maxActiveTasks", 100, 1, 500),

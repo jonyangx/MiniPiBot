@@ -327,6 +327,32 @@ const reviewCommand: BotCommand = {
 	},
 };
 
+/**
+ * /experience：编码经验管理（BRD-027 宿主直答，不经 LLM）。
+ * 无参 = 候选与已接受条目分别呈现；accept <序号> [修改内容] 接受（可修正）；reject 拒绝；
+ * forget 删除已接受条目。项目×主体隔离（root = 当前工作区，主体 = chatKey）。
+ */
+const EXPERIENCE_USAGE = "用法：/experience [list] · /experience accept <序号> [修改内容] · /experience reject <序号> · /experience forget <序号>";
+const experienceCommand: BotCommand = {
+	matches: (text) => /^\/experience(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.coding || ctx.isGroup) return codingDenied;
+		const access = ctx.coding.experience;
+		if (!access) return `${ICON.info} 编码经验入口未启用（需编码面开启且 codingExperience.enabled=1）。`;
+		const arg = text.trim().slice("/experience".length).trim();
+		const accept = /^accept\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(arg);
+		if (accept) return access.accept(ctx.key, accept[1]!, accept[2]?.trim() || undefined);
+		const reject = /^reject\s+(\S+)$/i.exec(arg);
+		if (reject) return access.reject(ctx.key, reject[1]!);
+		const forget = /^(?:forget|delete)\s+(\S+)$/i.exec(arg);
+		if (forget) return access.forget(ctx.key, forget[1]!);
+		if (arg && arg !== "list" && arg !== "-h" && arg !== "--help") return EXPERIENCE_USAGE;
+		if (arg === "-h" || arg === "--help") return EXPERIENCE_USAGE;
+		return access.overview(ctx.key);
+	},
+};
+
 const FETCH_COMMAND = /^(?:\/fetch|\/skill:fetch-url)(?:\s|$)/;
 const PAGE_REQUEST = /^(?:请(?:帮我)?\s*)?(?<verb>打开|访问|读取|阅读|总结|摘要|概括)\s*[:：]?\s*(?<url>https?:\/\/\S+?)(?:\s*[，,]\s*(?:阅读(?:正文|文字)?\s*[，,、]\s*)?(?:并\s*)?(?<summary>总结(?:一下)?|摘要|概括))?[。！]?$/i;
 
@@ -552,7 +578,7 @@ export function commitmentCommand(commitments: CommitmentTracker): BotCommand {
 /** 默认命令注册表。 */
 
 export function defaultCommands(): BotCommand[] {
-	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, reviewCommand, fetchCommand, docCommand, packCommand];
+	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, reviewCommand, experienceCommand, fetchCommand, docCommand, packCommand];
 }
 
 /* ---------------- 问候直答（不调模型，2026-12-07 用户需求） ---------------- */

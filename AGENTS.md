@@ -185,6 +185,7 @@ const { session } = await createAgentSession();
 - **外部引擎 `/code <engine>`**（`tools/external-coding.ts`）：claude 走 BRD-022 Agent SDK；**agy/codex 走官方 ACP SDK**（`tools/acp-client.ts`；config.json `acp.engines` 显式配置 protocol acp|codex-exec，`minipibot setup acp` 配置；未配置时 agy 保持旧 CLI 向后兼容；`MINIPIBOT_CODING_CODEX_BIN` 兜底 codex-exec）；引擎内部命令不经门禁链（既有已知边界，workdir/沙箱挂载表约束）。
 - **claude_code 工具**（BRD-022，`tools/claude-sdk.ts`）：官方 `@anthropic-ai/claude-agent-sdk` 进程内 query；懒加载（未用零加载）；`settingSources` 显式常量；隔离 HOME 种子凭据；SDK 缺失 fail-open 装配（工具不注入 + doctor 披露），**绝不静默回退 CLI**。门禁缝 `MINIPIBOT_CLAUDE_GATE=1`：撤 Bash 预授权改 canUseTool 接宿主门禁链（reviewer ask 无转人工通道，fail-closed 拒）；默认关。仍绝不随 TOOLS_FOR_ALL_USERS 放开。
 - **编码任务持久化**（BRD-025，`src/chat/coding-task-store.ts`）：非只读编码委派自动建任务记录 `<stateDir>/coding-tasks/<id>.json`（0600 原子写；≤256KiB 上限含裁剪；chatKey 绑定授权——跨主体统一「任务不存在或无权访问」零数据）。记录任务 ID/主体/目标/工作区身份/git 基线/步骤/变更清单（pre·post sha256）/检查点引用/验证证据/剩余工作；受管写入经 journal 记 pending→written 两态，中断后按 sha 三态推断（=postSha 推断已写 / =preSha 未写 / 其余冲突）。**/code 任务子命令**：`status|diff|checkpoints|resume|cancel|rollback`（id 形态 `ct-*` 分派任务流，非 id 参数回落 `/code` 自由任务文本）；**续跑核账**（`resumeCodingTask`）：权限→工作区身份（realpath）→基线漂移（git HEAD）→在途副作用未知→冲突全拦，逐项给可读原因与下一步，`--confirm` 仅放行漂移/未知副作用；只续跑已确认步骤，无确认边界即阻断。**coding_resume** 模型侧工具 + 编码子会话 `multi_patch`（多文件变更集全目标预校验后顺序写，journal 必须 fail-closed）/`checkpoint_manage`（list/preview/rollback 走持久化视图）；检查点回退保留用户后改内容、新建文件只列出不动、实体过 tmp 清理期明示「仅存变更记录无法回退」。保留期 `codingTasks.retentionDays`（默认 30 天，0=关）+ `maxPerChat`（默认 10）每日随 sweeper 清理。
+- **编码经验学习**（BRD-027，`src/chat/coding-experience.ts`，默认关 `codingExperience.enabled`）：完成的编码任务（BRD-025 记录 completed 且带验证证据）在 finalize 后 fire-and-forget 提取经验候选（一次性无工具 LLM，绝不占用聊天轮）——类别 build-test/linkage/environment/failure-handling，含来源（任务 id/人工更正）与验证时间；候选过滤凭据形态/代码围栏/过短（与记忆候选同款 `credentialLike` 防线），**一次执行的令牌、完整日志、无适用范围的猜测不进库**。R2 复用记忆候选确认方式：宿主内存 pending（24h TTL、每 chat ≤8）→ `/experience` 直答候选与已接受条目**分别呈现**，accept <序号> [修改]（修正后接受重捕锚）/reject（去重账本永不再重提）/forget 删除。R3 隔离与注入：记录 `<stateDir>/coding-experiences/<sanitizeId(项目根)>/<sanitizeId(chatKey)>.json`（项目×主体双隔离，跨主体/跨项目零数据）；非只读编码委派 `experiencesPrompt` 注入子会话（≤6 条/≤2KiB），锚=锁文件内容摘要（pnpm-lock.yaml 等十种），锚漂移标「可能过时：先核实」并声明「冲突以当前证据为准」——**经验只是提示资料，不改变工具/审批/配置边界**。R4 节奏：同 chat 冷却 60min + 每日 2 次提案 + 规范化去重账本（256 条封顶）；保留期 `codingExperience.retentionDays`（默认 90，0=关）每日 pruner（与任务记录同款低峰去重）。
 
 - **独立代码评审**（BRD-026，`src/chat/code-review.ts`）：`/review` 宿主直答 + 受管工具 `code_review`（privileged 编码面，与 pi_code_agent 同注入面免审批——评审只读无副作用）。目标四形态：空=当前变更（暂存+未暂存+未跟踪）／`--staged`=仅暂存／`--base <引用>`=差异基线／`<提交引用>`=指定提交／`<文件>`=单文件；**范围由宿主 git 采集单点保证**（读取范围与请求一致），报告头部为确定性范围声明（实际基线@sha、三类计数、截断时未读文件清单，差异总量上限 80K 按文件粒度截断）。评审在只读子会话（runPiCodingTurn readOnly，仅 read/ls/find/grep 检索，即用即弃）；R3 输出契约注入提示：发现按严重度排序（文件:行号/触发条件/后果/建议，禁虚构行号），无发现时输出审阅范围/检查局限/未验证项；关注面：业务逻辑/异常处理/并发与资源释放/兼容性/测试缺口/Pi 资源影响。测试覆盖以宿主验证回执为准（读 `<stateDir>/tmp` 回执 fail-open，未启用 BRD-023 时明示「未验证」）；评审回执落盘 `tmp/reviews/`（随 tmp 清理）。可选独立模型角色 `models.review`（env `MINIPIBOT_REVIEW_MODEL`，`model set-review` 写 config.json）；`review.afterCoding`（env `MINIPIBOT_REVIEW_AFTER_CODING`，缺省关）编码验证成功后自动评审当前变更，与编码串行（workspace 锁）。
 
@@ -280,7 +281,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
 | `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 企微定时工作流 IANA 时区 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0`=离线模式（不连企微，仅跑定时任务） |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企微智能机器人凭据（channels.json 可持久化，真实 env 优先；勿入库） |
@@ -315,6 +316,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开轮转阈值 |
 | `MINIPIBOT_SESSION_RETENTION_DAYS` | `90` | 会话目录保留天数（0=关；config.json `session.retentionDays` 同义） |
 | `MINIPIBOT_CODING_TASK_RETENTION_DAYS` / `_MAX_PER_CHAT` | `30` / `10` | 编码任务记录保留天数（0=关；config.json `codingTasks.retentionDays`）/ 每 chat 上限（超限淘汰最旧已完成） |
+| `MINIPIBOT_CODING_EXPERIENCE` / `_RETENTION_DAYS` / `_MAX_PER_PROJECT` | `0` / `90` / `64` | BRD-027 编码经验学习开关（config.json `codingExperience.enabled`）/ 保留天数（0=关）/ 每项目×主体上限 |
 | `MINIPIBOT_CODEMODE` | `1` | `0`=关 codemode 编排（config.json `tools.codemode` 同义） |
 | `MINIPIBOT_COMPACTION_RESERVE_TOKENS` | `16384` | compaction 水位（2048..131072；需重启） |
 | `MINIPIBOT_MEMORY_EXTRACTION` / `_CANDIDATES` / `_HISTORY` | `0` | 旧行为映射/记忆候选/历史检索（均默认关） |
@@ -341,7 +343,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 ## 目录布局
 
-- `src/{agent,channel,gateway,chat,config,infra,ops,cli}`：agent=运行时/会话/工具目录熔断；channel=企微与附件；gateway=BRD-015 网关；chat=路由/命令/审批/装配/UI/反思/编码任务持久化（coding-task-store.ts，BRD-025）；config=配置与 setup 领域读写；infra=logger/sdk/redact/workspaces/diagnostics；ops=运维生命周期（serve/doctor/scheduler/self-repair/service）；cli=BRD-016 框架与命令。
+- `src/{agent,channel,gateway,chat,config,infra,ops,cli}`：agent=运行时/会话/工具目录熔断；channel=企微与附件；gateway=BRD-015 网关；chat=路由/命令/审批/装配/UI/反思/编码任务持久化（coding-task-store.ts，BRD-025）/编码经验学习（coding-experience.ts，BRD-027）；config=配置与 setup 领域读写；infra=logger/sdk/redact/workspaces/diagnostics；ops=运维生命周期（serve/doctor/scheduler/self-repair/service）；cli=BRD-016 框架与命令。
 - `tools/`：宿主工具模块（bash/script-shell/exec-reviewer/fetch-url/archives/ooxml/pdf-text/doc-read/pi-coding/external-coding/acp-client/coding-exec/coding-backend/coding-sandbox/risk/agent-calls/claude-sdk/batch-tools/media/media-minimax/desktop-adapter/connectors）。
 - `src/chat/` 审批域：approval.ts + approval-{envelope,rules,stats,undo}.ts。
 - 根部仅入口薄壳 `src/index.ts`（package.json start / systemd ExecStart / bin 引用）；测试镜像同布局于 `test/{agent,channel,gateway,chat,config,infra,ops,tools,cli}`（+ `test/helpers/` 冷启动守卫）。

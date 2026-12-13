@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | 已实现（2026-12-13；`src/chat/coding-experience.ts` + coding-agent 委派触发 + /experience 宿主直答 + 子会话注入） |
 | 关联 | [BRD-011](011-layered-memory.md)、[BRD-012](012-reflection-self-repair.md)、[BRD-023](023-coding-verification.md)、[BRD-025](025-coding-task-persistence.md) |
 
 ## 1. 背景与目标

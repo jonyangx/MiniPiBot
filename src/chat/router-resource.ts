@@ -38,6 +38,13 @@ export interface CodingAccess {
 	review?: (target: string, hooks?: CodingPiHooks) => Promise<string>;
 	/** BRD-025 编码任务持久化宿主命令（status/diff/checkpoints/resume/cancel/rollback 单点分派）。 */
 	taskCommand?: (sub: string, arg: string, flags?: { confirm?: boolean; yes?: boolean }) => Promise<string>;
+	/** BRD-027 编码经验（/experience 直答：候选确认 + 已接受条目维护；项目×主体隔离，root 由装配闭包解析）。 */
+	experience?: {
+		overview(chatKey: string): string;
+		accept(chatKey: string, idOrIndex: string, editedText?: string): string;
+		reject(chatKey: string, idOrIndex: string): string;
+		forget(chatKey: string, idOrIndex: string): string;
+	};
 }
 export interface WebAccess {
 	read: (url: string) => Promise<string>;

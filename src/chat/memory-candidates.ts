@@ -71,7 +71,8 @@ const CREDENTIAL_RE = new RegExp(
 	"i",
 );
 
-function credentialLike(text: string): boolean {
+/** 凭据形态判定（导出共享：编码经验候选 BRD-027 同款防线）。 */
+export function credentialLike(text: string): boolean {
 	return CREDENTIAL_RE.test(text.normalize("NFKC"));
 }
 
@@ -80,8 +81,8 @@ function isSingleChatKey(chatKey: string): boolean {
 	return chatKey.includes(":u:");
 }
 
-/** 去重归一化（去空白/常见标点、小写）——与纠错学习同款口径 */
-function normalizeText(text: string): string {
+/** 去重归一化（去空白/常见标点、小写）——与纠错学习同款口径（导出共享：BRD-027）。 */
+export function normalizeText(text: string): string {
 	return text.replaceAll(/[\s，。！？、,.!?;；:："'"「」『』（）()·—…-]/g, "").toLowerCase();
 }
 
