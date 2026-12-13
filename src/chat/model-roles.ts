@@ -62,3 +62,7 @@ export function resolveRoleModel(
 export function resolveVisionModel(config: AppConfig, runtime: ModelRuntime): BotModel | undefined {
 	return resolveRoleModel(runtime, config.visionModel, { requireInput: "image", label: "vision" });
 }
+/** BRD-026：独立代码评审模型解析（config.reviewModel，无额外能力要求）。undefined = 未配置/无效，评审子会话回退运行时模型。 */
+export function resolveReviewModel(config: AppConfig, runtime: ModelRuntime): BotModel | undefined {
+	return resolveRoleModel(runtime, config.reviewModel, { label: "review" });
+}

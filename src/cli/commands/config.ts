@@ -334,7 +334,7 @@ function showRuntimeConfig(config: AppConfig): SetupOutcome {
 }
 
 function setupConfig(config: AppConfig, rest: string[]): SetupOutcome {
-	const [mode, key, value] = rest;
+	const [mode, key] = rest;
 	if (!mode || mode === "--show") return showRuntimeConfig(config);
 	if (mode === "--set") {
 		if (!key || rest.length < 3) throw new Error("用法: minipibot config set <k> <v>（点路径键如 bash.allowlist）");
@@ -514,25 +514,26 @@ export const commands: CliCommand[] = [
 	{
 		name: "model",
 		summary: "模型目录管理（models.json + 生效列表 + 角色键）",
-		usage: "[list | set <p> <m> | set-vision <p>/<m> | set-image <p>/<m> | set-fallback <p>/<m> | clear-vision | clear-image | clear-fallback | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]",
+		usage: "[list | set <p> <m> | set-vision <p>/<m> | set-image <p>/<m> | set-fallback <p>/<m> | set-review <p>/<m> | clear-vision | clear-image | clear-fallback | clear-review | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]",
 		run: (ctx) => runDomain(ctx, "model", (config, args) => {
 			const [verb, ...rest] = args;
 			const map: Record<string, string> = { set: "--set", "add-provider": "--add-provider", "add-model": "--add-model", import: "--import-models", remove: "--remove" };
 			if (!verb || verb === "list") return listModels(config.modelsJsonPath);
-			// 角色化模型键（多模型自适应切换 + 故障转移）：vision=图片理解 / imageGen=图片生成 / fallback=故障转移；写 config.json models 段，重启生效。
-			if (verb === "set-vision" || verb === "set-image" || verb === "set-fallback") {
+			// 角色化模型键（多模型自适应切换 + 故障转移 + BRD-026 评审）：vision=图片理解 / imageGen=图片生成 / fallback=故障转移 / review=独立代码评审；写 config.json models 段，重启生效。
+			const role = ({
+				"set-vision": "vision", "set-image": "imageGen", "set-fallback": "fallback", "set-review": "review",
+				"clear-vision": "vision", "clear-image": "imageGen", "clear-fallback": "fallback", "clear-review": "review",
+			} as const)[verb];
+			if (role && verb.startsWith("set-")) {
 				const [key] = rest.filter((s) => !s.startsWith("--"));
 				if (!key) throw new Error(`用法: minipibot model ${verb} <provider>/<modelId>`);
 				const sep = key.indexOf("/");
 				if (sep <= 0) throw new Error(`用法: minipibot model ${verb} <provider>/<modelId>（键必须是 provider/modelId 形式，收到: ${key}）`);
-				const role = verb === "set-vision" ? "vision" : verb === "set-image" ? "imageGen" : "fallback";
 				return setRoleModel(config.stateDir, role, config.modelsJsonPath, key.slice(0, sep), key.slice(sep + 1));
 			}
-			if (verb === "clear-vision" || verb === "clear-image" || verb === "clear-fallback") {
-				return clearRoleModel(config.stateDir, verb === "clear-vision" ? "vision" : verb === "clear-image" ? "imageGen" : "fallback");
-			}
+			if (role && verb.startsWith("clear-")) return clearRoleModel(config.stateDir, role);
 			const mode = map[verb];
-			if (!mode) throw new Error(`未知 model 子命令: ${verb}（list | set | set-vision | set-image | set-fallback | clear-vision | clear-image | clear-fallback | add-provider | add-model | import | remove）`);
+			if (!mode) throw new Error(`未知 model 子命令: ${verb}（list | set | set-vision | set-image | set-fallback | set-review | clear-vision | clear-image | clear-fallback | clear-review | add-provider | add-model | import | remove）`);
 			return setupModel(config, rest, mode);
 		}),
 	},
@@ -655,6 +656,6 @@ export const commands: CliCommand[] = [
 	setupCommand,
 ];
 
-function finishSimple(out: Out, ctx: CliContext, summary: string): number {
+function finishSimple(out: Out, _ctx: CliContext, summary: string): number {
 	return out.json({ summary }, summary);
 }

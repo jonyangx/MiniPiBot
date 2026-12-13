@@ -34,6 +34,10 @@ export interface CodingAccess {
 	availableEngines?: () => string[];
 	/** BRD-003 R2 方案 A：/code pi 不经主会话 LLM，宿主直接委派 pi_code_agent 子会话。 */
 	runPi?: (task: string, hooks?: CodingPiHooks) => Promise<string>;
+	/** BRD-026：独立代码评审（/review 直答与 code_review 工具共用；只读子会话 + 宿主采集差异）。 */
+	review?: (target: string, hooks?: CodingPiHooks) => Promise<string>;
+	/** BRD-025 编码任务持久化宿主命令（status/diff/checkpoints/resume/cancel/rollback 单点分派）。 */
+	taskCommand?: (sub: string, arg: string, flags?: { confirm?: boolean; yes?: boolean }) => Promise<string>;
 }
 export interface WebAccess {
 	read: (url: string) => Promise<string>;

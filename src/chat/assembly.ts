@@ -19,13 +19,20 @@ import { createA2ATool, sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
-import { type CodingBashGate, type PiCodingInvocation } from "../../tools/pi-coding.ts";
+import { type CodingBashGate, formatRollbackOutcome, type PiCodingInvocation } from "../../tools/pi-coding.ts";
+import { WorkspaceStateManager } from "../../tools/workspace-state.ts";
 import { type ExecutionSnapshot, codingEntryGate } from "../../tools/coding-backend.ts";
 import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import type { ApprovalEnvelopes } from "./approval-envelope.ts";
 import type { ApprovalRules } from "./approval-rules.ts";
-import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, type CodingSessionFactory } from "./coding-agent.ts";
+import {
+	CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createCodingResumeTool, createPiCodeAgentTool, renderCodingTaskCheckpoints,
+	renderCodingTaskDiff, renderCodingTaskStatus, resolveCodingTaskArg, resumeCodingTask, type CodingSessionFactory,
+	type PiCodingAgentDeps,
+} from "./coding-agent.ts";
+import { CodingTaskStore } from "./coding-task-store.ts";
+import { createCodeReviewTool, runCodeReview, withPostCodingReview } from "./code-review.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
 import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
 import { approvedVerifyChecks } from "./project-verify.ts";
@@ -79,6 +86,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/pack_archive", name: "pack_archive", group: "documents", exposure: "direct", summary: "工作区归档打包" },
 			{ id: "minipibot/project_verify", name: "project_verify", group: "coding", exposure: "deferred", summary: "执行配置的项目验证检查并记录宿主证据" },
 			{ id: "minipibot/pi_code_agent", name: "pi_code_agent", group: "coding", exposure: "direct", summary: "编码任务委派" },
+			{ id: "minipibot/coding_resume", name: "coding_resume", group: "coding", exposure: "direct", summary: "编码任务续跑（BRD-025 持久化恢复入口）" },
+			{ id: "minipibot/code_review", name: "code_review", group: "coding", exposure: "direct", summary: "独立代码评审（只读子会话；当前变更/暂存/基线/提交/单文件）" },
 			{ id: "minipibot/run_shell_script", name: "run_shell_script", group: "operations", exposure: "direct", summary: "脚本审批执行" },
 			{ id: "minipibot/run_adopted_skill", name: "run_adopted_skill", group: "operations", exposure: "direct", summary: "已采纳 skill 固定脚本" },
 			{ id: "minipibot/request_workspace_mount", name: "request_workspace_mount", group: "coding", exposure: "direct", summary: "沙箱外部目录授权" },
@@ -448,9 +457,13 @@ export async function createChatResource(
 		const codingAllowed = codingFace.allowed;
 		const approvedChecksFor = (root: string) => approvedVerifyChecks(config, root, opts.envelopes?.active(opts.key));
 		let codingInvocation: PiCodingInvocation | undefined;
+		// BRD-025：编码任务持久化存储（chatKey 绑定授权；装配即建，磁盘惰性）。
+		const codingTaskStore = workspace && codingAllowed && opts.key ? new CodingTaskStore({ config }) : undefined;
 		const codingDeps = workspace && {
 			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key,
+			owner: opts.meta.fromUserid,
 			authorize: opts.authorize, coding: () => codingInvocation,
+			...(codingTaskStore ? { taskStore: codingTaskStore } : {}),
 		};
 		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
@@ -469,13 +482,23 @@ export async function createChatResource(
 			// BRD-003 R2 方案A（2026-12）：主会话不再直接持有编码工具，收敛为 pi_code_agent
 			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。
 			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
+			// BRD-026 R4：委派验证成功后按 review.afterCoding 自动追加评审（缺省关，与编码串行）。
 			tools.push(createPiCodeAgentTool(async (task, signal) => {
 				try {
-					return await runPiCodingDelivery(codingDeps, task, { signal, approvedChecksFor, createSession: opts.codingSessionFactory });
+					const result = await runPiCodingDelivery(codingDeps, task, { signal, approvedChecksFor, createSession: opts.codingSessionFactory });
+					const text = await withPostCodingReview(codingDeps, { ...result, status: result.acceptance === "verified" || result.verify?.source === "none" ? result.status : result.acceptance }, {
+						signal, createSession: opts.codingSessionFactory,
+					});
+					return { ...result, text };
 				} finally {
 					opts.envelopes?.end(opts.key);
 				}
 			}));
+			// BRD-026 R1：code_review 受管工具（只读子会话；无文件副作用，与 pi_code_agent 同注入面免审批）。
+			tools.push(createCodeReviewTool((target, signal) =>
+				runCodeReview(codingDeps, target, { signal, createSession: opts.codingSessionFactory })));
+			// BRD-025 R2：coding_resume 续跑入口（模型侧；核账/受阻原因宿主承担）。
+			tools.push(createCodingResumeTool(codingDeps));
 			// BRD-014 R4：意图级/计划级批准入口——模型多步任务开始前提出计划，
 			// 批准后注册任务信封（命令族+路径范围+工作区；删除类/网络外发类永不入信封）。
 			if (approvalGate && config.approvalMode === "admin" && (opts.envelopes || opts.rules)) {
@@ -775,11 +798,19 @@ export async function createChatResource(
 						return runExternalCoding(config, root, engine, task, { signal: hooks?.signal, onProgress: hooks?.onProgress });
 					}),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
-					runPi: async (task, hooks) => (await runPiCodingDelivery(
-						codingDeps,
-						task,
-						{ signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, approvedChecksFor, createSession: opts.codingSessionFactory },
-					)).text,
+					runPi: async (task, hooks) => {
+						const result = await runPiCodingDelivery(codingDeps, task, {
+							signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, approvedChecksFor, createSession: opts.codingSessionFactory,
+						});
+						return withPostCodingReview(codingDeps, { ...result, status: result.acceptance === "verified" || result.verify?.source === "none" ? result.status : result.acceptance }, {
+							signal: hooks?.signal, createSession: opts.codingSessionFactory,
+						});
+					},
+					// BRD-026：/review 宿主直答（与 code_review 工具同一评审管线）。
+					review: (target, hooks) => runCodeReview(codingDeps, target, { signal: hooks?.signal, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory }),
+					// BRD-025：/code 任务子命令单点分派（status/diff/checkpoints/rollback/resume/cancel）。
+					// 授权：store.load 按 chatKey 绑定（跨主体零数据）；对账读走 workspace 锁（与在途委派串行）。
+					taskCommand: codingTaskStore ? (sub, arg, flags) => dispatchCodingTaskCommand(codingTaskStore, codingDeps, sub, arg, flags ?? {}) : undefined,
 				} : undefined,
 				detach,
 				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时
@@ -795,5 +826,79 @@ export async function createChatResource(
 			await session.dispose();
 			throw err;
 		}
+	}
+}
+
+/**
+ * BRD-025：/code 任务子命令单点分派（宿主直答，不经 LLM）。
+ * - 授权：CodingTaskStore.load 按 chatKey 绑定（跨主体统一零数据）；
+ * - 对账/回退读写在 workspace.run 锁内（与在途委派、/doc pack 等共享目录操作串行）；
+ * - 回退用全新 WorkspaceStateManager（无内存状态）+ 任务记录持久化视图（R4）。
+ */
+async function dispatchCodingTaskCommand(
+	store: CodingTaskStore,
+	deps: PiCodingAgentDeps,
+	sub: string,
+	arg: string,
+	flags: { confirm?: boolean; yes?: boolean },
+): Promise<string> {
+	const chatKey = deps.chatKey ?? "";
+	const workspace = deps.workspace;
+	const root = workspace.root();
+	const resolveRecord = () => {
+		const { record } = resolveCodingTaskArg(store, chatKey, arg);
+		return record;
+	};
+	switch (sub) {
+		case "status": {
+			const record = resolveRecord();
+			if (!record) return "任务不存在或无权访问。";
+			return await workspace.run(async () => renderCodingTaskStatus(record, root));
+		}
+		case "diff": {
+			const record = resolveRecord();
+			if (!record) return "任务不存在或无权访问。";
+			return await workspace.run(async () => renderCodingTaskDiff(record, root));
+		}
+		case "checkpoints": {
+			const record = resolveRecord();
+			if (!record) return "任务不存在或无权访问。";
+			return renderCodingTaskCheckpoints(record, root, deps.config);
+		}
+		case "rollback": {
+			const tokens = arg.split(/\s+/).filter(Boolean);
+			const record = tokens[0] && /^ct-/i.test(tokens[0])
+				? store.load(tokens[0], chatKey)
+				: store.list(chatKey)[0];
+			const checkpointId = tokens.find((token, index) => index > 0 || !/^ct-/i.test(token));
+			if (!record) return "任务不存在或无权访问。";
+			const state = new WorkspaceStateManager({ config: deps.config });
+			const view = {
+				postSha: (checkpoint: string, relPath: string) => record.changes.find((change) => change.checkpointId === checkpoint && change.path === relPath)?.postSha256,
+				isManagedPath: (relPath: string) => record.changes.some((change) => change.path === relPath),
+				managedPaths: () => [...new Set(record.changes.map((change) => change.path))],
+			};
+			if (!flags.yes) {
+				const preview = await workspace.run(async () => state.previewRollback(root, checkpointId, view));
+				return [
+					"回退预览（未执行；加 --yes 执行回退）：",
+					formatRollbackOutcome(preview, true),
+				].join("\n");
+			}
+			const outcome = await workspace.run(async () => state.rollback(root, checkpointId, view));
+			return formatRollbackOutcome(outcome, false);
+		}
+		case "resume":
+			return await resumeCodingTask(deps, arg || undefined, { confirm: flags.confirm });
+		case "cancel": {
+			const tokens = arg.split(/\s+/).filter(Boolean);
+			const record = tokens.length ? store.load(tokens[0], chatKey) : store.list(chatKey)[0];
+			if (!record) return "任务不存在或无权访问。";
+			if (record.status === "completed" || record.status === "cancelled") return `任务 ${record.id} 已是终态（${record.status}）。`;
+			store.finish(record, { status: "cancelled", remaining: "操作员手动取消。" });
+			return `任务 ${record.id}（${record.title}）已取消。`;
+		}
+		default:
+			return `未知子命令 /code ${sub}`;
 	}
 }

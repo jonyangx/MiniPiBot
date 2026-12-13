@@ -101,6 +101,8 @@ export interface AppConfig {
 	imageGenModel?: string;
 	/** 角色化模型键 "provider/id"（模型故障转移）：fallback 模型——主模型不可用时转移并按会话黏贴（BRD-020）。undefined = 未配置（无故障转移）。env MINIPIBOT_FALLBACK_MODEL > config.json models.fallback。需重启生效 */
 	fallbackModel?: string;
+	/** 角色化模型键 "provider/id"（BRD-026 可选增强）：独立代码评审模型——评审子会话整轮用该模型；undefined = 未配置（评审回退当前运行时模型）。env MINIPIBOT_REVIEW_MODEL > config.json models.review。需重启生效 */
+	reviewModel?: string;
 	sessionIdleTtlMs: number;
 	/** 单轮对话超时：超时 abort，队列等 prompt 真正结束后才放行下一条 */
 	turnTimeoutMs: number;
@@ -134,6 +136,8 @@ export interface AppConfig {
 	 * `MINIPIBOT_CODEMODE=0` 关闭（Pi 内存实测顾虑时的 kill-switch）。
 	 */
 	codemodeEnabled: boolean;
+	/** BRD-026 R4：编码委派验证成功后自动触发一次当前变更评审；默认关（计费/时延由运营者显式开启）。`review.afterCoding` / env MINIPIBOT_REVIEW_AFTER_CODING。 */
+	reviewAfterCoding: boolean;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
 	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
@@ -276,6 +280,8 @@ export interface AppConfig {
 	checkpointMaxFiles: number;
 	/** R03 FR-1：检查点总量上限（1..256MiB，缺省 64MiB）。 */
 	checkpointMaxTotalBytes: number;
+	/** BRD-025 R6：编码任务记录保留天数（0..3650，0=关；缺省 30）。 */
+	codingTasks: { retentionDays: number; maxPerChat: number };
 	/** R07 FR-7：每主体活跃面板任务上限（1..500，缺省 100）。 */
 	panelMaxActiveTasks: number;
 	/** R07 FR-7：终态任务保留天数（1..365，缺省 30）。 */
@@ -520,6 +526,7 @@ export function loadConfig(): AppConfig {
 		visionModel: layeredRoleKey("MINIPIBOT_VISION_MODEL", "models", "vision"),
 		imageGenModel: layeredRoleKey("MINIPIBOT_IMAGEGEN_MODEL", "models", "imageGen"),
 		fallbackModel: layeredRoleKey("MINIPIBOT_FALLBACK_MODEL", "models", "fallback"),
+		reviewModel: layeredRoleKey("MINIPIBOT_REVIEW_MODEL", "models", "review"),
 		sessionIdleTtlMs: layeredInt("MINIPIBOT_SESSION_IDLE_TTL_MS", "session", "idleTtlMs", 900000),
 		turnTimeoutMs: layeredInt("MINIPIBOT_TURN_TIMEOUT_MS", "session", "turnTimeoutMs", 120000),
 		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
@@ -545,6 +552,8 @@ export function loadConfig(): AppConfig {
 		compactionReserveTokens: layeredIntInRange("MINIPIBOT_COMPACTION_RESERVE_TOKENS", "session", "compactionReserveTokens", 16384, 2048, 131072),
 		// P1：codemode 编排工具（privileged/编码子会话；tools.codemode / MINIPIBOT_CODEMODE kill-switch）。
 		codemodeEnabled: layeredBool("MINIPIBOT_CODEMODE", "tools", "codemode", true),
+		// BRD-026 R4：编码验证成功后自动评审当前变更（review.afterCoding / MINIPIBOT_REVIEW_AFTER_CODING，计费面缺省关）。
+		reviewAfterCoding: layeredBool("MINIPIBOT_REVIEW_AFTER_CODING", "review", "afterCoding", false),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
@@ -774,6 +783,11 @@ export function loadConfig(): AppConfig {
 		checkpointEnabled: layeredBool("MINIPIBOT_CHECKPOINTS", "checkpoints", "enabled", true),
 		checkpointMaxFiles: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_FILES", "checkpoints", "maxFiles", 20, 1, 100),
 		checkpointMaxTotalBytes: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_BYTES", "checkpoints", "maxTotalBytes", 64 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
+		// BRD-025 R6：编码任务记录保留期与每主体限额（复用每日低峰清理；记录本身 <256KiB 有界）。
+		codingTasks: {
+			retentionDays: layeredIntInRange("MINIPIBOT_CODING_TASK_RETENTION_DAYS", "codingTasks", "retentionDays", 30, 0, 3650),
+			maxPerChat: layeredIntInRange("MINIPIBOT_CODING_TASK_MAX_PER_CHAT", "codingTasks", "maxPerChat", 10, 1, 100),
+		},
 		// R07 FR-7 任务面板。
 		panelMaxActiveTasks: layeredIntInRange("MINIPIBOT_PANEL_MAX_ACTIVE", "panel", "maxActiveTasks", 100, 1, 500),
 		panelRetentionDays: layeredIntInRange("MINIPIBOT_PANEL_RETENTION_DAYS", "panel", "retentionDays", 30, 1, 365),

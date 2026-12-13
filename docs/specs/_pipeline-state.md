@@ -1,5 +1,5 @@
 # Pipeline 状态（dev-pipeline 自动维护，请勿手改）
-> 更新：2026-12-02T20:10:00+08:00 | 流水线：DONE（终态：F1 DONE · F2 DONE · F3 CONDITIONAL-DONE） | 波次：44（终态） | harness 锚：428da34 | EASE_ROOT：/Users/jon/opensource/pi-ease-harness
+> 更新：2026-12-12T23:50:30+0800 | 流水线：BLOCKED（F4 等上游裁决：worktree 双执行碰撞；批次 1 BRD-008 已终态见下） | 波次：46（批次 2 首波） | harness 锚：8749b8b | EASE_ROOT：/Users/jon/opensource/pi-ease-harness
 
 ## 共同输入与恢复条件
 
@@ -16,6 +16,28 @@
 1. **A `feature/001-tools-foundation` → develop**（待合并第 1 位）：提交区间 `7dda314b..e2a1bc7`（7 个 Conventional Commits），HEAD=`e2a1bc7dca44810074bf0287e61df6ef4571fe8f`，GATE3 PASS（verify OK `83dfbc1a…`）。
 2. **B `feature/002-tools-common-operations` → develop**（待合并第 2 位，GATE3 PASS 2026-12-02）：增量区间 `e2a1bc7..f279041`（11 提交），HEAD=`f2790419041c1a3219287f59e6ae16e98dfc4983`，GATE3 PASS（verify OK `6e134248…`，head_commit 一致）。B 分支基于 A 创建、含 A 提交——A 合并后 B 合并近快进。
 3. **C `feature/003-tools-optional-services` → develop**（待合并第 3 位，**CONDITIONAL**）：HEAD=`fdde5ea4578ed49cfb1a6481aaae34a40141aea3`（业务代码收口 `57861d2`，其后仅 test: 证据），增量区间 `f279041..fdde5ea`（11 提交）。GATE3 复审 CONDITIONAL：**放行条件 RC-1～4 未兑现前不进入发布签收**（RC-1 投影对齐红测转绿/RC-2 e2e 模型可见性取证/RC-3 正向断言补齐/RC-4 编排者已登记本行）——建议 RC-1～3 兑现（DA/TA 小修，红测即验收）后合并，或上游裁决带条件合并；Pi 4 逐资源组实测=发布门槛另计。
+
+## 批次 2：BRD-023 编码执行与验证闭环【RUNNING】
+
+> 2026-12-02 新批次启动（任务 dev-pipeline-1797090489999-37292a6b3b05765e）。批次 1（BRD-008，F1–F3）已终态，其登记与波次日志原样保留于下方仅供追溯；批次 1 的合并排队（A→B→C）仍为上游待办，不阻塞本批次。现场：develop@ba8d106 树干净，BRD-008 三分支代码已并入 develop（merge 5139099），工具受管体系/宿主工具/tool-audit 地基就绪。⚠️ 批次 1 的 npm test 基线（500 项 491/4/5、四失败签名）基于旧 HEAD 已过期：TA/QA 在当前 HEAD 自行重测并记录新基线，勿沿用旧结论。
+
+### F4 023-coding-verification
+- 需求原文：/Users/jon/opensource/MiniPiBot/docs/brd/023-coding-verification.md（BRD-023《编码执行与验证闭环》）
+- 范围约束/分支：无分支特殊要求；首期范围以 BRD §2 尾段为准——project_verify 与交付验收状态、验证证据绑定、定向修复、受管调用上下文核对（R5）、交付报告；dependency_inspect / performance_profile / diagnostics_read 扩展与外部引擎同类状态标注**不在本期**（BRD-024~027 后续批次另开）
+- 变更身份：TRACK=brd | 风险档=Standard（初判：触碰 src/chat/coding-agent.ts、task-workorder、受管工具链等共享模块，跨模块传导；SA 复核只升不降，GATE1 终审）| DOMAIN_ID=002-coding（预分配新设：编码委派/执行域，BRD-023~027 同族；既有 docs/domains/001-tools 为受管工具体系域，不复用）| 路径变体=完整（BRD × Standard）
+- Worktree：/Users/jon/opensource/.ease-worktrees/MiniPiBot/feature/023-coding-verification | 分支：feature/023-coding-verification（base=develop@ba8d106，波次 0 准入 status=created exit=0）| 合并排队：无
+- ⚠️ **BLOCKED 取证（2026-12-03，双执行碰撞）**：F-DA-C 期间发现独立 pi 会话（pane %6，ease 开发标准流程 · 023-coding-verification · domain 002-coding，与本流水线同 CHANGE_ID 同需求，混入 BRD-026 内容，带 Goal mode，疑似用户手动另起/另一自动化）写入**同一 worktree**（ease 流程变更 worktree 与本流水线 ensure-change-worktree **同名同路径碰撞**）：host-tools/task-workorder/tool-assembly/coding-delivery/delivery-report 等，整体重写了 DA 的 coding-delivery.ts，写入持续至 09:28:12。工作树现状：28 文件混合修改态、零提交（HEAD 仍 ba8d106、分支 rev-list 0）；DA 域层与 %6 实现互相覆盖不可直接提交。只读证据保全：/tmp/wt-023-mixed-snapshot/（mixed-state.patch 91KB + status.txt 28 文件清单）。编排者已只读复核确认（HEAD=ba8d106、dirty=28、commits=0）。
+- 准入 JSON（已随 F-SA 下发，SA 据此填 context.json git 块）：{"branch":"feature/023-coding-verification","worktree_path":"/Users/jon/opensource/.ease-worktrees/MiniPiBot/feature/023-coding-verification","worktree_policy":"auto","isolation_status":"active"}
+- 工序：**F-DA-C BLOCKED（等上游裁决，2026-12-03）**· 02 过审冻结（GATE2-R1 版 566 行为实现基准）· F-GATE1 PASS → 波次 50 双完成：F-DA-A **OK**（02 564 行）∥ F-TA-D **WARN**（重派 TA-1797116178678-149a1a79428fea32 完成；03 v1 定稿 226 行 59 TC 对齐 AC-1..17；RQ-9 全 pass+stale 落聚合表外、RQ-10 sessionStatus=failed 不在七值枚举，随 WARN 流 GATE2 仲裁）→ **F-GATE2 REWORK**（QA-1797117386600-ebf17decaa2b1f6b，pi 1/2 OK；唯一驳回 QA-G2-1 归 DA 不退需求；RQ-1~10 全闭环——RQ-9/RQ-10 与 D6 并案采纳且架构侧解决，无需回写需求；其余全过：FR 可编码粒度/现状证据/D1–D12/17-17 矩阵对账/★e2e 锚点齐备）→ DA 定向修订 **完成**（DA-1797123449817-7aa6ab89bd29fee3，pi 1/2 OK：①–④ 四处修订在盘（02 现 566 行，GATE2-R1 标注；§9 检测点②=存在性+逐文件内容 hash+无误伤论证、§4.4 L313、§6 L470 含 TC-407 锚、§10 L537；顺带采纳 OBS-G2-2/3/4）；01/03 mtime 零触碰）→ **F-GATE2 PASS**（复审 rounds=1，QA-1797123568437-73e1d72d6d45feb5 pi 1/2 OK；QA-G2-1 ①–④ 落实、四处一致零夹带零放宽；轻微观察=02 头无独立 R1 标注行不驳回）→ **F-DA-C 在途**（taskId DA-1797123713451-b70b1b2686f21b41，pi 1/2；worktree feature/023-coding-verification；含 RQ-1~10 决议、e2e 装配级断言 ★AC-3/5/11/12/13 硬要求、代码自评审、Conventional Commits+尾注、禁推送）（复审 rounds=1，QA-1797097941548-b397ab8c919cff1d pi 1/2 OK；QA-1/QA-2 均解决、AC 只补不降零夹带；ADV-1 建议性意见已转述 F-DA-A）→ **F-DA-A ∥ F-TA-D 同波在途**（完整路径下一对并行工序）；双完成后才派 F-GATE2（GATE1 只依赖 F-SA，不等 TA-C；TA-C OP 清单仅随 v1 流入 GATE2）| 状态：在途 | 下一步：**等上游裁决，编排者不动作**（不终止 %6、不清理 worktree、不重派 DA）。裁决后分支：【选流水线】用户停 %6 → 通知编排者 → worktree 清场（git checkout -- 全部修改恢复 base@ba8d106，28 文件混合态丢弃，只读证据已保全 /tmp/wt-023-mixed-snapshot/）→ DA 以 pi 续跑（断点=DA 自报步骤5入口复核+步骤6 e2e 断言+全量回归+提交；其域层 verify-acceptance/project-verify/delivery-report+46 绿测可自转录重建；CLI 预算继承，attempt 1/2 被外部碰撞打断不计故障）；【选 %6 会话】用户裁决 F4 终止 → 工件保留至 GATE2 PASS（01/02/03 已入库可复用）→ 编排者置 DONE-ABORTED 并终态汇报
+- 预算：GATE1 返工 1/2（已关闭）· GATE2 返工 1/2（首审 REWORK→修订→复审 PASS，关口关闭）· 修复 0/2
+- 关口证据：admission-GATE2.json（**复审版 conclusion=PASS**，failed_items=[]，rounds=1，快照 b8125270…；编排者复跑 verify=OK exit 0 采信）· admission-GATE1.json（复审版 conclusion=PASS，failed_items=[]，review_rounds_used=1，快照 53f5e252…；编排者复跑 verify=OK exit 0 采信；首审 REWORK 版已被复审版覆盖）
+- CLI 尝试：F-DA-C pi/pi attempt=1/2 **被外部碰撞打断（BLOCKED，非 CLI 故障非业务失败，预算不消耗）**（taskId DA-1797123713451-b70b1b2686f21b41，DA 自报双执行并行请求清场仲裁）；GATE2 复审 pi/pi attempt=1/2 OK（PASS）；GATE2 返工·DA 定向修订 pi/pi attempt=1/2 OK；GATE2 首审 pi/pi attempt=1/2 OK（REWORK 业务结论）；GATE1 复审 pi/pi attempt=1/2 **OK**（taskId QA-1797097941548-b397ab8c919cff1d，PASS）；F-DA-A pi/pi attempt=1/2 **OK**（taskId DA-1797098209400-05de4b778f03a248；02 在盘 564 行已抽查）；F-TA-D pi/pi attempt=1/2 **执行异常→重派完成/WARN**（旧 taskId TA-1797098208600-d0443283455d79dd 维持 needs_completion 异常留痕不采信；完成结论记在新 taskId TA-1797116178678-149a1a79428fea32 名下，桥接对账说明已核）（taskId TA-1797098208600-d0443283455d79dd：agent settle 但 4 次 write 工具调用全败——参数只含 content 键缺 path 键，单次调用输出超长被截断所致，非 pi CLI 故障；有价值的分析成果仅存转录：RQ-9 全 pass+stale 聚合态未定义、RQ-10 sessionStatus=failed 不在七值枚举）→ 同 CLI pi 带硬指令重派在途（新 taskId TA-1797116178678-149a1a79428fea32；硬指令=分段写/write 后 read 校验行数与结尾完整/先验后报；RQ-9/RQ-10 原文随任务下发自行验证；再失败切 codex 2/2）
+- 预算：GATE1 返工 0/2 · GATE2 返工 0/2 · 修复 0/2
+- 关口证据：无
+- CLI 尝试：F-SA primary=pi selected=pi attempt=1/2（在途，taskId SA-1797090669245-103538f759021553）；F-TA-C primary=pi selected=pi attempt=1/2（在途，taskId TA-1797090669176-ceaacf644ea4a4c9）；新工序无历史
+- 关键产物：01-requirements.md **冻结**（GATE1-R1 版，202 行）· 02-architecture.md **过审冻结**（GATE2-R1 版，566 行，实现基准）· 03-test-cases.md **v1 定稿**（226 行 59 TC，AC 覆盖矩阵无 P0/P1 缺口，RQ-1~10 清单）· 03-test-cases.md v0 草案在盘（189 行，FC-0~6 共 48 TC + RQ-1~8 附默认方案；OP 清单随 v1 定稿流入 GATE2）· context.json 在盘（校验 passed）
+- 提交区间：无（分支零提交；worktree 28 文件混合态待裁决处置）
+- 备注：QA 勘误备忘：编排者任务头引用 src/ops/self-repair/ 实为 src/chat/self-repair/（01-requirements.md 写法正确，无需改文档）。CHANGE_ID=023-coding-verification 显式指定（.eases/ 已清理为空，避免与 docs/specs/001-003 混淆），SA/TA 不得改号。全局硬约束随任务下发：装配不变量不可回退、TS erasable 语法、bash 白名单不经 shell、审批链不可绕过、验收规则及覆盖范围不能由模型自行调低（R4 明文）、新增集成能力须 test/e2e 装配级断言、禁推送/外部写入/购买、真实企微与真实 LLM 计费端点不可依赖（fake transport/loopback）、develop 整合留上游。文档（docs/specs、.eases）用项目根主检出，代码工序用 worktree（既有分树偏差）。
 
 ## F1 001-tools-foundation 【DONE：GATE3 PASS，待合并】
 
@@ -112,6 +134,17 @@
 
 | 时间 | 波次 | slug | 工序 | taskId | 结论 |
 |------|------|------|------|--------|------|
+| 46 | 023-coding-verification | F-SA ∥ F-TA-C | SA-1797090669245-103538f759021553 / TA-1797090669176-ceaacf644ea4a4c9 | 双 OK（pi 1/2）；SA=01+context.json，TA-C=03 v0（48TC+RQ-8） |
+| 47 | 023-coding-verification | F-GATE1 | QA-1797091110400-db879392b354b2dd | **REWORK**（pi 1/2，rounds=0；QA-1/QA-2；verify OK 881d0ea9 编排者采信） |
+| 48 | 023-coding-verification | F-SA 返工轮 1 | SA-1797097758909-9bd064d51c9e2624 | SA OK（pi 1/2；AC-16/17+映射表落盘已抽查，定向修订确认） |
+| 49 | 023-coding-verification | F-GATE1 复审 | QA-1797097941548-b397ab8c919cff1d | **PASS**（pi 1/2，rounds=1；verify OK 53f5e252 编排者采信；ADV-1 建议性转 DA） |
+| 50 | 023-coding-verification | F-DA-A ∥ F-TA-D | DA-1797098209400-05de4b778f03a248 / TA-1797098208600-d0443283455d79dd | DA-A 在途（pi 1/2）；TA-D **执行异常**：4 次 write 全败（单次超长截断缺 path 键），v1 未落盘盘上仍 v0，WARN 标记不作数 → 带分段写硬指令 pi 重派 |
+| 50R | 023-coding-verification | F-TA-D 重派 | TA-1797116178678-149a1a79428fea32 | **TAD WARN**（pi 重派 1/2；03 v1 226 行/59TC 在盘已核；RQ-9/10 待 GATE2 仲裁） |
+| 50A | 023-coding-verification | F-DA-A | DA-1797098209400-05de4b778f03a248 | DA-DESIGN OK（pi 1/2；02 564 行在盘；ADV-1 已处置；GATE2 重点项 D6/Q4/OBS-1/§10 已记录待转述） |
+| 51 | 023-coding-verification | F-GATE2 join | QA-1797117386600-ebf17decaa2b1f6b | **REWORK**（pi 1/2，rounds=0；QA-G2-1 归 DA；RQ-1~10 全闭环；verify OK 781b9fe2 采信） |
+| 52 | 023-coding-verification | F-GATE2 返工·DA 定向修订 | DA-1797123449817-7aa6ab89bd29fee3 | DA-DESIGN OK（pi 1/2；四处修订在盘已抽查，01/03 零触碰） |
+| 53 | 023-coding-verification | F-GATE2 复审 | QA-1797123568437-73e1d72d6d45feb5 | **PASS**（pi 1/2，rounds=1；verify OK b8125270 编排者采信） |
+| 54 | 023-coding-verification | F-DA-C | DA-1797123713451-b70b1b2686f21b41 | **BLOCKED**（双执行碰撞：pane %6 ease 流程同 CHANGE_ID 写同一 worktree；28 文件混合零提交；等上游裁决，编排者冻结动作） |
 | 16 | 001-tools-foundation | GATE3 | QA-1796197794292-5ced1c978fa55341 | **PASS**：AC 全满足，verify OK 83dfbc1a… |
 | — | 001-tools-foundation | 待合并 | — | 第 1 位：7dda314b..e2a1bc7 → develop |
 | 17 | 002-tools-common-operations | worktree 准入 | — | created：基=A 分支 e2a1bc7，规范根，树干净 |

@@ -15,8 +15,9 @@ import { log } from "../src/infra/logger.ts";
  *   后写者在版本检查处失配被拒）。
  * - 检查点：写入前对受影响文件快照（capture），顺序固定 beforeManagedWrite → capture → 实际写；
  *   capture 失败即拒绝本次写入（fail-closed，不出现「已写无快照」）。
- * - 回退 rollback：仅恢复本会话受管写入过的文件；写入后 sha 与检查点记录的 postSha 不符
- *   （回退窗口后被修改——含后续受管写入）→ 保留用户版本并逐文件列明。
+ * - 回退 rollback：仅恢复本会话（或持久化任务记录，BRD-025 R4）受管写入过的文件；
+ *   写入后 sha 与检查点记录的 postSha 不符（回退窗口后被修改——含后续受管写入）→
+ *   保留用户版本并逐文件列明。
  * - 存储：`<stateDir>/tmp/checkpoints/<sanitizeId(workspaceRoot)>/<seq>/`（manifest.json 0600
  *   原子写 + files/）；每工作区保留最近 maxFiles 份或 maxTotalBytes 总量（先到先淘汰 FIFO），
  *   写入时惰性淘汰；目录在 `<stateDir>/tmp` 下自然受 3 天 tmp-cleanup 约束。
@@ -52,7 +53,23 @@ function sha256Of(data: Buffer | string): string {
 export interface RollbackOutcome {
 	restored: Array<{ path: string; checkpointId: string }>;
 	keptUserVersion: Array<{ path: string; reason: string }>;
+	/** 检查点之后新建的文件（回退不删除——展示层列出，保留用户现场）。 */
+	createdAfter: Array<{ path: string; note: string }>;
 	checkpointId?: string;
+}
+
+/**
+ * BRD-025 R4 持久化回退依据：本会话内存不足（续跑/重启后的新会话）时，
+ * 由任务记录提供「检查点 → 写后 sha」与受管写入资格；两个来源并集生效，
+ * 都缺失的检查点按「恢复受限」逐文件明示（不伪称可回退）。
+ */
+export interface PersistedRollbackView {
+	/** checkpointId\0relPath → 该次写入后的内容 sha。 */
+	postSha: (checkpointId: string, relPath: string) => string | undefined;
+	/** 该路径受过管写入（回退资格）。 */
+	isManagedPath: (relPath: string) => boolean;
+	/** 本任务全部受管写入路径（「检查点之后新建」展示用）。 */
+	managedPaths: () => string[];
 }
 
 export class WorkspaceStateManager {
@@ -224,55 +241,118 @@ export class WorkspaceStateManager {
 		}
 	}
 
-	/**
-	 * 回退：仅恢复本会话受管写入过的文件；逐文件判定「当前 sha == 检查点记录的写入后 sha」
-	 * → 恢复为检查点版本；不符（窗口后被外部修改）→ 保留用户版本并列入 keptUserVersion。
-	 * 回退本身也是受管写入（调用方先对恢复目标 capture——语义上恢复即写）。
-	 */
-	rollback(root: string, checkpointId?: string): Promise<RollbackOutcome> {
-		return Promise.resolve(this.rollbackSync(root, checkpointId));
+	/** 检查点实体是否可回退（manifest + files/ 在位；被 tmp-cleanup 清理 → 恢复受限）。 */
+	checkpointAvailable(root: string, checkpointId: string): boolean {
+		try {
+			const manifest = JSON.parse(fs.readFileSync(path.join(this.workspaceDir(root), String(Number(checkpointId)), "manifest.json"), "utf8")) as CheckpointManifest;
+			return manifest.schemaVersion === 1 && Array.isArray(manifest.files);
+		} catch {
+			return false;
+		}
 	}
 
-	private rollbackSync(root: string, checkpointId?: string): RollbackOutcome {
+	private loadManifest(root: string, checkpointId?: string): { manifest: CheckpointManifest; checkpointId: string } | { error: string } {
 		const dir = this.workspaceDir(root);
 		const target = checkpointId ?? this.listCheckpoints(root)[0]?.checkpointId;
-		if (!target) return { restored: [], keptUserVersion: [] };
-		let manifest: CheckpointManifest;
+		if (!target) return { error: "没有可用的检查点。" };
 		try {
-			manifest = JSON.parse(fs.readFileSync(path.join(dir, String(Number(target)), "manifest.json"), "utf8")) as CheckpointManifest;
+			const manifest = JSON.parse(fs.readFileSync(path.join(dir, String(Number(target)), "manifest.json"), "utf8")) as CheckpointManifest;
+			return { manifest, checkpointId: String(manifest.seq) };
 		} catch {
-			return { restored: [], keptUserVersion: [{ path: "*", reason: `检查点 ${target} 不存在或已淘汰` }] };
+			return { error: `检查点 ${target} 不存在或已过清理期（仅存变更记录，无法回退）。` };
 		}
-		const restored: RollbackOutcome["restored"] = [];
-		const keptUserVersion: RollbackOutcome["keptUserVersion"] = [];
+	}
+
+	/** 回退判定（内存 postSha 与持久化记录并集；仅 manifest 内有预映像的文件可恢复）。 */
+	private rollbackPlan(
+		root: string,
+		manifest: CheckpointManifest,
+		persisted?: PersistedRollbackView,
+	): { restore: Array<{ path: string; postSha: string }>; kept: Array<{ path: string; reason: string }>; created: string[] } {
+		const restore: Array<{ path: string; postSha: string }> = [];
+		const kept: Array<{ path: string; reason: string }> = [];
+		const manifestPaths = new Set(manifest.files.map((entry) => entry.path));
 		for (const entry of manifest.files) {
-			const key = this.key(root, entry.path);
-			if (!this.managedWrites.has(key)) {
-				keptUserVersion.push({ path: entry.path, reason: "本会话未受管写入过（不在回退资格内）" });
+			const inMemoryManaged = this.managedWrites.has(this.key(root, entry.path));
+			if (!inMemoryManaged && !(persisted?.isManagedPath(entry.path) ?? false)) {
+				kept.push({ path: entry.path, reason: "本会话/任务记录均未受管写入过（不在回退资格内）" });
 				continue;
 			}
 			const current = this.currentSha(root, entry.path);
-			const postSha = this.postWriteShas.get(`${manifest.seq}\u0000${entry.path}`);
+			const postSha = this.postWriteShas.get(`${manifest.seq}\u0000${entry.path}`) ?? persisted?.postSha(String(manifest.seq), entry.path);
 			if (current !== null && postSha !== undefined && current === postSha) {
-				try {
-					const content = fs.readFileSync(path.join(dir, String(manifest.seq), "files", entry.file));
-					fs.writeFileSync(path.join(root, entry.path), content, { mode: 0o600 });
-					// 回退后 base 与窗口绑定：恢复为检查点版本（其内容 sha = entry.sha256）。
-					this.bases.set(key, entry.sha256);
-					this.postWriteShas.set(`${manifest.seq}\u0000${entry.path}`, entry.sha256);
-					restored.push({ path: entry.path, checkpointId: String(manifest.seq) });
-				} catch (err) {
-					keptUserVersion.push({ path: entry.path, reason: `恢复写入失败：${readableError(err)}` });
-				}
+				restore.push({ path: entry.path, postSha });
 			} else {
-				keptUserVersion.push({
+				kept.push({
 					path: entry.path,
 					reason: postSha === undefined
-						? "写入后状态记录缺失（会话状态不可证实）"
-						: "回退窗口后被修改（保留用户版本）",
+						? "写入后状态记录缺失（内存与持久化记录均不足，恢复受限）"
+						: current === null ? "文件已被外部删除（保留现状）" : "回退窗口后被修改（保留用户版本）",
 				});
 			}
 		}
-		return { restored, keptUserVersion, checkpointId: String(manifest.seq) };
+		// 检查点之后新建/变更的文件（无预映像，回退不删除）：内存写族 ∪ 持久化记录路径。
+		const created = new Set<string>();
+		for (const [key] of this.postWriteShas) {
+			const [, relPath] = key.split("\u0000");
+			if (!manifestPaths.has(relPath)) created.add(relPath);
+		}
+		if (persisted) {
+			for (const relPath of persisted.managedPaths()) {
+				if (!manifestPaths.has(relPath)) created.add(relPath);
+			}
+		}
+		return { restore, kept, created: [...created] };
+	}
+
+	/**
+	 * 回退预览（R4）：不写盘，逐文件给出「将恢复 / 保留用户版本 / 新建不删」分类；
+	 * 持久化记录缺失的检查点明示恢复受限。
+	 */
+	previewRollback(root: string, checkpointId?: string, persisted?: PersistedRollbackView): RollbackOutcome {
+		if (!this.enabled) return { restored: [], keptUserVersion: [{ path: "*", reason: "检查点已关闭（checkpoints.enabled=false）：无回退能力" }], createdAfter: [] };
+		const loaded = this.loadManifest(root, checkpointId);
+		if ("error" in loaded) return { restored: [], keptUserVersion: [{ path: "*", reason: loaded.error }], createdAfter: [] };
+		const plan = this.rollbackPlan(root, loaded.manifest, persisted);
+		return {
+			restored: plan.restore.map((entry) => ({ path: entry.path, checkpointId: loaded.checkpointId })),
+			keptUserVersion: plan.kept,
+			createdAfter: plan.created.map((relPath) => ({ path: relPath, note: "检查点时不存在（任务期间新建）——回退不自动删除" })),
+			checkpointId: loaded.checkpointId,
+		};
+	}
+
+	/**
+	 * 回退：仅恢复受管写入过的文件（内存会话状态 ∪ 持久化任务记录）；逐文件判定
+	 * 「当前 sha == 检查点写入后 sha」→ 恢复为检查点版本；不符（窗口后被外部修改）
+	 * → 保留用户版本并逐文件列明。回退本身也是受管写入（调用方先对恢复目标 capture）。
+	 */
+	rollback(root: string, checkpointId?: string, persisted?: PersistedRollbackView): Promise<RollbackOutcome> {
+		return Promise.resolve(this.rollbackSync(root, checkpointId, persisted));
+	}
+
+	private rollbackSync(root: string, checkpointId?: string, persisted?: PersistedRollbackView): RollbackOutcome {
+		const dir = this.workspaceDir(root);
+		const loaded = this.loadManifest(root, checkpointId);
+		if ("error" in loaded) return { restored: [], keptUserVersion: [{ path: "*", reason: loaded.error }], createdAfter: [] };
+		const { manifest } = loaded;
+		const plan = this.rollbackPlan(root, manifest, persisted);
+		const restored: RollbackOutcome["restored"] = [];
+		const keptUserVersion: RollbackOutcome["keptUserVersion"] = plan.kept;
+		const createdAfter: RollbackOutcome["createdAfter"] = plan.created.map((relPath) => ({ path: relPath, note: "检查点时不存在（任务期间新建）——回退不自动删除" }));
+		for (const target of plan.restore) {
+			const entry = manifest.files.find((file) => file.path === target.path)!;
+			try {
+				const content = fs.readFileSync(path.join(dir, String(manifest.seq), "files", entry.file));
+				fs.writeFileSync(path.join(root, entry.path), content, { mode: 0o600 });
+				// 回退后 base 与窗口绑定：恢复为检查点版本（其内容 sha = entry.sha256）。
+				this.bases.set(this.key(root, entry.path), entry.sha256);
+				this.postWriteShas.set(`${manifest.seq}\u0000${entry.path}`, entry.sha256);
+				restored.push({ path: entry.path, checkpointId: String(manifest.seq) });
+			} catch (err) {
+				keptUserVersion.push({ path: entry.path, reason: `恢复写入失败：${readableError(err)}` });
+			}
+		}
+		return { restored, keptUserVersion, createdAfter, checkpointId: String(manifest.seq) };
 	}
 }

@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | **已实现（2026-12-13；macOS 全绿——单测 11 + e2e 装配级断言 2（工具可见性/只读子会话/范围一致/回执落盘/afterCoding 钩子）；BRD-023 验证回执集成 fail-open，023 未合入时明示「未验证」）** |
 | 关联 | [BRD-003](003-coding-task-routing.md)、[BRD-005](005-task-work-order.md)、[BRD-023](023-coding-verification.md)、[BRD-024](024-project-understanding.md) |
 
 ## 1. 背景与目标

@@ -355,6 +355,8 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	},
 	jobs: { maxActive: INT_IN(1, 16), timeoutMs: INT_IN(1000, 7_200_000), ringBufferBytes: INT_IN(64 * 1024, 2 * 1024 * 1024), spillEnabled: BOOL },
 	checkpoints: { enabled: BOOL, maxFiles: INT_IN(1, 100), maxTotalBytes: INT_IN(1024 * 1024, 256 * 1024 * 1024) },
+	// BRD-025 R6：编码任务记录保留期（0=关）与每 chat 已结束记录限额。
+	codingTasks: { retentionDays: INT_IN(0, 3650), maxPerChat: INT_IN(1, 100) },
 	panel: { maxActiveTasks: INT_IN(1, 500), retentionDays: INT_IN(1, 365), dueActions: BOOL },
 	agents: { maxParallelSubtasks: INT_IN(1, 4) },
 	// ---- BRD-008 C 批新段（02 §5.1；fail-closed；开关缺省 false = B 缺省面逐字回归）----

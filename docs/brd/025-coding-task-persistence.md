@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | 已实现（2026-12-13；`src/chat/coding-task-store.ts` + `coding-agent.ts` 续跑核账 + `pi-coding.ts` multi_patch/checkpoint_manage） |
 | 关联 | [BRD-003](003-coding-task-routing.md)、[BRD-005](005-task-work-order.md)、[BRD-023](023-coding-verification.md) |
 
 ## 1. 背景与目标

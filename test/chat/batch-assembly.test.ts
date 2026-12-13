@@ -57,7 +57,7 @@ test("编码子会话：工作区七工具 + B 增补五工具；0 web/MCP/委�
 		for (const sdkTool of ["read", "write", "edit", "ls", "find", "grep", "bash"]) {
 			assert.ok(declared.includes(sdkTool), `SDK 七工具：${sdkTool}`);
 		}
-		for (const extended of ["patch", "checkpoint_rollback", "process_manage", "execute_code", "tool_result_read"]) {
+		for (const extended of ["patch", "multi_patch", "checkpoint_manage", "checkpoint_rollback", "process_manage", "execute_code", "tool_result_read"]) {
 			assert.ok(declared.includes(extended), `B 增补：${extended}`);
 		}
 		assert.ok(!declared.includes("web_search") && !declared.includes("delegate_task") && !declared.includes("task_panel"), "子会话 0 web/委派/面板（宿主分配范围）");

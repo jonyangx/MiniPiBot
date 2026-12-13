@@ -9,6 +9,7 @@ import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
 import type { MemoryAdmin } from "./memory-admin.ts";
 import { installSkill } from "./skill-install.ts";
+import { REVIEW_USAGE } from "./code-review.ts";
 import { createMemoryCommand } from "./memory-command.ts";
 import { type CorrectionLearning } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
@@ -94,7 +95,7 @@ export interface CommandContext {
 	/** BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因）；注入后 /status 显示 Backend 行。 */
 	backendStatus?: () => Promise<string>;
 	/** 角色化模型状态（多模型自适应切换 + 故障转移）；注入后 /status 显示 Model-Roles 行。 */
-	roleModels?: () => { vision?: string; imageGen?: string; fallback?: string; visionValid: boolean; imageGenReady: boolean; fallbackValid: boolean };
+	roleModels?: () => { vision?: string; imageGen?: string; fallback?: string; review?: string; visionValid: boolean; imageGenReady: boolean; fallbackValid: boolean; reviewValid: boolean };
 }
 
 export interface BotCommand {
@@ -175,7 +176,8 @@ const statusCommand: BotCommand = {
 			const vision = roles.vision ? `${roles.vision}${roles.visionValid ? "" : "（无效：不在模型目录或未声明 image 输入，回退默认模型）"}` : "未配置（图片走附件流程）";
 			const imageGen = roles.imageGen ? `${roles.imageGen}${roles.imageGenReady ? "" : "（未生效：需 media.enabled=true 且 provider 条目 baseUrl/apiKey 有效）"}` : "未配置";
 			const fallback = roles.fallback ? `${roles.fallback}${roles.fallbackValid ? "" : "（无效：不在模型目录，故障转移未启用）"}` : "未配置";
-			lines.push(`Model-Roles: vision=${vision} · imageGen=${imageGen} · fallback=${fallback}`);
+			const review = roles.review ? `${roles.review}${roles.reviewValid ? "" : "（无效：不在模型目录，评审回退当前模型）"}` : "未配置";
+			lines.push(`Model-Roles: vision=${vision} · imageGen=${imageGen} · fallback=${fallback} · review=${review}`);
 		}
 		if (ctx.trust) {
 			lines.push(`Trust:       ${ctx.trust === "none" ? "none（仅对话与记忆；发送「配对」可申请管理员）" : ctx.trust}`);
@@ -258,6 +260,21 @@ const workCommand: BotCommand = {
 	},
 };
 
+// BRD-025 R2：/code 子命令（status/diff/checkpoints/resume/cancel/rollback）。
+// 与自由任务文本的兼容边界：子命令词后必须紧跟词边界；参数非任务 id 形态时
+// 回落自由任务解析（如「/code diff 两个模块的性能差异」仍是 pi 编码任务）。
+// 注意：body 已剥 "/code" 前缀（execute 内 slice），正则只匹配子命令词。
+const CODE_SUBCOMMAND = /^(status|diff|checkpoints|resume|cancel|rollback)\b(?:\s+([\s\S]*))?$/i;
+const CODE_SUB_USAGE = [
+	"任务子命令：",
+	"  /code status [任务id] — 查看最近（或指定）编码任务的恢复面",
+	"  /code diff [任务id] — 逐文件变更对账（已确认/冲突/缺失/已还原）",
+	"  /code checkpoints [任务id] — 检查点列表与回退可用性",
+	"  /code rollback [任务id] <检查点> [--yes] — 回退预览；--yes 执行",
+	"  /code resume [任务id] [--confirm] — 从已确认边界续跑（--confirm 确认漂移/未知副作用）",
+	"  /code cancel <任务id> — 结束任务（不再续跑）",
+].join("\n");
+
 const codeCommand: BotCommand = {
 	matches: (text) => /^\/code(?:\s|$)/.test(text.trim()),
 	barrier: true,
@@ -265,7 +282,24 @@ const codeCommand: BotCommand = {
 		if (!ctx.coding || ctx.isGroup) return codingDenied;
 		const engines = ctx.coding.availableEngines?.() ?? ["pi", "claude", "agy"];
 		const body = text.trim().slice("/code".length).trim();
-		if (!body) return `用法：/code <任务> 或 /code --engine <${engines.join("|")}> <任务>`;
+		if (!body) return `用法：/code <任务> 或 /code --engine <${engines.join("|")}> <任务>\n${CODE_SUB_USAGE}`;
+		const sub = CODE_SUBCOMMAND.exec(body);
+		if (sub) {
+			const [, verb, rawArg = ""] = sub;
+			const arg = rawArg.replace(/--(?:confirm|yes)\b/gi, "").trim();
+			const flags = { confirm: /--confirm\b/i.test(rawArg), yes: /--yes\b/i.test(rawArg) };
+			if (!ctx.coding.taskCommand) return `${ICON.warn} 任务持久化入口未启用（编码面被关闭）。`;
+			// 任务 id 形态校验：非 id 形态参数一律回落自由任务流（兼容「/code resume 重构 xx」
+			// 「/code diff 两个模块的性能差异」这类任务文本；空参数/纯数字检查点号按子命令处理）。
+			const first = arg.split(/\s+/)[0] ?? "";
+			const idLike = arg === "" || /^(ct-[0-9a-z]+-[0-9a-f]+|[0-9]+)$/i.test(first);
+			if (idLike) {
+				try {
+					return await ctx.coding.taskCommand(verb.toLowerCase(), arg, flags);
+				} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
+			}
+			// 非 id 形态：落入下方自由任务解析（engine=pi 默认）。
+		}
 		const explicit = /^--engine(?:\s|=|$)/.test(body);
 		const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(body);
 		const engine = match?.[1]?.toLowerCase() ?? (explicit ? "" : "pi");
@@ -276,6 +310,19 @@ const codeCommand: BotCommand = {
 			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal });
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
 			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal }) : "Pi 编码会话未启用。";
+		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
+	},
+};
+const reviewCommand: BotCommand = {
+	matches: (text) => /^\/review(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.coding || ctx.isGroup) return codingDenied;
+		if (!ctx.coding.review) return `${ICON.warn} 评审入口未启用（编码面被关闭）。`;
+		const target = text.trim().slice("/review".length).trim();
+		if (target === "--help" || target === "-h") return REVIEW_USAGE;
+		try {
+			return await ctx.coding.review(target, { signal: ctx.signal });
 		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };
@@ -505,7 +552,7 @@ export function commitmentCommand(commitments: CommitmentTracker): BotCommand {
 /** 默认命令注册表。 */
 
 export function defaultCommands(): BotCommand[] {
-	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, fetchCommand, docCommand, packCommand];
+	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, reviewCommand, fetchCommand, docCommand, packCommand];
 }
 
 /* ---------------- 问候直答（不调模型，2026-12-07 用户需求） ---------------- */

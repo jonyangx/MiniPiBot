@@ -286,11 +286,11 @@ export function enableModel(stateDir: string, provider: string, modelId: string)
 /* ---------------- 角色化模型键（多模型自适应切换 2026-12） ---------------- */
 
 /**
- * 设置角色化模型键（config.json models.vision / models.imageGen / models.fallback，值 "provider/id"）。
+ * 设置角色化模型键（config.json models.vision / models.imageGen / models.fallback / models.review，值 "provider/id"）。
  */
 export function setRoleModel(
 	stateDir: string,
-	role: "vision" | "imageGen" | "fallback",
+	role: "vision" | "imageGen" | "fallback" | "review",
 	modelsPath: string,
 	provider: string,
 	modelId: string,
@@ -319,6 +319,7 @@ export function setRoleModel(
 		vision: "视觉模型（图片理解）",
 		imageGen: "图片生成模型",
 		fallback: "fallback 模型（主模型不可用时故障转移，会话黏贴）",
+		review: "独立评审模型（BRD-026 代码评审子会话）",
 	};
 	return {
 		action: "set",
@@ -330,7 +331,7 @@ export function setRoleModel(
 }
 
 /** 清除角色化模型键（config.json models.<role>；段/键不存在时幂等）。 */
-export function clearRoleModel(stateDir: string, role: "vision" | "imageGen" | "fallback"): SetupResult {
+export function clearRoleModel(stateDir: string, role: "vision" | "imageGen" | "fallback" | "review"): SetupResult {
 	updateRuntimeSection(stateDir, "models", (cur) => {
 		if (!cur || typeof cur !== "object" || Array.isArray(cur)) return cur;
 		const base = { ...(cur as Record<string, unknown>) };

@@ -24,6 +24,7 @@ import { executeShellScript } from "../../tools/script-shell.ts";
 import { sweepCodingJobs } from "../../tools/job-process.ts";
 import { WorkflowManager, describeSchedule } from "./cronjob-manage.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
+import { createCodingTaskPruner } from "../chat/coding-task-store.ts";
 import { createSessionPruner } from "./session-retention.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
@@ -200,6 +201,8 @@ export function startSweeper(opts: {
 	const codingBackend = resolveCodingBackend(config);
 	const globalMemoryChanged = createGlobalMemoryWatch(config);
 	const sessionPruner = createSessionPruner(config, router);
+	// BRD-025 R6：编码任务记录保留期清理（与 session/tmp 同一低峰时刻，独立去重）。
+	const codingTaskPruner = createCodingTaskPruner(config);
 
 	return setInterval(() => {
 		sweepCodingJobs(config);
@@ -217,6 +220,7 @@ export function startSweeper(opts: {
 		memoryCandidates.sweep();
 		void Promise.resolve(tempCleaner.maybeRun()).catch((err: unknown) => log.warn("[tmp-cleanup] run failed:", err));
 		void Promise.resolve(sessionPruner.maybeRun()).catch((err: unknown) => log.warn("[session-retention] run failed:", err));
+		void Promise.resolve(codingTaskPruner.maybeRun()).catch((err: unknown) => log.warn("[coding-tasks] retention run failed:", err));
 		// BRD-017 R2：usage/血缘每轮进内存，这里节流落盘（60s 一次 SD 写，写放大保护）。
 		void Promise.resolve(sessionIndex?.flush()).catch((err: unknown) => log.warn("[session-index] flush failed:", err));
 		void Promise.resolve(codingBackend.sweep?.()).catch((err: unknown) => log.warn("[coding-backend] sweep failed:", err));

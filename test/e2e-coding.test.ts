@@ -1,7 +1,7 @@
 /** 编码工具、工作区约束与多阶段工作单的装配级验证。 */
 
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import { buildChatToolset, createChatResource, trustFor } from "../src/chat/asse
 import { ApprovalGate } from "../src/chat/approval.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
-import type { CodingSessionFactory } from "../src/chat/coding-agent.ts";
+import { runPiCodingTurn, type CodingSessionFactory } from "../src/chat/coding-agent.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { type CommandContext } from "../src/chat/commands.ts";
 import type { TaskWorkOrders } from "../src/chat/task-workorder.ts";
@@ -43,6 +43,41 @@ function codingSessionStub(customTools: StubTool[], script: (tool: (name: string
 		messages: () => [],
 	} as unknown as TurnSession;
 }
+
+test("BRD-024 project tools are deferred and discoverable in a real read-only coding session", async (t) => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-project-discovery-"));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const config = fakeConfig(state);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "demo:u:admin");
+	writeFileSync(path.join(workspace.root(), "package.json"), '{"main":"app.ts"}');
+	const { createCodingInvocation } = await import("../src/chat/tool-assembly.ts");
+	const coding = createCodingInvocation(config, { botId: "demo", subject: "admin", chatKey: "demo:u:admin", entry: "wecom" });
+	const result = await runPiCodingTurn({ config, runtime, workspace, coding: () => coding }, "Understand this project", {
+		readOnly: true,
+		createSession: async (options) => {
+			const session = await createBotSession(options);
+			try {
+				const names = session.getActiveToolNames();
+				assert.ok(names.includes("tool_search"));
+				assert.match(session.systemPrompt, /project_inspect、git_inspect、repo_map 或 symbol_search/);
+				assert.match(session.systemPrompt, /文本命中仅作为候选/);
+				for (const name of ["project_inspect", "git_inspect", "repo_map", "symbol_search", "bash", "write"]) {
+					assert.ok(!names.includes(name), name);
+				}
+				const tools = () => stubTools(session.agent.state.tools);
+				await tools().find((tool) => tool.name === "tool_search")!.execute("search", { query: "project_inspect", limit: 1 });
+				assert.ok(session.getActiveToolNames().includes("project_inspect"));
+				const summary = await tools().find((tool) => tool.name === "project_inspect")!.execute("inspect", {});
+				assert.match(JSON.stringify(summary), /app\.ts/);
+			} finally {
+				await session.dispose();
+			}
+			return codingSessionStub([], async () => {}, "Project inspected");
+		},
+	});
+	assert.equal(result.status, "ok");
+});
 
 test("e2e: trusted chats get Pi coding tools and external engines require a host command", { ...skipUnless(hasUnixShell && canSymlink, "fake 引擎是 /bin/sh 脚本且用例需要 symlink 能力（POSIX）") }, async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-coding-"));
@@ -80,7 +115,13 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 			assert.match(JSON.stringify(denied), /"isError":true/);
 		}
 	};
-	const factory: CodingSessionFactory = async (opts) => codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
+	const factory: CodingSessionFactory = async (opts) => {
+		// BRD-025 R2/R5：multi_patch / checkpoint_manage 进编码子会话（受管变更集与检查点管理）。
+		const declared = (opts.customTools ?? []).map((tool) => (tool as { name: string }).name);
+		assert.ok(declared.includes("multi_patch"), "multi_patch 进子会话");
+		assert.ok(declared.includes("checkpoint_manage"), "checkpoint_manage 进子会话");
+		return codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
+	};
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset, codingSessionFactory: factory });
 	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
 	try {
@@ -91,6 +132,10 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		for (const name of ["read", "write", "edit", "grep", "find", "ls", "bash"]) assert.ok(!tools.includes(name), `主会话不直接持有 ${name}`);
 		assert.ok(!tools.includes("claude_code"));
 		assert.ok(typeof resource.coding?.runPi === "function", "/code pi 宿主直委派入口");
+		// BRD-025：coding_resume 进 privileged 工具面；/code 任务子命令宿主入口接线；无任务时统一零数据。
+		assert.ok(tools.includes("coding_resume"), "coding_resume 注入（BRD-025）");
+		assert.ok(typeof resource.coding?.taskCommand === "function", "/code 任务子命令宿主入口（BRD-025）");
+		assert.match(await router.handle(key, "/code status", meta), /任务不存在或无权访问/, "无任务时统一零数据回复");
 		assert.match(session.systemPrompt, /pi_code_agent/, "R1 路由规则注入系统提示");
 		assert.match(await router.handle(key, "/work", meta), /scratch/);
 		assert.match(await router.handle(key, "/work project", meta), /project/);
@@ -107,6 +152,15 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.match(reply, /index\.txt ready/);
 		assert.equal((resource.session as AgentSession).messages.length, 0, "R2：编码过程不进主会话 transcript");
 		assert.equal(readFileSync(path.join(project, "index.txt"), "utf8"), "hello MiniPiBot");
+		{
+			// BRD-025：委派自动建任务记录（受管写入进 changes/checkpoints）；/code status 宿主侧对账可见。
+			const status = await router.handle(key, "/code status", meta);
+			assert.match(status, /ct-[0-9a-z]+-[0-9a-f]+/, "委派自动建任务记录（BRD-025）");
+			assert.match(status, /已完成/, "正常收尾任务状态 completed");
+			assert.match(status, /1 已确认/, "变更面对账计数");
+			// 文件级明细走 /code diff。
+			assert.match(await router.handle(key, "/code diff", meta), /index\.txt/, "diff 对账含受管写入产物");
+		}
 		assert.throws(() => readFileSync(path.join(project, "claude.txt")), { code: "ENOENT" });
 		assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
 		{
@@ -702,4 +756,120 @@ test("BRD-023: 真实编码入口结算工具审计并按宿主验证推进阶�
 	const stale = await projectVerify.execute("verify", { rerun: false }) as { details: { acceptance: string }; content: unknown };
 	assert.equal(stale.details.acceptance, "unverified");
 	assert.match(JSON.stringify(stale.content), /证据过期/);
+});
+
+/* ---------------- BRD-026 独立代码评审（装配级断言：工具可见性 + 只读子会话 + /review 直答） ---------------- */
+
+/** 捕获 prompt 的评审子会话 stub（codingSessionStub 不透传 prompt 参数）。 */
+function reviewSessionStub(_customTools: StubTool[], reply: string, onPrompt?: (prompt: string) => void): TurnSession {
+	let listener: ((event: unknown) => void) | undefined;
+	return {
+		subscribe: (fn: (event: unknown) => void) => { listener = fn; return () => { listener = undefined; }; },
+		prompt: async (input: unknown) => {
+			onPrompt?.(String((input as { text?: unknown }).text ?? input ?? ""));
+			listener?.({ type: "message_end", message: { role: "assistant", content: reply } });
+		},
+		abort: async () => {},
+		waitForIdle: async () => {},
+		dispose: async () => {},
+		messages: () => [],
+	} as unknown as TurnSession;
+}
+
+function gitIn(root: string, args: string[]): string {
+	return execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: root, encoding: "utf8" });
+}
+
+test("e2e: BRD-026 code_review 注入 privileged 会话；/review 宿主采集差异 + 只读子会话 + 回执落盘", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-review-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "local:u:operator");
+	const root = workspace.root();
+	gitIn(root, ["init", "-b", "main"]);
+	writeFileSync(path.join(root, "app.ts"), "const a = 1;\n");
+	execFileSync("git", ["add", "."], { cwd: root });
+	gitIn(root, ["commit", "-m", "base"]);
+	writeFileSync(path.join(root, "staged.ts"), "export const b = 2;\n");
+	execFileSync("git", ["add", "staged.ts"], { cwd: root });
+	writeFileSync(path.join(root, "app.ts"), "const a = 1;\nconst edited = true;\n");
+	writeFileSync(path.join(root, "fresh.txt"), "untracked\n");
+
+	let capturedPrompt = "";
+	let reviewedToolNames: string[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		reviewedToolNames = (opts.customTools ?? []).map((tool) => tool.name);
+		return reviewSessionStub(stubTools(opts.customTools ?? []), "评审结论：通过（无发现）", (prompt) => { capturedPrompt = prompt; });
+	};
+	const resource = await createChatResource(config, runtime, {
+		key: "local:u:operator", meta: { fromUserid: "operator", isGroup: false }, trust: "operator", toolset: buildChatToolset(config), codingSessionFactory: factory,
+	});
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 2, timeoutMs: 1000, create: async () => resource });
+	t.after(async () => {
+		try { await resource.session.dispose(); } finally { resource.shutdown?.(); }
+	});
+	const meta = { isGroup: false, fromUserid: "operator" };
+	// 装配级工具可见性：code_review 与 pi_code_agent 同注入面（privileged 编码会话）。
+	const tools = (resource.session as AgentSession).getActiveToolNames();
+	assert.ok(tools.includes("code_review"), "BRD-026 code_review 应注入 privileged 会话");
+	assert.ok(tools.includes("pi_code_agent"));
+	// /review 默认当前变更：宿主采集差异注入只读子会话，报告头为确定性范围声明。
+	const report = await router.handle("local:u:operator", "/review", meta);
+	assert.match(report, /评审范围：基线 HEAD@[0-9a-f]+；含暂存 1 文件 \+ 未暂存 1 文件 \+ 未跟踪 1 文件/);
+	assert.match(report, /评审结论：通过/);
+	// 子会话工具集仅只读检索：物理移除写入与执行面（R2 验收）。
+	assert.ok(reviewedToolNames.includes("read"), "评审子会话应持 read");
+	for (const banned of ["write", "edit", "bash", "process_manage", "execute_code", "checkpoint_rollback", "patch", "pi_code_agent"]) {
+		assert.ok(!reviewedToolNames.includes(banned), `评审子会话不得持有 ${banned}`);
+	}
+	// prompt 契约：差异 + 范围头 + R3 输出要求 + 测试覆盖未验证明示。
+	assert.match(capturedPrompt, /```diff/);
+	assert.match(capturedPrompt, /评审范围：基线 HEAD@/);
+	assert.match(capturedPrompt, /高→中→低/);
+	assert.match(capturedPrompt, /未验证/);
+	// 回执落盘 <stateDir>/tmp/reviews（R4：供后续任务引用）。
+	const reviewsDir = path.join(config.stateDir, "tmp", "reviews");
+	const receiptFiles = readdirSync(reviewsDir).filter((file) => file.endsWith(".md"));
+	assert.ok(receiptFiles.length >= 1, "评审回执应落盘");
+	assert.match(readFileSync(path.join(reviewsDir, receiptFiles[0]!), "utf8"), /评审结论：通过/);
+	// 单文件目标：范围与请求一致（验收）。
+	const fileReport = await router.handle("local:u:operator", "/review app.ts", meta);
+	assert.match(fileReport, /单文件 app\.ts（暂存\+未暂存）/);
+	// 错误路径可读、群聊拒绝。
+	assert.match(await router.handle("local:u:operator", "/review no-such-thing", meta), /无此文件|无法解析/);
+	assert.match(await router.handle("local:g:review", "/review", { isGroup: true, fromUserid: "someone" }), /群聊不支持|编码工具仅在/);
+});
+
+test("e2e: BRD-026 R4 review.afterCoding——默认关不追加；开启后编码验证成功自动追加评审", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-review-auto-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "local:u:operator");
+	gitIn(workspace.root(), ["init", "-b", "main"]);
+	writeFileSync(path.join(workspace.root(), "a.ts"), "const a = 1;\n");
+	const reviewTexts: string[] = [];
+	const factory: CodingSessionFactory = async (options) => options.customTools?.some((tool) => tool.name === "write")
+		? codingSessionStub([], async () => {}, "编码完成")
+		: reviewSessionStub([], "评审结论：有 1 项发现", (prompt) => { reviewTexts.push(prompt); });
+	const resource = await createChatResource(config, runtime, {
+		key: "local:u:operator", meta: { fromUserid: "operator", isGroup: false }, trust: "operator", toolset: buildChatToolset(config), codingSessionFactory: factory,
+	});
+	t.after(async () => {
+		try { await resource.session.dispose(); } finally { resource.shutdown?.(); }
+	});
+	const coding = resource.coding;
+	assert.ok(coding?.runPi);
+	// 缺省关：编码结果原样返回，不触评审（评审子会话零调用）。
+	const plain = await coding.runPi("do work");
+	assert.ok(!plain.includes("代码评审（编码验证后自动触发"), "缺省关闭不应自动评审");
+	assert.equal(reviewTexts.length, 0);
+	// 开启（review.afterCoding / MINIPIBOT_REVIEW_AFTER_CODING）：验证成功（status ok）后追加评审报告。
+	config.reviewAfterCoding = true;
+	const withReview = await coding.runPi("do more work");
+	assert.match(withReview, /代码评审（编码验证后自动触发/);
+	assert.match(withReview, /评审结论：有 1 项发现/);
+	assert.equal(reviewTexts.length, 1, "自动评审应建一次只读子会话");
+	assert.match(reviewTexts[0], /评审范围：基线/);
 });

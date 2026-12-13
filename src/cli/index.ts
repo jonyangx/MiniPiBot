@@ -67,7 +67,7 @@ export const COMMANDS: CliCommand[] = [
 	lazy("chat", { name: "chat", heavy: true, summary: "本机终端与 bot 对话（持久会话、流式输出、/exit 退出）", usage: "[--fresh] [--model <provider/id>] [--thinking <档位>]" }),
 	lazy("chat", { name: "ask", aliases: [], heavy: true, summary: "非交互单轮问答（默认无工具纯问答；管道友好，退出码 0/1）", usage: "[提问] [--tools|--no-tools] [--session <名称>] [--timeout <秒>] [--json]" }),
 	// config / setup 域
-	lazy("config", { name: "model", summary: "模型目录管理（models.json + 生效列表 + 角色键）", usage: "[list | set <p> <m> | set-vision <p>/<m> | set-image <p>/<m> | clear-vision | clear-image | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]" }),
+	lazy("config", { name: "model", summary: "模型目录管理（models.json + 生效列表 + 角色键）", usage: "[list | set <p> <m> | set-vision <p>/<m> | set-image <p>/<m> | set-fallback <p>/<m> | set-review <p>/<m> | clear-vision | clear-image | clear-fallback | clear-review | add-provider <n> | add-model <p> <m> | import <文件> | remove <p>]" }),
 	lazy("config", { name: "channel", summary: "通道配置（企微智能机器人凭据/开关/配对）", usage: "<wecom> [pair <配对码> | --bot-id ID | --secret SECRET | --notify-chatid ID | --enable | --disable]" }),
 	lazy("config", { name: "job", summary: "定时任务管理（run 手动试跑会加载模型运行时）", usage: "[list | add <name> --every <间隔> --prompt <文本> | remove <name> | run <name> [--notify]]" }),
 	lazy("config", { name: "hook", summary: "钩子管理（hooks.json；改完即生效）", usage: "[list | add <id> --event <事件> (--cmd <程序> | --url <https://…>) | remove <id>]" }),

@@ -47,6 +47,7 @@ Pi 的第一故障源是断电坏 SD 卡，`<stateDir>/tmp` 是全系统**写入
 | `tmp/checkpoints/<sanitizeId(workspaceRoot)>/<seq>/` | `tools/workspace-state.ts` 工作区检查点 | 自管 20 文件 / 64 MiB 配额淘汰 | tmp-cleanup 兜底 | ✅（**F3 发现补登**：根目录只在新增工作区时更新 mtime，内层检查点随编码会话持续写入——整树删会误删活跃工作区的新鲜检查点） |
 | `tmp/jobs/<jobId>.out` | `tools/job-process.ts` job 运行输出 | close 时发布为授权产物；运行中 mtime 恒新鲜 | tmp-cleanup 兜底 | ❌（每次运行新建顶层文件——父目录 mtime 恒随使用更新，无陈旧根风险） |
 | `tmp/self-repair/<repairId>/` | `src/chat/self-repair/repair.ts` | worktree 隔离目录（完成后/取消/超时主动清理） | tmp-cleanup 兜底 | ✅（在途自修 worktree 不可整树删） |
+| `tmp/reviews/<时间戳>.md` | `src/chat/code-review.ts` 评审回执 | 无自过期（落盘供后续任务引用） | tmp-cleanup（默认 3 天） | ❌（flat 文件无活跃子项语义，可整树删） |
 | 根下散文件/临时子目录 | 各工具临时输出 | 无自过期 | tmp-cleanup（老条目整树删；年轻目录递归清老孩子 + 清空移除） | —（根自身永不删） |
 
 **准入规则（对新增 tmp 写入能力的开发者的契约）**：

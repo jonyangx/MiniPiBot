@@ -129,7 +129,7 @@ test("kind=repair 批准优先调 executeRepair；未配置 executeRepair 时回
 	assert.deepEqual(calls2, ["task:r-200"], "未传 executeRepair 时回退 executeTask");
 });
 
-test("runPiCodingAgent({ readOnly: true }) 仅向 createSession 暴露 read/ls/find/grep 与只读提示", async (t) => {
+test("runPiCodingAgent({ readOnly: true }) 仅暴露只读工具并注入只读提示", async (t) => {
 	const prevTestSdk = process.env.MINIPIBOT_TEST_SDK;
 	process.env.MINIPIBOT_TEST_SDK = "1";
 	t.after(() => {
@@ -164,7 +164,9 @@ test("runPiCodingAgent({ readOnly: true }) 仅向 createSession 暴露 read/ls/f
 			},
 		},
 	);
-	assert.deepEqual(readOnlyTools, ["find", "grep", "ls", "read"], "readOnly=true 仅开放 4 个只读检索工具");
+	assert.deepEqual(readOnlyTools, [
+		"find", "git_inspect", "grep", "ls", "project_inspect", "read", "repo_map", "symbol_search",
+	], "readOnly=true 仅开放只读检索工具");
 	assert.match(readOnlyPrompt ?? "", /只读分析模式/, "readOnly=true 注入只读系统提示");
 
 	let defaultTools: string[] = [];

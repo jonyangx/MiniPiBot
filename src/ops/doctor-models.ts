@@ -138,7 +138,20 @@ export async function modelDoctorChecks(config: AppConfig, ctx: DoctorContext): 
 			roleDetails.push(`fallback=${config.fallbackModel}（主模型不可用时故障转移，按会话黏贴）`);
 		}
 	}
-	if (!roleDetails.length) roleDetails.push("未配置角色模型键（vision/imageGen/fallback）——文字与图片均走默认模型");
+	if (config.reviewModel) {
+		const sep = config.reviewModel.indexOf("/");
+		const provider = sep > 0 ? config.reviewModel.slice(0, sep) : "";
+		const id = sep > 0 ? config.reviewModel.slice(sep + 1) : "";
+		const err = !parsed ? "models.json 不可读" : validateSelection(parsed, provider, id);
+		if (err) {
+			roleStatus = "warn";
+			roleDetails.push(`review=${config.reviewModel} 无效（${err}）——评审回退当前模型`);
+			roleSuggestion = roleSuggestion ?? `检查 ${config.reviewModel} 是否在 ${config.modelsJsonPath} 中（需重启生效）`;
+		} else {
+			roleDetails.push(`review=${config.reviewModel}（独立代码评审，BRD-026）`);
+		}
+	}
+	if (!roleDetails.length) roleDetails.push("未配置角色模型键（vision/imageGen/fallback/review）——文字与图片均走默认模型");
 	checks.push({ id: "model-roles", label: "角色模型", status: roleStatus, detail: roleDetails.join("；"), suggestion: roleSuggestion });
 	return checks;
 }

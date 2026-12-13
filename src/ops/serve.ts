@@ -9,7 +9,7 @@ import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.t
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
-import { resolveRoleModel, resolveVisionModel } from "../chat/model-roles.ts";
+import { resolveReviewModel, resolveRoleModel, resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
@@ -306,9 +306,11 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			vision: config.visionModel,
 			imageGen: config.imageGenModel,
 			fallback: config.fallbackModel,
+			review: config.reviewModel,
 			visionValid: Boolean(resolveVisionModel(config, runtime.modelRuntime)),
 			imageGenReady: Boolean(resolveImagesMediaProvider(config)),
 			fallbackValid: Boolean(config.fallbackModel && resolveRoleModel(runtime.modelRuntime, config.fallbackModel, { label: "fallback" })),
+			reviewValid: Boolean(config.reviewModel && resolveReviewModel(config, runtime.modelRuntime)),
 		}),
 		commands: [...defaultCommands(), pairingCommand(config), skillCommand(skillReflection, config), ...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : [])],
 		sessionMaxBytes: config.sessionMaxBytes,
@@ -425,7 +427,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		scheduler.stop();
 		shutdownCodingJobs(config);
 		clearInterval(sweeper);
-		try { controlChannel?.close(); } catch { /* 已关 */ }
+		try { controlChannel?.close(); } catch (error) { log.debug(`[minipibot] 控制通道关闭失败（多为已关）：${(error as Error).message}`); }
 		const approvalShutdown = approvalGate?.close();
 		const chatShutdown = router.disposeAll()
 			.then(() => memoryCandidates.idle())

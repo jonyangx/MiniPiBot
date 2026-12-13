@@ -87,7 +87,7 @@ test("rollback：从未受管写入的文件不动；不存在/淘汰的检查�
 	assert.match(rb.keptUserVersion[0].reason, /未受管写入/);
 	const missing = await state.rollback(root, "999");
 	assert.deepEqual(missing.restored, []);
-	assert.match(missing.keptUserVersion[0].reason, /不存在或已淘汰/);
+	assert.match(missing.keptUserVersion[0].reason, /不存在或已过清理期/);
 });
 
 test("检查点配额：先到先淘汰（maxFiles FIFO）", async () => {
@@ -107,7 +107,7 @@ test("检查点配额：先到先淘汰（maxFiles FIFO）", async () => {
 	assert.deepEqual(dirs, ["2", "3", "4"], "最旧（seq 1）被淘汰，保留最近 3 份");
 	// 淘汰的检查点不可再回退。
 	const evicted = await state.rollback(root, "1");
-	assert.match(evicted.keptUserVersion[0].reason, /不存在或已淘汰/);
+	assert.match(evicted.keptUserVersion[0].reason, /不存在或已过清理期/);
 });
 
 test("checkpoints.enabled=false：受管写入放行但无检查点、无回退能力", async () => {
