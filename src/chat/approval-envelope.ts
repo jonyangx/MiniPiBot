@@ -23,7 +23,12 @@ export interface TaskPlan {
 	goal: string;
 	steps: string[];
 	expectedCommands: string[];
+	verificationCommands?: string[];
 	paths: string[];
+}
+
+export interface WorkspaceTaskPlan extends TaskPlan {
+	workspaceRoot: string;
 }
 
 export interface TaskEnvelope {
@@ -35,6 +40,7 @@ export interface TaskEnvelope {
 	/** 路径前缀白名单（realpath 归一，绝对路径）。 */
 	pathPrefixes: string[];
 	workspaceRoot: string;
+	verificationCommands?: readonly string[];
 	createdAt: number;
 	expires: number;
 	hits: number;
@@ -89,6 +95,7 @@ export class ApprovalEnvelopes {
 			families: [...families],
 			pathPrefixes: prefixes,
 			workspaceRoot,
+			verificationCommands: plan.verificationCommands?.slice(),
 			createdAt: this.now(),
 			expires: this.now() + this.ttlMs,
 			hits: 0,

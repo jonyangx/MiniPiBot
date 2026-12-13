@@ -5,7 +5,8 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AppConfig } from "../config/config.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
 import { sanitizeId } from "../config/config.ts";
-import { runPiCodingTurn, type PiCodingAgentDeps } from "./coding-agent.ts";
+import type { PiCodingAgentDeps } from "./coding-agent.ts";
+import { runPiCodingDelivery } from "./coding-delivery.ts";
 import { ICON } from "./ui.ts";
 
 /**
@@ -69,6 +70,15 @@ function sha256Short(text: string): string {
 	return Array.from(new TextEncoder().encode(text)).slice(0, 0).length + "-" + text.length + "-" + text.slice(0, 40).replaceAll(/\s+/g, "_");
 }
 
+class DelegateFailure extends Error {
+	readonly reasonCode: string;
+
+	constructor(text: string, reasonCode: string) {
+		super(text);
+		this.reasonCode = reasonCode;
+	}
+}
+
 export class DelegateRegistry {
 	private readonly options: DelegateRegistryOptions;
 	private readonly slots = new Map<string, DelegateSlot>();
@@ -110,7 +120,7 @@ export class DelegateRegistry {
 			this.persistFor(slot.record.chatKey);
 		}).catch((error: unknown) => {
 			const message = (error as Error).message ?? "";
-			if (slot.signal?.aborted) {
+			if (slot.signal?.aborted || error instanceof DelegateFailure && error.reasonCode === "cancelled") {
 				slot.record.status = "cancelled";
 				slot.record.reasonCode = "cancelled";
 			} else if (message.includes("工作区已有任务运行")) {
@@ -125,7 +135,7 @@ export class DelegateRegistry {
 				return;
 			} else {
 				slot.record.status = "failed";
-				slot.record.reasonCode = "agent_failed";
+				slot.record.reasonCode = error instanceof DelegateFailure ? error.reasonCode : "agent_failed";
 			}
 			slot.record.endedAt = this.now();
 			slot.record.resultSummary = message.slice(0, 400);
@@ -173,9 +183,16 @@ export class DelegateRegistry {
 			signal: input.signal,
 			run: async () => {
 				if (this.options.runOverride) return this.options.runOverride(slot.task, slot.signal);
-				const turn = await runPiCodingTurn(this.options.agent, slot.task, { signal: slot.signal });
-				if (turn.status !== "ok") throw new Error(turn.text);
-				return turn.text;
+				const agent = this.options.agent;
+				const context = agent.coding?.();
+				const coding = context && { ...context, scope: { ...context.scope, taskId } };
+				const delivery = await runPiCodingDelivery({ ...agent, coding: () => coding }, slot.task, { signal: slot.signal });
+				if (delivery.acceptance === "cancelled") throw new DelegateFailure(delivery.text, "cancelled");
+				if (delivery.sessionStatus === "timed_out" || delivery.acceptance === "timed_out") throw new DelegateFailure(delivery.text, "timed_out");
+				if (delivery.sessionStatus !== "ok") throw new DelegateFailure(delivery.text, "agent_failed");
+				if (delivery.acceptance === "verification_failed") throw new DelegateFailure(delivery.text, "verification_failed");
+				if (delivery.acceptance === "blocked") throw new DelegateFailure(delivery.text, "verification_blocked");
+				return `[验收 ${delivery.acceptance}] ${delivery.text}`;
 			},
 		};
 		this.slots.set(taskId, slot);

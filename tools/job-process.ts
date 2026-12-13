@@ -1,3 +1,4 @@
+import type { CodingExecutionRunOptions } from "./coding-backend.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -240,8 +241,30 @@ export class JobRegistry {
 		return jobId ? { ok: true, jobId, status: "running" } : { ok: false, reason: "作业注册失败。" };
 	}
 
+	/** 执行已通过门禁的宿主验证。复用后台作业槽和进程组生命周期，验证调用等待终态。 */
+	async runApprovedCheck(command: string, opts: CodingExecutionRunOptions, scope: { ownerScope: string; chatKey: string }): Promise<{ exitCode: number | null }> {
+		opts.signal?.throwIfAborted();
+		if (this.closing || this.activeCount >= this.options.config.jobsMaxActive) {
+			throw Object.assign(new Error("后台验证作业槽不可用，请稍后重新验证"), { code: "EAGAIN" });
+		}
+		const { jobId, closed } = this.spawnJob(command, opts.cwd, scope.ownerScope, "local", scope.chatKey, undefined, opts);
+		const record = this.jobs.get(jobId)!;
+		const abort = () => this.stop(jobId, scope.ownerScope);
+		opts.signal?.addEventListener("abort", abort, { once: true });
+		if (opts.signal?.aborted) abort();
+		try {
+			await closed;
+			if (record.status === "timed_out") throw new Error("编码命令超时。");
+			if (record.status === "stopped" || opts.signal?.aborted) throw new Error("编码命令已取消。");
+			return { exitCode: record.exitCode };
+		} finally {
+			opts.signal?.removeEventListener("abort", abort);
+			this.jobs.delete(jobId);
+		}
+	}
+
 	/** runProcess 同款语义的后台化 spawn：detached 进程组、超时/停止 SIGKILL、输出捕获 + 流式落盘。 */
-	private spawnJob(command: string, cwd: string, ownerScope: string, backendName: string, chatKey: string, authorize?: () => boolean): { jobId: string } {
+	private spawnJob(command: string, cwd: string, ownerScope: string, backendName: string, chatKey: string, authorize?: () => boolean, check?: CodingExecutionRunOptions): { jobId: string; closed: Promise<void> } {
 		const jobId = `job_${randomUUID().slice(0, 8)}`;
 		const outPath = path.join(this.options.config.stateDir, "tmp", "jobs", `${jobId}.out`);
 		const record = {
@@ -269,14 +292,15 @@ export class JobRegistry {
 			timer: undefined as NodeJS.Timeout | undefined,
 		};
 		this.jobs.set(jobId, record);
-		try {
-			fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 });
-			record.outFd = fs.openSync(outPath, "w", 0o600);
-		} catch (err) {
-			log.warn("[jobs] 输出落盘打开失败（回退环形缓冲）:", (err as Error).message);
-			record.outFd = undefined;
+		if (!check) {
+			try {
+				fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 });
+				record.outFd = fs.openSync(outPath, "w", 0o600);
+			} catch (err) {
+				log.warn("[jobs] 输出落盘打开失败（回退环形缓冲）:", (err as Error).message);
+			}
 		}
-		const timeoutMs = Math.min(this.options.config.jobsTimeoutMs, this.options.codingTimeoutMs);
+		const timeoutMs = check?.timeoutMs ?? Math.min(this.options.config.jobsTimeoutMs, this.options.codingTimeoutMs);
 		const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", command], {
 			cwd,
 			env: codingEnv(cwd),
@@ -296,6 +320,10 @@ export class JobRegistry {
 		}, timeoutMs);
 		record.timer = timer;
 		const appendChunk = (chunk: Buffer): void => {
+			if (check) {
+				check.onData?.(chunk);
+				return;
+			}
 			// 环形缓冲：保留最近 ringBufferBytes，丢弃计数可查。
 			const capacity = this.options.config.jobsRingBufferBytes;
 			record.totalWritten += chunk.byteLength;
@@ -351,8 +379,12 @@ export class JobRegistry {
 			log.warn("[jobs] 作业进程错误:", jobId, err.message);
 			if (!record.finalSettled) this.settle(record, "failed", null);
 		});
-		record.child = child;
-		return { jobId };
+		if (check) child.stdin?.end();
+		const closed = new Promise<void>((resolve) => child.once("close", () => {
+			if (record.drain) clearTimeout(record.drain);
+			resolve();
+		}));
+		return { jobId, closed };
 	}
 
 	/** 唯一终态 CAS：finalSettled 先落定者胜；释放进程句柄与输出 fd（槽数归 0）。 */

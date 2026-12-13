@@ -1,3 +1,5 @@
+import type { CommandTerminal } from "../../tools/coding-exec.ts";
+import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
 import { spillResult } from "../infra/spillover.ts";
 import { MAX_SCRIPT_CHARS, type ScriptRepair, type ShellScriptResult } from "../../tools/script-shell.ts";
 import type { ExecutionSnapshot } from "../../tools/coding-backend.ts";
@@ -43,7 +45,7 @@ export interface ApprovalTelemetry {
 
 /** BRD-014 R2 同步等待结局。fallback = 挂起上限已满，回退异步模式（receipt 为既有 request() 结果）。 */
 export type WaitOutcome =
-	| { status: "approved"; output: string; exitCode: number | null }
+	| { status: "approved"; output: string; exitCode: number | null; terminal?: CommandTerminal }
 	| { status: "granted" }
 	| { status: "denied" }
 	| { status: "expired" }
@@ -57,6 +59,7 @@ export interface ExecutedReply {
 	/** 模型侧回执（结局 note 与同步等待器用）；缺省 = reply。 */
 	modelResult?: string;
 	exitCode?: number | null;
+	terminal?: CommandTerminal;
 }
 
 export interface ApprovalGateOptions {
@@ -73,7 +76,7 @@ export interface ApprovalGateOptions {
 	executeMount?: (mount: { command: string; chatKey: string; workspaceRoot?: string; mode: "ro" | "rw"; scope: "once" | "session" | "always" }) => Promise<string>;
 	executeTask?: (taskId: string) => Promise<string>;
 	executeRepair?: (repairId: string) => Promise<string>;
-	executePlan?: (plan: { chatKey: string; goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }) => Promise<string>;
+	executePlan?: (plan: WorkspaceTaskPlan & { chatKey: string }) => Promise<string>;
 	sandboxNote?: () => string | undefined;
 	telemetry?: ApprovalTelemetry;
 	rules?: ApprovalRules;
@@ -123,7 +126,7 @@ export interface PendingCommand {
 	verdict?: "allow" | "deny" | "ask";
 	waiter?: Waiter;
 	quiet?: boolean;
-	plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string };
+	plan?: WorkspaceTaskPlan;
 	test?: (result: ShellScriptResult) => Promise<string>;
 	approvalId?: string;
 	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
@@ -336,14 +339,16 @@ export function scriptApprovalCard(script: string, isRepair = false, why?: strin
 		+ `${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 }
 
-export function planApprovalCard(plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }): string {
+export function planApprovalCard(plan: WorkspaceTaskPlan): string {
 	const steps = plan.steps.slice(0, 10).map((s, i) => `${i + 1}. ${s.slice(0, 120)}`).join("\n");
 	const cmds = plan.expectedCommands.slice(0, 10).map((c) => `\`${c.slice(0, 80)}\``).join("、") || "（无）";
+	const checks = plan.verificationCommands?.map((cmd) => `    ${cmd}`).join("\n");
 	const paths = plan.paths.slice(0, 8).map((p) => `\`${p.slice(0, 80)}\``).join("、") || "（未声明）";
 	return `${ICON.warn} MiniPiBot 提出以下任务计划，批准后在信封范围内自动放行对应命令：\n\n`
 		+ `${ICON.target} 目标：${plan.goal.slice(0, 200)}\n\n`
 		+ `${ICON.steps} 步骤：\n${steps}\n\n`
 		+ `${ICON.shell} 预计命令族：${cmds}\n（信封内自动放行；删除类/网络外发类永不自动放行，信封外仍逐条审批）\n\n`
+		+ (checks ? `交付验收命令（在该工作区执行）：\n\n${checks}\n\n` : "")
 		+ `${ICON.folder} 工作区：${plan.workspaceRoot}\n路径范围：${paths}\n\n`
 		+ `${NUM["1"]} ${OPT.approve} 批准计划：/approve\n`
 		+ `${NUM["0"]} ${OPT.deny} 取消：/deny\n\n`

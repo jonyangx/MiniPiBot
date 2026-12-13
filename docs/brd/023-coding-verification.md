@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 需求草案，待实施 |
+| 状态 | 已实施 |
 | 目标用户 | 管理员单聊、终端操作员 |
 | 关联 | [BRD-003](003-coding-task-routing.md)、[BRD-005](005-task-work-order.md)、[BRD-008](008-tools-module.md)、[BRD-012](012-reflection-self-repair.md)、[BRD-014](014-smart-approve.md) |
 
@@ -24,6 +24,26 @@
 验证首期针对 Pi 编码子会话及复用该委派的入口。验证命令从管理员配置或显式批准的方案取得，检测到的项目脚本只作为候选。命令继续经过现有审批、限时和中止链路。外部引擎可报告同类状态，其工具动作和模型陈述需要分开标注来源。
 
 后续可将结构化失败证据提供给 `diagnostics_read`，汇总编译、测试和运行失败。依赖冲突检查与 CPU、内存、耗时分析分别作为 `dependency_inspect` 和 `performance_profile` 的按需扩展，优先复用项目现有工具。
+
+### 使用方式
+
+管理员可在 `config.json` 中配置检查。以下检查在所选编码工作区执行，配置更新后重启服务。
+
+```json
+{
+  "verify": {
+    "checks": [
+      { "id": "build", "scope": "build", "cmd": "npm run build" },
+      { "id": "test", "scope": "test", "cmd": "npm test", "timeoutMs": 120000 }
+    ],
+    "fixAttempts": 2
+  }
+}
+```
+
+管理员单聊或终端操作员可经 `tool_search` 激活 `project_verify`。默认执行检查，`rerun: false` 回读同一工作区的上次结果并重新核对变更指纹。计划卡可单列准确的交付验收命令，批准后用于该计划。没有配置检查时，交付显示未验证，工作单仍可按原流程推进。
+
+工作单默认要求配置的检查全部通过。技能阶段可在指令末尾写 `[accept:partial]`，该条件会在工作单审批卡中显示。日志引用可用 `tool_result_read` 分页读取。工作单日志同时需要传入 `workOrderId`。
 
 ## 3. 验收标准
 

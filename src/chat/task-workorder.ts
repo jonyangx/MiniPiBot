@@ -12,7 +12,12 @@ import { emitDiagnostic } from "../infra/diagnostics.ts";
 import type { ChatRouter } from "./router.ts";
 import type { ApprovalGate } from "./approval.ts";
 import type { BotCommand, CommandContext } from "./commands.ts";
-import { runPiCodingTurn } from "./coding-agent.ts";
+import type { CodingSessionFactory } from "./coding-agent.ts";
+import { runPiCodingDelivery } from "./coding-delivery.ts";
+import { renderVerifyReceiptSummary } from "./delivery-report.ts";
+import { computeChangeDigest, type VerifyCheckSpec } from "./project-verify.ts";
+import { createCodingInvocation } from "./tool-assembly.ts";
+import type { AcceptanceStatus } from "./verify-acceptance.ts";
 import { stripFrontmatter } from "./skill-reflection.ts";
 import { ICON, NUM, OPT, STATE } from "./ui.ts";
 import type { CodingBashGate } from "../../tools/pi-coding.ts";
@@ -39,6 +44,10 @@ export type WorkOrderStatus = "pending-approval" | "running" | "paused" | "compl
 export interface WorkOrderPhase {
 	/** 阶段指令（SKILL.md Steps 的一行，已去除复选框标记）。 */
 	instruction: string;
+	acceptanceGate?: "partial";
+	acceptanceStatus?: AcceptanceStatus;
+	verifySummary?: string;
+	verifySubject?: { workspaceRoot: string; digest: string };
 }
 
 export interface WorkOrderRecord {
@@ -50,6 +59,7 @@ export interface WorkOrderRecord {
 	skill: string;
 	/** 阶段清单。 */
 	phases: WorkOrderPhase[];
+	approvedChecks?: VerifyCheckSpec[];
 	/** 目标目录宿主路径（realpath；未指定 = 仅工作区）。 */
 	target?: string;
 	/** 目标目录沙箱别名（沙箱激活时；否则 undefined）。 */
@@ -75,12 +85,21 @@ export interface WorkOrderRecord {
 	failedPhase?: number;
 }
 
-/** 阶段委派执行器（可注入；默认 runPiCodingAgent 真委派）。 */
+interface PhaseResult {
+	text: string;
+	failed?: boolean;
+	reason?: string;
+	acceptanceStatus?: AcceptanceStatus;
+	verifySummary?: string;
+	verifySubject?: { workspaceRoot: string; digest: string };
+}
+
+/** 阶段委派执行器（可注入；默认宿主交付编排）。 */
 export type PhaseRunner = (
 	order: WorkOrderRecord,
 	phaseIndex: number,
 	signal: AbortSignal,
-) => Promise<{ text: string; failed?: boolean; reason?: string }>;
+) => Promise<PhaseResult>;
 
 export interface TaskWorkOrderDeps {
 	config: AppConfig;
@@ -94,9 +113,11 @@ export interface TaskWorkOrderDeps {
 	push: (chatKey: string, text: string) => Promise<void> | void;
 	/** 编码 bash 门禁链工厂（按工作单 chatKey/owner 构造 assembly 同款：reviewer 缓存 + 审批通道）。 */
 	bashGateFor?: (chatKey: string, fromUserid: string) => CodingBashGate | undefined;
+	approvedChecksFor?: (chatKey: string, workspaceRoot: string) => VerifyCheckSpec[] | undefined;
 	authorize?: (owner: string) => boolean;
 	/** 测试注入：阶段委派执行器（缺省真委派 runPiCodingAgent）。 */
 	runPhase?: PhaseRunner;
+	codingSessionFactory?: CodingSessionFactory;
 	/** 测试注入：工作区实例工厂（默认按 chatKey 新建）。 */
 	createWorkspace?: (chatKey: string) => CodingWorkspace;
 	/** 测试注入：锁忙重试节奏（默认 5s × 24）。 */
@@ -240,7 +261,10 @@ export class TaskWorkOrders {
 		} catch {
 			return `${ICON.warn} 未找到 skill「${skill}」（${path.join(skillsDir, skill, "SKILL.md")}）。用 /skill list 查看已安装技能。`;
 		}
-		const phases = parseSkillSteps(bodyMd).map((instruction) => ({ instruction }));
+		const phases = parseSkillSteps(bodyMd).map((step): WorkOrderPhase => {
+			const marker = /\s+\[accept:partial\]\s*$/i;
+			return marker.test(step) ? { instruction: step.replace(marker, ""), acceptanceGate: "partial" } : { instruction: step };
+		});
 		if (!phases.length) return `${ICON.warn} skill「${skill}」正文为空，无法生成工作单。`;
 		// 目标目录：同 request_workspace_mount 校验（黑名单/嵌套/工作区互斥，fail-closed 不出卡）。
 		let resolvedTarget: string | undefined;
@@ -267,6 +291,7 @@ export class TaskWorkOrders {
 			owner: ctx.fromUserid ?? "",
 			skill,
 			phases,
+			approvedChecks: this.deps.approvedChecksFor?.(ctx.key, this.workspaceFor(ctx.key, alias).root()),
 			target: resolvedTarget,
 			targetSandbox: resolvedTarget && this.deps.sandbox.active ? sandboxAlias(resolvedTarget) : undefined,
 			workspaceAlias: alias,
@@ -358,7 +383,7 @@ export class TaskWorkOrders {
 				}
 				log.info("[workorder] phase starting", { id: order.id, phase: index + 1, total: order.phases.length });
 				const started = this.now();
-				let result: { text: string; failed?: boolean; reason?: string };
+				let result: PhaseResult;
 				try {
 					result = await this.runPhaseWithLockRetry(order, index, abort.signal);
 				} catch (error) {
@@ -370,6 +395,9 @@ export class TaskWorkOrders {
 					break;
 				}
 				order.spentMs += Math.max(0, this.now() - started);
+				if (result.acceptanceStatus) phase.acceptanceStatus = result.acceptanceStatus;
+				if (result.verifySummary) phase.verifySummary = result.verifySummary;
+				if (result.acceptanceStatus) phase.verifySubject = result.verifySubject;
 				// /stop：中止标记优先于结果判定（委派会以 stopped 文本返回，不视为阶段失败）。
 				if (order.status !== "running") break;
 				if (result.failed) {
@@ -395,17 +423,25 @@ export class TaskWorkOrders {
 			order.updatedAt = this.now();
 			this.save(order);
 			log.info("[workorder] finished", { id: order.id, status: order.status, phases: order.currentPhase, spentMs: order.spentMs, reason: order.reason });
-			await this.push(order.chatKey, finalReport(order));
+			const stale = await this.stalePhases(order);
+			await this.push(order.chatKey, finalReport(order, stale));
 			this.notify(order, finalNotice(order));
 		}
 	}
 
 	/** R5：工作区锁忙（另一委派持锁）→ 短暂等待重试；仍忙 → paused 等 /task resume。 */
-	private async runPhaseWithLockRetry(order: WorkOrderRecord, index: number, signal: AbortSignal): Promise<{ text: string; failed?: boolean; reason?: string }> {
+	private async runPhaseWithLockRetry(order: WorkOrderRecord, index: number, signal: AbortSignal): Promise<PhaseResult> {
+		const started = this.now();
 		const retry = this.deps.lockRetry ?? { delayMs: LOCK_RETRY_DELAY_MS, max: LOCK_RETRY_MAX };
 		for (let attempt = 0; ; attempt++) {
 			try {
-				return await this.runPhase(order, index, signal);
+				const remaining = order.budgetMs - order.spentMs - (this.now() - started);
+				if (remaining <= 0) {
+					order.status = "budget-exhausted";
+					order.reason = "等待工作区期间已耗尽工作单预算。";
+					return { text: "" };
+				}
+				return await this.runPhase(order, index, signal, remaining);
 			} catch (error) {
 				const message = (error as Error).message ?? "";
 				if (!message.includes(LOCK_BUSY_MARK)) throw error;
@@ -420,23 +456,40 @@ export class TaskWorkOrders {
 		}
 	}
 
-	private async runPhase(order: WorkOrderRecord, index: number, signal: AbortSignal) {
-		const runner = this.deps.runPhase ?? ((o, i, s) => this.defaultRunPhase(o, i, s));
-		return runner(order, index, signal);
-	}
-
-	/** 默认阶段委派：runPiCodingAgent（阶段指令 + skill 名触发正文注入 + 上阶段产物摘要）。 */
-	private async defaultRunPhase(order: WorkOrderRecord, index: number, signal: AbortSignal) {
+	private async runPhase(order: WorkOrderRecord, index: number, signal: AbortSignal, remainingMs: number): Promise<PhaseResult> {
+		if (this.deps.runPhase) return this.deps.runPhase(order, index, signal);
+		const { config, runtime } = this.deps;
 		const workspace = this.workspaceFor(order.chatKey, order.workspaceAlias);
-		// 门禁链按工作单归属构造（审批卡路由到发起人会话；无注入 = 终端 operator 语义）。
 		const bashGate = this.deps.bashGateFor?.(order.chatKey, order.owner);
-		const turn = await runPiCodingTurn(
-			{ config: this.deps.config, runtime: this.deps.runtime, workspace, bashGate, chatKey: order.chatKey,
-				authorize: () => this.deps.authorize?.(order.owner) !== false },
+		const authorize = () => this.deps.authorize?.(order.owner) !== false;
+		const coding = createCodingInvocation(config, {
+			botId: order.chatKey.split(":")[0] || "minipibot",
+			subject: order.owner,
+			entry: "workorder",
+			chatKey: order.chatKey,
+			taskId: order.id,
+		}, authorize);
+		const delivery = await runPiCodingDelivery(
+			{ config, runtime, workspace, bashGate, chatKey: order.chatKey, authorize, coding: () => coding },
 			phaseTask(order, index, this.deps.sandbox.active),
-			{ signal },
+			{ signal, budgetMs: remainingMs,
+				approvedChecks: order.approvedChecks, createSession: this.deps.codingSessionFactory },
 		);
-		return { text: turn.text, failed: turn.status !== "ok", reason: turn.status === "ok" ? undefined : turn.text };
+		const acceptance = delivery.acceptance;
+		const passed = delivery.sessionStatus === "ok" && (
+			acceptance === "verified"
+			|| (acceptance === "partial" && order.phases[index]?.acceptanceGate === "partial")
+			|| (acceptance === "unverified" && delivery.verify?.source === "none" && delivery.verify.digest === "unavailable:not_configured")
+		);
+		const verifySummary = renderVerifyReceiptSummary({ acceptance, verify: delivery.verify });
+		return {
+			text: delivery.text,
+			failed: !passed,
+			reason: passed ? undefined : verifySummary.slice(0, 300),
+			acceptanceStatus: acceptance,
+			verifySummary: verifySummary.slice(0, 1200),
+			verifySubject: delivery.verify?.checks.length ? { workspaceRoot: delivery.verify.workspaceRoot, digest: delivery.verify.digest } : undefined,
+		};
 	}
 
 	/** 工作区实例（--workspace 别名；缺省 scratch）。 */
@@ -562,7 +615,20 @@ export class TaskWorkOrders {
 		].join("\n");
 	}
 
-	private renderStatus(chatKey: string): string {
+	private async stalePhases(order: WorkOrderRecord): Promise<Set<WorkOrderPhase>> {
+		const phases = order.phases.filter((phase) => phase.verifySubject && !phase.verifySubject.digest.startsWith("unavailable:"));
+		if (!phases.length) return new Set();
+		try {
+			const root = this.workspaceFor(order.chatKey, order.workspaceAlias).root();
+			const change = await computeChangeDigest(root);
+			if (!change.truncated) {
+				return new Set(phases.filter(({ verifySubject }) => verifySubject?.workspaceRoot !== root || verifySubject.digest !== change.digest));
+			}
+		} catch { /* 无法检查当前工作区时，原证据不能代表当前内容。 */ }
+		return new Set(phases);
+	}
+
+	private async renderStatus(chatKey: string): Promise<string> {
 		const current = this.activeFor(chatKey)
 			?? [...this.records.values()].filter((order) => order.chatKey === chatKey).sort((a, b) => b.createdAt - a.createdAt)[0]
 			?? listWorkOrders(this.deps.config, chatKey)[0];
@@ -576,9 +642,11 @@ export class TaskWorkOrders {
 		];
 		if (current.target) lines.push(`Target:     ${current.target}${current.targetSandbox ? `（沙箱内 ${current.targetSandbox}）` : "（沙箱未激活，bash 用宿主路径）"}`);
 		if (current.reason) lines.push(`Reason:     ${current.reason}`);
+		const stale = await this.stalePhases(current);
 		lines.push(`阶段清单：`, ...current.phases.map((phase, index) => {
 			const mark = index < current.currentPhase ? STATE.done : index === current.currentPhase && current.status === "running" ? STATE.running : STATE.pending;
-			return `${mark} ${index + 1}. ${shortInstruction(phase.instruction)}`;
+			const evidence = stale.has(phase) ? "（验证证据已过期）" : "";
+			return `${mark} ${index + 1}. ${shortInstruction(phase.instruction)}${evidence}`;
 		}));
 		if (current.status === "pending-approval") lines.push("等待 /approve 批准整单（/deny 取消）。");
 		else if (["running", "paused", "failed"].includes(current.status)) lines.push("继续：/task resume；中止：/stop（编排中）。");
@@ -662,7 +730,7 @@ export function workOrderCard(order: WorkOrderRecord, config: AppConfig, sandbox
 		`${ICON.steps} 工作单 ${order.id}（skill：${order.skill}）— 共 ${order.phases.length} 个阶段`,
 		"",
 		"阶段清单：",
-		...order.phases.map((phase, index) => `${index + 1}. ${shortInstruction(phase.instruction, 80)}`),
+		...order.phases.map((phase, index) => `${index + 1}. ${shortInstruction(phase.instruction, 80)}（验收：${phase.acceptanceGate === "partial" ? "接受部分完成" : "要求通过已配置检查"}）`),
 		"",
 	];
 	if (order.target) {
@@ -674,6 +742,7 @@ export function workOrderCard(order: WorkOrderRecord, config: AppConfig, sandbox
 	} else {
 		lines.push(`${ICON.folder} 目标目录：未指定（仅在当前工作区内执行）`, "");
 	}
+	if (order.approvedChecks?.length) lines.push("交付验收命令：", ...order.approvedChecks.map((check) => `    ${check.cmd}`), "");
 	if (order.workspaceAlias) lines.push(`工作区：${order.workspaceAlias}`, "");
 	lines.push(
 		`${ICON.timer} 预算：${order.phases.length} × ${fmtDuration(config.codingTimeoutMs)} = ${fmtDuration(order.budgetMs)}`,
@@ -725,6 +794,7 @@ export function phaseReport(order: WorkOrderRecord, index: number): string {
 		"",
 		`产物摘要：${order.summaries[index] || "（无）"}`,
 	];
+	if (phase.verifySummary) lines.push(phase.verifySummary);
 	lines.push(next
 		? `下一步：阶段 ${index + 2}「${shortInstruction(next.instruction, 40)}」`
 		: "这是最后一个阶段，正在整理最终汇报。");
@@ -732,7 +802,7 @@ export function phaseReport(order: WorkOrderRecord, index: number): string {
 }
 
 /** 最终汇报：状态 + 各阶段产物 + 目标目录/工作区落点。 */
-export function finalReport(order: WorkOrderRecord): string {
+export function finalReport(order: WorkOrderRecord, stale: ReadonlySet<WorkOrderPhase> = new Set()): string {
 	const lines = [
 		`${order.status === "completed" ? ICON.ok : ICON.warn} 工作单 ${order.id}（skill：${order.skill}）${statusLabel(order.status)}`,
 		"",
@@ -743,7 +813,15 @@ export function finalReport(order: WorkOrderRecord): string {
 	lines.push("", "各阶段产物：");
 	for (let i = 0; i < order.phases.length; i++) {
 		const done = i < order.currentPhase;
-		lines.push(`${done ? STATE.done : STATE.pending} 阶段 ${i + 1}「${shortInstruction(order.phases[i]!.instruction, 36)}」：${done ? (order.summaries[i] || "（无）") : "未执行"}`);
+		const phase = order.phases[i]!;
+		const summary = done ? (order.summaries[i] || "（无）") : phase.acceptanceStatus ? "未通过阶段验收" : "未执行";
+		lines.push(`${done ? STATE.done : STATE.pending} 阶段 ${i + 1}「${shortInstruction(phase.instruction, 36)}」：${summary}`);
+		if (stale.has(phase)) lines.push("验证证据已过期。以下结果仅对应该阶段当时的工作区。");
+		if (phase.verifySummary) lines.push(phase.verifySummary);
+		else if (done) lines.push("交付验收：未验证");
+	}
+	if (order.phases.some((phase) => phase.verifySummary?.includes("artifact:"))) {
+		lines.push(`验证日志可通过 tool_result_read 分页读取，工作单 ID：${order.id}`);
 	}
 	if (order.status === "paused") lines.push("", "空闲后发送 /task resume 继续。");
 	return lines.join("\n").slice(0, 12_000);

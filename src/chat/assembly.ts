@@ -25,8 +25,11 @@ import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "..
 import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
 import type { ApprovalEnvelopes } from "./approval-envelope.ts";
 import type { ApprovalRules } from "./approval-rules.ts";
-import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, runPiCodingAgent, type CodingSessionFactory } from "./coding-agent.ts";
+import { CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createPiCodeAgentTool, type CodingSessionFactory } from "./coding-agent.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
+import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
+import { approvedVerifyChecks } from "./project-verify.ts";
+import { runPiCodingDelivery } from "./coding-delivery.ts";
 import { buildManagedTools, managedScopeRef, registerCatalogEntries, toolAssemblyFor } from "./tool-assembly.ts";
 import { createMcpGuard, readMcpSection } from "./mcp-assembly.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
@@ -74,6 +77,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/a2a_call", name: "a2a_call", group: "agents", exposure: "direct", summary: "A2A 远端 agent 调用（配置后）" },
 			{ id: "minipibot/read_document", name: "read_document", group: "documents", exposure: "direct", summary: "工作区文档/归档读取" },
 			{ id: "minipibot/pack_archive", name: "pack_archive", group: "documents", exposure: "direct", summary: "工作区归档打包" },
+			{ id: "minipibot/project_verify", name: "project_verify", group: "coding", exposure: "deferred", summary: "执行配置的项目验证检查并记录宿主证据" },
 			{ id: "minipibot/pi_code_agent", name: "pi_code_agent", group: "coding", exposure: "direct", summary: "编码任务委派" },
 			{ id: "minipibot/run_shell_script", name: "run_shell_script", group: "operations", exposure: "direct", summary: "脚本审批执行" },
 			{ id: "minipibot/run_adopted_skill", name: "run_adopted_skill", group: "operations", exposure: "direct", summary: "已采纳 skill 固定脚本" },
@@ -303,7 +307,7 @@ export function createCodingBashGate(
  */
 export function createProposePlanTool(opts: {
 	workspaceRoot: () => string;
-	requestApproval: (plan: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string }) => Promise<string | null>;
+	requestApproval: (plan: WorkspaceTaskPlan) => Promise<string | null>;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -311,6 +315,7 @@ export function createProposePlanTool(opts: {
 			goal: { type: "string", description: "The task goal, in one or two sentences." },
 			steps: { type: "array", items: { type: "string" }, description: "Ordered concrete steps (max 10)." },
 			expectedCommands: { type: "array", items: { type: "string" }, description: "Command families expected to run (e.g. 'npm test', 'npm run build', 'git commit'). Delete/network commands are rejected." },
+			verificationCommands: { type: "array", maxItems: 8, items: { type: "string", maxLength: 240 }, description: "Exact checks the host will run for delivery after approval. Omit to keep configured checks." },
 			paths: { type: "array", items: { type: "string" }, description: "Path prefixes the task will write to (workspace-relative, e.g. 'src/', 'tests/')." },
 		},
 		required: ["goal", "steps", "expectedCommands", "paths"],
@@ -328,18 +333,24 @@ export function createProposePlanTool(opts: {
 		parameters,
 		async execute(_toolCallId: string, params: unknown) {
 			const p = (params && typeof params === "object" ? params : {}) as {
-				goal?: unknown; steps?: unknown; expectedCommands?: unknown; paths?: unknown;
+				goal?: unknown; steps?: unknown; expectedCommands?: unknown; verificationCommands?: unknown; paths?: unknown;
 			};
 			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
 			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
 			const expectedCommands = Array.isArray(p.expectedCommands) ? p.expectedCommands.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10) : [];
+			const checks = p.verificationCommands;
+			if (checks !== undefined && (!Array.isArray(checks) || !checks.length || checks.length > 8
+				|| checks.some((cmd) => typeof cmd !== "string" || !cmd.trim() || cmd.length > 240 || /[\p{Cc}\p{Cf}]/u.test(cmd)))) {
+				return textResult("验证命令应为 1 到 8 条可完整显示的单行命令，每条最多 240 字。");
+			}
+			const verificationCommands = Array.isArray(checks) ? checks as string[] : undefined;
 			const paths = Array.isArray(p.paths) ? p.paths.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 8) : [];
 			if (!goal || !expectedCommands.length) {
 				return textResult("REJECTED: 计划需要 goal（目标）与 expectedCommands（预计命令族）。");
 			}
 			// 宿主确定性校验：删除类/网络外发类命令永不入计划信封。
 			const rejected: string[] = [];
-			for (const command of expectedCommands) {
+			for (const command of [...expectedCommands, ...(verificationCommands ?? [])]) {
 				const risk = assessRisk(parseCommandSegments(command));
 				if (requiresIndividualApproval(risk)) rejected.push(command);
 			}
@@ -347,7 +358,7 @@ export function createProposePlanTool(opts: {
 				return textResult(`REJECTED: 计划包含删除类/网络外发类命令（${rejected.map((c) => `\`${c.slice(0, 60)}\``).join("、")}）——这类命令永不进入自动放行，请从计划中移除（届时它们仍会逐条请求审批）。`);
 			}
 			try {
-				const card = await opts.requestApproval({ goal, steps, expectedCommands, paths, workspaceRoot: fs.realpathSync(opts.workspaceRoot()) });
+				const card = await opts.requestApproval({ goal, steps, expectedCommands, verificationCommands, paths, workspaceRoot: fs.realpathSync(opts.workspaceRoot()) });
 				if (card === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
 				return textResult(`任务计划卡已直接发送给用户等待批准。批准后信封内命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的有副作用命令。`);
 			} catch (error) {
@@ -435,6 +446,7 @@ export async function createChatResource(
 		// 关闭时撤 pi_code_agent 与 resource.coding（/code 全引擎）、系统提示退回边界应答。
 		const codingFace = codingEntryGate(config);
 		const codingAllowed = codingFace.allowed;
+		const approvedChecksFor = (root: string) => approvedVerifyChecks(config, root, opts.envelopes?.active(opts.key));
 		let codingInvocation: PiCodingInvocation | undefined;
 		const codingDeps = workspace && {
 			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key,
@@ -459,11 +471,7 @@ export async function createChatResource(
 			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
 			tools.push(createPiCodeAgentTool(async (task, signal) => {
 				try {
-					return await runPiCodingAgent(
-						codingDeps,
-						task,
-						{ signal, createSession: opts.codingSessionFactory },
-					);
+					return await runPiCodingDelivery(codingDeps, task, { signal, approvedChecksFor, createSession: opts.codingSessionFactory });
 				} finally {
 					opts.envelopes?.end(opts.key);
 				}
@@ -645,6 +653,7 @@ export async function createChatResource(
 						denyManaged: () => req.deny(),
 					})
 					: undefined,
+				projectVerify: codingAllowed && codingDeps && codingInvocation ? { ...codingDeps, coding: codingInvocation, approvedChecksFor } : undefined,
 				cronjob: opts.workflowManager ? { manage: opts.workflowManager.manage } : undefined,
 				isTerminal: opts.trust === "operator",
 			})
@@ -766,11 +775,11 @@ export async function createChatResource(
 						return runExternalCoding(config, root, engine, task, { signal: hooks?.signal, onProgress: hooks?.onProgress });
 					}),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
-					runPi: (task, hooks) => runPiCodingAgent(
+					runPi: async (task, hooks) => (await runPiCodingDelivery(
 						codingDeps,
 						task,
-						{ signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory },
-					),
+						{ signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, approvedChecksFor, createSession: opts.codingSessionFactory },
+					)).text,
 				} : undefined,
 				detach,
 				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时

@@ -313,6 +313,8 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		strictProtectedDeny: BOOL,
 		selfApplyMode: (v) => v === "patch-only" || v === "full",
 	},
+	// BRD-023：编码交付验证（project_verify 命令集）。checks 结构（cmd 非空字符串等）由 loadConfig 深化校验（fail-closed）。
+	verify: { fixAttempts: INT_IN(0, 5), checkTimeoutMs: INT_IN(5000, 600000), checks: Array.isArray },
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
 	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY },

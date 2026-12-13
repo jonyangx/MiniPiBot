@@ -27,6 +27,7 @@ export type DiagnosticKind =
 	| "tool-breaker"      // 工具循环熔断
 	| "coding-failure"    // 编码委派失败/超时
 	| "workorder-failure" // 任务工作单阶段失败
+	| "verify-stop"      // BRD-023：验证收口异常/修复循环停止/验收范围篡改（AC-9/AC-10 诊断链）
 	| "unclean-exit"      // 上次运行非正常退出
 	| "user-report";      // 管理员显式问题上报
 

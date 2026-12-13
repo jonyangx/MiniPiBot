@@ -1,3 +1,7 @@
+import type { PiCodingAgentDeps } from "./coding-agent.ts";
+import { runManagedVerification } from "./coding-delivery.ts";
+import { refreshVerification, resolveVerifyChecks, type VerifyCheckSpec, type VerifyReport } from "./project-verify.ts";
+import { renderDeliveryReport } from "./delivery-report.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { ToolResultStore } from "../infra/tool-results.ts";
 import { sessionHistorySearch } from "./session-history.ts";
@@ -29,6 +33,53 @@ export interface ManagedToolDeps {
 	scope: InvocationScope;
 	/** 当前主体作用域摘要（产物回读授权比对）。 */
 	scopeRef: string;
+}
+
+/** 执行宿主预配置检查。工具参数只能控制回读和显示范围。 */
+export function createProjectVerifyTool(deps: Pick<PiCodingAgentDeps, "config" | "workspace" | "bashGate" | "authorize"> & {
+	coding: NonNullable<ReturnType<NonNullable<PiCodingAgentDeps["coding"]>>>;
+	approvedChecksFor?: (root: string) => readonly VerifyCheckSpec[] | undefined;
+}): ToolDefinition {
+	let last: VerifyReport | undefined;
+	return {
+		name: "project_verify",
+		label: "Run configured project verification",
+		description: "Run configured checks in the current workspace or re-read matching evidence. Cannot supply commands; scope only filters displayed results.",
+		parameters: paramSchema({
+			scope: { type: "string", description: "Optional label to filter displayed evidence" },
+			rerun: { type: "boolean", description: "Run configured checks (default true); false re-reads previous evidence" },
+		}, []),
+		async execute(_callId, params, signal) {
+			const input = params as { scope?: string; rerun?: boolean };
+			return deps.workspace.run(async (root) => {
+				if (deps.authorize?.() === false || signal?.aborted) {
+					return { content: [{ type: "text" as const, text: "验证已取消或会话权限已变化。" }], details: undefined, isError: true };
+				}
+				const resolved = resolveVerifyChecks({ config: deps.config, workspaceRoot: root, approvedChecks: deps.approvedChecksFor?.(root) });
+				if (input.rerun !== false) {
+					last = await runManagedVerification(deps.config, deps.coding, {
+						workspaceRoot: root, checks: resolved.checks, source: resolved.source,
+						gate: deps.bashGate, authorize: deps.authorize, chatKey: deps.coding.scope.chatKey, signal,
+					}, resolved);
+				}
+				if (!last || last.workspaceRoot !== root || last.setDigest !== resolved.setDigest) {
+					return { content: [{ type: "text" as const, text: "当前工作区和配置没有可回读的验证结果，请重新验证。" }], details: undefined };
+				}
+				const report = await refreshVerification(last);
+				const visible = input.scope ? { ...report, checks: report.checks.filter((check) => check.scope === input.scope) } : report;
+				const text = renderDeliveryReport({
+					sessionStatus: "ok", acceptance: report.acceptance, workspaceRoot: root, verify: visible,
+				});
+				const filter = input.scope ? `
+范围筛选：显示 ${visible.checks.length} / ${report.checks.length} 项，验收依据为全部检查` : "";
+				return {
+					content: [{ type: "text" as const, text: text + filter }],
+					details: { callId: report.callId, acceptance: report.acceptance },
+					isError: ["verification_failed", "blocked", "cancelled", "timed_out"].includes(report.acceptance),
+				};
+			});
+		},
+	};
 }
 
 /** session_search（FR-6/AC-6）：本入口、本 Bot、本主体的历史检索（deferred）。 */
@@ -255,7 +306,11 @@ export function createInteractionTools(deps: { interactions: TaskInteractionStor
 }
 
 /** tool_result_read（FR-3/AC-3）：授权产物分页回读（只读、零执行）。 */
-export function createToolResultReadTool(deps: { results: ToolResultStore; scopeRef: string }): ToolDefinition {
+export function createToolResultReadTool(deps: {
+	results: ToolResultStore;
+	scopeRef: string;
+	workOrderScope?: (id: string) => string | undefined;
+}): ToolDefinition {
 	return {
 		name: "tool_result_read",
 		label: "Read stored tool result",
@@ -264,12 +319,15 @@ export function createToolResultReadTool(deps: { results: ToolResultStore; scope
 		parameters: paramSchema({
 			artifactId: { type: "string" },
 			cursor: { type: "string" },
+			...(deps.workOrderScope ? { workOrderId: { type: "string", description: "Use the owning work-order ID for a work-order artifact." } } : {}),
 		}, ["artifactId"]),
 		execute: async (_callId, params) => {
-			const input = params as { artifactId?: unknown; cursor?: unknown };
-			const artifactId = typeof input.artifactId === "string" ? input.artifactId : "";
+			const input = params as { artifactId?: unknown; cursor?: unknown; workOrderId?: unknown };
+			const artifactId = typeof input.artifactId === "string" ? input.artifactId.replace(/^artifact:/, "") : "";
 			if (!artifactId) return { content: [{ type: "text" as const, text: "参数无效：需要 artifactId。" }], details: undefined };
-			const page = deps.results.readPage(artifactId, { scopeRef: deps.scopeRef, cursor: typeof input.cursor === "string" ? input.cursor : null });
+			const scopeRef = typeof input.workOrderId === "string" ? deps.workOrderScope?.(input.workOrderId) : deps.scopeRef;
+			const page = scopeRef ? deps.results.readPage(artifactId, { scopeRef, cursor: typeof input.cursor === "string" ? input.cursor : null })
+				: { ok: false as const, reason: "unauthorized" as const };
 			if (!page.ok) {
 				const reason = page.reason === "unauthorized" ? "该产物不属于当前主体（越权读取返回零数据）" : page.reason === "expired" ? "产物已过期" : page.reason === "not_found" ? "产物不存在或已清理" : page.reason === "invalid_cursor" ? "引用或游标无效" : "读取失败";
 				return { content: [{ type: "text" as const, text: `读取失败：${reason}` }], details: undefined };

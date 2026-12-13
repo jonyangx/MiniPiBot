@@ -420,20 +420,21 @@ export class ManagedInvocation {
 	private async invokeDirect(plan: ActionPlan, scope: InvocationScope, callId: string, signal?: AbortSignal, approved?: { approvalId: string; approvedScope: string }, execOverride?: InvokeDeps["execute"]): Promise<InvocationReceipt> {
 		const dispatched = await this.markDispatched(callId, plan, scope, approved);
 		if (!dispatched.ok) return dispatched.receipt;
-		let result: { text: string; error?: string };
+		let result: Awaited<ReturnType<InvokeDeps["execute"]>>;
 		const startedTick = this.now();
 		try {
-			result = await (execOverride ?? this.deps.execute)(plan, scope, signal);
+			signal?.throwIfAborted();
+			result = await (execOverride ?? this.deps.execute)(plan, scope, signal, callId);
 		} catch (err) {
 			result = { text: "", error: readableError(err) };
 		}
 		const durationMs = Math.max(0, this.now() - startedTick);
 		const decision = approved ? "approved" : "not_applicable";
-		if (result.error) {
+		if (result.error || result.rejected || signal?.aborted) {
 			return this.settle(plan, scope, callId, approved?.approvalId ?? null, {
-				status: signal?.aborted ? "cancelled" : "failed",
-				reasonCode: signal?.aborted ? "cancelled" : "backend_failed",
-				summary: redactText(`执行失败：${readableError(result.error)}`.slice(0, 400)),
+				status: signal?.aborted ? "cancelled" : result.rejected ? "rejected" : "failed",
+				reasonCode: signal?.aborted ? "cancelled" : result.rejected ?? "backend_failed",
+				summary: redactText((result.error ?? (signal?.aborted ? "执行已取消" : "执行被拒绝")).slice(0, 400)),
 				decision,
 				durationMs,
 			});

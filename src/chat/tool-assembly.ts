@@ -11,10 +11,13 @@ import { sharedToolCatalog, type ToolCatalog, type ToolScope } from "../agent/to
 import { TaskInteractionStore } from "./task-interaction.ts";
 import { SkillCatalog } from "./skill-catalog.ts";
 import { SkillVersionStore } from "./skill-versions.ts";
+import type { PiCodingInvocation } from "../../tools/pi-coding.ts";
+import { listWorkOrders } from "./workorder-store.ts";
 import { installSkill } from "./skill-install.ts";
 import {
 	createCronjobManageTool,
 	createInteractionTools,
+	createProjectVerifyTool,
 	createSessionSearchTool,
 	createSkillManageTool,
 	createSkillViewTools,
@@ -65,6 +68,19 @@ export function toolAssemblyFor(config: AppConfig): {
 	return assembled;
 }
 
+/** 宿主编码入口用真实主体构造受管调用，并在执行前复查授权。 */
+export function createCodingInvocation(config: AppConfig, scope: InvocationScope, authorize?: () => boolean): PiCodingInvocation {
+	const { audit, results } = toolAssemblyFor(config);
+	const invocation = new ManagedInvocation({
+		config: { stateDir: config.stateDir },
+		audit, results,
+		requireApprovalHandler: true,
+		authorize: () => authorize?.() === false ? { ok: false, reasonCode: "authorization_revoked" } : { ok: true },
+		execute: async () => ({ text: "" }),
+	});
+	return { invocation, scope, results };
+}
+
 /** 目录条目注册（受管工具元数据；buildChatToolset 一次）。 */
 export function registerCatalogEntries(catalog: ToolCatalog, entries: Array<{ id: string; name: string; group: Parameters<ToolCatalog["register"]>[0]["group"]; exposure: "direct" | "deferred"; summary?: string; /** 实时资格（web 工具的就绪性：未配置提供方 → missing_dependency）。 */ check?: () => { status: "available" | "missing_dependency" | "init_failed"; reason?: string; missingDependency?: string } }>): void {
 	for (const entry of entries) {
@@ -98,6 +114,7 @@ export interface ManagedToolsOptions {
 		manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string>;
 	};
 	isTerminal?: boolean;
+	projectVerify?: Parameters<typeof createProjectVerifyTool>[0];
 }
 
 /**
@@ -158,7 +175,15 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 	try {
 		// P2（2026-12，token 效率）：低频重 schema 工具转 deferred——注册进会话但默认不声明，
 		// tool_search 检索激活后同会话可用（省每轮 schema 成本；激活后整会话免重复检索）。
-		deferred.push(createToolResultReadTool({ results: assembled.results, scopeRef }));
+		if (options.projectVerify) deferred.push(createProjectVerifyTool(options.projectVerify));
+		deferred.push(createToolResultReadTool({
+			results: assembled.results, scopeRef,
+			workOrderScope: invocationScope.entry === "wecom" ? (taskId) => {
+				const order = listWorkOrders(options.config, options.chatKey).find((record) =>
+					record.id === taskId && record.chatKey === invocationScope.chatKey && record.owner === invocationScope.subject);
+				return order ? managedScopeRef(scopeRefBase, { ...invocationScope, entry: "workorder", taskId }) : undefined;
+			} : undefined,
+		}));
 		deferred.push(createSessionSearchTool({ stateDir: options.config.stateDir, chatKey: options.chatKey }));
 		const [skillsList, skillView] = createSkillViewTools({ catalog: assembled.skillCatalog, scope: skillScope });
 		direct.push(skillsList);

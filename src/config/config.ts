@@ -62,6 +62,28 @@ export interface SelfRepairConfig {
 	selfApplyMode: "patch-only" | "full";
 }
 
+/** BRD-023：单条验证检查（config.json verify.checks[]）。 */
+export interface VerifyCheckConfig {
+	/** 检查稳定 ID（缺省按序派生 check-1..n）。 */
+	id?: string;
+	/** 验证命令（单条；执行经既有编码门禁链 runCodingCommand，敏感/硬拒先行）。 */
+	cmd: string;
+	/** 检查范围标签：build/typecheck/lint/test 或自定义（缺省 custom）。 */
+	scope?: string;
+	/** 单检查超时毫秒（缺省 verify.checkTimeoutMs）。 */
+	timeoutMs?: number;
+}
+
+/** BRD-023：编码交付验证配置（未配置 = 现状行为 unverified 不阻塞；需重启）。 */
+export interface VerifyConfig {
+	/** 所需检查集（AC-4 空集短路为 unverified 的输入；来源优先级见 02 §4.2）。 */
+	checks: VerifyCheckConfig[];
+	/** 验证失败后定向修复尝试上限（默认 2，0..5；共享委派/工作单预算而非额外预算）。 */
+	fixAttempts: number;
+	/** 单检查超时毫秒（默认 300000，5000..600000）。 */
+	checkTimeoutMs: number;
+}
+
 export interface AppConfig {
 	stateDir: string;
 	agentDir: string;
@@ -148,6 +170,8 @@ export interface AppConfig {
 	postmortemHour: number;
 	/** BRD-012：反思驱动的自我修复闭环（诊断反思 + 受控代码自修 + 防变砖回滚），默认关 */
 	selfRepair: SelfRepairConfig;
+	/** BRD-023：编码交付验证（project_verify + 交付验收态），未配置=现状行为 */
+	verify: VerifyConfig;
 	/** IANA timezone used for newly configured chat workflows. */
 	workflowTimezone?: string;
 	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
@@ -567,6 +591,24 @@ export function loadConfig(): AppConfig {
 			hour: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_HOUR", "tmp", "hour", 4, 0, 23),
 			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
 			maxTotalMiB: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_MAX_MIB", "tmp", "maxTotalMiB", 0, 0, 1048576),
+		},
+		verify: {
+			fixAttempts: layeredIntInRange("MINIPIBOT_VERIFY_FIX_ATTEMPTS", "verify", "fixAttempts", 2, 0, 5),
+			checkTimeoutMs: layeredIntInRange("MINIPIBOT_VERIFY_CHECK_TIMEOUT_MS", "verify", "checkTimeoutMs", 300_000, 5000, 600_000),
+			checks: (() => {
+				const raw = fromJson("verify", "checks");
+				if (raw === undefined) return [];
+				if (!Array.isArray(raw)) throw new Error("verify.checks 必须是数组");
+				return raw.map((entry, i) => {
+					if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`verify.checks[${i}] 必须是对象`);
+					const e = entry as Record<string, unknown>;
+					if (typeof e.cmd !== "string" || !e.cmd.trim()) throw new Error(`verify.checks[${i}].cmd 必须是非空字符串`);
+					if (e.id !== undefined && typeof e.id !== "string") throw new Error(`verify.checks[${i}].id 必须是字符串`);
+					if (e.scope !== undefined && typeof e.scope !== "string") throw new Error(`verify.checks[${i}].scope 必须是字符串`);
+					if (e.timeoutMs !== undefined && (typeof e.timeoutMs !== "number" || !Number.isSafeInteger(e.timeoutMs) || e.timeoutMs <= 0)) throw new Error(`verify.checks[${i}].timeoutMs 必须是正整数`);
+					return { id: e.id as string | undefined, cmd: e.cmd, scope: e.scope as string | undefined, timeoutMs: e.timeoutMs as number | undefined };
+				});
+			})(),
 		},
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");

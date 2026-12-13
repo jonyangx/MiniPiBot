@@ -5,7 +5,8 @@ import type { AppConfig } from "../../config/config.ts";
 import { log } from "../../infra/logger.ts";
 import { ICON } from "../ui.ts";
 import type { BotCommand, CommandContext } from "../commands.ts";
-import { runPiCodingAgent, type PiCodingAgentDeps } from "../coding-agent.ts";
+import { createCodingInvocation } from "../tool-assembly.ts";
+import { runPiCodingTurn, type PiCodingAgentDeps } from "../coding-agent.ts";
 import { runExternalCoding } from "../../../tools/external-coding.ts";
 import { worktreeWorkspace } from "../../infra/workspaces.ts";
 import { recordDiagnostic } from "../../infra/diagnostics.ts";
@@ -371,19 +372,29 @@ export class SelfRepairManager {
 				return { text: readableError(err), failed: true };
 			}
 		}
+		const scope = {
+			botId: ctx.record.chatKey.split(":")[0] ?? "minipibot",
+			subject: ctx.record.owner,
+			entry: "self-repair",
+			chatKey: ctx.record.chatKey,
+			taskId: ctx.record.id,
+		};
+		const coding = createCodingInvocation(this.config, scope);
 		const deps: PiCodingAgentDeps = {
+			chatKey: ctx.record.chatKey,
+			coding: () => coding,
 			config: this.config,
 			runtime: this.deps.runtime as never,
 			workspace: worktreeWorkspace(ctx.record.worktreeDir, this.config.stateDir),
 			bashGate: this.deps.bashGateFor?.(ctx.record.chatKey, ctx.record.owner),
 		};
-		const text = await runPiCodingAgent(deps, task, {
+		const { text, status } = await runPiCodingTurn(deps, task, {
 			signal: ctx.signal,
 			timeoutMs: Math.min(remaining, this.config.codingTimeoutMs),
 			readOnly: stage === "analyze",
 		});
-		if (text.includes("编码任务已停止")) return { text, stopped: true };
-		if (/编码任务超时|编码任务未返回有效结果/.test(text)) return { text, failed: true };
+		if (status === "cancelled") return { text, stopped: true };
+		if (status !== "ok") return { text, failed: true };
 		return { text };
 	}
 

@@ -1,3 +1,4 @@
+import { approvedVerifyChecks } from "../chat/project-verify.ts";
 import { readableError } from "../infra/error-message.ts";
 import { exec } from "node:child_process";
 import fs from "node:fs";
@@ -126,12 +127,12 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			executeCoding: async (command, snapshot, signal, chatKey) => {
 				try {
 					if (signal?.aborted || classifyScript(command, scriptGuards) !== "run") {
-						return { exitCode: 1, reply: `${ICON.warn} 命令已取消或被当前执行规则拒绝，未执行。` };
+						return { exitCode: 1, terminal: signal?.aborted ? "cancelled" : "rejected_security", reply: `${ICON.warn} 命令已取消或被当前执行规则拒绝，未执行。` };
 					}
 					const chunks: Buffer[] = [];
 					const backend = await resolveApprovalBackend(snapshot, signal, chatKey);
 					if (codingBackendChanged(snapshot, backend)) {
-						return { exitCode: 1, reply: `${ICON.warn} 审批已通过，但执行后端或发行版已变更，未执行。请在当前环境重新发起审批。` };
+						return { exitCode: 1, terminal: "tool_error", reply: `${ICON.warn} 审批已通过，但执行后端或发行版已变更，未执行。请在当前环境重新发起审批。` };
 					}
 					const result = await backend.run(command, {
 						cwd: snapshot.cwd, timeoutMs: snapshot.timeoutMs, signal,
@@ -146,7 +147,9 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 					});
 					return { ...receipt, exitCode: result.exitCode };
 				} catch (error) {
-					return { exitCode: 1, reply: `${ICON.error} 编码命令执行失败：${readableError(error).slice(0, 200)}` };
+					const detail = readableError(error);
+					const terminal = signal?.aborted ? "cancelled" : detail.includes("超时") ? "timed_out" : "tool_error";
+					return { exitCode: 1, terminal, reply: `${ICON.error} 编码命令执行失败：${detail.slice(0, 200)}` };
 				}
 			},
 			resolveWorkspaceRoot: (chatKey) => {
@@ -239,7 +242,8 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				}
 			},
 			authorize: (fromUserid) => trustFor({ isGroup: false, fromUserid }, config) === "admin",
-			bashGateFor: (chatKey, fromUserid) => createCodingBashGate(config, runtime, approvalGate, { chatKey, fromUserid, isGroup: false }),
+			bashGateFor: (chatKey, fromUserid) => createCodingBashGate(config, runtime, approvalGate, { chatKey, fromUserid, isGroup: false }, { envelopes: approvalEnvelopes, rules: approvalRules }),
+			approvedChecksFor: (chatKey, root) => approvedVerifyChecks(config, root, approvalEnvelopes?.active(chatKey)),
 		});
 	}
 

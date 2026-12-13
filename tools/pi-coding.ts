@@ -8,13 +8,13 @@ import { type PiSdk } from "../src/infra/sdk.ts";
 import { containsPath, type WorkspaceLike } from "../src/infra/workspaces.ts";
 import { safeOpenAsyncNoFollow } from "../src/infra/platform.ts";
 import { resolveCodingBackend, resolveEffectiveCodingBackend, type ExecutionSnapshot } from "./coding-backend.ts";
-import { runCodingCommand } from "./coding-exec.ts";
+import { runCodingCommand, type CommandTerminal } from "./coding-exec.ts";
 import { applyPatchAllOrNothing, parseUnifiedDiff } from "./workspace-patch.ts";
 import { WorkspaceStateManager, isSensitivePath } from "./workspace-state.ts";
 import { codingJobs, type JobRegistry } from "./job-process.ts";
 import { formatApprovalCommand } from "../src/chat/approval-cards.ts";
 import { executeCodeScript } from "./execute-code.ts";
-import { ManagedInvocation, type Effect, type InvocationScope } from "../src/agent/tool-invocation.ts";
+import { ManagedInvocation, type Effect, type InvocationReceipt, type InvocationScope } from "../src/agent/tool-invocation.ts";
 import { scopeRefOf } from "../src/infra/redact.ts";
 import type { ToolResultStore } from "../src/infra/tool-results.ts";
 
@@ -25,6 +25,15 @@ const MAX_SCRIPT_BYTES = 64 * 1024;
 type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
 /** 工具结果（SDK AgentToolResult 兼容形状：details 必填）。 */
 type ToolResult = { content: Array<{ type: "text"; text: string }>; details: unknown; isError?: boolean };
+
+class CodingCommandRejected extends Error {
+	readonly terminal: CommandTerminal;
+
+	constructor(terminal: CommandTerminal, message: string) {
+		super(message);
+		this.terminal = terminal;
+	}
+}
 
 function textResult(text: string, isError = false, details?: unknown): ToolResult {
 	return { content: [{ type: "text" as const, text }], details: details ?? undefined, ...(isError ? { isError: true } : {}) };
@@ -84,6 +93,7 @@ export interface PiCodingInvocation {
 	scope: InvocationScope;
 	/** 授权产物回读（scopeRef 与 invocation scope 一致）。 */
 	results?: ToolResultStore;
+	onReceipt?: (receipt: InvocationReceipt) => void;
 }
 
 /** 编码 bash 门禁（admin 单聊 + 审批模式时由 assembly 注入；终端 operator 无——用户在场自己负责）。 */
@@ -93,7 +103,7 @@ export interface CodingBashGate {
 	/** BRD-014 R2：同步等待审批（子会话原地挂起；挂起上限超出返回 fallback 回退异步）。 */
 	requestApprovalAndWait?: (command: string, why?: string, snapshot?: ExecutionSnapshot, signal?: AbortSignal) => Promise<WaitOutcome>;
 	/** BRD-014 R4/R7：信封/规则自动放行（reviewer 之前；删除类/网络外发类由实现排除）。 */
-	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" } | undefined;
+	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" | "verify-config" } | undefined;
 }
 
 interface ExtendedDeps {
@@ -108,7 +118,7 @@ interface ExtendedDeps {
 	coding?: PiCodingInvocation;
 	/** 当前 workspace root（外层 execute 每次调用注入——per-call root 语义）。 */
 	rootBox: { value: string };
-	/** 受管调用包装（无 invocation 时直跑 actual）。 */
+	/** 受管调用包装。 */
 	runManaged: (input: { toolName: string; effect: Effect; verb: string; args: Record<string, unknown>; target?: string; signal?: AbortSignal; actual: () => Promise<ToolResult> }) => Promise<ToolResult>;
 }
 
@@ -388,16 +398,16 @@ export function createPiCodingTools(
 	timeoutMs: number,
 	bashGate?: CodingBashGate,
 	coding?: PiCodingInvocation,
-	access?: { chatKey?: string; authorize?: () => boolean; jobInvocation?: PiCodingInvocation },
+	access?: { chatKey?: string; authorize?: () => boolean },
 ): ToolDefinition[] {
 	const state = new WorkspaceStateManager({ config });
 	const registry = codingJobs(config);
-	const chatKey = access?.chatKey ?? coding?.scope.chatKey ?? access?.jobInvocation?.scope.chatKey;
+	const chatKey = access?.chatKey ?? coding?.scope.chatKey;
 	const backendFor = (root: string) => {
 		const backend = resolveEffectiveCodingBackend(config, chatKey ? { chatKey, workspaceRoot: root } : undefined);
 		if (!access?.authorize) return backend;
 		return { ...backend, async run(command: string, opts: Parameters<typeof backend.run>[1]) {
-			if (access.authorize?.() === false) throw new Error("当前会话已无编码权限。");
+			if (access.authorize?.() === false) throw new CodingCommandRejected("denied_no_channel", "当前会话已无编码权限。");
 			return backend.run(command, opts);
 		} };
 	};
@@ -418,11 +428,14 @@ export function createPiCodingTools(
 	};
 	const rootBox = { value: "" };
 	const deps: ExtendedDeps = {
-		config, timeoutMs, bashGate, state, registry, coding: coding ?? access?.jobInvocation, rootBox, backendFor, authorize: access?.authorize, chatKey,
+		config, timeoutMs, bashGate, state, registry, coding, rootBox, backendFor, authorize: access?.authorize, chatKey,
 		runManaged: async ({ toolName, effect, verb, args, target, signal, actual }) => {
 			const inv = coding?.invocation;
 			const scope = coding?.scope;
-			if (!inv || !scope || toolName === "process_manage" && verb === "submit") return await actual();
+			if (!inv || !scope) {
+				return textResult("rejected_no_invocation：受管调用上下文缺失（chatKey/subject/entry/taskId 未传入），拒绝执行（fail-closed，0 写入）。", true);
+			}
+			if (toolName === "process_manage" && verb === "submit") return await actual();
 			let captured: ToolResult | undefined;
 			const receipt = await inv.invoke(
 				{ toolId: `minipibot/coding_${toolName}`, verb, effectiveArgs: args, target, backend: resolveCodingBackend(config).name ?? "local", effect },
@@ -432,15 +445,21 @@ export function createPiCodingTools(
 					needsApproval: false,
 					signal,
 					execute: async () => {
-						captured = await actual();
-						return { text: "" };
+						try {
+							captured = await actual();
+							return captured.isError ? { text: "", error: captured.content[0]?.text || "编码工具执行失败" } : { text: "" };
+						} catch (error) {
+							if (error instanceof CodingCommandRejected) return { text: "", error: error.message, rejected: error.terminal };
+							throw error;
+						}
 					},
 				},
 			);
-			if (receipt.status === "succeeded") {
-				if (captured) return captured;
-				return textResult(receipt.summary || "完成。", false, { callId: receipt.callId });
+			coding?.onReceipt?.(receipt);
+			if (captured && receipt.auditStatus === "committed" && (receipt.status === "succeeded" || receipt.status === "failed")) {
+				return { ...captured, details: { ...(typeof captured.details === "object" ? captured.details : {}), callId: receipt.callId } };
 			}
+			if (receipt.status === "succeeded") return textResult(receipt.summary || "完成。", false, { callId: receipt.callId });
 			return textResult(`${receipt.reasonCode ?? receipt.status}：${receipt.summary}`, true, { callId: receipt.callId });
 		},
 	};
@@ -512,6 +531,10 @@ export function createPiCodingTools(
 					// R6：门禁链之后的执行段（local 直跑宿主 / wsl / ssh）；进程级单例。
 					backend,
 				});
+				if (result.terminal?.startsWith("denied_") || result.terminal === "rejected_security") {
+					const marker = result.reason?.includes("硬拒绝") ? "FORBIDDEN" : "DENIED";
+					throw new CodingCommandRejected(result.terminal, `${marker}: ${result.reason ?? "编码命令被拒绝"}`);
+				}
 				return { exitCode: result.exitCode };
 			} },
 		}));
@@ -544,7 +567,13 @@ export function createPiCodingTools(
 			const root = workspace.root();
 			const tool = definitions(root)[index];
 			if (!tool) throw new Error("编码执行环境不可用。");
-			if (name === "bash" || (EXTENDED_TOOL_NAMES as ReadonlySet<string>).has(name)) return await tool.execute(id, input, signal, onUpdate);
+			if (name === "bash") {
+				return await deps.runManaged({
+					toolName: name, effect: "write", verb: "execute", args: input as Record<string, unknown>, signal,
+					actual: () => tool.execute(id, input, signal, onUpdate) as Promise<ToolResult>,
+				});
+			}
+			if (EXTENDED_TOOL_NAMES.has(name)) return await tool.execute(id, input, signal, onUpdate);
 			const params = input && typeof input === "object" ? input : {};
 			const requested = "path" in params ? params.path : ".";
 			if (typeof requested !== "string") throw new Error("工作区路径必须是文本。");

@@ -78,7 +78,7 @@ export interface InvokeDeps {
 	/** 为 true 时，若需审但未注入 requestApproval 则 fail-closed 拒绝而非直跑。 */
 	requireApprovalHandler?: boolean;
 	/** 实际后端执行（守卫全部通过后才调用一次；invoke 的 per-call execute 覆盖此缺省）。 */
-	execute: (plan: ActionPlan, scope: InvocationScope, signal?: AbortSignal) => Promise<{ text: string; error?: string }>;
+	execute: (plan: ActionPlan, scope: InvocationScope, signal?: AbortSignal, callId?: string) => Promise<{ text: string; error?: string; rejected?: string }>;
 	/** 结果溢出阈值（字符，UTF-16 计数；默认 100000）。 */
 	resultMaxChars?: number;
 	/** 时钟注入（测试用）。 */

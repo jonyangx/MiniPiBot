@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { WaitOutcome } from "../src/chat/approval-cards.ts";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { redactText } from "../src/infra/diagnostics.ts";
 import { log } from "../src/infra/logger.ts";
 import { codingEnv, cmdExeCommandLine, decodeConsoleOutput, killTree, platformId, resolveExecutable } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
@@ -16,6 +17,25 @@ export { codingEnv } from "../src/infra/platform.ts";
 const LIMIT = 128 * 1024;
 
 /** BRD-014 R2 同步等待结局（ApprovalGate.requestAndWait 的返回；此处只消费 approved/denied 分支语义）。 */
+
+/** BRD-023 加性结构化终态：审批拒绝/中止/超时与真实 exit 1 的区分（检查级终态映射依据；既有字段不变）。 */
+export type CommandTerminal =
+	| "executed"           // 后端已执行（exitCode 有效）
+	| "denied_user"        // 用户 /deny 拒绝或审批等待超时未批——后端执行 0
+	| "denied_reviewer"    // auto-reviewer deny
+	| "denied_no_channel"  // ask 无审批通道 fail-closed 拒
+	| "denied_pending"     // 异步审批卡已出、等待用户决策——后端执行 0
+	| "rejected_security"  // 硬拒/敏感/空命令（classifyScript 先行拒绝）
+	| "cancelled"          // /stop 或信号中止
+	| "timed_out" | "tool_error";
+
+export interface CodingCommandResult {
+	exitCode: number | null;
+	/** 缺省 undefined = 旧调用方语义（正常执行路径；异常仍向上抛，行为不变）。 */
+	terminal?: CommandTerminal;
+	/** 拒绝/中止/超时的可读原因（固定文案，不含动态敏感内容）。 */
+	reason?: string;
+}
 
 export interface CodingCommandOptions {
 	/** 工作区（命令 cwd）。 */
@@ -40,7 +60,7 @@ export interface CodingCommandOptions {
 	 * BRD-014 R4/R7：信封/规则自动放行（门禁链中 reviewer 之前；删除类/网络外发类由本层再排除一次）。
 	 * 返回 undefined = 未命中；命中 = 免审免卡直接执行（写审计日志）。
 	 */
-	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" } | undefined;
+	autoAllow?: (command: string, cwd: string) => { allowed: boolean; source: "envelope" | "rule" | "verify-config" } | undefined;
 	/**
 	 * BRD-014 R1：请求审批时携带的执行上下文快照（工作区/后端/超时预算）——批准后由 gate
 	 * 按 executeCoding 快照执行；本层在同步等待 approved 时也据此保持语义一致。
@@ -91,24 +111,24 @@ function logReadOnly(command: string): void {
  * - 终端 operator 形态（无审批交互）：仅敏感/硬拒扫描，直跑——用户在场自己负责。
  * - 外部引擎与子 claude 的内部 Bash 不经本门禁（既有已知边界，workdir 约束）。
  */
-export async function runCodingCommand(command: string, opts: CodingCommandOptions): Promise<{ exitCode: number | null }> {
+export async function runCodingCommand(command: string, opts: CodingCommandOptions): Promise<CodingCommandResult> {
 	const emit = (text: string): void => { opts.onData?.(Buffer.from(`${text}\n`)); };
 	// ask 判决理由（Hermes 式 Why it was flagged）随审批卡；无 reviewer 时为 undefined。
 	let askReason: string | undefined;
-	if (opts.signal?.aborted) return { exitCode: 1 };
+	if (opts.signal?.aborted) return { exitCode: 1, terminal: "cancelled", reason: "编码命令已取消（/stop）。" };
 	// 1. 敏感/硬拒（命令文本尽力扫描；同 runShellScript 的纵深口径）——永远先于任何智能判定。
 	const verdict = classifyScript(command, { sensitivePatterns: opts.sensitivePatterns, hardDeny: opts.hardDeny });
 	if (verdict === "reject-harddeny") {
 		emit("FORBIDDEN: 命令命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。");
-		return { exitCode: 1 };
+		return { exitCode: 1, terminal: "rejected_security", reason: "命令命中硬拒绝清单（系统级破坏命令），拒绝执行；任何审批配置都不可放行。" };
 	}
 	if (verdict === "reject-sensitive") {
 		emit("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
-		return { exitCode: 1 };
+		return { exitCode: 1, terminal: "rejected_security", reason: "命令命中敏感目标（密钥/凭据文件），拒绝执行；审批不可放行。" };
 	}
 	if (verdict === "reject") {
 		emit("REJECTED: 命令为空或超过长度上限。");
-		return { exitCode: 1 };
+		return { exitCode: 1, terminal: "rejected_security", reason: "命令为空或超过长度上限。" };
 	}
 	// BRD-006 R1：只读免审（与 chat 侧同一份 matchesReadOnly 清单）——
 	// 敏感/硬拒/穿越已在上方判完，这里只放行无副作用诊断命令，不付 reviewer 调用也不出卡。
@@ -116,7 +136,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	if (opts.readOnlyBypass !== false && isReadOnlyCommand(command)) {
 		logReadOnly(command);
 		const backend = opts.backend ?? localCodingBackend();
-		return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
+		return { ...(await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData })), terminal: "executed" };
 	}
 	// 1.5 BRD-014 R4/R7：信封/规则自动放行（用户明示来源：计划信封 / 确认过的规则）。
 	//     删除类与网络外发类在此再排除一次（纵深——实现层有同样判定）；
@@ -127,9 +147,9 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 		if (!requiresIndividualApproval(risk)) {
 			const auto = opts.autoAllow(command, opts.cwd);
 			if (auto?.allowed) {
-				log.info(`[coding-exec] auto-allow (${auto.source})`, { command: command.slice(0, 120), cwd: opts.cwd });
+				log.info(`[coding-exec] auto-allow (${auto.source})`, { command: redactText(command, opts.sensitivePatterns).slice(0, 120), cwd: opts.cwd });
 				const backend = opts.backend ?? localCodingBackend();
-				return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
+				return { ...(await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData })), terminal: "executed" };
 			}
 		}
 	}
@@ -138,18 +158,18 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 		const review = await opts.review(command);
 		if (review.verdict === "deny") {
 			emit(`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或请用户手动确认。`);
-			return { exitCode: 1 };
+			return { exitCode: 1, terminal: "denied_reviewer", reason: `自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。` };
 		}
 		askReason = review.verdict === "ask" ? review.reason : undefined;
 		if (review.verdict === "ask" && !opts.requestApproval && !opts.requestApprovalAndWait) {
 			emit("DENIED: 该命令有副作用需人工确认，但当前无审批通道（终端形态或审批模式关闭）。请改用只读命令，或让用户开启审批模式后重试。");
-			return { exitCode: 1 };
+			return { exitCode: 1, terminal: "denied_no_channel", reason: "该命令有副作用需人工确认，但当前无审批通道，已 fail-closed 拒绝。" };
 		}
 	}
 	// 3. 审批：BRD-014 R2 同步等待优先（子会话原地挂起；批准后 gate 按快照执行并回传真实输出，
 	//    模型在同一推理链继续；fallback = 挂起上限已满，回退异步卡文本）。null = 作用域已放行，
 	//    落到步骤 4 在本会话内执行（视图与请求时一致）。
-	if (opts.signal?.aborted) return { exitCode: 1 };
+	if (opts.signal?.aborted) return { exitCode: 1, terminal: "cancelled", reason: "编码命令已取消（/stop）。" };
 	let backend = opts.backend ?? localCodingBackend();
 	let snapshot = opts.snapshot;
 	if (backend.bindApprovalTarget && (opts.requestApprovalAndWait || opts.requestApproval)) {
@@ -160,29 +180,29 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 			backendTarget: backend.approvalTarget,
 			backendTargetLabel: backend.approvalTargetLabel,
 		};
-		if (opts.signal?.aborted) return { exitCode: 1 };
+		if (opts.signal?.aborted) return { exitCode: 1, terminal: "cancelled", reason: "编码命令已取消（/stop）。" };
 	}
 	if (opts.requestApprovalAndWait) {
 		const outcome = await opts.requestApprovalAndWait(command, askReason, snapshot, opts.signal);
 		switch (outcome.status) {
 			case "approved":
 				if (outcome.output) emit(outcome.output);
-				return { exitCode: outcome.exitCode };
+				return { exitCode: outcome.exitCode, terminal: outcome.terminal ?? "executed", reason: outcome.terminal ? outcome.output : undefined };
 			case "granted":
 				break;
 			case "denied":
 				emit(`DENIED: 用户取消了该命令的审批（/deny），未执行。可改用更安全的等价方案，或向用户说明后换方案。`);
-				return { exitCode: 1 };
+				return { exitCode: 1, terminal: "denied_user", reason: "用户拒绝了该命令的审批（/deny），未执行。" };
 			case "expired":
 				emit(`DENIED: 审批等待超时自动取消，未执行。请告知用户该步骤未获批准，改用只读方案或等用户确认后重试。`);
-				return { exitCode: 1 };
+				return { exitCode: 1, terminal: "denied_user", reason: "审批等待超时自动取消，未执行（该命令未获批准）。" };
 			case "aborted":
 				emit(`STOPPED: 审批等待被中止（/stop），未执行。`);
-				return { exitCode: 1 };
+				return { exitCode: 1, terminal: "cancelled", reason: "审批等待被中止（/stop），未执行。" };
 			case "fallback": {
 				if (outcome.receipt !== null) {
 					emit(outcome.receipt);
-					return { exitCode: 1 };
+					return { exitCode: 1, terminal: "denied_pending", reason: "审批卡已发出，等待用户显式批准；该命令本轮未执行。" };
 				}
 				break; // null = 作用域已放行
 			}
@@ -191,13 +211,13 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 		const card = await opts.requestApproval(command, askReason, snapshot);
 		if (card !== null) {
 			emit(card);
-			return { exitCode: 1 };
+			return { exitCode: 1, terminal: "denied_pending", reason: "审批卡已发出，等待用户显式批准；该命令本轮未执行。" };
 		}
 	}
 	// 4. 执行：门禁判定已完成，后端只接管执行段（local = bash -c 直跑宿主：超时 SIGKILL 进程组、
 	// 输出截断、流式 onData；wsl = Windows 发行版内执行；ssh = 远端主机执行）。
-	if (opts.signal?.aborted) return { exitCode: 1 };
-	return await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData });
+	if (opts.signal?.aborted) return { exitCode: 1, terminal: "cancelled", reason: "编码命令已取消（/stop）。" };
+	return { ...(await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData })), terminal: "executed" };
 }
 
 /** 外部引擎直跑（独立 HOME 凭据种子 + 超时 SIGKILL）；传入 sandbox 时收进 bwrap 挂载视图（BRD-004 R5）。 */

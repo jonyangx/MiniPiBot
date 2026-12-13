@@ -23,7 +23,7 @@ import { canSymlink, fakeConfig, hasUnixShell, skipUnless } from "./helpers.ts";
  * 取回 assistant 文本。
  */
 /** SDK ToolDefinition.execute 为 5 参（signal/onUpdate/ctx），测试直调按惯例收窄为 2 参。 */
-type StubTool = { name: string; execute: (id: string, params: unknown) => Promise<unknown> };
+type StubTool = { name: string; execute: (id: string, params: unknown, signal?: AbortSignal) => Promise<unknown> };
 function stubTools(customTools: ToolDefinition[]): StubTool[] {
 	return customTools.map((t) => ({ name: t.name, execute: t.execute.bind(t) as unknown as StubTool["execute"] }));
 }
@@ -75,7 +75,9 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		const value = await tool("read").execute("test", { path: "index.txt" });
 		assert.match(JSON.stringify(value), /hello MiniPiBot/);
 		for (const file of ["linked.txt", "hardlinked.txt", "../state/private.txt", privateFile]) {
-			await assert.rejects(tool("read").execute("test", { path: file }), /工作区/);
+			const denied = await tool("read").execute("test", { path: file });
+			assert.match(JSON.stringify(denied), /工作区/);
+			assert.match(JSON.stringify(denied), /"isError":true/);
 		}
 	};
 	const factory: CodingSessionFactory = async (opts) => codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
@@ -188,11 +190,9 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		// 4) 技能正文只读放行：read 可按绝对路径读 <stateDir>/skills（loadSkills 子会话要能加载 SKILL.md）；write 仍拒。
 		const skillBody = await tool("read").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md") });
 		assert.match(JSON.stringify(skillBody), /gate-skill-body/, "read 只读放行技能正文");
-		await assert.rejects(
-			tool("write").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md"), content: "evil" }),
-			/工作区/,
-			"技能目录只读——写入仍限工作区",
-		);
+		const writeDenied = await tool("write").execute("test", { path: path.join(state, "skills", "gate-skill", "SKILL.md"), content: "evil" });
+		assert.match(JSON.stringify(writeDenied), /工作区/);
+		assert.match(JSON.stringify(writeDenied), /"isError":true/);
 	};
 	const factory: CodingSessionFactory = async (opts) => {
 		assert.ok(opts.customTools?.some((t) => t.name === "bash"), "子会话编码 bash（门禁链）应注入");
@@ -419,9 +419,25 @@ test("e2e: 编码会话技能挂载——read 可达 <stateDir>/skills 正文、
 		assert.ok(session.systemPrompt.includes("ease-code-review"), "SDK 技能段渲染已安装 skill");
 		assert.ok(!session.getActiveToolNames().includes("read"), "主会话不直接持有 read（BRD-003 方案A：收敛为 pi_code_agent 委派）");
 		// 子会话工具集 = pi_code_agent 委派内部的真实工具面（coding-agent runPiCodingAgent 同一构造）。
+		// FR-5/AC-12：委派入口必须携带受管上下文（invocation+scope）——runManaged fail-closed 拒绝裸跑。
 		const { createPiCodingTools } = await import("../tools/pi-coding.ts");
 		const { loadSdk } = await import("../src/infra/sdk.ts");
-		const subTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs);
+		const { ManagedInvocation } = await import("../src/agent/tool-invocation.ts");
+		const { toolAssemblyFor } = await import("../src/chat/tool-assembly.ts");
+		const assembled = toolAssemblyFor(config);
+		const invocation = new ManagedInvocation({
+			config: { stateDir: config.stateDir },
+			audit: assembled.audit,
+			results: assembled.results,
+			authorize: () => ({ ok: true }),
+			execute: async () => ({ text: "" }),
+		});
+		const coding = () => ({
+			invocation,
+			scope: { botId: "local", subject: "admin", entry: "wecom", chatKey: "bot:u:admin-skills" },
+			results: assembled.results,
+		});
+		const subTools = createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.turnTimeoutMs, undefined, coding());
 		const invoke = async (name: string, params: unknown) => {
 			const tool = subTools.find((tool) => tool.name === name)!;
 			const execute = tool.execute as unknown as (id: string, params: unknown) => Promise<unknown>;
@@ -431,11 +447,10 @@ test("e2e: 编码会话技能挂载——read 可达 <stateDir>/skills 正文、
 		const read = await invoke("read", { path: path.join(skillDir, "SKILL.md") });
 		assert.match(JSON.stringify(read), /评审流程/, "read 可达 <stateDir>/skills 技能正文（绝对路径）");
 		// write：包装层 checkedPath（不带 readRoots）直接拒绝——技能目录只读放行，写入仍限工作区。
-		await assert.rejects(
-			invoke("write", { path: path.join(skillDir, "EVIL.md"), content: "x" }),
-			/不在当前工作区内/,
-			"write 拒绝（技能目录只读放行，写入仍限工作区）",
-		);
+		// D8 受管包装后 execute 异常结算为 failed receipt（error 文本承载原因），不再是裸异常。
+		const writeResult = await invoke("write", { path: path.join(skillDir, "EVIL.md"), content: "x" });
+		assert.match(JSON.stringify(writeResult), /不在当前工作区内/, "write 拒绝（技能目录只读放行，写入仍限工作区）");
+		assert.match(JSON.stringify(writeResult), /failed|"isError":true/, "write 拒绝以失败终态结算（不记成功）");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
@@ -588,4 +603,103 @@ test("e2e: 后台作业跨轮关闭并读取完整签名产物", skipUnless(hasU
 	assert.ok(coding?.runPi);
 	assert.match(await coding.runPi("first"), /job verified/);
 	assert.match(await coding.runPi("second"), /job verified/);
+});
+
+test("BRD-023: 真实编码入口结算工具审计并按宿主验证推进阶段", skipUnless(hasUnixShell, "验证配置使用 POSIX 命令"), async (t) => {
+	const directory = mkdtempSync(path.join(tmpdir(), "mpb-delivery-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const config = fakeConfig(directory);
+	config.adminUserids = ["admin"];
+	config.sensitivePatterns = [".env"];
+	config.verify.fixAttempts = 0;
+	config.verify.checks = [{ id: "test", cmd: "test -f tests-passed", scope: "test" }];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "bot:u:delivery";
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const workspace = new CodingWorkspace(config, key);
+	const { toolAssemblyFor } = await import("../src/chat/tool-assembly.ts");
+	const { audit } = toolAssemblyFor(config);
+	const { createPiCodingTools } = await import("../tools/pi-coding.ts");
+	const { loadSdk } = await import("../src/infra/sdk.ts");
+	const rawTools = stubTools(createPiCodingTools(await loadSdk(config.stateDir), workspace, config, config.codingTimeoutMs));
+	const rejected = await rawTools.find((tool) => tool.name === "write")!.execute("raw", { path: "must-not-run", content: "x" });
+	assert.match(JSON.stringify(rejected), /rejected_no_invocation/);
+	assert.ok(!existsSync(path.join(workspace.root(), "must-not-run")));
+	const { TaskWorkOrders, listWorkOrders } = await import("../src/chat/task-workorder.ts");
+	const { resolveCodingSandbox } = await import("../tools/coding-sandbox.ts");
+	let invocations = 0;
+	const factory: CodingSessionFactory = async (options) => codingSessionStub(stubTools(options.customTools ?? []), async (tool) => {
+		const expectedEntry = invocations++ < 2 ? "wecom" : "workorder";
+		const invoke = async (name: string, args: unknown, terminal: string, signal?: AbortSignal) => {
+			const response = await tool(name).execute("model-call", args, signal) as { details: { callId: string }; isError?: boolean };
+			assert.ok(response.details.callId, name);
+			const { events } = audit.queryByCallId(response.details.callId);
+			assert.deepEqual(events.map((event) => event.kind), ["requested", "started", "settled"]);
+			assert.equal(events.at(-1)?.entry, expectedEntry);
+			assert.equal(Boolean(events.at(-1)?.taskRef), expectedEntry === "workorder");
+			assert.equal(events.at(-1)?.status, terminal);
+			assert.equal(Boolean(response.isError), terminal !== "succeeded");
+		};
+		await invoke("write", { path: "result.txt", content: "before\n" }, "succeeded");
+		await invoke("read", { path: "result.txt" }, "succeeded");
+		await invoke("patch", { path: "result.txt", diff: "--- a/result.txt\n+++ b/result.txt\n@@ -1 +1 @@\n-before\n+after\n" }, "succeeded");
+		await invoke("patch", { path: "result.txt", diff: "--- a/result.txt\n+++ b/result.txt\n@@ -1 +1 @@\n-mismatch\n+after\n" }, "failed");
+		await invoke("bash", { command: "exit 7" }, "failed");
+		await invoke("bash", { command: "cat .env" }, "rejected");
+		await invoke("bash", { command: "touch must-not-run" }, "cancelled", AbortSignal.abort());
+		assert.ok(!existsSync(path.join(workspace.root(), "must-not-run")));
+	}, "模型报告工作已完成");
+	const resource = await createChatResource(config, runtime, {
+		key, meta, trust: "admin", workspace, toolset: buildChatToolset(config), codingSessionFactory: factory,
+	});
+	t.after(async () => { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); });
+	const session = resource.session as AgentSession;
+	assert.match(session.systemPrompt, /pi_code_agent/);
+	const delegation = session.agent.state.tools.find((tool) => tool.name === "pi_code_agent")!;
+	const delegated = await delegation.execute("delegate", { task: "实现并验证" }) as { details: { callId: string; acceptance: string }; isError: boolean };
+	assert.equal(delegated.details.acceptance, "verification_failed");
+	assert.equal(delegated.isError, true);
+	assert.equal(audit.queryByCallId(delegated.details.callId).events.at(-1)?.status, "failed");
+	const { renderToolAuditQuery } = await import("../src/cli/commands/doctor.ts");
+	assert.match(renderToolAuditQuery(config, delegated.details.callId).lines.join("\n"), /status=failed/);
+	assert.ok(!session.getActiveToolNames().includes("project_verify"));
+	session.setActiveToolsByName([...session.getActiveToolNames(), "project_verify"]);
+	const projectVerify = session.agent.state.tools.find((tool) => tool.name === "project_verify")!;
+	assert.ok(projectVerify, "受管目录中的 deferred 验证工具可激活");
+	const direct = await resource.coding!.runPi!("直接委派");
+	assert.match(direct, /交付验收】验证失败/);
+
+	mkdirSync(path.join(directory, "skills", "delivery"), { recursive: true });
+	writeFileSync(path.join(directory, "skills", "delivery", "SKILL.md"), "## Steps\n- [ ] 实施并测试\n- [ ] 写发布说明\n");
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	let orders: InstanceType<typeof TaskWorkOrders>;
+	const gate = new ApprovalGate({
+		stateDir: directory, isAllowed: () => true, execute: async () => "unexpected",
+		executeTask: async (id) => orders.start(id),
+	});
+	const notifications: string[] = [];
+	orders = new TaskWorkOrders({
+		config, runtime, sandbox: resolveCodingSandbox(config), approvalGate: gate, getRouter: () => router,
+		push: (_chatKey, text) => { notifications.push(text); }, codingSessionFactory: factory,
+	});
+	const context = { key, trust: "admin", fromUserid: "admin", isGroup: false } as CommandContext;
+	await orders.command().execute(context, "/task run --skill delivery");
+	await gate.handleText({ ...meta, chatKey: key }, "/approve");
+	for (let attempts = 0; attempts < 100 && !notifications.length; attempts++) await new Promise((resolve) => setTimeout(resolve, 20));
+	await orders.close();
+	const [order] = listWorkOrders(config, key);
+	assert.equal(order?.status, "failed");
+	assert.equal(order?.currentPhase, 0);
+	assert.equal(order?.phases[0]?.acceptanceStatus, "verification_failed");
+	assert.match(notifications.join("\n"), /exit 1/);
+	assert.equal(invocations, 3);
+
+	writeFileSync(path.join(workspace.root(), "tests-passed"), "ok");
+	const checked = await projectVerify.execute("verify", {}) as { details: { acceptance: string; callId: string } };
+	assert.equal(checked.details.acceptance, "verified");
+	assert.equal(audit.queryByCallId(checked.details.callId).events.at(-1)?.status, "succeeded");
+	writeFileSync(path.join(workspace.root(), "result.txt"), "later edit");
+	const stale = await projectVerify.execute("verify", { rerun: false }) as { details: { acceptance: string }; content: unknown };
+	assert.equal(stale.details.acceptance, "unverified");
+	assert.match(JSON.stringify(stale.content), /证据过期/);
 });

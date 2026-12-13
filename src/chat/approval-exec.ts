@@ -91,6 +91,7 @@ export async function executePending(
 	const { command, kind } = pending;
 	let modelResult: string | undefined;
 	let exitCode: number | null | undefined;
+	let terminal: ExecutedReply["terminal"];
 	let undoId: string | undefined;
 	let reply: string;
 
@@ -116,7 +117,7 @@ export async function executePending(
 			const currentRoot = options.resolveWorkspaceRoot?.(pending.chatKey);
 			const snapshotErr = snapshotInvalidReason(pending.snapshot, currentRoot);
 			if (snapshotErr) {
-				raw = { exitCode: 1, reply: `${ICON.warn} 审批已通过，但执行上下文已失效，未执行：${snapshotErr}。请让 bot 重新发起该命令（将在当前工作区重新请求审批）。` };
+				raw = { exitCode: 1, terminal: "tool_error", reply: `${ICON.warn} 审批已通过，但执行上下文已失效，未执行：${snapshotErr}。请让 bot 重新发起该命令（将在当前工作区重新请求审批）。` };
 			} else {
 				undoId = snapshotForUndo(options, pending);
 				try {
@@ -133,6 +134,7 @@ export async function executePending(
 		reply = executedReply.reply;
 		modelResult = executedReply.modelResult;
 		exitCode = executedReply.exitCode;
+		terminal = executedReply.terminal;
 	} else {
 		const result = await options.executeScript(command);
 		if (pending.test) {
@@ -149,7 +151,7 @@ export async function executePending(
 	}
 
 	if (undoId) reply = `${reply}${UNDO_HINT.replace("<编号>", `#${pending.seq}`)}`;
-	return { reply, modelResult, exitCode };
+	return { reply, modelResult, exitCode, terminal };
 }
 
 /** 失败脚本自动诊断与修订入队。 */

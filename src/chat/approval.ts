@@ -1,3 +1,4 @@
+import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
 import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
@@ -43,7 +44,7 @@ import { executePending, maybeSuggestRule, runScriptRepair } from "./approval-ex
 interface ApprovalRequest {
 	kind?: PendingKind; goal?: string; why?: string; mode?: "ro" | "rw"; card?: string; ttlMs?: number;
 	snapshot?: ExecutionSnapshot; verdict?: "allow" | "deny" | "ask";
-	plan?: { goal: string; steps: string[]; expectedCommands: string[]; paths: string[]; workspaceRoot: string };
+	plan?: WorkspaceTaskPlan;
 	approvalId?: string;
 	mountWorkspaceRoot?: string;
 	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
@@ -667,7 +668,7 @@ export class ApprovalGate {
 	private async run(meta: ApprovalMessage, pending: PendingCommand): Promise<string> {
 		try {
 			if (!this.options.isAllowed(meta)) throw new Error("审批人的权限已变更。");
-			const { reply, modelResult, exitCode } = await executePending(this.options, meta, pending, (m, p, failure) =>
+			const { reply, modelResult, exitCode, terminal } = await executePending(this.options, meta, pending, (m, p, failure) =>
 				runScriptRepair(this.options, m, p, failure, {
 					sweep: () => this.sweep(),
 					enqueueRevised: (revised, nextRepairs) => {
@@ -686,7 +687,7 @@ export class ApprovalGate {
 					},
 				}),
 			);
-			this.waiters.settle(pending, { status: "approved", output: modelResult ?? reply, exitCode: exitCode === undefined ? 0 : exitCode });
+			this.waiters.settle(pending, { status: "approved", output: modelResult ?? reply, exitCode: exitCode === undefined ? 0 : exitCode, ...(terminal ? { terminal } : {}) });
 			this.emit(meta.chatKey, "executed", pending, modelResult ?? reply);
 			this.options.telemetry?.recordDecision("approved", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 			if (pending.verdict) this.options.telemetry?.recordReviewerAgreement(pending.verdict !== "deny");
@@ -694,7 +695,7 @@ export class ApprovalGate {
 		} catch (error) {
 			const kind = pending.kind;
 			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "repair" ? "自修发布" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${readableError(error).slice(0, 240)}`;
-			this.waiters.settle(pending, { status: "approved", output: reply, exitCode: 1 });
+			this.waiters.settle(pending, { status: "approved", output: reply, exitCode: 1, terminal: "tool_error" });
 			this.emit(meta.chatKey, "executed", pending, reply);
 			return reply;
 		}
