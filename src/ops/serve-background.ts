@@ -11,6 +11,7 @@ import type { ChatRouter } from "../chat/router.ts";
 import type { SessionIndexStore } from "../chat/session-index.ts";
 import type { SelfReflection } from "../chat/self-repair/reflection.ts";
 import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
+import type { SkillEvolution } from "../chat/skill-evolution.ts";
 import { runDueTaskPanelActions } from "../chat/task-panel.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -45,7 +46,7 @@ export interface BackgroundDeps {
 	approvalGate?: ApprovalGate;
 	scriptGuards: { sensitivePatterns: string[]; hardDeny: string[] };
 	/** BRD-030：Skill 演化引擎（工作流运行经其按绑定版本执行并记录 TaskPerformance；未注入回落裸 runner）。 */
-	evolution?: { runWorkflow: (prompt: string, signal: AbortSignal, context: WorkflowContext) => Promise<string> };
+	evolution?: SkillEvolution;
 }
 
 export interface BackgroundServices {
@@ -133,6 +134,13 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 		isAllowed: (message) => trustFor(message, config) === "admin",
 		run: workflowRun,
 		notify: (owner, text) => client.pushMarkdown(owner, text),
+		// BRD-030 R6：版本绑定桥——/schedule skill <名> 取该会话已验收生效版本，enable/remove 同步 pin/unpin。
+		getSkill: evolution ? async (chatKey, name) => {
+			const version = await evolution.versions.get(chatKey, name);
+			return version ? { name: version.name, version: version.version } : undefined;
+		} : undefined,
+		pinSkill: evolution ? (chatKey, pin, workflowId) => evolution.versions.pin(chatKey, pin.name, pin.version, workflowId).then(() => undefined) : undefined,
+		unpinSkill: evolution ? (chatKey, pin, workflowId) => evolution.versions.unpin(chatKey, pin.name, pin.version, workflowId) : undefined,
 	}) : undefined;
 
 	const startGateway = async (): Promise<GatewayHandle | undefined> => {
@@ -205,8 +213,8 @@ export function startSweeper(opts: {
 	shellTaskStore?: { prune: () => number };
 	/** BRD-029：Shell 任务复盘引擎（每日低峰认领；未启用/暂停时零模型调用）。 */
 	taskReflection?: { maybeRun: () => Promise<void> };
-	/** BRD-030：Skill 版本修订分析（每日低峰一次；经 TaskPerformance 复核信号筛选候选）。 */
-	skillEvolution?: { maybeDailyReview: () => Promise<void> };
+	/** BRD-030：Skill 版本修订分析（每日低峰一次；经 TaskPerformance 复核信号筛选候选；与 postmortem 同一低峰参数）。 */
+	skillEvolution?: { maybeDailyReview: (hour?: number, timezone?: string) => Promise<void> };
 }): ReturnType<typeof setInterval> {
 	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager, sessionIndex, shellTaskStore, taskReflection, skillEvolution } = opts;
 	const tempCleaner = createTempCleaner(config);
@@ -239,8 +247,8 @@ export function startSweeper(opts: {
 		try { shellTaskStore?.prune(); } catch (err) { log.warn("[shell-task] retention run failed:", err); }
 		// BRD-029：每日低峰任务复盘（内部按日认领/配额/暂停自门禁；未命中零模型调用）。
 		void Promise.resolve(taskReflection?.maybeRun()).catch((err: unknown) => log.warn("[task-reflection] run failed:", err));
-		// BRD-030：每日低峰 Skill 修订/复核分析（内部按日认领；候选不足零模型调用）。
-		void Promise.resolve(skillEvolution?.maybeDailyReview()).catch((err: unknown) => log.warn("[skill-evolution] daily review failed:", err));
+		// BRD-030：每日低峰 Skill 修订/复核分析（内部按日认领；候选不足零模型调用；与 postmortem 同一低峰时刻）。
+		void Promise.resolve(skillEvolution?.maybeDailyReview(config.postmortemHour, config.workflowTimezone)).catch((err: unknown) => log.warn("[skill-evolution] daily review failed:", err));
 		// BRD-017 R2：usage/血缘每轮进内存，这里节流落盘（60s 一次 SD 写，写放大保护）。
 		void Promise.resolve(sessionIndex?.flush()).catch((err: unknown) => log.warn("[session-index] flush failed:", err));
 		void Promise.resolve(codingBackend.sweep?.()).catch((err: unknown) => log.warn("[coding-backend] sweep failed:", err));

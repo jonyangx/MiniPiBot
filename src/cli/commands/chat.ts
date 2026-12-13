@@ -113,7 +113,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		ask: createOneShotAsk(config, { modelRuntime, model }),
 		notify: notifyTerminal,
 	});
-	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); memoryCandidates.sweep(); void taskReflection.maybeRun().catch(() => {}); void skillEvolution.maybeDailyReview().catch(() => {}); }, 60_000);
+	const sweeper = setInterval(() => { void commitments.sweep(); void postmortem.maybeRun(); memoryCandidates.sweep(); void taskReflection.maybeRun().catch(() => {}); void skillEvolution.maybeDailyReview(config.postmortemHour, config.workflowTimezone).catch(() => {}); }, 60_000);
 	sweeper.unref();
 	// BRD-008 §4.7：终端本地工作流管理（诊断 + 无投递草稿/试跑；本地 stdout 回执）。
 	const { WorkflowManager } = await import("../../ops/cronjob-manage.ts");
