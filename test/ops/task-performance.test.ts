@@ -202,3 +202,66 @@ test("review flags two unavailable sources or thirty days since the latest visib
 	now += 30 * 24 * 60 * 60 * 1000;
 	assert.deepEqual(await store.reviewDue(bob), [shared]);
 });
+
+test("BRD-030 §4 口径：达成率分母排除取消/拒绝并单列；trial 单列；retry 顶替同任务 scheduled", async (t) => {
+	const dir = await setup(t);
+	const store = new TaskPerformance(dir);
+	// 正式：scheduled 失败、scheduled 失败、retry 成功（顶替最近一个 scheduled）→ 分母 2，达成率 1/2，首次即过 0。
+	await store.record(run(shared, alice, { success: false, failure: "output-missing", phase: "scheduled" }));
+	await store.record(run(shared, alice, { success: false, failure: "output-missing", phase: "scheduled" }));
+	await store.record(run(shared, alice, { phase: "retry" }));
+	// 取消与拒绝：出分母单列。
+	await store.record(run(shared, alice, { success: false, failure: "cancelled", phase: "scheduled" }));
+	await store.record(run(shared, alice, { success: false, failure: "denied", phase: "scheduled" }));
+	// 试跑：单列不计入正式分母（成功也算试跑）。
+	await store.record(run(shared, alice, { phase: "trial" }));
+	const report = await store.report(alice);
+	assert.match(report, /正式达成率 1\/2（取消\/拒绝 2 次出分母单列）/);
+	assert.match(report, /试跑 1 次/);
+	assert.match(report, /首次即过 0 次/);
+	assert.match(report, /已中止 1 次/);
+	assert.match(report, /审批拒绝 1 次/);
+	// 全部为 trial 的主体：无正式运行。
+	const trialOnly: TaskSubject = { kind: "skill", name: "trial-only", version: "1" };
+	await store.record(run(trialOnly, alice, { phase: "trial" }));
+	await store.record(run(trialOnly, alice, { phase: "trial" }));
+	assert.match(await store.report(alice), /trial-only.*暂无正式运行，试跑 2 次/);
+	// 手动运行（无 phase）：每次独立计入分母，首次即过（零重试）计入。
+	await store.record(run(trialOnly, alice, { retries: 0 }));
+	assert.match(await store.report(alice), /trial-only.*正式达成率 1\/1/);
+	assert.match(await store.report(alice), /trial-only.*首次即过 1 次/);
+});
+
+test("BRD-030 §4 新旧对比：各 ≥5 次正式运行给出对比与回退建议；不足 5 次证据不足仍列实际数量", async (t) => {
+	const dir = await setup(t);
+	const store = new TaskPerformance(dir);
+	const v1: TaskSubject = { kind: "skill", name: "digest", version: "rev-1" };
+	const v2: TaskSubject = { kind: "skill", name: "digest", version: "rev-2" };
+	// 旧版 4/5 达成；新版 2/5 达成（含 2 次漏报、1 次超时）。
+	await store.record(run(v1, alice));
+	await store.record(run(v1, alice));
+	await store.record(run(v1, alice));
+	await store.record(run(v1, alice));
+	await store.record(run(v1, alice, { success: false, failure: "output-missing" }));
+	for (const failure of ["output-missing", "output-missing", "timeout"] as const) {
+		await store.record(run(v2, alice, { success: false, failure }));
+	}
+	await store.record(run(v2, alice));
+	await store.record(run(v2, alice));
+	const report = await store.report(alice);
+	assert.match(report, /新旧对比（各取最近 10 次正式运行；检查口径一致性未经核验，供复核参考）：旧版 rev-1 4\/5 vs 新版 rev-2 2\/5/);
+	assert.match(report, /新版达成率低于旧版，建议复核数据源与验收规则，或 \/skill rollback 回退/);
+	// 证据不足：新版仅 3 次正式运行（另加 2 次试跑不计入）。
+	const dir2 = await setup(t);
+	const store2 = new TaskPerformance(dir2);
+	for (let index = 0; index < 5; index++) await store2.record(run(v1, alice));
+	await store2.record(run(v2, alice, { success: false, failure: "timeout" }));
+	for (let index = 0; index < 2; index++) await store2.record(run(v2, alice, { phase: "trial" }));
+	const report2 = await store2.report(alice);
+	assert.match(report2, /新旧对比：证据不足（旧版 5 次 \/ 新版 1 次正式运行，各需 ≥5）；实际：旧版 rev-1 5\/5，新版 rev-2 0\/1/);
+	// 单版本主体不产生对比行。
+	const dir3 = await setup(t);
+	const store3 = new TaskPerformance(dir3);
+	await store3.record(run(v1, alice));
+	assert.doesNotMatch(await store3.report(alice), /新旧对比/);
+});

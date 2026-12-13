@@ -331,6 +331,44 @@ function reportLabel(value: string): string {
 	return `\`${value.replace(/[\p{C}`]/gu, " ").trim()}\``;
 }
 
+/** BRD-030 §4：新旧版对比各取最近 10 次正式运行；任一版本不足 5 次 → 证据不足。 */
+const COMPARISON_MAX_RUNS = 10;
+const COMPARISON_MIN_RUNS = 5;
+
+/** BRD-030 §4 口径：正式运行集——phase=trial 单列不计入；retry 顶替其前最近的 scheduled（每任务按最终结果计一次）；重复回调由记录层去重。 */
+function officialRuns(runs: Run[]): Run[] {
+	const official = runs.filter((run) => run.phase !== "trial").slice().sort((a, b) => a.id - b.id);
+	const superseded = new Set<number>();
+	for (const run of official) {
+		if (run.phase !== "retry") continue;
+		for (let index = official.length - 1; index >= 0; index--) {
+			const prev = official[index]!;
+			if (prev.id >= run.id || prev.phase !== "scheduled" || superseded.has(prev.id)) continue;
+			superseded.add(prev.id);
+			break;
+		}
+	}
+	return official.filter((run) => !superseded.has(run.id));
+}
+
+/** BRD-030 §4 口径：达成率 = 已验证 / 已启动（正式）；主动取消与审批拒绝单列并从分母排除（安全拦截不是待消除失败）。 */
+function acceptanceRate(started: Run[]): { verified: number; denominator: number; excluded: number } {
+	const counted = started.filter((run) => run.failure !== "cancelled" && run.failure !== "denied");
+	return {
+		verified: counted.filter((run) => run.failure === undefined).length,
+		denominator: counted.length,
+		excluded: started.length - counted.length,
+	};
+}
+
+/** 耗时中位数（BRD-030 §4 辅助指标：避免用执行更快掩盖漏检——均值会稀释离群慢轮）。 */
+function medianMs(runs: Run[]): number {
+	const sorted = runs.map((run) => run.elapsedMs).sort((a, b) => a - b);
+	if (!sorted.length) return 0;
+	const mid = sorted.length >> 1;
+	return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+}
+
 function reportRow(track: Track, runs: Run[], total: number, now: number): string {
 	const { subject } = track;
 	const kind = subject.kind === "skill" ? "Skill" : subject.kind === "workflow" ? "工作流" : "Shell 任务";
@@ -339,7 +377,6 @@ function reportRow(track: Track, runs: Run[], total: number, now: number): strin
 	const summary = `，累计 ${total} 次，距最近运行 ${ageDays} 天`;
 	if (!runs.length) return head + summary;
 	const failures = runs.filter((run) => run.failure !== undefined);
-	const elapsed = Math.round(runs.reduce((sum, run) => sum + run.elapsedMs, 0) / runs.length);
 	const retries = runs.reduce((sum, run) => sum + run.retries, 0);
 	const cost = runs.some((run) => run.cost !== undefined)
 		? `，已记录成本 ${Number(runs.reduce((sum, run) => sum + (run.cost ?? 0), 0).toPrecision(6))}` : "";
@@ -348,9 +385,38 @@ function reportRow(track: Track, runs: Run[], total: number, now: number): strin
 		return count ? [`${FAILURE_LABELS[failure]} ${count} 次`] : [];
 	});
 	const failureSummary = labels.length ? `（${labels.join("、")}）` : "";
-	return `${head}，成功 ${runs.length - failures.length} 次${failureSummary}，平均耗时 ${elapsed} ms，重试 ${retries} 次${cost}`
+	// BRD-030 §4：达成率=已验证/已启动（正式运行）；cancelled/denied 出分母单列；trial 单列。
+	const official = officialRuns(runs);
+	const rate = acceptanceRate(official);
+	const trialCount = runs.filter((run) => run.phase === "trial").length;
+	const rateNote = rate.denominator
+		? `，正式达成率 ${rate.verified}/${rate.denominator}${rate.excluded ? `（取消/拒绝 ${rate.excluded} 次出分母单列）` : ""}`
+		: trialCount ? "，暂无正式运行" : "";
+	const trialNote = trialCount ? `，试跑 ${trialCount} 次` : "";
+	const firstTry = rate.denominator
+		? `，首次即过 ${official.filter((run) => run.failure === undefined && run.retries === 0).length} 次` : "";
+	return `${head}，成功 ${runs.length - failures.length} 次${failureSummary}${rateNote}${trialNote}，中位耗时 ${medianMs(runs)} ms，重试 ${retries} 次${firstTry}${cost}`
 		+ `，反馈有用 ${runs.filter((run) => run.feedback?.useful === true).length}`
 		+ `，需改进 ${runs.filter((run) => run.feedback?.useful === false).length}${summary}`;
+}
+
+/** BRD-030 §4：同主体跨版本对比（各取最近 10 次正式运行；任一不足 5 次 → 证据不足仍列实际数量；口径一致性无法由存储数据判定，明示）。 */
+function comparisonLine(rows: Array<{ track: Track; runs: Run[] }>): string | undefined {
+	if (rows.length < 2) return undefined;
+	const ordered = rows.slice().sort((a, b) => Math.min(...a.runs.map((run) => run.id)) - Math.min(...b.runs.map((run) => run.id)));
+	const oldRow = ordered[0]!;
+	const newRow = ordered[ordered.length - 1]!;
+	if (oldRow.track.subject.version === newRow.track.subject.version) return undefined;
+	const rateOf = (runs: Run[]) => acceptanceRate(officialRuns(runs).slice(-COMPARISON_MAX_RUNS));
+	const oldRate = rateOf(oldRow.runs);
+	const newRate = rateOf(newRow.runs);
+	const label = (rate: { verified: number; denominator: number }) => rate.denominator ? `${rate.verified}/${rate.denominator}` : "无正式运行";
+	if (oldRate.denominator < COMPARISON_MIN_RUNS || newRate.denominator < COMPARISON_MIN_RUNS) {
+		return `  · 新旧对比：证据不足（旧版 ${oldRate.denominator} 次 / 新版 ${newRate.denominator} 次正式运行，各需 ≥${COMPARISON_MIN_RUNS}）；实际：旧版 ${oldRow.track.subject.version} ${label(oldRate)}，新版 ${newRow.track.subject.version} ${label(newRate)}`;
+	}
+	const trend = newRate.verified / newRate.denominator < oldRate.verified / oldRate.denominator
+		? "；新版达成率低于旧版，建议复核数据源与验收规则，或 /skill rollback 回退" : "";
+	return `  · 新旧对比（各取最近 ${COMPARISON_MAX_RUNS} 次正式运行；检查口径一致性未经核验，供复核参考）：旧版 ${oldRow.track.subject.version} ${label(oldRate)} vs 新版 ${newRow.track.subject.version} ${label(newRate)}${trend}`;
 }
 
 interface CandidateSignal {
@@ -408,7 +474,7 @@ function sanitizeRun(run: TaskRun): TaskRun {
 		const text = typeof item === "string" ? sampleText(item) : undefined;
 		return text ? [text] : [];
 	});
-	const phase = run.phase === "trial" || run.phase === "scheduled" || run.phase === "manual" ? run.phase : undefined;
+	const phase = run.phase === "trial" || run.phase === "scheduled" || run.phase === "retry" || run.phase === "manual" ? run.phase : undefined;
 	return { subject, chatKey: run.chatKey, success: run.success, elapsedMs: run.elapsedMs, retries: run.retries,
 		cost: run.cost, failure, sample, sampleConfirmed: sample && run.sampleConfirmed === true ? true : undefined,
 		missingChecks: missingChecks.length ? missingChecks : undefined, phase,
@@ -572,8 +638,21 @@ export class TaskPerformance {
 				}
 			}
 			if (!rows.size) return { result: "暂无可查看的任务运行记录。" };
-			const lines = [...rows.values()].sort((a, b) => b.track.lastId - a.track.lastId).slice(0, MAX_TRACKS)
-				.map(({ track, runs, count }) => reportRow(track, runs, count, now));
+			const ordered = [...rows.values()].sort((a, b) => b.track.lastId - a.track.lastId).slice(0, MAX_TRACKS);
+			const lines = ordered.map(({ track, runs, count }) => reportRow(track, runs, count, now));
+			// BRD-030 §4：同主体多版本 → 新旧对比行（达成率口径 + 证据不足规则；回退建议随对比行给出）。
+			const groups = new Map<string, Array<{ track: Track; runs: Run[] }>>();
+			for (const row of ordered) {
+				if (row.track.subject.kind === "shell") continue;
+				const groupKey = `${row.track.subject.kind}|${row.track.subject.name}`;
+				const list = groups.get(groupKey) ?? [];
+				list.push(row);
+				groups.set(groupKey, list);
+			}
+			for (const comparison of groups.values()) {
+				const line = comparisonLine(comparison);
+				if (line) lines.push(line);
+			}
 			if (rows.size > lines.length) lines.push(`另有 ${rows.size - lines.length} 个任务版本。`);
 			return { result: ["最近 30 天的任务表现（每个会话最多保留 24 条明细，闲置 180 天后清理累计计数）", ...lines].join("\n") };
 		});
