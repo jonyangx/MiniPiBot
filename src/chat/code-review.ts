@@ -65,9 +65,12 @@ export interface ReviewScope {
 
 /* ---------------- git 采集（只读子命令；argv 直跑不经 shell） ---------------- */
 
+// LC_ALL=C：git 报错恒为英文，"not a git repository" 守卫不随系统 locale 漂移
+const GIT_ENV = { ...process.env, LC_ALL: "C" } as NodeJS.ProcessEnv;
+
 function git(root: string, args: string[]): string {
 	try {
-		return execFileSync("git", args, { cwd: root, encoding: "utf8", timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }).trim();
+		return execFileSync("git", args, { cwd: root, env: GIT_ENV, encoding: "utf8", timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }).trim();
 	} catch (error) {
 		const message = readableError(error);
 		if (/not a git repository/i.test(message)) {
@@ -79,7 +82,7 @@ function git(root: string, args: string[]): string {
 
 function gitQuiet(root: string, args: string[]): string | undefined {
 	try {
-		const out = execFileSync("git", args, { cwd: root, encoding: "utf8", timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
+		const out = execFileSync("git", args, { cwd: root, env: GIT_ENV, encoding: "utf8", timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
 		return out.trim() || undefined;
 	} catch {
 		return undefined;
