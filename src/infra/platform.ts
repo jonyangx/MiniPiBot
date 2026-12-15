@@ -155,8 +155,9 @@ function resolveWin32Executable(name: string, opts: {
 	pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
 }): ExecutableResolution {
 	const exists = opts.exists ?? ((p: string) => fs.existsSync(p));
-	const exts = (opts.pathExt ?? ".COM;.EXE;.BAT;.CMD")
-		.split(";").map((e) => e.trim()).filter((e) => e.startsWith("."));
+	const rawPathExt = opts.pathExt ?? process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD";
+	const exts = rawPathExt
+		.split(";").map((e) => e.trim().toLowerCase()).filter((e) => e.startsWith("."));
 	const current = extOf(name);
 	if (hasDirComponent(name)) {
 		if (current === ".cmd" || current === ".bat") return { cmd: name, preArgs: [], viaCmdExe: true };
@@ -172,7 +173,8 @@ function resolveWin32Executable(name: string, opts: {
 		}
 		throw new Error(`找不到可执行文件: ${name}`);
 	}
-	const dirs = (opts.pathEnv ?? "").split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
+	const rawPathEnv = opts.pathEnv ?? process.env.PATH ?? process.env.Path ?? "";
+	const dirs = rawPathEnv.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
 	for (const dir of dirs) {
 		for (const ext of exts) {
 			const candidate = path.win32.join(dir, name + ext);
@@ -200,6 +202,26 @@ export function resolveExecutable(name: string, opts?: {
 		pathExt: opts?.pathExt,
 		exists: opts?.exists,
 	});
+}
+
+export interface SpawnSpec {
+	program: string;
+	args: string[];
+	windowsVerbatimArguments: boolean;
+}
+
+/**
+ * 统一跨平台子进程启动规格（BRD-032 R1）：POSIX 原样 argv；win32 经 resolveExecutable 解析，
+ * .cmd/.bat 包装为 `cmd.exe /d /s /c`（windowsVerbatimArguments=true，不经自由 shell 拼接）。
+ */
+export function spawnSpec(executable: string, args: string[], opts?: {
+	platform?: PlatformId; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): SpawnSpec {
+	const resolution = resolveExecutable(executable, opts);
+	const fullArgs = [...resolution.preArgs, ...args];
+	if (!resolution.viaCmdExe) return { program: resolution.cmd, args: fullArgs, windowsVerbatimArguments: false };
+	const line = cmdExeCommandLine(resolution.cmd, fullArgs);
+	return { program: line[0]!, args: line.slice(1), windowsVerbatimArguments: true };
 }
 
 /* ------------------------------------------------------------------ */
@@ -308,16 +330,63 @@ export function restrictToOwner(p: string, opts?: {
 /** icacls 输出中「任意同机用户可读」的标志（名称 + well-known SID 双口径）。 */
 const ACL_SHARED_HINTS = [
 	"everyone", "builtin\\users", "authenticated users",
-	"s-1-1-0", "s-1-5-11", "s-1-5-32-545",
+	"s-1-1-0", "s-1-5-11", "s-1-5-32-545", "s-1-5-7",
 ];
 
+/** SDDL 允许 ACE 中代表共享/低权组的主体标识（跨 Windows 系统语言恒定）。 */
+const SDDL_SHARED_TRUSTEES = new Set([
+	"WD", // Everyone
+	"AU", // Authenticated Users
+	"BU", // BUILTIN\Users
+	"AN", // Anonymous
+	"BG", // BUILTIN\Guests
+	"IU", // Interactive Users
+	"S-1-1-0",
+	"S-1-5-11",
+	"S-1-5-32-545",
+	"S-1-5-7",
+]);
+
 /**
- * isOwnerOnly 判定：POSIX 看剩余 mode 位（doctor 现口径）；win32 解析 icacls 输出——
- * 无 Everyone/Users/Authenticated Users 授予即视为仅属主（近似：不逐一校验当前 SID，
- * icacls 不可用/输出异常一律 false——fail-closed）。
+ * 语言无关的 Windows SDDL DACL 检查（BRD-032 R1）：
+ * 仅解析 `D:`（DACL）中的允许型 ACE（A/OA）；存在面向共享组（WD/AU/BU/AN 等）的授予即 false。
+ * SDDL 缺失 DACL 或格式异常一律 false（fail-closed）。
+ */
+export function isSddlOwnerOnly(sddl: string): boolean {
+	const daclMatch = /D:[^:(]*((?:\([^)]*\))+)/.exec(sddl.trim());
+	if (!daclMatch?.[1]) return false;
+	const aces = [...daclMatch[1].matchAll(/\(([^)]+)\)/g)].map((m) => m[1]!);
+	if (aces.length === 0) return false;
+	for (const ace of aces) {
+		const parts = ace.split(";");
+		if (parts.length < 6) return false;
+		const type = parts[0]!.toUpperCase();
+		const trustee = parts[5]!.toUpperCase();
+		if ((type === "A" || type === "OA") && SDDL_SHARED_TRUSTEES.has(trustee)) return false;
+	}
+	return true;
+}
+
+function readWindowsSddl(p: string): string | null {
+	const res = spawnSync("powershell", [
+		"-NoProfile", "-Command", "(Get-Acl -LiteralPath $env:MINIPIBOT_ACL_PATH).Sddl",
+	], {
+		encoding: "utf8",
+		timeout: 5_000,
+		windowsHide: true,
+		env: mergeEnv(process.env, { MINIPIBOT_ACL_PATH: p }, { platform: "win32" }),
+	});
+	const out = (res.stdout ?? "").trim();
+	return res.status === 0 && out ? out : null;
+}
+
+/**
+ * isOwnerOnly 判定：POSIX 看剩余 mode 位（doctor 现口径）；win32 优先经跨语言 SDDL
+ * 检查 DACL（BRD-032 R1，不依赖系统区域文本），PowerShell 不可用时回退 icacls 输出解析。
+ * 查询异常一律 false（fail-closed）。
  */
 export function isOwnerOnly(p: string, opts?: {
-	platform?: PlatformId; readOut?: () => string; stat?: () => fs.Stats;
+	platform?: PlatformId; readOut?: () => string; readSddl?: () => string | null; stat?: () => fs.Stats;
 }): boolean {
 	const platform = opts?.platform ?? platformId();
 	if (platform !== "win32") {
@@ -328,17 +397,22 @@ export function isOwnerOnly(p: string, opts?: {
 			return false;
 		}
 	}
-	let out: string;
-	if (opts?.readOut) {
-		out = opts.readOut();
-		if (!out.toLowerCase().includes("successfully processed")) return false;
-	} else {
-		const res = defaultSyncRunner("icacls", [p]);
-		// 退出码 0 跨系统语言可靠（中文/日文 Windows 不输出英文 "successfully processed"）。
-		if (res.status !== 0 || !res.stdout.trim()) return false;
-		out = res.stdout;
+	if (opts?.readSddl) {
+		const sddl = opts.readSddl();
+		return sddl ? isSddlOwnerOnly(sddl) : false;
 	}
-	const lowered = out.toLowerCase();
+	if (opts?.readOut) {
+		const out = opts.readOut();
+		if (!out.toLowerCase().includes("successfully processed")) return false;
+		const lowered = out.toLowerCase();
+		return !ACL_SHARED_HINTS.some((hint) => lowered.includes(hint));
+	}
+	const sddl = readWindowsSddl(p);
+	if (sddl) return isSddlOwnerOnly(sddl);
+	const res = defaultSyncRunner("icacls", [p]);
+	// 退出码 0 跨系统语言可靠（中文/日文 Windows 不输出英文 "successfully processed"）。
+	if (res.status !== 0 || !res.stdout.trim()) return false;
+	const lowered = res.stdout.toLowerCase();
 	return !ACL_SHARED_HINTS.some((hint) => lowered.includes(hint));
 }
 
@@ -354,25 +428,41 @@ function errnoError(code: string, p: string, message: string): NodeJS.ErrnoExcep
 }
 
 /**
+ * Windows nofollow 路径比对归一（BRD-032 R1）：统一分隔符为 `\`、消除冗余 `.`/`..` 与尾斜杠、
+ * 驱动器字母归一大写（`c:` → `C:`），避免 `C:/a/b` 或 `c:\a\b` 在合法文件上误报 ELOOP；
+ * 其余目录/文件名字符原样保留（junction/挂载点解析到不同目标仍被拒）。
+ */
+function canonicalWin32ComparePath(p: string): string {
+	const normalized = path.win32.normalize(p.replace(/\//g, "\\"));
+	const withoutTrailing = normalized.length > 3 && normalized.endsWith("\\") && !normalized.endsWith(":\\")
+		? normalized.replace(/\\+$/, "")
+		: normalized;
+	return withoutTrailing.replace(/^([a-z]):/, (_, drive: string) => `${drive.toUpperCase()}:`);
+}
+
+/**
  * 防软链逃逸打开：POSIX open(flags | O_NOFOLLOW)（task-trace 的 `?? 0` 兜底迁入单点）；
  * Windows 无 O_NOFOLLOW——先 lstat 拒 symlink，再 realpathSync.native 比对拒 junction/挂载点
- * （不等于原值即拒，fail-closed；调用方传入的应是已规范化的本方路径），最后普通打开。
+ * （规范分隔符与驱动器字母大小写后比对，不等于即拒，fail-closed），最后普通打开。
  */
 export function safeOpenNoFollow(p: string, flags: number, opts?: {
 	platform?: PlatformId; realpath?: (p: string) => string;
 }): number {
 	const platform = opts?.platform ?? platformId();
 	if (platform !== "win32") return fs.openSync(p, flags | (constants.O_NOFOLLOW ?? 0));
-	const st = fs.lstatSync(p);
+	const resolved = path.isAbsolute(p) ? p : path.resolve(p);
+	const st = fs.lstatSync(resolved);
 	if (st.isSymbolicLink()) throw errnoError("ELOOP", p, "路径包含符号链接/junction，拒绝打开");
-	const real = (opts?.realpath ?? ((q: string) => fs.realpathSync.native(q)))(p);
-	if (real !== p) throw errnoError("ELOOP", p, "路径经 realpath 解析后发生变化（链接/挂载点），拒绝打开");
-	return fs.openSync(p, flags);
+	const real = (opts?.realpath ?? ((q: string) => fs.realpathSync.native(q)))(resolved);
+	if (canonicalWin32ComparePath(real) !== canonicalWin32ComparePath(resolved)) {
+		throw errnoError("ELOOP", p, "路径经 realpath 解析后发生变化（链接/挂载点），拒绝打开");
+	}
+	return fs.openSync(resolved, flags);
 }
 
 /**
  * safeOpenNoFollow 的 FileHandle 异步形态（pi-coding 的 read/write 工具用 fs.promises.open）。
- * Windows：先 lstat 拒 symlink；存在文件再 realpathSync.native 比对拒 junction/挂载点/大小写变体
+ * Windows：先 lstat 拒 symlink；存在文件再 realpathSync.native 比对拒 junction/挂载点
  * （fail-closed）；带 O_CREAT 的打开在目标不存在时直接创建（lstat ENOENT 放行，残余 TOCTOU 与
  * 改造前 Windows 无防护一致，属于收窄而非放宽）。
  */
@@ -381,18 +471,126 @@ export async function safeOpenAsyncNoFollow(p: string, flags: number, mode?: num
 }): Promise<FileHandle> {
 	const platform = opts?.platform ?? platformId();
 	if (platform !== "win32") return fsp.open(p, flags | (constants.O_NOFOLLOW ?? 0), mode);
+	const resolved = path.isAbsolute(p) ? p : path.resolve(p);
 	const creates = (flags & constants.O_CREAT) !== 0;
 	let st: fs.Stats;
 	try {
-		st = fs.lstatSync(p);
+		st = fs.lstatSync(resolved);
 	} catch (err) {
-		if (creates && (err as NodeJS.ErrnoException).code === "ENOENT") return fsp.open(p, flags, mode);
+		if (creates && (err as NodeJS.ErrnoException).code === "ENOENT") return fsp.open(resolved, flags, mode);
 		throw err;
 	}
 	if (st.isSymbolicLink()) throw errnoError("ELOOP", p, "路径包含符号链接/junction，拒绝打开");
-	const real = (opts?.realpath ?? ((q: string) => fs.realpathSync.native(q)))(p);
-	if (real !== p) throw errnoError("ELOOP", p, "路径经 realpath 解析后发生变化（链接/挂载点/大小写差异），拒绝打开");
-	return fsp.open(p, flags, mode);
+	const real = (opts?.realpath ?? ((q: string) => fs.realpathSync.native(q)))(resolved);
+	if (canonicalWin32ComparePath(real) !== canonicalWin32ComparePath(resolved)) {
+		throw errnoError("ELOOP", p, "路径经 realpath 解析后发生变化（链接/挂载点/大小写差异），拒绝打开");
+	}
+	return fsp.open(resolved, flags, mode);
+}
+
+/* ------------------------------------------------------------------ */
+/* 环境变量合并与目录同步能力（BRD-032 R1/R2）                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 跨平台环境变量合并：POSIX 直接浅拷贝合并（零额外开销）；win32 按大小写不敏感去重
+ * （例如 base 含 `Path` 而 patch 设 `PATH` 时清除旧 `Path`，防止产生重复键）。
+ */
+export function mergeEnv(
+	base: NodeJS.ProcessEnv,
+	patch: Record<string, string | undefined>,
+	opts?: { platform?: PlatformId },
+): NodeJS.ProcessEnv {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") {
+		const out: NodeJS.ProcessEnv = { ...base };
+		for (const [k, v] of Object.entries(patch)) {
+			if (v === undefined) delete out[k];
+			else out[k] = v;
+		}
+		return out;
+	}
+	const out: NodeJS.ProcessEnv = {};
+	const keyMap = new Map<string, string>();
+	for (const [k, v] of Object.entries(base)) {
+		if (v === undefined) continue;
+		const lower = k.toLowerCase();
+		const prev = keyMap.get(lower);
+		if (prev !== undefined && prev !== k) delete out[prev];
+		keyMap.set(lower, k);
+		out[k] = v;
+	}
+	for (const [k, v] of Object.entries(patch)) {
+		const lower = k.toLowerCase();
+		const prev = keyMap.get(lower);
+		if (prev !== undefined) delete out[prev];
+		if (v === undefined) {
+			keyMap.delete(lower);
+		} else {
+			keyMap.set(lower, k);
+			out[k] = v;
+		}
+	}
+	return out;
+}
+
+export type DirSyncResult =
+	| { supported: true }
+	| { supported: false; reason: string };
+
+/**
+ * 平台目录 fsync 封装（BRD-032 R1/R2）：
+ * - POSIX：open(dir, "r") + fsyncSync（真实 IO 失败直接 throw，与迁移前逐字节一致）；
+ * - win32：Windows 不支持对目录句柄执行 fsync（openSync 恒抛 EPERM），显式返回
+ *   `{ supported: false }`，供 durable-write / tool-audit 在单点区分「平台无目录同步」与真实 IO 错误。
+ */
+export function syncDirIfSupported(dir: string, opts?: {
+	platform?: PlatformId; fsyncDir?: (dir: string) => void;
+}): DirSyncResult {
+	if (opts?.fsyncDir) {
+		opts.fsyncDir(dir);
+		return { supported: true };
+	}
+	const platform = opts?.platform ?? platformId();
+	if (platform === "win32") {
+		return { supported: false, reason: "Windows 不支持目录级 fsync（已完成文件级 fsync 与原子替换）" };
+	}
+	const fd = fs.openSync(dir, "r");
+	try {
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+	return { supported: true };
+}
+
+/** 外部依赖缺失时的按平台安装指引（BRD-032 R3）。 */
+export function externalToolInstallHint(
+	tool: "pdftotext" | "7z" | "git" | "bun",
+	platform: PlatformId = platformId(),
+): string {
+	if (platform === "win32") {
+		switch (tool) {
+			case "pdftotext": return "请安装 Poppler（winget install oschwartz10612.Poppler 或 scoop install poppler）并确保 pdftotext.exe 在 PATH";
+			case "7z": return "请安装 7-Zip（winget install 7zip.7zip 或 scoop install 7zip）并确保 7z.exe 在 PATH";
+			case "git": return "请安装 Git for Windows（winget install Git.Git）";
+			case "bun": return "请安装 Bun（winget install Oven-sh.Bun 或 irm bun.sh/install.ps1 | iex）";
+		}
+	}
+	if (platform === "darwin") {
+		switch (tool) {
+			case "pdftotext": return "请安装 Poppler（brew install poppler）";
+			case "7z": return "请安装 7-Zip（brew install sevenzip 或 p7zip）";
+			case "git": return "请安装 Git（xcode-select --install 或 brew install git）";
+			case "bun": return "请安装 Bun（brew install oven-sh/tap/bun）";
+		}
+	}
+	switch (tool) {
+		case "pdftotext": return "请安装 Poppler（sudo apt install poppler-utils）";
+		case "7z": return "请安装 7-Zip（sudo apt install p7zip-full 或 7zip）";
+		case "git": return "请安装 Git（sudo apt install git）";
+		case "bun": return "请安装 Bun（https://bun.sh）";
+	}
 }
 
 /* ------------------------------------------------------------------ */

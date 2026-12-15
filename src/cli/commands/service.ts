@@ -210,7 +210,7 @@ export function operatorOpsDeps(config: AppConfig, { noRestart = false, quiet = 
 		verifyRestart: !noRestart,
 		restart: noRestart ? undefined : async (reason) => {
 			const strategy = resolveRestartStrategy(config, executable);
-			if (strategy.mode === "systemd" || strategy.mode === "launchd") {
+			if (strategy.mode === "systemd" || strategy.mode === "launchd" || strategy.mode === "schtasks") {
 				const code = await restartService(config, strategy.mode, { quiet });
 				if (code !== 0) throw new Error(`${strategy.mode} 重启失败（退出码 ${code}）`);
 				return;

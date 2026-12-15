@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { redactText } from "../src/infra/diagnostics.ts";
 import { log } from "../src/infra/logger.ts";
-import { codingEnv, cmdExeCommandLine, decodeConsoleOutput, killTree, platformId, resolveExecutable } from "../src/infra/platform.ts";
+import { codingEnv, decodeConsoleOutput, killTree, platformId, spawnSpec } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
 import { matchesReadOnly } from "./bash.ts";
 import { assessRisk, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval } from "./risk.ts";
@@ -264,10 +264,7 @@ export async function runExternalEngine(opts: {
 export function engineSpawnSpec(executable: string, args: string[], opts?: { platform?: import("../src/infra/platform.ts").PlatformId }): {
 	program: string; args: string[]; windowsVerbatimArguments: boolean;
 } {
-	const resolution = resolveExecutable(executable, { platform: opts?.platform });
-	if (!resolution.viaCmdExe) return { program: resolution.cmd, args, windowsVerbatimArguments: false };
-	const line = cmdExeCommandLine(resolution.cmd, args);
-	return { program: line[0]!, args: line.slice(1), windowsVerbatimArguments: true };
+	return spawnSpec(executable, args, { platform: opts?.platform });
 }
 
 /** 编码命令环境（BRD-013 R1 迁入 src/infra/platform.ts——POSIX 白名单 PATH 逐字节不变；win32 最小白名单不再继承宿主密钥）。 */
@@ -280,7 +277,7 @@ export async function runProcess(program: string, args: string[], opts: {
 	windowsVerbatimArguments?: boolean;
 }): Promise<{ code: number | null; stdout: string; stderr: string }> {
 	const child = spawn(program, args, {
-		cwd: opts.cwd, env: opts.env, detached: true, stdio: ["pipe", "pipe", "pipe"],
+		cwd: opts.cwd, env: opts.env, detached: platformId() !== "win32", windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
 		windowsVerbatimArguments: opts.windowsVerbatimArguments,
 	});
 	return await new Promise((resolve, reject) => {

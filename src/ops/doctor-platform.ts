@@ -156,6 +156,10 @@ export function platformDoctorChecks(config: AppConfig, ctx: DoctorContext): Doc
 			id: "win-longpath", label: "长路径", status: "ok",
 			detail: enabled ? "LongPathsEnabled 已开启" : "长路径支持未开启（>260 字符路径写入时自动使用 \\\\?\\ 前缀兜底）",
 		});
+		checks.push({
+			id: "win-durability", label: "持久化级别", status: "info",
+			detail: "文件级 fsync + 原子替换（Windows 不支持目录级 fsync，已在持久化与审计层单点收口）",
+		});
 	}
 	return checks;
 }

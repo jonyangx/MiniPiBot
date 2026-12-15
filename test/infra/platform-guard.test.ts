@@ -38,3 +38,36 @@ test("src/ + tools/ 白名单外零 process.platform 直接引用", () => {
 	}
 	assert.deepEqual(offenders, []);
 });
+
+/**
+ * BRD-032 R6 守卫（捕获真实历史缺陷 tools/job-process.ts:304 硬编码 "/bin/bash"）：
+ * 业务代码不得在显式 POSIX/Linux-guest 白名单之外直接硬编码 "/bin/bash" 或 "/bin/sh"，
+ * 须改用 src/infra/platform.ts 的 defaultShell() 或平台分派原语。
+ */
+const POSIX_SHELL_ALLOWED = new Set([
+	"src/infra/platform.ts", // 平台抽象层唯一来源
+	"src/ops/service.ts", // POSIX-only restart.sh / boot-guard.sh 分支（win32 走 powershell / boot-guard.mjs）
+	"tools/coding-backend.ts", // WSL Linux guest 内固定 /bin/bash
+	"tools/coding-sandbox.ts", // Linux bwrap 容器内固定 /bin/bash
+]);
+
+test("src/ + tools/ 白名单外零硬编码 /bin/bash 或 /bin/sh（BRD-032 R6）", () => {
+	const repoRoot = path.dirname(fileURLToPath(import.meta.url));
+	const root = path.resolve(repoRoot, "../..");
+	const offenders: string[] = [];
+	for (const dir of ["src", "tools"]) {
+		const files: string[] = [];
+		collectTsFiles(path.join(root, dir), files);
+		for (const file of files) {
+			const rel = path.relative(root, file).split(path.sep).join("/");
+			if (POSIX_SHELL_ALLOWED.has(rel)) continue;
+			const lines = fs.readFileSync(file, "utf8").split("\n");
+			for (let i = 0; i < lines.length; i++) {
+				const line = lines[i]!;
+				if (/^\s*(\/\/|\*)/.test(line)) continue;
+				if (/["']\/bin\/(?:ba)?sh["']/.test(line)) offenders.push(`${rel}:${i + 1}`);
+			}
+		}
+	}
+	assert.deepEqual(offenders, []);
+});

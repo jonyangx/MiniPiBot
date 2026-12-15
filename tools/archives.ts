@@ -7,6 +7,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip, createGunzip, createInflateRaw, deflateRawSync, inflateRawSync } from "node:zlib";
 import { containsPath } from "../src/infra/workspaces.ts";
+import { externalToolInstallHint, resolveExecutable } from "../src/infra/platform.ts";
 
 const exec = promisify(execFile);
 
@@ -460,12 +461,18 @@ let cached7z: string | null | undefined;
 async function resolve7z(): Promise<string | null> {
 	if (cached7z !== undefined) return cached7z;
 	for (const candidate of ["7zz", "7z", "7za", "7zr"]) {
+		let cmd = candidate;
 		try {
-			await exec(candidate, [], { timeout: 5_000, windowsHide: true });
-			cached7z = candidate;
-			return candidate;
+			cmd = resolveExecutable(candidate).cmd;
+		} catch {
+			continue;
+		}
+		try {
+			await exec(cmd, [], { timeout: 5_000, windowsHide: true });
+			cached7z = cmd;
+			return cmd;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") { cached7z = candidate; return candidate; }
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") { cached7z = cmd; return cmd; }
 		}
 	}
 	cached7z = null;
@@ -474,7 +481,7 @@ async function resolve7z(): Promise<string | null> {
 
 function require7z(): Promise<string> {
 	return resolve7z().then((bin) => {
-		if (!bin) throw new Error("未找到 7z 命令行工具。请安装 p7zip：sudo apt install p7zip-full（或 brew install p7zip）。");
+		if (!bin) throw new Error(`未找到 7z 命令行工具。${externalToolInstallHint("7z")}。`);
 		return bin;
 	});
 }

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { killTree, platformId, processIdentity } from "../infra/platform.ts";
+import { killTree, platformId, processIdentity, spawnSpec } from "../infra/platform.ts";
 
 export interface UpdateProcess {
 	pid: number;
@@ -13,19 +13,23 @@ import { spawn, spawnSync } from "node:child_process";
 
 function stop() {
 	if (platform === "win32") {
-		spawnSync("taskkill", ["/pid", String(process.pid), "/T", "/F"], { windowsHide: true, timeout: 10000 });
-		child?.kill("SIGKILL");
+		if (child?.pid) {
+			spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 10000 });
+		}
+		try { child?.kill("SIGKILL"); } catch {}
+		process.exit(1);
 	} else {
-		process.kill(-process.pid, "SIGKILL");
+		try { process.kill(-process.pid, "SIGKILL"); } catch {}
 	}
 	process.exitCode = 1;
 }
 
-const [platform, command, ...args] = process.argv.slice(1);
+const [platform, verbatimFlag, command, ...args] = process.argv.slice(1);
+const windowsVerbatimArguments = verbatimFlag === "1";
 let child;
 process.stdin.on("end", stop).on("error", stop);
 process.stdin.once("data", () => {
-	child = spawn(command, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+	child = spawn(command, args, { windowsHide: true, windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
 	child.stdout.pipe(process.stdout, { end: false });
 	child.stderr.pipe(process.stderr, { end: false });
 	child.on("error", (error) => console.error(error.message));
@@ -44,9 +48,18 @@ export function runUpdateWorker(
 	record: (process: UpdateProcess) => void,
 ): Promise<{ stdout: string; stderr: string }> {
 	return new Promise((resolve, reject) => {
-		const child = spawn(process.execPath, ["--input-type=module", "--eval", WORKER, "--", platformId(), command, ...args], {
-			cwd, detached: true, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
-		});
+		let spec: { program: string; args: string[]; windowsVerbatimArguments: boolean };
+		try {
+			spec = spawnSpec(command, args);
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		const child = spawn(
+			process.execPath,
+			["--input-type=module", "--eval", WORKER, "--", platformId(), spec.windowsVerbatimArguments ? "1" : "0", spec.program, ...spec.args],
+			{ cwd, detached: platformId() !== "win32", windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+		);
 		const stdout: Buffer[] = [];
 		const stderr: Buffer[] = [];
 		let failure: Error | undefined;

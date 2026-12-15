@@ -14,9 +14,12 @@ import {
 	decodeConsoleOutput,
 	defaultShell,
 	dirSymlinkType,
+	externalToolInstallHint,
 	isOwnerOnly,
 	isPosix,
+	isSddlOwnerOnly,
 	killTree,
+	mergeEnv,
 	normalizeScriptNewlines,
 	platformId,
 	platformInfo,
@@ -27,6 +30,8 @@ import {
 	safeOpenAsyncNoFollow,
 	safeOpenNoFollow,
 	sanitizeFilename,
+	spawnSpec,
+	syncDirIfSupported,
 	tscBinName,
 	windowsGitCmdDir,
 	windowsToWslPath,
@@ -560,4 +565,100 @@ test("containsPathFs: 默认排他（相等不算）、inclusive 相等算包含
 test("containsPathFs: caseSensitive 默认平台探测（linux/darwin 宿主为敏感，win32 为不敏感）", () => {
 	const expected = process.platform === "win32" ? false : true;
 	assert.equal(containsPathFs("/a/b", "/a/B/c"), expected);
+});
+
+/* ---------------- BRD-032 R1 新增与缺陷回归 ---------------- */
+
+test("resolveExecutable: win32 缺省回退 process.env.PATH / PATHEXT（BRD-032 R1 回归）", () => {
+	const origPath = process.env.PATH;
+	const origExt = process.env.PATHEXT;
+	try {
+		process.env.PATH = "C:\\win-tools;C:\\win-bin";
+		process.env.PATHEXT = ".EXE;.CMD";
+		const exists = (p: string) => p === "C:\\win-tools\\demo.cmd";
+		const res = resolveExecutable("demo", { platform: "win32", exists });
+		assert.deepEqual(res, { cmd: "C:\\win-tools\\demo.cmd", preArgs: [], viaCmdExe: true });
+	} finally {
+		if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+		if (origExt === undefined) delete process.env.PATHEXT; else process.env.PATHEXT = origExt;
+	}
+});
+
+test("spawnSpec: POSIX 原样；win32 .exe 直跑、.cmd 包装 cmd.exe /d /s /c", () => {
+	assert.deepEqual(spawnSpec("git", ["status"], { platform: "linux" }), {
+		program: "git", args: ["status"], windowsVerbatimArguments: false,
+	});
+	const exists = (p: string) => p === "C:\\bin\\git.exe" || p === "C:\\tools\\npm.cmd";
+	const exe = spawnSpec("git", ["status"], { platform: "win32", pathEnv: "C:\\bin;C:\\tools", pathExt: ".EXE;.CMD", exists });
+	assert.deepEqual(exe, { program: "C:\\bin\\git.exe", args: ["status"], windowsVerbatimArguments: false });
+	const cmd = spawnSpec("npm", ["run", "build"], { platform: "win32", pathEnv: "C:\\bin;C:\\tools", pathExt: ".EXE;.CMD", exists });
+	assert.equal(cmd.program, "cmd.exe");
+	assert.equal(cmd.windowsVerbatimArguments, true);
+	assert.deepEqual(cmd.args.slice(0, 3), ["/d", "/s", "/c"]);
+	assert.ok(cmd.args[3]!.includes("C:\\tools\\npm.cmd"));
+});
+
+test("isSddlOwnerOnly & isOwnerOnly(readSddl): 跨语言 SDDL 判定（fail-closed）", () => {
+	const ownerSddl = "O:S-1-5-21-1-2-1001G:S-1-5-21-1-2-513D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1-2-1001)";
+	assert.equal(isSddlOwnerOnly(ownerSddl), true);
+	assert.equal(isOwnerOnly("C:\\mpb\\.env", { platform: "win32", readSddl: () => ownerSddl }), true);
+	assert.equal(isSddlOwnerOnly(`${ownerSddl}(A;;FR;;;WD)`), false, "Everyone (WD) 必须拒");
+	assert.equal(isSddlOwnerOnly(`${ownerSddl}(A;;FR;;;BU)`), false, "BUILTIN\\Users (BU) 必须拒");
+	assert.equal(isSddlOwnerOnly(`${ownerSddl}(A;;FR;;;AU)`), false, "Authenticated Users (AU) 必须拒");
+	assert.equal(isSddlOwnerOnly(`${ownerSddl}(A;;FR;;;S-1-5-32-545)`), false, "Users SID 必须拒");
+	assert.equal(isSddlOwnerOnly("O:SYG:SY"), false, "无 DACL fail-closed");
+	assert.equal(isOwnerOnly("C:\\mpb\\.env", { platform: "win32", readSddl: () => null }), false);
+});
+
+test("safeOpenNoFollow: win32 分隔符与驱动器字母归一不误报 ELOOP，真实偏移仍拒", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-plat-"));
+	try {
+		const file = path.join(dir, "f");
+		fs.writeFileSync(file, "data");
+		// 模拟 realpath 返回反斜杠形式（调用方含正斜杠）→ 归一后相等，放行
+		const asBackslash = (p: string) => p.replace(/\//g, "\\");
+		const fd = safeOpenNoFollow(file, fs.constants.O_RDONLY, { platform: "win32", realpath: asBackslash });
+		fs.closeSync(fd);
+		const h = await safeOpenAsyncNoFollow(file, fs.constants.O_RDONLY, undefined, { platform: "win32", realpath: asBackslash });
+		await h.close();
+		// 真实目标变化（junction 指向别处）仍拒
+		assert.throws(
+			() => safeOpenNoFollow(file, fs.constants.O_RDONLY, { platform: "win32", realpath: (p) => `${asBackslash(p)}.else` }),
+			(e: NodeJS.ErrnoException) => e.code === "ELOOP",
+		);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("mergeEnv: win32 大小写不敏感去重；POSIX 保留原键", () => {
+	const win = mergeEnv({ Path: "C:\\old", FOO: "1", KEEP: "y" }, { PATH: "C:\\new", foo: undefined }, { platform: "win32" });
+	assert.equal(win.PATH, "C:\\new");
+	assert.equal("Path" in win, false, "旧 Path 键应被清除");
+	assert.equal("FOO" in win, false, "undefined 删除应按大小写不敏感匹配");
+	assert.equal(win.KEEP, "y");
+	const posix = mergeEnv({ Path: "/old", KEEP: "y" }, { PATH: "/new" }, { platform: "linux" });
+	assert.equal(posix.Path, "/old");
+	assert.equal(posix.PATH, "/new");
+});
+
+test("syncDirIfSupported: win32 显式返回 supported=false；POSIX 正常 fsync", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-dirsync-"));
+	try {
+		const win = syncDirIfSupported(dir, { platform: "win32" });
+		assert.equal(win.supported, false);
+		const posix = syncDirIfSupported(dir, { platform: "linux" });
+		assert.equal(posix.supported, true);
+		// 注入故障时直接透传异常
+		assert.throws(() => syncDirIfSupported(dir, { platform: "win32", fsyncDir: () => { throw new Error("disk err"); } }), /disk err/);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("externalToolInstallHint: 三平台提示包含对应包管理器", () => {
+	assert.match(externalToolInstallHint("pdftotext", "win32"), /winget|scoop/);
+	assert.match(externalToolInstallHint("7z", "win32"), /winget|scoop/);
+	assert.match(externalToolInstallHint("pdftotext", "darwin"), /brew/);
+	assert.match(externalToolInstallHint("pdftotext", "linux"), /apt/);
 });

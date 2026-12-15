@@ -1,8 +1,12 @@
 @echo off
+setlocal
 rem MiniPiBot Windows service control (start/stop/restart). Windows counterpart of scripts/start.sh.
-rem Engine logic lives in start.ps1 next to this file: plain batch cannot capture the PID of a
-rem detached process nor verify process identity (wmic was removed in Windows 11 24H2+).
-rem -ExecutionPolicy Bypass keeps the default policy from blocking the engine script.
+rem Engine logic lives in start.ps1 next to this file. Prefer pwsh if installed, fallback to Windows PowerShell 5.1.
 rem Usage: start.bat [start|stop|restart]  (default: start)
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" %*
+where pwsh >nul 2>&1
+if %ERRORLEVEL%==0 (
+	pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" %*
+) else (
+	powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" %*
+)
 exit /b %ERRORLEVEL%

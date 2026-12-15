@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { log } from "./logger.ts";
+import { syncDirIfSupported, type PlatformId } from "./platform.ts";
 import { isPidAlive } from "../ops/service.ts";
 
 /**
@@ -183,8 +184,10 @@ export interface ToolAuditOptions {
 	now?: () => number;
 	/** 进程实例标识（锁与恢复判属用）；缺省 pid+启动随机串。 */
 	instance?: string;
-	/** 注入目录 fsync（测试故障注入）；缺省真实 fsync。 */
+	/** 注入目录 fsync（测试故障注入）；缺省走平台封装 syncDirIfSupported。 */
 	fsyncDir?: (dir: string) => void;
+	/** 平台覆盖（测试注入 win32 目录 fsync 降级）。 */
+	platform?: PlatformId;
 }
 
 interface SegmentInfo { generation: number; path: string; size: number }
@@ -244,9 +247,7 @@ export class ToolAuditStore {
 	}
 
 	private syncDir(dir: string): void {
-		if (this.opts.fsyncDir) return this.opts.fsyncDir(dir);
-		const fd = fs.openSync(dir, "r");
-		try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+		syncDirIfSupported(dir, { platform: this.opts.platform, fsyncDir: this.opts.fsyncDir });
 	}
 
 	/**

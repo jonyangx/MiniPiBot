@@ -191,9 +191,9 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		// 惰性取值：调度时部署形态才解析得准（装配期 launcher.pid 尚未落盘）。
 		restartLabel: () => {
 			const strategy = restartStrategy();
-			return strategy.mode === "launcher-script"
-				? "将执行 restart.sh"
-				: strategy.mode === "systemd" || strategy.mode === "launchd" ? `将由 ${strategy.mode} 拉起新实例` : undefined;
+			if (strategy.mode === "launcher-script") return `将执行 ${path.basename(strategy.script ?? "restart.sh")}`;
+			if (strategy.mode === "schtasks") return "将由任务计划程序重启";
+			return strategy.mode === "systemd" || strategy.mode === "launchd" ? `将由 ${strategy.mode} 拉起新实例` : undefined;
 		},
 	};
 

@@ -12,13 +12,14 @@
   "license": "MIT",
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "MINIPIBOT_TEST_SDK=1 node --experimental-strip-types --test test/",
+    "test": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test test/",
     "test:e2e": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test \"test/e2e*.test.ts\"",
     "test:mutation": "node scripts/test-mutation.mjs",
     "start": "node --experimental-strip-types src/index.ts",
-    "dev": "sh scripts/dev.sh",
+    "dev": "node scripts/dev.mjs",
     "verify:compaction": "node --experimental-strip-types scripts/verify-compaction.ts",
     "build:bin": "node scripts/build-bin.mjs",
+    "build:deploy": "node scripts/build.mjs",
     "check:mcp-sdk": "node scripts/check-mcp-sdk.mjs"
   },
   "dependencies": {

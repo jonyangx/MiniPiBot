@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, type BigIntStats } from "node:fs";
 import { mkdtemp, open, readFile, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { externalToolInstallHint, spawnSpec } from "../infra/platform.ts";
 
 export interface PrepareAttachmentDocumentOptions {
 	file: string;
@@ -229,8 +230,14 @@ class Chunker {
 
 async function* pdfText(file: string, signal: AbortSignal, warnings: string[]): AsyncGenerator<string> {
 	const combined = AbortSignal.any([signal, AbortSignal.timeout(PDFTOTEXT_TIMEOUT_MS)]);
-	const child = spawn("pdftotext", ["-enc", "UTF-8", "-eol", "unix", file, "-"], {
-		stdio: ["ignore", "pipe", "pipe"], windowsHide: true, signal: combined, killSignal: "SIGKILL",
+	let spec: { program: string; args: string[]; windowsVerbatimArguments: boolean };
+	try {
+		spec = spawnSpec("pdftotext", ["-enc", "UTF-8", "-eol", "unix", file, "-"]);
+	} catch {
+		throw new Error(`为 PDF 建立带页码的索引需要 pdftotext，${externalToolInstallHint("pdftotext")}。`);
+	}
+	const child = spawn(spec.program, spec.args, {
+		stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments, signal: combined, killSignal: "SIGKILL",
 	});
 	let error: NodeJS.ErrnoException | undefined;
 	let hasDiagnostics = false;
@@ -241,7 +248,7 @@ async function* pdfText(file: string, signal: AbortSignal, warnings: string[]): 
 		for await (const text of child.stdout.setEncoding("utf8")) yield text;
 		const code = await closed;
 		signal.throwIfAborted();
-		if (error?.code === "ENOENT") throw new Error("为 PDF 建立带页码的索引需要 pdftotext，请安装 Poppler（poppler-utils）。");
+		if (error?.code === "ENOENT") throw new Error(`为 PDF 建立带页码的索引需要 pdftotext，${externalToolInstallHint("pdftotext")}。`);
 		if (error || code !== 0) throw new Error("PDF 无法读取，文件可能已加密或损坏。");
 		if (hasDiagnostics) warnings.push("PDF 提取程序报告解析警告，部分页面文本可能不完整。");
 	} finally {

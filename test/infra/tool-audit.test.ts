@@ -169,4 +169,19 @@ test("queryByCallId：坏行跳过并计数；终态事件排序按 at（TC-10 �
 	}
 });
 
+test("appendDurable：win32 目录 fsync 降级不触发 audit_unavailable，建段与轮转均 committed（BRD-032 R2）", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-audit-win-"));
+	try {
+		const store = new ToolAuditStore({ stateDir: dir, maxBytes: 400, maxFiles: 2, platform: "win32" });
+		const r1 = store.appendDurable(baseEvent("call-w1", "requested"));
+		const r2 = store.appendDurable(baseEvent("call-w2", "requested"));
+		const r3 = store.appendDurable(baseEvent("call-w3", "requested"));
+		assert.equal(r1.kind, "committed");
+		assert.equal(r2.kind, "committed");
+		assert.equal(r3.kind, "committed");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 

@@ -84,7 +84,7 @@ const LOCKFILE_CANDIDATES = [
 /** 项目 HEAD 短哈希（argv 直跑，fail-open：非 git 仓库/无提交 → undefined）。 */
 function captureProjectHead(projectRoot: string): string | undefined {
 	try {
-		return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: projectRoot, encoding: "utf8", timeout: 5000 }).trim() || undefined;
+		return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: projectRoot, encoding: "utf8", timeout: 5000, windowsHide: true }).trim() || undefined;
 	} catch {
 		return undefined;
 	}

@@ -355,7 +355,7 @@ export function ensureGlobalHome(stateDir: string): void {
 		].join("\n"), { mode: 0o600 });
 	}
 	try { restrictToOwner(dotenv); } catch { /* 密钥文件 ACL 收紧失败：doctor permissions 项呈现 */ }
-	fs.chmodSync(path.join(stateDir, "tmp"), 0o700);
+	try { restrictToOwner(path.join(stateDir, "tmp"), { dir: true }); } catch { /* 收紧失败不致命 */ }
 }
 
 /** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */

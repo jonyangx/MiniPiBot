@@ -270,32 +270,50 @@ export function daemonStatus(config: AppConfig): number {
 	return 3;
 }
 
-export async function restartService(config: AppConfig, backend: Backend | "launchd", opts: { quiet?: boolean } = {}): Promise<number> {
+export async function restartService(config: AppConfig, backend: Backend | "launchd" | "schtasks", opts: { quiet?: boolean } = {}): Promise<number> {
 	if (backend === "systemd") return runSystemctl("restart", opts);
 	if (backend === "launchd") {
 		const job = launchdJob();
 		const stdio: ["inherit", "ignore", "inherit"] | "inherit" = opts.quiet ? ["inherit", "ignore", "inherit"] : "inherit";
 		return job ? spawnSync("launchctl", ["kickstart", "-k", job], { stdio, timeout: 15_000 }).status ?? 1 : 1;
 	}
+	if (backend === "schtasks") {
+		const { schtasksBackend } = await import("./service-install.ts");
+		const res = await schtasksBackend.restart(config);
+		if (!opts.quiet && res.output) console.log(res.output);
+		return res.code;
+	}
 	await daemonStop(config);
 	return daemonStart(config);
 }
 
-/** boot-guard.sh 路径（self-repair 重启看门狗；仓库部署提供，可能不存在）。 */
-function bootGuardPath(config: AppConfig): string {
-	return path.join(config.repoDir, "scripts", "boot-guard.sh");
+/** boot-guard 路径（POSIX 优先 boot-guard.sh，Windows 用跨平台 boot-guard.mjs）。 */
+function bootGuardSpec(config: AppConfig, executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE): { cmd: string; args: string[] } | null {
+	const binDir = executable ? path.dirname(executable) : undefined;
+	const win32 = platformId() === "win32";
+	const mjsCandidates = [
+		binDir ? path.join(binDir, "boot-guard.mjs") : undefined,
+		path.join(config.repoDir, "scripts", "boot-guard.mjs"),
+	].filter((p): p is string => !!p);
+	if (win32) {
+		const guard = mjsCandidates.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+		return guard ? { cmd: process.execPath, args: [guard] } : null;
+	}
+	const shCandidates = [
+		binDir ? path.join(binDir, "boot-guard.sh") : undefined,
+		path.join(config.repoDir, "scripts", "boot-guard.sh"),
+	].filter((p): p is string => !!p);
+	const sh = shCandidates.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+	if (sh) return { cmd: "/bin/sh", args: [sh] };
+	const mjs = mjsCandidates.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+	return mjs ? { cmd: process.execPath, args: [mjs] } : null;
 }
 
 /**
- * self-repair 重启链路钩子（BRD-013 R2/D4）：active.json phase=restarting 时先拉起
- * boot-guard.sh 看门狗（等 boot-ready 握手，超时自动回滚），再启动新实例。
- * POSIX only——Windows 无 self-repair 安装链路（跳过并记日志）。
+ * self-repair 重启链路钩子（BRD-013 R2/D4 + BRD-032 R4）：active.json phase=restarting 时先拉起
+ * 启动看门狗（POSIX 走 boot-guard.sh；Windows 走跨平台 boot-guard.mjs），再启动新实例。
  */
 function spawnBootGuardIfNeeded(config: AppConfig): void {
-	if (platformId() === "win32") {
-		log.warn("[service] skip boot-guard on Windows（self-repair 安装链路不在 Windows 启用）");
-		return;
-	}
 	try {
 		const activePath = path.join(config.stateDir, "self-repair", "active.json");
 		const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase?: unknown };
@@ -303,14 +321,15 @@ function spawnBootGuardIfNeeded(config: AppConfig): void {
 	} catch {
 		return; // 无事务单：正常重启
 	}
-	const guard = bootGuardPath(config);
+	const spec = bootGuardSpec(config);
+	if (!spec) return;
 	try {
-		if (!fs.statSync(guard).isFile()) return;
+		fs.mkdirSync(path.join(config.stateDir, "logs"), { recursive: true });
 		const out = fs.openSync(path.join(config.stateDir, "logs", "boot-guard.log"), "a");
-		const child = spawn("/bin/sh", [guard], { detached: true, stdio: ["ignore", out, out], env: process.env });
+		const child = spawn(spec.cmd, spec.args, { detached: true, windowsHide: true, stdio: ["ignore", out, out], env: process.env });
 		child.unref();
 		fs.closeSync(out);
-		log.info("[service] boot-guard spawned（phase=restarting）");
+		log.info("[service] boot-guard spawned（phase=restarting）", { cmd: spec.cmd });
 	} catch (err) {
 		log.warn("[service] boot-guard spawn failed:", (err as Error).message);
 	}
@@ -346,6 +365,7 @@ function spawnLogged(config: AppConfig, command: string, args: string[], cwd: st
 		try {
 			return observeRestartChild(spawn(command, args, {
 				detached: true,
+				windowsHide: true,
 				stdio: ["ignore", out, out],
 				cwd,
 				env,
@@ -560,6 +580,15 @@ export async function daemonRestartDetached(config: AppConfig): Promise<number> 
 	const windowsLauncher = platformId() === "win32" && isLauncherManaged(config);
 	const start = async (retry: boolean): Promise<number> => {
 		if (plan.script) {
+			if (plan.script.toLowerCase().endsWith(".ps1")) {
+				return spawnLogged(
+					config,
+					"powershell",
+					["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", plan.script, retry ? "start" : "restart"],
+					path.dirname(plan.script),
+					serviceEnv(config, executable),
+				).completion;
+			}
 			const args = retry ? [path.join(path.dirname(plan.script), "start.sh"), "start"] : [plan.script];
 			return spawnLogged(config, "/bin/sh", args, path.dirname(plan.script), serviceEnv(config, executable)).completion;
 		}
@@ -646,8 +675,8 @@ export function isLauncherManaged(
 
 /** /restart 与 /update 末尾的重启策略（按部署形态自动选择）。 */
 export interface RestartStrategy {
-	mode: "launcher-script" | "systemd" | "launchd" | "daemon";
-	/** launcher-script 时执行的 restart.sh 绝对路径；script 缺失回退 daemon。 */
+	mode: "launcher-script" | "systemd" | "launchd" | "schtasks" | "daemon";
+	/** launcher-script 时执行的重启脚本绝对路径（POSIX restart.sh / win32 start.ps1）；缺失回退 daemon。 */
 	script?: string;
 }
 
@@ -669,6 +698,16 @@ function launchdMainPid(): number | undefined {
 	return result.status === 0 && pid > 1 && isPidAlive(pid) ? pid : undefined;
 }
 
+/** Windows 任务计划程序是否处于 Running 状态（BRD-032 R4；查询失败/非 Running 一律 false）。 */
+function windowsSchtasksRunning(): boolean {
+	if (platformId() !== "win32") return false;
+	const res = spawnSync("schtasks", ["/Query", "/TN", "MiniPiBot", "/FO", "LIST"], {
+		encoding: "utf8", timeout: 3_000, windowsHide: true,
+	});
+	if (res.status !== 0 || !res.stdout) return false;
+	return /^\s*(?:Status|状态)\s*:\s*(?:Running|正在运行)/im.test(res.stdout);
+}
+
 /** 查找实际托管当前服务的监督者。安装单元本身无法证明当前服务会被拉起。 */
 export function resolveRestartStrategy(
 	config: AppConfig,
@@ -679,6 +718,7 @@ export function resolveRestartStrategy(
 		identityOf?: (pid: number) => string | null;
 		systemdPid?: () => number | undefined;
 		launchdPid?: () => number | undefined;
+		schtasksActive?: () => boolean;
 	} = {},
 ): RestartStrategy {
 	const platform = deps.platform ?? platformId();
@@ -699,7 +739,23 @@ export function resolveRestartStrategy(
 		const pid = (deps.launchdPid ?? launchdMainPid)();
 		if (pid !== undefined && ownsService(pid)) return { mode: "launchd" };
 	}
-	if (platform !== "win32" && launcher && (!deployment || ownsService(launcher.pid))) {
+	if (platform === "win32") {
+		if (!launcher && (deps.schtasksActive ?? windowsSchtasksRunning)()) {
+			return { mode: "schtasks" };
+		}
+		if (launcher && (!deployment || ownsService(launcher.pid))) {
+			const candidates = [
+				compiledExecutable ? path.join(path.dirname(compiledExecutable), "start.ps1") : undefined,
+				path.join(config.repoDir, "scripts", "start.ps1"),
+			].filter((p): p is string => !!p);
+			const script = candidates.find((p) => {
+				try { return fs.statSync(p).isFile(); } catch { return false; }
+			});
+			if (script) return { mode: "launcher-script", script };
+		}
+		return { mode: "daemon" };
+	}
+	if (launcher && (!deployment || ownsService(launcher.pid))) {
 		const candidates = [
 			compiledExecutable ? path.join(path.dirname(compiledExecutable), "restart.sh") : undefined,
 			path.join(config.repoDir, "scripts", "restart.sh"),
@@ -715,5 +771,14 @@ export function resolveRestartStrategy(
 
 /** 脚本跨服务关停后仍可运行。失败由脚本退出码报告。 */
 export function spawnRestartScript(config: AppConfig, script: string, executable = process.env.MINIPIBOT_COMPILED_EXECUTABLE): RestartChild {
+	if (script.toLowerCase().endsWith(".ps1")) {
+		return spawnLogged(
+			config,
+			"powershell",
+			["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "restart"],
+			path.dirname(script),
+			serviceEnv(config, executable),
+		);
+	}
 	return spawnLogged(config, "/bin/sh", [script], path.dirname(script), serviceEnv(config, executable));
 }

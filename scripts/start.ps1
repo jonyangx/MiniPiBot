@@ -1,11 +1,11 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-MiniPiBot Windows 运维脚本（scripts/start.sh 的 Windows 对应物）。
+MiniPiBot Windows 运维脚本（scripts/start.sh 的 Windows 对应物；BRD-032 R5 硬化版）。
 
 用法:
   start.ps1            后台启动（默认动作）
-  start.ps1 stop       停止
+  start.ps1 stop       优雅停止（优先经本机命名管道控制通道，超时再 taskkill /F /T）
   start.ps1 restart    重启（先停后起）
 
 约定与 POSIX 版一致:
@@ -15,12 +15,6 @@ MiniPiBot Windows 运维脚本（scripts/start.sh 的 Windows 对应物）。
   PID 文件      <stateDir>\launcher.pid（内容: pid 起始Ticks 进程名——起始时间用于 PID 复用防护）
   控制台镜像    <stateDir>\logs\launcher.out.log / launcher.err.log（启动前轮换保留一代 .old）
   串行化        <stateDir>\.launcher.lock（操作期间独占，防并发启动/停止）
-
-与 POSIX 版的差异:
-  - Windows 无跨进程信号，stop 用 taskkill /F /T 强杀进程树（产物即应用 node 进程，
-    无包装启动器）。应用按崩溃容忍设计（会话可从 JSONL 恢复），等价于一次崩溃退出。
-  - Start-Process 分离进程（对应 nohup），退出终端后继续运行；重定向只支持覆写，
-    故启动前把上一代日志轮换为 .old。
 #>
 [CmdletBinding()]
 param([ValidateSet("start", "stop", "restart")][string]$Action = "start")
@@ -35,11 +29,13 @@ $logsDir = Join-Path $stateDir "logs"
 $pidFile = Join-Path $stateDir "launcher.pid"
 $lockDir = Join-Path $stateDir ".launcher.lock"
 
+New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+
 # 串行化三种操作，避免并发启动或在重启时覆盖 PID（对应 start.sh 的 mkdir 锁目录）。
 try {
 	New-Item -ItemType Directory -Path $lockDir -ErrorAction Stop | Out-Null
 } catch {
-	Write-Error "无法锁定 $lockDir，请检查是否已有启动或停止操作。"
+	Write-Error "无法锁定 $lockDir，请检查是否已有启动或停止操作；若确认无其他操作，可手动删除该空目录后重试。"
 	exit 1
 }
 
@@ -56,6 +52,56 @@ function Get-RunningLauncher {
 		if ("$($proc.StartTime.Ticks)" -ne $parts[1]) { return $null }
 		return $proc.Id
 	} catch { return $null }
+}
+
+function Invoke-BootGuardIfNeeded {
+	# BRD-032 R4/R5：若存在 self-repair active.json（phase=restarting），拉起跨平台 boot-guard.mjs 看门狗。
+	if ($null -eq $nodeExe) { return }
+	$activeFile = Join-Path $stateDir "self-repair\active.json"
+	if (-not (Test-Path -LiteralPath $activeFile)) { return }
+	try {
+		$active = Get-Content -LiteralPath $activeFile -Raw | ConvertFrom-Json
+		if ($active.phase -ne "restarting") { return }
+	} catch { return }
+	$guardCandidates = @(
+		(Join-Path $PSScriptRoot "boot-guard.mjs"),
+		(Join-Path (Split-Path -Parent $bin) "boot-guard.mjs")
+	)
+	$guard = $guardCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+	if ($guard) {
+		$env:MINIPIBOT_LAUNCH_MODE = "launcher"
+		Start-Process -FilePath $nodeExe -ArgumentList @($guard) -WindowStyle Hidden | Out-Null
+	}
+}
+
+function Request-GracefulStop {
+	# BRD-032 R5：优先经控制通道优雅关停（run-state.json 记 clean）；通道不可用返回 $false 交强杀兜底。
+	$tokenPath = Join-Path $stateDir "ctrl-token"
+	if (-not (Test-Path -LiteralPath $tokenPath)) { return $false }
+	$token = (Get-Content -LiteralPath $tokenPath -Raw).Trim()
+	if (-not $token) { return $false }
+	try {
+		$sha = [System.Security.Cryptography.SHA256]::Create()
+		$bytes = [System.Text.Encoding]::UTF8.GetBytes($stateDir)
+		$hash = ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString("x2") }) -join ""
+		$pipeName = "minipibot-ctrl-" + $hash.Substring(0, 8)
+		$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+		try {
+			$pipe.Connect(3000)
+			$payload = (@{ token = $token; cmd = "shutdown"; reason = "start.ps1 stop" } | ConvertTo-Json -Compress) + "`n"
+			$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+			$writer = New-Object System.IO.StreamWriter($pipe, $utf8NoBom, 1024, $true)
+			$writer.Write($payload)
+			$writer.Flush()
+			$reader = New-Object System.IO.StreamReader($pipe, $utf8NoBom, $false, 1024, $true)
+			$reply = $reader.ReadLine()
+			return [bool]($reply -and $reply -match '"ok"\s*:\s*true')
+		} finally {
+			$pipe.Dispose()
+		}
+	} catch {
+		return $false
+	}
 }
 
 function Start-MiniPiBot {
@@ -80,7 +126,9 @@ function Start-MiniPiBot {
 	foreach ($log in @($outLog, $errLog)) {
 		if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log -Destination "$log.old" -Force }
 	}
-	$proc = Start-Process -FilePath $nodeExe -ArgumentList "`"$bin`" run" -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+	Invoke-BootGuardIfNeeded
+	$quotedBin = '"' + ($bin -replace '"', '\"') + '"'
+	$proc = Start-Process -FilePath $nodeExe -ArgumentList "$quotedBin run" -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 	$startTicks = "$($proc.StartTime.Ticks)"
 	Start-Sleep -Seconds 1
 	if ($proc.HasExited) {
@@ -100,8 +148,22 @@ function Stop-MiniPiBot {
 		Write-Output "没有通过脚本运行的 MiniPiBot 进程。"
 		return $true
 	}
-	# Windows 无跨进程信号（taskkill 无 /F 对控制台进程无效）：/F 强杀 + /T 连同
-	# 启动器派生的 node 子进程整棵终止。应用按崩溃容忍设计，此路径等价于一次崩溃退出。
+	# 1) 优先经本机控制通道优雅关停（run-state.json 记 clean，与 POSIX SIGTERM 语义一致）。
+	$graceful = Request-GracefulStop
+	if ($graceful) {
+		$waitGrace = 15
+		while ($waitGrace -gt 0 -and $null -ne (Get-RunningLauncher)) {
+			Start-Sleep -Seconds 1
+			$waitGrace--
+		}
+		if ($null -eq (Get-RunningLauncher)) {
+			Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+			Write-Output "MiniPiBot 已优雅停止（PID $target）。"
+			return $true
+		}
+		Write-Warning "控制通道优雅关停超时（15s），转为强制终止进程树（PID $target）。"
+	}
+	# 2) 控制通道不可用或超时：taskkill /F /T 强杀整棵进程树兜底。
 	$null = & "$env:SystemRoot\System32\taskkill.exe" /F /T /PID $target 2>&1
 	$remaining = 15
 	while ($null -ne (Get-RunningLauncher)) {

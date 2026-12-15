@@ -227,13 +227,13 @@ const { session } = await createAgentSession();
 - **治理熔断**：每日配额 3（真实发布才扣）、同指纹上限 2、连续 2 次回滚冻结（`/reflect resume` 解冻）；`/reflect rollback` 人工回滚。self 项目默认 **patch-only**（仅交付分支与补丁，不自动安装）。
 - 项目注册表 `<stateDir>/projects.json`（`setup project` 管理，模型不可改写）。
 
-### 跨平台支持（BRD-013）
+### 跨平台支持（BRD-013 + BRD-032）
 
-- **平台抽象层**（`src/infra/platform.ts` 唯一来源）：executable 解析（win32 PATHEXT/cmd.exe 引号规则）、killTree、owner 权限、nofollow 打开、原子替换（win32 退避）、编码 env 最小白名单、processIdentity（修 pid 复用盲杀）、路径互转等。**除本文件与测试外禁读 `process.platform`**（扫描守卫测试）。
-- **门禁平台化**（`tools/guard-defaults.ts` 单点）：硬拒/敏感/白名单/只读清单「通用 ∪ 平台专属」；Windows 分类器 `\` 合法分隔符、剥 .exe 等。
-- **服务托管**（`service-install.ts`）：systemd / launchd / 任务计划程序 / daemon；**控制通道**优雅关停（POSIX unix socket / win32 命名管道 + token）；pid 文件 `<pid> <identity>` 身份校验。`/restart`/`/update` 末尾按部署形态分发（systemd/脚本托管/Node 重启器），**触发时懒解析 + memoize**。
+- **平台抽象层**（`src/infra/platform.ts` 唯一来源）：executable/spawnSpec 解析（win32 默认读 `PATH`/`PATHEXT` + cmd.exe 引号规则）、killTree、owner 权限（win32 跨语言 SDDL 优先 + icacls 兜底）、nofollow 打开（分隔符与盘符归一）、原子替换（win32 退避）、mergeEnv（win32 大小写去重）、syncDirIfSupported（持久化/审计目录 fsync 降级单点收口，doctor `win-durability` 明示）、编码 env 最小白名单、processIdentity（修 pid 复用盲杀）、路径互转与外部依赖按平台安装提示。**除白名单与测试外禁读 `process.platform` 及硬编码 `/bin/bash`、`/bin/sh`**（`test/infra/platform-guard.test.ts` 扫描守卫）。
+- **门禁平台化**（`tools/guard-defaults.ts` 单点）：硬拒/敏感/白名单/只读清单「通用 ∪ 平台专属」；Windows 分类器 `\` 合法分隔符、剥 .exe 等；`shell-launcher`/`job-process` 均走平台层解析、代码页解码与 `killTree`。
+- **服务托管与跨平台脚本**（`service-install.ts` + `scripts/`）：systemd / launchd / 任务计划程序 / daemon；**控制通道**优雅关停（POSIX unix socket / win32 命名管道 + token，含 `start.ps1` 优先走控制通道）；pid 文件 `<pid> <identity>` 身份校验。`/restart`/`/update` 末尾按部署形态分发（含 Windows `schtasks`、`start.ps1` 托管与平台分集 `OPS_SCRIPTS`），**触发时懒解析**；`boot-guard.mjs` 提供跨平台自修看门狗（POSIX 留 `boot-guard.sh` 纯 shell 兜底）。开发/构建脚本以 `dev.mjs`/`dev-deps.mjs`/`build.mjs` 为单一真相源（`.sh` 薄包装转发），`package.json` `test`/`dev` 零 POSIX 内联语法，`install-windows.ps1` 保持默认 SSH（支持 `-RepoUrl`）+ UTF-8 BOM + `>=22.19` 校验 + `pi install`。
 - **编码面**：Windows 原生默认关闭（`MINIPIBOT_CODING_NATIVE_CONFIRM=1` 显式开放）；wsl 后端探测失败 fail-closed 不回退。
-- 体检：doctor 平台分组（服务后端/沙箱能力/控制通道/win32 专属）；`/status` Platform 行。
+- 体检：doctor 平台分组（服务后端/沙箱能力/控制通道/win32 专属含 `win-durability`）；`/status` Platform 行。
 - 定案：Windows 服务=任务计划程序零依赖；macOS 沙箱=gate-only（**用户定则不用 docker**，容器后端不做）；状态目录 `~/.minipibot`；PowerShell 不开放（git-bash 唯一方言）；官方 Docker 镜像不做。
 
 ### 部署要点

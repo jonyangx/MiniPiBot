@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { log } from "../infra/logger.ts";
-import { atomicReplace } from "../infra/platform.ts";
+import { atomicReplace, syncDirIfSupported, type PlatformId } from "../infra/platform.ts";
 
 /**
  * BRD-008 §5.1：持久原子写的提交契约（writeJsonDurable）。
@@ -18,18 +18,13 @@ import { atomicReplace } from "../infra/platform.ts";
  */
 
 export type DurableWriteResult =
-	| { kind: "committed" }
+	| { kind: "committed"; dirSyncDegraded?: boolean }
 	| { kind: "failed"; reason: string }
 	| { kind: "uncertain"; reason: string };
 
-function fsyncDir(dir: string): void {
-	// macOS/Linux：open 目录 + fsync 是标准做法；Windows 会抛 EPERM（契约按 uncertain 处理）。
-	const fd = fs.openSync(dir, "r");
-	try {
-		fs.fsyncSync(fd);
-	} finally {
-		fs.closeSync(fd);
-	}
+export interface DurableWriteOptions {
+	platform?: PlatformId;
+	fsyncDir?: (dir: string) => void;
 }
 
 /** 崩溃/半写后可能残留的暂存文件清理（尽力而为，不影响结果判定）。 */
@@ -46,7 +41,7 @@ export function cleanupTempFiles(dir: string): void {
  * 持久写 JSON：完整写入 + fsync + rename + 目录 fsync。
  * 写入失败保留原文件（failed）；rename 后目录同步失败为 uncertain（提交不可证实）。
  */
-export function writeJsonDurable(file: string, value: unknown): DurableWriteResult {
+export function writeJsonDurable(file: string, value: unknown, opts?: DurableWriteOptions): DurableWriteResult {
 	const dir = path.dirname(file);
 	try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (err) {
 		return { kind: "failed", reason: `mkdir: ${(err as Error).message}` };
@@ -77,14 +72,14 @@ export function writeJsonDurable(file: string, value: unknown): DurableWriteResu
 		return { kind: "failed", reason: `temp write/fsync: ${(err as Error).message}` };
 	}
 	try {
-		atomicReplace(temporary, file);
+		atomicReplace(temporary, file, { platform: opts?.platform });
 	} catch (err) {
 		try { fs.rmSync(temporary, { force: true }); } catch { /* 尽力清理 */ }
 		return { kind: "failed", reason: `rename: ${(err as Error).message}` };
 	}
 	try {
-		fsyncDir(dir);
-		return { kind: "committed" };
+		const dirSync = syncDirIfSupported(dir, { platform: opts?.platform, fsyncDir: opts?.fsyncDir });
+		return dirSync.supported ? { kind: "committed" } : { kind: "committed", dirSyncDegraded: true };
 	} catch (err) {
 		const message = (err as Error).message;
 		log.warn("[durable-write] directory sync unavailable — persistence contract degraded:", message);

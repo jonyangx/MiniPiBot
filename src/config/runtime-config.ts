@@ -4,7 +4,7 @@ import { writeJsonAtomic } from "./config-files.ts";
 import { isRecoveryRecord, MAX_RECOVERY_RECORDS, RECOVERY_FILE } from "../ops/recovery.ts";
 import { log } from "../infra/logger.ts";
 import { acquireDirectoryLock } from "../infra/directory-lock.ts";
-import { platformId } from "../infra/platform.ts";
+import { platformId, restrictToOwner } from "../infra/platform.ts";
 import { defaultAllowlist } from "../../tools/guard-defaults.ts";
 
 /**
@@ -68,7 +68,7 @@ function withConfigLock<T>(stateDir: string, action: () => T): T {
 
 function replaceConfigJson(stateDir: string, doc: Record<string, unknown>): void {
 	writeJsonAtomic(configJsonPath(stateDir), doc);
-	try { fs.chmodSync(configJsonPath(stateDir), 0o600); } catch { /* 权限收紧失败不致命 */ }
+	try { restrictToOwner(configJsonPath(stateDir)); } catch { /* 权限收紧失败不致命 */ }
 }
 
 /** 原子替换整份配置，供初始化和测试使用。增量写入走 updateConfigJson。 */

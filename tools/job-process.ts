@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { redactText, scopeRefOf } from "../src/infra/redact.ts";
-import { killTree, platformId } from "../src/infra/platform.ts";
+import { decodeConsoleOutput, defaultShell, killTree, platformId } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
 import { isReadOnlyCommand } from "./coding-exec.ts";
 import { codingEnv } from "./coding-exec.ts";
@@ -301,10 +301,12 @@ export class JobRegistry {
 			}
 		}
 		const timeoutMs = check?.timeoutMs ?? Math.min(this.options.config.jobsTimeoutMs, this.options.codingTimeoutMs);
-		const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", command], {
+		const shell = defaultShell();
+		const child = spawn(shell, ["--noprofile", "--norc", "-c", command], {
 			cwd,
 			env: codingEnv(cwd),
-			detached: true,
+			detached: platformId() !== "win32",
+			windowsHide: true,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		record.child = child;
@@ -468,7 +470,7 @@ export class JobRegistry {
 	}
 
 	private page(job: { totalWritten: number }, offset: number, chunk: Buffer): { text: string; nextCursor?: string } {
-		let text = chunk.toString("utf8");
+		let text = decodeConsoleOutput(chunk);
 		// UTF-8 码点边界收尾：截掉不完整的多字节序列尾部。
 		while (text.length && /[\u0080-\u00BF]$/.test(text)) text = text.slice(0, -1);
 		const next = offset + chunk.byteLength;

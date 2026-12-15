@@ -35,6 +35,19 @@ jobs:
       - run: npm run build
       - if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: npm run test:mutation
+      # BRD-032 R6：Windows 原生 PowerShell 下校验 .ps1 语法与跨平台脚本冒烟。
+      - if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Get-ChildItem scripts\*.ps1 | ForEach-Object {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($_.Extent.File):$($_.Extent.StartLineNumber) $($_.Message)" }
+              exit 1
+            }
+          }
+          node scripts/dev-deps.mjs
       # BRD-013 R9：Tier 1 额外跑 bwrap 真实沙箱 e2e——runner 装 bubblewrap 并放开 userns。
       - if: startsWith(matrix.os, 'ubuntu')
         run: |

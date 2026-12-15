@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +17,7 @@ import {
 	spawnRestartScript,
 } from "../../src/ops/service.ts";
 import type { AppConfig } from "../../src/config/config.ts";
-import { newUpdateTransaction, readPendingUpdateBoot, writeUpdateTransaction } from "../../src/ops/update-recovery.ts";
+import { newUpdateTransaction, opsScriptsForPlatform, readPendingUpdateBoot, writeUpdateTransaction } from "../../src/ops/update-recovery.ts";
 
 /**
  * /restart 与 /update 末尾的重启策略矩阵（按部署形态自动选择）。
@@ -385,4 +385,72 @@ test("Windows launcher identity uses the recorded process start ticks", (t) => {
 	seedLauncherPid(config, 1234, "639076923501110000 minipibot");
 	assert.equal(isLauncherManaged(config, { platform: "win32", identityOf: () => "639076923501110000" }), true);
 	assert.equal(isLauncherManaged(config, { platform: "win32", identityOf: () => "639076923511110000" }), false);
+});
+
+test("resolveRestartStrategy: Windows 识别 schtasks 与 start.ps1 launcher 托管（BRD-032 R4）", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-restart-win-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	// 任务计划程序托管
+	assert.deepEqual(
+		resolveRestartStrategy(config, undefined, { platform: "win32", schtasksActive: () => true }),
+		{ mode: "schtasks" },
+	);
+	// start.ps1 launcher 托管（自指 + 身份匹配）
+	seedLauncherPid(config, process.pid, "639076923501110000 node");
+	const executable = path.join(dir, "bin", "minipibot.mjs");
+	mkdirSync(path.dirname(executable), { recursive: true });
+	const startPs1 = path.join(path.dirname(executable), "start.ps1");
+	writeFileSync(startPs1, "# start.ps1\n");
+	assert.deepEqual(
+		resolveRestartStrategy(config, executable, {
+			platform: "win32",
+			identityOf: () => "639076923501110000",
+			schtasksActive: () => false,
+		}),
+		{ mode: "launcher-script", script: startPs1 },
+	);
+});
+
+test("opsScriptsForPlatform: POSIX 分发 .sh，Windows 分发 .ps1/.bat/boot-guard.mjs（BRD-032 R4）", () => {
+	assert.deepEqual(opsScriptsForPlatform("linux"), ["start.sh", "stop.sh", "restart.sh", "boot-guard.sh"]);
+	assert.deepEqual(opsScriptsForPlatform("win32"), ["start.ps1", "start.bat", "stop.bat", "restart.bat", "boot-guard.mjs"]);
+});
+
+test("boot-guard.mjs: boot-ready 匹配即退出 0；超时触发回滚退出 1（BRD-032 R4）", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-bootguard-mjs-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const guard = path.resolve(import.meta.dirname ?? ".", "../../scripts/boot-guard.mjs");
+	const srDir = path.join(dir, "self-repair");
+	mkdirSync(srDir, { recursive: true });
+	// 1) 无 active.json → 静默退出 0
+	const idle = spawnSync(process.execPath, [guard], {
+		env: { ...process.env, MINIPIBOT_STATE_DIR: dir, MINIPIBOT_BOOT_GUARD_NO_RELAUNCH: "1" },
+		encoding: "utf8",
+	});
+	assert.equal(idle.status, 0);
+	// 2) active=restarting + boot-ready 匹配本存活进程 → 退出 0
+	writeFileSync(path.join(srDir, "active.json"), JSON.stringify({ phase: "restarting", project: "self", repairId: "rep-1" }));
+	writeFileSync(path.join(srDir, "boot-ready.json"), JSON.stringify({ repairId: "rep-1", pid: process.pid }));
+	const ok = spawnSync(process.execPath, [guard], {
+		env: { ...process.env, MINIPIBOT_STATE_DIR: dir, MINIPIBOT_BOOT_GUARD_TIMEOUT_MS: "500", MINIPIBOT_BOOT_GUARD_POLL_MS: "50", MINIPIBOT_BOOT_GUARD_NO_RELAUNCH: "1" },
+		encoding: "utf8",
+	});
+	assert.equal(ok.status, 0);
+	// 3) 无 boot-ready + 超时且无可用回滚源 → 退出 1 并写日志
+	rmSync(path.join(srDir, "boot-ready.json"));
+	const fail = spawnSync(process.execPath, [guard], {
+		env: {
+			...process.env,
+			MINIPIBOT_STATE_DIR: dir,
+			MINIPIBOT_REPO_DIR: path.join(dir, "no-repo"),
+			MINIPIBOT_BIN: path.join(dir, "no-bin"),
+			MINIPIBOT_BOOT_GUARD_TIMEOUT_MS: "150",
+			MINIPIBOT_BOOT_GUARD_POLL_MS: "50",
+			MINIPIBOT_BOOT_GUARD_NO_RELAUNCH: "1",
+		},
+		encoding: "utf8",
+	});
+	assert.equal(fail.status, 1);
+	assert.match(readFileSync(path.join(dir, "logs", "boot-guard.log"), "utf8"), /timeout waiting for boot-ready/);
 });

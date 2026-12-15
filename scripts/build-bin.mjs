@@ -14,16 +14,59 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(root);
 
 const win32 = process.platform === "win32";
-const shellOpt = { encoding: "utf8", shell: win32 };
 
-const which = (name) => {
-	const res = spawnSync(name, ["--version"], shellOpt);
-	return res.status === 0;
-};
+/** Windows 解析可执行文件（去 shell: true，消除 Node 24 DEP0190 与参数转义风险）。 */
+function resolveBunCommand() {
+	if (!win32) return { cmd: "bun", viaCmd: false };
+	const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+	const pathExt = (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+		.split(";").map((e) => e.trim().toLowerCase()).filter((e) => e.startsWith("."));
+	for (const dir of pathEnv.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean)) {
+		for (const ext of pathExt) {
+			const candidate = path.win32.join(dir, `bun${ext}`);
+			if (fs.existsSync(candidate)) {
+				return { cmd: candidate, viaCmd: ext === ".cmd" || ext === ".bat" };
+			}
+		}
+	}
+	return { cmd: "bun.exe", viaCmd: false };
+}
+
+function quoteCmdArg(arg) {
+	if (arg === "" || /[\s"&|<>^()!]/.test(arg)) return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+	return arg;
+}
+
+const bunBin = resolveBunCommand();
+function execBun(args) {
+	if (bunBin.viaCmd) {
+		const line = [quoteCmdArg(bunBin.cmd), ...args.map(quoteCmdArg)].join(" ");
+		return spawnSync("cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
+			encoding: "utf8", windowsHide: true, windowsVerbatimArguments: true,
+		});
+	}
+	return spawnSync(bunBin.cmd, args, { encoding: "utf8", windowsHide: true });
+}
+
+function replaceWithRetry(src, dest) {
+	const delays = win32 ? [10, 20, 40, 80, 160, 320, 320, 320, 320, 320] : [0];
+	let lastErr;
+	for (const d of delays) {
+		try {
+			fs.renameSync(src, dest);
+			return;
+		} catch (err) {
+			lastErr = err;
+			if (!win32 || (err?.code !== "EPERM" && err?.code !== "EBUSY" && err?.code !== "EACCES")) throw err;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, d);
+		}
+	}
+	throw new Error(`无法替换构建产物 ${dest}（可能被杀毒软件或进程占用）: ${lastErr?.message ?? lastErr}`);
+}
 
 // 版本实校（>=1.2）：旧版 bun 只报存在性会走到 bun build 里静默 exit 1。
 const bunVersion = (() => {
-	const res = spawnSync("bun", ["--version"], shellOpt);
+	const res = execBun(["--version"]);
 	return res.status === 0 ? res.stdout.trim() : "";
 })();
 if (!bunVersion) {
@@ -38,7 +81,7 @@ if (bunMajor < 1 || (bunMajor === 1 && bunMinor < 2)) {
 
 // 捕获输出：bun build 失败时把 stderr 带进报错（inherit 模式下静默 exit 1 无法定位根因）。
 const runBun = (args, step) => {
-	const res = spawnSync("bun", args, shellOpt);
+	const res = execBun(args);
 	if (res.status !== 0) {
 		const detail = [res.stderr, res.stdout].filter(Boolean).join("\n").trim();
 		console.error(`[build:bin] bun ${step} 失败（exit ${res.status}${res.error ? `，${res.error.message}` : ""}）`);
@@ -78,7 +121,7 @@ try {
 	// 终端冒烟均按可执行文件对待），实际运行时由系统 Node 解释。
 	fs.writeFileSync(staged, `#!/usr/bin/env node\n${fs.readFileSync(staged, "utf8")}`);
 	if (!win32) fs.chmodSync(staged, 0o755);
-	fs.renameSync(staged, out);
+	replaceWithRetry(staged, out);
 } finally {
 	fs.rmSync(buildDir, { recursive: true, force: true });
 }

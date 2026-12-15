@@ -20,7 +20,7 @@ import type {
 	SessionUpdate,
 } from "@agentclientprotocol/sdk";
 import { log } from "../src/infra/logger.ts";
-import { codingEnv, killTree } from "../src/infra/platform.ts";
+import { codingEnv, killTree, platformId } from "../src/infra/platform.ts";
 import { classifyCommand } from "./bash.ts";
 import { engineSpawnSpec } from "./coding-exec.ts";
 import { classifyScript } from "./script-shell.ts";
@@ -257,7 +257,8 @@ export async function runAcpTask(opts: AcpTaskOptions): Promise<AcpTaskResult> {
 	const child = spawn(spec.program, spec.args, {
 		cwd: cwdReal,
 		env,
-		detached: true,
+		detached: platformId() !== "win32",
+		windowsHide: true,
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsVerbatimArguments: spec.windowsVerbatimArguments,
 	});
@@ -407,7 +408,7 @@ export async function probeAcpEngine(opts: {
 		return { ok: false, error: readableError(err) };
 	}
 	const child = spawn(spec.program, spec.args, {
-		cwd: cwdReal, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
+		cwd: cwdReal, env, detached: platformId() !== "win32", windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
 		windowsVerbatimArguments: spec.windowsVerbatimArguments,
 	});
 	child.stdin?.on("error", () => {});
@@ -510,7 +511,8 @@ export async function runCodexExecTask(opts: AcpTaskOptions): Promise<AcpTaskRes
 	const child = spawn(spec.program, spec.args, {
 		cwd: cwdReal,
 		env,
-		detached: true,
+		detached: platformId() !== "win32",
+		windowsHide: true,
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsVerbatimArguments: spec.windowsVerbatimArguments,
 	});

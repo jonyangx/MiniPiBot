@@ -9,7 +9,7 @@ import { ICON, STATE } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { installRuntime, npmInvocation, withRuntimeLock } from "./pi-runtime.ts";
 import {
-	appInstallStamp, fileStamp, finishUpdateTransaction, hasPendingUpdate, newUpdateTransaction, OPS_SCRIPTS,
+	appInstallStamp, fileStamp, finishUpdateTransaction, hasPendingUpdate, newUpdateTransaction, opsScriptsForPlatform,
 	readUpdateTransaction, recoverInterruptedUpdate, restoreUpdateTransaction, rollbackPendingUpdateBoot,
 	runUpdateCommand, type UpdateTransaction, updateBinStage, updateRepoStage, writeUpdateTransaction,
 } from "./update-recovery.ts";
@@ -107,9 +107,10 @@ const NPM_TIMEOUT_MS = 600_000;
  * best-effort：单文件失败 warn 跳过（旧脚本与新二进制兼容，不因脚本复制中断更新）；
  * boot-guard.sh 一并分发，start.sh 的自修看门狗检测（相邻目录）才能对脚本部署生效。
  */
-export function copyOpsScripts(repoDir: string, installDir: string, scripts: readonly string[] = OPS_SCRIPTS): { copied: string[]; failed: string[] } {
+export function copyOpsScripts(repoDir: string, installDir: string, scripts: readonly string[] = opsScriptsForPlatform()): { copied: string[]; failed: string[] } {
 	const copied: string[] = [];
 	const failed: string[] = [];
+	const win32 = platformId() === "win32";
 	fs.mkdirSync(installDir, { recursive: true });
 	const stage = fs.mkdtempSync(path.join(installDir, ".minipibot-scripts-"));
 	try {
@@ -120,7 +121,7 @@ export function copyOpsScripts(repoDir: string, installDir: string, scripts: rea
 				if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
 				const candidate = path.join(stage, name);
 				fs.copyFileSync(src, candidate);
-				fs.chmodSync(candidate, 0o755);
+				if (!win32) fs.chmodSync(candidate, 0o755);
 				atomicReplace(candidate, dest);
 				copied.push(name);
 			} catch (err) {
@@ -376,7 +377,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 							if (refreshed.code !== 0) steps.push(`${ICON.warn} 计划任务重注册失败：${refreshed.output}`);
 						}
 						const installDir = path.dirname(executable);
-						const scripts = OPS_SCRIPTS.filter((name) => pending.scripts?.[name] !== undefined);
+						const scripts = opsScriptsForPlatform().filter((name) => pending.scripts?.[name] !== undefined);
 						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);
 						if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
 						if (failed.length) steps.push(`${ICON.warn} 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
@@ -415,7 +416,7 @@ function backupOpsScripts(repoDir: string, installDir: string, stage: string): U
 	const saved: NonNullable<UpdateTransaction["scripts"]> = {};
 	const backups = path.join(stage, "scripts");
 	fs.mkdirSync(backups, { mode: 0o700 });
-	for (const name of OPS_SCRIPTS) {
+	for (const name of opsScriptsForPlatform()) {
 		if (!fs.existsSync(path.join(repoDir, "scripts", name))) continue;
 		const dest = path.join(installDir, name);
 		try {

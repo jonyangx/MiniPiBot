@@ -366,3 +366,9 @@ test("current 被真实目录占据时激活被拒：真实目录及其内容原
 	assert.equal(fs.lstatSync(current).isSymbolicLink(), false, "真实目录不得被替换成链接");
 	assert.equal(fs.readFileSync(path.join(current, "real.txt"), "utf8"), "operator-data");
 });
+
+test("classifySources: Windows 相对路径（.\\ ..\\ ~\\）与盘符路径按本地路径分支处理（BRD-032 R3）", () => {
+	for (const spec of [".\\nonexistent-win-pkg", "..\\nonexistent-win-pkg", "~\\nonexistent-win-pkg", "C:\\nonexistent-win-pkg"]) {
+		assert.throws(() => classifySources([spec]), /本地扩展路径不存在/, `${spec} 应走本地路径分支而非 npm 包名`);
+	}
+});

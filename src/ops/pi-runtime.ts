@@ -39,7 +39,9 @@ function installedDependencies(release: string | undefined): Dependencies {
 }
 
 function resolveLocalPath(value: string, original: string): string {
-	const expanded = value === "~" || value.startsWith("~/") ? path.join(os.homedir(), value.slice(1)) : value;
+	const expanded = value === "~" || value.startsWith("~/") || value.startsWith("~\\")
+		? path.join(os.homedir(), value.slice(1))
+		: value;
 	const hostPath = path.resolve(expanded);
 	let stat: fs.Stats;
 	try {
@@ -73,7 +75,13 @@ export function classifySources(sources: string[]): { registry: Dependencies; lo
 			localPaths.push(resolveLocalPath(spec.slice("file:".length), source));
 			continue;
 		}
-		if (path.isAbsolute(spec) || spec === "~" || spec.startsWith("~/") || spec.startsWith("./") || spec.startsWith("../")) {
+		const isWinDrivePath = /^[a-zA-Z]:[\\/]/.test(spec);
+		if (
+			path.isAbsolute(spec) || isWinDrivePath || spec === "~"
+			|| spec.startsWith("~/") || spec.startsWith("~\\")
+			|| spec.startsWith("./") || spec.startsWith(".\\")
+			|| spec.startsWith("../") || spec.startsWith("..\\")
+		) {
 			localPaths.push(resolveLocalPath(spec, source));
 			continue;
 		}

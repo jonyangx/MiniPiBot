@@ -8,7 +8,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { readJsonFile, writeJsonDurable } from "../config/durable-write.ts";
 import { currentRuntime, piRuntimeDir } from "../infra/sdk.ts";
 import { log } from "../infra/logger.ts";
-import { atomicReplace, killTree, platformId, processIdentity } from "../infra/platform.ts";
+import { atomicReplace, killTree, platformId, processIdentity, type PlatformId } from "../infra/platform.ts";
 import { activateRuntimePointer, stageRuntimePointer, withRuntimeLock } from "./pi-runtime.ts";
 import { runUpdateWorker, type UpdateProcess } from "./update-worker.ts";
 
@@ -16,8 +16,14 @@ const exec = promisify(execFile);
 const phases = ["installing", "awaiting_boot", "rollback_pending", "committed", "rolled_back"] as const;
 type Phase = typeof phases[number];
 
-export const OPS_SCRIPTS = ["start.sh", "stop.sh", "restart.sh", "boot-guard.sh"] as const;
+export const OPS_SCRIPTS_POSIX = ["start.sh", "stop.sh", "restart.sh", "boot-guard.sh"] as const;
+export const OPS_SCRIPTS_WIN32 = ["start.ps1", "start.bat", "stop.bat", "restart.bat", "boot-guard.mjs"] as const;
+export const OPS_SCRIPTS = [...OPS_SCRIPTS_POSIX, ...OPS_SCRIPTS_WIN32] as const;
 type OpsScript = typeof OPS_SCRIPTS[number];
+
+export function opsScriptsForPlatform(platform: PlatformId = platformId()): readonly OpsScript[] {
+	return platform === "win32" ? OPS_SCRIPTS_WIN32 : OPS_SCRIPTS_POSIX;
+}
 
 export interface UpdateTransaction {
 	id: string;
@@ -64,8 +70,7 @@ export function readUpdateTransaction(stateDir: string): UpdateTransaction | nul
 
 export function writeUpdateTransaction(stateDir: string, tx: UpdateTransaction): void {
 	const result = writeJsonDurable(journalPath(stateDir), tx);
-	// Windows cannot open a directory for fsync. Its journal still uses a synced file and atomic rename.
-	if (result.kind === "committed" || (result.kind === "uncertain" && platformId() === "win32")) return;
+	if (result.kind === "committed") return;
 	throw new Error(`无法保存应用更新事务：${result.reason}`);
 }
 
