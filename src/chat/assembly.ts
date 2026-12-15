@@ -6,6 +6,7 @@ import { createBotSession, createOneShotAsk, openChatSessionManager, persistNewC
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
+import { createMemoryRouter } from "./memory-router.ts";
 import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./skill-reflection.ts";
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
@@ -255,9 +256,10 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 }
 
 /** 能力自述（自我模型）：本会话实际注入的工具名×已装技能——认知与真实能力一致（新 skill 采纳后新会话自动更新）。 */
-function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, reflection?: SkillReflection): string {
+function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
 	const names = tools.map((t) => t.name);
-	const parts = [`能力自述：本会话实际可用：${names.length ? `工具 ${names.join("、")}` : "无执行/联网工具"}${hasMemory ? "；跨会话记忆（memory_*）" : ""}。`];
+	const memory = hasMemory ? (recall ? "；宿主按问题召回私有记忆（用 /memory 管理）" : "；跨会话记忆（memory_read）") : "";
+	const parts = [`能力自述：本会话实际可用：${names.length ? `工具 ${names.join("、")}` : "无执行/联网工具"}${memory}。`];
 	const skills = reflection?.listSkills() ?? [];
 	if (skills.length) parts.push(`已装技能：${skills.join("、")}。`);
 	if (trust === "none") parts.push("没有执行/联网工具——不得编造实时信息，也不得把脚本交给用户执行。");
@@ -390,6 +392,7 @@ export async function createChatResource(
 	// 群聊不加载任何私有记忆或运维权限。R2 降级：提供方初始化失败时聊天继续（无记忆工具、无快照注入）。
 	const memory = opts.meta.isGroup ? undefined : await createMemoryScope(config, runtime.modelRuntime, opts.key)
 		.catch(() => { log.warn("[memory] provider unavailable"); return undefined; });
+	const memoryRouter = opts.meta.isGroup ? undefined : createMemoryRouter(config, runtime, memory);
 	const retryMemoryAt = Date.now() + 60_000;
 	{
 		// sessionManager 创建（mkdir/rename，SD 满会抛）：失败直接抛出——memory 为纯文件态，无需回收。
@@ -787,7 +790,7 @@ export async function createChatResource(
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
 				...tool,
 				execute: (...args) => {
@@ -796,7 +799,8 @@ export async function createChatResource(
 				},
 			})) : tools,
 			// BRD-011 R3：模型侧仅持 memory_read（写工具全撤——写路径由宿主独占，注入防线）。
-			memory: memory ? { ...memory, tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
+			memory: memory && !config.memoryRouter ? { tools: memory.tools.filter(({ name }) => name === "memory_read") } : undefined,
+			extensionFactories: memoryRouter ? [memoryRouter.factory] : undefined,
 			discovery: discoveryOptions,
 			...(mcpHandle ? { mcp: { factory: mcpHandle.factory, attachBreaker: mcpHandle.attachBreaker } } : {}),
 		});
@@ -854,10 +858,9 @@ export async function createChatResource(
 					} : undefined,
 				} : undefined,
 				detach,
-				// 定时记忆刷新钩子：MEMORY/USER.md 外部变更（pollChanged 检 mtime+size）时
-				// serve sweeper retire 空闲会话，下一条消息重建注入新快照。
-				pollExternalMemory: opts.meta.isGroup ? undefined : () => memory?.snapshotChanged() ?? (Date.now() >= retryMemoryAt),
+				pollExternalMemory: opts.meta.isGroup || memory ? undefined : () => Date.now() >= retryMemoryAt,
 				memoryAdmin: memory ? () => memory.admin() : undefined,
+				memoryRouterStatus: memoryRouter?.status,
 				transcriptFile: () => sessionManager.getSessionFile(),
 				startNewSession: (selected) => createChatResource(config, {
 					...runtime, model: selected ?? runtime.model,

@@ -1,7 +1,7 @@
 /**
  * 全局记忆文件（SOUL.md + corrections/*.md）与 skills 目录的定时变更检测（serve 60s sweeper 调用）。
  * 变更 → 宿主 retire 全部空闲会话（下一条消息重建，extraPrompt 重新读盘拿到新 SOUL/纠错规则/技能段）。
- * per-scope 的 MEMORY/USER.md 变更走 ChatResource.pollExternalMemory（memory scope 自检）。
+ * 私有 MEMORY/USER.md 在对应单聊的模型轮开始前检查。
  */
 import fs from "node:fs";
 import path from "node:path";

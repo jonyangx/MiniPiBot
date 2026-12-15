@@ -105,7 +105,7 @@ export function createMemoryCommand(): BotCommand {
 			if (SEARCH.test(arg)) return search(ctx, arg.replace(SEARCH, "").trim());
 			const [command = "", id] = arg.split(/\s+/u, 2);
 			switch (command.toLowerCase()) {
-				case "": case "status": return [await ctx.memoryAdmin?.()?.statusSafe() ?? UNAVAILABLE, ctx.history?.status() ?? "历史检索未启用。"].join("\n");
+				case "": case "status": return [await ctx.memoryAdmin?.()?.statusSafe() ?? UNAVAILABLE, ctx.memoryRouterStatus?.(), ctx.history?.status() ?? "历史检索未启用。"].filter(Boolean).join("\n");
 				case "list": return list(ctx);
 				case "candidates": return ctx.candidates?.list(ctx.key) ?? "记忆候选未启用。";
 				case "accept": return id && ctx.candidates ? ctx.candidates.accept(ctx.key, id, /^\S+\s+\S+\s+(.+)$/u.exec(arg)?.[1]) : HELP;

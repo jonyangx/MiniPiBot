@@ -31,6 +31,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		turnTimeoutMs: 120000, codingTimeoutMs: 600000, codingBackend: "local", wslDistro: "", sandboxMode: "off", sandboxNet: true, maxActiveSessions: 16, sessionMaxBytes: 2000000,
 		sessionRetentionDays: 90,
 		compactionReserveTokens: 16384, codemodeEnabled: true,
+		memoryRouter: false,
 		reviewAfterCoding: false,
 		queueMax: 8,
 		thinkingLevel: "medium", toolCallLimit: 20, toolResultMaxChars: 100_000,

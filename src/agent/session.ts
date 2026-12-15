@@ -12,7 +12,6 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { THINKING_LEVELS, sanitizeId, type AppConfig } from "../config/config.ts";
-import type { MemoryScope } from "../chat/memory.ts";
 import { log } from "../infra/logger.ts";
 import { atomicReplace } from "../infra/platform.ts";
 import { loadSdk, managedExtensionPaths, type PiSdk } from "../infra/sdk.ts";
@@ -34,7 +33,19 @@ import { createDiscoveryFactory, type DiscoveryHostOptions } from "./tool-discov
 export type BotModel = Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number];
 
 const modelWorkBudget = new ModelWorkBudget(3, 32);
-const modelWorkContext = new AsyncLocalStorage<{ workload?: ModelWorkload; signal?: AbortSignal; timeouts?: readonly TimeoutPause[] }>();
+const modelWorkContext = new AsyncLocalStorage<{
+	workload?: ModelWorkload;
+	signal?: AbortSignal;
+	timeouts?: readonly TimeoutPause[];
+	memoryQuery?: string;
+	onMemoryUsage?: (tokens: number, cost: number) => void;
+}>();
+
+/** 原始用户文本和轮次信号由宿主传给记忆扩展，不读取拼入 prompt 的宿主通知。 */
+export function currentMemoryTurn() {
+	const context = modelWorkContext.getStore();
+	return { query: context?.memoryQuery, signal: context?.signal, recordUsage: context?.onMemoryUsage };
+}
 const budgetedRuntimes = new WeakSet<ModelRuntime>();
 
 function requestSignal(sdkSignal?: AbortSignal): AbortSignal | undefined {
@@ -231,7 +242,7 @@ export function persistNewChatSession(manager: SessionManager): void {
  * - sessionManager 由调用方显式给出：聊天 = openChatSessionManager（持久），
  *   定时任务 = SessionManager.inMemory()（即用即弃）。
  * - compaction 内建开启兜底；cacheWarming off；thinkingLevel 默认 medium（MINIPIBOT_THINKING_LEVEL 可调）。
- * - memory scope：工具 + appendSystemPrompt 注入（该 scope 私有）。
+ * - 私有记忆由会话装配传入，普通聊天按轮投影到请求。
  */
 const SESSION_RULES = [
 	"## 回复规则",
@@ -318,7 +329,7 @@ export async function createBotSession(opts: {
 	cwd?: string;
 	sessionManager?: SessionManager;
 	customTools?: ToolDefinition[];
-	memory?: MemoryScope;
+	memory?: { tools: ToolDefinition[]; appendSystemPrompt?: string[] };
 	loadExtensions?: boolean;
 	loadSkills?: boolean;
 	/** Let a constrained caller pass size-limited image data through without local decoding. */
@@ -445,7 +456,7 @@ export async function createBotSession(opts: {
 			...base,
 			skills: base.skills.filter(({ name }) => name !== "fetch-url"),
 		}),
-		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(hostSkills ? [hostSkills] : []), ...(opts.hint ? [opts.hint] : []), ...(opts.extraPrompt ? [opts.extraPrompt] : []), ...(opts.memory ? opts.memory.appendSystemPrompt : [])],
+		appendSystemPrompt: [SESSION_RULES, ...(opts.webAccess ? [WEB_RULE] : []), ...(hostSkills ? [hostSkills] : []), ...(opts.hint ? [opts.hint] : []), ...(opts.extraPrompt ? [opts.extraPrompt] : []), ...(opts.memory?.appendSystemPrompt ?? [])],
 	});
 	await loader.reload();
 
@@ -615,6 +626,7 @@ export async function runTurn(
 		signal?: AbortSignal;
 		timeoutPause?: TimeoutPause;
 		images?: ImageContent[];
+		memoryQuery?: string;
 	} = {},
 ): Promise<TurnResult> {
 	const signal = opts.signal ?? modelWorkContext.getStore()?.signal;
@@ -691,7 +703,10 @@ export async function runTurn(
 	try {
 		const context = modelWorkContext.getStore();
 		const timeouts = [...(context?.timeouts ?? []), timeoutPause];
-		await modelWorkContext.run({ ...context, signal: requestAbort.signal, timeouts }, () =>
+		await modelWorkContext.run({
+			...context, signal: requestAbort.signal, timeouts, memoryQuery: opts.memoryQuery,
+			onMemoryUsage: (tokens, cost) => { turnTokens += tokens; turnCost += cost; },
+		}, () =>
 			opts.images?.length ? session.prompt(text, { images: opts.images, expandPromptTemplates: false }) : session.prompt(text));
 	} finally {
 		try {

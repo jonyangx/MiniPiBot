@@ -77,7 +77,6 @@ test("e2e: queued turns merge after the tool loop and bill each model response",
 	const memoryMarker = "会议材料存放在紫色文件夹";
 	assert.match(await router.handle(key, `记住 ${memoryMarker}`, meta), /已保存/);
 	assert.ok(sessions[0].getActiveToolNames().includes("memory_read"));
-	assert.match(sessions[0].systemPrompt, /长期记忆数据/);
 
 	let toolReturned!: () => void;
 	let settleFirstTurn!: () => void;
@@ -94,6 +93,7 @@ test("e2e: queued turns merge after the tool loop and bill each model response",
 	);
 	const first = router.handle(key, "核对会上需要的资料", meta);
 	await Promise.race([continued, first]);
+	assert.match(JSON.stringify(requests[0]), new RegExp(memoryMarker));
 	const second = router.handle(key, "补充会议时间", meta);
 	const third = router.handle(key, "补充会议地点", meta);
 	const overflow = router.handle(key, "这条超过队列容量", meta);

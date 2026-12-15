@@ -66,10 +66,11 @@ export interface ChatResource {
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
-	/** 定时检查存储变更，供空闲会话回收（R3「下一轮生效」由 pollChanged→sweeper→retire 单点承担）。 */
+	/** 定时检查无法初始化的记忆提供方，允许空闲会话回收后重试。 */
 	pollExternalMemory?: () => boolean | Promise<boolean>;
 	/** BRD-011 R3：本会话私有记忆的管理入口。 */
 	memoryAdmin?: () => MemoryAdmin | undefined;
+	memoryRouterStatus?: () => string;
 	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
 	transcriptFile?: () => string | undefined;
 }

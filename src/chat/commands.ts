@@ -86,6 +86,7 @@ export interface CommandContext {
 	approvals?: (key: string) => string | undefined;
 	/** BRD-011：本会话私有记忆的管理入口（单聊/终端才有；群聊与 trust=none 不注入）。 */
 	memoryAdmin?: () => MemoryAdmin | undefined;
+	memoryRouterStatus?: () => string;
 	/** BRD-011 R4：历史检索访问（router 注入；未启用时 undefined）。 */
 	history?: { search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>; status(): string; clear(chatKey: string): Promise<string>; clearAll(): Promise<string> } | undefined;
 	/** BRD-011 R5：记忆候选审阅；invalidateChat 供记忆改删/清除时作废待确认候选（防已删内容被确认写入）。 */

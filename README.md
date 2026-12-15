@@ -59,6 +59,8 @@ Bot 默认每 10 轮单聊检查近期请求和记忆。发现有复用价值的
 
 长期记忆跨 `/new` 与重启生效；`/memory clear history` 只清除本单聊历史与索引，长期记忆保留；`/clear` 是管理员全局清空，两者不同。
 
+设置 `MINIPIBOT_MEMORY_ROUTER=1` 后重启，即可在单聊按当前问题召回最多五条私有记忆。`/memory status` 显示最近一次召回是命中、未命中、空库或失败等状态。召回会把问题和候选的短描述送给选择模型，并计入本轮用量。可用 `MINIPIBOT_MEMORY_ROUTER_MODEL=provider/id` 指定轻量文本模型。也可在 `config.json` 中配置 `memory.router` 和 `memory.routerModel`。
+
 ## 企微图片处理
 
 管理员可在单聊中直接发送 JPEG、PNG、WebP 或 GIF，每张最多 5 MiB。收到操作菜单后，回复 `1` 提取文字、`2` 总结图片，或直接输入问题。回复「保存」可把识别结果整理成知识库笔记。一条消息同时带一张图和问题时，Bot 下载后会回答并把结果推回原单聊。

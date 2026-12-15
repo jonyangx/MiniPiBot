@@ -153,9 +153,10 @@ const { session } = await createAgentSession();
 
 **memory（按 chatKey 私有）**
 
-- `@amaster.ai/pi-memory` Mode 2 宿主控制：每单聊 scope 一个私有 MemoryStore（`memories/<sanitizeId(chatKey)>/`），MEMORY/USER.md 不跨用户共享；`memory_*` 工具注入 + 快照注入系统提示（写成功后宿主刷新）。**群聊无 memory**。
-- 60s sweeper 检查 SOUL.md/corrections/skills/MEMORY/USER mtime，变更 retire 空闲会话（下一条消息重建注入）。记忆写前轮换备份 `.bak.1..5`。
-- BRD-011：`/memory` 宿主直答入口（status/list/search/accept/reject/clear + 自然语言「记住/更正/忘掉」）；**模型侧仅持 memory_read，写路径宿主独占**（装配级过滤，勿回退）；历史检索（SQLite FTS5 派生索引，`MINIPIBOT_MEMORY_HISTORY=1` 默认关）；记忆候选（LLM 提案 → 用户确认才写入，默认关）。
+- `@amaster.ai/pi-memory` Mode 2 宿主控制。每单聊一个私有 MemoryStore（`memories/<sanitizeId(chatKey)>/`），MEMORY/USER.md 按当前文件版本生成过滤快照，由 SDK 当轮提示投影注入。更正、删除和新增下一轮生效。**群聊无 memory**。
+- 60s sweeper 检查 SOUL.md/corrections/skills 并回收受影响的空闲会话。单聊记忆文件在模型轮开始时检查版本。记忆变更前按宿主入口规则轮换备份。
+- BRD-011 的 `/memory` 是宿主直答入口（status/list/search/accept/reject/clear 和「记住/更正/忘掉」）。基础模式只向模型提供脱敏 `memory_read`，写路径由宿主独占。历史检索和待确认候选默认关。
+- `MINIPIBOT_MEMORY_ROUTER=1` 或 `memory.router` 启用单聊按需召回（缺省关，需重启）。候选限当前私有范围，以逻辑文件名、短描述和所属文件 mtime 传给无工具选择模型。严格校验返回名单，最多五条，同一 JSONL 分支去重。按需模式撤下全量 `memory_read`，选择为空或失败则本轮无记忆注入。`/memory status` 显示最近召回结果。可通过 `MINIPIBOT_MEMORY_ROUTER_MODEL` 或 `memory.routerModel` 配置文本模型。
 
 **bash 白名单与 shell 安全（用户定则：自由 shell 必须零风险）**
 

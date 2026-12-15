@@ -540,14 +540,16 @@ export class ChatRouter {
 					gatewayStatus: this.opts.gatewayStatus,
 					approvals: (k) => this.opts.approvals?.(k),
 					memoryAdmin: () => resource.memoryAdmin?.(),
+					memoryRouterStatus: resource.memoryRouterStatus,
 					history: this.opts.memoryHistory,
 					candidates: this.opts.memoryCandidates,
 					clearHistory: () => this.clearChatHistory(key, slot, resource),
 				}, input);
 			}
-			if (!slot.meta.isGroup && inputLabel === undefined && resource.memoryAdmin?.() && !input.startsWith("/")) {
+			const memoryQuery = !slot.meta.isGroup && inputLabel === undefined && !input.startsWith("/") ? input : undefined;
+			if (memoryQuery !== undefined && resource.memoryAdmin?.()) {
 				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;
-				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images, slot);
+				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images, slot, memoryQuery);
 			}
 			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, undefined, images, slot);
 		} finally {
@@ -575,7 +577,7 @@ export class ChatRouter {
 	 * - 切换失败不中止轮：继续用当前模型（其 input 无 image 时 SDK 把图片降级为占位文本，caption 仍按文字回答——可观测的降级而非失败）；
 	 * - finally 恢复覆盖超时/abort/异常全路径；persist:false 不写 selectedModels，TTL 重建逻辑零交互。
 	 */
-	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void, images?: ImageContent[], slot?: Slot): Promise<string> {
+	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void, images?: ImageContent[], slot?: Slot, memoryQuery?: string): Promise<string> {
 		const timeoutMs = resource.coding ? this.opts.codingTimeoutMs ?? this.opts.timeoutMs : this.opts.timeoutMs;
 		const session = resource.session;
 		const baseline = (session as TurnSession & Partial<Pick<AgentSession, "model">>).model as BotModel | undefined;
@@ -591,7 +593,7 @@ export class ChatRouter {
 				}
 			}
 		}
-		const run = () => runTurn(session, input, { ...callbacks, timeoutMs, signal: abort?.signal, images });
+		const run = () => runTurn(session, input, { ...callbacks, timeoutMs, signal: abort?.signal, images, memoryQuery });
 		let answer;
 		try {
 			answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
@@ -723,7 +725,7 @@ export class ChatRouter {
 		this.closed = false;
 	}
 
-	/** 定时记忆刷新（serve 60s sweeper 调用）：遍历活跃会话调 resource.pollExternalMemory；变更且空闲即 retire（下一条消息重建、注入新记忆快照）。返回 retire 数。 */
+	/** 60s sweeper 回收标记为需重试记忆初始化的空闲会话，返回回收数。 */
 	async refreshExternalMemory(): Promise<number> {
 		let retired = 0;
 		for (const [key, slot] of [...this.slots]) {

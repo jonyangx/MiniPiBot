@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -185,7 +186,16 @@ test("e2e: /new opens a fresh persistent session and keeps pi-memory out of the 
 	try {
 		assert.notEqual(reopened.session.sessionManager.getSessionId(), original.session.sessionManager.getSessionId());
 		assert.deepEqual(reopened.session.messages, []);
-		assert.match(Reflect.get(reopened.session, "systemPrompt"), /private-memory-marker/);
+		let request = "";
+		(reopened.session as AgentSession).agent.streamFunction = async (model, context) => {
+			request = JSON.stringify(context);
+			const stream = createAssistantMessageEventStream();
+			stream.end({ ...fauxAssistantMessage("OK"), api: model.api, provider: model.provider, model: model.id });
+			return stream;
+		};
+		await reopened.session.prompt("检查新会话");
+		assert.match(request, /private-memory-marker/);
+		assert.doesNotMatch(request, /old-chat-marker/);
 	} finally { await reopened.session.dispose(); reopened.shutdown?.(); }
 });
 

@@ -144,6 +144,9 @@ export interface AppConfig {
 	memoryCandidates: boolean;
 	/** BRD-011 R4/R7：派生历史检索索引（SQLite，JSONL 为正本）；默认关。 */
 	memoryHistory: boolean;
+	/** 单聊记忆选择器，每个有候选的用户轮额外调用一次模型。默认关。 */
+	memoryRouter: boolean;
+	memoryRouterModel?: string;
 	/** skill 反思：记忆中反复出现的任务触发反思并向用户提议沉淀为 skill，默认开启 */
 	skillReflection: boolean;
 	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆）；默认 20 */
@@ -561,6 +564,8 @@ export function loadConfig(): AppConfig {
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
+		memoryRouter: layeredBool("MINIPIBOT_MEMORY_ROUTER", "memory", "router", false),
+		memoryRouterModel: layeredRoleKey("MINIPIBOT_MEMORY_ROUTER_MODEL", "memory", "routerModel"),
 		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
 		// 2026-12 提频治理：轮数节奏 10→20、复杂轮阈值 10→15；新增三道门槛（轨迹冷却/每日提案上限/skip 冷却）。
 		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 20),
