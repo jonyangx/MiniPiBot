@@ -16,6 +16,7 @@ import { createGateway } from "../../src/gateway/index.ts";
 import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../../src/gateway/catalog.ts";
 import { GatewayConcurrency } from "../../src/gateway/concurrency.ts";
 import { fakeConfig } from "../helpers.ts";
+import { scriptFileExt } from "../../src/infra/platform.ts";
 
 /** 取一个空闲端口（gateway 语义：port 0 = 协议未启用；测试用临时空闲端口模拟「启用」）。 */
 function freePort(): Promise<number> {
@@ -317,7 +318,7 @@ test("生产 skill 解析器：script 哈希校验优先、SKILL.md 正文剥 fr
 	assert.equal(fileSkillDescription(config, "skill-a"), "首行摘要");
 	// script 哈希校验路径（readAdoptedScript 在 skill-proposals.json 无记录时返回 null → 回落 prompt）
 	const script = "#!/bin/bash\necho hi\n";
-	writeFileSync(path.join(dir, "skills", "skill-a", "script.sh"), script);
+	writeFileSync(path.join(dir, "skills", "skill-a", `script.${scriptFileExt()}`), script);
 	const stillPrompt = resolver("skill-a");
-	assert.equal(stillPrompt?.kind, "prompt", "未采纳（无 pin）的 script.sh 不构成 script skill");
+	assert.equal(stillPrompt?.kind, "prompt", "未采纳（无 pin）的脚本文件不构成 script skill");
 });

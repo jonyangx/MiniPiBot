@@ -7,7 +7,9 @@
 | 目标用户 | Windows 11 / Server 2022+ 运营者、终端操作员与开发者 |
 | 需求一句话 | 在 BRD-013 平台抽象基座之上，补齐后续演进（BRD-014～031）与 `scripts/`/`package.json` 暴露的 **Windows 原生兼容缺口**，覆盖平台抽象层缺陷、持久化提交与审计契约、子进程/Shell/路径调用、服务更新与重启链路、以及全部开发/构建/安装/运维脚本的原生 Windows 运行能力 |
 | 关联 | [BRD-012 反思自修复](012-reflection-self-repair.md)、[BRD-013 跨平台支持](013-cross-platform-support.md)、[BRD-016 CLI 模块化](016-cli-module.md)、[BRD-028 Shell 运维任务](028-shell-task-verification.md)、[BRD-031 评审与经验证据标准](031-review-evidence-standard.md) |
-| 明确不做 | 不改变树莓派 Pi 4 作为一级生产平台的资源纪律（Linux 热路径零额外开销）；不引入 Docker/容器后端（沿用 BRD-013 用户定则）；不把 PowerShell 开放为模型可调用的自由 Shell 方言（维持 git-bash / WSL 唯一语义）；不支持 32 位 Windows 或 Windows 10 以下老旧构建 |
+| 明确不做 | 不改变树莓派 Pi 4 作为一级生产平台的资源纪律（Linux 热路径零额外开销）；不引入 Docker/容器后端（沿用 BRD-013 用户定则）；不支持 32 位 Windows 或 Windows 10 以下老旧构建 |
+
+> **2026-12-16 更新（用户拍板，取代上表「不把 PowerShell 开放为自由 Shell 方言（维持 git-bash 唯一语义）」一行）**：win32 脚本/命令/作业/编码执行弃 git-bash，改 **cmd.exe（ComSpec）为默认方言、失效回退 powershell.exe**——`src/infra/platform.ts` 新增 `resolveShell`/`shellScriptSpec`/`shellCommandSpec`/`checkShellReady`/`scriptFileExt`/`scriptFileContent`/`writeCommandBatchFile` 单点；win32 脚本自动 `.cmd` 落盘 + `@echo off` 静默 + CRLF + `exit /b %errorlevel%`；命令串经临时批处理执行（规避 `/c` 内联引号转义陷阱）；执行前 `checkShellReady` 校验 PATH/ComSpec（fail-closed 可读原因）；skill 固定脚本按平台落盘 `script.<sh|cmd|ps1>`；后台作业 `process_manage` win32 本地解禁。POSIX 分支逐字节不变（Linux 零回退）。
 
 ## 1. 背景与现状盘点（代码核实）
 

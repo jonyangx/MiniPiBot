@@ -5,7 +5,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { JobRegistry, UNAUTHORIZED_JOB_REPLY } from "../../tools/job-process.ts";
 import { scopeRefOf } from "../../src/infra/redact.ts";
-import { fakeConfig } from "../helpers.ts";
+import { fakeConfig, isWindows } from "../helpers.ts";
+
+/** 长运行命令（保持 running 供状态断言）：POSIX sleep；win32 cmd 无 sleep → ping 近似时延。 */
+const LONG_RUNNING = isWindows ? "ping -n 5 127.0.0.1 > nul" : "sleep 2";
 
 interface ScopeParts {
 	botId: string;
@@ -100,7 +103,7 @@ test("submit 经 invokeSubmit：审计映射补记 submitCallId（OP-4）与审�
 
 test("归属绑定：他主体/不存在 ID 统一安全回执（0 数据）；list 无跨主体枚举", async () => {
 	const { registry, dir, scopeRef } = makeRegistry();
-	const started = await registry.submit({ command: "sleep 2", scope: SCOPE_A, workspaceRoot: dir });
+	const started = await registry.submit({ command: LONG_RUNNING, scope: SCOPE_A, workspaceRoot: dir });
 	assert.ok(started.ok);
 	if (!started.ok) return;
 	const owner = scopeRef(SCOPE_A);
@@ -108,11 +111,11 @@ test("归属绑定：他主体/不存在 ID 统一安全回执（0 数据）；l
 	assert.equal(registry.status(started.jobId, other), UNAUTHORIZED_JOB_REPLY);
 	assert.equal(registry.status("job_nonexist", other), UNAUTHORIZED_JOB_REPLY);
 	assert.equal(registry.status("job_nonexist", owner), UNAUTHORIZED_JOB_REPLY);
-	assert.ok(!registry.log(started.jobId, other).toString().includes("sleep"));
+	assert.ok(!registry.log(started.jobId, other).toString().includes(LONG_RUNNING));
 	assert.match(registry.stop(started.jobId, other), /作业不存在或无权访问/);
 	// owner 可见命令摘要；他主体 list 不含对方作业。
 	const listA = registry.list(owner);
-	assert.match(listA, /sleep 2/);
+	assert.ok(listA.includes(LONG_RUNNING), "owner 可见命令摘要");
 	assert.equal(registry.list(other), "名下没有作业。");
 	// wait 至终态；stop 后进程组 0 存活（status=stopped，槽归 0 由 activeCount 佐证）。
 	const stopped = registry.stop(started.jobId, owner);
@@ -127,11 +130,11 @@ test("并发上限：第 5 个 submit 回上限回执且已启作业不受影响
 	const { registry, dir, scopeRef } = makeRegistry({ maxActive: 2 });
 	const ids: string[] = [];
 	for (let i = 0; i < 2; i++) {
-		const result = await registry.submit({ command: "sleep 2", scope: SCOPE_A, workspaceRoot: dir });
+		const result = await registry.submit({ command: LONG_RUNNING, scope: SCOPE_A, workspaceRoot: dir });
 		assert.ok(result.ok);
 		if (result.ok) ids.push(result.jobId);
 	}
-	const overflow = await registry.submit({ command: "sleep 2", scope: SCOPE_A, workspaceRoot: dir });
+	const overflow = await registry.submit({ command: LONG_RUNNING, scope: SCOPE_A, workspaceRoot: dir });
 	assert.ok(!overflow.ok && overflow.reasonCode === "job_limit");
 	assert.match(overflow.reason, /并发作业已达上限/);
 	for (const id of ids) assert.match(registry.status(id, scopeRef(SCOPE_A)), /running/);
@@ -143,8 +146,12 @@ test("并发上限：第 5 个 submit 回上限回执且已启作业不受影响
 test("输出：环形丢弃计数可查；log 分页（cursor/码点边界）；close 发布产物", async () => {
 	const { registry, dir, scopeRef } = makeRegistry({ ringBytes: 64 * 1024 });
 	const owner = scopeRef(SCOPE_A);
+	// 大输出 > 64KiB 环形缓冲：POSIX 管道；win32 cmd 批处理 for 循环（%%i 批处理变量）产出 ~200KB。
+	const bigOutput = isWindows
+		? "for /l %%i in (1,1,2000) do echo 1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"
+		: "head -c 200000 /dev/zero | tr '\\0' 'x'";
 	const started = await registry.submit({
-		command: "head -c 200000 /dev/zero | tr '\\0' 'x'",
+		command: bigOutput,
 		scope: SCOPE_A,
 		workspaceRoot: dir,
 	});
@@ -204,9 +211,25 @@ test("后台作业拒绝不支持的后端和缺失的审批接线", async (t) =
 	const input = { scope: SCOPE_A, workspaceRoot: dir };
 	const unsupported = await registry.submit({ ...input, command: "echo ok", backendName: () => "sandbox" });
 	assert.ok(!unsupported.ok && unsupported.reasonCode === "backend_unsupported");
-	if (process.platform === "win32") return;
 	const missing = await registry.submit({ ...input, command: "echo ok > review.txt" });
 	assert.ok(!missing.ok && missing.reasonCode === "approval_unavailable");
 	assert.equal(registry.activeCount, 0);
 	assert.equal(existsSync(path.join(dir, "review.txt")), false);
+});
+
+test("win32：后台作业经 cmd.exe 批处理真实执行；settle 后临时批处理文件已删除", async (t) => {
+	if (!isWindows) return; // 平台专属：仅 win32 验证 cmd 批处理
+	const { registry, dir, scopeRef } = makeRegistry();
+	const owner = scopeRef(SCOPE_A);
+	const started = await registry.submit({ command: "echo hi && echo win", scope: SCOPE_A, workspaceRoot: dir });
+	assert.ok(started.ok);
+	if (!started.ok) return;
+	await registry.wait(started.jobId, owner, 10_000);
+	assert.match(registry.status(started.jobId, owner), /succeeded/);
+	// 临时批处理文件（mpb-cmd-*）在 settle 后已删除；.out 正常存在。
+	const jobsDir = path.join(dir, "tmp", "jobs");
+	const leftovers = readdirSync(jobsDir).filter((f) => f.startsWith("mpb-cmd-"));
+	assert.deepEqual(leftovers, [], "settle 后临时批处理文件应已删除");
+	assert.ok(existsSync(path.join(jobsDir, `${started.jobId}.out`)));
+	rmSync(dir, { recursive: true, force: true });
 });

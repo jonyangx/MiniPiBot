@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { AppConfig } from "../config/config.ts";
-import { defaultShell, isOwnerOnly, platformInfo, restrictToOwner } from "../infra/platform.ts";
+import { isOwnerOnly, platformInfo, resolveShell, restrictToOwner } from "../infra/platform.ts";
 import { probeBwrap, sandboxCapabilities } from "../../tools/coding-sandbox.ts";
 import { checkPidIdentity, clearPidFile, readPidFile, resolveBackend, SERVICE_NAME } from "./service.ts";
 import { LAUNCHD_LABEL, resolveServiceBackend, SCHTASKS_TASK } from "./service-install.ts";
@@ -127,11 +127,12 @@ export function platformDoctorChecks(config: AppConfig, ctx: DoctorContext): Doc
 
 	if (ctx.platform === "win32") {
 		try {
-			checks.push({ id: "win-shell", label: "git-bash", status: "ok", detail: `bash: ${defaultShell({ platform: "win32" })}` });
+			const shell = resolveShell({ platform: "win32", exists: ctx.exists });
+			checks.push({ id: "win-shell", label: `shell（${shell.kind}）`, status: "ok", detail: `${shell.kind}: ${shell.executable}` });
 		} catch (err) {
 			checks.push({
-				id: "win-shell", label: "git-bash", status: "warn", detail: readableError(err),
-				suggestion: "安装 Git for Windows（编码命令与脚本执行依赖 bash）",
+				id: "win-shell", label: "shell（cmd/PowerShell）", status: "warn", detail: readableError(err),
+				suggestion: "脚本与命令执行依赖平台 shell：检查系统环境变量（Windows 10+ 默认自带 cmd.exe 与 powershell.exe）",
 			});
 		}
 		const wsl = safeRun("wsl.exe", ["--status"]);

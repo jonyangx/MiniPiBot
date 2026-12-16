@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
 	atomicReplace,
+	checkShellReady,
 	codingEnv,
 	codingPath,
 	cmdExeCommandLine,
@@ -24,18 +25,24 @@ import {
 	platformId,
 	platformInfo,
 	processIdentity,
+	resolveShell,
 	restrictToOwner,
 	resetPlatformInfoCache,
 	resolveExecutable,
 	safeOpenAsyncNoFollow,
 	safeOpenNoFollow,
 	sanitizeFilename,
+	scriptFileContent,
+	scriptFileExt,
+	shellCommandSpec,
+	shellScriptSpec,
 	spawnSpec,
 	syncDirIfSupported,
 	tscBinName,
 	windowsGitCmdDir,
 	windowsToWslPath,
 	wslToWindowsPath,
+	type ResolvedShell,
 	type SyncRunner,
 } from "../../src/infra/platform.ts";
 import { isWindows, skipUnless } from "../helpers.ts";
@@ -387,23 +394,115 @@ test("codingEnv: win32 MINIPIBOT_CODING_ENV_ALLOW 追加白名单", () => {
 	assert.equal(strict.MYVAR, undefined);
 });
 
-/* ---------------- defaultShell / windowsGitCmdDir ---------------- */
+/* ---------------- resolveShell / defaultShell / windowsGitCmdDir ---------------- */
 
 test("defaultShell: posix 固定 /bin/bash", () => {
 	assert.equal(defaultShell({ platform: "linux" }), "/bin/bash");
 	assert.equal(defaultShell({ platform: "darwin" }), "/bin/bash");
 });
 
-test("defaultShell: win32 git-bash 探测、git cmd 推导与 fail", () => {
-	const exists = (p: string) => p === "C:\\Program Files\\Git\\bin\\bash.exe" || p === "C:\\Program Files\\Git\\cmd\\git.exe";
-	assert.equal(defaultShell({ platform: "win32", exists }), "C:\\Program Files\\Git\\bin\\bash.exe");
-	assert.equal(windowsGitCmdDir({ platform: "win32", exists }), "C:\\Program Files\\Git\\cmd");
-	// bash 在 PATH 上但不是 git-bash（如 System32 的 WSL bash）→ git cmd 段为 null
-	const loneBash = (p: string) => p === "C:\\WINDOWS\\System32\\bash.exe";
-	assert.equal(defaultShell({ platform: "win32", exists: loneBash, pathEnv: "C:\\WINDOWS\\System32" }), "C:\\WINDOWS\\System32\\bash.exe");
-	assert.equal(windowsGitCmdDir({ platform: "win32", exists: loneBash, pathEnv: "C:\\WINDOWS\\System32" }), null);
-	assert.equal(windowsGitCmdDir({ platform: "linux", exists }), null);
-	assert.throws(() => defaultShell({ platform: "win32", exists: () => false }), /git-bash/);
+const WIN_PS_EXE = "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+test("resolveShell: win32 ComSpec 优先、PowerShell 兜底、双不可用 throw", () => {
+	const comSpec = "C:\\WINDOWS\\System32\\cmd.exe";
+	const exists = (p: string) => p === comSpec || p === WIN_PS_EXE;
+	// ComSpec 存在 → cmd 方言（零额外 PATH 段）
+	assert.equal(defaultShell({ platform: "win32", comSpec, exists }), comSpec);
+	assert.deepEqual(resolveShell({ platform: "win32", comSpec, exists }), {
+		kind: "cmd", executable: comSpec, dir: "C:\\WINDOWS\\System32", extraPathDirs: [],
+	});
+	// ComSpec 缺失/失效 → PowerShell 兜底（标准位置 + WindowsPowerShell 段）
+	const psOnly = (p: string) => p === WIN_PS_EXE;
+	const ps = resolveShell({ platform: "win32", comSpec: undefined, exists: psOnly });
+	assert.equal(ps.kind, "powershell");
+	assert.equal(ps.executable, WIN_PS_EXE);
+	assert.deepEqual(ps.extraPathDirs, ["C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0"]);
+	// 双不可用 → throw（fail-closed 可读原因）
+	assert.throws(() => defaultShell({ platform: "win32", comSpec: undefined, exists: () => false }), /Windows shell/);
+});
+
+test("scriptFileExt / scriptFileContent: 方言化扩展名与静默内容", () => {
+	assert.equal(scriptFileExt({ platform: "linux" }), "sh");
+	const comSpec = "C:\\WINDOWS\\System32\\cmd.exe";
+	const cmdExists = (p: string) => p === comSpec;
+	assert.equal(scriptFileExt({ platform: "win32", comSpec, exists: cmdExists }), "cmd");
+	const psExists = (p: string) => p === WIN_PS_EXE;
+	assert.equal(scriptFileExt({ platform: "win32", comSpec: undefined, exists: psExists }), "ps1");
+	// bash：LF 归一 + 尾换行（与迁移前逐字节一致）
+	assert.equal(scriptFileContent("echo a\r\n echo b ", { platform: "linux" }), "echo a\n echo b\n");
+	// cmd：@echo off 静默 + CRLF 行尾 + 显式退出码透传
+	assert.equal(
+		scriptFileContent("echo a\r\necho b", { platform: "win32", comSpec, exists: cmdExists }),
+		"@echo off\r\necho a\r\necho b\r\nexit /b %errorlevel%\r\n",
+	);
+	// powershell：ErrorActionPreference 兜底 + CRLF 行尾
+	assert.equal(
+		scriptFileContent("Write-Output 'a'", { platform: "win32", comSpec: undefined, exists: psExists }),
+		"$ErrorActionPreference = \"Stop\"\r\nWrite-Output 'a'\r\n",
+	);
+});
+
+test("shellScriptSpec: POSIX bash [file]；win32 cmd /d /s /c 包裹（windowsVerbatimArguments）", () => {
+	assert.deepEqual(shellScriptSpec("/tmp/a.sh", { platform: "linux" }), {
+		program: "/bin/bash", args: ["/tmp/a.sh"], windowsVerbatimArguments: false,
+	});
+	const comSpec = "C:\\WINDOWS\\System32\\cmd.exe";
+	const cmd = shellScriptSpec("C:\\dir\\script.cmd", { platform: "win32", comSpec, exists: (p) => p === comSpec });
+	assert.deepEqual(cmd, {
+		program: comSpec, args: ["/d", "/s", "/c", "\"C:\\dir\\script.cmd\""], windowsVerbatimArguments: true,
+	});
+	const ps = shellScriptSpec("C:\\s.ps1", { platform: "win32", comSpec: undefined, exists: (p) => p === WIN_PS_EXE });
+	assert.deepEqual(ps, {
+		program: WIN_PS_EXE,
+		args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "C:\\s.ps1"],
+		windowsVerbatimArguments: false,
+	});
+});
+
+test("shellCommandSpec: POSIX bash -c 逐字节；win32 临时批处理（CRLF + 静默 + 退出码）", (t) => {
+	const posix = shellCommandSpec("echo hi", "/tmp", { platform: "linux" });
+	assert.deepEqual(posix.spec, {
+		program: "/bin/bash", args: ["--noprofile", "--norc", "-c", "echo hi"], windowsVerbatimArguments: false,
+	});
+	assert.equal(posix.tempFile, undefined);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-cmd-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const comSpec = "C:\\WINDOWS\\System32\\cmd.exe";
+	const win = shellCommandSpec("echo hi", dir, { platform: "win32", comSpec, exists: (p) => p === comSpec });
+	assert.ok(win.tempFile, "win32 应生成临时批处理文件");
+	assert.ok(win.tempFile!.startsWith(path.join(dir, "mpb-cmd-")), "临时批处理文件名前缀");
+	assert.ok(win.tempFile!.endsWith(".cmd"));
+	assert.equal(fs.readFileSync(win.tempFile!, "utf8"), "@echo off\r\necho hi\r\nexit /b %errorlevel%\r\n");
+	assert.deepEqual(win.spec, {
+		program: comSpec, args: ["/d", "/s", "/c", `"${win.tempFile}"`], windowsVerbatimArguments: true,
+	});
+	assert.equal(win.shell.kind, "cmd");
+});
+
+test("checkShellReady: shell 可解析/脚本存在；缺失给可读原因（fail-closed）", () => {
+	const comSpec = "C:\\WINDOWS\\System32\\cmd.exe";
+	const expected: ResolvedShell = { kind: "cmd", executable: comSpec, dir: "C:\\WINDOWS\\System32", extraPathDirs: [] };
+	assert.deepEqual(checkShellReady({ platform: "win32", comSpec, exists: (p) => p === comSpec }), { ok: true, shell: expected });
+	assert.equal(checkShellReady({ platform: "win32", comSpec: undefined, exists: () => false }).ok, false);
+	const withFile = checkShellReady({ platform: "linux", scriptFile: "/tmp/x.sh", exists: (p) => p === "/tmp/x.sh" });
+	assert.equal(withFile.ok, true);
+	const missing = checkShellReady({ platform: "linux", scriptFile: "/tmp/nope.sh", exists: () => false });
+	assert.equal(missing.ok, false);
+	assert.match((missing as { reason: string }).reason, /不存在|无法访问/);
+});
+
+test("windowsGitCmdDir: 标准安装 → git-bash 推导 → PATH 扫描", () => {
+	const standard = (p: string) => p === "C:\\Program Files\\Git\\cmd\\git.exe";
+	assert.equal(windowsGitCmdDir({ platform: "win32", exists: standard }), "C:\\Program Files\\Git\\cmd");
+	// git-bash 推导（旧安装形态）
+	const viaBash = (p: string) => p === "C:\\Program Files\\Git\\bin\\bash.exe" || p === "C:\\Program Files\\Git\\cmd\\git.exe";
+	assert.equal(windowsGitCmdDir({ platform: "win32", exists: viaBash }), "C:\\Program Files\\Git\\cmd");
+	// PATH 扫描 git.exe（Git 未带标准安装位置）
+	const pathOnly = (p: string) => p === "C:\\tools\\git.exe";
+	assert.equal(windowsGitCmdDir({ platform: "win32", exists: pathOnly, pathEnv: "C:\\tools" }), "C:\\tools");
+	// 无 git → null；非 win32 → null
+	assert.equal(windowsGitCmdDir({ platform: "win32", exists: () => false, pathEnv: "C:\\tools" }), null);
+	assert.equal(windowsGitCmdDir({ platform: "linux", exists: () => true }), null);
 });
 
 /* ---------------- sanitizeFilename / dirSymlinkType ---------------- */

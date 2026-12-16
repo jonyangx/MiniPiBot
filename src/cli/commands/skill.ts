@@ -9,9 +9,13 @@ import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../f
 import { Out } from "../output.ts";
 import type { AppConfig } from "../../config/config.ts";
 import { readAdoptedScript, stripFrontmatter } from "../../chat/skill-reflection.ts";
+import { scriptFileExt } from "../../infra/platform.ts";
 
 /** 与 skill-install.ts 同口径（该常量未导出；此处复制定义并测试钉住一致性）。 */
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** 平台化固定脚本文件名（win32 = script.cmd / script.ps1；POSIX = script.sh）。 */
+const scriptFileName = (): string => `script.${scriptFileExt()}`;
 
 const SKILL_DIR = (config: AppConfig): string => path.join(config.stateDir, "skills");
 
@@ -21,7 +25,8 @@ function listSkillDirs(config: AppConfig): Array<{ name: string; adopted: boolea
 	try { entries = fs.readdirSync(root); } catch { return []; }
 	return entries.filter((name) => fs.statSync(path.join(root, name)).isDirectory()).map((name) => {
 		const adopted = readAdoptedScript(config, name) !== null;
-		const hasScript = fs.existsSync(path.join(root, name, "script.sh"));
+		const scriptName = scriptFileName();
+		const hasScript = fs.existsSync(path.join(root, name, scriptName)) || fs.existsSync(path.join(root, name, "script.sh"));
 		return { name, adopted, hasScript };
 	});
 }
@@ -40,7 +45,7 @@ async function runSkill(ctx: CliContext): Promise<number> {
 	try {
 		if (!verb || verb === "list") {
 			const items = listSkillDirs(config);
-			const rows = items.map((s) => [s.name, `${s.adopted ? "已采纳脚本" : s.hasScript ? "有未采纳 script.sh" : "prompt"} skill`]);
+			const rows = items.map((s) => [s.name, `${s.adopted ? "已采纳脚本" : s.hasScript ? `有未采纳 ${scriptFileName()}` : "prompt"} skill`]);
 			return out.json(items, rows.length ? `skills/（唯一挂载点 <stateDir>/skills/）:\n${rows.map(([a, b]) => `  ${a.padEnd(24)}${b}`).join("\n")}` : "（无已安装 skill）");
 		}
 		if (verb === "install") {

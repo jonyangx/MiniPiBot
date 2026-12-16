@@ -18,6 +18,7 @@ import { gatewayDoctorChecks } from "../../src/gateway/doctor.ts";
 import { createGateway } from "../../src/gateway/index.ts";
 import { buildBackgroundServices } from "../../src/ops/serve-background.ts";
 import { fakeConfig, hasUnixShell, skipUnless } from "../helpers.ts";
+import { scriptFileExt } from "../../src/infra/platform.ts";
 import { freePort, makeMessageSend } from "./a2a-fixtures.ts";
 
 async function withIsolatedEnv<T>(t: TestContext, fn: (dir: string) => Promise<T> | T): Promise<T> {
@@ -317,11 +318,11 @@ test("CLI gateway status、gatewaySummary 与 doctor 脚本哈希漂移体检", 
 		const codeBad = await cliMain(["--state-dir", dir, "gateway", "start"], badIo.io);
 		assert.equal(codeBad, EXIT.usage);
 
-		// 3. doctor 体检：采纳脚本 script.sh 内容漂移 → gateway-a2a-bad-skills error
+		// 3. doctor 体检：采纳脚本内容漂移 → gateway-a2a-bad-skills error
 		mkdirSync(path.join(dir, "skills", "backup"), { recursive: true });
 		writeFileSync(path.join(dir, "skills", "backup", "SKILL.md"), "---\nname: backup\n---\n\n备份正文\n");
 		const original = "#!/bin/sh\necho ok\n";
-		writeFileSync(path.join(dir, "skills", "backup", "script.sh"), original);
+		writeFileSync(path.join(dir, "skills", "backup", `script.${scriptFileExt()}`), original);
 		writeConfigJson(dir, {
 			reflection: {
 				state: {
@@ -335,8 +336,8 @@ test("CLI gateway status、gatewaySummary 与 doctor 脚本哈希漂移体检", 
 		const okChecks = gatewayDoctorChecks(cfgOk);
 		assert.ok(!okChecks.some((c) => c.status === "error"), "哈希匹配时 doctor 无 error");
 
-		// 篡改 script.sh 触发哈希漂移
-		writeFileSync(path.join(dir, "skills", "backup", "script.sh"), "#!/bin/sh\necho tampered\n");
+		// 篡改脚本触发哈希漂移
+		writeFileSync(path.join(dir, "skills", "backup", `script.${scriptFileExt()}`), "#!/bin/sh\necho tampered\n");
 		const driftChecks = gatewayDoctorChecks(cfgOk);
 		const driftErr = driftChecks.find((c) => c.id === "gateway-a2a-bad-skills" && c.status === "error");
 		assert.ok(driftErr, "脚本哈希漂移必须被 doctor 标记为 error");
@@ -434,7 +435,7 @@ for (const scenario of [
 		mkdirSync(path.join(dir, "skills", "slow-script"), { recursive: true });
 		writeFileSync(path.join(dir, "skills", "slow-script", "SKILL.md"), "---\nname: slow-script\n---\n\n慢脚本\n");
 		const script = scenario.script;
-		writeFileSync(path.join(dir, "skills", "slow-script", "script.sh"), script);
+		writeFileSync(path.join(dir, "skills", "slow-script", `script.${scriptFileExt()}`), script);
 		writeConfigJson(dir, {
 			reflection: {
 				state: {

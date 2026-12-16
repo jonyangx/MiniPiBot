@@ -10,7 +10,8 @@ import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
 import { ICON, NUM } from "./ui.ts";
 import { log } from "../infra/logger.ts";
-import { normalizeScriptNewlines } from "../infra/platform.ts";
+import { normalizeScriptNewlines, scriptFileExt } from "../infra/platform.ts";
+import { classifierPlatform } from "../../tools/bash.ts";
 
 /**
  * skill 反思（记忆驱动，process 级单例）：
@@ -49,10 +50,18 @@ import { normalizeScriptNewlines } from "../infra/platform.ts";
 /** skill 名字：小写 kebab-case，≤40 字符（拒路径穿越/特殊字符）。 */
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
-/** 从 skill 草稿中提取固定脚本：取首个 ```bash（或 ```sh）围栏内容。
+/** 从 skill 草稿中提取固定脚本：win32 优先取首个 ```cmd（或 ```powershell）围栏，找不到才回退
+ * bash/sh 围栏（兼容旧草稿与测试）；POSIX 维持只取首个 ```bash（或 ```sh）围栏。
+ * 迁移边界：win32 下 legacy bash 围栏仍会被提取并落盘为 script.cmd——cmd 执行 bash 语法会报错，
+ * 属一次性迁移成本，模型重新采纳（改用 cmd/powershell 方言重写）即可。
  * BRD-013 R3：草稿先归一 CRLF——Windows 端提交的草稿提取出 LF 脚本，采纳哈希随之稳定。 */
 export function extractSkillScript(draft: string): string | null {
-	const m = /```(?:bash|sh)\n([\s\S]*?)```/.exec(normalizeScriptNewlines(draft));
+	const normalized = normalizeScriptNewlines(draft);
+	if (classifierPlatform() === "windows") {
+		const win = /```(?:cmd|powershell)\n([\s\S]*?)```/.exec(normalized);
+		if (win?.[1]?.trim()) return win[1].trim();
+	}
+	const m = /```(?:bash|sh)\n([\s\S]*?)```/.exec(normalized);
 	const script = m?.[1]?.trim();
 	return script ? script : null;
 }
@@ -166,14 +175,21 @@ export function readAdoptedScript(config: AppConfig, name: string): string | nul
 		}
 		if (!pin) return null;
 		const skillDir = path.join(config.stateDir, "skills", name);
-		const file = path.join(skillDir, "script.sh");
-		if (fs.lstatSync(skillDir).isSymbolicLink() || fs.lstatSync(file).isSymbolicLink()) return null;
-		const script = fs.readFileSync(file, "utf8");
-		// 哈希双算（BRD-013 R3）：新 pin = 归一化文本哈希；旧部署 raw 哈希仍接受——漂移拒绝语义不变。
-		const canon = createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex");
-		const raw = createHash("sha256").update(script).digest("hex");
-		if (canon !== pin && raw !== pin) return null; // 内容漂移
-		return script;
+		if (fs.lstatSync(skillDir).isSymbolicLink()) return null;
+		// 平台化落盘文件名：script.<ext>（win32 = script.cmd / script.ps1，POSIX = script.sh）；旧部署遗留
+		// script.sh 仍回退读取（哈希 pin 是内容哈希，与文件名无关，平台迁移仍可校验）。symlink 检查对解析到的那个文件做。
+		for (const base of [`script.${scriptFileExt()}`, "script.sh"]) {
+			const file = path.join(skillDir, base);
+			if (!fs.existsSync(file)) continue;
+			if (fs.lstatSync(file).isSymbolicLink()) return null;
+			const script = fs.readFileSync(file, "utf8");
+			// 哈希双算（BRD-013 R3）：新 pin = 归一化文本哈希；旧部署 raw 哈希仍接受——漂移拒绝语义不变。
+			const canon = createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex");
+			const raw = createHash("sha256").update(script).digest("hex");
+			if (canon !== pin && raw !== pin) return null; // 内容漂移
+			return script;
+		}
+		return null;
 	} catch {
 		return null;
 	}
@@ -419,12 +435,12 @@ export class SkillReflection {
 			await fsp.mkdir(root, { recursive: true, mode: 0o700 });
 			staging = await fsp.mkdtemp(path.join(root, ".build-"));
 			await fsp.writeFile(path.join(staging, "SKILL.md"), this.renderSkillFile(proposal), { mode: 0o600, flag: "wx" });
-			if (script) await fsp.writeFile(path.join(staging, "script.sh"), script, { mode: 0o600, flag: "wx" });
+			if (script) await fsp.writeFile(path.join(staging, `script.${scriptFileExt()}`), script, { mode: 0o600, flag: "wx" });
 
 			// 独占目录避免覆盖已有 skill；发布文件与更新状态在同一个事件循环回调内完成。
 			fs.mkdirSync(dir, { mode: 0o700 });
 			ownsDir = true;
-			if (script) fs.renameSync(path.join(staging, "script.sh"), path.join(dir, "script.sh"));
+			if (script) fs.renameSync(path.join(staging, `script.${scriptFileExt()}`), path.join(dir, `script.${scriptFileExt()}`));
 			fs.renameSync(path.join(staging, "SKILL.md"), path.join(dir, "SKILL.md"));
 			this.mutateState(chatKey, (state) => {
 				if (!state.adopted.some((item) => (typeof item === "string" ? item : item.name) === name)) {
@@ -566,6 +582,8 @@ export class SkillReflection {
 
 	private buildPrompt(chatKey: string, snapshot: string, requests: readonly string[], trace?: TurnTrace): string {
 		const state = this.chatState(chatKey);
+		// 固定脚本围栏方言按平台指引（win32 = cmd/powershell；POSIX = bash）——模型产出可被 extractSkillScript 识别的围栏。
+		const fenceLang = classifierPlatform() === "windows" ? "```cmd（或 ```powershell）" : "```bash";
 		const evidenceRule = trace
 			? "1. 本轮单次复杂任务即可作为沉淀依据（工具调用 " + trace.calls + " 次、失败 " + trace.errors + " 次）；若任务顺利无踩坑且不具复用性，返回空数组。"
 			: "1. 找出至少两次独立请求或有明确多次记录的同类任务；同一次请求与其记忆记录算一次。证据不足就返回空数组。";
@@ -592,7 +610,7 @@ export class SkillReflection {
 			evidenceRule,
 			"2. 给出重复证据和可复用的最佳做法。提案与草稿只保留通用流程，省去账号、私有数据和凭据。",
 			"3. 为最值得沉淀的一个草拟 skill 正文（Markdown，不要 YAML frontmatter）：写清「何时使用」「执行步骤」「注意事项」，供后续会话照做。",
-			"4. 若该任务的固定流程可用一段 shell 脚本表达（如查询/汇总/转换类），用单个 ```bash 围栏在 draft 末尾给出完整可执行脚本——采纳后用户可免审批直接运行该脚本；破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本（采纳后也过不了安全扫描，无法执行）；否则只写步骤说明，不写围栏。",
+			`4. 若该任务的固定流程可用一段 shell 脚本表达（如查询/汇总/转换类），用单个 ${fenceLang} 围栏在 draft 末尾给出完整可执行脚本——采纳后用户可免审批直接运行该脚本；破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本（采纳后也过不了安全扫描，无法执行）；否则只写步骤说明，不写围栏。`,
 			"5. skillName 用小写 kebab-case（仅 a-z0-9-，≤40 字符），不得与已有 skills / 已采纳重名。",
 			"6. 严格只输出 JSON：{\"proposals\":[{\"skillName\":\"...\",\"title\":\"...\",\"evidence\":\"...\",\"summary\":\"...\",\"draft\":\"...\",\"checks\":[{\"kind\":\"contains\",\"text\":\"结果必须包含的文字\"}]}]}。无可靠的可检查条件时用空数组。",
 		);

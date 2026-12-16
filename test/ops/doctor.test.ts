@@ -281,7 +281,7 @@ test("BRD-013 R8: darwin 平台分组——launchctl 已加载 ok / 未加载 in
 	assert.match(darwin.suggestion ?? "", /service install/);
 });
 
-test("BRD-013 R8: win32 平台分组——schtasks/wsl/chcp/长路径 + git-bash 缺失 warn", async (t) => {
+test("BRD-013 R8: win32 平台分组——schtasks/wsl/chcp/长路径 + shell 缺失 warn", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-dr-win-"));
 	const config = fakeConfig(dir);
 	const checks = await runDoctor(config, {
@@ -294,6 +294,8 @@ test("BRD-013 R8: win32 平台分组——schtasks/wsl/chcp/长路径 + git-bash
 				if (cmd === "reg.exe") return { status: 0, stdout: "LongPathsEnabled REG_DWORD 0x1", stderr: "" };
 				return { status: 1, stdout: "", stderr: "" };
 			},
+			// 注入 exists 缝：cmd.exe/powershell.exe 均不可用 → win-shell warn（fail-closed 呈现，不误报 ok）
+			exists: (p: string) => !/(?:cmd|powershell)\.exe$/i.test(p) && existsSync(p),
 		}),
 	});
 	assert.equal(byId(checks, "service-backend").status, "ok");
@@ -302,8 +304,10 @@ test("BRD-013 R8: win32 平台分组——schtasks/wsl/chcp/长路径 + git-bash
 	assert.match(wsl.detail, /wsl/);
 	assert.match(byId(checks, "win-codepage").detail, /936/);
 	assert.match(byId(checks, "win-longpath").detail, /LongPathsEnabled 已开启/);
-	// 测试宿主 PATH 无 bash.exe → win-shell warn（fail-closed 呈现，不误报 ok）
-	assert.equal(byId(checks, "win-shell").status, "warn");
+	const shell = byId(checks, "win-shell");
+	assert.equal(shell.status, "warn");
+	assert.match(shell.label, /shell（cmd\/PowerShell）/);
+	assert.match(shell.suggestion ?? "", /shell|cmd\.exe|powershell/);
 });
 
 test("BRD-013 R8: 沙箱能力检查——probe 归因进 detail（gate-only 降级可见 + AppArmor fix）", async (t) => {

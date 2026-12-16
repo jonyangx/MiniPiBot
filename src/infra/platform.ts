@@ -118,10 +118,9 @@ export function isPosix(): boolean {
 	return platformId() !== "win32";
 }
 
-/** 测试隔离：清空本模块全部缓存（平台信息 / bash / SID / 代码页）。 */
+/** 测试隔离：清空本模块全部缓存（平台信息 / SID / 代码页）。 */
 export function resetPlatformInfoCache(): void {
 	cachedInfo = null;
-	shellCache = undefined;
 	sidCache = undefined;
 	consoleDecoder = undefined;
 }
@@ -256,9 +255,9 @@ export function cmdExeQuoteArg(arg: string): string {
  * 最外层一对引号（内层引号完整传给目标程序）。调用方必须用 windowsVerbatimArguments: true
  * spawn，否则 Node 会对已构造好的引号再做一层转义。
  */
-export function cmdExeCommandLine(program: string, args: string[]): string[] {
+export function cmdExeCommandLine(program: string, args: string[], opts?: { cmdExe?: string }): string[] {
 	const line = [cmdExeQuoteArg(program), ...args.map(cmdExeQuoteArg)].join(" ");
-	return ["cmd.exe", "/d", "/s", "/c", `"${line}"`];
+	return [opts?.cmdExe ?? "cmd.exe", "/d", "/s", "/c", `"${line}"`];
 }
 
 /* ------------------------------------------------------------------ */
@@ -683,75 +682,228 @@ export function codingPath(opts?: { platform?: PlatformId; systemRoot?: string }
 	].join(";");
 }
 
-/** Environment for host shell tools. Never inherit service credentials or the caller's PATH. */
+/**
+ * Environment for host shell tools. Never inherit service credentials or the caller's PATH.
+ * win32：PATH 在最小白名单（System32/根/Wbem）之上追加 WindowsPowerShell\v1.0（cmd 恒在
+ * System32；PowerShell 兜底方言也需该段），ComSpec/PATHEXT 缺失时补默认值（PATH 完整性兜底）。
+ */
 export function hostShellEnv(cwd = process.cwd()): NodeJS.ProcessEnv {
 	const { SystemRoot, ComSpec, PATHEXT, windir } = process.env;
+	if (platformId() !== "win32") {
+		return {
+			PATH: codingPath({ systemRoot: SystemRoot }),
+			HOME: cwd, TMPDIR: cwd, LANG: "C.UTF-8",
+		};
+	}
+	const root = SystemRoot ?? "C:\\WINDOWS";
 	return {
-		PATH: codingPath({ systemRoot: SystemRoot }),
+		PATH: `${codingPath({ systemRoot: root })};${path.win32.join(root, "System32", "WindowsPowerShell", "v1.0")}`,
 		HOME: cwd, TMPDIR: cwd, LANG: "C.UTF-8",
-		...(platformId() === "win32" ? { SystemRoot, ComSpec, PATHEXT, windir, TEMP: cwd, TMP: cwd } : {}),
+		SystemRoot: root,
+		ComSpec: ComSpec ?? path.win32.join(root, "System32", "cmd.exe"),
+		PATHEXT: PATHEXT ?? ".COM;.EXE;.BAT;.CMD",
+		windir: windir ?? root,
+		TEMP: cwd, TMP: cwd,
 	};
 }
 
-const WIN32_BASH_CANDIDATES = [
-	"C:\\Program Files\\Git\\bin\\bash.exe",
-	"C:\\Program Files (x86)\\Git\\bin\\bash.exe",
-];
+/* ------------------------------------------------------------------ */
+/* Shell 方言（2026-12 用户拍板：win32 弃 git-bash，改 cmd.exe/PowerShell） */
+/* ------------------------------------------------------------------ */
 
-interface ShellResolution {
-	bash: string;
-	/** <Git>\cmd（git.exe 所在目录；给编码 PATH 追加，npm/git 在最小 PATH 下可用）。 */
-	gitCmdDir?: string;
+export type ShellKind = "bash" | "cmd" | "powershell";
+
+export interface ResolvedShell {
+	kind: ShellKind;
+	/** shell 本体可执行路径（win32 = ComSpec 绝对路径或 powershell.exe；POSIX = /bin/bash）。 */
+	executable: string;
+	/** shell 本体所在目录（PATH 校验/展示）。 */
+	dir: string;
+	/** 需追加到执行 PATH 的目录（cmd 恒空——System32 已含；powershell 需 WindowsPowerShell\v1.0）。 */
+	extraPathDirs: string[];
 }
 
-let shellCache: ShellResolution | undefined;
+const WIN_PS_DIR_REL = path.win32.join("System32", "WindowsPowerShell", "v1.0");
 
-function resolveWin32Shell(opts?: { pathEnv?: string; exists?: (p: string) => boolean }): ShellResolution {
+/**
+ * 解析平台 shell（BRD-013 R6）：POSIX 固定 /bin/bash（与迁移前逐字节一致）；
+ * win32 = ComSpec（cmd.exe，恒在、零额外启动开销）优先，ComSpec 缺失/失效回退
+ * powershell.exe（标准位置 → PATH），两者皆不可用 throw（fail-closed，可读原因）。
+ */
+export function resolveShell(opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): ResolvedShell {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") return { kind: "bash", executable: "/bin/bash", dir: "/bin", extraPathDirs: [] };
 	const exists = opts?.exists ?? ((p: string) => fs.existsSync(p));
-	for (const candidate of WIN32_BASH_CANDIDATES) {
-		if (exists(candidate)) return { bash: candidate, gitCmdDir: gitCmdDirFromBash(candidate, exists) ?? undefined };
+	const comSpec = opts?.comSpec ?? process.env.ComSpec;
+	if (comSpec && exists(comSpec)) {
+		return { kind: "cmd", executable: comSpec, dir: path.win32.dirname(comSpec), extraPathDirs: [] };
 	}
-	const pathEnv = opts?.pathEnv ?? process.env.PATH ?? "";
-	const dirs = pathEnv.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
+	// ComSpec 缺失/失效 → PowerShell 兜底（Win10+ 恒在）。
+	const systemRoot = process.env.SystemRoot ?? "C:\\WINDOWS";
+	const standardDir = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0");
+	const dirs = [standardDir, ...(opts?.pathEnv ?? process.env.PATH ?? "").split(";").map((d) => d.trim()).filter(Boolean)];
 	for (const dir of dirs) {
-		const candidate = path.win32.join(dir, "bash.exe");
-		if (exists(candidate)) return { bash: candidate, gitCmdDir: gitCmdDirFromBash(candidate, exists) ?? undefined };
+		const candidate = path.win32.join(dir, "powershell.exe");
+		if (exists(candidate)) {
+			return { kind: "powershell", executable: candidate, dir, extraPathDirs: [dir] };
+		}
 	}
-	throw new Error("未找到 bash（需 git-bash）；请安装 Git for Windows，或把其 bin 目录加入 PATH");
+	throw new Error(
+		"未找到 Windows shell：ComSpec（cmd.exe）不可用且 powershell.exe 不在标准位置与 PATH 上——请检查系统环境变量与 PATH。",
+	);
 }
 
-function gitCmdDirFromBash(bash: string, exists: (p: string) => boolean): string | null {
-	// <Git>\bin\bash.exe → <Git>\cmd\git.exe；PATH 上的独立 bash（如 System32 的 WSL bash）无此推导。
-	const gitDir = path.win32.dirname(path.win32.dirname(bash));
-	const candidate = path.win32.join(gitDir, "cmd", "git.exe");
-	return exists(candidate) ? path.win32.join(gitDir, "cmd") : null;
+/** 当前平台 shell 方言（resolveShell 的 kind；win32 shell 损坏时 throw——无法执行脚本的形态）。 */
+export function shellKind(opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): ShellKind {
+	return resolveShell(opts).kind;
+}
+
+/** 脚本文件扩展名：POSIX .sh；win32 cmd 方言 .cmd；PowerShell 兜底 .ps1。 */
+export function scriptFileExt(opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): "sh" | "cmd" | "ps1" {
+	const kind = shellKind(opts);
+	return kind === "bash" ? "sh" : kind === "cmd" ? "cmd" : "ps1";
 }
 
 /**
- * 平台默认 shell：POSIX 固定 /bin/bash（与迁移前一致）；win32 解析 git-bash 绝对路径
- * （显式候选 + PATH 扫描），不可用 throw（D5：首期不开放 PowerShell 方言，无回退）。
+ * 脚本文件内容（方言化 + 静默执行）：
+ * - bash：LF 归一正文 + 尾换行（与迁移前逐字节一致）；
+ * - cmd：`@echo off` 抑制命令回显（静默）+ CRLF 行尾 + 尾部 `exit /b %errorlevel%` 显式透传退出码；
+ * - powershell：`$ErrorActionPreference="Stop"` + CRLF 行尾（末行原生命令的退出码由 PS 自动透传）。
  */
-export function defaultShell(opts?: { platform?: PlatformId; pathEnv?: string; exists?: (p: string) => boolean }): string {
-	const platform = opts?.platform ?? platformId();
-	if (platform !== "win32") return "/bin/bash";
-	if (!opts || (opts.pathEnv === undefined && opts.exists === undefined)) {
-		shellCache ??= resolveWin32Shell();
-		return shellCache.bash;
-	}
-	return resolveWin32Shell(opts).bash;
+export function scriptFileContent(text: string, opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): string {
+	const kind = shellKind(opts);
+	const body = normalizeScriptNewlines(text).trim();
+	if (kind === "cmd") return `@echo off\r\n${body.replace(/\n/g, "\r\n")}\r\nexit /b %errorlevel%\r\n`;
+	if (kind === "powershell") return `$ErrorActionPreference = "Stop"\r\n${body.replace(/\n/g, "\r\n")}\r\n`;
+	return `${body}\n`;
 }
 
-/** Windows 编码 PATH 的 git 追加段（<Git>\cmd；bash 不可用时 null）。 */
+/** 执行脚本文件的 spawn 规格：bash [file]（逐字节不变）；cmd 经 cmd.exe /d /s /c（windowsVerbatimArguments）；ps1 经 powershell -File。 */
+export function shellScriptSpec(scriptFile: string, opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): SpawnSpec {
+	const shell = resolveShell(opts);
+	if (shell.kind === "cmd") {
+		const line = cmdExeCommandLine(scriptFile, [], { cmdExe: shell.executable });
+		return { program: line[0]!, args: line.slice(1), windowsVerbatimArguments: true };
+	}
+	if (shell.kind === "powershell") {
+		return {
+			program: shell.executable,
+			args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptFile],
+			windowsVerbatimArguments: false,
+		};
+	}
+	return { program: "/bin/bash", args: [scriptFile], windowsVerbatimArguments: false };
+}
+
+/**
+ * 命令串 → 临时批处理文件（仅 win32）：CRLF + `@echo off` 静默 + 尾部 `exit /b %errorlevel%`
+ * 显式透传退出码（BRD-028 退出码真实口径）。命令原文 verbatim 写入（cmd 方言的 `%VAR%`
+ * 在批处理内本就会展开；URL 中的 `%20` 属 cmd 方言作者职责，宿主不做二次转义）。
+ * POSIX 返回 null（命令串沿用 bash -c 直跑）。调用方负责 finally/结算后删除文件。
+ */
+export function writeCommandBatchFile(command: string, dir: string, opts?: { platform?: PlatformId }): string | null {
+	if ((opts?.platform ?? platformId()) !== "win32") return null;
+	const file = path.join(dir, `mpb-cmd-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.cmd`);
+	const body = normalizeScriptNewlines(command).trim().replace(/\n/g, "\r\n");
+	fs.writeFileSync(file, `@echo off\r\n${body}\r\nexit /b %errorlevel%\r\n`, { mode: 0o600, flag: "wx" });
+	return file;
+}
+
+export interface ShellCommandExecution {
+	/** spawn 规格：POSIX bash --noprofile --norc -c（逐字节不变）；win32 临时批处理经 cmd.exe /d /s /c。 */
+	spec: SpawnSpec;
+	/** win32 临时批处理文件（调用方结算后删除）；POSIX 无。 */
+	tempFile?: string;
+	shell: ResolvedShell;
+}
+
+/** 执行 shell 命令串的完整规格（编码/作业面——命令允许管道/重定向等方言语法，不走 argv 直跑）。 */
+export function shellCommandSpec(command: string, dir: string, opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): ShellCommandExecution {
+	const platform = opts?.platform ?? platformId();
+	if (platform !== "win32") {
+		return {
+			spec: { program: "/bin/bash", args: ["--noprofile", "--norc", "-c", command], windowsVerbatimArguments: false },
+			shell: { kind: "bash", executable: "/bin/bash", dir: "/bin", extraPathDirs: [] },
+		};
+	}
+	const tempFile = writeCommandBatchFile(command, dir, { platform });
+	const winOpts = {
+		platform, comSpec: opts?.comSpec, pathEnv: opts?.pathEnv, pathExt: opts?.pathExt, exists: opts?.exists,
+	};
+	return {
+		spec: shellScriptSpec(tempFile!, winOpts),
+		tempFile: tempFile ?? undefined,
+		shell: resolveShell(winOpts),
+	};
+}
+
+/**
+ * 执行前 PATH/shell 完整性校验（fail-closed，可读原因）：shell 本体（ComSpec/powershell/bash）
+ * 可解析、可选脚本文件存在。调用方（脚本/作业/编码启动器）spawn 前调用，PATH 配置问题
+ * 立即给出可读错误而非神秘 ENOENT。
+ */
+export function checkShellReady(opts?: {
+	platform?: PlatformId; scriptFile?: string; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): { ok: true; shell: ResolvedShell } | { ok: false; reason: string } {
+	try {
+		const shell = resolveShell(opts);
+		if (opts?.scriptFile) {
+			const exists = opts.exists ?? ((p: string) => fs.existsSync(p));
+			if (!exists(opts.scriptFile)) {
+				return { ok: false, reason: `脚本文件不存在或无法访问：${opts.scriptFile}` };
+			}
+		}
+		return { ok: true, shell };
+	} catch (err) {
+		return { ok: false, reason: (err as Error).message };
+	}
+}
+
+/**
+ * 平台默认 shell 路径（兼容 API）：POSIX /bin/bash（与迁移前一致）；win32 = resolveShell 的
+ * 可执行路径（ComSpec 优先，PowerShell 兜底）。新代码请用 shellScriptSpec/shellCommandSpec。
+ */
+export function defaultShell(opts?: {
+	platform?: PlatformId; comSpec?: string; pathEnv?: string; pathExt?: string; exists?: (p: string) => boolean;
+}): string {
+	return resolveShell(opts).executable;
+}
+
+/** Windows 编码 PATH 的 git 追加段（<Git>\cmd；标准安装位置 → git-bash 推导 → PATH 扫描）。 */
 export function windowsGitCmdDir(opts?: {
 	platform?: PlatformId; pathEnv?: string; exists?: (p: string) => boolean;
 }): string | null {
 	const platform = opts?.platform ?? platformId();
 	if (platform !== "win32") return null;
-	if (opts && (opts.pathEnv !== undefined || opts.exists !== undefined)) {
-		return resolveWin32Shell(opts).gitCmdDir ?? null;
+	const exists = opts?.exists ?? ((p: string) => fs.existsSync(p));
+	for (const candidate of ["C:\\Program Files\\Git\\cmd\\git.exe", "C:\\Program Files (x86)\\Git\\cmd\\git.exe"]) {
+		if (exists(candidate)) return path.win32.dirname(candidate);
 	}
-	shellCache ??= resolveWin32Shell();
-	return shellCache.gitCmdDir ?? null;
+	// git-bash 推导（旧安装形态：bin\bash.exe → cmd\git.exe）。
+	for (const bash of ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"]) {
+		if (!exists(bash)) continue;
+		const gitDir = path.win32.dirname(path.win32.dirname(bash));
+		const candidate = path.win32.join(gitDir, "cmd", "git.exe");
+		if (exists(candidate)) return path.win32.join(gitDir, "cmd");
+	}
+	// PATH 扫描 git.exe（Git for Windows 默认不带 PATH 的场景兜底）。
+	const pathEnv = opts?.pathEnv ?? process.env.PATH ?? "";
+	for (const dir of pathEnv.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean)) {
+		if (exists(path.win32.join(dir, "git.exe"))) return dir;
+	}
+	return null;
 }
 
 /** 运营者追加的编码 env 键（MINIPIBOT_CODING_ENV_ALLOW，union 只增不减）。 */

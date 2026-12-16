@@ -13,6 +13,7 @@ import { GatewayConcurrency } from "../../src/gateway/concurrency.ts";
 import { createGateway } from "../../src/gateway/index.ts";
 import type { GatewayAuditEntry } from "../../src/gateway/server.ts";
 import { canSymlink, fakeConfig, skipUnless } from "../helpers.ts";
+import { scriptFileExt } from "../../src/infra/platform.ts";
 import { freePort, makeMessageSend } from "./a2a-fixtures.ts";
 
 /** 原始 HTTP 请求（支持自定义 Host 头，绕过 fetch 对 Host 头的限制，专测 DNS Rebinding）。 */
@@ -373,7 +374,7 @@ test("A2A 文件 skill 安全边界：采纳脚本哈希漂移 fail-closed 不�
 	mkdirSync(path.join(dir, "skills", "deploy"), { recursive: true });
 	writeFileSync(path.join(dir, "skills", "deploy", "SKILL.md"), "---\nname: deploy\n---\n\n即使有正文也不能降级\n");
 	const originalScript = "#!/bin/sh\necho original\n";
-	writeFileSync(path.join(dir, "skills", "deploy", "script.sh"), originalScript);
+	writeFileSync(path.join(dir, "skills", "deploy", `script.${scriptFileExt()}`), originalScript);
 	writeConfigJson(dir, {
 		reflection: {
 			state: {
@@ -384,7 +385,7 @@ test("A2A 文件 skill 安全边界：采纳脚本哈希漂移 fail-closed 不�
 		},
 	});
 	// 篡改脚本
-	writeFileSync(path.join(dir, "skills", "deploy", "script.sh"), "#!/bin/sh\necho evil\n");
+	writeFileSync(path.join(dir, "skills", "deploy", `script.${scriptFileExt()}`), "#!/bin/sh\necho evil\n");
 
 	let ran = false;
 	const port = await freePort();

@@ -166,7 +166,7 @@ test("脚本审批（kind=script）：走 executeScript、保留换行、会话�
 	// 审批卡：标注脚本、显示主体（保留换行）、说明批准后自动创建并执行
 	const card = await box.request(meta, script, { kind: "script" });
 	assert.match(card ?? "", /想执行以下脚本，需要你的确认/);
-	assert.match(card ?? "", /```bash/);
+	assert.match(card ?? "", /```(?:bash|cmd)/);
 	assert.match(card ?? "", /标记原因：.*任意执行面/);
 	assert.match(card ?? "", /echo hello/);
 	assert.ok((card ?? "").split("\n").length >= 3, "脚本卡应保留换行");

@@ -1,11 +1,12 @@
 import { readableError } from "../src/infra/error-message.ts";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
-import { defaultShell, hostShellEnv, platformId, windowsToWslPath, type PlatformId } from "../src/infra/platform.ts";
+import { checkShellReady, hostShellEnv, platformId, shellCommandSpec, windowsToWslPath, type PlatformId } from "../src/infra/platform.ts";
 import { codingEnv, runProcess } from "./coding-exec.ts";
 import { readRemoteConfig, remoteReadiness, createSshRemoteBackend } from "./remote-backend.ts";
 import { createSandboxCodingBackend, resolveCodingSandbox, type MountAccess } from "./coding-sandbox.ts";
@@ -17,7 +18,7 @@ import { createSandboxCodingBackend, resolveCodingSandbox, type MountAccess } fr
  * 后端选择之前、对全部后端一致——「命令被谁批准」与「命令在哪里执行」正交，后端不改变
  * 任何批准语义。后端只接管执行段：拿到已批准的命令，决定它在哪个隔离边界里跑。
  *
- * - local：bash -c 直跑宿主（现状行为，默认）；Pi 2GB 档默认。
+ * - local：平台 shell 直跑宿主（POSIX bash -c 逐字节不变；win32 cmd.exe 批处理；默认）；Pi 2GB 档默认。
  * - wsl：Windows 经 WSL 发行版执行（BRD-013 R5.3，Linux 语义）。
  * - ssh：远端主机执行（BRD-008 C FR-4）。
  *
@@ -54,18 +55,25 @@ export interface BackendCliRunOptions {
 
 export type BackendCliRunner = (args: string[], opts: BackendCliRunOptions) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 
-/** local 后端：bash -c 直跑宿主（超时 SIGKILL 进程组、输出截断、流式 onData）。 */
+/** local 后端：平台 shell 直跑宿主（POSIX bash -c 逐字节不变；win32 cmd.exe 批处理；超时 SIGKILL 进程组、输出截断、流式 onData）。 */
 export function localCodingBackend(): CodingExecutionBackend & { name: "local" } {
 	return {
 		name: "local",
 		async run(command, opts) {
-			// Windows（开发机/git-bash）经 PATH 解析 bash；POSIX 平台为系统 bash。
-			const bash = defaultShell(); // POSIX /bin/bash；win32 解析 git-bash（不可用 throw）
-			const result = await runProcess(bash, ["--noprofile", "--norc", "-c", command], {
-				cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData,
-				env: codingEnv(opts.cwd),
-			});
-			return { exitCode: result.code };
+			// Windows 原生经 cmd.exe 批处理执行（2026-12 弃 git-bash）；POSIX 沿用 bash -c（逐字节不变）。
+			const ready = checkShellReady();
+			if (!ready.ok) throw new Error(ready.reason); // fail-closed：shell/PATH 不可用立即报可读错误，0 进程创建
+			const exec = shellCommandSpec(command, os.tmpdir());
+			try {
+				const result = await runProcess(exec.spec.program, exec.spec.args, {
+					cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData,
+					env: codingEnv(opts.cwd),
+					windowsVerbatimArguments: exec.spec.windowsVerbatimArguments,
+				});
+				return { exitCode: result.code };
+			} finally {
+				if (exec.tempFile) fs.rmSync(exec.tempFile, { force: true });
+			}
 		},
 	};
 }
@@ -191,7 +199,7 @@ export function createWslCodingBackend(opts: WslBackendOptions = {}): CodingExec
 /**
  * Windows 原生无 bwrap（gate-only）——编码执行面默认关闭，运营者显式确认风险后才开放：
  * - MINIPIBOT_CODING_BACKEND=wsl：编码命令进 WSL 发行版（推荐，Linux 语义 + 可叠 bwrap）；
- * - MINIPIBOT_CODING_NATIVE_CONFIRM=1：确知无沙箱兜底、坚持原生 git-bash 直跑。
+ * - MINIPIBOT_CODING_NATIVE_CONFIRM=1：确知无沙箱兜底、坚持原生执行（win32 经 cmd.exe 批处理）。
  * 非 win32 恒允许（Pi/macOS 不受影响，Linux 零回退）。assembly 据此撤 pi_code_agent 与 /code。
  */
 export function windowsCodingFaceGate(opts?: {
@@ -362,7 +370,7 @@ export function backendCapabilities(name: "local" | "wsl" | "ssh"): BackendCapab
 	return {
 		name: "local",
 		filePersistence: "宿主工作区卷（即写即持久）",
-		commandExecution: "bash -c 直跑宿主（cwd=工作区）",
+		commandExecution: "宿主 shell 直跑（cwd=工作区）",
 		processLifecycle: "宿主 detached 进程组；超时/取消 SIGKILL 进程组必杀",
 		network: "宿主网络（bwrap 沙箱激活时按 net 策略）",
 		stateSemantics: "无容器状态；进程退出即回收",

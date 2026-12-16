@@ -7,6 +7,7 @@ import { riskBadge } from "../../tools/risk.ts";
 import type { ApprovalRules } from "./approval-rules.ts";
 import type { ApprovalUndoStore } from "./approval-undo.ts";
 import { ICON, NUM, OPT, RISK } from "./ui.ts";
+import { classifierPlatform } from "../../tools/bash.ts";
 
 export interface ApprovalMessage {
 	chatKey: string;
@@ -249,6 +250,11 @@ export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
 	}
 }
 
+/** 审批卡展示围栏：win32 用 cmd 方言标签，POSIX 保持 bash（模型在对应平台编写的脚本方言）。 */
+export function shellFenceLabel(): "cmd" | "bash" {
+	return classifierPlatform() === "windows" ? "cmd" : "bash";
+}
+
 /** BRD-009 R2：结局分类唤醒策略。 */
 export function shouldResumeOnApproval(event: ApprovalOutcomeEvent): boolean {
 	return event.kind === "expired" || (event.kind === "executed" && event.pendingKind !== "task" && event.pendingKind !== "repair" && event.pendingKind !== "plan");
@@ -260,7 +266,7 @@ export function approvalIdLine(approvalId?: string): string {
 
 export function formatApprovalCommand(command: string): string {
 	const fence = "`".repeat(1 + (command.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2));
-	return `${fence}bash\n${command}\n${fence}`;
+	return `${fence}${shellFenceLabel()}\n${command}\n${fence}`;
 }
 
 export function formatApprovalContext(snapshot: ExecutionSnapshot): string {
@@ -330,7 +336,7 @@ export function scriptApprovalCard(script: string, isRepair = false, why?: strin
 	const body = script.length > MAX_SCRIPT_DISPLAY ? script.slice(0, MAX_SCRIPT_DISPLAY) + `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : script;
 	const reason = why ?? SCRIPT_WHY;
 	const header = `${isRepair ? `${ICON.warn} 请审核修订后的脚本：` : `${ICON.warn} MiniPiBot 想执行以下脚本，需要你的确认：`}${supersededNote ? `\n\n${supersededNote}` : ""}`;
-	return `${header}\n\n${fence}bash\n${body}\n${fence}\n\n${ICON.warn} 标记原因：${reason}\n`
+	return `${header}\n\n${fence}${shellFenceLabel()}\n${body}\n${fence}\n\n${ICON.warn} 标记原因：${reason}\n`
 		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
 		+ `${NUM["1"]} ${OPT.approve} 仅本次执行：/approve\n`
 		+ `${NUM["2"]} ${OPT.session} 本会话放行该脚本：/approve session\n`

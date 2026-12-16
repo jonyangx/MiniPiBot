@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	createWslCodingBackend,
+	localCodingBackend,
 	windowsCodingFaceGate,
 	wslCommandArgs,
 	resolveCodingBackend,
@@ -9,16 +10,32 @@ import {
 	type BackendCliRunner,
 } from "../../tools/coding-backend.ts";
 import { runCodingCommand } from "../../tools/coding-exec.ts";
-import { fakeConfig } from "../helpers.ts";
+import { fakeConfig, isWindows } from "../helpers.ts";
 
-test("local 后端回归：runCodingCommand 门禁链 + local 执行不变（管道命令真实执行）", async (t) => {
+test("local 后端回归：runCodingCommand 门禁链 + local 执行（平台 shell 真实执行）", async (t) => {
 	const fs = await import("node:fs");
 	const os = await import("node:os");
 	const path = await import("node:path");
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "coding-local-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const result = await runCodingCommand("printf 'a\\nb\\nc' | sort | head -1", { cwd: dir, timeoutMs: 10_000 });
-	assert.equal(result.exitCode, 0, "管道命令经 local 后端照常执行");
+	// POSIX 管道命令真实执行；win32 经 cmd.exe 批处理执行 cmd 方言命令。
+	const command = isWindows ? "echo a && echo b" : "printf 'a\\nb\\nc' | sort | head -1";
+	const result = await runCodingCommand(command, { cwd: dir, timeoutMs: 10_000 });
+	assert.equal(result.exitCode, 0, "命令经 local 后端照常执行");
+});
+
+test("local 后端 win32：真实 cmd.exe 批处理执行（echo hi / cmd 方言命令）", async (t) => {
+	if (!isWindows) return; // 平台专属：仅 win32 验证真实 cmd 执行
+	const fs = await import("node:fs");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "coding-local-win-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const backend = localCodingBackend();
+	const r1 = await backend.run("echo hi", { cwd: dir, timeoutMs: 10_000 });
+	assert.equal(r1.exitCode, 0, "echo hi 经 cmd.exe 批处理 exitCode 0");
+	const r2 = await backend.run("echo a && echo b", { cwd: dir, timeoutMs: 10_000 });
+	assert.equal(r2.exitCode, 0, "cmd 方言命令 echo a && echo b exitCode 0");
 });
 
 /* ---------------- BRD-013 R5.3/R5：WSL2 后端 + Windows 原生编码面闸门 ---------------- */

@@ -29,7 +29,7 @@ import { resolveVisionModel } from "../src/chat/model-roles.ts";
 import { effectiveMediaConfig } from "../tools/media.ts";
 import { unsetConfigKey } from "../src/cli/commands/config.ts";
 import { defaultAllowlist } from "../tools/guard-defaults.ts";
-import { platformId } from "../src/infra/platform.ts";
+import { platformId, scriptFileExt } from "../src/infra/platform.ts";
 
 test("e2e: 单聊装配注入 memory_* 与白名单 bash；群聊（无 memory）只注入 bash", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-"));
@@ -517,7 +517,7 @@ test("e2e: BRD-015 Gateway A2A 与 a2a_call 客户端真实 loopback 往返", as
 	mkdirSync(path.join(dir, "skills", "backup-skill"), { recursive: true });
 	writeFileSync(path.join(dir, "skills", "backup-skill", "SKILL.md"), "---\nname: backup-skill\n---\n\n备份技能\n");
 	const script = "echo backup-run";
-	writeFileSync(path.join(dir, "skills", "backup-skill", "script.sh"), script);
+	writeFileSync(path.join(dir, "skills", "backup-skill", `script.${scriptFileExt()}`), script);
 	writeConfigJson(dir, { reflection: { state: { "bot:u:adopter": { adopted: [{ name: "backup-skill", scriptHash: createHash("sha256").update(script).digest("hex") }] } } } });
 	// 生产 executor 形态（serve 同构；执行层 fake 记录断言，runShellScript 本身另有单测覆盖）。
 	const runLog: Array<{ op: string; skill: string; detail: string }> = [];

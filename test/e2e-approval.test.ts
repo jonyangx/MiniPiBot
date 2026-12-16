@@ -14,6 +14,7 @@ import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts
 import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
 import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
+import { platformId, scriptFileExt } from "../src/infra/platform.ts";
 import { fakeConfig } from "./helpers.ts";
 import { WeComBotClient } from "../src/channel/wecom.ts";
 import { buildApprovalStack } from "../src/ops/serve-approval.ts";
@@ -77,7 +78,11 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 	const meta = { isGroup: false, fromUserid: "admin" };
 	const key = "bot:u:admin";
 	const outputFile = path.join(dir, "report.txt");
-	const revised = "printf 'approval-flow-ok\\n' > report.txt\ngrep -Fx approval-flow-ok report.txt";
+	// 脚本按平台 shell 方言编写（BRD-013 R6：win32 执行走 cmd.exe，Unix 命令不存在）。
+	const isWin = platformId() === "win32";
+	const revised = isWin
+		? "echo approval-flow-ok>report.txt\r\ntype report.txt"
+		: "printf 'approval-flow-ok\\n' > report.txt\ngrep -Fx approval-flow-ok report.txt";
 	const repairPrompts: string[] = [];
 	const outcomes: ApprovalOutcomeEvent[] = [];
 	const gate = new ApprovalGate({
@@ -99,23 +104,24 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 		const execute = tool.execute as unknown as
 			(id: string, params: { script: string; goal: string }) => Promise<{ content: { text: string }[] }>;
 		assert.match(session.systemPrompt, /脚本执行异常时/);
-		const card = await execute("id", { script: "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
+		const card = await execute("id", { script: isWin ? "type missing-input > report.txt" : "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
 		assert.match(card.content[0].text, /想执行以下脚本，需要你的确认/);
-		assert.match(card.content[0].text, /```bash/);
+		assert.match(card.content[0].text, /```(?:bash|cmd)/);
 		assert.equal(existsSync(outputFile), false, "审批前没有产物");
 		const failed = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(failed ?? "", /退出码 1/);
 		assert.match(failed ?? "", /输入文件不存在，直接生成并检查报告/);
 		assert.ok(failed?.includes(revised));
 		assert.match(repairPrompts[0]!, /报告包含 approval-flow-ok/);
-		assert.match(repairPrompts[0]!, /missing-input.*No such file/);
+		// 缺失文件症状按方言呈现：bash "No such file" / cmd 中文系统 "找不到指定的文件"（或英文 "cannot find the file"）。
+		assert.match(repairPrompts[0]!, isWin ? /missing-input.*(?:cannot find the file|找不到|not recognized)/i : /missing-input.*No such file/);
 		assert.equal(readFileSync(outputFile, "utf8"), "", "修订稿在再次批准前尚未执行");
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
 		assert.match(reply ?? "", /脚本已执行完成/);
 		assert.ok(!reply?.includes("approval-flow-ok"), "2026-12 输出纪律：用户直答只发简短回执，不内联脚本输出原文");
 		const executed = outcomes.find((e) => e.kind === "executed" && e.pendingKind === "script");
 		assert.ok(executed?.result?.includes("approval-flow-ok"), "脚本输出经 modelResult 进结局 note（续跑轮模型总结的数据源）");
-		assert.equal(readFileSync(outputFile, "utf8"), "approval-flow-ok\n");
+		assert.equal(readFileSync(outputFile, "utf8"), isWin ? "approval-flow-ok\r\n" : "approval-flow-ok\n");
 		assert.equal(repairPrompts.length, 1);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
@@ -176,7 +182,7 @@ test("e2e: skill 反思闭环——提案推送 → /skill adopt → 后台构�
 		assert.equal(notified[1]?.chatKey, key);
 		assert.match(notified[1]?.text ?? "", /已创建 skill「weather-report」/);
 		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "SKILL.md")), "宿主应构建 SKILL.md");
-		assert.ok(existsSync(path.join(dir, "skills", "weather-report", "script.sh")), "带 bash 围栏的草稿应落 script.sh");
+		assert.ok(existsSync(path.join(dir, "skills", "weather-report", `script.${scriptFileExt()}`)), "带 bash 围栏的草稿应落平台化脚本文件");
 		assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-skill-ok", "脚本哈希绑定可读回");
 		// 4) 复用闭环：新会话自动加载该 skill（进入系统提示，后续对话可直接照做）
 		const fresh = await createChatResource(config, runtime, { key, meta, trust: "none", toolset, fresh: true });
@@ -301,7 +307,7 @@ test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 
 	// 4) 篡改脚本（内容漂移）→ 哈希不匹配 → 拒绝执行（防 TOCTOU）
-	const script = path.join(dir, "skills", "disk-report", "script.sh");
+	const script = path.join(dir, "skills", "disk-report", `script.${scriptFileExt()}`);
 	writeFileSync(script, "echo tampered");
 	const gate2 = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
 	const drifted = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate2 });

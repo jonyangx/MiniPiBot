@@ -161,6 +161,7 @@ const { session } = await createAgentSession();
 **bash 白名单与 shell 安全（用户定则：自由 shell 必须零风险）**
 
 - 单点 `tools/bash.ts`：模式白名单（`*` 通配线性 glob，无正则回溯）+ **不经 shell**（argv 直跑 execFile，无引号/变量/glob 展开）；含 shell 元字符一律拒；**硬拒清单**匹配 argv 全词+basename（`nice dd` 等任意深度包装器均拦）；`..` 穿越拒；超 4096 字符拒；超时 120s SIGKILL；输出截断 2 万字符（超阈值 spill 落盘）。
+- **shell 方言（2026-12 用户拍板：win32 弃 git-bash）**：白名单命令恒 argv 直跑（不经任何 shell）；脚本与命令串执行按平台方言，单点 `src/infra/platform.ts` `resolveShell`/`shellScriptSpec`/`shellCommandSpec`/`checkShellReady`——POSIX 固定 `/bin/bash`（逐字节不变）；win32 = **cmd.exe（ComSpec）** 优先、失效回退 **powershell.exe**。win32 脚本自动 `.cmd` 落盘 + `@echo off` 静默 + CRLF + 尾部 `exit /b %errorlevel%` 显式透传退出码（`scriptFileContent`/`writeCommandBatchFile`）；命令串经临时批处理（`mpb-cmd-*.cmd`，结算后删除）而非内联 `/c` 引号拼接（规避 `%`/换行转义陷阱）；执行前 `checkShellReady` 校验 shell 本体与脚本文件（PATH/ComSpec 缺失 fail-closed 给可读原因）。编码/作业/技能脚本同口径。
 - **敏感目标与硬拒先行且不可经审批放行**；SENSITIVE/HARD_DENY 均 union 语义（env 只增不减）。
 - 注入分档（`assembly.ts` trustFor/chatToolsFor 单点）：admin/终端操作员 = 白名单 bash + a2a + claude_code（审批模式另注入 `run_shell_script`）；TOOLS_FOR_ALL_USERS 普通单聊 = 仅白名单 bash；**群聊恒无工具**（不受任何开关影响）；定时任务 = 白名单 bash。
 - 内置只读免审（`matchesReadOnly` 三层清单：简单只读/子命令白名单/token 守卫）——读文件不付 reviewer/审批；有副作用的命令刻意不收录。
@@ -181,7 +182,7 @@ const { session } = await createAgentSession();
 
 - **委派**（BRD-003，`src/chat/coding-agent.ts`）：privileged 主会话收敛为单一 `pi_code_agent(task)`——宿主建临时 inMemory 子会话挂全套编码工具，workspace 锁内一轮跑完即 dispose（编码过程不进主 transcript）。**workspace 锁同异步链可重入**（AsyncLocalStorage 沿执行链传播；跨链/跨进程 wx fail-fast）。普通单聊/群聊注入 CODING_BOUNDARY_RULES（无执行面、不贴脚本）。编码子会话挂载 `<stateDir>/skills` 技能（read 只读放行、write 拒绝）；任务文本引用已装 skill 时宿主读正文注入委派提示。
 - **任务工作单**（BRD-005，`task-workorder.ts`）：`/task run --skill <name>` → SKILL.md Steps 解析 → 工作单卡（task kind 审批）→ 逐阶段委派 + 阶段推送；`/task resume|status|list|cancel`；断点续跑；工作单批准 ≠ 命令豁免。
-- **执行后端**（`tools/coding-backend.ts`）：`local`（默认）/ `wsl`（Windows 经 WSL）/ `ssh`（远端）；**docker 已移除**（残留配置启动报错）。
+- **执行后端**（`tools/coding-backend.ts`）：`local`（默认，宿主 shell 直跑——POSIX bash -c / win32 cmd.exe 批处理，`shellCommandSpec` 单点）/ `wsl`（Windows 经 WSL，Linux 语义）/ `ssh`（远端）；**docker 已移除**（残留配置启动报错）。后台作业 `process_manage`（`tools/job-process.ts`）win32 本地亦支持（命令经 cmd.exe 批处理，临时文件在作业结算时删除；仅非 local 后端拒绝）。
 - **门禁链 + bwrap 沙箱（BRD-004，现行状态）**：门禁链在前（准入：敏感/硬拒扫描 → 只读免审 → 信封/规则 autoAllow → reviewer → 同步等待 → 异步审批卡）+ bwrap 沙箱在后（视图：Linux+bwrap 可用时四层挂载——基础只读系统层→workspace→外部授权 `/ext/<alias>`→敏感遮蔽最后；`MINIPIBOT_SANDBOX=auto|on|off`，macOS 降级 gate-only 并在 /status/doctor 明示）。敏感遮蔽不因授权失效；`request_workspace_mount` 动态授权卡复用三级作用域（once 10min/session 30min/always 持久化 `<stateDir>/sandbox-grants.json`）。
 - **外部引擎 `/code <engine>`**（`tools/external-coding.ts`）：claude 走 BRD-022 Agent SDK；**agy/codex 走官方 ACP SDK**（`tools/acp-client.ts`；config.json `acp.engines` 显式配置 protocol acp|codex-exec，`minipibot setup acp` 配置；未配置时 agy 保持旧 CLI 向后兼容；`MINIPIBOT_CODING_CODEX_BIN` 兜底 codex-exec）；引擎内部命令不经门禁链（既有已知边界，workdir/沙箱挂载表约束）。
 - **claude_code 工具**（BRD-022，`tools/claude-sdk.ts`）：官方 `@anthropic-ai/claude-agent-sdk` 进程内 query；懒加载（未用零加载）；`settingSources` 显式常量；隔离 HOME 种子凭据；SDK 缺失 fail-open 装配（工具不注入 + doctor 披露），**绝不静默回退 CLI**。门禁缝 `MINIPIBOT_CLAUDE_GATE=1`：撤 Bash 预授权改 canUseTool 接宿主门禁链（reviewer ask 无转人工通道，fail-closed 拒）；默认关。仍绝不随 TOOLS_FOR_ALL_USERS 放开。
@@ -196,8 +197,8 @@ const { session } = await createAgentSession();
 
 **脚本与技能**
 
-- `run_shell_script`（审批模式管理员单聊）：模型提交完整 bash（≤16KB）→ 审批卡 → 0600 临时脚本执行（超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行。
-- `run_adopted_skill`：反思采纳时提取 bash 围栏落盘 `script.sh` + sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。接入版本库（BRD-030）后经 `resolveVersion` 解析该 chatKey 生效版本的固化脚本（按版本内容哈希 pin），结果经 `scriptOutcome` 记录验收（subject=skill 版本）。
+- `run_shell_script`（审批模式管理员单聊）：模型提交完整 shell 脚本（≤16KB；**win32 按 cmd/PowerShell 方言编写**）→ 审批卡 → 0600 临时脚本按平台方言落盘执行（POSIX `.sh` / win32 `.cmd`，`@echo off` 静默；超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行（`classifyScript` 按平台分类器）。
+- `run_adopted_skill`：反思采纳时提取脚本围栏（POSIX ```bash/```sh；win32 优先 ```cmd/```powershell、回退 bash）落盘 `script.<sh|cmd|ps1>`（按当前平台）+ sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。接入版本库（BRD-030）后经 `resolveVersion` 解析该 chatKey 生效版本的固化脚本（按版本内容哈希 pin），结果经 `scriptOutcome` 记录验收（subject=skill 版本）。
 - **skill 反思**（`skill-reflection.ts`）：轮数节奏（默认 20 轮）+ 复杂轮轨迹复盘（≥15 工具调用）双车道 → 提案推送 → `/skill adopt|skip|never`；提频三道闸（轨迹冷却 120min/每日 2 提案上限/skip 冷却 24h，全部热键）。`/skill install <目录|git URL>`：宿主固定动作（clone/复制、frontmatter 校验、同名冲突拒、SHA-256 指纹报告）；仅 admin/operator。
 - **Skill 版本生命周期与效果评估**（BRD-030，`skill-evolution.ts` + `skill-versions.ts`，serve/cli 双入口接线）：版本库 `<stateDir>/skill-versions.json`（单文件 ≤4MiB，128 skills × 8 版本，工作流版本 pin 绑定 ≤32）。
   - 生命周期 draft→trial→enable：`/skill adopt` 经 `stage` 钩子**暂存私有草稿版本**（不再直接发布；`skill-staged` 入账本）；`/skill draft <名>` 展示与生效版差异（LCS 行级 diff）/证据来源/验收规则/撤销方式；`/skill trial <名> <样例>` 试跑——提示型=一次性无工具会话按草稿执行+验收检查；**固定脚本=管理员单聊单独审批**（`requestScriptTrial`；无审批通道 fail-closed 拒，终端零脚本试跑）；**无有效验收规则试跑被拒**（fail-closed，不标已验证）；`/skill enable <名> <版本>` 显式启用已试跑版本（activate 只放行 tested；脚本启用时明示授权范围：按内容哈希免审批、不全局分享、不进定时工作流、硬拒/敏感仍生效）。
@@ -230,12 +231,12 @@ const { session } = await createAgentSession();
 
 ### 跨平台支持（BRD-013 + BRD-032）
 
-- **平台抽象层**（`src/infra/platform.ts` 唯一来源）：executable/spawnSpec 解析（win32 默认读 `PATH`/`PATHEXT` + cmd.exe 引号规则）、killTree、owner 权限（win32 跨语言 SDDL 优先 + icacls 兜底）、nofollow 打开（分隔符与盘符归一）、原子替换（win32 退避）、mergeEnv（win32 大小写去重）、syncDirIfSupported（持久化/审计目录 fsync 降级单点收口，doctor `win-durability` 明示）、编码 env 最小白名单、processIdentity（修 pid 复用盲杀）、路径互转与外部依赖按平台安装提示。**除白名单与测试外禁读 `process.platform` 及硬编码 `/bin/bash`、`/bin/sh`**（`test/infra/platform-guard.test.ts` 扫描守卫）。
+- **平台抽象层**（`src/infra/platform.ts` 唯一来源）：executable/spawnSpec 解析（win32 默认读 `PATH`/`PATHEXT` + cmd.exe 引号规则）、**shell 方言单点**（`resolveShell` ComSpec→PowerShell 兜底；`shellScriptSpec`/`shellCommandSpec`/`checkShellReady`/`scriptFileExt`/`scriptFileContent`/`writeCommandBatchFile`，win32 弃 git-bash）、killTree、owner 权限（win32 跨语言 SDDL 优先 + icacls 兜底）、nofollow 打开（分隔符与盘符归一）、原子替换（win32 退避）、mergeEnv（win32 大小写去重）、syncDirIfSupported（持久化/审计目录 fsync 降级单点收口，doctor `win-durability` 明示）、编码 env 最小白名单（win32 PATH 追加 git cmd 段，`windowsGitCmdDir` 标准位置→git-bash→PATH 三路解析）、processIdentity（修 pid 复用盲杀）、路径互转与外部依赖按平台安装提示。**除白名单与测试外禁读 `process.platform` 及硬编码 `/bin/bash`、`/bin/sh`**（`test/infra/platform-guard.test.ts` 扫描守卫）。
 - **门禁平台化**（`tools/guard-defaults.ts` 单点）：硬拒/敏感/白名单/只读清单「通用 ∪ 平台专属」；Windows 分类器 `\` 合法分隔符、剥 .exe 等；`shell-launcher`/`job-process` 均走平台层解析、代码页解码与 `killTree`。
 - **服务托管与跨平台脚本**（`service-install.ts` + `scripts/`）：systemd / launchd / 任务计划程序 / daemon；**控制通道**优雅关停（POSIX unix socket / win32 命名管道 + token，含 `start.ps1` 优先走控制通道）；pid 文件 `<pid> <identity>` 身份校验。`/restart`/`/update` 末尾按部署形态分发（含 Windows `schtasks`、`start.ps1` 托管与平台分集 `OPS_SCRIPTS`），**触发时懒解析**；`boot-guard.mjs` 提供跨平台自修看门狗（POSIX 留 `boot-guard.sh` 纯 shell 兜底）。开发/构建脚本以 `dev.mjs`/`dev-deps.mjs`/`build.mjs` 为单一真相源（`.sh` 薄包装转发），`package.json` `test`/`dev` 零 POSIX 内联语法，`install-windows.ps1` 保持默认 SSH（支持 `-RepoUrl`）+ UTF-8 BOM + `>=22.19` 校验 + `pi install`。
 - **编码面**：Windows 原生默认关闭（`MINIPIBOT_CODING_NATIVE_CONFIRM=1` 显式开放）；wsl 后端探测失败 fail-closed 不回退。
 - 体检：doctor 平台分组（服务后端/沙箱能力/控制通道/win32 专属含 `win-durability`）；`/status` Platform 行。
-- 定案：Windows 服务=任务计划程序零依赖；macOS 沙箱=gate-only（**用户定则不用 docker**，容器后端不做）；状态目录 `~/.minipibot`；PowerShell 不开放（git-bash 唯一方言）；官方 Docker 镜像不做。
+- 定案：Windows 服务=任务计划程序零依赖；macOS 沙箱=gate-only（**用户定则不用 docker**，容器后端不做）；状态目录 `~/.minipibot`；**win32 shell 方言 = cmd.exe（ComSpec）优先、PowerShell 兜底，弃 git-bash**（脚本/命令/作业/编码同口径，见「bash 白名单与 shell 安全」）；官方 Docker 镜像不做。
 
 ### 部署要点
 

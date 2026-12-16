@@ -8,6 +8,7 @@ import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-
 import { fakeConfig } from "../helpers.ts";
 import { extractSkillScript, lastTurnTrace, readAdoptedScript, SkillReflection, type SkillProposal, type TurnTrace } from "../../src/chat/skill-reflection.ts";
 import { updateRuntimeSection } from "../../src/config/runtime-config.ts";
+import { platformId, scriptFileExt } from "../../src/infra/platform.ts";
 import { skillCommand } from "../../src/chat/commands.ts";
 
 const memory = { appendSystemPrompt: ["用户多次要求查询深圳天气（3 次记录）；喜欢详细天气报告"] };
@@ -225,7 +226,7 @@ test("待决提案 TTL 过期后失效；adopt 提示无待决", async (t) => {
 	assert.match(await reflection.adopt("k"), /没有待决/);
 });
 
-test("脚本提取：draft 带 ```bash 围栏 → adopt 落盘 script.sh 并哈希绑定；漂移后读取拒绝", async (t) => {
+test("脚本提取：draft 带 ```bash 围栏 → adopt 落盘 script.<ext> 并哈希绑定；漂移后读取拒绝", async (t) => {
 	const { dir, config, reflection, notified } = setup({ ask: async () => JSON.stringify({ proposals: [{ ...proposal, draft: "## 步骤\n按 open-meteo 固定流程。\n```bash\necho weather-ok\n```" }] }) });
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	assert.equal(extractSkillScript("步骤...\n```bash\necho weather\n```\n尾注"), "echo weather");
@@ -234,7 +235,7 @@ test("脚本提取：draft 带 ```bash 围栏 → adopt 落盘 script.sh 并哈�
 	await reflection.adopt("k");
 	await reflection.waitForBuilds();
 	assert.match(notified[1]!.text, /固定脚本/);
-	const file = path.join(dir, "skills", "weather-report", "script.sh");
+	const file = path.join(dir, "skills", "weather-report", `script.${scriptFileExt()}`);
 	assert.equal(readFileSync(file, "utf8"), "echo weather-ok");
 	assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-ok");
 	// 篡改脚本（漂移）→ 哈希不匹配 → 拒绝
@@ -245,7 +246,7 @@ test("脚本提取：draft 带 ```bash 围栏 → adopt 落盘 script.sh 并哈�
 	assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-ok");
 });
 
-test("无围栏 adopt：不落 script.sh；readAdoptedScript null；无脚本 skill 不影响 SKILL.md 正常生成", async (t) => {
+test("无围栏 adopt：不落 script.<ext>；readAdoptedScript null；无脚本 skill 不影响 SKILL.md 正常生成", async (t) => {
 	const { dir, config, reflection, notified } = setup();
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	await reflection.reflect("k", memory);
@@ -254,7 +255,7 @@ test("无围栏 adopt：不落 script.sh；readAdoptedScript null；无脚本 sk
 	assert.match(notified[1]!.text, /已创建 skill/);
 	assert.doesNotMatch(notified[1]!.text, /并收录其固定脚本/, "无脚本 adopt 不提示收录脚本");
 	assert.equal(readAdoptedScript(config, "weather-report"), null);
-	assert.ok(!existsSync(path.join(dir, "skills", "weather-report", "script.sh")));
+	assert.ok(!existsSync(path.join(dir, "skills", "weather-report", `script.${scriptFileExt()}`)));
 });
 
 /* ---------------- BRD-013 R3：CRLF 归一与哈希双算 ---------------- */
@@ -271,7 +272,7 @@ test("adopt CRLF 草稿：提取归一 LF 落盘，pin=归一哈希，readAdopte
 	await reflection.reflect("k", memory);
 	await reflection.adopt("k");
 	await reflection.waitForBuilds();
-	const file = path.join(dir, "skills", "weather-report", "script.sh");
+	const file = path.join(dir, "skills", "weather-report", `script.${scriptFileExt()}`);
 	assert.equal(readFileSync(file, "utf8"), "echo weather-ok", "落盘为 LF 归一文本");
 	assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-ok");
 	assert.match(notified[1]!.text, /固定脚本/);
@@ -282,7 +283,7 @@ test("readAdoptedScript 哈希双算：raw 旧 pin 兼容、归一 pin 命中 LF
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const skillDir = path.join(dir, "skills", "weather-report");
 	mkdirSync(skillDir, { recursive: true });
-	const scriptPath = path.join(skillDir, "script.sh");
+	const scriptPath = path.join(skillDir, `script.${scriptFileExt()}`);
 	writeFileSync(scriptPath, "echo a\r\necho b");
 	const setPin = (scriptHash: string) =>
 		updateRuntimeSection(config.stateDir, "reflection", () => ({
@@ -299,6 +300,47 @@ test("readAdoptedScript 哈希双算：raw 旧 pin 兼容、归一 pin 命中 LF
 	// 真漂移仍拒（语义不变）
 	writeFileSync(scriptPath, "echo tampered");
 	assert.equal(readAdoptedScript(config, "weather-report"), null, "内容漂移被拒");
+});
+
+/* ---------------- 平台化脚本存储（BRD-032 用户拍板：win32 弃 git-bash，脚本按 cmd/PowerShell 方言） ---------------- */
+
+test("extractSkillScript 平台化：win32 优先 cmd/powershell 围栏；POSIX 只取 bash 围栏", () => {
+	const mixed = "步骤\n```bash\necho b\n```\n```cmd\necho c\n```";
+	if (platformId() === "win32") {
+		assert.equal(extractSkillScript(mixed), "echo c", "win32 下 cmd 围栏优先于 bash");
+		assert.equal(extractSkillScript("步骤\n```bash\necho b\n```"), "echo b", "win32 无 cmd/powershell 围栏时回退 bash（兼容旧草稿）");
+		assert.equal(extractSkillScript("```powershell\nWrite-Output ps\n```"), "Write-Output ps", "win32 识别 powershell 围栏");
+	} else {
+		assert.equal(extractSkillScript(mixed), "echo b", "POSIX 维持只取首个 bash/sh 围栏");
+	}
+});
+
+test("win32 无 cmd 围栏但有 bash 围栏 → 落盘 script.cmd（迁移边界：cmd 执行 bash 语法报错，重新采纳即可）", async (t) => {
+	if (platformId() !== "win32") return; // 仅 win32 语义
+	const { dir, config, reflection, notified } = setup({ ask: async () => JSON.stringify({ proposals: [{ ...proposal, draft: "## 步骤\n```bash\necho weather-ok\n```" }] }) });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	await reflection.reflect("k", memory);
+	await reflection.adopt("k");
+	await reflection.waitForBuilds();
+	assert.match(notified[1]!.text, /固定脚本/);
+	const file = path.join(dir, "skills", "weather-report", `script.${scriptFileExt()}`);
+	assert.equal(readFileSync(file, "utf8"), "echo weather-ok", "win32 下 bash 围栏回退提取并落盘 script.cmd");
+	assert.ok(!existsSync(path.join(dir, "skills", "weather-report", "script.sh")), "win32 不落 legacy script.sh");
+	assert.equal(readAdoptedScript(config, "weather-report"), "echo weather-ok", "平台化文件名读取命中");
+});
+
+test("win32 legacy 兼容：手工 script.sh + pin → readAdoptedScript 命中（legacy 读取路径）", async (t) => {
+	if (platformId() !== "win32") return; // 仅 win32 语义
+	const { dir, config } = setup();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const skillDir = path.join(dir, "skills", "weather-report");
+	mkdirSync(skillDir, { recursive: true });
+	const legacy = path.join(skillDir, "script.sh");
+	writeFileSync(legacy, "echo legacy-ok");
+	updateRuntimeSection(config.stateDir, "reflection", () => ({
+		state: { k: { adopted: [{ name: "weather-report", scriptHash: createHash("sha256").update("echo legacy-ok").digest("hex") }] } },
+	}));
+	assert.equal(readAdoptedScript(config, "weather-report"), "echo legacy-ok", "win32 无 script.cmd 时回退读取 legacy script.sh");
 });
 
 /* ---------------- 复杂轮次轨迹反思（Hermes 式事后审查） ---------------- */

@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { redactText, scopeRefOf } from "../src/infra/redact.ts";
-import { decodeConsoleOutput, defaultShell, killTree, platformId } from "../src/infra/platform.ts";
+import { checkShellReady, decodeConsoleOutput, killTree, platformId, shellCommandSpec } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
 import { isReadOnlyCommand } from "./coding-exec.ts";
 import { codingEnv } from "./coding-exec.ts";
@@ -131,6 +131,10 @@ export class JobRegistry {
 		finalSettled: boolean;
 		drain?: NodeJS.Timeout;
 		timer?: NodeJS.Timeout;
+		/** win32 临时批处理文件（POSIX 无）；settle 时删除。 */
+		tempFile?: string;
+		/** 启动前即失败的平台 shell 可读原因（checkShellReady/shellCommandSpec 失败）。 */
+		failureReason?: string;
 	}>();
 	private readonly now: () => number;
 
@@ -178,7 +182,8 @@ export class JobRegistry {
 		if (command.includes("\0")) return { ok: false, reason: "命令包含无效字符。", reasonCode: "invalid_command" };
 		const ownerScope = this.ownerScopeOf(input.scope, input.workspaceRoot);
 		const backendName = input.backendName?.() ?? this.backendName();
-		if (backendName !== "local" || platformId() === "win32") {
+		// 仅 local 后端支持后台作业；win32 本地作业经 cmd.exe 批处理执行（2026-12 起支持）。
+		if (backendName !== "local") {
 			return { ok: false, reason: `后端 ${backendName} 不支持后台作业，请使用前台编码工具。`, reasonCode: "backend_unsupported" };
 		}
 		const isAuthorized = () => !this.closing && !input.signal?.aborted && input.authorize?.() !== false;
@@ -223,6 +228,10 @@ export class JobRegistry {
 			}
 			if (this.activeCount >= this.options.config.jobsMaxActive) return { text: "", error: "并发作业已达上限。" };
 			const spawned = this.spawnJob(command, input.workspaceRoot, ownerScope, backendName, input.scope.chatKey, input.authorize);
+			const spawnedRecord = this.jobs.get(spawned.jobId);
+			if (spawnedRecord?.status === "failed" && spawnedRecord.failureReason) {
+				return { text: "", error: spawnedRecord.failureReason };
+			}
 			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。` };
 		};
 		if (input.invokeSubmit) {
@@ -263,7 +272,7 @@ export class JobRegistry {
 		}
 	}
 
-	/** runProcess 同款语义的后台化 spawn：detached 进程组、超时/停止 SIGKILL、输出捕获 + 流式落盘。 */
+	/** runProcess 同款语义的后台化 spawn：平台 shell 执行（POSIX bash -c；win32 cmd.exe 批处理）、detached 进程组、超时/停止 SIGKILL、输出捕获 + 流式落盘。 */
 	private spawnJob(command: string, cwd: string, ownerScope: string, backendName: string, chatKey: string, authorize?: () => boolean, check?: CodingExecutionRunOptions): { jobId: string; closed: Promise<void> } {
 		const jobId = `job_${randomUUID().slice(0, 8)}`;
 		const outPath = path.join(this.options.config.stateDir, "tmp", "jobs", `${jobId}.out`);
@@ -290,6 +299,8 @@ export class JobRegistry {
 			outFd: undefined as number | undefined,
 			drain: undefined as NodeJS.Timeout | undefined,
 			timer: undefined as NodeJS.Timeout | undefined,
+			tempFile: undefined as string | undefined,
+			failureReason: undefined as string | undefined,
 		};
 		this.jobs.set(jobId, record);
 		if (!check) {
@@ -301,12 +312,30 @@ export class JobRegistry {
 			}
 		}
 		const timeoutMs = check?.timeoutMs ?? Math.min(this.options.config.jobsTimeoutMs, this.options.codingTimeoutMs);
-		const shell = defaultShell();
-		const child = spawn(shell, ["--noprofile", "--norc", "-c", command], {
+		// 平台 shell 解析 + PATH 完整性校验（fail-closed：shell 不可用立即落定 failed，0 进程创建）。
+		const ready = checkShellReady();
+		if (!ready.ok) {
+			record.failureReason = ready.reason;
+			this.settle(record, "failed", null);
+			return { jobId, closed: Promise.resolve() };
+		}
+		// 命令串经平台 shell 执行：POSIX bash --noprofile --norc -c（逐字节不变）；win32 写入临时
+		// 批处理经 cmd.exe /d /s /c（静默 + 显式退出码）。cmd 批处理逐行读盘——tempFile 只能在 settle 后删除。
+		let exec: ReturnType<typeof shellCommandSpec>;
+		try {
+			exec = shellCommandSpec(command, path.join(this.options.config.stateDir, "tmp", "jobs"));
+		} catch (err) {
+			record.failureReason = (err as Error).message;
+			this.settle(record, "failed", null);
+			return { jobId, closed: Promise.resolve() };
+		}
+		record.tempFile = exec.tempFile;
+		const child = spawn(exec.spec.program, exec.spec.args, {
 			cwd,
 			env: codingEnv(cwd),
 			detached: platformId() !== "win32",
 			windowsHide: true,
+			windowsVerbatimArguments: exec.spec.windowsVerbatimArguments,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		record.child = child;
@@ -390,7 +419,7 @@ export class JobRegistry {
 	}
 
 	/** 唯一终态 CAS：finalSettled 先落定者胜；释放进程句柄与输出 fd（槽数归 0）。 */
-	private settle(record: { finalSettled: boolean; status: JobStatus } & JobRecord & { child?: ChildProcess; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout }, status: JobStatus, exitCode: number | null): void {
+	private settle(record: { finalSettled: boolean; status: JobStatus } & JobRecord & { child?: ChildProcess; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout; tempFile?: string; failureReason?: string }, status: JobStatus, exitCode: number | null): void {
 		if (record.finalSettled) return;
 		record.finalSettled = true;
 		record.status = status;
@@ -400,6 +429,11 @@ export class JobRegistry {
 		if (record.timer) clearTimeout(record.timer);
 		if (record.drain) clearTimeout(record.drain);
 		record.child = undefined;
+		// win32 临时批处理文件：settle 后才删除（cmd 批处理逐行读盘；先落定者胜 CAS 保证只删一次）。
+		if (record.tempFile) {
+			try { fs.rmSync(record.tempFile, { force: true }); } catch { /* 尽力清理（进程句柄未完全释放等） */ }
+			record.tempFile = undefined;
+		}
 		if (record.outFd !== undefined) {
 			try { fs.closeSync(record.outFd); } catch { /* 已关闭 */ }
 			record.outFd = undefined;
@@ -407,7 +441,7 @@ export class JobRegistry {
 	}
 
 	/** 归属校验：ownerScope 不相等 → 统一安全回执（0 数据）。 */
-	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ring: Buffer; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; commandDisplay: string } } | { error: string } {
+	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ring: Buffer; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; commandDisplay: string; tempFile?: string; failureReason?: string } } | { error: string } {
 		this.sweepExpired();
 		const record = this.jobs.get(jobId);
 		if (!record || record.ownerScope !== ownerScope) return { error: UNAUTHORIZED_JOB_REPLY };
@@ -420,7 +454,7 @@ export class JobRegistry {
 		const job = verdict.record;
 		const elapsed = Math.round(((job.endedAt ?? this.now()) - job.startedAt) / 1000);
 		return [
-			`作业 ${job.jobId}：${job.status}${job.exitCode !== null ? `（exit ${job.exitCode}）` : ""}`,
+			`作业 ${job.jobId}：${job.status}${job.exitCode !== null ? `（exit ${job.exitCode}）` : ""}${job.failureReason ? `（${job.failureReason}）` : ""}`,
 			`运行 ${elapsed}s · 后端 ${job.backend}`,
 			`输出 ${job.totalWritten} 字节${job.droppedBytes > 0 ? `（环形丢弃 ${job.droppedBytes}）` : ""}${job.truncated ? " · 落盘已截断" : ""}`,
 			job.artifactId ? `产物 ${job.artifactId}` : "",

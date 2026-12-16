@@ -885,7 +885,9 @@ export function createShellTaskTool(opts: { runner: ShellTaskRunner; chatKey: st
 					properties: {
 						id: { type: "string", description: "步骤 ID（可选，默认 s1..sN；被 dependsOn 引用）" },
 						command: { type: "string", description: "单命令（无 shell 元字符；白名单/只读命令直跑，其余需用户审批）" },
-						script: { type: "string", description: "完整 bash 脚本（需要用户审批；修改类脚本勿用 command 拆段绕过审批）" },
+						script: { type: "string", description: classifierPlatform() === "windows"
+							? "完整 shell 脚本（Windows 下请按 cmd/PowerShell 语法编写；需要用户审批；修改类脚本勿用 command 拆段绕过审批）"
+							: "完整 bash 脚本（需要用户审批；修改类脚本勿用 command 拆段绕过审批）" },
 						dependsOn: { type: "array", items: { type: "string" }, description: "先决步骤 ID（失败时本步自动跳过）" },
 						check: {
 							type: "object",
