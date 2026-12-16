@@ -288,10 +288,22 @@ export function killTree(pid: number, opts?: { platform?: PlatformId; spawnSync?
 
 let sidCache: string | undefined;
 
+/**
+ * 解析 whoami.exe（win32）：优先 System32 绝对路径——git-bash 的 coreutils whoami 在 PATH
+ * 前置时遮蔽系统版（GNU whoami 不接受 /user 参数，SID 解析失败会连锁导致 restrictToOwner
+ * 的 grant 步骤跳过、文件留空 DACL——2026-12 空 DACL 事故根因之一）。
+ */
+function windowsWhoamiExecutable(): string {
+	if (platformId() !== "win32") return "whoami";
+	const systemRoot = process.env.SystemRoot ?? "C:\\WINDOWS";
+	const candidate = path.win32.join(systemRoot, "System32", "whoami.exe");
+	return fs.existsSync(candidate) ? candidate : "whoami";
+}
+
 /** 当前用户 SID（win32；首用 whoami 解析并缓存）。 */
 export function currentWindowsSid(run: SyncRunner = defaultSyncRunner): string {
 	sidCache ??= (() => {
-		const res = run("whoami", ["/user", "/fo", "csv", "/nh"]);
+		const res = run(windowsWhoamiExecutable(), ["/user", "/fo", "csv", "/nh"]);
 		const m = /S-1-5(?:-\d+)+/.exec(res.stdout);
 		if (!m) throw new Error(`无法确定当前用户 SID: ${(res.stderr || res.stdout).trim().slice(0, 200)}`);
 		return m[0];
@@ -308,7 +320,11 @@ function runOrThrow(run: SyncRunner, cmd: string, args: string[], what: string):
 }
 
 /**
- * 密钥/状态文件「仅属主可读」：POSIX chmod（现行为）；win32 icacls 切断继承并只授予当前用户。
+ * 密钥/状态文件「仅属主可读」：POSIX chmod（现行为）；win32 icacls 只授予当前用户并切断继承。
+ * **顺序必须是 grant 先、inheritance:r 后**（2026-12-15/16 空 DACL 事故的修复定案）：
+ * 先写显式属主 ACE，再切继承——即使第二步失败，文件仍保留属主 ACE 可访问（未完全收紧，
+ * 安全方向无损）；反序时一旦 grant 失败（如 whoami 被 git-bash 遮蔽致 SID 解析失败），
+ * 继承已切断的文件只剩空 DACL，属主也无法打开（拒绝服务 + 事故现场）。
  * 失败 throw——调用方分级：安全关键路径（.env/auth.json/channels.json）log.error + doctor 呈现；
  * 普通状态文件吞错（同现状 chmod 失败不致命）。
  */
@@ -322,8 +338,8 @@ export function restrictToOwner(p: string, opts?: {
 	}
 	const run = opts?.run ?? defaultSyncRunner;
 	const sid = opts?.sid ?? currentWindowsSid(run);
-	runOrThrow(run, "icacls", [p, "/inheritance:r"], `收紧 ACL（切断继承）: ${p}`);
 	runOrThrow(run, "icacls", [p, "/grant:r", `*${sid}:${opts?.dir ? "(OI)(CI)F" : "F"}`], `收紧 ACL（仅当前用户）: ${p}`);
+	runOrThrow(run, "icacls", [p, "/inheritance:r"], `收紧 ACL（切断继承）: ${p}`);
 }
 
 /** icacls 输出中「任意同机用户可读」的标志（名称 + well-known SID 双口径）。 */

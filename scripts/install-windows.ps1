@@ -95,12 +95,13 @@ if ($LASTEXITCODE -ne 0 -or $whoamiOut -notmatch '"(S-1-5-[\d-]+)"') {
 }
 $sid = $Matches[1]
 Log "收紧 ACL: $stateDir（仅当前用户 $sid）"
-Invoke-Native -FilePath "icacls" -Arguments @($stateDir, "/inheritance:r") -Label "icacls inheritance"
+# 先 grant 后切继承（空 DACL 事故定案）：grant 失败时文件仍可访问，不会留空 DACL。
 Invoke-Native -FilePath "icacls" -Arguments @($stateDir, "/grant:r", "*${sid}:(OI)(CI)F") -Label "icacls grant stateDir"
+Invoke-Native -FilePath "icacls" -Arguments @($stateDir, "/inheritance:r") -Label "icacls inheritance"
 $envFile = Join-Path $stateDir ".env"
 if (Test-Path -LiteralPath $envFile) {
-    Invoke-Native -FilePath "icacls" -Arguments @($envFile, "/inheritance:r") -Label "icacls .env inheritance"
     Invoke-Native -FilePath "icacls" -Arguments @($envFile, "/grant:r", "*${sid}:F") -Label "icacls .env grant"
+    Invoke-Native -FilePath "icacls" -Arguments @($envFile, "/inheritance:r") -Label "icacls .env inheritance"
 }
 
 # --- 4. 安装私有 Pi 运行时 ---

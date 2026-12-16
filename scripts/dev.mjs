@@ -32,11 +32,15 @@ function tightenFile(filePath) {
 		return;
 	}
 	try {
-		const who = spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true, timeout: 5_000 });
+		// git-bash 的 coreutils whoami 遮蔽系统版时拒绝 /user——优先 System32 绝对路径。
+		const systemRoot = process.env.SystemRoot ?? "C:\\WINDOWS";
+		const whoami = fs.existsSync(path.join(systemRoot, "System32", "whoami.exe")) ? path.join(systemRoot, "System32", "whoami.exe") : "whoami";
+		const who = spawnSync(whoami, ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true, timeout: 5_000 });
 		const sid = /S-1-5(?:-\d+)+/.exec(who.stdout || "")?.[0];
 		if (!sid) return;
-		spawnSync("icacls", [filePath, "/inheritance:r"], { windowsHide: true, timeout: 5_000 });
+		// 先 grant 后切继承（空 DACL 事故定案）：grant 失败时文件仍可访问，不会留空 DACL。
 		spawnSync("icacls", [filePath, "/grant:r", `*${sid}:F`], { windowsHide: true, timeout: 5_000 });
+		spawnSync("icacls", [filePath, "/inheritance:r"], { windowsHide: true, timeout: 5_000 });
 	} catch { /* best effort */ }
 }
 

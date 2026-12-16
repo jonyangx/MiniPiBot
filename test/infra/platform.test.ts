@@ -259,7 +259,7 @@ test("restrictToOwner: posix chmod 0600/0700", { skip: isRoot }, () => {
 	}
 });
 
-test("restrictToOwner: win32 icacls 序列 + SID 注入", () => {
+test("restrictToOwner: win32 icacls 序列——grant 先于切继承（空 DACL 事故定案）+ SID 注入", () => {
 	const calls: Array<{ cmd: string; args: string[] }> = [];
 	const run: SyncRunner = (cmd, args) => {
 		calls.push({ cmd, args });
@@ -267,17 +267,40 @@ test("restrictToOwner: win32 icacls 序列 + SID 注入", () => {
 	};
 	restrictToOwner("C:\\mpb\\.env", { platform: "win32", run, sid: "S-1-5-21-1-2-1001" });
 	assert.deepEqual(calls, [
-		{ cmd: "icacls", args: ["C:\\mpb\\.env", "/inheritance:r"] },
 		{ cmd: "icacls", args: ["C:\\mpb\\.env", "/grant:r", "*S-1-5-21-1-2-1001:F"] },
+		{ cmd: "icacls", args: ["C:\\mpb\\.env", "/inheritance:r"] },
 	]);
 	calls.length = 0;
 	restrictToOwner("C:\\mpb", { platform: "win32", run, sid: "S-1-5-21-1-2-1001", dir: true });
-	assert.equal(calls[1]!.args[2], "*S-1-5-21-1-2-1001:(OI)(CI)F");
+	assert.equal(calls[0]!.args[2], "*S-1-5-21-1-2-1001:(OI)(CI)F");
 });
 
 test("restrictToOwner: win32 icacls 失败 throw", () => {
 	const run: SyncRunner = () => ({ status: 2, stdout: "", stderr: "Access is denied." });
 	assert.throws(() => restrictToOwner("C:\\x", { platform: "win32", run, sid: "S-1-5-21-1" }), /Access is denied/);
+});
+
+/**
+ * 空 DACL 事故回归守卫（BRD-031 R5：真实历史错误，2026-12-15/16 两次复发）：
+ * grant 失败（如 whoami 被 git-bash 遮蔽致 SID 解析失败）时，反序代码已切继承、
+ * 文件留空 DACL 属主也无法打开；新顺序下 grant 先失败即 throw、切继承未执行、文件保持可读。
+ */
+test("restrictToOwner: win32 grant 失败时文件保持可读（空 DACL 回归守卫）", { ...skipUnless(isWindows, "需真实 icacls（win32 宿主）") }, (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-acl-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "secret.txt");
+	fs.writeFileSync(file, "x");
+	// 透传真实 icacls 执行，但 /grant:r 一律模拟失败（SID 解析失败的等价场景）。
+	const real: SyncRunner = (cmd, args, opts) => {
+		const res = spawnSync(cmd, args, { encoding: "utf8", timeout: opts?.timeoutMs ?? 10_000, windowsHide: true });
+		return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+	};
+	const failingGrant: SyncRunner = (cmd, args, opts) =>
+		args.includes("/grant:r") ? { status: 1, stdout: "", stderr: "simulated grant failure" } : real(cmd, args, opts);
+	// grant 被拦截不真正执行，SID 只需语法合法（无需真实 whoami——避免测试环境 PATH/whoami 干扰）。
+	assert.throws(() => restrictToOwner(file, { platform: "win32", sid: "S-1-5-21-999-1-1", run: failingGrant }));
+	// grant 失败 → 切继承未执行 → 文件保持（继承的）ACL 可读；反序代码会在此读到 EACCES/EPERM。
+	assert.equal(fs.readFileSync(file, "utf8"), "x");
 });
 
 test("isOwnerOnly: posix mode 位", { skip: isRoot }, () => {
