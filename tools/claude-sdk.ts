@@ -24,7 +24,16 @@ export type ClaudeSdkOptions = import("@anthropic-ai/claude-agent-sdk").Options;
 
 /** D3：settingSources 显式矩阵——两接入点一致（与 CLI 现状对齐：user+project+local 全加载面）。 */
 export const CLAUDE_SETTING_SOURCES: ("user" | "project" | "local")[] = ["user", "project", "local"];
-export const CLAUDE_DEFAULT_MAX_TURNS = 30;
+/** 最大 agent 轮数默认值：30 对多步编码任务过紧（频繁 `error_max_turns: Reached maximum number of turns (30)`）。 */
+export const CLAUDE_DEFAULT_MAX_TURNS = 200;
+
+/** 读取 MINIPIBOT_CLAUDE_MAX_TURNS（正整数；非法/未设回落默认值）——供未注入 config 的调用点兜底。 */
+export function claudeMaxTurnsFromEnv(): number {
+	const raw = process.env.MINIPIBOT_CLAUDE_MAX_TURNS?.trim();
+	if (!raw) return CLAUDE_DEFAULT_MAX_TURNS;
+	const value = Number(raw);
+	return Number.isInteger(value) && value > 0 ? value : CLAUDE_DEFAULT_MAX_TURNS;
+}
 
 // ---- 懒加载（R5）----
 

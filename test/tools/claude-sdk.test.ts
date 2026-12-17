@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	buildClaudeSdkOptions, summarizeClaudeResultMessage, createClaudeSdkCanUseTool, claudeGateEnabled,
-	setClaudeQueryImplForTests, runClaudeSdkTask, claudeAgentSdkLoaded, CLAUDE_SETTING_SOURCES, CLAUDE_DEFAULT_MAX_TURNS,
+	setClaudeQueryImplForTests, runClaudeSdkTask, claudeAgentSdkLoaded, CLAUDE_SETTING_SOURCES, CLAUDE_DEFAULT_MAX_TURNS, claudeMaxTurnsFromEnv,
 } from "../../tools/claude-sdk.ts";
 
 type GateCall = (toolName: string, input: Record<string, unknown>) => Promise<{ behavior: string; message?: string }>;
@@ -187,5 +187,23 @@ test("BRD-022 D5：claudeGateEnabled 环境开关（不进 config.json）", () =
 	} finally {
 		if (saved === undefined) delete process.env.MINIPIBOT_CLAUDE_GATE;
 		else process.env.MINIPIBOT_CLAUDE_GATE = saved;
+	}
+});
+
+test("BRD-022 回归：claude maxTurns 默认 200 且可由 MINIPIBOT_CLAUDE_MAX_TURNS 覆盖", () => {
+	const saved = process.env.MINIPIBOT_CLAUDE_MAX_TURNS;
+	try {
+		delete process.env.MINIPIBOT_CLAUDE_MAX_TURNS;
+		assert.equal(CLAUDE_DEFAULT_MAX_TURNS, 200, "默认轮数放宽，避免 error_max_turns(30)");
+		assert.equal(claudeMaxTurnsFromEnv(), 200);
+		process.env.MINIPIBOT_CLAUDE_MAX_TURNS = "80";
+		assert.equal(claudeMaxTurnsFromEnv(), 80);
+		process.env.MINIPIBOT_CLAUDE_MAX_TURNS = "abc";
+		assert.equal(claudeMaxTurnsFromEnv(), 200, "非法值回落默认");
+		process.env.MINIPIBOT_CLAUDE_MAX_TURNS = "0";
+		assert.equal(claudeMaxTurnsFromEnv(), 200, "非正数回落默认");
+	} finally {
+		if (saved === undefined) delete process.env.MINIPIBOT_CLAUDE_MAX_TURNS;
+		else process.env.MINIPIBOT_CLAUDE_MAX_TURNS = saved;
 	}
 });

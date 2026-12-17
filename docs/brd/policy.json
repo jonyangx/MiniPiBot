@@ -1,6 +1,10 @@
 {
   "version": 1,
-  "schedule": { "freq": "daily", "at": "03:30", "timezone": "Asia/Shanghai" },
+  "schedule": {
+    "freq": "daily",
+    "at": "17:30",
+    "timezone": "Asia/Shanghai"
+  },
   "gates": {
     "brdRequiresApproval": true,
     "implementationEngine": "claude",
@@ -8,12 +12,19 @@
     "autoImplement": false
   },
   "sources": {
-    "logs": ["~/.minipibot/logs/minipibot.log"],
+    "logs": [
+      "~/.minipibot/logs/minipibot.log"
+    ],
     "logWindowHours": 24,
     "evolutionLedger": "~/.minipibot/evolution.jsonl",
     "git": true,
     "memory": true
   },
-  "notify": { "channel": "wecom", "target": "WECOM_NOTIFY_CHATID" },
-  "retention": { "digestDays": 30 }
+  "notify": {
+    "channel": "wecom",
+    "target": "WECOM_NOTIFY_CHATID"
+  },
+  "retention": {
+    "digestDays": 30
+  }
 }

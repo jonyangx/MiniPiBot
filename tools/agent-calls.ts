@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeSdkGateConfig } from "./claude-sdk.ts";
+import { claudeGateEnabled, claudeMaxTurnsFromEnv, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeSdkGateConfig } from "./claude-sdk.ts";
 
 const MAX_OUTPUT = 20_000;
 const result = (text: string, isError = false) => ({
@@ -90,6 +90,8 @@ export interface ClaudeCodeToolOptions {
 	allowedTools?: string[];
 	/** 任务工作区根目录（默认 <stateDir>/tmp）：未显式指定 workdir 时在此新建任务子目录执行 */
 	taskWorkspace?: string;
+	/** 最大 agent 轮数（缺省读 MINIPIBOT_CLAUDE_MAX_TURNS，再回落 200）。 */
+	maxTurns?: number;
 	timeoutMs?: number;
 	/** 私有运行时解析基座（二进制部署传 stateDir；源码部署可不传）。 */
 	stateDir?: string;
@@ -169,7 +171,7 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 					cwd,
 					prompt: params.task,
 					permissionMode: opts.permissionMode,
-					maxTurns: 30,
+					maxTurns: opts.maxTurns ?? claudeMaxTurnsFromEnv(),
 					allowedTools,
 					canUseTool,
 					timeoutMs: opts.timeoutMs ?? 120_000,

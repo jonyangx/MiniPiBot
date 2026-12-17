@@ -301,6 +301,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT, retentionDays: INT_IN(0, 3650), compactionReserveTokens: INT_IN(2048, 131072) },
+	claude: { maxTurns: POSITIVE_INT },
 	// P1：codemode 编排工具开关（privileged/编码子会话；缺省 true）。groups 由 tool-catalog
 	// readGroupsFromConfig 自行消毒（off|direct|deferred 白名单），schema 不重复校验。
 	tools: { codemode: BOOL },

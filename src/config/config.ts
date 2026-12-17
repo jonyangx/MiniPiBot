@@ -258,6 +258,8 @@ export interface AppConfig {
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
+	/** claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；默认 200） */
+	claudeMaxTurns: number;
 	codingCli?: { claude: string; agy: string; codex?: string };
 	/** ACP 外部编码代理注册表（config.json acp.engines；如 agy / codex 等） */
 	acpEngines?: Record<string, AcpEngineConfig>;
@@ -745,6 +747,7 @@ export function loadConfig(): AppConfig {
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
+		claudeMaxTurns: layeredInt("MINIPIBOT_CLAUDE_MAX_TURNS", "claude", "maxTurns", 200),
 		fetchDnsServers: envf("MINIPIBOT_FETCH_DNS_SERVERS", "").split(",").map((server) => server.trim()).filter(Boolean),
 		codingCli: {
 			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),

@@ -330,6 +330,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_CODING_CLAUDE_BIN` / `_AGY_BIN` / `_CODEX_BIN` | 空 | claude=SDK 逃生舱（不再必填）；agy/codex=CLI 兜底路径 |
 | `MINIPIBOT_CLAUDE_GATE` | `0` | `1`=claude 两接入点撤 Bash 预授权改 canUseTool 门禁缝（reviewer ask fail-closed 拒） |
 | `MINIPIBOT_CLAUDE_WORKDIRS` / `_ALLOWED_TOOLS` | 空 / `Bash` | claude_code 工作目录白名单 / 额外预授权工具 |
+| `MINIPIBOT_CLAUDE_MAX_TURNS` | `200` | claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；config.json `claude.maxTurns` 同义） |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开轮转阈值 |
 | `MINIPIBOT_SESSION_RETENTION_DAYS` | `90` | 会话目录保留天数（0=关；config.json `session.retentionDays` 同义） |
 | `MINIPIBOT_CODING_TASK_RETENTION_DAYS` / `_MAX_PER_CHAT` | `30` / `10` | 编码任务记录保留天数（0=关；config.json `codingTasks.retentionDays`）/ 每 chat 上限（超限淘汰最旧已完成） |

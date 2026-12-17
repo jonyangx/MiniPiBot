@@ -47,7 +47,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 	a2aSkills: [],
 	gatewayToken: "", gatewayMaxConcurrency: 1, gatewayRateLimit: 60, gatewayRequestTimeoutMs: 600000, gatewaySkills: [], gatewayAllowedOrigins: [],
 	mcpServerPort: 0, mcpServerBind: "127.0.0.1", mcpServerToken: "", mcpSkills: [], mcpExposePrompts: false,
-	claudeWorkdirs: [], claudeAllowedTools: ["Bash"],
+	claudeWorkdirs: [], claudeAllowedTools: ["Bash"], claudeMaxTurns: 200,
 	acpEngines: {},
 	webSearchProvider: "none", webSearchBaseUrl: "", webSearchApiKeyEnv: "", webSearchMaxResults: 5, webExtractMaxUrls: 3,
 	jobsMaxActive: 4, jobsTimeoutMs: 600_000, jobsRingBufferBytes: 512 * 1024, jobsSpillEnabled: true,

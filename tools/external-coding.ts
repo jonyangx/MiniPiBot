@@ -68,7 +68,7 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 		cwd: fs.realpathSync(root),
 		prompt: input,
 		permissionMode: "acceptEdits",
-		maxTurns: 30,
+		maxTurns: config.claudeMaxTurns,
 		allowedTools: gateOn ? config.claudeAllowedTools.filter((t) => !t.startsWith("Bash")) : config.claudeAllowedTools,
 		canUseTool: gateOn ? createClaudeSdkCanUseTool({
 			allowlist: config.bashAllowlist,
