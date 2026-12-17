@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "schedule": { "freq": "daily", "at": "03:30", "timezone": "Asia/Shanghai" },
+  "gates": {
+    "brdRequiresApproval": true,
+    "implementationEngine": "claude",
+    "implementationTrigger": "/code --engine claude <brd-path>",
+    "autoImplement": false
+  },
+  "sources": {
+    "logs": ["~/.minipibot/logs/minipibot.log"],
+    "logWindowHours": 24,
+    "evolutionLedger": "~/.minipibot/evolution.jsonl",
+    "git": true,
+    "memory": true
+  },
+  "notify": { "channel": "wecom", "target": "WECOM_NOTIFY_CHATID" },
+  "retention": { "digestDays": 30 }
+}
