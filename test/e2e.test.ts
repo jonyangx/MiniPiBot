@@ -303,12 +303,12 @@ test("e2e: 审批模式将白名单外命令转为跨轮批准（管理员单聊
 		const prompt = await execute("id", { command: "ls -la" });
 		assert.match(prompt.content[0].text, /\/approve/);
 		assert.deepEqual(executed, []);
-		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /ran:ls -la/);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve"))?.reply ?? "", /ran:ls -la/);
 		assert.deepEqual(executed, ["ls -la"]);
 		// 一次性作用域：同命令再次执行需重新批准
 		assert.match((await execute("id", { command: "ls -la" })).content[0].text, /\/approve/);
 		assert.deepEqual(executed, ["ls -la"]);
-		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session")) ?? "", /ran:ls -la/);
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve session"))?.reply ?? "", /ran:ls -la/);
 		assert.deepEqual(executed, ["ls -la", "ls -la"]);
 		// 会话作用域：同命令免批，由 bash 工具直行（不经 Gate 执行器）
 		const third = await execute("id", { command: "ls -la" });
@@ -415,20 +415,23 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 		const execute = tool.execute as unknown as
 			(id: string, params: { script: string; goal: string }) => Promise<{ content: { text: string }[] }>;
 		assert.match(session.systemPrompt, /脚本执行异常时/);
+		assert.match(session.systemPrompt, /先说明理由并询问用户/, "回复规则：影响结果的参数须先询问用户");
+		assert.match(session.systemPrompt, /不要转贴完整文档或重复日志/, "回复规则：汇报保持简短");
 		const card = await execute("id", { script: "cat missing-input > report.txt", goal: "报告包含 approval-flow-ok" });
 		assert.match(card.content[0].text, /想执行以下脚本，需要你的确认/);
 		assert.match(card.content[0].text, /```bash/);
 		assert.equal(existsSync(outputFile), false, "审批前没有产物");
 		const failed = await gate.handleText({ ...meta, chatKey: key }, "/approve");
-		assert.match(failed ?? "", /退出码 1/);
-		assert.match(failed ?? "", /输入文件不存在，直接生成并检查报告/);
-		assert.ok(failed?.includes(revised));
+		assert.match(failed?.reply ?? "", /退出码 1/);
+		assert.match(failed?.reply ?? "", /输入文件不存在，直接生成并检查报告/);
+		assert.ok(failed?.reply.includes(revised));
 		assert.match(repairPrompts[0]!, /报告包含 approval-flow-ok/);
-		assert.match(repairPrompts[0]!, /missing-input.*No such file/);
+		// 系统 locale 决定 cat 报错文案（en: "No such file"，C.UTF-8: 中文）——两式都接受。
+		assert.match(repairPrompts[0]!, /missing-input.*(No such file|没有那个文件或目录)/);
 		assert.equal(readFileSync(outputFile, "utf8"), "", "修订稿在再次批准前尚未执行");
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
-		assert.match(reply ?? "", /脚本已执行完成/);
-		assert.match(reply ?? "", /approval-flow-ok/);
+		assert.match(reply?.reply ?? "", /脚本已执行完成/);
+		assert.match(reply?.reply ?? "", /approval-flow-ok/);
 		assert.equal(readFileSync(outputFile, "utf8"), "approval-flow-ok\n");
 		assert.equal(repairPrompts.length, 1);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
@@ -603,7 +606,7 @@ test("e2e: 去沙箱后编码 bash 门禁——敏感/硬拒文本拒绝；审�
 		assert.doesNotMatch(JSON.stringify(card), /coding-e2e-gated", "exitCode":0|coding-e2e-gated\n?"/, "卡轮不执行命令");
 		// 4) 用户 /approve → gate.execute 执行（shell 直跑）
 		const reply = await gate.handleText({ ...meta, chatKey: key }, "/approve");
-		assert.match(reply ?? "", /ran:echo coding-e2e-gated/);
+		assert.match(reply?.reply ?? "", /ran:echo coding-e2e-gated/);
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 

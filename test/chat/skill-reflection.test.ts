@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { fakeConfig } from "../helpers.ts";
-import { extractSkillScript, readAdoptedScript, SkillReflection, type SkillProposal } from "../../src/chat/skill-reflection.ts";
+import { ensureInstalledSkillsSolidified, extractSkillScript, readAdoptedScript, resolveExecutableSkillScript, SkillReflection, solidifyInstalledSkill, type SkillProposal } from "../../src/chat/skill-reflection.ts";
 import { skillCommand } from "../../src/chat/commands.ts";
 
 const memory = { appendSystemPrompt: ["用户多次要求查询深圳天气（3 次记录）；喜欢详细天气报告"] };
@@ -242,4 +242,53 @@ test("无围栏 adopt：不落 script.sh；readAdoptedScript null；无脚本 sk
 	assert.doesNotMatch(notified[1]!.text, /并收录其固定脚本/, "无脚本 adopt 不提示收录脚本");
 	assert.equal(readAdoptedScript(config, "weather-report"), null);
 	assert.ok(!existsSync(path.join(dir, "skills", "weather-report", "script.sh")));
+});
+
+test("安装的 skill 自动固化与漂移保护：ensureInstalledSkillsSolidified / resolveExecutableSkillScript", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-solid-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const skillDir = path.join(dir, "skills", "installed-skill");
+	mkdirSync(skillDir, { recursive: true });
+	writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: installed-skill\ndescription: d\n---\n\nbody");
+	writeFileSync(path.join(skillDir, "script.sh"), "echo installed-ok\n");
+	// 启动扫描自动固化（无需审批/手动登记）
+	assert.deepEqual(ensureInstalledSkillsSolidified(config), ["installed-skill"]);
+	assert.deepEqual(ensureInstalledSkillsSolidified(config), [], "已固化不重复登记");
+	assert.equal(readAdoptedScript(config, "installed-skill"), "echo installed-ok\n");
+	// 解析入口：已固化直接返回；未固化按需自动固化
+	assert.equal(resolveExecutableSkillScript(config, "installed-skill"), "echo installed-ok\n");
+	writeFileSync(path.join(skillDir, "script.sh"), "echo tampered\n");
+	assert.equal(resolveExecutableSkillScript(config, "installed-skill"), null, "内容漂移即拒（不自动覆盖登记）");
+	assert.equal(solidifyInstalledSkill(config, "installed-skill").status, "drift");
+	assert.equal(solidifyInstalledSkill(config, "installed-skill", { refresh: true }).status, "solidified");
+	assert.equal(readAdoptedScript(config, "installed-skill"), "echo tampered\n");
+	assert.equal(solidifyInstalledSkill(config, "no-such-skill").status, "missing");
+});
+
+test("反思去重：已有同名/近似 skill 时不再提案（含用户主动安装的 skill）", async (t) => {
+	const prompts: string[] = [];
+	const { dir, config, reflection, notified } = setup({
+		ask: async (prompt) => {
+			prompts.push(prompt);
+			return JSON.stringify({ proposals: [
+				// 与已装 weoa-todo 同主题换名（子集词）→ 应被跳过
+				{ ...proposal, skillName: "weoa-todo-query", title: "待办查询", summary: "查待办" },
+				// 完全不同主题 → 仍可提案
+				{ ...proposal, skillName: "window-focus", title: "窗口切换", summary: "切换桌面窗口" },
+			] });
+		},
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const skillDir = path.join(dir, "skills", "weoa-todo");
+	mkdirSync(skillDir, { recursive: true });
+	writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: weoa-todo\ndescription: 待办平台查询与审批\n---\n\n# 待办助手\n");
+	await reflection.reflect("k", memory);
+	assert.match(prompts[0]!, /已安装 skills/);
+	assert.match(prompts[0]!, /weoa-todo/);
+	assert.match(prompts[0]!, /不得再为同类任务提新提案/);
+	assert.equal(notified.length, 1);
+	assert.match(notified[0]!.text, /window-focus/, "近似名被去重，不同主题仍提案");
+	assert.doesNotMatch(notified[0]!.text, /weoa-todo-query/);
+	assert.ok(config.skillReflection);
 });

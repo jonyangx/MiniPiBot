@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { readAdoptedScript, stripFrontmatter } from "../chat/skill-reflection.ts";
+import { resolveExecutableSkillScript, stripFrontmatter } from "../chat/skill-reflection.ts";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
 
@@ -95,13 +95,13 @@ const agentMessage = (text: string): { kind: "message"; role: "agent"; messageId
 });
 
 /**
- * 生产 skill 解析器：先读已采纳固定脚本（readAdoptedScript 含 sha256 哈希校验，
+ * 生产 skill 解析器：先读已采纳/已固化固定脚本（resolveExecutableSkillScript 含 sha256 哈希校验，
  * 内容漂移即 null——回落 prompt 形态），否则读 SKILL.md 正文（剥 frontmatter）。
  */
 export function createFileSkillResolver(config: AppConfig): SkillResolver {
 	return (name) => {
 		if (!SKILL_NAME_RE.test(name)) return null;
-		const script = readAdoptedScript(config, name);
+		const script = resolveExecutableSkillScript(config, name);
 		if (script !== null) return { kind: "script", script };
 		try {
 			const raw = fs.readFileSync(path.join(config.stateDir, "skills", name, "SKILL.md"), "utf8").trim();

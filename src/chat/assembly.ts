@@ -3,7 +3,7 @@ import { createBotSession, openChatSessionManager, persistNewChatSession, runTur
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { createMemoryScope } from "./memory.ts";
-import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./skill-reflection.ts";
+import { adoptedSkillsPrompt, resolveExecutableSkillScript, type SkillReflection } from "./skill-reflection.ts";
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
@@ -188,15 +188,15 @@ export async function createChatResource(
 					{ kind: "script", goal },
 				),
 			}));
-			// 已采纳 skill 固定脚本：采纳即审批（哈希绑定防内容漂移），执行免审批；
-			// 敏感/硬拒扫描仍生效（采纳不免除），注入范围与 run_shell_script 相同。
+			// 已采纳 / 用户安装（自动固化）skill 的固定脚本：哈希绑定防内容漂移，执行免审批；
+			// 敏感/硬拒扫描仍生效（不免除），注入范围与 run_shell_script 相同。
 			tools.push(createRunAdoptedSkillTool({
 				tmpDir: config.tmpDir,
 				cwd: config.stateDir,
 				timeoutMs: config.turnTimeoutMs,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
-				resolveScript: (name) => readAdoptedScript(config, name),
+				resolveScript: (name) => resolveExecutableSkillScript(config, name),
 			}));
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };

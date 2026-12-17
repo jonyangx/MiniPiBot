@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { AppConfig } from "../config/config.ts";
 import { ICON } from "./ui.ts";
 import { log } from "../infra/logger.ts";
+import { parseSkillFrontmatter, solidifyInstalledSkill } from "./skill-reflection.ts";
 
 const execFileP = promisify(execFile);
 
@@ -19,28 +20,12 @@ const MAX_SKILL_FILE_BYTES = 512 * 1024;
 const MAX_SKILL_TOTAL_BYTES = 2 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 60_000;
 
-/** 解析 SKILL.md frontmatter 的 name/description（宽松：仅取 yaml 头两个标量字段）。 */
-function parseFrontmatter(text: string): { name?: string; description?: string } {
-	if (!text.startsWith("---")) return {};
-	const end = text.indexOf("\n---", 3);
-	if (end < 0) return {};
-	const head = text.slice(3, end);
-	const out: { name?: string; description?: string } = {};
-	for (const line of head.split("\n")) {
-		const m = /^([\w-]+):\s*(.*)$/.exec(line.trim());
-		if (!m) continue;
-		if (m[1] === "name" && !out.name) out.name = m[2].trim();
-		if (m[1] === "description" && !out.description) out.description = m[2].trim();
-	}
-	return out;
-}
-
 /** 在源目录中定位 SKILL.md：根目录优先，否则唯一子目录；多候选/无候选报错。 */
 async function locateSkillRoot(source: string): Promise<{ root: string; frontmatter: { name?: string; description?: string } } | null> {
 	const tryDir = async (dir: string) => {
 		try {
 			const text = await fsp.readFile(path.join(dir, "SKILL.md"), "utf8");
-			return { dir, frontmatter: parseFrontmatter(text) };
+			return { dir, frontmatter: parseSkillFrontmatter(text) };
 		} catch { return null; }
 	};
 	const direct = await tryDir(source);
@@ -92,8 +77,9 @@ async function copySkillFiles(source: string, target: string): Promise<Array<{ n
  * 目标：`<stateDir>/skills/<name>/`（MiniPiBot 唯一技能发现路径——装别处 SDK 读不到）。
  *
  * 安全模型（对齐 Hermes 安装报告；与既有边界一致）：
- * - 安装 = 文件复制：run_adopted_skill 的 script.sh 免审批执行只对「反思采纳」
- *   （skill-proposals.json 记录）生效，外部安装的 skill 无脚本执行路径；
+ * - 安装 = 文件复制：用户明示安装即审阅；若 skill 自带固定脚本 script.sh，安装时即
+ *   登记哈希（solidified）——与反思采纳同一「已审阅」信任模型，免审批执行、内容漂移即拒；
+ *   无 script.sh 的 skill 只有提示态（SKILL.md），无执行面；
  * - git clone 不执行远程内容（hooks 只在本地操作时跑）；跳过 .git 与 .gitignore；
  * - SKILL.md 是提示材料（进新会话系统提示）——用户明示安装即审阅责任（同采纳信任模型），
  *   报告列出全部文件 + SHA-256 指纹与 frontmatter 身份供核对；
@@ -140,6 +126,17 @@ export async function installSkill(config: AppConfig, source: string): Promise<s
 			return `${ICON.warn} 源目录没有可安装的文件。`;
 		}
 		log.info("[skill-install] installed", { name, files: files.length });
+		// 6) 自动固化：用户明示安装即审阅；skill 若自带固定脚本 script.sh，直接哈希 pin 登记
+		// （免审批执行的信任依据同反思采纳；找不到 script.sh 则仅作提示流程，无执行面）。
+		const solid = solidifyInstalledSkill(config, name);
+		const solidifyNote = solid.status === "solidified"
+			? `⚡ 已自动固化：检测到 script.sh，已登记哈希（免审批执行，内容漂移即拒）。`
+			: solid.status === "already"
+				? `⚡ 已固化：script.sh 哈希与登记一致（免审批执行）。`
+				: solid.status === "drift"
+					? `${ICON.warn} script.sh 与已登记哈希不一致——未覆盖；如需更新执行版本请发 /skill solidify ${name} --refresh。`
+					: "";
+		if (solidifyNote) log.info("[skill-install] solidified", { name, status: solid.status });
 		// 5) Hermes 式安装报告
 		const lines = [
 			`${ICON.ok} 装好了，已校验可用。`,
@@ -153,7 +150,8 @@ export async function installSkill(config: AppConfig, source: string): Promise<s
 		const existing = (await fsp.readdir(skillsRoot, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name).filter((n) => n !== name);
 		lines.push("", `⚙️ 冲突检查：无同名副本${existing.length ? `（其余已装 skills：${existing.join("、")}）` : ""}。`);
 		lines.push("", "🔄 会话生效：新会话自动加载（发 /new 立即生效）。当前会话的技能清单是启动时注入的快照，不含新 skill——安装后建议 /new 开新会话再使用。");
-		lines.push("", `${ICON.warn} 提示：SKILL.md 内容会进入后续会话的系统提示；它没有脚本执行面（免审批脚本执行仅限「反思采纳」的 skill），请自行确认来源可信。`);
+		if (solidifyNote) lines.push("", solidifyNote);
+		lines.push("", `${ICON.warn} 提示：SKILL.md 内容会进入后续会话的系统提示；${solid.status === "solidified" || solid.status === "already" ? "脚本执行已按哈希绑定（内容漂移即拒），" : "它没有固定脚本执行面，"}请自行确认来源可信。`);
 		return lines.join("\n");
 	} catch (error) {
 		const message = (error as Error).message?.slice(0, 300) ?? "未知错误";

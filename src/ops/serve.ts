@@ -20,7 +20,7 @@ import { parseSystemCommand, readAppVersion, sourceUpdateDeps, systemCommandRepl
 import { withRuntimeLock } from "./pi-runtime.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, pairingCommand, skillCommand } from "../chat/commands.ts";
-import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
+import { reflectionAsk, SkillReflection, ensureInstalledSkillsSolidified } from "../chat/skill-reflection.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { Postmortem, recordFailure } from "../chat/postmortem.ts";
@@ -136,6 +136,13 @@ export async function serveMain(): Promise<void> {
 	};
 	// 自我进化（P0/P1）：SOUL 人格 + 纠错学习 + 承诺跟踪 + 失败复盘。
 	ensureSoul(config);
+	// 启动自动固化：已安装 skill 若带 script.sh 且未登记哈希，直接登记（免审批执行的信任依据）。
+	try {
+		const solidified = ensureInstalledSkillsSolidified(config);
+		if (solidified.length) log.info("[skill-solidify] auto-solidified installed skills", { skills: solidified });
+	} catch (err) {
+		log.warn("[skill-solidify] 启动自动固化失败:", (err as Error).message);
+	}
 	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	const commitments = new CommitmentTracker({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	const postmortem = new Postmortem({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
@@ -250,8 +257,18 @@ ${instruction}`),
 		if (stopping) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		const started = Date.now();
 		try {
-			const approvalReply = await approvalGate?.handleText(m, m.text);
-			if (approvalReply != null) return approvalReply;
+			const approval = await approvalGate?.handleText(m, m.text);
+			if (approval != null) {
+				if (approval.continueWith) {
+					// 审批断链修复（2026-12）：放行执行结果此前只直答给用户，模型不知道已批准、拿不到
+					// 输出，多步任务在每次审批处断链（重提同一脚本死循环）。现将结果以 [系统] 消息回流
+					// 模型会话并自动续轮，续轮答复追加在回执之后一并发送。
+					const answer = await router.handle(m.chatKey, approval.continueWith, m);
+					emitHook({ event: "turn_end", text: approval.continueWith, answer, chatKey: m.chatKey, isGroup: m.isGroup });
+					return `${approval.reply}\n\n${answer}`;
+				}
+				return approval.reply;
+			}
 			const scheduledReply = await workflows?.handleText(m, m.text);
 			if (scheduledReply != null) return scheduledReply;
 			const attachmentReply = await inbox?.handleText(m, m.text);

@@ -10,6 +10,13 @@ export interface ApprovalMessage {
 	isGroup: boolean;
 }
 
+/** /approve 系列的宿主直答回执；continueWith 非空时 serve 将其作为 [系统] 消息回流模型会话并自动续轮。 */
+export interface ApprovalReply {
+	reply: string;
+	/** 审批事件（放行执行结果 / 用户拒绝）注入模型会话的文本；管理性直答（list/clear/落空/超时）不带。 */
+	continueWith?: string;
+}
+
 export interface ApprovalGateOptions {
 	stateDir: string;
 	isAllowed: (meta: ApprovalMessage) => boolean;
@@ -39,6 +46,17 @@ const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_ALWAYS = 100;
 const MAX_COMMAND_DISPLAY = 400;
 const MAX_SCRIPT_REPAIRS = 2;
+
+/** 回流消息里待执行命令/脚本的展示截断（与审批卡同款口径）。 */
+function pendingDisplay(pending: { command: string; kind: "command" | "script" }): string {
+	return pending.command.slice(0, pending.kind === "script" ? MAX_SCRIPT_DISPLAY : MAX_COMMAND_DISPLAY);
+}
+
+function scopeLabel(scope: string): string {
+	if (scope === "session") return "会话作用域";
+	if (scope === "always") return "永久作用域";
+	return "仅本次";
+}
 
 function normalizeCommand(command: string): string {
 	return command.trim().replace(/\s+/g, " ").slice(0, 2048);
@@ -148,31 +166,40 @@ export class ApprovalGate {
 		return kind === "script" ? scriptApprovalCard(normalized, false, opts?.why, ttl) : approvalCard(normalized, opts?.why, ttl);
 	}
 
-	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。 */
-	async handleText(meta: ApprovalMessage, text: string): Promise<string | null> {
+	/** 处理 /approve、/approve session|always、/deny、/approvals list|clear；其余返回 null 走正常路由。
+	 * 2026-12 修复（审批断链）：放行执行结果此前只作为直答回复发给用户——模型不知道已批准、拿不到
+	 * 输出，多步任务在每次审批处断链（用户须手动「继续」且模型仍看不到结果）。现放行/拒绝以
+	 * continueWith 回流，serve 将其注入模型会话续轮；管理性直答（list/clear/落空/超时）不触发续轮。 */
+	async handleText(meta: ApprovalMessage, text: string): Promise<ApprovalReply | null> {
 		const input = text.trim();
 		if (!input.startsWith("/")) return null;
 		if (!this.options.isAllowed(meta)) return null;
 		const match = /^\/approve(?<scope> session| always)?$|^\/deny$|^\/approvals(?:\s+(?<sub>list|clear))?$/i.exec(input);
 		if (!match) return null;
-		if (input.toLowerCase().startsWith("/approvals")) return this.handleApprovalsList((match.groups?.sub ?? "list").toLowerCase());
+		if (input.toLowerCase().startsWith("/approvals")) {
+			return { reply: this.handleApprovalsList((match.groups?.sub ?? "list").toLowerCase()) };
+		}
 		const pending = this.pending.get(meta.chatKey);
 		if (input.toLowerCase() === "/deny") {
-			if (!pending) return `${ICON.info} 当前没有待批准的命令。`;
+			if (!pending) return { reply: `${ICON.info} 当前没有待批准的命令。` };
 			this.pending.delete(meta.chatKey);
-			return `${ICON.ok} 已取消该命令，未执行。`;
+			const label = pending.kind === "script" ? "脚本" : "命令";
+			return {
+				reply: `${ICON.ok} 已取消该命令，未执行。`,
+				continueWith: `[系统] 用户拒绝了该${label}的执行（未运行）：\n${pendingDisplay(pending)}`,
+			};
 		}
 		if (!pending) {
 			// sweep（60s sweeper）已清过期 pending：用户晚于 TTL 回复时给解释性文案（2026-12 修复）。
 			const expiredAt = this.lastExpired.get(meta.chatKey);
 			if (expiredAt !== undefined && this.now() - expiredAt < 10 * 60_000) {
-				return `${ICON.warn} 该审批已超时自动取消（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒内未批准），命令未执行。请重新发起命令后再批准。`;
+				return { reply: `${ICON.warn} 该审批已超时自动取消（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒内未批准），命令未执行。请重新发起命令后再批准。` };
 			}
-			return `${ICON.info} 当前没有待批准的命令。`;
+			return { reply: `${ICON.info} 当前没有待批准的命令。` };
 		}
 		if (this.now() >= pending.expires) {
 			this.pending.delete(meta.chatKey);
-			return `${ICON.warn} 批准已超时（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒），命令未执行。请重新发起命令后再批准。`;
+			return { reply: `${ICON.warn} 批准已超时（${Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000)} 秒），命令未执行。请重新发起命令后再批准。` };
 		}
 		this.pending.delete(meta.chatKey);
 		const scope = (match.groups?.scope ?? "").trim().toLowerCase();
@@ -188,7 +215,13 @@ export class ApprovalGate {
 				this.saveAlways();
 			}
 		}
-		return this.track(this.run(meta, pending));
+		// 审批结果回流（2026-12 修复）：执行回执发用户的同时，以 [系统] 消息携带命令与完整输出
+		// 回流模型会话——serve 据此自动续轮，模型据此继续原任务（含失败/诊断/修订卡文本）。
+		const executed = await this.track(this.run(meta, pending));
+		return {
+			reply: executed,
+			continueWith: `[系统] 用户已批准执行（${scopeLabel(scope)}）：\n${pendingDisplay(pending)}\n\n执行结果：\n${executed}`,
+		};
 	}
 
 	private handleApprovalsList(sub: string): string {
