@@ -120,3 +120,24 @@ test("withWorkspaceRootLock nests distinct roots in one chain and serializes ree
 	assert.equal(existsSync(lockFileFor(state, wsA.root())), false);
 	assert.equal(existsSync(lockFileFor(state, wsB.root())), false);
 });
+
+test("stale workspace lock recovery: dead owner PID lock is cleared, live owner lock still fails fast", async (t) => {
+	const dir = fixture(t);
+	const state = path.join(dir, "state");
+	const project = path.join(dir, "project");
+	mkdirSync(state);
+	mkdirSync(project);
+	writeFileSync(path.join(state, "workspaces.json"), JSON.stringify({ workspaces: { project, state } }));
+	const ws = new CodingWorkspace(fakeConfig(state), "stale");
+	ws.select("project");
+	const lockFile = lockFileFor(state, ws.root());
+	mkdirSync(path.dirname(lockFile), { recursive: true });
+	// 陈旧锁：持有者 PID 已不存在（异常退出/强杀未清理）→ 自动清锁并成功获取。
+	writeFileSync(lockFile, "999999999\n", { mode: 0o600 });
+	assert.equal(await ws.run(async () => "recovered"), "recovered");
+	assert.equal(existsSync(lockFile), false, "锁随正常释放删除");
+	// 存活持有者锁（本测试进程 pid）：仍 fail-fast。
+	writeFileSync(lockFile, `${process.pid}\n`, { mode: 0o600 });
+	await assert.rejects(ws.run(async () => "blocked"), /已有任务运行/);
+	rmSync(lockFile, { force: true });
+});

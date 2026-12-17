@@ -137,6 +137,29 @@ function closeRootLock(handle: RootLockHandle): void {
 	catch (error) { log.warn("[coding] workspace lock cleanup failed", error); }
 }
 
+/** 进程是否仍存活（POSIX kill(pid,0)；Windows 退化为文件存在判断，避免误清在途锁）。 */
+function processAlive(pid: number): boolean {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	if (process.platform === "win32") return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/** 读取锁文件记录的持有者 PID；无法解析返回 undefined。 */
+function readLockPid(lockPath: string): number | undefined {
+	try {
+		const raw = fs.readFileSync(lockPath, "utf8").trim();
+		const pid = Number(raw);
+		return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export async function withWorkspaceRootLock<T>(stateDir: string, root: string, action: (root: string) => Promise<T>): Promise<T> {
 	const lockDir = path.join(stateDir, "coding-locks");
 	fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
@@ -153,11 +176,26 @@ export async function withWorkspaceRootLock<T>(stateDir: string, root: string, a
 			if (held.depth === 0) closeRootLock(held);
 		}
 	}
-	try { fs.writeFileSync(lockPath, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); }
-	catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("工作区已有任务运行，请稍后重试。");
-		throw error;
+	// 陈旧锁恢复：持有者进程已不存在（上次异常退出/强杀未清理）→ 清掉陈旧锁并重试一次，
+	// 避免工作区被旧 PID 永久锁死（「处理消息时出错」循环）。仅当锁内 PID 明确不存活才清——
+	// 本进程自持锁（前面已走重入分支）或他进程在途锁照旧 EEXIST fail-fast。
+	let acquired = false;
+	for (let attempt = 0; attempt < 2 && !acquired; attempt++) {
+		try {
+			fs.writeFileSync(lockPath, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+			acquired = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const owner = readLockPid(lockPath);
+			if (owner === undefined || !processAlive(owner)) {
+				log.warn("[coding] removing stale workspace lock", { lockPath, owner });
+				try { fs.rmSync(lockPath, { force: true }); } catch { /* 竞争清锁失败：下一轮重试 */ }
+				continue;
+			}
+			throw new Error("工作区已有任务运行，请稍后重试。");
+		}
 	}
+	if (!acquired) throw new Error("工作区已有任务运行，请稍后重试。");
 	const handle: RootLockHandle = { lockPath, depth: 1, tail: Promise.resolve(), closed: false };
 	const store = rootLockScope.getStore();
 	store?.set(lockPath, handle);
