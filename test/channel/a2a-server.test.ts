@@ -217,9 +217,14 @@ test("生产 skill 解析器：script 哈希校验优先、SKILL.md 正文剥 fr
 	assert.equal(fileSkillDescription(config, "skill-a"), "描述甲");
 	writeFileSync(path.join(dir, "skills", "skill-a", "SKILL.md"), `---\nname: skill-a\n---\n\n首行摘要\n`);
 	assert.equal(fileSkillDescription(config, "skill-a"), "首行摘要");
-	// script 哈希校验路径（readAdoptedScript 在 skill-proposals.json 无记录时返回 null → 回落 prompt）
+	// script 解析路径：已安装 skill 带 script.sh 时按需自动固化（哈希 pin）→ script 形态；
+	// 内容漂移（被改写）后哈希不匹配 → 回落 prompt 形态（不执行漂移脚本）。
 	const script = "#!/bin/bash\necho hi\n";
 	writeFileSync(path.join(dir, "skills", "skill-a", "script.sh"), script);
-	const stillPrompt = resolver("skill-a");
-	assert.equal(stillPrompt?.kind, "prompt", "未采纳（无 pin）的 script.sh 不构成 script skill");
+	const asScript = resolver("skill-a");
+	assert.equal(asScript?.kind, "script", "带 script.sh 的已安装 skill 自动固化后按 script 形态解析");
+	assert.equal(asScript?.script, script);
+	writeFileSync(path.join(dir, "skills", "skill-a", "script.sh"), "#!/bin/bash\necho tampered\n");
+	const drifted = resolver("skill-a");
+	assert.equal(drifted?.kind, "prompt", "script.sh 内容漂移 → 哈希不匹配 → 回落 prompt（不执行）");
 });

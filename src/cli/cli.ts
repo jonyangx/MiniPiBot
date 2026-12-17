@@ -13,7 +13,7 @@ import type { ProgressSink } from "../chat/progress.ts";
 import type { ChatMeta } from "../chat/router.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { defaultCommands, skillCommand } from "../chat/commands.ts";
-import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
+import { reflectionAsk, SkillReflection, ensureInstalledSkillsSolidified } from "../chat/skill-reflection.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { Postmortem, recordFailure } from "../chat/postmortem.ts";
@@ -215,6 +215,7 @@ async function runChat(config: AppConfig): Promise<number> {
 	const toolset = buildChatToolset(config);
 	// 自我进化（终端形态同样生效）：SOUL/纠错/承诺/复盘，通知打印终端。
 	ensureSoul(config);
+	try { ensureInstalledSkillsSolidified(config); } catch (err) { log.warn("[skill-solidify] 自动固化失败:", (err as Error).message); }
 	const notifyTerminal = async (_chatKey: string, text: string) => { process.stdout.write(`
 ${text}
 `); };

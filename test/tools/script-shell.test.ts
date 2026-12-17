@@ -64,6 +64,15 @@ test("runShellScript: 非零退出码回报；敏感/硬拒执行前再拒（纵
 	assert.match(await runShellScript(guarded, "cat ~/.env"), /敏感目标/);
 });
 
+test("runShellScript: 失败回执折叠连续重复行（重复堆栈只保留一次）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const out = await runShellScript(shellOpts(dir), "echo SAME-ERROR >&2; echo SAME-ERROR >&2; echo SAME-ERROR >&2; exit 1");
+	assert.match(out, /退出码 1/);
+	assert.match(out, /重复 2 次，已折叠/);
+	assert.equal(out.split("SAME-ERROR").length - 1, 1, "重复行只应出现一次");
+});
+
 test("脚本诊断保留原因并拦截命中硬拒或敏感规则的修订稿", async () => {
 	for (const script of ["dd if=/dev/zero of=x", "cat ~/.env"]) {
 		const repair = createScriptRepair(async () => JSON.stringify({ diagnosis: "原始命令没有产生预期结果", script }), {
