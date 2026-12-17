@@ -909,6 +909,7 @@ export function createShellTaskTool(opts: { runner: ShellTaskRunner; chatKey: st
 			"简单查询直接用 run_whitelisted_command 的最小只读检查；诊断请求止于结论——后续变更必须有用户明确请求。",
 			"多步任务用 shell_task：goal 写清目标与验收口径；步骤声明 dependsOn 与 check（变更步配 verifyCommand 只读复核）。诊断任务（kind=diagnosis）只接受内置只读命令。",
 			"被审批拒绝、硬拒或敏感命中的请求禁止换工具、拆段或改写重试；有副作用的尝试失败或中断后先核对现场，未确认前不要重放写操作。",
+			"步骤输出仅供你分析：回复用户只给关键摘要（结论、关键数值、异常），不要原样返回 JSON/Markdown 原文，也不要展示中间结果或临时文件。",
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {

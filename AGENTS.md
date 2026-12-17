@@ -209,7 +209,7 @@ const { session } = await createAgentSession();
 **能力说明与输出规范**
 
 - CAPABILITY_HINT：无工具会话（群聊/普通单聊）注入能力边界——不得编造实时信息、不得把可执行脚本交给用户、引导配对。
-- SHELL_OUTPUT_REPORT_RULE：命令结果原样进模型上下文，但**给用户的回复只给结论**（例外：用户明确要原始输出）；审批直答宿主侧同纪律（成功只发简短回执，输出经 modelResult 进结局 note）。
+- SHELL_OUTPUT_REPORT_RULE：skill / CLI / shell 执行结果原样进模型上下文，但**给用户的回复只给关键摘要**——不返回原始 JSON/完整 Markdown 原文，不展示临时结果/中间文件/临时路径（例外：用户明确要原始输出）；审批直答宿主侧同纪律（成功只发简短回执，失败只补关键摘要行，输出经 modelResult 进结局 note；摘要自动剔除 /tmp 等临时路径）；bash/script/skill_view/shell_task 工具 promptGuidelines 同步要求。
 - `/status` 含 Trust 行（信任档位自查）；memory 初始化失败会使该单聊本轮失败（scope 目录惰性创建）。
 
 ### 日志与临时目录

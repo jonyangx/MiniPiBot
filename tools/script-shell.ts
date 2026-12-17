@@ -205,6 +205,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 		promptGuidelines: [
 			"需要 shell 脚本完成复杂任务时，用 run_shell_script 提交完整脚本和可验证的预期结果 goal（用户审批后自动执行）。为关键步骤检查退出状态和最终产物。",
 			"脚本执行异常时，结合退出码和输出定位问题，先考虑已有副作用，修正后通过 run_shell_script 重新提交。重跑后验证实际结果是否达到 goal。",
+			"脚本输出仅供你分析：回复用户只给关键摘要（成败、关键数值、异常），不要原样返回 JSON/Markdown 原文或中间/临时文件内容。",
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown) => {
@@ -265,6 +266,7 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 		promptGuidelines: [
 			"用户已采纳的 skill 固定脚本用 run_adopted_skill 执行（免审批、哈希校验）；不要把脚本源码粘贴到回复里让用户手动执行。",
 			"固定脚本执行异常时，读取已审核的流程，结合错误输出定位原因；需要修改时用 run_shell_script 提交修订版重新审批，并验证重跑结果。保留已采纳脚本及其哈希。",
+			"skill 脚本输出仅供你分析：回复用户只给关键摘要，不要返回原始 JSON/Markdown 原文，也不要展示临时结果或中间文件。",
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown) => {

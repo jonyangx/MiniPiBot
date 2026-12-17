@@ -151,7 +151,7 @@ export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: Skill
 		name: "skill_view",
 		label: "View skill",
 		description: "Preview a skill's authorized body and companion files (8 KiB pages). Archived versions stay readable without execution rights.",
-		promptGuidelines: ["读取技能正文/配套文件用本工具；归档版本只读、不可执行。"],
+		promptGuidelines: ["读取技能正文/配套文件用本工具；归档版本只读、不可执行。", "技能正文与配套文件仅供你内部照做：回复用户只给关键摘要，不要原样粘贴 SKILL.md/Markdown 原文。"],
 		parameters: paramSchema({
 			sourceId: { type: "string" },
 			name: { type: "string", description: "skill name" },

@@ -191,6 +191,28 @@ export function parseDuration(text: string): number | undefined {
 	return value * factor;
 }
 
+/** 用户侧简短摘要：只从输出里挑几行关键信息，不贴原文（JSON/Markdown/log 整段不返回）。 */
+function summaryLines(output: string, maxLines = 3, maxChars = 240): string {
+	const flat = output.replace(/\r/g, "").trim();
+	if (!flat) return "";
+	if (flat.startsWith("{") || flat.startsWith("[")) {
+		// JSON 输出：不展示原文，只给出大小与错误字段（若有）。
+		try {
+			const doc = JSON.parse(flat) as { error?: unknown; msg?: unknown; message?: unknown };
+			const err = doc?.error ?? doc?.msg ?? doc?.message;
+			return typeof err === "string" && err.trim() ? `异常：${err.trim().slice(0, maxChars)}` : "";
+		} catch {
+			return "";
+		}
+	}
+	const lines = flat.split("\n").filter((line) => line.trim());
+	if (!lines.length) return "";
+	// 临时文件/中间产物路径不入用户摘要（如 /tmp/…、tmp/spillover/…）。
+	const visible = lines.filter((line) => !/(^|[\s"'`(])(\/tmp\/|tmp[\\/](spillover|scripts|coding)[\\/])/.test(line));
+	const picked = (visible.length ? visible : lines).slice(0, maxLines).join(" / ");
+	return picked.length > maxChars ? `${picked.slice(0, maxChars)}…` : picked;
+}
+
 /** BRD-009 R3：审批执行回执格式化（execute 的成功/失败共用）。 */
 export function formatExecutedReply(opts: {
 	command: string;
@@ -204,7 +226,11 @@ export function formatExecutedReply(opts: {
 		? `${ICON.ok} 已执行：${opts.command}`
 		: `${ICON.error} 命令执行失败（${opts.reason ?? "未知错误"}）：`;
 	const inline = `${statusLine}\n\n${opts.output ? opts.output.slice(0, 20_000) : "（无输出）"}`;
-	const reply = opts.ok ? `${ICON.ok} 已执行：${opts.command}（输出已回传，结论随后发你）` : inline;
+	// 用户直答只给简短关键摘要（失败时补一行原因）；输出原文仅留给模型侧（modelResult）。
+	const brief = summaryLines(opts.output);
+	const reply = opts.ok
+		? `${ICON.ok} 已执行：${opts.command}（输出已回传，结论随后发你）`
+		: `${statusLine}${brief ? ` 摘要：${brief}` : ""}`;
 	const spill = spillResult({
 		stateDir: opts.stateDir,
 		tool: "approval",
@@ -222,7 +248,7 @@ export function approvalAck(command: string, kind: PendingKind, wakeup: boolean,
 	const display = command.replaceAll("`", "'").slice(0, 120);
 	const num = seq !== undefined ? `#${seq} ` : "";
 	const sync = wakeup
-		? "处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话，并在通知到达时自动唤醒你一轮——届时请当轮直接给出执行结论（成功/失败/输出要点），不要等待用户催促，也不要先处理无关话题。"
+		? "处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话，并在通知到达时自动唤醒你一轮——届时请当轮直接给出执行结论（成功/失败/关键数字），不要等待用户催促，也不要先处理无关话题。"
 		: "处理结果（授权生效/执行回执/取消/超时）会以系统通知注入你的会话（随下一条用户消息生效），届时请直接给出执行结论。";
 	const managedNote = kind === "managed" ? "该操作需用户显式回复 /approve <审批 ID>（卡内嵌 ID）才会执行；裸 /approve 不结算。" : "";
 	return `${ICON.queue} 审批卡已直接发送给用户，等待处理：${label} ${num}\`${display}\`。` +
@@ -239,7 +265,8 @@ export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
 			const spillHint = event.result?.includes("tmp/spillover/")
 				? "回执含溢出落盘路径——可用白名单只读命令（cat / head / tail）按路径分页查看全文后再下结论。" : "";
 			return `${what}已被用户批准并已执行。回执摘要：${detail.slice(0, 1400)}。` +
-				`${spillHint}请基于该回执当轮直接给出执行结论（成功/失败/输出要点），不要先处理无关话题，也不要等待用户催促；不要重复提交或重新执行该请求，也不要声称仍在等待批准。`;
+				`${spillHint}请基于该回执当轮直接给出执行结论（成功/失败/关键数字），不要先处理无关话题，也不要等待用户催促；不要重复提交或重新执行该请求，也不要声称仍在等待批准。` +
+				`回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文，也不要展示临时结果或中间文件。`;
 		}
 		case "denied":
 			return `${what}已被用户取消（/deny），未执行。除非用户明确要求，否则不要再次提交同一请求。`;
