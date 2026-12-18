@@ -586,3 +586,25 @@ test("取消排队的附件轮会立即结算，其他文字轮继续执行", as
 	assert.match(cancelledBeforeFirstSettled, /取消/);
 	assert.deepEqual(session.calls, ["first", "next"]);
 });
+
+test("BRD-035：命令上下文注入 onProgress——/code 等长任务命令可流式汇报", async () => {
+	const session = new FakeSession();
+	let received: ReturnType<typeof Object> | undefined;
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }),
+		commands: [{
+			matches: (text) => text === "/code-test",
+			barrier: true,
+			execute: async (ctx) => {
+				ctx.onProgress?.("引擎进展 #1");
+				ctx.onProgress?.("引擎进展 #2");
+				return "done";
+			},
+		}],
+	});
+	const reply = await router.handle("a", "/code-test", { ...meta, onProgress: (h) => received ?? (received = h) });
+	assert.equal(reply, "done");
+	assert.equal(received, "引擎进展 #1", "命令执行期 onProgress 到达通道 sink（流式气泡覆写）");
+	await router.disposeAll();
+});
