@@ -1,4 +1,5 @@
 import type { CommandTerminal } from "../../tools/coding-exec.ts";
+import type { InvocationReceipt } from "../agent/invocation-types.ts";
 import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
 import { spillResult } from "../infra/spillover.ts";
 import { MAX_SCRIPT_CHARS, type ScriptRepair, type ShellScriptResult } from "../../tools/script-shell.ts";
@@ -21,13 +22,15 @@ export interface ApprovalMessage {
  */
 export interface ApprovalOutcomeEvent {
 	chatKey: string;
-	kind: "executed" | "denied" | "expired" | "superseded";
+	kind: "executed" | "approved_only" | "approved_failed" | "unknown" | "denied" | "expired" | "superseded";
 	/** 待批内容形态（命令/脚本/挂载授权/任务工作单/自修发布/计划卡/受管操作）。 */
 	pendingKind: PendingKind;
 	/** 待批内容摘要（命令文本或脚本首段，截断）。 */
 	command: string;
 	/** executed 时：执行回执摘要（截断）。 */
 	result?: string;
+	exitCode?: number | null;
+	terminal?: CommandTerminal;
 }
 
 /** BRD-014 R9 遥测缝（serve 注入 ApprovalStats 适配器；缺省零遥测）。 */
@@ -61,6 +64,16 @@ export interface ExecutedReply {
 	modelResult?: string;
 	exitCode?: number | null;
 	terminal?: CommandTerminal;
+	approvedOnly?: boolean;
+}
+
+export function managedApprovalReply(receipt: InvocationReceipt): ExecutedReply {
+	if (receipt.status === "succeeded") return { reply: receipt.summary, approvedOnly: receipt.executionStarted === false };
+	return {
+		reply: `${receipt.status}${receipt.reasonCode ? `（${receipt.reasonCode}）` : ""}：${receipt.summary}`,
+		exitCode: 1,
+		terminal: receipt.status === "cancelled" ? "cancelled" : receipt.status === "rejected" ? "rejected_security" : "tool_error",
+	};
 }
 
 export interface ApprovalGateOptions {
@@ -129,8 +142,9 @@ export interface PendingCommand {
 	quiet?: boolean;
 	plan?: WorkspaceTaskPlan;
 	test?: (result: ShellScriptResult) => Promise<string>;
+	validateTrial?: () => Promise<boolean>;
 	approvalId?: string;
-	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
+	executeManaged?: (scope: "once" | "session" | "always") => Promise<string | ExecutedReply>;
 	/** managed：拒绝/超时/替换/清空时回调宿主释放受管检查点（不可持久化）。 */
 	denyManaged?: () => void;
 	allowedScopes?: Array<"once" | "session" | "always">;
@@ -274,6 +288,12 @@ export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
 			return `${what}已因超时自动取消（用户未在限期内回复 /approve），未执行。请本轮直接告知用户审批已超时取消；若仍需完成该任务，待用户确认后再重新发起。`;
 		case "superseded":
 			return `${what}已被你的新审批请求替换，旧请求未执行，无需再关注。`;
+		case "approved_failed":
+			return `${what}已获批准，执行未成功结算。回执摘要：${(event.result ?? "无回执").slice(0, 1400)}。请按回执汇报结局并核对可能存在的部分副作用。`;
+		case "approved_only":
+			return `${what}已获批准，实际执行仍待发起。请按宿主回执继续：${(event.result ?? "无回执").slice(0, 1400)}。`;
+		case "unknown":
+			return `${what}已获批准，重启后执行结果待核对。请核对现场再决定是否重新发起。`;
 	}
 }
 
@@ -284,7 +304,8 @@ export function shellFenceLabel(): "cmd" | "bash" {
 
 /** BRD-009 R2：结局分类唤醒策略。 */
 export function shouldResumeOnApproval(event: ApprovalOutcomeEvent): boolean {
-	return event.kind === "expired" || (event.kind === "executed" && event.pendingKind !== "task" && event.pendingKind !== "repair" && event.pendingKind !== "plan");
+	return event.kind === "expired" || ((event.kind === "executed" || event.kind === "approved_only" || event.kind === "approved_failed")
+		&& event.pendingKind !== "task" && event.pendingKind !== "repair" && event.pendingKind !== "plan");
 }
 
 export function approvalIdLine(approvalId?: string): string {

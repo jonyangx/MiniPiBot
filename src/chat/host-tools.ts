@@ -171,9 +171,12 @@ export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: Skill
 			if (!result.ok) {
 				return { content: [{ type: "text" as const, text: `无法读取：${result.reason === "not_found" ? "技能或来源不存在/不可见" : result.reason === "invalid_input" ? "名称非法" : "读取失败"}` }], details: undefined };
 			}
-			const header = `${result.archived ? "（已归档版本——只读，不可运行）\n" : ""}${result.fingerprint ? `指纹 ${result.fingerprint.slice(0, 12)}${result.version ? ` · 版本 ${result.version.slice(0, 8)}` : ""}\n` : ""}`;
+			const header = `${result.archived ? "（已归档版本——只读，不可运行）\n" : ""}${result.fingerprint ? `SHA-256 ${result.fingerprint}${result.version ? ` · 版本 ${result.version}` : ""}\n` : ""}`;
 			const next = result.nextCursor ? `\n…（下一页 cursor=${result.nextCursor}）` : "";
-			return { content: [{ type: "text" as const, text: `${header}${result.content}${next}` }], details: undefined };
+			return {
+				content: [{ type: "text" as const, text: `${header}${result.content}${next}` }],
+				details: { fingerprint: result.fingerprint, version: result.version },
+			};
 		},
 	};
 	return [listTool, viewTool];
@@ -212,6 +215,9 @@ export function createSkillManageTool(deps: ManagedToolDeps & {
 					details: undefined,
 				};
 			}
+			if (op === "install" && (typeof input.sourceId !== "string" || typeof input.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(input.fingerprint))) {
+				return { content: [{ type: "text" as const, text: "安装需要 skill_view 返回的来源 ID 与完整包 SHA-256。" }], details: undefined };
+			}
 			const plan: ActionPlan = {
 				toolId: "minipibot/skill_manage",
 				verb: op,
@@ -223,7 +229,9 @@ export function createSkillManageTool(deps: ManagedToolDeps & {
 			};
 			const receipt = await deps.invocation.invoke(plan, deps.scope, {
 				needsApproval: true,
-				why: `技能${op === "install" ? "安装" : op === "update" ? "版本调整" : op === "archive" ? "归档" : "回退"}：${name}`,
+				why: op === "install"
+					? `安装技能 ${name}，来源 ${input.sourceId}，包 SHA-256 ${input.fingerprint}`
+					: `技能${op === "update" ? "版本调整" : op === "archive" ? "归档" : "回退"}：${name}`,
 				allowedScopes: ["once"],
 			});
 			if (receipt.status === "rejected" && receipt.reasonCode === "pending_approval") {

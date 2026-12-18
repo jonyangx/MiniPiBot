@@ -103,6 +103,15 @@ export interface CodingTaskRecord {
 	checkpoints: CodingTaskCheckpointRef[];
 	remaining?: string;
 	verification?: string;
+	acceptance?: {
+		status: import("./verify-acceptance.ts").AcceptanceStatus;
+		callId?: string;
+		setDigest?: string;
+		digest?: string;
+		checksRequired?: boolean;
+		validatorsChanged?: boolean;
+		validatorsConfirmedAt?: number;
+	};
 	/** 最近一次续跑受阻（可读原因 + 下一步；R3/AC-3）。 */
 	resumeBlock?: { code: "permission" | "workspace_identity" | "baseline_drift" | "unknown_side_effect" | "conflict"; reason: string; at: number };
 	/** 委派中止（stop/timeout）时在途命令结果未知——续跑需显式确认。 */
@@ -521,9 +530,14 @@ export class CodingTaskStore {
 		};
 	}
 
-	finish(record: CodingTaskRecord, input: { status: CodingTaskStatus; verification?: string; remaining?: string; unverifiedRuntime?: boolean }): void {
+	finish(record: CodingTaskRecord, input: { status: CodingTaskStatus; verification?: string; acceptance?: CodingTaskRecord["acceptance"]; remaining?: string; unverifiedRuntime?: boolean }): void {
 		record.status = input.status;
 		if (input.verification) record.verification = clampChars(input.verification, SUMMARY_MAX_CHARS);
+		if (input.acceptance) {
+			record.acceptance = input.acceptance;
+			record.remaining = undefined;
+			record.unverifiedRuntime = undefined;
+		}
 		if (input.remaining) record.remaining = clampChars(input.remaining, SUMMARY_MAX_CHARS);
 		if (input.unverifiedRuntime) record.unverifiedRuntime = true;
 		record.endedAt = input.status === "running" ? undefined : this.now();

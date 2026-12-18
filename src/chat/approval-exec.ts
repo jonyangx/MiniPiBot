@@ -97,7 +97,8 @@ export async function executePending(
 
 	if (kind === "managed") {
 		if (!pending.executeManaged) throw new Error("受管操作未启用执行闭包。");
-		reply = await pending.executeManaged((pending.scope as "once" | "session" | "always") ?? "once");
+		const result = await pending.executeManaged((pending.scope as "once" | "session" | "always") ?? "once");
+		return typeof result === "string" ? { reply: result } : result;
 	} else if (kind === "task") {
 		if (!options.executeTask) throw new Error("任务工作单未启用（需审批模式 + 通道形态）。");
 		reply = await options.executeTask(command);
@@ -136,9 +137,22 @@ export async function executePending(
 		exitCode = executedReply.exitCode;
 		terminal = executedReply.terminal;
 	} else {
+		if (pending.validateTrial && (!(await pending.validateTrial()) || !options.isAllowed(meta))) {
+			return { reply: `${ICON.warn} 待试跑版本或审批权限已变化，脚本未启动。`, exitCode: 1, terminal: "rejected_security" };
+		}
 		const result = await options.executeScript(command);
+		if (typeof result !== "string") {
+			exitCode = result.exitCode;
+			if (result.status === "timeout") terminal = "timed_out";
+			else if (result.status === "cancelled") terminal = "cancelled";
+			else if (result.status === "rejected") terminal = "rejected_security";
+			else if (result.status === "failed" && exitCode === undefined) terminal = "tool_error";
+		}
 		if (pending.test) {
-			if (typeof result === "string") reply = `${ICON.warn} 脚本试跑执行器未返回可验证状态。`;
+			if (typeof result === "string") {
+				terminal = "tool_error";
+				reply = `${ICON.warn} 脚本试跑执行器未返回可验证状态。`;
+			}
 			else reply = await pending.test(result);
 		} else if (typeof result !== "string" && result.status === "ok") {
 			// BRD-028 R3：脚本分支同样传递结构化退出码（原实现丢失 → 上层无法关联验收）。
@@ -148,12 +162,6 @@ export async function executePending(
 		} else {
 			// 终态映射（BRD-028 结果判定）：timeout/cancelled/rejected 是异常终止；
 			// failed 已真实执行并退出（exitCode 有效，terminal 缺省）。
-			if (typeof result !== "string") {
-				exitCode = result.exitCode;
-				if (result.status === "timeout") terminal = "timed_out";
-				else if (result.status === "cancelled") terminal = "cancelled";
-				else if (result.status === "rejected") terminal = "rejected_security";
-			}
 			reply = typeof result === "string" ? result
 				: result.status !== "failed" && result.status !== "timeout" ? result.text
 				: await repairAfterFailure(meta, pending, result);

@@ -18,6 +18,7 @@ import { forgetEvolution, listEvolution } from "./evolution.ts";
 import { soulPath } from "./soul.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ApprovalGate } from "./approval.ts";
+import { formatApprovalCommand } from "./approval-cards.ts";
 
 /**
  * 命令注册表：宿主直答的斜杠命令（不经 LLM、单独成轮）。
@@ -505,22 +506,36 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 			if (arg === "skip") return reflection.skip(ctx.key);
 			if (arg === "never") return reflection.never(ctx.key);
 			if (arg === "list") return `${ICON.info} 已加载 skills：${reflection.listSkills().join("、") || "（无）"}`;
-			if (arg.startsWith("solidify")) {
+			if (/^solidify(?:\s|$)/.test(arg)) {
 				if (ctx.isGroup) return `${ICON.deny} 群聊不支持固化 skill；请在单聊使用。`;
 				if (ctx.trust !== "admin" && ctx.trust !== "operator") {
 					return `${ICON.deny} 固化 skill 是全局操作（登记执行哈希、影响后续所有会话），仅管理员可用。发送「配对」可申请管理员。`;
 				}
 				if (!config) return `${ICON.warn} 当前形态未接入固化器。`;
-				const rest = text.trim().slice("/skill".length).trim().slice("solidify".length).trim();
-				const refresh = /\s--refresh\b/.test(rest);
-				const name = rest.replace(/\s--refresh\b/, "").trim().split(/\s+/)[0] ?? "";
-				if (!name) return `${ICON.info} 用法：/skill solidify <name> [--refresh]`;
-				const outcome = solidifyInstalledSkill(config, name, { refresh });
-				if (outcome.status === "missing") return `${ICON.warn} 未找到 skill「${name}」的 SKILL.md。`;
-				if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有 script.sh，无脚本执行面（仅提示流程）；放置 skills/${name}/script.sh 后再固化。`;
-				if (outcome.status === "drift") return `${ICON.warn} skill「${name}」的固定脚本与已登记哈希不一致（内容漂移）；确认可信后发 /skill solidify ${name} --refresh 更新登记。`;
-				if (outcome.status === "already") return `${ICON.ok} skill「${name}」已固化且哈希一致（免审批执行）。`;
-				return `${ICON.ok} 已固化 skill「${name}」：固定脚本哈希已登记（${outcome.scriptHash?.slice(0, 12)}…），免审批执行、内容漂移即拒。`;
+				const [, name, ...args] = arg.split(/\s+/);
+				const refresh = args.includes("--refresh");
+				const hashes = args.filter((item) => item !== "--refresh");
+				if (!name || hashes.length > 1 || (hashes[0] && !/^[a-f0-9]{64}$/.test(hashes[0]))) {
+					return `${ICON.info} 用法：/skill solidify <name> [<SHA-256>] [--refresh]`;
+				}
+				try {
+					const outcome = solidifyInstalledSkill(config, name, { refresh, expectedHash: hashes[0], authorizedBy: ctx.key });
+					if (outcome.status === "missing") return `${ICON.warn} 未找到 skill「${name}」的 SKILL.md。`;
+					if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有可固化的固定脚本。`;
+					if (outcome.status === "preview") {
+						return [
+							`固定脚本「${name}」\n${formatApprovalCommand(outcome.script!)}`,
+							"授权后，管理员会话可按来源路径和脚本哈希复用此脚本。脚本可能读写文件、启动进程或访问网络。",
+							`确认授权 /skill solidify ${name} ${outcome.scriptHash}`,
+							`替换旧授权 /skill solidify ${name} ${outcome.scriptHash} --refresh`,
+						].join("\n\n");
+					}
+					if (outcome.status === "drift") return `${ICON.warn} 脚本内容或已有授权发生变化。请重新预览 /skill solidify ${name}，核对后确认授权。`;
+					if (outcome.status === "already") return `${ICON.ok} skill「${name}」的固定脚本已授权且哈希一致。`;
+					return `${ICON.ok} 已授权 skill「${name}」的固定脚本，SHA-256 ${outcome.scriptHash}。`;
+				} catch (error) {
+					return `${ICON.warn} 固定脚本授权失败：${readableError(error)}`;
+				}
 			}
 			if (arg.startsWith("install")) {
 				if (ctx.isGroup) return `${ICON.deny} 群聊不支持安装 skill；请在单聊使用。`;

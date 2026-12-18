@@ -6,6 +6,7 @@ import { readableError } from "../infra/error-message.ts";
 import { mergeEnv } from "../infra/platform.ts";
 import type { AppConfig } from "../config/config.ts";
 import { runPiCodingTurn, type CodingSessionFactory, type PiCodingAgentDeps } from "./coding-agent.ts";
+import { readVerificationReceipt } from "./project-verify-evidence.ts";
 import { resolveReviewModel } from "./model-roles.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
@@ -303,26 +304,10 @@ function packPatches(patches: string[], changedFiles: string[], untrackedFiles: 
 
 /* ---------------- BRD-023 验证回执（fail-open） ---------------- */
 
-/** BRD-023 验证回执读取（fail-open）：023 未合入/无回执时返回 undefined，评审明示「未验证」。 */
-export function readVerificationReceipt(config: AppConfig): string | undefined {
-	const dir = path.join(config.stateDir, "tmp");
-	for (const candidate of ["verify-receipt.md", "verify-receipt.json", "verify/last-receipt.md"]) {
-		const file = path.join(dir, candidate);
-		try {
-			const raw = fs.readFileSync(file, "utf8").trim();
-			if (raw) return `宿主验证回执（${candidate}）：\n${raw.slice(0, 4000)}`;
-		} catch {
-			/* 缺文件 → 试下一候选 */
-		}
-	}
-	return undefined;
-}
-
-function verificationSection(config: AppConfig): string {
-	const receipt = readVerificationReceipt(config);
+function verificationSection(receipt?: string): string {
 	return receipt
-		? `## 测试覆盖（宿主验证回执）\n${receipt}\n测试通过/失败/未执行以下方回执为准，不得凭 diff 推断改判。`
-		: "## 测试覆盖\n无宿主验证回执（BRD-023 验证闭环未启用或未运行）——测试是否通过属**未验证**状态：测试缺口按差异推断并明确标注「未验证」，不得陈述为「测试通过」。";
+		? `## 测试覆盖（宿主验证回执）\n${receipt}\n这些检查以回执为准；其余检查需单独核实。`
+		: "## 测试覆盖\n当前评审范围没有匹配的宿主验证回执。测试状态为**未验证**。";
 }
 
 /* ---------------- BRD-031 R1：证据等级与证据声明 ---------------- */
@@ -331,21 +316,20 @@ function verificationSection(config: AppConfig): string {
  * 证据声明（宿主确定性生成，进报告头与评审提示）：只读评审未运行任何代码；
  * 发现按三级证据标注，运行级证明只能引用宿主验证回执。
  */
-export function reviewEvidenceDeclaration(config: AppConfig): string {
-	const hasReceipt = readVerificationReceipt(config) !== undefined;
-	return `评审方式声明：本次评审为只读评审，评审过程未运行任何代码。每条发现必须标注证据等级（run-proven / code-pointed / inferred）；run-proven 只能引用宿主验证回执（${hasReceipt ? "本次已附回执" : "本次无回执——涉及测试状态均为未验证"}）。`;
+export function reviewEvidenceDeclaration(receipt?: string): string {
+	return `评审方式声明：本次评审为只读评审，评审过程未运行任何代码。每条发现必须标注证据等级（run-proven / code-pointed / inferred）；run-proven 只能引用宿主验证回执（${receipt ? "本次已附回执" : "本次无回执——涉及测试状态均为未验证"}）。`;
 }
 
 /* ---------------- 评审提示（R3 输出契约） ---------------- */
 
 export const REVIEW_FOCUS_AREAS = "业务逻辑、异常处理、并发与资源释放、兼容性、测试缺口、Pi 资源影响（低内存长驻进程、SD 写放大、事件循环阻塞）";
 
-export function buildReviewPrompt(scope: ReviewScope, config: AppConfig): string {
+export function buildReviewPrompt(scope: ReviewScope, receipt?: string): string {
 	return [
 		"你是独立代码评审员，在只读模式下评审宿主采集的差异。差异是评审范围的唯一权威边界：只评审下方差异涉及的文件，工作区内其他文件仅可用于查证上下文（被调方/调用方/类型定义），不得评审其本身。",
 		`## 评审范围（宿主采集）\n${scope.header}\n\n### 差异\n\`\`\`diff\n${scope.diffText}\n\`\`\``,
-		verificationSection(config),
-		reviewEvidenceDeclaration(config),
+		verificationSection(receipt),
+		reviewEvidenceDeclaration(receipt),
 		[
 			"## 输出要求（固定结构）",
 			"0. 首行给三值终态（宿主与自动化按此消费）：`结论：PASS`（完成评审且无发现或仅低风险提示）/ `结论：ISSUES`（有发现）/ `结论：BLOCKED`（无法完成评审——差异不可读、范围元数据缺失等，须说明原因）。",
@@ -383,18 +367,27 @@ export async function runCodeReview(deps: CodeReviewDeps, arg: string, opts: Cod
 			if (error instanceof ReviewInputError) return `${ICON.warn} ${error.message}`;
 			return `${ICON.warn} 评审范围采集失败：${readableError(error)}`;
 		}
+		let receipt = !arg.trim() && deps.chatKey ? await readVerificationReceipt(config.stateDir, root, deps.chatKey) : undefined;
+		if (receipt) {
+			try {
+				const current = collectReviewDiff(root, arg);
+				if (current.baseline !== scope.baseline || current.header !== scope.header || current.diffText !== scope.diffText) receipt = undefined;
+			} catch {
+				receipt = undefined;
+			}
+		}
 		const reviewModel = resolveReviewModel(config, deps.runtime.modelRuntime);
-		const answer = await runPiCodingTurn(deps, buildReviewPrompt(scope, config), {
+		const answer = await runPiCodingTurn(deps, buildReviewPrompt(scope, receipt), {
 			...opts,
 			readOnly: true,
 			...(reviewModel ? { model: reviewModel } : {}),
 		});
 		if (answer.status === "cancelled") return answer.text;
-		if (answer.status === "timed_out") return `${scope.header}\n\n${reviewEvidenceDeclaration(config)}\n\n${ICON.warn} 评审超时已中止：${answer.text}`;
+		if (answer.status === "timed_out") return `${scope.header}\n\n${reviewEvidenceDeclaration(receipt)}\n\n${ICON.warn} 评审超时已中止：${answer.text}`;
 		// BRD-031 R1：报告头 = 确定性范围声明 + 证据声明（均宿主生成，不依赖模型转述）。
 		const report = answer.text
-			? `${scope.header}\n${reviewEvidenceDeclaration(config)}\n\n${answer.text}`
-			: `${scope.header}\n${reviewEvidenceDeclaration(config)}\n\n${ICON.warn} 评审子会话未返回有效结论（检查局限：评审未能完成），请重试或缩小评审范围。`;
+			? `${scope.header}\n${reviewEvidenceDeclaration(receipt)}\n\n${answer.text}`
+			: `${scope.header}\n${reviewEvidenceDeclaration(receipt)}\n\n${ICON.warn} 评审子会话未返回有效结论（检查局限：评审未能完成），请重试或缩小评审范围。`;
 		saveReceipt(config, report);
 		return report;
 	});

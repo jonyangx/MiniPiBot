@@ -421,3 +421,18 @@ test("R7 回退建议车道：新版正式达成率低于更早版本（各 ≥5
 function eventsInclude(events: { kind: string; summary: string }[], kind: string, fragment: string): boolean {
 	return events.some((event) => event.kind === kind && event.summary.includes(fragment));
 }
+
+test("归档后的版本化固定脚本阻止同名安装脚本回退，范围只作用于所有者", async (t) => {
+	const { evolution } = await setup(t);
+	const version = await evolution.versions.stage({
+		name: "disk-check", title: "巡检", summary: "检测磁盘", draft: SCRIPT_DRAFT,
+		owner: alice, scope: "chat",
+	});
+	assert.equal(await evolution.script(alice, "disk-check"), undefined);
+	await evolution.versions.markTested(alice, "disk-check", version.version, "ok");
+	await evolution.versions.activate(alice, "disk-check", version.version);
+	assert.match((await evolution.script(alice, "disk-check"))?.script ?? "", /disk ok/);
+	await evolution.versions.archive(alice, "disk-check");
+	assert.deepEqual(await evolution.script(alice, "disk-check"), { script: null });
+	assert.equal(await evolution.script("bot:u:bob", "disk-check"), undefined);
+});

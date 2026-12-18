@@ -22,7 +22,7 @@ function fixture(): { catalog: SkillCatalog; dir: string; sourceRoot: string; st
 		skills: { sources: [{ id: "reviewer", root: sourceRoot, scope: "operator" }] },
 	}), { mode: 0o600 });
 	const store = new SkillVersionStore(dir);
-	const catalog = new SkillCatalog({ stateDir: dir, store, install: async (source) => `installed from ${source}` });
+	const catalog = new SkillCatalog({ stateDir: dir, store, install: async (skill) => `installed ${skill.name} with ${skill.files.size} files` });
 	return { catalog, dir, sourceRoot, store };
 }
 
@@ -91,13 +91,17 @@ test("skill_manage：确认后 install 指纹绑定；archive 后活跃披露消
 	const preview = await catalog.view(operatorScope, { sourceId: "reviewer", name: "demo-skill" });
 	assert.ok(preview.fingerprint);
 	// 指纹不符 → 拒绝（输入变化 → 重新预览）
-	writeFileSync(path.join(sourceRoot, "demo-skill", "SKILL.md"), "---\nname: demo-skill\n---\n\n内容已变化。\n");
+	writeFileSync(path.join(sourceRoot, "demo-skill", "reference.md"), "配套文件在预览后变化");
 	const stale = await catalog.manage(operatorScope, { op: "install", sourceId: "reviewer", name: "demo-skill", fingerprint: preview.fingerprint, confirmed: true });
 	assert.equal(stale.reason, "fingerprint_mismatch");
 	// 重新预览后安装
 	const fresh = await catalog.view(operatorScope, { sourceId: "reviewer", name: "demo-skill" });
 	const installed = await catalog.manage(operatorScope, { op: "install", sourceId: "reviewer", name: "demo-skill", fingerprint: fresh.fingerprint, confirmed: true });
 	assert.ok(installed.ok, `install: ${installed.detail}`);
+	assert.match(installed.detail ?? "", /installed demo-skill with 2 files/);
+	const deniedOwner = await catalog.manage(SCOPE, { op: "install", sourceId: "reviewer", name: "demo-skill", fingerprint: fresh.fingerprint, confirmed: true });
+	assert.equal(deniedOwner.reason, "not_found");
+	assert.equal((await catalog.manage(operatorScope, { op: "install", sourceId: "reviewer", name: "demo-skill", confirmed: true })).reason, "invalid_input");
 	// 版本权威：先有获准版本（stage→markTested→activate），update 以期望版本提交候选
 	await store.stage({ name: "installed-one", title: "已装一", summary: "摘要", draft: "旧版本正文。", owner: SCOPE.chatKey, scope: "global" });
 	const pendingV = await store.pending(SCOPE.chatKey, "installed-one");

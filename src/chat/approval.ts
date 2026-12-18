@@ -19,6 +19,7 @@ import {
 	approvalOutcomeNote,
 	describePendingCommands,
 	formatExecutedReply,
+	formatApprovalCommand,
 	normalizeScript,
 	parseDuration,
 	planApprovalCard,
@@ -37,7 +38,7 @@ import {
 	type PendingKind,
 	type WaitOutcome,
 } from "./approval-cards.ts";
-import { ApprovalStore } from "./approval-store.ts";
+import { ApprovalStore, isRecoverableApproval } from "./approval-store.ts";
 import { WaiterTracker } from "./approval-waiter.ts";
 import { executePending, maybeSuggestRule, runScriptRepair } from "./approval-exec.ts";
 
@@ -47,7 +48,7 @@ interface ApprovalRequest {
 	plan?: WorkspaceTaskPlan;
 	approvalId?: string;
 	mountWorkspaceRoot?: string;
-	executeManaged?: (scope: "once" | "session" | "always") => Promise<string>;
+	executeManaged?: (scope: "once" | "session" | "always") => Promise<string | ExecutedReply>;
 	denyManaged?: () => void;
 	allowedScopes?: Array<"once" | "session" | "always">;
 }
@@ -69,6 +70,7 @@ export class ApprovalGate {
 	/** 每 chatKey 序号计数器（持久化保持）。 */
 	private readonly seqCounters = new Map<string, number>();
 	private readonly active = new Set<Promise<string>>();
+	private readonly claimed = new Set<PendingCommand>();
 	private readonly summaryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private closing = false;
 
@@ -118,11 +120,24 @@ export class ApprovalGate {
 		if (!map.size) this.pending.delete(pending.chatKey);
 	}
 
-	private persistPendings(): void {
-		this.store.persistPendings(this.seqCounters, this.pending);
+	private persistPendings(): boolean {
+		return this.store.persistPendings(this.seqCounters, this.pending, this.claimed);
 	}
 
-	private emit(chatKey: string, kind: ApprovalOutcomeEvent["kind"], pending: PendingCommand, result?: string): void {
+	private claim(pendings: PendingCommand[]): boolean {
+		for (const pending of pendings) {
+			this.removePending(pending);
+			if (pending.kind !== "managed") this.claimed.add(pending);
+		}
+		if (this.persistPendings() || pendings.every((pending) => pending.kind === "managed")) return true;
+		for (const pending of pendings) {
+			this.claimed.delete(pending);
+			this.insertPending(pending);
+		}
+		return false;
+	}
+
+	private emit(chatKey: string, kind: ApprovalOutcomeEvent["kind"], pending: PendingCommand, result?: string, execution?: ExecutedReply): void {
 		this.store.recordHistory(chatKey, kind, pending.command);
 		this.store.rememberSettledId(chatKey, pending.approvalId, kind);
 		if (pending.quiet) return;
@@ -130,15 +145,22 @@ export class ApprovalGate {
 			this.options.onOutcome?.({
 				chatKey, kind, pendingKind: pending.kind,
 				command: pending.command.slice(0, 160), result: result?.slice(0, 1500),
+				exitCode: execution?.exitCode, terminal: execution?.terminal,
 			});
 		} catch (err) {
 			log.warn("[approval] outcome callback failed:", (err as Error).message);
 		}
 	}
 
-	private async safePush(chatKey: string, text: string): Promise<void> {
-		try { await this.options.push?.(chatKey, text); }
-		catch (err) { log.warn("[approval] push card failed:", (err as Error).message); }
+	private async safePush(chatKey: string, text: string): Promise<boolean> {
+		try {
+			if (!this.options.push) return false;
+			await this.options.push(chatKey, text);
+			return true;
+		} catch (err) {
+			log.warn("[approval] push card failed:", (err as Error).message);
+			return false;
+		}
 	}
 
 	private noteCardSent(chatKey: string, pendings: PendingCommand[]): void {
@@ -161,8 +183,15 @@ export class ApprovalGate {
 				return;
 			}
 			const extra = rateLimited ? `${ICON.queue} 出卡频率过高，已合并为汇总卡。` : undefined;
-			this.noteCardSent(chatKey, commands);
-			void this.safePush(chatKey, summaryCard(commands, this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS, extra, this.options.sandboxNote?.()));
+			void this.safePush(chatKey, summaryCard(commands, this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS, extra, this.options.sandboxNote?.()))
+				.then((sent) => {
+					if (sent) this.noteCardSent(chatKey, commands);
+					else for (const pending of commands) {
+						if (pending.pushedAt === undefined && this.pending.get(chatKey)?.get(pending.seq) === pending) {
+							this.settleWithoutRun(pending, "superseded");
+						}
+					}
+				});
 		}, delayMs);
 		timer.unref();
 		this.summaryTimers.set(chatKey, timer);
@@ -269,8 +298,11 @@ export class ApprovalGate {
 			allowedScopes: opts?.allowedScopes,
 		};
 		this.insertPending(pending);
+		if (!this.persistPendings() && isRecoverableApproval(pending)) {
+			this.removePending(pending);
+			return `${ICON.warn} 审批请求未能持久化，操作未启动。`;
+		}
 		onPending?.(pending);
-		this.persistPendings();
 		if (!this.pending.get(meta.chatKey)?.has(pending.seq)) return "";
 
 		if (supersededNote || evictedNote) supersededNote = [supersededNote, evictedNote].filter(Boolean).join("\n");
@@ -284,9 +316,12 @@ export class ApprovalGate {
 					return `${ICON.queue} 待批命令 #${pending.seq} 已入队，将随汇总卡送达。请勿重复提交。`;
 				}
 			}
-			this.noteCardSent(meta.chatKey, [pending]);
 			const card = renderPendingCard(pending, { card: opts?.card, why: opts?.why, ttlMs, supersededNote, sandboxNote, withPlanTtl: true });
-			await this.safePush(meta.chatKey, card);
+			if (!(await this.safePush(meta.chatKey, card))) {
+				if (this.pending.get(meta.chatKey)?.get(pending.seq) === pending) this.settleWithoutRun(pending, "superseded");
+				return `${ICON.warn} 审批卡发送失败，待批请求已结束。`;
+			}
+			this.noteCardSent(meta.chatKey, [pending]);
 			return approvalAck(normalized, kind, this.options.resumeNotify?.() ?? true, pending.seq);
 		}
 		return renderPendingCard(pending, { card: opts?.card, why: opts?.why, ttlMs, supersededNote, sandboxNote, withPlanTtl: false });
@@ -318,22 +353,47 @@ export class ApprovalGate {
 	}
 
 	/** A version trial always requires fresh approval of its exact script. */
-	async requestScriptTrial(meta: ApprovalMessage, script: string, test: (result: ShellScriptResult) => Promise<string>): Promise<string> {
-		if (!this.options.isAllowed(meta) || !this.options.executeScript) return `${ICON.deny} 当前会话无法审批脚本试跑。`;
-		if (!script.trim() || script.length > MAX_SCRIPT_CHARS) return `${ICON.warn} 试跑脚本为空或超过长度上限。`;
+	async requestScriptTrial(meta: ApprovalMessage, script: string, test: (result: ShellScriptResult) => Promise<string>, context?: {
+		title?: string; checks?: readonly unknown[]; validate?: () => Promise<boolean>; push?: boolean;
+	}): Promise<string> {
+		const unavailable = (message: string) => {
+			if (context?.push) throw new Error(message);
+			return `${ICON.warn} ${message}`;
+		};
+		if (this.closing || !this.options.isAllowed(meta) || !this.options.executeScript) return unavailable("当前会话无法审批脚本试跑。");
+		if (!script.trim() || script.length > MAX_SCRIPT_CHARS) return unavailable("试跑脚本为空或超过长度上限。");
 		await this.sweep();
+		if (this.closing || !this.options.isAllowed(meta)) return unavailable("当前会话无法审批脚本试跑。");
+		const approvalId = randomUUID();
+		const ttlMs = this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
 		const pending: PendingCommand = {
 			chatKey: meta.chatKey, seq: this.nextSeq(meta.chatKey),
 			command: script.trim(), kind: "script",
-			expires: this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS),
-			createdAt: this.now(), extensions: 0, test,
+			expires: this.now() + ttlMs,
+			createdAt: this.now(), extensions: 0, test, approvalId, allowedScopes: ["once"], validateTrial: context?.validate,
 		};
 		for (const existing of this.pendingsOf(meta.chatKey)) {
 			if (existing.kind === "script") this.settleWithoutRun(existing, "superseded");
 		}
 		this.insertPending(pending);
-		this.persistPendings();
-		return scriptApprovalCard(script.trim(), true);
+		if (!this.persistPendings()) {
+			this.removePending(pending);
+			return unavailable("脚本审批请求未能持久化，脚本未启动。");
+		}
+		const card = [
+			`${ICON.warn} ${context?.title ?? "脚本单次执行"}（#${pending.seq}）`,
+			formatApprovalCommand(pending.command),
+			...(context?.checks ? [`验收规则\n${JSON.stringify(context.checks)}`] : []),
+			"本次会在宿主执行完整脚本。脚本可能读写文件、启动进程或访问网络，请核对内容和影响。",
+			`批准本次 /approve ${approvalId}\n拒绝 /deny ${approvalId}\n${Math.round(ttlMs / 1000)} 秒内有效。`,
+		].join("\n\n");
+		if (!context?.push) return card;
+		if (await this.safePush(meta.chatKey, card)) {
+			this.noteCardSent(meta.chatKey, [pending]);
+			return `${ICON.queue} 脚本审批 #${pending.seq} 已送达。`;
+		}
+		if (this.pending.get(meta.chatKey)?.get(pending.seq) === pending) this.settleWithoutRun(pending, "superseded");
+		return unavailable("脚本审批卡发送失败，待批请求已结束。");
 	}
 
 	/* ---------------- 决策命令（BRD-014 R3/R8/R6） ---------------- */
@@ -433,6 +493,9 @@ export class ApprovalGate {
 
 	private async decideSingle(meta: ApprovalMessage, pending: PendingCommand, scope: "once" | "session" | "always", viaId = false): Promise<string> {
 		if (pending.kind === "managed" && !viaId) return renderManagedQuery(pending, this.now());
+		if (pending.test && (!viaId || scope !== "once")) {
+			return `${ICON.info} 此脚本仅支持凭卡片 ID 批准本次。请使用 /approve ${pending.approvalId}。`;
+		}
 		if (pending.kind === "command" && pending.pushedAt === undefined && this.summaryTimers.has(meta.chatKey)) {
 			return `${ICON.info} #${pending.seq} 正在等待汇总卡。请查看卡片后再批准。`;
 		}
@@ -476,17 +539,19 @@ export class ApprovalGate {
 				return `${ICON.warn} 执行上下文已失效，未授权：${reason}。请重新发起审批。`;
 			}
 		}
+		if (!this.claim([pending])) return `${ICON.warn} 审批认领未能持久化，操作未启动。可在存储恢复后重新批准。`;
+		this.waiters.disarmBeforeExec(pending);
 		if (scope === "always" && (pending.kind === "command" || pending.kind === "script")) {
 			try { this.store.addAlways(pending.command); }
-			catch (err) { return `${ICON.warn} 未保存放行配置，请重试：${readableError(err)}`; }
+			catch (err) {
+				const reply = `${ICON.warn} 未保存放行配置，操作未启动：${readableError(err)}`;
+				this.finishExecution(pending, { reply, exitCode: 1, terminal: "tool_error" });
+				return reply;
+			}
 		} else if (scope === "session" && pending.kind !== "managed") {
 			this.store.grantSession(meta.chatKey, pending.command, pending.kind, pending.snapshot);
 		}
 		const latencyMs = pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1;
-		this.removePending(pending);
-		this.waiters.disarmBeforeExec(pending);
-		this.persistPendings();
-
 		const blind = this.options.telemetry?.noteApprove(meta.chatKey, latencyMs) ?? false;
 		pending.scope = scope;
 		const reply = await this.track(this.run(meta, pending));
@@ -497,7 +562,12 @@ export class ApprovalGate {
 
 	private async decideDeny(meta: ApprovalMessage, pending: PendingCommand, viaId = false): Promise<string> {
 		if (pending.kind === "managed" && !viaId) return renderManagedQuery(pending, this.now(), true);
+		if (pending.test && !viaId) return `${ICON.info} 请使用卡片上的 /deny ${pending.approvalId} 拒绝此脚本。`;
 		this.removePending(pending);
+		if (isRecoverableApproval(pending) && !this.persistPendings()) {
+			this.insertPending(pending);
+			return `${ICON.warn} 取消未能持久化，请在存储恢复后重试。`;
+		}
 		this.settleWithoutRun(pending, "denied");
 		this.options.telemetry?.recordDecision("denied", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 		maybeSuggestRule(this.options, meta.chatKey, pending, false);
@@ -524,12 +594,11 @@ export class ApprovalGate {
 				receipts.push(`#${pending.seq} ${ICON.warn} 已超时取消。`);
 				continue;
 			}
-			this.removePending(pending);
-			this.waiters.disarmBeforeExec(pending);
 			pending.scope = "once";
 			claimed.push(pending);
 		}
-		this.persistPendings();
+		if (!this.claim(claimed)) return `${ICON.warn} 批量审批认领未能持久化，操作未启动。`;
+		for (const pending of claimed) this.waiters.disarmBeforeExec(pending);
 
 		for (const pending of claimed) {
 			const latencyMs = pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1;
@@ -548,8 +617,12 @@ export class ApprovalGate {
 	private async denyAll(meta: ApprovalMessage): Promise<string> {
 		const list = this.pendingsOf(meta.chatKey);
 		if (!list.length) return this.missReply(meta.chatKey);
+		for (const pending of list) this.removePending(pending);
+		if (list.some(isRecoverableApproval) && !this.persistPendings()) {
+			for (const pending of list) this.insertPending(pending);
+			return `${ICON.warn} 批量取消未能持久化，请在存储恢复后重试。`;
+		}
 		for (const pending of list) {
-			this.removePending(pending);
 			this.settleWithoutRun(pending, "denied");
 			this.options.telemetry?.recordDecision("denied", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 		}
@@ -635,6 +708,9 @@ export class ApprovalGate {
 		const ttl = Math.round((this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS) / 1000);
 		const reason = ({
 			executed: "已被你批准并执行完成，无需再次批准",
+			approved_only: "已获批准，实际执行仍待发起",
+			approved_failed: "已获批准，执行未成功结算，请查看执行回执",
+			unknown: "已获批准，重启后执行结果待核对",
 			denied: "已被你取消（/deny），未执行",
 			expired: `已超时自动取消（${ttl} 秒内未批准），未执行；请让 bot 重新发起后再批准`,
 			superseded: "已被更新的审批请求替换（旧请求未执行）",
@@ -665,10 +741,23 @@ export class ApprovalGate {
 		this.settleWithoutRun(pending, "expired");
 	}
 
+	private finishExecution(pending: PendingCommand, execution: ExecutedReply): void {
+		const { reply, modelResult, exitCode, terminal } = execution;
+		const result = modelResult ?? reply;
+		this.waiters.settle(pending, { status: "approved", output: result, exitCode: exitCode === undefined ? 0 : exitCode, ...(terminal ? { terminal } : {}) });
+		const failed = (terminal && terminal !== "executed") || (exitCode !== undefined && exitCode !== 0);
+		const kind = failed ? "approved_failed" : execution.approvedOnly ? "approved_only" : "executed";
+		if (this.claimed.delete(pending)) {
+			this.store.recordExecution(pending, kind, { exitCode, terminal });
+			this.persistPendings();
+		}
+		this.emit(pending.chatKey, kind, pending, result, execution);
+	}
+
 	private async run(meta: ApprovalMessage, pending: PendingCommand): Promise<string> {
 		try {
 			if (!this.options.isAllowed(meta)) throw new Error("审批人的权限已变更。");
-			const { reply, modelResult, exitCode, terminal } = await executePending(this.options, meta, pending, (m, p, failure) =>
+			const execution = await executePending(this.options, meta, pending, (m, p, failure) =>
 				runScriptRepair(this.options, m, p, failure, {
 					sweep: () => this.sweep(),
 					enqueueRevised: (revised, nextRepairs) => {
@@ -677,7 +766,7 @@ export class ApprovalGate {
 						}
 						const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
 						const revisedPending: PendingCommand = {
-							...p, seq: this.nextSeq(m.chatKey), command: revised, expires,
+							...p, seq: this.nextSeq(m.chatKey), approvalId: randomUUID(), command: revised, expires,
 							extensions: 0, repairs: nextRepairs, waiter: undefined, quiet: false,
 						};
 						delete revisedPending.waiter;
@@ -687,16 +776,14 @@ export class ApprovalGate {
 					},
 				}),
 			);
-			this.waiters.settle(pending, { status: "approved", output: modelResult ?? reply, exitCode: exitCode === undefined ? 0 : exitCode, ...(terminal ? { terminal } : {}) });
-			this.emit(meta.chatKey, "executed", pending, modelResult ?? reply);
+			this.finishExecution(pending, execution);
 			this.options.telemetry?.recordDecision("approved", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 			if (pending.verdict) this.options.telemetry?.recordReviewerAgreement(pending.verdict !== "deny");
-			return reply;
+			return execution.reply;
 		} catch (error) {
 			const kind = pending.kind;
 			const reply = `${ICON.error} ${kind === "script" ? "脚本" : kind === "task" ? "任务工作单" : kind === "repair" ? "自修发布" : kind === "plan" ? "任务计划" : kind === "managed" ? "受管操作" : "命令"}执行失败：${readableError(error).slice(0, 240)}`;
-			this.waiters.settle(pending, { status: "approved", output: reply, exitCode: 1, terminal: "tool_error" });
-			this.emit(meta.chatKey, "executed", pending, reply);
+			this.finishExecution(pending, { reply, exitCode: 1, terminal: "tool_error" });
 			return reply;
 		}
 	}
@@ -758,8 +845,8 @@ export class ApprovalGate {
 			}
 		}
 		this.pending.clear();
-		this.seqCounters.clear();
-		this.store.clear();
+		this.store.clearHistory();
+		this.persistPendings();
 		this.options.rules?.clearAll();
 		this.options.undo?.clear();
 		if (dropped) log.info("[approval] cleared with sessions", { dropped });

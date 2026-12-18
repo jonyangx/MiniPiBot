@@ -539,8 +539,8 @@ export function renderShellConclusion(record: ShellTaskRecord): string {
 
 /** 审批事件对账（serve-approval gate.onOutcome 全局单点）：deny/expire/supersede → 结算
  * 对应 chatKey 下等待中的同内容步（executed 由脚本 test 回调/同步等待承接；跨主体零数据）。 */
-export function settleAwaitingShellTasks(store: ShellTaskStore, event: { chatKey: string; kind: "executed" | "denied" | "expired" | "superseded"; command: string }): void {
-	if (event.kind === "executed") return;
+export function settleAwaitingShellTasks(store: ShellTaskStore, event: { chatKey: string; kind: string; command: string }): void {
+	if (event.kind !== "denied" && event.kind !== "expired" && event.kind !== "superseded") return;
 	for (const record of store.list(event.chatKey, 20)) {
 		if (record.outcome) continue;
 		let touched = false;

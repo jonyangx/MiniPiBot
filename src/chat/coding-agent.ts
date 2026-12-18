@@ -14,12 +14,11 @@ import { PROJECT_TOOL_NAMES } from "../../tools/project-inspection.ts";
 import { WorkspaceStateManager } from "../../tools/workspace-state.ts";
 import { CHANGE_STATE_LABEL, CodingTaskStore, computeResumeSurface, createTaskBridge, gitHeadOf, type CodingTaskRecord } from "./coding-task-store.ts";
 import { experiencesPrompt } from "./coding-experience.ts";
-import { correctionsPrompt } from "./correction-learning.ts";
 import { WORKER_CHARTER, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "./worker-charter.ts";
 import type { DeliveryResult } from "./coding-delivery.ts";
+import type { VerifyCheckSpec } from "./project-verify.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
-import { log } from "../infra/logger.ts";
 import { emitDiagnostic } from "../infra/diagnostics.ts";
 import { codingEntryGate } from "../../tools/coding-backend.ts";
 
@@ -72,6 +71,7 @@ export interface PiCodingAgentDeps {
 	coding?: () => PiCodingInvocation | undefined;
 	/** 编码 bash 门禁链（assembly 按 privileged/审批模式构建；undefined = 终端 operator 无审批通道语义）。 */
 	bashGate?: CodingBashGate;
+	approvedChecksFor?: (root: string) => readonly VerifyCheckSpec[] | undefined;
 	/** BRD-025 编码任务持久化（undefined = 不记录——如只读分析）。 */
 	taskStore?: CodingTaskStore;
 	/** BRD-027 编码经验学习（undefined = 不提炼——任务完成且有验证证据时宿主触发候选提取）。 */
@@ -188,13 +188,8 @@ export async function runPiCodingTurn(
 	// withWorkspaceRootLock 直接放行，不再自撞自己持有的锁文件（EEXIST 自锁已修）。
 	return await workspace.run(async (root) => {
 		if (opts.signal?.aborted || authorize?.() === false) return { status: "cancelled", text: `${ICON.stop} 编码任务已取消或权限已变化。` };
-		// BRD-025 R1：非只读委派持久化任务记录（进度/变更依据/检查点引用随受管写入落盘）；
-		// 记录不可用 fail-open（编码不因持久化故障中断），恢复能力受限仅在结果文本提示。
 		const store = opts.readOnly ? undefined : deps.taskStore;
-		const record = opts.record
-			?? (store && deps.chatKey
-				? await store.create({ chatKey: deps.chatKey, owner: deps.owner ?? "", goal: trimmed, workspaceRoot: root })
-				: undefined);
+		const record = opts.readOnly ? undefined : opts.record;
 		const bridge = record && store ? createTaskBridge(store.createJournal(record), () => record) : undefined;
 		let executionBlocked = false;
 		const context = deps.coding?.();
@@ -257,66 +252,21 @@ export async function runPiCodingTurn(
 				onDelta: opts.onDelta,
 			});
 			const header = `${ICON.agent} 工作区 ${root}\n\n`;
-			if (record && store) finalizeCodingTask(store, record, answer);
-			// BRD-027 R1：完成的编码任务 + 验证证据 → 经验候选提取（fire-and-forget，绝不占用回复轮）。
-			if (record?.status === "completed" && record.verification && deps.experience && deps.chatKey) {
-				try {
-					deps.experience.observeTask({
-						chatKey: deps.chatKey,
-						projectRoot: root,
-						taskSource: `任务 ${record.id}`,
-						goal: record.goal,
-						verification: record.verification,
-						changedFiles: record.changes.map((change) => change.path),
-						correctionRules: [correctionsPrompt(config, deps.chatKey)].filter((s) => s.length > 0),
-					});
-				} catch (err) {
-					log.warn("[experience] observe failed:", (err as Error).message);
-				}
-			}
-			const taskNote = record && record.status !== "completed"
-				? `\n\n（任务 ${record.id} 已暂停记录；/code status 查看恢复面，/code resume ${record.id} 从已确认边界继续。）`
-				: "";
 			if (answer.stopped) {
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被停止（任务前 120 字：${trimmed.slice(0, 120)}）` });
-				return { status: "cancelled", text: `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。${taskNote}` };
+				return { status: "cancelled", text: `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。` };
 			}
 			if (answer.timedOut) {
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)}s，任务前 120 字：${trimmed.slice(0, 120)}）` });
-				return { status: "timed_out", text: `${header}${ICON.warn} 编码任务超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。` + (answer.text ? `\n\n部分输出：\n${answer.text}` : "") + taskNote };
+				return { status: "timed_out", text: `${header}${ICON.warn} 编码任务超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。` + (answer.text ? `\n\n部分输出：\n${answer.text}` : "") };
 			}
 			if (answer.text) return { status: "ok", text: header + answer.text, executionBlocked };
 			emitDiagnostic({ kind: "coding-failure", summary: `编码委派未返回有效结果（任务前 120 字：${trimmed.slice(0, 120)}）` });
-			return { status: "failed", text: `${header}${ICON.warn} 编码任务未返回有效结果，请重新委派并补充任务细节。${taskNote}` };
+			return { status: "failed", text: `${header}${ICON.warn} 编码任务未返回有效结果，请重新委派并补充任务细节。` };
 		} finally {
 			await session.dispose();
 		}
 	});
-}
-
-/** 委派终态 → 任务记录终态（R1：验证证据 = 本轮最终回复；中止 = unverifiedRuntime 待确认）。 */
-function finalizeCodingTask(store: CodingTaskStore, record: CodingTaskRecord, answer: { stopped?: boolean; timedOut?: boolean; text?: string }): void {
-	try {
-		if (answer.stopped) {
-			store.finish(record, {
-				status: "paused",
-				remaining: "委派被用户停止：核对工作区现场后 /code resume 继续。",
-				unverifiedRuntime: true,
-			});
-		} else if (answer.timedOut) {
-			store.finish(record, {
-				status: "paused",
-				remaining: "委派超时中止：核对工作区现场（/code diff）后 /code resume 继续。",
-				unverifiedRuntime: true,
-			});
-		} else if (answer.text) {
-			store.finish(record, { status: "completed", verification: answer.text });
-		} else {
-			store.finish(record, { status: "failed", remaining: "委派未返回有效结果：补充任务细节后 /code resume 重试。" });
-		}
-	} catch (err) {
-		log.warn("[coding-tasks] finalize failed:", (err as Error).message);
-	}
 }
 
 function textResult(text: string) {
@@ -447,23 +397,29 @@ function buildResumePrompt(record: CodingTaskRecord, surface: ReturnType<typeof 
 export async function resumeCodingTask(
 	deps: PiCodingAgentDeps,
 	taskId: string | undefined,
-	opts: { confirm?: boolean; signal?: AbortSignal; onProgress?: ProgressSink; onDelta?: (delta: string) => void; createSession?: CodingSessionFactory } = {},
+	opts: { confirm?: boolean; approveValidatorChange?: boolean; signal?: AbortSignal; onProgress?: ProgressSink; onDelta?: (delta: string) => void; createSession?: CodingSessionFactory } = {},
 ): Promise<string> {
 	const store = deps.taskStore;
 	if (!store || !deps.chatKey) return `${ICON.warn} 任务记录不可用（无持久化存储或非单聊上下文）。`;
-	const record = taskId ? store.load(taskId, deps.chatKey) : store.latestResumeable(deps.chatKey);
-	if (!record) return UNIFORM_TASK_MISS;
-	if (record.status === "completed") return `${ICON.info} 任务 ${record.id}（${record.title}）已完成，无需续跑。`;
-	if (record.status === "cancelled") return `${ICON.info} 任务 ${record.id}（${record.title}）已取消。`;
-	const root = deps.workspace.root();
-	const gate = await resumeGate(store, record, { root, confirm: opts.confirm, authorize: deps.authorize });
-	if ("blocked" in gate) return gate.blocked;
-	store.clearResumeBlock(record);
-	record.status = "running";
-	record.endedAt = undefined;
-	const prompt = buildResumePrompt(record, gate.surface);
-	const run = await runPiCodingTurn(deps, prompt, { ...opts, record });
-	return `${ICON.agent} 续跑任务 ${record.id}（${record.title}）\n\n${run.text}`;
+	return await deps.workspace.run(async (root) => {
+		const record = taskId ? store.load(taskId, deps.chatKey!) : store.latestResumeable(deps.chatKey!);
+		if (!record) return UNIFORM_TASK_MISS;
+		if (record.status === "completed") return `${ICON.info} 任务 ${record.id}（${record.title}）已完成，无需续跑。`;
+		if (record.status === "cancelled") return `${ICON.info} 任务 ${record.id}（${record.title}）已取消。`;
+		const gate = await resumeGate(store, record, { root, confirm: opts.confirm, authorize: deps.authorize });
+		if ("blocked" in gate) return gate.blocked;
+		const validatorsChanged = record.acceptance?.validatorsChanged === true;
+		if (validatorsChanged && !opts.approveValidatorChange) {
+			return `${ICON.warn} 宿主检测到验收范围变化。请先审阅相关测试和验证配置，再由管理员发送 /code resume ${record.id} --confirm 确认当前范围。`;
+		}
+		store.clearResumeBlock(record);
+		const prompt = buildResumePrompt(record, gate.surface);
+		const { runPiCodingDelivery } = await import("./coding-delivery.ts");
+		const run = await runPiCodingDelivery({ ...deps, workspace: { root: () => root, run: (action) => action(root) } }, prompt, {
+			...opts, record, validatorsConfirmedAt: validatorsChanged ? Date.now() : undefined,
+		});
+		return `${ICON.agent} 续跑任务 ${record.id}（${record.title}）\n\n${run.text}`;
+	});
 }
 
 /* ---------------- 状态/差异/检查点渲染（宿主命令共用；零数据由调用方保证） ---------------- */
@@ -496,6 +452,8 @@ export function renderCodingTaskStatus(record: CodingTaskRecord, root?: string):
 		lines.push(`步骤：${record.steps.length} 条；变更：${record.changes.length} 个文件；检查点引用：${record.checkpoints.length} 个`);
 	}
 	if (record.resumeBlock) lines.push(`续跑受阻：${record.resumeBlock.reason}`);
+	if (record.acceptance && record.verification) lines.push(record.verification);
+	if (record.acceptance?.validatorsConfirmedAt) lines.push("验收基线已经管理员确认。");
 	if (record.remaining) lines.push(`剩余工作：${record.remaining}`);
 	if (record.unverifiedRuntime) lines.push(`${ICON.warn} 上次中止时在途命令结果未知（/code resume --confirm 确认后继续）。`);
 	return lines.join("\n");
