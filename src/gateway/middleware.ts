@@ -7,6 +7,7 @@
  *   - 固定窗口限流（默认 60/min，超限 HTTP 429）。
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import type { GatewayCaller } from "./callers.ts";
 
 /** Bearer 头恒定时间校验：双摘要后比较（长度恒为 32 字节，无长度泄漏）。 */
 export function timingSafeBearerMatch(header: string | undefined, token: string): boolean {
@@ -14,6 +15,21 @@ export function timingSafeBearerMatch(header: string | undefined, token: string)
 	const a = createHash("sha256").update(header ?? "").digest();
 	const b = createHash("sha256").update(expected).digest();
 	return timingSafeEqual(a, b);
+}
+
+/**
+ * 多 caller 认证（BRD-015 R7.1）：按配置顺序逐个取 `tokenEnv` 指向的环境变量做恒定时间
+ * Bearer 比较——env 未设/空串的 caller 跳过（不产生误命中）；命中返回该 caller（命名身份）。
+ * 与公共 token 校验同款摘要比较，绝不记录 token 原文。
+ */
+export function matchCaller(header: string | undefined, callers: readonly GatewayCaller[]): GatewayCaller | undefined {
+	if (!header) return undefined;
+	for (const caller of callers) {
+		const token = process.env[caller.tokenEnv];
+		if (!token) continue;
+		if (timingSafeBearerMatch(header, token)) return caller;
+	}
+	return undefined;
 }
 
 /** callerId：Bearer 头摘要前 8 位（不可反推）；未携带 = anonymous。 */

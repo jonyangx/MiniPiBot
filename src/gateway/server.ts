@@ -8,7 +8,8 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import http from "node:http";
-import { callerIdOf, FixedWindowRateLimiter, isLoopback, originAllowed, timingSafeBearerMatch } from "./middleware.ts";
+import { callerAllowsProtocol, type GatewayCaller } from "./callers.ts";
+import { callerIdOf, FixedWindowRateLimiter, isLoopback, matchCaller, originAllowed, timingSafeBearerMatch } from "./middleware.ts";
 import { log } from "../infra/logger.ts";
 
 export const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024;
@@ -36,8 +37,10 @@ export interface GatewayRequestContext {
 	/** 去查询串的路径名 */
 	pathname: string;
 	requestId: string;
-	/** token 摘要前 8 位或 anonymous（审计用，不含原文） */
+	/** token 摘要前 8 位或 anonymous（审计用，不含原文）；caller 命中时为 caller:<name> */
 	callerId: string;
+	/** 命中的 named caller（BRD-015 R7.1；公共 token / 匿名请求 = undefined） */
+	caller?: GatewayCaller;
 	/** 请求体（已过 256KiB 上限） */
 	body: Buffer;
 	/** 单请求超时 + 客户端断连 合并 abort 信号 */
@@ -64,6 +67,8 @@ export interface GatewayListenerOptions {
 	version: string;
 	/** Bearer token（空 = loopback 匿名；非 loopback 无 token 在 gateway.start 已 fail-closed 拒绝） */
 	token: string;
+	/** named caller 凭据（BRD-015 R7.1）：命中即认证并携带命名身份与 skill 子集；未命中走公共 token 兜底链 */
+	callers?: readonly GatewayCaller[];
 	/** 允许的跨域 Origin（携带 Origin 且不在列表 → 403） */
 	allowedOrigins: string[];
 	rateLimitPerMin: number;
@@ -96,6 +101,9 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 		const authHeader = req.headers.authorization;
 		// 适配器经 ctx.capability 回填能力名（审计用）；门禁层即拒绝时回落路径名。
 		let ctxRef: GatewayRequestContext | undefined;
+		// named caller（BRD-015 R7.1）：认证序在下方执行；审计 finish 事件按命中态取 callerId。
+		let matchedCaller: GatewayCaller | undefined;
+		const requestCallerId = (): string => (matchedCaller ? `caller:${matchedCaller.name}` : callerIdOf(authHeader));
 
 		// 审计：finish 事件取最终 status 与适配器回填的 capability。
 		res.on("finish", () => {
@@ -104,7 +112,7 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 				protocol: opts.protocol,
 				method: req.method ?? "?",
 				capability: pathname === "/healthz" ? "/healthz" : (ctxRef?.capability ?? pathname),
-				callerId: callerIdOf(authHeader),
+				callerId: requestCallerId(),
 				status: res.statusCode,
 				durationMs: Date.now() - started,
 			});
@@ -125,9 +133,16 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 			rpcJson(403, res, { error: { code: -32001, message: "origin not allowed" } });
 			return;
 		}
-		// 认证：token 配置后必须恒定时间 Bearer 匹配（公开只读路由豁免）；先于主限流防未认证请求耗尽全局配额。
+		// 认证序（BRD-015 R7.1）：named caller 先匹配——命中即认证并携带命名身份，该 caller 无本协议
+		// 权限 → 403（区别于 401 的「未认证」）；未命中走公共 token 兜底链（存量部署零改动）。
+		// 公开只读路由豁免公共 token；认证先于主限流，防未认证请求耗尽全局配额。
 		const isPublic = opts.isPublicRoute?.(req.method ?? "", pathname) ?? false;
-		if (opts.token && !isPublic && !timingSafeBearerMatch(authHeader, opts.token)) {
+		matchedCaller = opts.callers?.length ? matchCaller(authHeader, opts.callers) : undefined;
+		if (matchedCaller && !callerAllowsProtocol(matchedCaller, opts.protocol)) {
+			rpcJson(403, res, { error: { code: -32001, message: `forbidden：caller ${matchedCaller.name} 无 ${opts.protocol} 协议访问权限` } });
+			return;
+		}
+		if (!matchedCaller && opts.token && !isPublic && !timingSafeBearerMatch(authHeader, opts.token)) {
 			res.setHeader("www-authenticate", "Bearer");
 			rpcJson(401, res, { error: { code: -32001, message: "unauthorized：缺少或错误的 Bearer token" } });
 			return;
@@ -187,7 +202,8 @@ export function createGatewayListener(opts: GatewayListenerOptions): GatewayList
 			if (abort.signal.aborted || res.destroyed || res.writableEnded) return;
 			const ctx: GatewayRequestContext = {
 				req, res, pathname, requestId,
-				callerId: callerIdOf(authHeader),
+				callerId: requestCallerId(),
+				caller: matchedCaller,
 				body: Buffer.concat(chunks),
 				signal: abort.signal,
 			};
