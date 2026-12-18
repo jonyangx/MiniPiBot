@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { RISK } from "../src/chat/ui.ts";
 import { log } from "../src/infra/logger.ts";
+import { normalizeScriptNewlines } from "../src/infra/platform.ts";
 
 /**
  * BRD-014 R5/R6：结构化命令解析、风险分级、副作用判定与影响预览。
@@ -207,6 +208,8 @@ export interface RiskAssessment {
 	category: RiskCategory;
 	networkEgress?: true;
 	destructive?: true;
+	/** BRD-035 R4：写目标命中门禁载体（gate-loosening，永不自动放行）。 */
+	gateLoosening?: true;
 }
 
 /** 写文件类程序（按程序名精确匹配——非子串）。 */
@@ -256,6 +259,57 @@ function isSedInPlace(seg: CommandSegment): boolean {
 function isFindMutating(seg: CommandSegment): boolean {
 	if (seg.exec !== "find") return false;
 	return seg.flags.some((f) => ["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(f));
+}
+
+/* ---------------- BRD-035 R4：门禁载体（gate-loosening，永不自动放行） ---------------- */
+
+/**
+ * 门禁载体判定（宿主确定性，两级集合精确匹配，不做语义猜测）：
+ * - 唯一文件名（bot 状态目录专属）：basename 命中即判；
+ * - 通用文件名（工作区项目可能同名）：basename 命中且路径带 `.minipibot` /
+ *   `$MINIPIBOT_STATE_DIR` 线索才判——工作区项目自己的 config.json 不误伤。
+ * 只看**写目标**（重定向/tee/cp·mv·install·ln·rsync 目的地/sed -i/dd of=）；
+ * 读参数（cat/cp 源）不判——`cat config.json` 照常放行。
+ */
+const GATE_CARRIER_UNIQUE = new Set(["pairings.json", "approvals-pending.json", "sandbox-grants.json", "channels.json", "models.enabled.json"]);
+const GATE_CARRIER_GENERIC = new Set(["config.json", "projects.json"]);
+
+function isGateCarrierPath(target: string): boolean {
+	const lowered = target.toLowerCase();
+	const base = lowered.split(/[\\/]/).pop() ?? "";
+	if (GATE_CARRIER_UNIQUE.has(base)) return true;
+	if (GATE_CARRIER_GENERIC.has(base) && (lowered.includes(".minipibot") || lowered.includes("$minipibot_state_dir"))) return true;
+	return false;
+}
+
+/** 段级写目标门禁载体判定。 */
+function segmentWritesGateCarrier(seg: CommandSegment): boolean {
+	for (const r of seg.redirects) {
+		if (r.op === "<") continue;
+		if (isGateCarrierPath(r.target)) return true;
+	}
+	if (seg.exec === "tee") {
+		if (seg.tokens.some((t) => t && !t.startsWith("-") && isGateCarrierPath(t))) return true;
+	}
+	if (seg.exec === "dd") {
+		const of = seg.tokens.find((t) => t.toLowerCase().startsWith("of="));
+		if (of && isGateCarrierPath(of.slice(3))) return true;
+	}
+	if (seg.exec === "cp" || seg.exec === "mv" || seg.exec === "install" || seg.exec === "ln" || seg.exec === "rsync") {
+		const dest = [...seg.tokens].reverse().find((t) => t && !t.startsWith("-"));
+		if (dest && isGateCarrierPath(dest)) return true;
+	}
+	if (isSedInPlace(seg)) {
+		if (seg.tokens.some((t) => t && !t.startsWith("-") && isGateCarrierPath(t))) return true;
+	}
+	return false;
+}
+
+/** 脚本文本尽力扫描（免审批路径用：run_adopted_skill 拒写门禁载体，引导走显式审批卡）。 */
+export function scriptTouchesGateCarrier(script: string): boolean {
+	return normalizeScriptNewlines(script)
+		.split("\n")
+		.some((line) => line.trim() && parseCommandSegments(line).some(segmentWritesGateCarrier));
 }
 
 /** 段级副作用判定（结构化：程序名/子命令/flag/重定向目标）。 */
@@ -315,6 +369,7 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 	let reversible = true;
 	let networkEgress = false;
 	let destructive = false;
+	let gateLoosening = false;
 	const order: RiskLevel[] = ["low", "medium", "high"];
 	const consider = (level: RiskLevel, cat: RiskCategory, rev: boolean): void => {
 		const lv = order.indexOf(level);
@@ -336,6 +391,8 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 	};
 	for (const seg of segments) {
 		if (!seg.exec) continue;
+		// BRD-035 R4：写门禁载体只记旗标（不影响风险等级/主分类展示），分类继续走原分支。
+		if (segmentWritesGateCarrier(seg)) gateLoosening = true;
 		if (NETWORK_PROGRAMS.has(seg.exec) || seg.exec === "git" && (seg.subcommand === "push" || seg.subcommand === "send-pack")) networkEgress = true;
 		if (DELETE_PROGRAMS.has(seg.exec) || isFindMutating(seg)) {
 			destructive = true;
@@ -359,7 +416,7 @@ export function assessRisk(segments: CommandSegment[]): RiskAssessment {
 		if (seg.redirects.some((r) => r.op !== "<" && r.target.toLowerCase() !== "/dev/null")) { consider("medium", "write", true); continue; }
 		if (WRITE_PROGRAMS.has(seg.exec)) { consider("medium", "write", true); continue; }
 	}
-	return { risk: worst, reversible, category, ...(networkEgress && { networkEgress: true }), ...(destructive && { destructive: true }) };
+	return { risk: worst, reversible, category, ...(networkEgress && { networkEgress: true }), ...(destructive && { destructive: true }), ...(gateLoosening && { gateLoosening: true as const }) };
 }
 
 /* ---------------- 副作用判定（R5：结构化 + env 追加清单 fallback） ---------------- */
@@ -538,9 +595,18 @@ export function isNetworkExfilClass(risk: RiskAssessment): boolean {
 	return risk.networkEgress === true || risk.category === "network";
 }
 
-/** 外发和破坏性操作必须逐次确认，与审批卡上展示的主分类无关。 */
+/**
+ * BRD-035 R4：门禁自改写类判定（写门禁载体——永不自动放行）。
+ * 消费点全部经 requiresIndividualApproval（reviewer/信封/规则/scope 放行/bash 装配处
+ * 已有调用），旗标一处生效全链排除，无需逐处改判定。
+ */
+export function isGateLooseningClass(risk: RiskAssessment): boolean {
+	return risk.gateLoosening === true;
+}
+
+/** 外发、破坏性与门禁自改写操作必须逐次确认，与审批卡上展示的主分类无关。 */
 export function requiresIndividualApproval(risk: RiskAssessment): boolean {
-	return isDeletionClass(risk) || isNetworkExfilClass(risk);
+	return isDeletionClass(risk) || isNetworkExfilClass(risk) || isGateLooseningClass(risk);
 }
 
 /** 风险等级 → 卡片图标与文案（R6.1）。 */

@@ -184,3 +184,15 @@ test("委派工具：参数校验（缺 op/task/taskId/note 的可定位回执�
 	assert.match(noId.content[0]!.text, /需要 taskId/);
 	rmSync(h.dir, { recursive: true, force: true });
 });
+
+test("BRD-035 R3：delegate_task spawn 结果三值终态（宿主确定性映射，与评审 PASS/ISSUES/BLOCKED 同口径）", async (t) => {
+	// 真装配前缀由 delegate-tasks.ts run() 组装（[验收 <acceptance>·三值]）；此处验证映射单点。
+	const { delegateVerdictOf } = await import("../../src/chat/worker-charter.ts");
+	assert.equal(delegateVerdictOf("ok"), "PASS");
+	assert.equal(delegateVerdictOf("verification_failed"), "ISSUES");
+	assert.equal(delegateVerdictOf("unverified"), "ISSUES");
+	assert.equal(delegateVerdictOf("blocked"), "BLOCKED");
+	assert.equal(delegateVerdictOf("cancelled"), "BLOCKED");
+	assert.equal(delegateVerdictOf("timed_out"), "BLOCKED");
+	assert.equal(delegateVerdictOf("unknown-acceptance"), "ISSUES");
+});

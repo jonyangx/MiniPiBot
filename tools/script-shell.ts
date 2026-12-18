@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { classifierPlatform, matchesHardDeny, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
+import { scriptTouchesGateCarrier } from "./risk.ts";
 import { log } from "../src/infra/logger.ts";
 import { checkShellReady, decodeConsoleOutput, hostShellEnv, normalizeScriptNewlines, scriptFileContent, scriptFileExt, shellScriptSpec } from "../src/infra/platform.ts";
 
@@ -277,6 +278,12 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 			if (script === null) {
 				return textResult(
 					`未找到可执行的已采纳脚本「${name}」（未采纳 / 无固定脚本 / 内容已被修改）。请用 /skill 查看已采纳列表，或让反思重新生成。`,
+				);
+			}
+			// BRD-035 R4：免审批（采纳即审批）不覆盖门禁自改写——写门禁载体的脚本必须走显式审批卡。
+			if (scriptTouchesGateCarrier(script)) {
+				return textResult(
+					`REJECTED: 已采纳脚本「${name}」写入门禁载体（config/pairings/approvals-pending/sandbox-grants/channels 等）——免审批执行不覆盖门禁自改写。如确需修改，请用 run_shell_script 提交修订版走显式审批。`,
 				);
 			}
 			const started = performance.now();

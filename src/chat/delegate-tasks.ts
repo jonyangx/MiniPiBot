@@ -7,6 +7,7 @@ import { writeJsonDurable } from "../config/durable-write.ts";
 import { sanitizeId } from "../config/config.ts";
 import type { PiCodingAgentDeps } from "./coding-agent.ts";
 import { runPiCodingDelivery } from "./coding-delivery.ts";
+import { delegateVerdictOf } from "./worker-charter.ts";
 import { ICON } from "./ui.ts";
 
 /**
@@ -192,7 +193,8 @@ export class DelegateRegistry {
 				if (delivery.sessionStatus !== "ok") throw new DelegateFailure(delivery.text, "agent_failed");
 				if (delivery.acceptance === "verification_failed") throw new DelegateFailure(delivery.text, "verification_failed");
 				if (delivery.acceptance === "blocked") throw new DelegateFailure(delivery.text, "verification_blocked");
-				return `[验收 ${delivery.acceptance}] ${delivery.text}`;
+				// BRD-035 R3：结果契约三值终态（宿主确定性映射，与评审 PASS/ISSUES/BLOCKED 同口径）。
+				return `[验收 ${delivery.acceptance}·${delegateVerdictOf(delivery.acceptance)}] ${delivery.text}`;
 			},
 		};
 		this.slots.set(taskId, slot);

@@ -48,12 +48,13 @@
 | [030](030-skill-evaluation.md) | Skill 试跑与效果评估 | 已实现 | R1–R8；达成率口径（§4）与回退建议车道落地 |
 | [031](031-review-evidence-standard.md) | 评审与经验证据标准（借鉴 pstack） | 已完成 2026-12-13 | 发现证据分级 / reviewer 判决标注 / 经验锚漂移二分 / 实测七问清单 |
 | [032](032-windows-compatibility.md) | Windows 环境兼容补齐（业务代码 + 运维/开发脚本） | 已实现 2026-12-15 | Windows CI 矩阵与真机实测待跑；win32 shell 方言 = cmd.exe 优先 |
-| [034](034-claude-engine-interactive-clarify.md) | `/code claude` 需求分析与交互澄清（BRD 产出 + 卡片式问题 + 同步等待） | 草案 | R1–R7；交互缝 = SDK in-process MCP `ask_user`；一并补全 clarify 答复入站断链（G3） |
+| [034](034-claude-engine-interactive-clarify.md) | `/code claude` 需求分析与交互澄清（BRD 产出 + 卡片式问题 + 同步等待） | 已实现 | R1–R7；交互缝 = SDK in-process MCP `ask_user`；一并补全 clarify 答复入站断链（G3） |
+| [035](035-engineering-discipline-charter.md) | 工程纪律宪法与验证证据契约（借鉴 pstack 第二批） | 已实现 2026-12-18 | R1–R8：子代理宪法/编码纪律注入（worker-charter 单点）、评审 Dropped+三值终态、门禁自改写永不自动放行、反捷径披露、failingBefore 回执；第二梯队 9 条挂靠现有 BRD 修订（§7） |
 
 ## 编号与文件约定
 
 - 编号三位数字顺延；同号双文件仅 BRD-008 一例（正文 + 配套签收清单）。
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
-- **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。下一个新 BRD 编号为 **035**。
+- **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。下一个新 BRD 编号为 **036**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。

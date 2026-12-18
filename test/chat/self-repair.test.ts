@@ -286,14 +286,17 @@ test("红线标红：strict 关闭时进审阅卡标红；/deny 后取消不安�
 /* ---------------- 门禁循环（R4） ---------------- */
 
 test("门禁失败 → 摘录回喂 fix-retry（1 次）→ 通过后进审阅卡", async (t) => {
-	const h = setup(t, { failNpmTestTimes: 1, selfApplyMode: "full" });
+	// BRD-035 R8：失败前探针在 fix 前跑一次 test——消耗第 1 个失败配额，首个门禁消耗第 2 个。
+	const h = setup(t, { failNpmTestTimes: 2, selfApplyMode: "full" });
 	const cmd = h.manager.command();
 	await cmd.execute(adminCtx, "/reflect fix 门禁重试场景");
 	await waitFor(() => h.gate.calls.length > 0);
 	assert.deepEqual(h.stages, ["analyze", "fix", "fix-retry"]);
 	assert.match(h.pushes.join("\n"), /门禁失败（第 1\/2 次自修重试）/);
 	const repairId = h.gate.calls[0]!.command;
-	assert.equal(recordOf(h.stateDir, repairId).status, "pending-approval");
+	const record = recordOf(h.stateDir, repairId);
+	assert.equal(record.status, "pending-approval");
+	assert.match(String(record.failingBefore ?? ""), /npm test/, "失败前证据已随探针采集（BRD-035 R8）");
 });
 
 test("门禁持续失败 → 两次重试后终止不安装且不扣每日配额", async (t) => {

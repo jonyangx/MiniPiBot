@@ -176,20 +176,22 @@ const { session } = await createAgentSession();
   - R3 多请求编号队列（`/approve <n>|all`、数字快捷回复 1/2/0）；R4 计划信封（`propose_plan` → 批准注册命令族+路径前缀，链式命令全段校验，TTL 30min）；
   - R5 结构化副作用判定（`tools/risk.ts` 分段解析——tee/重定向/sed -i 精确判定）；R6 风险分级+影响预览+`/undo`（删除/覆盖写执行前快照，10min 窗口撤销）；
   - R7 规则学习（同族 7 天 3 批准 0 拒绝 → 建议卡 → `/approve rule` 确认；规则存 config.json）；R8 韧性（到期提醒/`/approve later` 延期/pending 持久化重启恢复）；R9 统计+出卡限流+盲批检测（`/approvals stats`）。
+  - **门禁自改写永不自动放行（BRD-035 R4）**：写门禁载体（`config.json`/`pairings.json`/`approvals-pending.json`/`sandbox-grants.json`/`channels.json`/`models.enabled.json`/`projects.json`——唯一名 basename 命中即判、通用名需 `.minipibot`/`$MINIPIBOT_STATE_DIR` 路径线索；只看写目标，读不受影响）→ `requiresIndividualApproval` 强制人工卡，信封/规则/reviewer/scope 放行全排除（单点 `tools/risk.ts`）；免审批脚本（`run_adopted_skill`）经 `scriptTouchesGateCarrier` 拒并引导显式卡；宿主固定 slash 命令不经门禁链，不受影响。
   - 配置键：`approval.pendingMax/waitLimit/cardRatePerMin`（schema POSITIVE_INT，需重启）。
 
 **编码委派与执行**
 
-- **委派**（BRD-003，`src/chat/coding-agent.ts`）：privileged 主会话收敛为单一 `pi_code_agent(task)`——宿主建临时 inMemory 子会话挂全套编码工具，workspace 锁内一轮跑完即 dispose（编码过程不进主 transcript）。**workspace 锁同异步链可重入**（AsyncLocalStorage 沿执行链传播；跨链/跨进程 wx fail-fast）。普通单聊/群聊注入 CODING_BOUNDARY_RULES（无执行面、不贴脚本）。编码子会话挂载 `<stateDir>/skills` 技能（read 只读放行、write 拒绝）；任务文本引用已装 skill 时宿主读正文注入委派提示。
+- **委派**（BRD-003，`src/chat/coding-agent.ts`）：privileged 主会话收敛为单一 `pi_code_agent(task)`——宿主建临时 inMemory 子会话挂全套编码工具，workspace 锁内一轮跑完即 dispose（编码过程不进主 transcript）。**workspace 锁同异步链可重入**（AsyncLocalStorage 沿执行链传播；跨链/跨进程 wx fail-fast）。普通单聊/群聊注入 CODING_BOUNDARY_RULES（无执行面、不贴脚本）。编码子会话挂载 `<stateDir>/skills` 技能（read 只读放行、write 拒绝）；任务文本引用已装 skill 时宿主读正文注入委派提示。委派提示头部恒注入**子代理宪法 + 编码纪律五条 + 反捷径披露条款**（BRD-035 R1/R2/R5，单点 `src/chat/worker-charter.ts`——bar 上限/阻塞两分/禁问令/新鲜子代理、prove-it-works 等五条纪律、验证器改动强制披露；claude 引擎 BASE_RULES 前同注入；禁复制文本，标志句被 e2e 装配级断言钉死）。
 - **任务工作单**（BRD-005，`task-workorder.ts`）：`/task run --skill <name>` → SKILL.md Steps 解析 → 工作单卡（task kind 审批）→ 逐阶段委派 + 阶段推送；`/task resume|status|list|cancel`；断点续跑；工作单批准 ≠ 命令豁免。
 - **执行后端**（`tools/coding-backend.ts`）：`local`（默认，宿主 shell 直跑——POSIX bash -c / win32 cmd.exe 批处理，`shellCommandSpec` 单点）/ `wsl`（Windows 经 WSL，Linux 语义）/ `ssh`（远端）；**docker 已移除**（残留配置启动报错）。后台作业 `process_manage`（`tools/job-process.ts`）win32 本地亦支持（命令经 cmd.exe 批处理，临时文件在作业结算时删除；仅非 local 后端拒绝）。
 - **门禁链 + bwrap 沙箱（BRD-004，现行状态）**：门禁链在前（准入：敏感/硬拒扫描 → 只读免审 → 信封/规则 autoAllow → reviewer → 同步等待 → 异步审批卡）+ bwrap 沙箱在后（视图：Linux+bwrap 可用时四层挂载——基础只读系统层→workspace→外部授权 `/ext/<alias>`→敏感遮蔽最后；`MINIPIBOT_SANDBOX=auto|on|off`，macOS 降级 gate-only 并在 /status/doctor 明示）。敏感遮蔽不因授权失效；`request_workspace_mount` 动态授权卡复用三级作用域（once 10min/session 30min/always 持久化 `<stateDir>/sandbox-grants.json`）。
 - **外部引擎 `/code <engine>`**（`tools/external-coding.ts`）：claude 走 BRD-022 Agent SDK；**agy/codex 走官方 ACP SDK**（`tools/acp-client.ts`；config.json `acp.engines` 显式配置 protocol acp|codex-exec，`minipibot setup acp` 配置；未配置时 agy 保持旧 CLI 向后兼容；`MINIPIBOT_CODING_CODEX_BIN` 兜底 codex-exec）；引擎内部命令不经门禁链（既有已知边界，workdir/沙箱挂载表约束）。
+- **claude 引擎交互澄清（BRD-034，`src/chat/clarify.ts` + `src/chat/clarify-cards.ts`）**：交互缝 = SDK 顶层 `mcpServers` in-process server 的 `mcp__minipibot__ask_user` 工具（SDK server 工具免提示经 allowedTools 追加；入参宿主侧 fail-closed 校验；zod 惰性 import 保持懒加载不变量）。澄清服务在 `TaskInteractionStore` 之上加 waiter 层，**不进 ApprovalGate 队列**（审批裸数字 1/2/0 与澄清序号撞车=误批风险；serve-inbound 审批先行、并存时裸数字一律不猜，要求 `/clarify <ID> <序号>` 显式寻址）。ask 四态：answered（同步等待内答复）/ unconfirmed（timeout/cancelled——引擎不得臆测）/ aborted（/stop）/ fallback（等待槽满或单次运行额度用尽——标注假设继续或收尾）；同步等待期间挂起引擎超时计时（deadline 簿记 + suspend/resume，挂起下限 1s）。`/clarify` 直答族（列表/详情/序号/自由答复 `其他：`/cancel）+ 裸数字快捷答复（答最新挂起）；已结算问题可寻址给「此前已答复不重复派发」反馈；无 waiter 答复（pi 路径历史形态）经 `onUnwaitedAnswer` 宿主续投（note+resume）。重启语义：启动时 `expireAbandoned()` 作废全部 `engine:` 前缀挂起问题（waiter 随进程消亡不可复活）。prompt 契约单点 `tools/claude-engine-prompt.ts`（工作约定 + ask_user 纪律 + `--spec` 规格流三节，`---` 分隔任务原文）；`--spec`（需求澄清 → BRD 文档落盘 → BRD 确认卡 → 设计/编码）仅 claude 引擎且澄清通道可用时生效，未确认不进设计/编码。env 三键：`MINIPIBOT_CLARIFY_WAIT_MS`（900000）/`_WAIT_SLOTS`（1）/`_MAX_PER_RUN`（6）——env-only 不进 config.json。doctor `claude-clarify` 体检。
 - **claude_code 工具**（BRD-022，`tools/claude-sdk.ts`）：官方 `@anthropic-ai/claude-agent-sdk` 进程内 query；懒加载（未用零加载）；`settingSources` 显式常量；隔离 HOME 种子凭据；SDK 缺失 fail-open 装配（工具不注入 + doctor 披露），**绝不静默回退 CLI**。门禁缝 `MINIPIBOT_CLAUDE_GATE=1`：撤 Bash 预授权改 canUseTool 接宿主门禁链（reviewer ask 无转人工通道，fail-closed 拒）；默认关。仍绝不随 TOOLS_FOR_ALL_USERS 放开。
 - **编码任务持久化**（BRD-025，`src/chat/coding-task-store.ts`）：非只读编码委派自动建任务记录 `<stateDir>/coding-tasks/<id>.json`（0600 原子写；≤256KiB 上限含裁剪；chatKey 绑定授权——跨主体统一「任务不存在或无权访问」零数据）。记录任务 ID/主体/目标/工作区身份/git 基线/步骤/变更清单（pre·post sha256）/检查点引用/验证证据/剩余工作；受管写入经 journal 记 pending→written 两态，中断后按 sha 三态推断（=postSha 推断已写 / =preSha 未写 / 其余冲突）。**/code 任务子命令**：`status|diff|checkpoints|resume|cancel|rollback`（id 形态 `ct-*` 分派任务流，非 id 参数回落 `/code` 自由任务文本）；**续跑核账**（`resumeCodingTask`）：权限→工作区身份（realpath）→基线漂移（git HEAD）→在途副作用未知→冲突全拦，逐项给可读原因与下一步，`--confirm` 仅放行漂移/未知副作用；只续跑已确认步骤，无确认边界即阻断。**coding_resume** 模型侧工具 + 编码子会话 `multi_patch`（多文件变更集全目标预校验后顺序写，journal 必须 fail-closed）/`checkpoint_manage`（list/preview/rollback 走持久化视图）；检查点回退保留用户后改内容、新建文件只列出不动、实体过 tmp 清理期明示「仅存变更记录无法回退」。保留期 `codingTasks.retentionDays`（默认 30 天，0=关）+ `maxPerChat`（默认 10）每日随 sweeper 清理。
 - **编码经验学习**（BRD-027，`src/chat/coding-experience.ts`，默认关 `codingExperience.enabled`）：完成的编码任务（BRD-025 记录 completed 且带验证证据）在 finalize 后 fire-and-forget 提取经验候选（一次性无工具 LLM，绝不占用聊天轮）——类别 build-test/linkage/environment/failure-handling，含来源（任务 id/人工更正）与验证时间；候选过滤凭据形态/代码围栏/过短（与记忆候选同款 `credentialLike` 防线），**一次执行的令牌、完整日志、无适用范围的猜测不进库**。R2 复用记忆候选确认方式：宿主内存 pending（24h TTL、每 chat ≤8）→ `/experience` 直答候选与已接受条目**分别呈现**，accept <序号> [修改]（修正后接受重捕锚）/reject（去重账本永不再重提）/forget 删除。R3 隔离与注入：记录 `<stateDir>/coding-experiences/<sanitizeId(项目根)>/<sanitizeId(chatKey)>.json`（项目×主体双隔离，跨主体/跨项目零数据）；非只读编码委派 `experiencesPrompt` 注入子会话（≤6 条/≤2KiB），锚=锁文件内容摘要（pnpm-lock.yaml 等十种）+ 项目 HEAD（BRD-031 R3 起双锚），锚漂移**二分**（`classifyAnchorDrift`）：锁文件漂移而代码未变 = 经验过时（标「可能过时：先核实」）；锁文件与代码 HEAD 同变 = 目标语义变更（注入升级标注「目标已变，很可能整体失效」进入修订分析输入 + 宿主 log 留痕，overview 建议修正或删除）并声明「冲突以当前证据为准」——**经验只是提示资料，不改变工具/审批/配置边界**。R4 节奏：同 chat 冷却 60min + 每日 2 次提案 + 规范化去重账本（256 条封顶）；保留期 `codingExperience.retentionDays`（默认 90，0=关）每日 pruner（与任务记录同款低峰去重）。
 
-- **独立代码评审**（BRD-026，`src/chat/code-review.ts`）：`/review` 宿主直答 + 受管工具 `code_review`（privileged 编码面，与 pi_code_agent 同注入面免审批——评审只读无副作用）。目标四形态：空=当前变更（暂存+未暂存+未跟踪）／`--staged`=仅暂存／`--base <引用>`=差异基线／`<提交引用>`=指定提交／`<文件>`=单文件；**范围由宿主 git 采集单点保证**（读取范围与请求一致），报告头部为确定性范围声明（实际基线@sha、三类计数、截断时未读文件清单，差异总量上限 80K 按文件粒度截断）。评审在只读子会话（runPiCodingTurn readOnly，仅 read/ls/find/grep 检索，即用即弃）；R3 输出契约注入提示：发现按严重度排序（文件:行号/触发条件/后果/建议，禁虚构行号），**每条发现必须标注证据等级**（BRD-031 R1：`run-proven`=引用宿主验证回执条目 / `code-pointed`=file:line+触发条件 / `inferred`=显式推断；无标注=报告缺陷，纯猜测不进发现列表），无发现时输出审阅范围/检查局限/未验证项；报告头 = 确定性范围声明 + **证据声明**（`reviewEvidenceDeclaration`：只读评审未运行任何代码，run-proven 只能引用回执——Pi 侧恒无回执时相关测试状态为未验证）；关注面：业务逻辑/异常处理/并发与资源释放/兼容性/测试缺口/Pi 资源影响。测试覆盖以宿主验证回执为准（读 `<stateDir>/tmp` 回执 fail-open，未启用 BRD-023 时明示「未验证」）；评审回执落盘 `tmp/reviews/`（随 tmp 清理）。可选独立模型角色 `models.review`（env `MINIPIBOT_REVIEW_MODEL`，`model set-review` 写 config.json）；`review.afterCoding`（env `MINIPIBOT_REVIEW_AFTER_CODING`，缺省关）编码验证成功后自动评审当前变更，与编码串行（workspace 锁）。
+- **独立代码评审**（BRD-026，`src/chat/code-review.ts`）：`/review` 宿主直答 + 受管工具 `code_review`（privileged 编码面，与 pi_code_agent 同注入面免审批——评审只读无副作用）。目标四形态：空=当前变更（暂存+未暂存+未跟踪）／`--staged`=仅暂存／`--base <引用>`=差异基线／`<提交引用>`=指定提交／`<文件>`=单文件；**范围由宿主 git 采集单点保证**（读取范围与请求一致），报告头部为确定性范围声明（实际基线@sha、三类计数、截断时未读文件清单，差异总量上限 80K 按文件粒度截断）。评审在只读子会话（runPiCodingTurn readOnly，仅 read/ls/find/grep 检索，即用即弃）；R3 输出契约注入提示：发现按严重度排序（文件:行号/触发条件/后果/建议，禁虚构行号），**每条发现必须标注证据等级**（BRD-031 R1：`run-proven`=引用宿主验证回执条目 / `code-pointed`=file:line+触发条件 / `inferred`=显式推断；无标注=报告缺陷，纯猜测不进发现列表），无发现时输出审阅范围/检查局限/未验证项；报告头 = 确定性范围声明 + **证据声明**（`reviewEvidenceDeclaration`：只读评审未运行任何代码，run-proven 只能引用回执——Pi 侧恒无回执时相关测试状态为未验证）；关注面：业务逻辑/异常处理/并发与资源释放/兼容性/测试缺口/Pi 资源影响。测试覆盖以宿主验证回执为准（读 `<stateDir>/tmp` 回执 fail-open，未启用 BRD-023 时明示「未验证」）；BRD-035 R3：评审提示增证据正面标准（「核实过」=亲读 file:line 上下文或引回执）+ **Dropped 清单（必给）** + 首行三值终态 `结论：PASS/ISSUES/BLOCKED`（末行 `评审结论` 保留对应）；`delegate_task` spawn 结果同口径（`[验收 <acceptance>·三值]`，宿主映射单点 worker-charter.ts）。评审回执落盘 `tmp/reviews/`（随 tmp 清理）。可选独立模型角色 `models.review`（env `MINIPIBOT_REVIEW_MODEL`，`model set-review` 写 config.json）；`review.afterCoding`（env `MINIPIBOT_REVIEW_AFTER_CODING`，缺省关）编码验证成功后自动评审当前变更，与编码串行（workspace 锁）。
 
 - **Shell 运维任务执行与验收**（BRD-028，`src/chat/shell-task.ts`）：受管工具 `shell_task`（privileged 管理面）——模型一次提交结构化多步任务（goal ≤500 字、≤8 步、command/script 二选一、dependsOn 先决、受限 check：output-contains/exit-zero/numeric-ge|le（label+target±unit，正则禁用），fail-closed 解析）。**统一启动器**（`tools/shell-launcher.ts` `launchValidatedCommand`）：直跑与审批后执行共用同一 argv 直跑路径（不经 shell 解释），结构化 exitCode/aborted/killed/truncated——退出码非零/信号终止/截断绝不判成功。八类结果判定（verified/acceptance_failed/executed_unverified/partial/not_executed/launch_failed/exec_failed/terminated）**单终态一次写入**（先到先得不被覆盖）；诊断任务构造性零变更（每步必须 matchesReadOnly）；verifyCommand 过只读门禁（curl 等拒后保留未验证项，不虚报）；只读步超时原预算内自动重试恰一次；硬拒/敏感/无审批通道 → not_executed + 明示禁止换工具拆段重试；脚本审批卡只出一次、超时 → terminated + 核对现场；任务 ID `st-*` 跨主体零数据（chatKey 绑定）。记录 `<stateDir>/shell-tasks/<id>.json`（fail-open、保留 30 天每日随 sweeper 清理）；等待审批步由 serve-approval `onOutcome` 全局对账结算（deny/expire → not_executed）。R7 结论四段渲染（结论/关键数值/未完成项/下一步）。R8 任务面板接入（/shell status|stop）P1 延后。
 
@@ -224,7 +226,7 @@ const { session } = await createAgentSession();
 
 - **诊断流**（`src/infra/diagnostics.ts`）：events.jsonl（脱敏、256KiB 轮转）；采集点：轮次异常/工具熔断/编码委派失败/工作单失败/非正常退出/显式上报。
 - **反思分流**（`self-repair/reflection.ts`）：每日低峰或 `/reflect now` → 一次性无工具 LLM 三路分流：behavior（建议规则）/ ops（排查建议）/ code-defect（结构化 Issue）；Issue 仓库同指纹合并、dismiss 冷却。
-- **修复编排**（`self-repair/repair.ts`）：`/reflect fix <id>` 闸门 1 → worktree 隔离修复（analyze 只读 → fix 聚焦最小改动）→ 宿主确定性门禁（build→test，≤2 次自修重试）→ 红线扫描（受保护路径标红禁免审）→ 闸门 2 审阅卡（kind="repair"，diff+门禁+安装计划+回滚基线）→ 原子安装（源码 ff 合入 / 二进制备份替换 / 外部项目 cmd）→ 受控重启。
+- **修复编排**（`self-repair/repair.ts`）：`/reflect fix <id>` 闸门 1 → worktree 隔离修复（analyze 只读 → fix 聚焦最小改动）→ 宿主确定性门禁（build→test，≤2 次自修重试）→ 红线扫描（受保护路径标红禁免审）→ 闸门 2 审阅卡（kind="repair"，diff+门禁+安装计划+回滚基线）→ 原子安装（源码 ff 合入 / 二进制备份替换 / 外部项目 cmd）→ 受控重启。**失败前证据（BRD-035 R8）**：fix 阶段前探针（worktree 基线态跑一次 test 命令，预算 ≤ 剩余 1/3 且 ≤300s，脱敏 ≤10 行）记入记录 optional `failingBefore`（fail-open；审阅卡/patch 消息缺失时明示「未采集」）；评审对修复类差异缺失该证据时声明「无失败前证据」。
 - **防变砖**：事务单 active.json + boot-ready 握手 + `scripts/boot-guard.sh` 看门狗（超时 → boot-rollback → 重拉服务）；重启后验收（doctor+通道健康+定向回归）失败自动回滚基线。
 - **治理熔断**：每日配额 3（真实发布才扣）、同指纹上限 2、连续 2 次回滚冻结（`/reflect resume` 解冻）；`/reflect rollback` 人工回滚。self 项目默认 **patch-only**（仅交付分支与补丁，不自动安装）。
 - 项目注册表 `<stateDir>/projects.json`（`setup project` 管理，模型不可改写）。
@@ -250,7 +252,7 @@ const { session } = await createAgentSession();
 
 | 能力 | 方案 | 说明 |
 |---|---|---|
-| 跨会话 memory | `@amaster.ai/pi-memory@0.1.42`（Mode 2 宿主控制） | 不换 pi-memory@0.4.2：extension 单例无 per-scope、qmd 依赖外部二进制、hook 注入与最小装配冲突 |
+| 跨会话 memory | `@amaster.ai/pi-memory@0.1.47`（Mode 2 宿主控制） | 不换 pi-memory@0.4.2：extension 单例无 per-scope、qmd 依赖外部二进制、hook 注入与最小装配冲突 |
 | compaction | SDK 内建 | `createSessionSettings` 单源；短会话靠 dispose，compaction 仅兜底 |
 | Session 管理 | SDK 内建 + 宿主路由 | 聊天 continueRecent JSONL + TTL dispose；定时任务 inMemory 即用即弃 |
 | 权限 | 自研白名单 | pi-permission-system 评估后未引入（headless 下 ask 降级全拒、allow/deny 等价但更重） |
@@ -267,11 +269,15 @@ const { session } = await createAgentSession();
 - **实测记录纪律（BRD-031 R4）**：上机实测/性能数字采纳七问清单（见 `deploy/onboard-verify.md`：limiter、两侧调优对齐、算术界、错误计数、≥5 次交替 A/B 取中位与极差、端到端占比、工作确实发生）；实测记录必须带**单位+次数+波动范围+limiter**，缺任一项按「不可测差异/inconclusive」表述，不得表述为实测结论。
 - **对抗性安全评审（2026-11-29）**：无 critical；已修复项与**已知未修**（markdown 直通固有；selectedModels 有界增长；/update 互斥为进程内；SIGKILL 后孙进程 stdio 理论延迟）记录在 git history 与原评审文档。
 
-## 开发守卫规范（BRD-031 R5）
+## 开发守卫规范（BRD-031 R5 + BRD-035 R7）
 
 - 新增检查/守卫测试（schema 校验、扫描守卫、回执对账等）必须在**真实历史错误**上失败过才算落地：提交时附该检查捕获的那次错误的复现证据（测试用例或 issue 指针）。没抓过真错误的检查是装饰。
 - 同类错误**发生两次才算一类**（一次是事故，两次是模式）；单次错误先修复本身，重复出现再建守卫。
 - 修复优先级（从高到低）：**架构消除 → 类型强制 → lint/CI（错误信息点名替换方案）→ 行为测试 → 文档最后**（agent/开发者会跳过文档，但跳不过 lint）。能用结构防住的不写更多文字；例外写在违规行旁并带理由与期限。
+- 每条规则注明**执行者**（lint / 测试 / 评审 checklist / 人）——无执行者的规则标记「仅约定」；规则文本与执行者必须成对出现（对照表纪律）。
+- 无强制的规则**复发即提级**：同一违规第二次发生时，必须配强制（lint/测试/守卫）或升级红线，不得第三次口头重申。
+- 结构已消除的错误（类型/lint 使其不可再发生）→ **删除**对应的行为测试与规则文本——规则留下的唯一理由是「它还能再发生」。
+- 纠正日志记「发生了什么 + 判据」，不记叙事故事；文档同一事实只写一处，**绝不留重复散文**（改一处漏一处的温床）。
 
 ## Git 工作流
 
@@ -331,6 +337,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_CLAUDE_GATE` | `0` | `1`=claude 两接入点撤 Bash 预授权改 canUseTool 门禁缝（reviewer ask fail-closed 拒） |
 | `MINIPIBOT_CLAUDE_WORKDIRS` / `_ALLOWED_TOOLS` | 空 / `Bash` | claude_code 工作目录白名单 / 额外预授权工具 |
 | `MINIPIBOT_CLAUDE_MAX_TURNS` | `200` | claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；config.json `claude.maxTurns` 同义） |
+| `MINIPIBOT_CLARIFY_WAIT_MS` / `_WAIT_SLOTS` / `_MAX_PER_RUN` | `900000` / `1` / `6` | BRD-034 澄清同步等待预算 / 全进程等待槽 / 单次运行问题额度（env-only 不进 config.json，需重启） |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开轮转阈值 |
 | `MINIPIBOT_SESSION_RETENTION_DAYS` | `90` | 会话目录保留天数（0=关；config.json `session.retentionDays` 同义） |
 | `MINIPIBOT_CODING_TASK_RETENTION_DAYS` / `_MAX_PER_CHAT` | `30` / `10` | 编码任务记录保留天数（0=关；config.json `codingTasks.retentionDays`）/ 每 chat 上限（超限淘汰最旧已完成） |

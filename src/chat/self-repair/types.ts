@@ -36,6 +36,8 @@ export interface RepairRecord {
 	gateSteps?: GateStep[];
 	redlineHighRisk?: string[];
 	targetTestFiles?: string[];
+	/** BRD-035 R8：修复前失败证据（探针命令 + 关键输出 ≤10 行，脱敏）；缺字段 = 未采集（fail-open）。 */
+	failingBefore?: string;
 	patchOnly: boolean;
 	spentMs: number;
 	budgetMs: number;

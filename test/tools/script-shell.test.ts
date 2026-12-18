@@ -171,6 +171,26 @@ test("run_adopted_skill: 敏感/硬拒扫描仍生效（采纳不免除此二层
 	assert.match(await callSkill(mkfsTool, { skillName: "x" }), /FORBIDDEN/);
 });
 
+test("run_adopted_skill: 写门禁载体拒执行（BRD-035 R4 免审批不覆盖门禁自改写）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo '{}' > ~/.minipibot/pairings.json",
+	});
+	const result = await callSkill(tool, { skillName: "gate-edit" });
+	assert.match(result, /REJECTED/);
+	assert.match(result, /run_shell_script/, "引导走显式审批卡");
+	// 工作区项目自己的同名文件不误伤：照常免审批执行（输出进 config.json，回执无 stdout 但不拒）
+	const benign = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo ok > config.json",
+	});
+	const benignResult = await callSkill(benign, { skillName: "benign" });
+	assert.doesNotMatch(benignResult, /REJECTED/);
+	assert.match(benignResult, /已执行完成/);
+});
+
 /** skill 工具调用 helper（run_adopted_skill 参数是 skillName）。 */
 type SkillLoose = { content: Array<{ type: string; text: string }> };
 function callSkill(tool: ToolDefinition, params: { skillName: string }): Promise<string> {

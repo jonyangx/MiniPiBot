@@ -126,6 +126,15 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.ok((opts.extraPrompt ?? "").includes("本项目历史经验"), "经验注入段进入委派提示（BRD-027）");
 		assert.ok((opts.extraPrompt ?? "").includes("make test"), "经验文本随注入下发");
 		assert.ok((opts.extraPrompt ?? "").includes("以当前证据为准"), "注入含冲突处理声明");
+		// BRD-035 R1/R2/R5：宪法块 + 纪律五条 + 反捷径披露条款注入委派提示（单点 worker-charter）。
+		const charterPrompt = opts.extraPrompt ?? "";
+		assert.ok(charterPrompt.includes("子代理宪法"), "宪法块进入委派提示（BRD-035 R1）");
+		assert.ok(charterPrompt.includes("质量线达标即停"), "bar 上限标志句");
+		assert.ok(charterPrompt.includes("阻塞两分"), "阻塞谓词标志句");
+		assert.ok(charterPrompt.includes("编码纪律"), "纪律五条进入委派提示（BRD-035 R2）");
+		assert.ok(charterPrompt.includes("证明可用"), "prove-it-works 标志句");
+		assert.ok(charterPrompt.includes("验证器改动披露"), "反捷径披露条款进入委派提示（BRD-035 R5）");
+		assert.ok(charterPrompt.indexOf("子代理宪法") < charterPrompt.indexOf("编码执行代理"), "宪法块在委派提示头部（稳定前缀）");
 		return codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
 	};
 	// BRD-034：交互澄清服务进装配（engine claude ask_user 同步等待缝；卡推送捕获进数组）。
@@ -210,6 +219,12 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 					assert.match(prompt, /工作约定（宿主注入）/, "宿主注入工作约定契约节");
 					assert.match(prompt, /ask_user/, "澄清通道在场 → ask_user 纪律节注入（BRD-034 R1）");
 					assert.doesNotMatch(prompt, /规格流/, "未带 --spec 时不注入规格流节");
+					// BRD-035 R1/R2：宪法块 + 纪律五条注入 claude 引擎提示头部（任务原文之前）。
+					assert.match(prompt, /子代理宪法/, "宪法块注入 claude 引擎提示（BRD-035 R1）");
+					assert.match(prompt, /质量线达标即停/, "bar 上限标志句");
+					assert.match(prompt, /编码纪律/, "纪律五条注入 claude 引擎提示（BRD-035 R2）");
+					assert.match(prompt, /验证器改动披露/, "反捷径披露条款注入（BRD-035 R5）");
+					assert.ok(prompt.indexOf("子代理宪法") < prompt.indexOf("same workspace"), "宪法块在任务原文之前（稳定前缀）");
 				}
 				{
 					// BRD-034 R6：--spec 规格流——阶段协议 + BRD 文档约定 + 确认卡门禁进入引擎提示。
@@ -219,6 +234,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 					assert.match(specPrompt, /规格流/, "--spec 注入规格流阶段协议");
 					assert.match(specPrompt, /BRD 确认卡/, "确认卡门禁注入（未确认不进设计/编码）");
 					assert.match(specPrompt, /ask_user/, "规格流依赖 ask_user");
+					assert.match(specPrompt, /子代理宪法/, "宪法块在规格流提示头部（BRD-035）");
 				}
 				{
 					// BRD-034：--spec 仅 claude 引擎生效；非 claude 引擎带 --spec → 明确警告不执行。

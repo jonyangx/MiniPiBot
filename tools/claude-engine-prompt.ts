@@ -4,7 +4,9 @@
  * 现状（BRD-034 §2.1）：/code claude 的 prompt = 用户任务文本逐字节直传，宿主零指引。
  * 本模块改为「契约 + 任务文本」；token 纪律 ≤2KiB；无交互 sink 时省略交互节；
  * --spec 仅在交互可用时生效（规格流的澄清/确认卡依赖 ask_user）。
+ * BRD-035 R1/R2/R5：宪法块与编码纪律拼在契约最前（稳定前缀，单点 worker-charter.ts）。
  */
+import { WORKER_CHARTER, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "../src/chat/worker-charter.ts";
 
 const BASE_RULES = [
 	"## 工作约定（宿主注入）",
@@ -35,9 +37,14 @@ export interface ClaudeEnginePromptOptions {
 	spec?: boolean;
 }
 
-/** 组装引擎 prompt：契约节 + 空行分隔 + 任务原文。 */
+/** 组装引擎 prompt：宪法/纪律（BRD-035）+ 契约节 + 空行分隔 + 任务原文。 */
 export function buildClaudeEnginePrompt(task: string, opts?: ClaudeEnginePromptOptions): string {
-	const sections = [BASE_RULES];
+	const sections = [
+		WORKER_CHARTER,
+		CODING_DISCIPLINE_RULES,
+		`## 验证器改动披露（宿主注入）\n- ${ANTI_SHORTCUT_CLAUSE}`,
+		BASE_RULES,
+	];
 	if (opts?.interact) sections.push(INTERACT_RULES);
 	if (opts?.interact && opts?.spec) sections.push(SPEC_RULES);
 	return `${sections.join("\n\n")}\n\n---\n\n${task}`;

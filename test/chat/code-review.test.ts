@@ -165,6 +165,15 @@ test("buildReviewPrompt：范围头 + 差异 + R3 输出契约 + 证据等级要
 	assert.match(prompt, /无证据等级标注的发现视为报告缺陷/);
 	assert.match(prompt, /不进发现列表/);
 	assert.match(prompt, /本次无回执/, "无回执时证据声明应明示未验证");
+	// BRD-035 R3：首行三值终态 + 证据正面标准 + Dropped 清单；R8：失败前证据声明。
+	assert.match(prompt, /结论：PASS/, "首行三值终态（宿主与自动化按此消费）");
+	assert.match(prompt, /结论：ISSUES/);
+	assert.match(prompt, /结论：BLOCKED/);
+	assert.match(prompt, /「核实过」= 你亲自读过该 file:line 的上下文/, "证据正面标准");
+	assert.match(prompt, /Dropped 清单（必给）/, "未审面逐项列出");
+	assert.match(prompt, /无遗漏/, "无遗漏时的确定表述");
+	assert.match(prompt, /「修复前失败」证据/, "R8 failingBefore 声明");
+	assert.match(prompt, /无失败前证据/, "缺失时明示，不推断修复有效");
 });
 
 test("reviewEvidenceDeclaration：有回执/无回执两态（宿主确定性生成）", () => {
@@ -224,4 +233,48 @@ test("runCodeReview：范围采集失败直答可读原因，不建子会话", a
 	} as never, "", { createSession });
 	assert.match(report, /当前没有可评审的变更/);
 	assert.equal(sessionCreated, 0);
+});
+
+test("runCodeReview：只读子会话轮入=评审提示，宪法块随 readOnly 注入（BRD-035 R1/R3）", async (t) => {
+	const root = setupRepo(t);
+	writeFileSync(path.join(root, "base.txt"), "base line\nedited\n");
+	const captured: { extraPrompt?: string; turnInput?: string } = {};
+	const createSession: CodingSessionFactory = async (opts) => {
+		captured.extraPrompt = opts.extraPrompt;
+		return {
+			sessionManager: { getSessionId: () => "s", getSessionFile: () => undefined } as never,
+			getContextUsage: () => undefined,
+			messages: [],
+			subscribe: (() => () => {}) as never,
+			prompt: (async (input: string) => { captured.turnInput = String(input); }) as never,
+			abort: (async () => {}) as never,
+			waitForIdle: (async () => {}) as never,
+			dispose: (async () => {}) as never,
+		} as never;
+	};
+	const report = await runCodeReview({
+		config: fakeConfig(root),
+		runtime: { modelRuntime: {} as never, model: undefined as never },
+		workspace: { run: async <T,>(fn: (r: string) => T) => fn(root) } as never,
+	} as never, "", { createSession });
+	// stub 无输出 → 委派层返回「未返回有效结果」明示文本（报告仍带范围头与证据声明）。
+	assert.match(report, /编码任务未返回有效结果/);
+	assert.match(report, /评审方式声明/);
+	// 只读评审：轮入是评审提示（R3 输出契约随轮下发）；子会话系统提示含宪法块（readOnly 也有）。
+	assert.match(captured.turnInput ?? "", /三值终态/);
+	assert.match(captured.turnInput ?? "", /Dropped 清单/);
+	assert.ok(captured.extraPrompt?.includes("子代理宪法"), "readOnly 评审子会话提示含宪法块（BRD-035 R1）");
+});
+
+test("报告契约：三值终态随回执落盘，机器可检索（BRD-035 R3）", () => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-review-verdict-"));
+	try {
+		const config = fakeConfig(state);
+		const sample = "结论：PASS\n\n实际审阅范围…\nDropped 清单：无遗漏\n评审结论：通过";
+		const file = saveReceipt(config, sample);
+		assert.ok(file);
+		assert.match(readFileSync(file!, "utf8"), /^结论：PASS$/m, "三值终态行可被自动化消费");
+	} finally {
+		rmSync(state, { recursive: true, force: true });
+	}
 });

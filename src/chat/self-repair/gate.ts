@@ -73,6 +73,45 @@ export async function runGateChecks(deps: GateDeps, opts: { project: ResolvedPro
 	return { passed: true, steps, noAutoTests: !project.isSelf && !testCmd ? true : undefined };
 }
 
+/* ---------------- BRD-035 R8：失败前证据探针（tdd：先证明它失败过） ---------------- */
+
+export interface FailingBeforeProbe {
+	/** 探针命令。 */
+	cmd: string;
+	/** 基线（未含修复）是否复现失败。 */
+	reproduced: boolean;
+	/** 失败摘录（脱敏、≤10 行）；复现时给出。 */
+	excerpt?: string;
+}
+
+const PROBE_EXCERPT_LINES = 10;
+const PROBE_TIMEOUT_MS = 300_000;
+
+/**
+ * 失败前证据探针：worktree 处于基线（未含修复）时运行一次 test 命令。
+ * 无 test 命令 / 超时预算不足 → undefined（fail-open，不阻塞修复流程）；
+ * 超时按失败计（探针没有结论 ≠ 失败未发生——记「未采集」由调用方兜底）。
+ */
+export async function runFailingBeforeProbe(deps: GateDeps, opts: { project: ResolvedProject; cwd: string; timeoutMs?: number }): Promise<FailingBeforeProbe | undefined> {
+	const run = deps.run ?? hostExec;
+	const project = opts.project;
+	const cmd = project.isSelf ? "npm test -- --test-concurrency=1" : project.testCmd;
+	if (!cmd) return undefined;
+	const timeoutMs = Math.min(PROBE_TIMEOUT_MS, Math.max(10_000, opts.timeoutMs ?? PROBE_TIMEOUT_MS));
+	try {
+		const argv = splitCommand(cmd);
+		if (!argv.length) return undefined;
+		const result = await run(argv[0], argv.slice(1), timeoutMs, opts.cwd);
+		const output = `${result.stdout}\n${result.stderr}`.trim();
+		return { cmd, reproduced: false, excerpt: `探针通过（基线未复现失败）——失败可能与环境相关或已随外部变化消失；输出末 400 字：${redactText(output.slice(-400), deps.config.sensitivePatterns)}` };
+	} catch (err) {
+		const e = err as Error & { stdout?: string; stderr?: string };
+		const output = `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message}`;
+		const lines = redactText(output, deps.config.sensitivePatterns).split("\n").map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-PROBE_EXCERPT_LINES);
+		return { cmd, reproduced: true, excerpt: lines.join("\n").slice(0, 2000) };
+	}
+}
+
 /* ---------------- 红线扫描（R3.3，宿主确定性，不信任模型自述） ---------------- */
 
 export interface RedlineResult {

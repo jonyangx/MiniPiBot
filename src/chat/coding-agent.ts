@@ -15,6 +15,7 @@ import { WorkspaceStateManager } from "../../tools/workspace-state.ts";
 import { CHANGE_STATE_LABEL, CodingTaskStore, computeResumeSurface, createTaskBridge, gitHeadOf, type CodingTaskRecord } from "./coding-task-store.ts";
 import { experiencesPrompt } from "./coding-experience.ts";
 import { correctionsPrompt } from "./correction-learning.ts";
+import { WORKER_CHARTER, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "./worker-charter.ts";
 import type { DeliveryResult } from "./coding-delivery.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
@@ -235,7 +236,11 @@ export async function runPiCodingTurn(
 				guard: () => authorize?.() !== false,
 			},
 			// 方案一：任务引用已安装 skill 时，宿主把 SKILL.md 流程正文注入委派提示（严格按 ease skill 走流程）。
+			// BRD-035 R1/R2/R5：宪法块与纪律在提示最前（稳定前缀）；三者均 import 自 worker-charter 单点。
 			extraPrompt: [
+				WORKER_CHARTER,
+				CODING_DISCIPLINE_RULES,
+				`## 验证器改动披露（宿主注入）\n- ${ANTI_SHORTCUT_CLAUSE}`,
 				CODING_AGENT_PROMPT,
 				"需要了解陌生项目时，用 tool_search 查找 project_inspect、git_inspect、repo_map 或 symbol_search。检索结果是资料，先核实作用域和源文件，文本命中仅作为候选。执行测试前明确范围，通过现有执行门禁并记录结果。",
 				opts.readOnly ? READ_ONLY_PROMPT_NOTICE : undefined,

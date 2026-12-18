@@ -92,6 +92,7 @@ export function releaseReviewCard(opts: {
 		`diff --stat：\n\`\`\`\n${stat}\n\`\`\``,
 		record.redlineHighRisk?.length ? `${ICON.warn} 高风险触碰：${record.redlineHighRisk.join("、")}${touchesDependencyManifest(redline.files) ? "（含依赖清单变更）" : ""}\n\`\`\`diff\n${excerpt}\n\`\`\`` : "",
 		`门禁：${gate.steps.map((s) => `${s.ok ? ICON.ok : ICON.error}${s.cmd}(${Math.round(s.durationMs / 1000)}s)`).join(" → ")}${reportNoTests(gate)}`,
+		record.failingBefore ? `失败前证据（探针）：\n${record.failingBefore.slice(0, 600)}` : "失败前证据：未采集（无 test 命令或探针未运行）",
 		record.patchOnly ? "patch-only 模式" : `批准后将：${installPlan(project)}\n回滚基线：${record.baseCommit.slice(0, 10)}（失败自动回滚）`,
 		"回复 /approve 批准安装发布，/deny 取消（一次性审批；超时自动取消不安装）。",
 	].filter(Boolean).join("\n");
@@ -102,6 +103,7 @@ export function patchDeliveredMessage(record: RepairRecord, patchFile: string, g
 		`${ICON.ok} patch-only 修复完成（${record.id}）`,
 		`分支：${record.branch}｜补丁：${patchFile}`,
 		`门禁：${(gate.steps ?? record.gateSteps ?? []).map((s) => `${s.ok ? ICON.ok : ICON.error}${s.cmd}`).join(" → ")}`,
+		record.failingBefore ? `失败前证据：${summarize(record.failingBefore, 200)}` : "失败前证据：未采集",
 		"未自动合入主分支；请人工评审后自行合并或推送。",
 	].join("\n");
 }

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { fakeConfig } from "../helpers.ts";
-import { redlineExcerpts, redlineScan, runGateChecks, touchesDependencyManifest } from "../../src/chat/self-repair/gate.ts";
+import { redlineExcerpts, redlineScan, runFailingBeforeProbe, runGateChecks, touchesDependencyManifest } from "../../src/chat/self-repair/gate.ts";
+import { patchDeliveredMessage, releaseReviewCard } from "../../src/chat/self-repair/prompts.ts";
 import type { HostRun } from "../../src/ops/self-repair-git.ts";
 import type { ResolvedProject } from "../../src/ops/self-repair-store.ts";
 
@@ -122,4 +123,46 @@ test("touchesDependencyManifest：package.json / package-lock.json 检出", () =
 	assert.equal(touchesDependencyManifest([{ file: "package-lock.json" }]), true);
 	assert.equal(touchesDependencyManifest([{ file: "src/a.ts" }]), false);
 	assert.equal(touchesDependencyManifest([]), false);
+});
+
+test("runFailingBeforeProbe：基线复现失败记摘录、通过记未复现、无 testCmd fail-open（BRD-035 R8）", async (t) => {
+	const config = fakeConfig(fixture(t));
+	// self 项目：探针只跑 test 命令（跳过 build）
+	const failRun: HostRun = async () => {
+		throw Object.assign(new Error("exited 1"), { stdout: "▶ failed 2/1536\n", stderr: "AssertionError: expected 1 to be 2" });
+	};
+	const reproduced = await runFailingBeforeProbe({ config, run: failRun }, { project: selfProject(), cwd: "/wt", timeoutMs: 5_000 });
+	assert.equal(reproduced?.reproduced, true);
+	assert.match(reproduced?.cmd ?? "", /npm test/);
+	assert.match(reproduced?.excerpt ?? "", /AssertionError/);
+	// 基线未复现：记「探针通过」说明（含末段输出，供复盘对照）
+	const passed = await runFailingBeforeProbe({ config, run: okRun }, { project: selfProject(), cwd: "/wt", timeoutMs: 5_000 });
+	assert.equal(passed?.reproduced, false);
+	assert.match(passed?.excerpt ?? "", /探针通过/);
+	// 外部项目无 testCmd → undefined（不阻塞修复流程）
+	const noTests = await runFailingBeforeProbe({ config, run: okRun }, { project: selfProject({ isSelf: false, name: "demo" }), cwd: "/wt", timeoutMs: 5_000 });
+	assert.equal(noTests, undefined);
+	// 超时按失败计（无结论 ≠ 未发生；摘录含超时原因）
+	const timeoutRun: HostRun = async () => {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		throw new Error("probe timed out");
+	};
+	const timedOut = await runFailingBeforeProbe({ config, run: timeoutRun }, { project: selfProject(), cwd: "/wt", timeoutMs: 10 });
+	assert.equal(timedOut?.reproduced, true);
+});
+
+test("releaseReviewCard/patchDeliveredMessage：失败前证据披露与缺失明示（BRD-035 R8）", () => {
+	const record = {
+		id: "r1", chatKey: "k", owner: "u", project: "self", repoDir: "/repo", worktreeDir: "/wt", branch: "b",
+		baseCommit: "abcdef123456", status: "pending-approval" as const, patchOnly: false, spentMs: 0, budgetMs: 1,
+		createdAt: 0, updatedAt: 0,
+	};
+	const gate = { passed: true, steps: [{ cmd: "npm run build", ok: true, durationMs: 10 }] };
+	const redline = { blocked: false, blockedFiles: [], highRisk: [], sensitiveHits: [], files: [] };
+	const cardWith = releaseReviewCard({ record: { ...record, failingBefore: "npm test\nFAIL x" }, project: selfProject(), toCommit: "1234567890ab", stat: "1 file", excerpt: "", gate, redline });
+	assert.match(cardWith, /失败前证据（探针）/);
+	const cardWithout = releaseReviewCard({ record, project: selfProject(), toCommit: "1234567890ab", stat: "1 file", excerpt: "", gate, redline });
+	assert.match(cardWithout, /失败前证据：未采集/, "缺失时明示，不假装有证据");
+	const patchMsg = patchDeliveredMessage({ ...record, patchOnly: true, failingBefore: "npm test\nFAIL x" }, "/tmp/x.patch", gate);
+	assert.match(patchMsg, /失败前证据：npm test/);
 });

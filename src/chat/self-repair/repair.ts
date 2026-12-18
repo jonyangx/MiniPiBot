@@ -22,7 +22,7 @@ import {
 import {
 	installExternal, installSelfBinary, installSelfSource, cleanupRepairWorkspace,
 } from "../../ops/self-repair-install.ts";
-import { redlineScan, runGateChecks, redlineExcerpts, type GateReport, type RedlineResult } from "./gate.ts";
+import { redlineScan, runGateChecks, redlineExcerpts, runFailingBeforeProbe, type GateReport, type RedlineResult } from "./gate.ts";
 import { issueCard } from "./reflection.ts";
 import {
 	GATE_RETRIES, MIN_DISK_MB,
@@ -300,6 +300,9 @@ export class SelfRepairManager {
 				if (analysis.failed) { await this.failRepair(record, `根因分析失败：${analysis.text.slice(0, 200)}`); return; }
 				if (!(await this.ensureWorktreeClean(record))) return;
 
+				// BRD-035 R8：失败前证据探针（worktree 仍为基线、未含修复；fail-open 不阻塞修复流程）。
+				record.failingBefore = await this.captureFailingBefore(project, record, remainingMs());
+
 				const plan = analysis.text.slice(0, 4000);
 				record.status = "fixing";
 				this.recordStore.save(record);
@@ -434,6 +437,25 @@ export class SelfRepairManager {
 			return false;
 		}
 		return true;
+	}
+
+	/**
+	 * BRD-035 R8：失败前证据探针（tdd：修复前先证明它失败过）。
+	 * 预算上界 = 剩余预算 1/3（且 ≤300s）；探针异常/超预算不足 → undefined（fail-open）。
+	 */
+	private async captureFailingBefore(project: ResolvedProject, record: RepairRecord, remainingMs: number): Promise<string | undefined> {
+		try {
+			const probe = await runFailingBeforeProbe({ config: this.config, run: this.run }, {
+				project,
+				cwd: record.worktreeDir,
+				timeoutMs: Math.floor(remainingMs / 3),
+			});
+			if (!probe) return undefined;
+			return probe.reproduced ? `${probe.cmd}\n${probe.excerpt ?? "（无输出摘录）"}` : probe.excerpt;
+		} catch (err) {
+			log.warn("[self-repair] 失败前探针异常:", (err as Error).message);
+			return undefined;
+		}
 	}
 
 	private async collectTargetTestFiles(record: RepairRecord): Promise<string[]> {

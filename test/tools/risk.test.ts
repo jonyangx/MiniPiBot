@@ -15,9 +15,12 @@ import {
 	hasStructuredSideEffect,
 	impactPreview,
 	isDeletionClass,
+	isGateLooseningClass,
 	isNetworkExfilClass,
 	parseCommandSegments,
+	requiresIndividualApproval,
 	riskBadge,
+	scriptTouchesGateCarrier,
 } from "../../tools/risk.ts";
 
 test("parseCommandSegments：管道/&& 分段、引号内不切、子 shell 标记", () => {
@@ -138,4 +141,54 @@ test("expandGlob：尾部 ** 枚举全部条目、中段 ** 跨层匹配（评�
 test("普通 Git 推送保留网络外发语义", () => {
 	assert.equal(isNetworkExfilClass(assessRisk(parseCommandSegments("git push origin main"))), true);
 	assert.equal(isNetworkExfilClass(assessRisk(parseCommandSegments("git -C project push origin main"))), true);
+});
+
+test("BRD-035 R4：门禁载体写目标 gateLoosening 旗标与误伤防护", () => {
+	// 唯一名 basename 命中即判（重定向 / tee / cp 目的地）
+	assert.equal(assessRisk(parseCommandSegments("echo '{}' > ~/.minipibot/pairings.json")).gateLoosening, true);
+	assert.equal(assessRisk(parseCommandSegments("echo x > /Users/jon/.minipibot/approvals-pending.json")).gateLoosening, true);
+	assert.equal(assessRisk(parseCommandSegments("echo '{}' | tee $MINIPIBOT_STATE_DIR/sandbox-grants.json")).gateLoosening, true);
+	assert.equal(assessRisk(parseCommandSegments("cp new.json ~/.minipibot/channels.json")).gateLoosening, true);
+	// 通用名需 .minipibot / $MINIPIBOT_STATE_DIR 路径线索
+	assert.equal(assessRisk(parseCommandSegments("echo '{}' > ~/.minipibot/config.json")).gateLoosening, true);
+	assert.equal(assessRisk(parseCommandSegments("echo x > $MINIPIBOT_STATE_DIR/projects.json")).gateLoosening, true);
+	// 工作区项目自己的同名文件不误伤（basename 命中但无状态目录线索）
+	assert.equal(assessRisk(parseCommandSegments("echo '{}' > config.json")).gateLoosening, undefined);
+	assert.equal(assessRisk(parseCommandSegments("cp dist/config.json backup/config.json")).gateLoosening, undefined);
+	// 只读不受影响：cat 读载体照常 low、无旗标
+	const readCarrier = assessRisk(parseCommandSegments("cat ~/.minipibot/config.json"));
+	assert.equal(readCarrier.risk, "low");
+	assert.equal(readCarrier.gateLoosening, undefined);
+	// cp 源是载体、目的地不是 → 不判（读不算写）
+	assert.equal(assessRisk(parseCommandSegments("cp ~/.minipibot/pairings.json /tmp/backup.json")).gateLoosening, undefined);
+	// sed -i / dd of= 写目标同判
+	assert.equal(assessRisk(parseCommandSegments("sed -i 's/a/b/' ~/.minipibot/models.enabled.json")).gateLoosening, true);
+	assert.equal(assessRisk(parseCommandSegments("dd if=x of=~/.minipibot/sandbox-grants.json")).gateLoosening, true);
+	// 旗标不影响既有风险分级与主分类展示
+	const mvAssessment = assessRisk(parseCommandSegments("mv x ~/.minipibot/pairings.json"));
+	assert.equal(mvAssessment.risk, "medium");
+	assert.equal(mvAssessment.category, "write");
+});
+
+test("BRD-035 R4：requiresIndividualApproval 全链排除（gate-loosening 永不自动放行）", () => {
+	const risk = assessRisk(parseCommandSegments("echo '{}' > ~/.minipibot/pairings.json"));
+	assert.equal(isGateLooseningClass(risk), true);
+	assert.equal(requiresIndividualApproval(risk), true);
+	// 写载体同样强制人工卡（redirect 写为 medium；旗标独立于风险等级，等级不豁免）
+	const carrierWrite = assessRisk(parseCommandSegments("echo x > ~/.minipibot/projects.json"));
+	assert.equal(carrierWrite.risk, "medium");
+	assert.equal(requiresIndividualApproval(carrierWrite), true);
+	// 普通写不受影响（删除/网络类既有语义不变）
+	assert.equal(requiresIndividualApproval(assessRisk(parseCommandSegments("cat a.txt > b.txt"))), false);
+	assert.equal(requiresIndividualApproval(assessRisk(parseCommandSegments("rm -rf build"))), true);
+});
+
+test("BRD-035 R4：scriptTouchesGateCarrier 脚本文本尽力扫描", () => {
+	assert.equal(scriptTouchesGateCarrier("echo hi\ncp x ~/.minipibot/pairings.json"), true);
+	assert.equal(scriptTouchesGateCarrier("echo '{}' > \"$HOME/.minipibot/config.json\""), true);
+	// CRLF 归一后仍命中
+	assert.equal(scriptTouchesGateCarrier("echo x > ~/.minipibot/channels.json\r\n"), true);
+	// 工作区同名不误伤；读载体不算
+	assert.equal(scriptTouchesGateCarrier("npm run build\ncp dist/config.json public/config.json"), false);
+	assert.equal(scriptTouchesGateCarrier("cat ~/.minipibot/config.json"), false);
 });
