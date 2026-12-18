@@ -44,6 +44,29 @@ Bot 默认每 10 轮单聊检查近期请求和记忆。发现有复用价值的
 
 管理员单聊中，通过 `/approve` 执行的 Bash 脚本出错时，Bot 会结合预期结果、退出状态和输出诊断。如果能安全重跑，Bot 会提交含验证步骤的修订稿，等待再次批准后执行。
 
+## 长期记忆与历史检索
+
+单聊用户可以让 Bot 记住跨会话生效的偏好和事实：直接说「记住 回答先给结论」「更正 先给结论 为 先列步骤」「忘掉 先列步骤」（内容前可加「画像：」或「记忆：」指定目标）。写入由宿主直接执行并回显结果；Bot 无法被网页或工具输出诱导写入长期记忆。
+
+```bash
+/memory status                     # 条目数量与容量
+/memory list                       # 全部条目
+/memory search 发布窗口 after:2026-06-01   # 查找历史对话（需 MINIPIBOT_MEMORY_HISTORY=1，默认关）
+/memory candidates                 # 审阅记忆候选（需 MINIPIBOT_MEMORY_CANDIDATES=1，默认关）
+/memory accept 1 · reject 1        # 确认或拒绝候选
+/memory clear entries|history|all  # 三档清除（带确认码）
+```
+
+长期记忆跨 `/new` 与重启生效；`/memory clear history` 只清除本单聊历史与索引，长期记忆保留；`/clear` 是管理员全局清空，两者不同。
+
+设置 `MINIPIBOT_MEMORY_ROUTER=1` 后重启，即可在单聊按当前问题召回最多五条私有记忆。`/memory status` 显示最近一次召回是命中、未命中、空库或失败等状态。召回会把问题和候选的短描述送给选择模型，并计入本轮用量。可用 `MINIPIBOT_MEMORY_ROUTER_MODEL=provider/id` 指定轻量文本模型。也可在 `config.json` 中配置 `memory.router` 和 `memory.routerModel`。
+
+## 企微图片处理
+
+管理员可在单聊中直接发送 JPEG、PNG、WebP 或 GIF，每张最多 5 MiB。收到操作菜单后，回复 `1` 提取文字、`2` 总结图片，或直接输入问题。回复「保存」可把识别结果整理成知识库笔记。一条消息同时带一张图和问题时，Bot 下载后会回答并把结果推回原单聊。
+
+图片分析使用该单聊选用的视觉模型。可发 `/attachment` 查看当前图片和操作选项，发「取消」删除图片。待处理图片默认保留 15 分钟。
+
 ## 企微定时任务
 
 在管理员单聊中直接描述频率、时间和任务，例如：
@@ -60,7 +83,7 @@ Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送
 
 - **私有 Pi SDK 和扩展**用 `~/.minipibot/bin/minipibot pi update --extensions` 更新，再运行 `restart.sh` 或用 systemd 重启。服务启动后会清理闲置的旧运行时。
 - **从二进制部署的应用**可替换 `~/.minipibot/bin/minipibot`，随后更新私有 Pi 运行时并重启。
-- **保留 Git 工作树的部署**可以由企业微信单聊管理员发 `/update`，统一升级应用和私有 Pi。二进制部署若要使用 `/update`，还需要 Bun 和可写的启动器路径。
+- **保留 Git 工作树的部署**可以由企业微信单聊管理员发 `/update`，统一升级应用和私有 Pi。二进制部署若要使用 `/update`，还需要 Bun（仅作构建期打包器）和可写的产物路径。
 
 ## 配置速查
 
@@ -72,6 +95,8 @@ Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送
 | `~/.minipibot/scheduled-workflows.json` | 已启用的企微定时工作流，由 Bot 管理 |
 | `~/.minipibot/hooks.json` | 消息、轮次结束和命令事件的 hooks |
 | `MINIPIBOT_ADMIN_USERIDS` | 逗号分隔的企微管理员 ID，可在单聊使用运维工具 |
+| `MINIPIBOT_VISION_MODEL` | 视觉模型角色键（`provider/id`，如 `minimax/MiniMax-H3-Image`）：管理员单聊带图消息整轮切该模型识图；models.json 条目须声明 `"input": ["text","image"]`；未配置时图片走附件问答流程（现状） |
+| `MINIPIBOT_IMAGEGEN_MODEL` | 图片生成模型角色键（`provider/id`）：配好且 `media.enabled=true` 后 admin 会话获得 `media` 工具，`generate_image` 额度内免审批、产物自动发回当前聊天；也可用 `minipibot model set-vision/set-image` 写入 config.json |
 | `MINIPIBOT_APPROVAL_MODE` | `admin`（默认）：管理员单聊白名单外命令转三级审批卡；`off` = 纯白名单拒绝 |
 | `MINIPIBOT_LOG_MAX_BYTES` / `MINIPIBOT_LOG_FILES` | 日志轮转：默认单文件 100 MiB、保留 3 个，最旧覆盖 |
 | `MINIPIBOT_TMP_CLEANUP` / `_DAYS` / `_HOUR` | 每天默认 4 点清理 3 天前的 `tmp` 临时文件；`MINIPIBOT_TMP_CLEANUP=0` 关闭 |
@@ -91,7 +116,7 @@ bin/minipibot.js pi install
 MINIPIBOT_WECOM_ENABLED=0 npm start
 ```
 
-`bin/minipibot.js` 是源码入口。构建输出 `dist/minipibot` 用于脱离仓库分发，`scripts/start.sh`、`stop.sh` 和 `restart.sh` 可一同分发。
+`bin/minipibot.js` 是源码入口。构建输出 `dist/minipibot`（node shebang 的 JS 产物，全平台单一文件，需系统 Node ≥22.19 运行）用于脱离仓库分发，`scripts/start.sh`、`stop.sh` 和 `restart.sh` 可一同分发。
 
 ## License
 

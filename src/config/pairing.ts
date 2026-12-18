@@ -1,7 +1,6 @@
 import { randomInt } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
-import { writeJsonAtomic } from "./config-files.ts";
+import { readRuntimeSection, updateConfigJson } from "./runtime-config.ts";
 
 /**
  * WeCom 新 bot 配对（管理员 bootstrap）。
@@ -46,20 +45,35 @@ export function pairingsPath(stateDir: string): string {
 	return path.join(stateDir, "pairings.json");
 }
 
-/** 读取配对状态：解析失败 / 文件缺失按空处理；过期 pending 在读取时过滤（不落盘）。 */
+/**
+ * 读取配对状态（BRD-006 R6：config.json pairing 段，旧 pairings.json 已迁移）：解析失败
+ * / 缺失按空处理；过期 pending 在读取时过滤（不落盘）。
+ */
 export function readPairings(stateDir: string, now = Date.now()): Pairings {
-	try {
-		const raw = JSON.parse(fs.readFileSync(pairingsPath(stateDir), "utf8")) as Partial<Pairings>;
-		const admins = Array.isArray(raw.admins) ? raw.admins.filter((u): u is string => typeof u === "string") : [];
-		const pending = Array.isArray(raw.pending)
-			? raw.pending.filter((p): p is PendingPairing =>
-				typeof p?.code === "string" && typeof p?.userid === "string"
-				&& Number.isFinite(p?.expiresAt) && p.expiresAt > now)
-			: [];
-		return { pending, admins };
-	} catch {
-		return { pending: [], admins: [] };
-	}
+	return parsePairings(readRuntimeSection(stateDir, "pairing", {}), now);
+}
+
+function parsePairings(value: unknown, now: number): Pairings {
+	const raw = value as Partial<Pairings> | undefined | null;
+	const admins = Array.isArray(raw?.admins) ? raw.admins.filter((u): u is string => typeof u === "string") : [];
+	const pending = Array.isArray(raw?.pending)
+		? raw.pending.filter((p): p is PendingPairing =>
+			typeof p?.code === "string" && typeof p?.userid === "string"
+			&& Number.isFinite(p?.expiresAt) && p.expiresAt > now)
+		: [];
+	return { pending, admins };
+}
+
+function updatePairings<T>(stateDir: string, now: number, update: (data: Pairings, save: () => void) => T): T {
+	return updateConfigJson(stateDir, (doc, save) => {
+		const current = doc.pairing;
+		const data = parsePairings(current, now);
+		return update(data, () => {
+			const section = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+			doc.pairing = { ...section, ...data };
+			save();
+		});
+	});
 }
 
 /** 已配对管理员 userid（trustFor 取并集用；每次读取文件，配对完成即时生效）。 */
@@ -75,15 +89,15 @@ export function createPendingPairing(
 ): { code: string; expiresAt: number } {
 	const now = opts?.now ?? Date.now();
 	const ttlMs = opts?.ttlMs ?? PAIRING_TTL_MS;
-	const data = readPairings(stateDir, now);
-	// 同 userid 未过期请求复用同一配对码（重复发「配对」不换码，指令在有效期内可重复执行）。
-	const existing = data.pending.find((p) => p.userid === userid);
-	if (existing) return { code: existing.code, expiresAt: existing.expiresAt };
-	const code = generatePairingCode();
-	data.pending.push({ code, userid, expiresAt: now + ttlMs });
-	while (data.pending.length > MAX_PENDING) data.pending.shift();
-	writePairings(stateDir, data);
-	return { code, expiresAt: now + ttlMs };
+	return updatePairings(stateDir, now, (data, save) => {
+		const existing = data.pending.find((p) => p.userid === userid);
+		if (existing) return { code: existing.code, expiresAt: existing.expiresAt };
+		const code = generatePairingCode();
+		data.pending.push({ code, userid, expiresAt: now + ttlMs });
+		while (data.pending.length > MAX_PENDING) data.pending.shift();
+		save();
+		return { code, expiresAt: now + ttlMs };
+	});
 }
 
 /**
@@ -92,18 +106,25 @@ export function createPendingPairing(
  */
 export function completePairing(stateDir: string, code: string, opts?: { now?: number }): { userid: string } | null {
 	const now = opts?.now ?? Date.now();
-	const data = readPairings(stateDir, now);
 	const normalized = code.trim().toUpperCase();
-	const hit = data.pending.find((p) => p.code === normalized);
-	if (!hit) return null;
-	data.pending = data.pending.filter((p) => p !== hit);
-	if (!data.admins.includes(hit.userid)) data.admins.push(hit.userid);
-	writePairings(stateDir, data);
-	return { userid: hit.userid };
+	return updatePairings(stateDir, now, (data, save) => {
+		const hit = data.pending.find((p) => p.code === normalized);
+		if (!hit) return null;
+		data.pending = data.pending.filter((p) => p !== hit);
+		if (!data.admins.includes(hit.userid)) data.admins.push(hit.userid);
+		save();
+		return { userid: hit.userid };
+	});
 }
 
-function writePairings(stateDir: string, data: Pairings): void {
-	writeJsonAtomic(pairingsPath(stateDir), data);
+/** 从 config.json pairing.admins 移除已配对管理员（返回 true=已移除，false=不存在）。 */
+export function removePairedAdmin(stateDir: string, userid: string): boolean {
+	return updatePairings(stateDir, Date.now(), (data, save) => {
+		if (!data.admins.includes(userid)) return false;
+		data.admins = data.admins.filter((a) => a !== userid);
+		save();
+		return true;
+	});
 }
 
 function generatePairingCode(): string {

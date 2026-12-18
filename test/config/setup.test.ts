@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeJsonAtomic } from "../../src/config/config-files.ts";
+import { readConfigJson } from "../../src/config/runtime-config.ts";
 import { test } from "node:test";
 import { ensureGlobalHome, loadConfig } from "../../src/config/config.ts";
 import {
@@ -13,6 +15,7 @@ import {
 	expandEnvRef,
 	listJobs,
 	listModels,
+	modelInputCapabilities,
 	parseChannelsJson,
 	parseInterval,
 	parseModelsJson,
@@ -25,6 +28,8 @@ import {
 	resolveChannelEnv,
 	setChannel,
 	setModel,
+	setRoleModel,
+	clearRoleModel,
 	showChannel,
 	validateSelection,
 } from "../../src/config/setup.ts";
@@ -43,6 +48,12 @@ const GLOBAL_SAMPLE = JSON.stringify({
 
 function tmpDir(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-setup-"));
+}
+
+/** 读 config.json models 段（角色键写入断言用）。 */
+function readModelsSection(stateDir: string): Record<string, unknown> {
+	const doc = readConfigJson(stateDir);
+	return (doc.models ?? {}) as Record<string, unknown>;
 }
 
 function envIn(kv: Record<string, string>): string {
@@ -456,22 +467,49 @@ test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", ()
 	}
 });
 
-test("enabled 模型列表：enableModel 去重原子写、readEnabledModels 跳过非法条目", (t) => {
+test("loadConfig: skill 反思提频治理默认阈值（2026-12：turns=20 / toolCalls=15 / 轨迹冷却 120min / 每日提案上限 2 / skip 冷却 24h）", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-reflect-"));
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	const prev = process.env.MINIPIBOT_STATE_DIR;
+	const reflectionEnv = ["MINIPIBOT_SKILL_REFLECTION_TURNS", "MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN", "MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS", "MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS"];
+	const saved = reflectionEnv.map((k) => process.env[k]);
+	for (const k of reflectionEnv) delete process.env[k];
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		const c = loadConfig();
+		assert.equal(c.skillReflectionTurns, 20);
+		assert.equal(c.skillReflectionToolCalls, 15);
+		assert.equal(c.skillReflectionTraceCooldownMin, 120);
+		assert.equal(c.skillReflectionDailyProposals, 2);
+		assert.equal(c.skillReflectionSkipCooldownHours, 24);
+	} finally {
+		if (prev === undefined) delete process.env.MINIPIBOT_STATE_DIR;
+		else process.env.MINIPIBOT_STATE_DIR = prev;
+		reflectionEnv.forEach((k, i) => {
+			if (saved[i] === undefined) delete process.env[k];
+			else process.env[k] = saved[i]!;
+		});
+	}
+});
+
+test("enabled 模型列表（BRD-006 R6 config.json 段）：enableModel 去重、readEnabledModels 跳过非法条目", async (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-setup-en-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const p = enabledModelsPath(dir);
-	assert.deepEqual(readEnabledModels(p), [], "缺失文件返回空");
+	assert.deepEqual(readEnabledModels(dir), [], "缺失段返回空");
 
-	enableModel(p, "magpie", "zhipu/glm-5.3-flash");
-	enableModel(p, "magpie", "codex/gpt-6.2-sol");
-	enableModel(p, "magpie", "zhipu/glm-5.3-flash"); // 重复添加去重
-	const list = readEnabledModels(p);
+	enableModel(dir, "magpie", "zhipu/glm-5.3-flash");
+	enableModel(dir, "magpie", "codex/gpt-6.2-sol");
+	enableModel(dir, "magpie", "zhipu/glm-5.3-flash"); // 重复添加去重
+	const list = readEnabledModels(dir);
 	assert.deepEqual(list, ["magpie/codex/gpt-6.2-sol", "magpie/zhipu/glm-5.3-flash"]);
-	assert.equal(fs.statSync(p).mode & 0o777, 0o600, "生效列表应 600");
+	// 运营者键保留：写入 enabled 不吞噬 config.json 其他段
+	const { readConfigJson } = await import("../../src/config/runtime-config.ts");
+	writeJsonAtomic(path.join(dir, "config.json"), { ...readConfigJson(dir), approval: { mode: "off" } });
+	assert.deepEqual(readEnabledModels(dir), list, "运营者写回后列表仍在");
 
 	// 非法条目读取时跳过（不抛错）
-	fs.writeFileSync(p, JSON.stringify({ models: ["ok/a", "no-slash", 42, null, "x/y/z"] }));
-	assert.deepEqual(readEnabledModels(p), ["ok/a", "x/y/z"]);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ models: { enabled: ["ok/a", "no-slash", 42, null, "x/y/z"] } }));
+	assert.deepEqual(readEnabledModels(dir), ["ok/a", "x/y/z"]);
 });
 
 test("loadConfig: DENY 类配置 union 语义——env 只增不减，不可缩小默认保护", () => {
@@ -530,4 +568,83 @@ test("ensureModel: 目录已有条目不报错（--add-model = 确保存在 + �
 
 	// 其他错误（provider 缺失等）照常抛出
 	assert.throws(() => ensureModel(modelsPath, "ghost", "x"), /不存在或类型异常/);
+});
+
+/* ---------------- 角色化模型键（多模型自适应切换 2026-12） ---------------- */
+
+const VISION_SAMPLE = JSON.stringify({
+	providers: {
+		minimax: {
+			baseUrl: "https://api.minimaxi.com/v1",
+			api: "openai-completions",
+			apiKey: "sk-mm",
+			models: [
+				{ id: "MiniMax-H3-Image", input: ["text", "image"] },
+				{ id: "text-only", input: ["text"] },
+				{ id: "undeclared" },
+			],
+		},
+	},
+});
+
+test("modelInputCapabilities：对象条目读 input 声明；字符串条目/缺声明 → undefined", () => {
+	const models = parseModelsJson(VISION_SAMPLE)!;
+	assert.deepEqual(modelInputCapabilities(models, "minimax", "MiniMax-H3-Image"), ["text", "image"]);
+	assert.deepEqual(modelInputCapabilities(models, "minimax", "text-only"), ["text"]);
+	assert.equal(modelInputCapabilities(models, "minimax", "undeclared"), undefined, "未声明 input → undefined（提示语义而非硬拒）");
+	assert.equal(modelInputCapabilities(models, "minimax", "missing"), undefined);
+	// 字符串形态条目（ollama 样式）→ undefined
+	const legacy = parseModelsJson(GLOBAL_SAMPLE)!;
+	assert.equal(modelInputCapabilities(legacy, "ollama", "qwen2.5-coder:7b"), undefined);
+});
+
+test("setRoleModel vision：声明含 image 通过并写段；声明不含 image 硬拒；未声明放行带提示", () => {
+	const dir = tmpDir();
+	const modelsPath = path.join(dir, "models.json");
+	fs.writeFileSync(modelsPath, VISION_SAMPLE);
+	try {
+		// 合法：声明含 image → 写入 config.json models.vision
+		const ok = setRoleModel(dir, "vision", modelsPath, "minimax", "MiniMax-H3-Image");
+		assert.equal(ok.action, "set");
+		assert.match(ok.summary, /vision/);
+		assert.equal(readModelsSection(dir).vision, "minimax/MiniMax-H3-Image");
+		// 硬拒：声明为 ["text"] 不含 image
+		assert.throws(() => setRoleModel(dir, "vision", modelsPath, "minimax", "text-only"), /不含 "image"/);
+		// 未声明 → 放行但带提示（fail-open：pi 缺省 ["text"]，运营者可能漏配）
+		const hinted = setRoleModel(dir, "vision", modelsPath, "minimax", "undeclared");
+		assert.match(hinted.summary, /提示.*input|input.*\["text","image"\]/, "带补声明提示");
+		// 目录不存在 / provider 或模型不存在 → 报错
+		assert.throws(() => setRoleModel(dir, "vision", path.join(dir, "missing.json"), "minimax", "x"), /models\.json 不存在/);
+		assert.throws(() => setRoleModel(dir, "vision", modelsPath, "ghost", "x"), /不存在/);
+		assert.throws(() => setRoleModel(dir, "vision", modelsPath, "minimax", "missing"), /不在 provider/);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("setRoleModel imageGen + clearRoleModel：写段/清段幂等；provider/id 覆盖旧值", () => {
+	const dir = tmpDir();
+	const modelsPath = path.join(dir, "models.json");
+	fs.writeFileSync(modelsPath, VISION_SAMPLE);
+	try {
+		const r = setRoleModel(dir, "imageGen", modelsPath, "minimax", "undeclared");
+		assert.equal(r.action, "set");
+		assert.equal(readModelsSection(dir).imageGen, "minimax/undeclared");
+		// 覆盖旧值
+		setRoleModel(dir, "imageGen", modelsPath, "minimax", "MiniMax-H3-Image");
+		assert.equal(readModelsSection(dir).imageGen, "minimax/MiniMax-H3-Image");
+		// clear 幂等
+		clearRoleModel(dir, "imageGen");
+		assert.equal(readModelsSection(dir).imageGen, undefined);
+		clearRoleModel(dir, "imageGen");
+		assert.equal(readModelsSection(dir).imageGen, undefined, "重复清除不抛");
+		// 清 vision 不动 imageGen 兄弟键
+		setRoleModel(dir, "imageGen", modelsPath, "minimax", "MiniMax-H3-Image");
+		setRoleModel(dir, "vision", modelsPath, "minimax", "MiniMax-H3-Image");
+		clearRoleModel(dir, "vision");
+		assert.equal(readModelsSection(dir).imageGen, "minimax/MiniMax-H3-Image", "兄弟键保留");
+		assert.equal(readModelsSection(dir).vision, undefined);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

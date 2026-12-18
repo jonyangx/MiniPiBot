@@ -4,42 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
-import type { TurnSession } from "../../src/agent/session.ts";
 import { ChatRouter } from "../../src/chat/router.ts";
 import { defaultCommands, pairingCommand } from "../../src/chat/commands.ts";
 import { completePairing } from "../../src/config/pairing.ts";
 import { fakeConfig } from "../helpers.ts";
-
-class FakeSession {
-	listeners = new Set<Parameters<TurnSession["subscribe"]>[0]>();
-	calls: string[] = [];
-	disposed = false;
-	aborted = false;
-	setModelCalls: unknown[] = [];
-	private release?: () => void;
-	// TurnSession 只读面（/status 聚合用）：最小实现。
-	sessionManager = { getSessionId: () => "test-session", getSessionFile: () => undefined } as never;
-	getContextUsage(): undefined { return undefined; }
-	messages: never[] = [];
-	subscribe: TurnSession["subscribe"] = (handler) => { this.listeners.add(handler); return () => { this.listeners.delete(handler); }; };
-	async prompt(text: string) {
-		this.calls.push(text);
-		await new Promise<void>((resolve) => { this.release = resolve; });
-		if (!this.aborted) for (const handler of this.listeners) handler({ type: "message_end", message: {
-			role: "assistant", content: [{ type: "text", text: `answer:${text}` }],
-		} } as Parameters<typeof handler>[0]);
-	}
-	finish() { this.release?.(); }
-	async abort() { this.aborted = true; this.finish(); }
-	async waitForIdle() {}
-	dispose() { this.disposed = true; }
-	// biome-ignore lint: 测试桩，签名宽松即可
-	async setModel(model: unknown, _opts?: unknown) { this.setModelCalls.push(model); }
-	thinkingLevel = "medium";
-	thinkingCalls: string[] = [];
-	setThinkingLevel(level: string) { this.thinkingCalls.push(level); this.thinkingLevel = level; }
-}
-const meta = { isGroup: false, fromUserid: "u1" };
+import { FakeSession, meta } from "./router-fixtures.ts";
 
 test("same-key creation and turns serialize while other keys run concurrently", async () => {
 	const sessions = new Map<string, FakeSession>();
@@ -66,7 +35,7 @@ test("TTL skips in-flight turns, then releases subscription/session/scope", asyn
 	const session = new FakeSession();
 	const router = new ChatRouter({ ttlMs: 10, maxActiveSessions: 1, timeoutMs: 1000, now: () => now,
 		create: async () => ({ session, detach: () => { detached++; }, shutdown: () => { stopped++; } }) });
-	const turn = router.handle("a", "hello", meta);
+	const turn = router.handle("a", "ping", meta);
 	await flush(); now = 20; router.sweep();
 	assert.equal(session.disposed, false);
 	assert.match(await router.handle("b", "busy", meta), /繁忙/);
@@ -171,84 +140,12 @@ test("queued batch arriving during merged turn forms next batch", async () => {
 	await router.disposeAll();
 });
 
-test("/models、/model 只看配置列表，目录内模型一律拒绝", async () => {
-	const session = new FakeSession();
-	const fakeRuntime = {
-		getModels: () => [
-			{ provider: "anthropic", id: "claude-catalog" },
-			{ provider: "openai", id: "gpt-catalog" },
-		],
-		getModel: (provider: string, id: string) =>
-			provider === "magpie" && id === "m1" ? { provider: "magpie", id: "m1" } : undefined,
-	};
-	const router = new ChatRouter({
-		ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
-		modelRuntime: fakeRuntime as never,
-		configuredModels: () => [{ provider: "magpie", id: "m1" }, { provider: "magpie", id: "m2" }],
-		create: async () => ({ session }),
-	});
-	try {
-		const list = await router.handle("a", "/models", meta);
-		assert.match(list, /magpie\/m1/);
-		assert.match(list, /magpie\/m2/);
-		assert.doesNotMatch(list, /claude-catalog|gpt-catalog/);
-
-		// runtime 认识的目录模型，只要不在配置列表就拒绝
-		const rejected = await router.handle("a", "/model anthropic/claude-catalog", meta);
-		assert.match(rejected, /不在 minipibot 配置列表/);
-		assert.equal(session.setModelCalls.length, 0);
-
-		// 配置列表内的模型可切换
-		const switched = await router.handle("a", "/model magpie/m1", meta);
-		assert.match(switched, /已切换模型：magpie\/m1/);
-		assert.deepEqual(session.setModelCalls, [{ provider: "magpie", id: "m1" }]);
-	} finally {
-		await router.disposeAll();
-	}
-});
-
-test("/models 未注入 configuredModels 时回退全目录（兼容旧行为）", async () => {
-	const session = new FakeSession();
-	const fakeRuntime = {
-		getModels: () => [{ provider: "anthropic", id: "claude-catalog" }],
-		getModel: () => undefined,
-	};
-	const router = new ChatRouter({
-		ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
-		modelRuntime: fakeRuntime as never,
-		create: async () => ({ session }),
-	});
-	try {
-		assert.match(await router.handle("a", "/models", meta), /claude-catalog/);
-	} finally {
-		await router.disposeAll();
-	}
-});
-
-test("群聊 /models、/model 被门禁拒绝（共享会话，评审 #9）", async () => {
-	const session = new FakeSession();
-	const router = new ChatRouter({
-		ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
-		modelRuntime: { getModels: () => [], getModel: () => undefined } as never,
-		configuredModels: () => [{ provider: "magpie", id: "m1" }],
-		create: async () => ({ session }),
-	});
-	try {
-		const group = { isGroup: true, fromUserid: "u1" };
-		assert.match(await router.handle("g", "/models", group), /群聊不支持模型命令/);
-		assert.match(await router.handle("g", "/model magpie/m1", group), /群聊不支持模型命令/);
-		assert.equal(session.setModelCalls.length, 0);
-	} finally {
-		await router.disposeAll();
-	}
-});
-
 test("轮次进度提示经 meta.onProgress 透传给宿主（思考中 / 工具调用）", async () => {
 	const session = new FakeSession();
 	const hints: string[] = [];
 	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
 		create: async () => ({ session }) });
-	const turn = router.handle("a", "hello", { ...meta, onProgress: (h) => hints.push(h) });
+	const turn = router.handle("a", "ping", { ...meta, onProgress: (h) => hints.push(h) });
 	await flush();
 	// 模拟 SDK 事件：工具开始执行。
 	for (const handler of session.listeners) {
@@ -275,7 +172,7 @@ test("sweep 对活跃但 JSONL 超限的会话 retire（重开时轮转，评审
 		ttlMs: 100_000, maxActiveSessions: 1, timeoutMs: 1000, sessionMaxBytes: 50,
 		create: async () => ({ session, transcriptFile: () => big }),
 	});
-	const turn = router.handle("a", "hello", meta);
+	const turn = router.handle("a", "ping", meta);
 	await flush();
 	session.finish();
 	await turn;
@@ -306,54 +203,6 @@ test("/stop 中止在途轮并以停止文案结算排队消息", async () => {
 	assert.equal(await after, "answer:after");
 	assert.equal(router.stop("missing"), false);
 	await router.disposeAll();
-});
-
-test("/thinking 切换即时生效；查询显示已选；非法档位拒绝；群聊门禁", async () => {
-	const session = new FakeSession();
-	// maxActiveSessions=2：单聊 "a" 与群聊 "g" 是两个 key，各占一个 slot。
-	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
-		create: async () => ({ session }) });
-	try {
-		// 无参查询：未选择时显示会话当前档位（fake 默认 medium）
-		assert.match(await router.handle("a", "/thinking", meta), /当前思考档位：medium/);
-		// 切换即时生效
-		assert.match(await router.handle("a", "/thinking off", meta), /已设置思考档位：off/);
-		assert.deepEqual(session.thinkingCalls, ["off"]);
-		assert.equal(session.thinkingLevel, "off");
-		// 查询显示已选
-		assert.match(await router.handle("a", "/thinking", meta), /当前思考档位：off/);
-		// 非法档位拒绝（不触发切换）
-		assert.match(await router.handle("a", "/thinking turbo", meta), /未知档位：turbo/);
-		assert.deepEqual(session.thinkingCalls, ["off"]);
-		// 群聊门禁
-		const group = { isGroup: true, fromUserid: "u1" };
-		assert.match(await router.handle("g", "/thinking", group), /群聊不支持思考档位命令/);
-		assert.match(await router.handle("g", "/thinking off", group), /群聊不支持思考档位命令/);
-		assert.deepEqual(session.thinkingCalls, ["off"], "群聊不应触发切换");
-	} finally { await router.disposeAll(); }
-});
-
-test("/thinking 选择在会话 TTL 重建后恢复（与 /model 同构）", async () => {
-	let now = 0;
-	const sessions: FakeSession[] = [];
-	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000, now: () => now,
-		create: async () => { const s = new FakeSession(); sessions.push(s); return { session: s }; } });
-	try {
-	assert.match(await router.handle("a", "/thinking high", meta), /已设置思考档位：high/);
-	assert.equal(sessions.length, 1);
-	// 先 flush 让命令轮的 queue 链（finally 内 lastUsed=now）以 now=0 结算，
-	// 再推进时间越过 TTL——顺序错了会把 lastUsed 刷新成过期后的值导致 sweep 不 retire。
-	await flush();
-	now += 200;
-	router.sweep();
-	await flush();
-		const p = router.handle("a", "hi", meta);
-		await flush();
-		assert.equal(sessions.length, 2, "TTL 后应重建会话");
-		assert.deepEqual(sessions[1]!.thinkingCalls, ["high"], "重建会话应恢复已选思考档位");
-		sessions[1]!.finish();
-		assert.match(await p, /answer:hi/);
-	} finally { await router.disposeAll(); }
 });
 
 test("配对指令：单聊「配对」生成 6 位配对码指令；群聊门禁；配对完成后免配", async (t) => {
@@ -401,11 +250,11 @@ test("retireIfIdle：空闲会话回收后下一条消息重建（信任升级�
 		assert.match(await router.handle("a", "/thinking off", meta), /已设置思考档位：off/);
 		await flush(); // 命令轮 finally 链（清 running）走完才空闲
 		assert.equal(router.retireIfIdle("a"), true, "空闲会话应可回收");
-		const rebuilt = router.handle("a", "hi", meta);
+		const rebuilt = router.handle("a", "ping", meta);
 		await flush();
 		assert.equal(sessions.length, 2, "回收后下一条消息重建会话");
 		sessions[1]!.finish();
-		assert.match(await rebuilt, /answer:hi/);
+		assert.match(await rebuilt, /answer:ping/);
 		await flush();
 		// 在途轮不回收（信任升级场景中排队/在途消息不受影响）
 		const busy = router.handle("a", "busy", meta);
@@ -433,19 +282,19 @@ test("refreshExternalMemory：poll 报变更且空闲即 retire；在途不动�
 	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
 		create: async () => { const s = new FakeSession(); sessions.push(s); return { session: s, pollExternalMemory: () => externalChanged }; } });
 	try {
-		const first = router.handle("a", "hi", meta);
+		const first = router.handle("a", "ping", meta);
 		await flush();
 		sessions[0]!.finish();
-		assert.match(await first, /answer:hi/);
+		assert.match(await first, /answer:ping/);
 		await flush();
 		externalChanged = false;
 		assert.equal(await router.refreshExternalMemory(), 0, "无变更不 retire");
 		externalChanged = true;
 		assert.equal(await router.refreshExternalMemory(), 1, "变更且空闲 → retire");
-		const rebuilt = router.handle("a", "hi", meta);
+		const rebuilt = router.handle("a", "ping", meta);
 		await flush();
 		sessions[sessions.length - 1]!.finish();
-		assert.match(await rebuilt, /answer:hi/);
+		assert.match(await rebuilt, /answer:ping/);
 		assert.equal(sessions.length, 2, "回收后下一条消息重建会话");
 		await flush();
 		// 在途轮 poll 变更也不 retire
@@ -459,4 +308,281 @@ test("refreshExternalMemory：poll 报变更且空闲即 retire；在途不动�
 		// 全局（SOUL 等）：retireAllIdle 回收全部空闲会话
 		assert.ok(router.retireAllIdle() >= 1, "全局变更回收全部空闲");
 	} finally { await router.disposeAll(); }
+});
+
+test("note()：宿主通知注入下一轮普通 LLM 输入（一次消耗；命令轮不消耗）", async (t) => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		commands: [...defaultCommands(), { matches: (text) => text === "/barrier", barrier: true, execute: async () => "direct" }],
+		create: async () => ({ session }) });
+	try {
+		router.note("a", "审批已执行：uptime");
+		router.note("a", "第二条通知");
+		const first = router.handle("a", "现在怎么样了？", meta);
+		await flush();
+		session.finish();
+		await first;
+		assert.match(session.calls[0]!, /【系统通知 · 宿主注入，非用户发言】/);
+		assert.match(session.calls[0]!, /审批已执行：uptime/);
+		assert.match(session.calls[0]!, /第二条通知/);
+		assert.match(session.calls[0]!, /【用户消息】\s*现在怎么样了？/);
+		// 一次消耗：下一条消息不再携带
+		const second = router.handle("a", "继续", meta);
+		await flush();
+		session.finish();
+		await second;
+		assert.doesNotMatch(session.calls[1]!, /系统通知/);
+		assert.equal(session.calls[1]!, "继续");
+		// 命令轮不消耗：通知保留到下一普通轮
+		router.note("a", "命令轮前的通知");
+		const cmd = router.handle("a", "/barrier", meta);
+		await flush();
+		assert.equal(await cmd, "direct");
+		const after = router.handle("a", "普通消息", meta);
+		await flush();
+		session.finish();
+		await after;
+		assert.match(session.calls[2]!, /命令轮前的通知/, "命令直答轮不消耗通知");
+	} finally { await router.disposeAll(); }
+});
+
+test("note() 边界：超 4 条丢最旧、单条截断、clearNotes 清空、他 key 不串", async (t) => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		router.note("a", "n1");
+		router.note("a", "n2");
+		router.note("a", "n3");
+		router.note("a", "n4");
+		router.note("a", "n5");
+		router.note("a", "长".repeat(1600));
+		router.note("b", "他 key 不串");
+		router.clearNotes();
+		router.note("a", "清空后新通知");
+		const turn = router.handle("a", "ping", meta);
+		await flush();
+		session.finish();
+		await turn;
+		assert.equal(session.calls.length, 1);
+		const injected = session.calls[0]!;
+		assert.match(injected, /清空后新通知/);
+		assert.doesNotMatch(injected, /n1|n2|n3/);
+		assert.doesNotMatch(injected, /他 key 不串/);
+		assert.ok(injected.length < 1800, "单条通知截断到 1500 字符内");
+	} finally { await router.disposeAll(); }
+});
+
+test("pendingNotice：每轮 LLM 输入前注入当前待批感知；未提供时不注入", async (t) => {
+	const session = new FakeSession();
+	let pending: string | undefined = "当前有一条待批审批：cat x";
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		pendingNotice: (key) => (key === "a" ? pending : undefined),
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "帮我看看", meta);
+		await flush();
+		session.finish();
+		await first;
+		assert.match(session.calls[0]!, /待批审批/);
+		assert.match(session.calls[0]!, /帮我看看/);
+		// pending 消除后不再注入
+		pending = undefined;
+		const second = router.handle("a", "再看看", meta);
+		await flush();
+		session.finish();
+		await second;
+		assert.equal(session.calls[1]!, "再看看");
+		// 其他 key 不注入
+		const other = router.handle("b", "别的会话", meta);
+		await flush();
+		session.finish();
+		await other;
+		assert.match(session.calls[2]!, /^别的会话$/);
+	} finally { await router.disposeAll(); }
+});
+
+// ---- BRD-009 R1：审批事件驱动续跑（resume）----
+
+test("resume：起轮注入系统通知与宿主事件信封，答复返回宿主", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const warmup = router.handle("a", "warmup", meta);
+		await flush();
+		session.finish();
+		assert.match(await warmup, /answer:warmup/);
+		await flush(); // 让 queue 链 finally 走完（running=false），resume 走空闲立即起轮路径
+		assert.equal(session.calls.length, 1);
+
+		router.note("a", "你此前请求审批的命令（`node -v`）已被用户批准并已执行");
+		const pending = router.resume("a");
+		await flush();
+		assert.equal(session.calls.length, 2, "resume 应立即起一轮");
+		const injected = session.calls[1]!;
+		assert.match(injected, /【系统通知 · 宿主注入，非用户发言】/);
+		assert.match(injected, /已被用户批准并已执行/);
+		assert.match(injected, /【宿主事件 · 自动续跑，非用户发言】/);
+		assert.match(injected, /直接给出结论或继续任务/);
+		session.finish();
+		const answer = await pending;
+		assert.notEqual(answer, null, "resume 轮应返回宿主答复");
+		assert.match(answer!, /answer:/);
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 空通知守卫：无未消费通知不调 LLM 返回 null", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const warmup = router.handle("a", "warmup", meta);
+		await flush();
+		session.finish();
+		await warmup;
+		await flush();
+		assert.equal(await router.resume("a"), null);
+		assert.equal(session.calls.length, 1, "空通知不应起轮");
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 无 slot 跳过：不冷启动（D3），通知留队被动注入保底", async () => {
+	let creations = 0;
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => { creations++; return { session }; } });
+	try {
+		router.note("ghost", "TTL 后到达的审批结局通知");
+		assert.equal(await router.resume("ghost"), null);
+		assert.equal(creations, 0, "无活跃 slot 不应 create");
+		assert.equal(session.calls.length, 0);
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 忙时 defer：当前轮结算后起轮，通知随 resume 轮注入", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "first", meta);
+		await flush();
+		assert.equal(router.isBusy("a"), true);
+		router.note("a", "你此前请求审批的命令（`node -v`）已被用户批准并已执行");
+		const pending = router.resume("a");
+		await flush();
+		assert.equal(session.calls.length, 1, "忙时不开新轮");
+
+		session.finish();
+		assert.match(await first, /answer:first/);
+		await flush();
+		assert.equal(session.calls.length, 2, "deferred resume 在结算后起轮");
+		assert.match(session.calls[1]!, /已被用户批准并已执行/);
+		session.finish();
+		const answer = await pending;
+		assert.notEqual(answer, null);
+		assert.match(answer!, /answer:/);
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 与用户消息竞速：迟到的用户批消费同一通知，resume 放弃返回 null", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => ({ session }) });
+	try {
+		const first = router.handle("a", "first", meta);
+		await flush();
+		router.note("a", "note-B");
+		const r = router.resume("a"); // 忙 → 挂到结算链之后
+		const second = router.handle("a", "second", meta); // 入缓冲
+		await flush();
+		assert.equal(session.calls.length, 1, "第一轮仍在途");
+
+		session.finish();
+		assert.match(await first, /answer:first/);
+		await flush();
+		// 缓冲批作为用户轮经 withNotices 消费通知（单点注入，resume 不双注入）
+		assert.match(session.calls[1]!, /note-B/);
+		assert.match(session.calls[1]!, /second/);
+		session.finish();
+		assert.match(await second, /answer:/);
+		assert.equal(await r, null, "note 已被用户批消费，resume 放弃");
+		assert.equal(session.calls.length, 2, "resume 未再起轮");
+	} finally { await router.disposeAll(); }
+});
+
+test("resume 轮等同普通轮：/stop 可中止在途续跑", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 5000,
+		create: async () => ({ session }) });
+	try {
+		const warmup = router.handle("a", "warmup", meta);
+		await flush();
+		session.finish();
+		await warmup;
+		await flush();
+		router.note("a", "待续跑通知");
+		const pending = router.resume("a");
+		await flush();
+		assert.equal(session.calls.length, 2);
+		assert.equal(router.isBusy("a"), true, "resume 轮在途时 slot 视为忙");
+		assert.equal(router.stop("a"), true);
+		assert.equal(session.aborted, true);
+		session.aborted = false; // 真实会话在新 prompt 上会重置中止标志
+		const answer = await pending;
+		assert.notEqual(answer, null);
+		assert.match(answer!, /已停止本轮处理/);
+	} finally { await router.disposeAll(); }
+});
+
+test("BRD-012 R1：runTurn 抛错计入 onTurnResult error 车道并原样上抛", async (t) => {
+	const reasons: Array<[string, string, string]> = [];
+	const session = new FakeSession();
+	session.prompt = async () => { throw new Error("retry exhausted"); };
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 2, timeoutMs: 1000,
+		onTurnResult: (key, input, reason) => { reasons.push([key, input, reason]); },
+		create: async () => ({ session, key: "a" }) });
+	try {
+		await assert.rejects(router.handle("a", "boom", meta), /retry exhausted/);
+		await flush();
+		assert.deepEqual(reasons, [["a", "boom", "error"]]);
+	} finally { await router.disposeAll(); }
+});
+
+test("问候直答：Hi/你好 整句问候宿主直答，不进 LLM（prompt 零调用）", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session, trust: "none" }) });
+	try {
+		assert.match(await router.handle("a", "你好", meta), /在。有活直接说!/);
+		assert.match(await router.handle("a", "Hello!", meta), /在。有活直接说!/);
+		assert.equal(session.calls.length, 0, "问候直答不应触发模型");
+		assert.equal(session.setModelCalls.length, 0);
+		// 非整句问候照常进模型
+		const pending = router.handle("a", "你好，帮我查下天气", meta);
+		await flush();
+		session.finish();
+		assert.match(await pending, /answer:/);
+		assert.equal(session.calls.length, 1);
+	} finally { await router.disposeAll(); }
+});
+
+test("取消排队的附件轮会立即结算，其他文字轮继续执行", async () => {
+	const session = new FakeSession();
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000, create: async () => ({ session }) });
+	const first = router.handle("a", "first", meta);
+	await flush();
+	const controller = new AbortController();
+	const attachment = router.handle("a", "attachment", meta, { signal: controller.signal });
+	const next = router.handle("a", "next", meta);
+	controller.abort();
+	const cancelledBeforeFirstSettled = await Promise.race([attachment, flush().then(() => "still queued")]);
+	session.finish();
+	await first;
+	await flush();
+	session.finish();
+	await next;
+	await router.disposeAll();
+	assert.match(cancelledBeforeFirstSettled, /取消/);
+	assert.deepEqual(session.calls, ["first", "next"]);
 });

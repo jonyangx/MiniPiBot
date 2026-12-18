@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
+import { platformId } from "../../src/infra/platform.ts";
 
 /** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
 type LooseResult = { content: Array<{ type: string; text: string }> };
@@ -49,7 +50,9 @@ test("runShellScript: 超时 SIGKILL 必杀", async (t) => {
 			try { rmSync(dir, { recursive: true, force: true }); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
 		}
 	});
-	const result = await runShellScript({ ...shellOpts(dir), timeoutMs: 150 }, "sleep 5");
+	// win32 下 `sleep` 不是 cmd 内部命令，改用 ping 造慢脚本；POSIX 维持 sleep 5。
+	const slow = platformId() === "win32" ? "ping -n 6 127.0.0.1 >nul" : "sleep 5";
+	const result = await runShellScript({ ...shellOpts(dir), timeoutMs: 150 }, slow);
 	assert.match(result, /超时/);
 	assert.match(result, /强制终止/);
 	assert.deepEqual(readdirSync(path.join(dir, "tmp", "scripts")), [], "超时路径同样清理脚本文件");
@@ -71,6 +74,25 @@ test("runShellScript: 失败回执折叠连续重复行（重复堆栈只保留�
 	assert.match(out, /退出码 1/);
 	assert.match(out, /重复 2 次，已折叠/);
 	assert.equal(out.split("SAME-ERROR").length - 1, 1, "重复行只应出现一次");
+});
+
+test("runShellScript: 静默执行——输出含结果但不含命令回显（@echo off / bash 均静默）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = await runShellScript(shellOpts(dir), "echo silent-ok");
+	assert.match(result, /silent-ok/);
+	assert.ok(!result.includes("echo silent-ok"), "不应回显命令字面（win32 @echo off 抑制；bash 无 -x 不回显）");
+	assertScriptsEmpty(dir);
+});
+
+test("runShellScript: win32 cmd 批处理变量方言（set W=7 → echo %W%）", async (t) => {
+	if (platformId() !== "win32") return; // POSIX 侧跳过：cmd 方言仅 win32 有意义
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// 分两行而非 `set W=7 & echo %W%` 同行拼接——cmd 批处理按行解析，`%W%` 会在行读取期提前展开。
+	const result = await runShellScript(shellOpts(dir), "set W=7\necho %W%");
+	assert.match(result, /\b7\b/);
+	assertScriptsEmpty(dir);
 });
 
 test("脚本诊断保留原因并拦截命中硬拒或敏感规则的修订稿", async () => {
@@ -158,9 +180,67 @@ test("run_adopted_skill: 敏感/硬拒扫描仍生效（采纳不免除此二层
 	assert.match(await callSkill(mkfsTool, { skillName: "x" }), /FORBIDDEN/);
 });
 
+test("run_adopted_skill: 写门禁载体拒执行（BRD-035 R4 免审批不覆盖门禁自改写）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo '{}' > ~/.minipibot/pairings.json",
+	});
+	const result = await callSkill(tool, { skillName: "gate-edit" });
+	assert.match(result, /REJECTED/);
+	assert.match(result, /run_shell_script/, "引导走显式审批卡");
+	// 工作区项目自己的同名文件不误伤：照常免审批执行（输出进 config.json，回执无 stdout 但不拒）
+	const benign = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo ok > config.json",
+	});
+	const benignResult = await callSkill(benign, { skillName: "benign" });
+	assert.doesNotMatch(benignResult, /REJECTED/);
+	assert.match(benignResult, /已执行完成/);
+});
+
 /** skill 工具调用 helper（run_adopted_skill 参数是 skillName）。 */
 type SkillLoose = { content: Array<{ type: string; text: string }> };
 function callSkill(tool: ToolDefinition, params: { skillName: string }): Promise<string> {
 	return (tool.execute as unknown as (id: string, p: unknown) => Promise<SkillLoose>)("id", params)
 		.then((r) => r.content[0]?.text ?? "");
 }
+
+/* ---------------- BRD-013 R3：CRLF 归一（Windows 提交的脚本扫描/落盘/执行全链一致） ---------------- */
+
+test("classifyScript: CRLF 归一后扫描——硬拒/敏感命中不受 \\r 干扰", () => {
+	assert.equal(classifyScript("echo hi\r\ndd if=/dev/zero of=/dev/sda", { hardDeny: ["dd"] }), "reject-harddeny");
+	assert.equal(classifyScript("type ~/.ssh\r\n/id_rsa", { sensitivePatterns: [".ssh"] }), "reject-sensitive");
+	assert.equal(classifyScript("echo line1\r\necho line2", {}), "run");
+});
+
+test("runShellScript: CRLF 脚本逐行执行成功（未归一时 git-bash 对 \\r 报 command not found）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = await runShellScript(shellOpts(dir), "echo line1\r\necho line2");
+	assert.match(result, /line1/);
+	assert.match(result, /line2/);
+	assertScriptsEmpty(dir);
+});
+
+test("run_shell_script 工具: CRLF 脚本经放行后正常执行", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createScriptShellTool({ ...shellOpts(dir), onNeedsApproval: async () => null });
+	const out = await call(tool, { script: "echo crlf-ok\r\necho second" });
+	assert.match(text(out), /crlf-ok/);
+	assert.match(text(out), /second/);
+	assertScriptsEmpty(dir);
+});
+
+test("run_adopted_skill: CRLF 存储脚本同样归一执行", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo adopted1\r\necho adopted2",
+	});
+	assert.match(await callSkill(tool, { skillName: "crlf-skill" }), /adopted1/);
+	assert.match(await callSkill(tool, { skillName: "crlf-skill" }), /adopted2/);
+});

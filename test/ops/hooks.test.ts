@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { hasUnixShell, skipUnless } from "../helpers.ts";
 import {
 	addHook,
 	fireHooks,
@@ -51,7 +52,7 @@ test("配置文件损坏时按无钩子处理（不让 bot 起不来）", () => 
 	assert.equal(listHooks(file).summary.includes("无钩子"), true);
 });
 
-test("command 钩子执行固定 argv，文本经环境变量传递（不进命令行）", async () => {
+test("command 钩子执行固定 argv，文本经环境变量传递（不进命令行）", { ...skipUnless(hasUnixShell, "spawn /bin/sh 需 POSIX shell") }, async () => {
 	const file = tmpFile();
 	const out = path.join(path.dirname(file), "out.txt");
 	// 钩子把环境变量里的文本落盘：验证 payload 只经 env 传递。
@@ -66,7 +67,7 @@ test("command 钩子执行固定 argv，文本经环境变量传递（不进命�
 	assert.equal(fs.readFileSync(out, "utf8"), "hello; rm -rf /", "文本原样传递，不参与命令解析");
 });
 
-test("钩子失败不影响其他钩子（异常被吞、只记日志）", async () => {
+test("钩子失败不影响其他钩子（异常被吞、只记日志）", { ...skipUnless(hasUnixShell, "spawn /bin/sh 需 POSIX shell") }, async () => {
 	const file = tmpFile();
 	const ok = tmpFile();
 	const hooks: Hook[] = [

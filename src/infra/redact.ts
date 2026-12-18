@@ -1,0 +1,105 @@
+import { createHmac as hmacOf } from "node:crypto";
+
+/** crypto 引用（scopeRefOf 用，避免顶部与模式表 import 混乱）。 */
+const cryptoModule = { createHmac: hmacOf };
+
+/**
+ * 输出脱敏单一来源（双职责合并）：
+ * - BRD-016 R8：键名判定掩码（`--json` 与错误/诊断输出统一经 `Out` 应用）——
+ *   maskSecretValue / maskObject / maskSecretsInText；
+ * - BRD-008 §4.3：审计、回执、业务日志与产物在交付前统一经过的语义脱敏——
+ *   redact / redactText（注册秘密值精确替换 + 常见凭据形态擦除，命中次数供测试断言）
+ *   与 scopeRefOf（HMAC 别名摘要）。
+ */
+
+/* ---------------- BRD-016 R8：键名掩码 ---------------- */
+
+const SENSITIVE_KEY_RE = /(secret|apikey|api_key|token|password|passwd|credential|privatekey)/i;
+
+/** 值掩码：短值全掩码，长值保尾 2 字符。 */
+export function maskSecretValue(value: string): string {
+	if (value.length <= 4) return "••••";
+	return `••••••••${value.slice(-2)}`;
+}
+
+/** 递归掩码对象/数组；字符串按敏感键掩码、其余原样。 */
+export function maskObject<T>(value: T): T {
+	if (Array.isArray(value)) return value.map((item) => maskObject(item)) as unknown as T;
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			if (SENSITIVE_KEY_RE.test(k) && typeof v === "string" && v) out[k] = maskSecretValue(v);
+			else if (SENSITIVE_KEY_RE.test(k) && v && typeof v === "object") out[k] = "••••••••";
+			else out[k] = maskObject(v);
+		}
+		return out as unknown as T;
+	}
+	return value;
+}
+
+/** 自由文本兜底：环境变量赋值形态与常见密钥前缀掩码（浅正则，不追求穷尽——键名掩码是主防线）。 */
+export function maskSecretsInText(text: string): string {
+	return text
+		.replace(/\b([A-Z][A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PASSWORD|CREDENTIAL)[A-Z0-9_]*)\s*=\s*\S+/gi, (_m, name: string) => `${name}=••••••••`)
+		.replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, "sk-••••••••")
+		.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1••••••••");
+}
+
+/* ---------------- BRD-008 §4.3：语义脱敏与 scopeRef ---------------- */
+
+const SEMANTIC_PATTERNS: Array<{ name: string; re: RegExp; replacement: string }> = [
+	{ name: "api-key-sk", re: /\bsk-[A-Za-z0-9_-]{8,}\b/g, replacement: "[REDACTED:key]" },
+	{ name: "bearer", re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, replacement: "Bearer [REDACTED]" },
+	{ name: "github-token", re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED:token]" },
+	{ name: "aws-key", re: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "[REDACTED:aws]" },
+	{ name: "url-password", re: /:\/\/[^/\s:]+:[^@\s/]+@/g, replacement: "://[REDACTED]@" },
+	{ name: "query-secret", re: /([?&](?:token|key|secret|password|api_key|apikey|access_token)=)[^&\s]+/gi, replacement: "$1[REDACTED]" },
+];
+
+export interface RedactOptions {
+	/** 调用方注册的秘密值（原值精确替换）。 */
+	secrets?: string[];
+}
+
+export interface RedactResult {
+	text: string;
+	/** 替换次数（供测试断言）。 */
+	replacements: number;
+}
+
+/** 脱敏文本：注册值优先，再套常见凭据形态。 */
+export function redact(text: string, opts?: RedactOptions): RedactResult {
+	let output = text;
+	let replacements = 0;
+	const register = (from: string, to: string): void => {
+		if (!from) return;
+		const parts = output.split(from);
+		if (parts.length > 1) {
+			replacements += parts.length - 1;
+			output = parts.join(to);
+		}
+	};
+	for (const secret of opts?.secrets ?? []) {
+		register(secret, "[REDACTED:secret]");
+	}
+	for (const { re, replacement } of SEMANTIC_PATTERNS) {
+		const matches = output.match(re);
+		if (matches?.length) {
+			replacements += matches.length;
+			output = output.replace(re, replacement);
+		}
+	}
+	return { text: output, replacements };
+}
+
+/** 便捷：只取脱敏后的文本。 */
+export function redactText(text: string, opts?: RedactOptions): string {
+	return redact(text, opts).text;
+}
+
+/** 授权范围引用摘要（scopeRef）：HMAC 别名（同 stateDir 私钥稳定；不同主体/Bot 必不同）。 */
+export function scopeRefOf(stateDir: string, parts: Array<string | undefined>): string {
+	const { createHmac } = cryptoModule;
+	const key = `minipibot-scope:${stateDir}`;
+	return createHmac("sha256", key).update(parts.map((p) => p ?? "-").join("|")).digest("hex").slice(0, 32);
+}

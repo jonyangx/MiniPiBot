@@ -1,0 +1,618 @@
+import fs from "node:fs";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { RISK } from "../src/chat/ui.ts";
+import { log } from "../src/infra/logger.ts";
+import { normalizeScriptNewlines } from "../src/infra/platform.ts";
+
+/**
+ * BRD-014 R5/R6：结构化命令解析、风险分级、副作用判定与影响预览。
+ *
+ * 设计约束（宿主确定性，零 LLM）：
+ * - 副作用判定从 BRD-006 R2 的子串匹配升级为「按 argv/管道段解析出的程序名、
+ *   子命令、flag、重定向目标」判定——`tee` 只在作为程序名时算写、`>` 只在
+ *   重定向目标不是 /dev/null 时算写、`steep` 不因含 tee 子串而误判；
+ * - 风险分级（low/medium/high）供审批卡展示（R6）与批量决策排除（R3：
+ *   `/approve all` 不含高风险项）使用；
+ * - 影响预览只做只读计算（glob 展开 / git rev-list / 参数罗列），绝不执行目标命令；
+ * - 分类永远先于任何智能判定：本模块不改门禁链的敏感/硬拒先行顺序，只服务
+ *   reviewer 之后的展示与信封/规则的自动放行排除（删除类与网络外发类永不自动放行）。
+ */
+
+/** 单个管道/命令段的解析结果（argv 形态，引号已剥离）。 */
+export interface CommandSegment {
+	/** 原始段文本（小写化前的原文，截断到 2KB）。 */
+	raw: string;
+	/** 程序名（basename、小写）。 */
+	exec: string;
+	/** exec 之后的参数 token（引号已剥离、保持顺序）。 */
+	tokens: string[];
+	/** 第一个非 flag token（子命令语义，如 git push 的 push）。 */
+	subcommand?: string;
+	/** flag 集合（- 开头的 token）。 */
+	flags: string[];
+	/** 重定向（> >> < 2> 2>> &>）。 */
+	redirects: { op: string; target: string }[];
+	/** 段内含 $( )、反引号或圆括号子 shell——内部内容未解析（保守判定用）。 */
+	hasSubshell: boolean;
+}
+
+export const MAX_APPROVAL_COMMAND_CHARS = 2048;
+const MAX_TOKENS = 256;
+
+/**
+ * 顶层拆分命令为管道/顺序段（按 | || && ; \n 切，引号内的分隔符不切）。
+ * 无正则回溯风险：纯字符扫描。子 shell 内部的分隔符不切（整段保留、标 hasSubshell）。
+ */
+export function parseCommandSegments(command: string): CommandSegment[] {
+	const segments: CommandSegment[] = [];
+	let current = "";
+	let quote: string | null = null;
+	let escaped = false;
+	let parenDepth = 0;
+	const flush = (): void => {
+		const text = current.trim();
+		current = "";
+		if (text) segments.push(parseSegment(text));
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		if (escaped) { current += ch; escaped = false; continue; }
+		if (ch === "\\" && quote !== "'") { current += ch; escaped = true; continue; }
+		if (quote) {
+			current += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+		if (ch === "(" || ch === "$" && command[i + 1] === "(") {
+			if (ch === "$") { current += "$("; i++; parenDepth++; continue; }
+			parenDepth++;
+			current += ch;
+			continue;
+		}
+		if (ch === ")" && parenDepth > 0) { parenDepth--; current += ch; continue; }
+		if (parenDepth > 0) { current += ch; continue; }
+		// 顶层分隔符：| || && ; 换行
+		if (ch === "|" || ch === ";" || ch === "\n" || ch === "&") {
+			// && 与 || 两字符运算符：跳过第二个字符
+			if ((ch === "|" || ch === "&") && command[i + 1] === ch) i++;
+			// `|` 也可能是重定向之外的用法——顶层按段切（stderr 简写 2>&1 已在段内处理）
+			flush();
+			continue;
+		}
+		current += ch;
+	}
+	flush();
+	return segments;
+}
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const TRANSPARENT_WRAPPERS = new Set(["env", "command", "nohup", "nice", "time", "sudo", "timeout"]);
+
+/** 剥离前置环境变量赋值与透明包装器（env/command/nohup/nice/time/sudo/timeout），暴露真实程序名。 */
+function unwrapArgv(argv: string[]): string[] {
+	const out = [...argv];
+	for (let guard = 0; guard < 16 && out.length > 0; guard++) {
+		while (out.length > 0 && ENV_ASSIGN_RE.test(out[0]!)) out.shift();
+		if (!out.length) break;
+		const head = (out[0] ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+		if (!TRANSPARENT_WRAPPERS.has(head)) break;
+		out.shift();
+		// 跳过包装器自身 flag 及常见带参选项（如 timeout 10s / nice -n 5 / sudo -u root / env -u FOO）。
+		while (out.length > 0) {
+			const tok = out[0]!;
+			if (tok === "--") { out.shift(); break; }
+			if (head === "env" && ENV_ASSIGN_RE.test(tok)) { out.shift(); continue; }
+			if (tok.startsWith("-")) {
+				out.shift();
+				if (out.length > 0 && (
+					(head === "sudo" && ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t"].includes(tok))
+					|| (head === "nice" && tok === "-n")
+					|| (head === "env" && ["-u", "-C", "-S"].includes(tok))
+					|| (head === "timeout" && ["-k", "-s", "--kill-after", "--signal"].includes(tok))
+				)) out.shift();
+				continue;
+			}
+			if (head === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/i.test(tok)) { out.shift(); continue; }
+			break;
+		}
+	}
+	return out;
+}
+
+/** 段内解析：tokenize（引号剥离）→ exec/tokens/subcommand/flags/redirects。 */
+function parseSegment(raw: string): CommandSegment {
+	const hasSubshell = /\$\(|`|\(/.test(raw);
+	const clipped = raw.length > MAX_APPROVAL_COMMAND_CHARS ? raw.slice(0, MAX_APPROVAL_COMMAND_CHARS) : raw;
+	const tokens: string[] = [];
+	const redirects: { op: string; target: string }[] = [];
+	let buf = "";
+	let quote: string | null = null;
+	let escaped = false;
+	const pushBuf = (): void => {
+		if (buf) tokens.push(buf);
+		buf = "";
+	};
+	for (let i = 0; i < clipped.length; i++) {
+		const ch = clipped[i]!;
+		if (escaped) { buf += ch; escaped = false; continue; }
+		if (ch === "\\" && quote !== "'") { escaped = true; continue; }
+		if (quote) {
+			if (ch === quote) quote = null; else buf += ch;
+			continue;
+		}
+		if (ch === '"' || ch === "'") { quote = ch; continue; }
+		if (/\s/.test(ch)) { pushBuf(); continue; }
+		// 重定向运算符（含紧贴写法 2>/dev/null、>>file）；4 字符 2>&1 必须先于短 op 匹配
+		// （"2>" 子串会抢先命中，剩余 "&1" 被误判为写盘目标——评审修复 2026-12）
+		const four = clipped.slice(i, i + 4);
+		const two = clipped.slice(i, i + 2);
+		const three = clipped.slice(i, i + 3);
+		if (four === "2>&1" || REDIRECT_OPS.has(three) || REDIRECT_OPS.has(two) || ch === ">" || ch === "<") {
+			pushBuf();
+			// 2>&1 复制语义不算写盘目标
+			if (four === "2>&1") { i += 3; continue; }
+			const op = REDIRECT_OPS.has(three) ? three : REDIRECT_OPS.has(two) ? two : ch;
+			i += op.length;
+			// 目标：跳过空白取下一个 token
+			while (i < clipped.length && /\s/.test(clipped[i]!)) i++;
+			let target = "";
+			let tq: string | null = null;
+			for (; i < clipped.length; i++) {
+				const c = clipped[i]!;
+				if (tq) { if (c === tq) tq = null; else target += c; continue; }
+				if (c === '"' || c === "'") { tq = c; continue; }
+				if (c === "\\" && clipped[i + 1] === "'") { target += "'"; i++; continue; }
+				if (/\s/.test(c)) break;
+				target += c;
+			}
+			if (target) {
+				// &1/&2 = fd 复制（含空格写法 `2> &1`），不是写盘目标
+				if (target !== "&1" && target !== "&2") redirects.push({ op, target });
+			}
+			continue;
+		}
+		buf += ch;
+	}
+	pushBuf();
+	const argv = unwrapArgv(tokens.slice(0, MAX_TOKENS));
+	const exec = (argv.shift() ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+	const flags: string[] = [];
+	let subcommand: string | undefined;
+	const rest: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const tok = argv[i]!;
+		if (tok.length > 1 && tok.startsWith("-")) {
+			if (!subcommand && exec === "git" && GIT_GLOBAL_VALUE_FLAGS.has(tok) && i + 1 < argv.length) {
+				flags.push(`${tok}=${argv[++i]}`);
+			} else {
+				flags.push(tok);
+			}
+			continue;
+		}
+		if (subcommand === undefined) subcommand = tok; else rest.push(tok);
+	}
+	return { raw: clipped, exec, tokens: [subcommand ?? "", ...rest].filter(Boolean), subcommand, flags, redirects, hasSubshell };
+}
+
+/* ---------------- 风险分级（R6） ---------------- */
+
+export type RiskLevel = "low" | "medium" | "high";
+export type RiskCategory = "delete" | "network" | "package" | "service" | "write" | "git" | "process" | "read";
+
+export interface RiskAssessment {
+	risk: RiskLevel;
+	reversible: boolean;
+	category: RiskCategory;
+	networkEgress?: true;
+	destructive?: true;
+	/** BRD-035 R4：写目标命中门禁载体（gate-loosening，永不自动放行）。 */
+	gateLoosening?: true;
+}
+
+/** 写文件类程序（按程序名精确匹配——非子串）。 */
+const WRITE_PROGRAMS = new Set(["rm", "rmdir", "unlink", "shred", "truncate", "mv", "cp", "dd", "chmod", "chown", "chgrp", "ln", "install", "mkfifo", "mknod", "rsync"]);
+/** 删除类程序（高风险，永不自动放行）。 */
+const DELETE_PROGRAMS = new Set(["rm", "rmdir", "unlink", "shred", "truncate", "dd", "shred"]);
+/** 网络外发/传输类（永不自动放行）。 */
+const NETWORK_PROGRAMS = new Set(["curl", "wget", "scp", "sftp", "ssh", "nc", "netcat", "telnet", "ftp", "rsync"]);
+/** 包管理类（写 medium）。 */
+const PACKAGE_PROGRAMS = new Set(["npm", "yarn", "pnpm", "pip", "pip3", "apt", "apt-get", "brew", "gem", "cargo", "dpkg", "rpm"]);
+const PACKAGE_SUBCOMMANDS = new Set(["install", "i", "add", "uninstall", "remove", "rm", "update", "upgrade", "ci", "link", "global"]);
+/** 服务管理类（写 medium）。 */
+const SERVICE_PROGRAMS = new Set(["systemctl", "service", "launchctl", "sc", "supervisorctl"]);
+const SERVICE_SUBCOMMANDS = new Set(["start", "stop", "restart", "enable", "disable", "mask", "unmask", "kill", "try-restart", "reload"]);
+/** git 变更子命令。 */
+const GIT_MUTATING = new Set(["push", "reset", "checkout", "clean", "commit", "rebase", "merge", "revert", "cherry-pick", "stash", "tag", "rm", "mv", "apply", "am"]);
+/** 进程/系统管理（medium，通常不可逆）。 */
+const SYSTEM_PROGRAMS = new Set(["kill", "pkill", "killall", "crontab", "useradd", "usermod", "userdel", "groupadd", "passwd", "mount", "umount", "swapon", "swapoff", "sysctl", "modprobe", "rmmod", "reboot", "shutdown", "halt", "poweroff", "mkfs", "fdisk", "parted"]);
+const REDIRECT_OPS = new Set([">>", "2>>", "&>>", "2>&1", "&>", "2>", ">", "<"]);
+/** shell 解释器与任意命令执行包装（保守视为高风险/不可逆，禁止自动放行）。 */
+const SHELL_EXEC_PROGRAMS = new Set(["sh", "bash", "zsh", "dash", "ksh", "eval", "exec", "xargs"]);
+
+/** 类别优先级：同级风险或多个段共存时，delete/network 永不被 git/write/process 掩盖。 */
+const CATEGORY_PRIORITY: Record<RiskCategory, number> = {
+	delete: 8,
+	network: 7,
+	process: 6,
+	service: 5,
+	package: 4,
+	git: 3,
+	write: 2,
+	read: 1,
+};
+
+/** 展开组合短选项（如 -uf -> -u, -f；-i.bak 视为含 -i）。 */
+function hasShortFlag(flags: string[], letter: string): boolean {
+	return flags.some((f) => f.length >= 2 && f[0] === "-" && f[1] !== "-" && f.slice(1).includes(letter));
+}
+
+/** sed 原地编辑（兼容 -i、-i.bak、-Ei、--in-place）。 */
+function isSedInPlace(seg: CommandSegment): boolean {
+	if (seg.exec !== "sed") return false;
+	return seg.flags.some((f) => f.startsWith("--in-place")) || hasShortFlag(seg.flags, "i");
+}
+
+/** find 含 -delete / -exec / -execdir / -ok。 */
+function isFindMutating(seg: CommandSegment): boolean {
+	if (seg.exec !== "find") return false;
+	return seg.flags.some((f) => ["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(f));
+}
+
+/* ---------------- BRD-035 R4：门禁载体（gate-loosening，永不自动放行） ---------------- */
+
+/**
+ * 门禁载体判定（宿主确定性，两级集合精确匹配，不做语义猜测）：
+ * - 唯一文件名（bot 状态目录专属）：basename 命中即判；
+ * - 通用文件名（工作区项目可能同名）：basename 命中且路径带 `.minipibot` /
+ *   `$MINIPIBOT_STATE_DIR` 线索才判——工作区项目自己的 config.json 不误伤。
+ * 只看**写目标**（重定向/tee/cp·mv·install·ln·rsync 目的地/sed -i/dd of=）；
+ * 读参数（cat/cp 源）不判——`cat config.json` 照常放行。
+ */
+const GATE_CARRIER_UNIQUE = new Set(["pairings.json", "approvals-pending.json", "sandbox-grants.json", "channels.json", "models.enabled.json"]);
+const GATE_CARRIER_GENERIC = new Set(["config.json", "projects.json"]);
+
+function isGateCarrierPath(target: string): boolean {
+	const lowered = target.toLowerCase();
+	const base = lowered.split(/[\\/]/).pop() ?? "";
+	if (GATE_CARRIER_UNIQUE.has(base)) return true;
+	if (GATE_CARRIER_GENERIC.has(base) && (lowered.includes(".minipibot") || lowered.includes("$minipibot_state_dir"))) return true;
+	return false;
+}
+
+/** 段级写目标门禁载体判定。 */
+function segmentWritesGateCarrier(seg: CommandSegment): boolean {
+	for (const r of seg.redirects) {
+		if (r.op === "<") continue;
+		if (isGateCarrierPath(r.target)) return true;
+	}
+	if (seg.exec === "tee") {
+		if (seg.tokens.some((t) => t && !t.startsWith("-") && isGateCarrierPath(t))) return true;
+	}
+	if (seg.exec === "dd") {
+		const of = seg.tokens.find((t) => t.toLowerCase().startsWith("of="));
+		if (of && isGateCarrierPath(of.slice(3))) return true;
+	}
+	if (seg.exec === "cp" || seg.exec === "mv" || seg.exec === "install" || seg.exec === "ln" || seg.exec === "rsync") {
+		const dest = [...seg.tokens].reverse().find((t) => t && !t.startsWith("-"));
+		if (dest && isGateCarrierPath(dest)) return true;
+	}
+	if (isSedInPlace(seg)) {
+		if (seg.tokens.some((t) => t && !t.startsWith("-") && isGateCarrierPath(t))) return true;
+	}
+	return false;
+}
+
+/** 脚本文本尽力扫描（免审批路径用：run_adopted_skill 拒写门禁载体，引导走显式审批卡）。 */
+export function scriptTouchesGateCarrier(script: string): boolean {
+	return normalizeScriptNewlines(script)
+		.split("\n")
+		.some((line) => line.trim() && parseCommandSegments(line).some(segmentWritesGateCarrier));
+}
+
+/** 段级副作用判定（结构化：程序名/子命令/flag/重定向目标）。 */
+function segmentHasSideEffect(seg: CommandSegment): boolean {
+	// 重定向写盘：> >> 2> &> 目标非 /dev/null 即写（2>&1 已在解析时跳过）。
+	for (const r of seg.redirects) {
+		if (r.op === "<") continue;
+		const target = r.target.toLowerCase();
+		if (target !== "/dev/null") return true;
+	}
+	// tee：只在作为程序名时算写；且目标全部是 /dev/null（丢弃输出）不算写。
+	if (seg.exec === "tee") {
+		const targets = seg.tokens.filter((t) => t && !t.startsWith("-"));
+		return targets.length > 0 && targets.some((t) => t.toLowerCase() !== "/dev/null");
+	}
+	if (isSedInPlace(seg)) return true;
+	if (isFindMutating(seg)) return true;
+	if (SHELL_EXEC_PROGRAMS.has(seg.exec)) return true;
+	if (DELETE_PROGRAMS.has(seg.exec)) return true;
+	if (WRITE_PROGRAMS.has(seg.exec)) return true;
+	if (NETWORK_PROGRAMS.has(seg.exec)) {
+		// curl 无 -o/-O/-T/--upload-file/-d/-F 时通常只是读（GET）；wget/scp/ssh 一律算。
+		if (seg.exec === "curl") {
+			const outFlags = seg.flags.some((f) => ["-o", "-O", "-T", "--output", "--upload-file", "-d", "-F", "--form", "--data"].includes(f.toLowerCase()));
+			return outFlags || seg.subcommand !== undefined;
+		}
+		return true;
+	}
+	if (PACKAGE_PROGRAMS.has(seg.exec) && seg.subcommand !== undefined && PACKAGE_SUBCOMMANDS.has(seg.subcommand)) return true;
+	if (seg.exec === "git" && seg.subcommand !== undefined && GIT_MUTATING.has(seg.subcommand)) return true;
+	if (SERVICE_PROGRAMS.has(seg.exec) && seg.subcommand !== undefined && SERVICE_SUBCOMMANDS.has(seg.subcommand)) return true;
+	if (SYSTEM_PROGRAMS.has(seg.exec)) return true;
+	// 子 shell：保守扫描高危险词（删除/格式化/外发）——普通 $(date) 不误伤。
+	if (seg.hasSubshell && /\b(rm\s+-[rfR]|dd\s+if=|mkfs|shred\s|curl\s+[^|]*(-o|-T|--upload)|scp\s|rsync\s)/.test(seg.raw)) return true;
+	return false;
+}
+
+const CATEGORY_OF: Record<string, RiskCategory> = {
+	rm: "delete", rmdir: "delete", unlink: "delete", shred: "delete", truncate: "delete", dd: "delete",
+	curl: "network", wget: "network", scp: "network", sftp: "network", ssh: "network", nc: "network", netcat: "network", telnet: "network", ftp: "network",
+	npm: "package", yarn: "package", pnpm: "package", pip: "package", pip3: "package", apt: "package", "apt-get": "package", brew: "package", gem: "package", cargo: "package",
+	systemctl: "service", service: "service", launchctl: "service", supervisorctl: "service",
+	git: "git",
+	kill: "process", pkill: "process", killall: "process", crontab: "process", useradd: "process", usermod: "process", passwd: "process", mount: "process", umount: "process", reboot: "process", shutdown: "process", halt: "process", poweroff: "process",
+};
+
+/**
+ * 风险分级（R6）：宿主确定性。
+ * - high：删除类；`git push --force` / `git reset --hard` / `git clean`；系统级不可逆操作；
+ * - medium：写文件（重定向/tee/mv/cp/chmod）、包管理、服务管理、git 变更、网络传输；
+ * - low：只读与其余无副作用命令。
+ * reversible 供卡片可逆性展示与 /undo 承诺（D7：只有工作区文件操作承诺可撤销）。
+ */
+export function assessRisk(segments: CommandSegment[]): RiskAssessment {
+	let worst: RiskLevel = "low";
+	let category: RiskCategory = "read";
+	let reversible = true;
+	let networkEgress = false;
+	let destructive = false;
+	let gateLoosening = false;
+	const order: RiskLevel[] = ["low", "medium", "high"];
+	const consider = (level: RiskLevel, cat: RiskCategory, rev: boolean): void => {
+		const lv = order.indexOf(level);
+		const wv = order.indexOf(worst);
+		if (lv > wv) {
+			worst = level;
+			// 保护 delete / network 类别不被更高风险的 process/git（如 curl ... | sh）掩盖。
+			if (category !== "delete" && category !== "network") category = cat;
+			else if (CATEGORY_PRIORITY[cat] > CATEGORY_PRIORITY[category]) category = cat;
+			if (!rev) reversible = false;
+			else if (wv === 0) reversible = rev;
+		} else if (lv === wv) {
+			if (CATEGORY_PRIORITY[cat] > CATEGORY_PRIORITY[category]) category = cat;
+			if (!rev) reversible = false;
+		} else if (cat === "delete" || cat === "network") {
+			if (CATEGORY_PRIORITY[cat] > CATEGORY_PRIORITY[category]) category = cat;
+			if (!rev) reversible = false;
+		}
+	};
+	for (const seg of segments) {
+		if (!seg.exec) continue;
+		// BRD-035 R4：写门禁载体只记旗标（不影响风险等级/主分类展示），分类继续走原分支。
+		if (segmentWritesGateCarrier(seg)) gateLoosening = true;
+		if (NETWORK_PROGRAMS.has(seg.exec) || seg.exec === "git" && (seg.subcommand === "push" || seg.subcommand === "send-pack")) networkEgress = true;
+		if (DELETE_PROGRAMS.has(seg.exec) || isFindMutating(seg)) {
+			destructive = true;
+			consider("high", "delete", false);
+			continue;
+		}
+		if (SHELL_EXEC_PROGRAMS.has(seg.exec)) { consider("high", "process", false); continue; }
+		if (seg.exec === "git" && seg.subcommand) {
+			const force = seg.flags.some((f) => f === "--force" || f.startsWith("--force-with-lease")) || hasShortFlag(seg.flags, "f");
+			if (seg.subcommand === "push" && force) { consider("high", "git", false); continue; }
+			if (seg.subcommand === "reset" && seg.flags.includes("--hard")) { destructive = true; consider("high", "git", false); continue; }
+			if (seg.subcommand === "clean" && (force || hasShortFlag(seg.flags, "d") || hasShortFlag(seg.flags, "x"))) { destructive = true; consider("high", "git", false); continue; }
+			if (GIT_MUTATING.has(seg.subcommand)) { consider("medium", "git", seg.subcommand !== "push"); continue; }
+			continue;
+		}
+		if (NETWORK_PROGRAMS.has(seg.exec)) { consider("medium", "network", false); continue; }
+		if (PACKAGE_PROGRAMS.has(seg.exec) && seg.subcommand && PACKAGE_SUBCOMMANDS.has(seg.subcommand)) { consider("medium", "package", true); continue; }
+		if (SERVICE_PROGRAMS.has(seg.exec) && seg.subcommand && SERVICE_SUBCOMMANDS.has(seg.subcommand)) { consider("medium", "service", true); continue; }
+		if (SYSTEM_PROGRAMS.has(seg.exec)) { consider("medium", "process", false); continue; }
+		if (seg.exec === "tee" || isSedInPlace(seg)) { consider("medium", "write", true); continue; }
+		if (seg.redirects.some((r) => r.op !== "<" && r.target.toLowerCase() !== "/dev/null")) { consider("medium", "write", true); continue; }
+		if (WRITE_PROGRAMS.has(seg.exec)) { consider("medium", "write", true); continue; }
+	}
+	return { risk: worst, reversible, category, ...(networkEgress && { networkEgress: true }), ...(destructive && { destructive: true }), ...(gateLoosening && { gateLoosening: true as const }) };
+}
+
+/* ---------------- 副作用判定（R5：结构化 + env 追加清单 fallback） ---------------- */
+
+/**
+ * 结构化副作用判定（替代 BRD-006 R2 的纯子串匹配）：
+ * - 程序名精确匹配（`steep` 不误判 `tee`）；
+ * - `tee` 只在作为程序名且目标非全 /dev/null 时算写；
+ * - `>` 只在重定向目标非 /dev/null 时算写；
+ * - env 追加清单（MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS，union 只增不减）保持子串
+ *   语义作为 fallback——运营者显式追加的模式不受解析器限制。
+ */
+export function hasStructuredSideEffect(segments: CommandSegment[], extraPatterns: string[] = []): boolean {
+	if (segments.some(segmentHasSideEffect)) return true;
+	const extras = extraPatterns.map((p) => p.trim().toLowerCase()).filter(Boolean);
+	if (!extras.length) return false;
+	return segments.some((seg) => extras.some((p) => seg.raw.toLowerCase().includes(p)));
+}
+
+/* ---------------- 影响预览（R6.2：宿主只读计算，绝不执行目标命令） ---------------- */
+
+export interface ImpactDeps {
+	/** glob 展开（相对 cwd；默认内置实现，测试可注入）。 */
+	expand?: (pattern: string, cwd: string) => string[];
+	/** 只读辅助命令（git rev-list 等；默认 execFile，测试可注入）。 */
+	run?: (argv: string[], cwd: string) => Promise<string>;
+}
+
+const IMPACT_SAMPLE = 10;
+const IMPACT_MAX_ENTRIES = 500;
+
+/** 有限 glob（* ? ** 字符级展开，结果数封顶 500）——不依赖实验性 fs.glob。 */
+export function expandGlob(pattern: string, cwd: string): string[] {
+	if (!/[*?]/.test(pattern)) return fs.existsSync(path.resolve(cwd, pattern)) ? [pattern] : [];
+	const parts = pattern.split(path.sep).filter(Boolean);
+	const results: string[] = [];
+	const walk = (dir: string, idx: number, rel: string): void => {
+		if (results.length >= IMPACT_MAX_ENTRIES) return;
+		const part = parts[idx]!;
+		if (part === "**") {
+			// ** 递归：剩余模式在本层与所有子层匹配（深度封顶 8）。基路径统一用 cwd 相对
+			// rel 累积（旧实现内层以 e.name 重解析，二层以下误落 cwd 根）。
+			// 尾部 ** = 枚举前缀下全部条目（文件+目录，bash globstar 语义）——旧实现
+			// 两分支同码 + 越界 walk 抛 TypeError，影响预览与 /undo 快照全空（评审修复 2026-12）。
+			const trailing = idx + 1 >= parts.length;
+			const collect = (relBase: string, depth: number): void => {
+				if (depth > 8 || results.length >= IMPACT_MAX_ENTRIES) return;
+				if (!trailing) walk(relBase, idx + 1, relBase);
+				let entries: fs.Dirent[] = [];
+				try { entries = fs.readdirSync(path.resolve(cwd, relBase || "."), { withFileTypes: true }); } catch { return; }
+				for (const e of entries) {
+					if (results.length >= IMPACT_MAX_ENTRIES) return;
+					const childRel = relBase ? `${relBase}/${e.name}` : e.name;
+					if (trailing) results.push(childRel);
+					if (e.isDirectory()) collect(childRel, depth + 1);
+				}
+			};
+			collect(rel, 0);
+			return;
+		}
+		let entries: fs.Dirent[] = [];
+		try { entries = fs.readdirSync(path.resolve(cwd, dir || "."), { withFileTypes: true }); } catch { return; }
+		const rx = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, ".*").replace(/\*/g, "[^/]*").replace(/\?/g, ".")}$`);
+		const last = idx + 1 >= parts.length;
+		for (const e of entries) {
+			if (results.length >= IMPACT_MAX_ENTRIES) return;
+			if (!rx.test(e.name)) continue;
+			const childRel = rel ? `${rel}/${e.name}` : e.name;
+			if (last) results.push(childRel);
+			else if (e.isDirectory()) walk(childRel, idx + 1, childRel);
+		}
+	};
+	walk("", 0, "");
+	return results;
+}
+
+/** 目录条目计数（有界递归，返回 [数量, 样本路径]）。 */
+function countDirEntries(abs: string): { count: number; samples: string[] } {
+	let count = 0;
+	const samples: string[] = [];
+	const walk = (dir: string, rel: string): void => {
+		if (count >= IMPACT_MAX_ENTRIES) return;
+		let entries: fs.Dirent[] = [];
+		try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+		for (const e of entries) {
+			if (count >= IMPACT_MAX_ENTRIES) return;
+			const childRel = rel ? `${rel}/${e.name}` : e.name;
+			count++;
+			if (samples.length < IMPACT_SAMPLE) samples.push(childRel);
+			if (e.isDirectory()) walk(path.join(dir, e.name), childRel);
+		}
+	};
+	walk(abs, path.basename(abs));
+	return { count, samples };
+}
+
+function defaultRun(argv: string[], cwd: string): Promise<string> {
+	return new Promise((resolve) => {
+		execFile(argv[0]!, argv.slice(1), { cwd, timeout: 5000, windowsHide: true }, (err, stdout) => {
+			resolve(err ? "" : String(stdout).trim());
+		});
+	});
+}
+
+/**
+ * 删除/移动命令的受影响路径（结构化，供 /undo 快照与影响预览共用）：
+ * 展开每个目标（glob/目录递归有界），返回相对 cwd 的路径列表（封顶 500）。
+ */
+export function collectAffectedPaths(command: string, cwd: string, expand: (pattern: string) => string[] = (p) => expandGlob(p, cwd)): string[] {
+	const segments = parseCommandSegments(command);
+	const seg = segments[0];
+	if (!seg?.exec) return [];
+	if (!DELETE_PROGRAMS.has(seg.exec) && seg.exec !== "mv" && seg.exec !== "cp") return [];
+	const targets = seg.tokens.filter((t) => t && !t.startsWith("-"));
+	if (seg.exec === "mv" || seg.exec === "cp") targets.pop(); // 目的地不算受影响源
+	if (!targets.length) return [];
+	const affected: string[] = [];
+	for (const target of targets.slice(0, 8)) {
+		const matches = expand(target);
+		if (matches.length) affected.push(...matches);
+		else if (fs.existsSync(path.resolve(cwd, target))) affected.push(target);
+	}
+	return affected.slice(0, IMPACT_MAX_ENTRIES);
+}
+
+/**
+ * 影响预览（宿主只读）：
+ * - 删除/移动类：展开 glob/目录，列出受影响的条目数与前 10 个路径；
+ * - git push：`git rev-list --count @{u}..HEAD`（将推送的提交数）；
+ * - 包安装：包名罗列 + 是否可能改 lock 文件；
+ * - 其余命令返回 undefined（卡片不显示影响段）。
+ * 只做读：glob 展开 / readdir / 只读 git 查询，绝不执行目标命令本身。
+ */
+export async function impactPreview(command: string, cwd: string, deps: ImpactDeps = {}): Promise<string | undefined> {
+	try {
+		const segments = parseCommandSegments(command);
+		const seg = segments[0];
+		if (!seg?.exec) return undefined;
+		const expand = deps.expand ?? ((p: string) => expandGlob(p, cwd));
+		const run = deps.run ?? defaultRun;
+		// 删除/移动：展开目标
+		if (DELETE_PROGRAMS.has(seg.exec) || seg.exec === "mv" || seg.exec === "cp") {
+			const affected = collectAffectedPaths(command, cwd, (p) => expand(p, cwd));
+			if (!affected.length) return "目标路径不存在或为空（命令可能为空操作）。";
+			const total = affected.length >= IMPACT_MAX_ENTRIES ? `${IMPACT_MAX_ENTRIES}+` : String(affected.length);
+			const sample = affected.slice(0, IMPACT_SAMPLE).join("、");
+			const more = affected.length > IMPACT_SAMPLE ? `（共 ${total} 项，仅显示前 ${IMPACT_SAMPLE}）` : `（共 ${total} 项）`;
+			return `将影响：${sample}${more}`;
+		}
+		// git push：待推送提交数（只读查询；无 upstream 等失败静默降级）
+		if (seg.exec === "git" && seg.subcommand === "push") {
+			const count = await run(["git", "rev-list", "--count", "@{u}..HEAD"], cwd);
+			if (count && /^\d+$/.test(count) && count !== "0") return `将推送 ${count} 个提交到远端。`;
+			return undefined;
+		}
+		// 包安装：罗列包名
+		if (PACKAGE_PROGRAMS.has(seg.exec) && seg.subcommand && PACKAGE_SUBCOMMANDS.has(seg.subcommand)) {
+			const names = seg.tokens.slice(1).filter((t) => t && !t.startsWith("-")).slice(0, 8);
+			if (!names.length) return `将在本项目安装/更新依赖（可能修改 lock 文件与 node_modules）。`;
+			return `将安装/更新：${names.join("、")}（可能修改 lock 文件与 node_modules）。`;
+		}
+		return undefined;
+	} catch (err) {
+		log.warn("[risk] impact preview failed:", (err as Error).message);
+		return undefined;
+	}
+}
+
+/** 删除类判定（自动放行的硬排除：信封/规则永不覆盖删除类）。 */
+export function isDeletionClass(risk: RiskAssessment): boolean {
+	return risk.destructive === true || risk.category === "delete";
+}
+
+/** 网络外发类判定（同上）。 */
+export function isNetworkExfilClass(risk: RiskAssessment): boolean {
+	return risk.networkEgress === true || risk.category === "network";
+}
+
+/**
+ * BRD-035 R4：门禁自改写类判定（写门禁载体——永不自动放行）。
+ * 消费点全部经 requiresIndividualApproval（reviewer/信封/规则/scope 放行/bash 装配处
+ * 已有调用），旗标一处生效全链排除，无需逐处改判定。
+ */
+export function isGateLooseningClass(risk: RiskAssessment): boolean {
+	return risk.gateLoosening === true;
+}
+
+/** 外发、破坏性与门禁自改写操作必须逐次确认，与审批卡上展示的主分类无关。 */
+export function requiresIndividualApproval(risk: RiskAssessment): boolean {
+	return isDeletionClass(risk) || isNetworkExfilClass(risk) || isGateLooseningClass(risk);
+}
+
+/** 风险等级 → 卡片图标与文案（R6.1）。 */
+export function riskBadge(risk: { risk: RiskLevel; reversible: boolean }): string {
+	const icon = risk.risk === "high" ? RISK.high : risk.risk === "medium" ? RISK.medium : RISK.low;
+	const label = risk.risk === "high" ? "高" : risk.risk === "medium" ? "中" : "低";
+	const rev = risk.reversible ? "可逆" : "不可逆";
+	return `${icon} ${label}风险 · ${rev}`;
+}

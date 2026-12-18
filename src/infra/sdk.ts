@@ -7,6 +7,8 @@ import { isPidAlive } from "../ops/service.ts";
 
 export const SDK_PACKAGE = "@earendil-works/pi-coding-agent";
 export const MEMORY_PACKAGE = "@amaster.ai/pi-memory";
+/** BRD-022：宿主直用的 Claude Agent SDK（随私有运行时装载，非 pi 扩展）。 */
+export const CLAUDE_AGENT_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
 export function piRuntimeDir(stateDir: string): string {
 	return path.join(stateDir, "runtime");
@@ -63,11 +65,12 @@ function removeUnusedRelease(release: string): boolean {
 }
 
 /** 服务加载 SDK 后，在安装锁内删除未被使用的旧版本。 */
-export function pruneOldRuntimes(stateDir: string): number {
+export function pruneOldRuntimes(stateDir: string, rollbackRuntime?: string | null): number {
 	try {
 		const current = currentRuntime(stateDir);
 		if (!current) return 0;
-		return managedReleases(current).filter((release) => release !== current && removeUnusedRelease(release)).length;
+		const protectedRelease = rollbackRuntime ? fs.realpathSync(rollbackRuntime) : undefined;
+		return managedReleases(current).filter((release) => release !== current && release !== protectedRelease && removeUnusedRelease(release)).length;
 	} catch (error) {
 		log.warn("[sdk] 检查旧 Pi 运行时失败:", error);
 		return 0;
@@ -138,6 +141,7 @@ export function managedExtensionPaths(stateDir: string): string[] {
 	if (!release) return [];
 	const installed = JSON.parse(fs.readFileSync(path.join(release, "package.json"), "utf8")) as { dependencies: Record<string, string> };
 	return Object.keys(installed.dependencies)
-		.filter((name) => name !== SDK_PACKAGE && name !== MEMORY_PACKAGE)
+		// CLAUDE_AGENT_SDK_PACKAGE 是宿主直用依赖（BRD-022），不是 pi 扩展——不进扩展路径。
+		.filter((name) => name !== SDK_PACKAGE && name !== MEMORY_PACKAGE && name !== CLAUDE_AGENT_SDK_PACKAGE)
 		.map((name) => runtimePackageDir(release, name));
 }

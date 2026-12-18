@@ -1,0 +1,60 @@
+# BRD 需求索引（docs/brd）
+
+本目录是**历史决策档案**：每份 BRD 记录一项需求的背景、决策点与验收口径。现行行为契约与硬约束的单一来源是仓库根 [AGENTS.md](../../AGENTS.md)——其只写现行契约，历史决策与修复过程看 git log 与本目录。
+
+状态口径（2026-12-18 重建索引核对）：
+
+| 状态 | 含义 |
+|---|---|
+| 已实现 | 需求已落地合并 develop；残余未竟项在文件头状态行注明 |
+| 部分/阶段实现 | 分期落地，未完成期次在状态行注明 |
+| 草案存档 | 已立项存档但未排期/未实现（如用户裁定暂不做） |
+
+「澄清整理」的修订原则：只更新状态行、增补「后续变更」注记，**不重写正文**——正文是当期决策的原始记录。后继 BRD 推翻前序决策时（如 BRD-013 移除 docker、macOS 降级 gate-only），前序正文不动，头部注记指路即可。
+
+## 索引
+
+| 编号 | 主题 | 状态 | 备注 |
+|---|---|---|---|
+| [001](001-refactor-approve.md) | 审批流程重构（消除「要求审批→/approve→没有待批准」循环） | 已实现 2026-12-01 | R1–R6；BRD-014 在其上叠加 |
+| [002](002-pi-install-local-packages.md) | `minipibot pi install` 本地扩包 | 已实现 2026-12-01 | — |
+| [003](003-coding-task-routing.md) | 编码任务识别与路由（pi_code_agent 委派 + 执行后端抽象） | 已实现 2026-12-01 | 后续变更：docker 后端移除（→013） |
+| [004](004-coding-sandbox-mounts.md) | 编码沙箱外部目录授权（bwrap 挂载模型） | 已实现 2026-12-01 | 后续变更：四层挂载、macOS 降级 gate-only（→013） |
+| [005](005-task-work-order.md) | 长任务工作单（宿主编排、一次审批、阶段汇报） | 已实现 2026-12-02 | — |
+| [006](006-runtime-experience-optimizations.md) | 运行期体验优化（审批降噪/热发现/落盘/配置收敛） | 已实现 2026-12-03 | run-state 拆出→010；配置收敛拆出→007 存档 |
+| [007](007-config-consolidation.md) | 配置文件全量收敛（五个 setup 专属文件并入 config.json） | 草案存档 | 用户裁定暂不实现（2026-12-02）；决策点 D1–D4 待定夺（§4） |
+| [008](008-tools-module.md) | 工具模块能力对齐 Hermes（受管工具体系） | 已实现 | 三批次 A/B/C 合并 develop；配套签收清单：[008-tools-module-inventory](008-tools-module-inventory.md)；批次 C 真实后端签收与 Pi 4 实测待补 |
+| [009](009-approval-event-resume.md) | 宿主事件→模型唤醒闭环（审批结局主动续跑） | 已实现 2026-12 | — |
+| [010](010-run-state-deconsolidation.md) | run-state.json 退出 config.json | 已实现 2026-12-04 | 对 006 R6 的范围修正 |
+| [011](011-layered-memory.md) | 分层记忆与用户管理 | 已实现 2026-12 | 历史检索/记忆候选默认关；写路径宿主独占 |
+| [012](012-reflection-self-repair.md) | 反思驱动的自我修复闭环 | 已实现 2026-12-03 | 未在 Pi 实测（boot-guard 需部署时配置） |
+| [013](013-cross-platform-support.md) | 跨平台支持（Linux/macOS/Windows） | 已实现（未竟项待环境） | 用户定则：不用 docker、macOS gate-only；Landlock 评估已交付缓议（[docs/system/landlock-evaluation.md](../system/landlock-evaluation.md)）；未竟：发布产物与签名、三平台实机验收 |
+| [014](014-smart-approve.md) | Smart Approve（审批全链路优化） | 已实现 2026-12-03 | R1–R9 全部落地 |
+| [015](015-gateway-module.md) | Gateway 对外服务网关（A2A + MCP） | 已实现 Phase 1+2 | R7.1 已实现；R7.2 插槽仅类型预留；R7.3+ 后继再议 |
+| [016](016-cli-module.md) | CLI 模块化与命令体系 | 已实现 2026-12-03 | — |
+| [017](017-session-index-retention.md) | 会话派生索引与保留期 | 已实现 2026-12-08 | — |
+| [018](018-tmp-cleanup.md) | `<stateDir>/tmp` 定期自动清理 | 已实现 | 缓议 F1–F4 已于 2026-12-08 转正实现 |
+| [019](019-ui-symbols.md) | 聊天视觉语言统一（符号词典） | 已实现 2026-12-08 | — |
+| [020](020-model-failover.md) | 模型故障转移（fallback + 会话黏贴） | 已实现 2026-12-08 | 本文档为 2026-12-10 补录（原文档未落盘） |
+| [021](021-mcp-2026-07-28-forward-compat.md) | MCP 前向兼容（2026-07-28 协议准备） | Phase 1 已实现 | Phase 2 待上游 SDK 发行 |
+| [022](022-claude-agent-sdk.md) | Claude 接入从 CLI 迁移官方 Agent SDK | 已实现 2026-12-09 | Pi 上机项见文内待办 |
+| [023](023-coding-verification.md) | 编码执行与验证闭环 | 已实施 | 验证回执供 026 集成（fail-open，未启用时评审明示「未验证」） |
+| [024](024-project-understanding.md) | 项目理解与代码检索 | 部分/阶段实现 | 首期工具已实现；Pi 4 资源评估待实测 |
+| [025](025-coding-task-persistence.md) | 编码任务持久化 | 已实现 2026-12-13 | `/code` 任务子命令、续跑核账、multi_patch/checkpoint |
+| [026](026-code-review.md) | 独立代码评审 | 已实现 2026-12-13 | 可选 `models.review` 角色；`review.afterCoding` 缺省关 |
+| [027](027-coding-experience.md) | 编码经验学习 | 已实现 2026-12-13 | 默认关（`codingExperience.enabled`）；锚漂移二分见 031 |
+| [028](028-shell-task-verification.md) | Shell 运维任务执行与验收 | 已实现 | R1–R7；R8 任务面板接入 P1 延后 |
+| [029](029-task-reflection.md) | 任务复盘与建议分流 | 已实现 | 证据记录恒开，自动提案默认关 |
+| [030](030-skill-evaluation.md) | Skill 试跑与效果评估 | 已实现 | R1–R8；达成率口径（§4）与回退建议车道落地 |
+| [031](031-review-evidence-standard.md) | 评审与经验证据标准（借鉴 pstack） | 已完成 2026-12-13 | 发现证据分级 / reviewer 判决标注 / 经验锚漂移二分 / 实测七问清单 |
+| [032](032-windows-compatibility.md) | Windows 环境兼容补齐（业务代码 + 运维/开发脚本） | 已实现 2026-12-15 | Windows CI 矩阵与真机实测待跑；win32 shell 方言 = cmd.exe 优先 |
+| [034](034-claude-engine-interactive-clarify.md) | `/code claude` 需求分析与交互澄清（BRD 产出 + 卡片式问题 + 同步等待） | 已实现 | R1–R7；交互缝 = SDK in-process MCP `ask_user`；一并补全 clarify 答复入站断链（G3） |
+| [035](035-engineering-discipline-charter.md) | 工程纪律宪法与验证证据契约（借鉴 pstack 第二批） | 已实现 2026-12-18 | R1–R8：子代理宪法/编码纪律注入（worker-charter 单点）、评审 Dropped+三值终态、门禁自改写永不自动放行、反捷径披露、failingBefore 回执；第二梯队 9 条挂靠现有 BRD 修订（§7） |
+
+## 编号与文件约定
+
+- 编号三位数字顺延；同号双文件仅 BRD-008 一例（正文 + 配套签收清单）。
+- BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
+- BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
+- **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。下一个新 BRD 编号为 **036**。
+- 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。

@@ -6,13 +6,38 @@
       "baseUrl": "http://localhost:11434/v1",
       "api": "openai-completions",
       "apiKey": "ollama",
-      "models": [{ "id": "qwen2.5-coder:7b" }]
+      "models": [
+        {
+          "id": "qwen2.5-coder:7b"
+        }
+      ]
     },
     "custom-proxy": {
       "baseUrl": "https://proxy.example.com/v1",
       "api": "openai-completions",
       "apiKey": "$MY_PROXY_KEY",
-      "models": [{ "id": "deepseek-chat" }]
+      "models": [
+        {
+          "id": "deepseek-chat"
+        }
+      ]
+    },
+    "minimax": {
+      "baseUrl": "https://api.minimaxi.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MINIMAX_API_KEY",
+      "models": [
+        {
+          "id": "MiniMax-H3-Image",
+          "input": [
+            "text",
+            "image"
+          ],
+          "_role": "视觉示例（pi 官方口径：models.json 条目 input 声明 (\"text\"|\"image\")[]，缺省 [\"text\"]，必须显式声明 image，否则 MINIPIBOT_VISION_MODEL 解析会拒绝该条目）。建议再配 inputLimits.images.resize 控制带图轮的 JSONL 体积，真实字段为 maxWidth/maxHeight/maxBytes/jpegQuality（如 { \"maxWidth\": 1568, \"maxHeight\": 1568, \"maxBytes\": 524288, \"jpegQuality\": 75 }；maxBytes 限 base64 编码后负载，缺省 2000x2000px / 4.5MiB / JPEG q80）"
+        }
+      ]
     }
-  }
+  },
+  "_imagegen": "图片生成与编辑/换背景：在 config.json 配 models.imageGen（或 env MINIPIBOT_IMAGEGEN_MODEL=minimax/MiniMax-H3-Image）并在 config.json media 段 enabled=true 后，admin 单聊获得 media 工具（generate_image 走 /images/generations，edit_image 走 /images/edits——MiniMax 端点自动走 JSON data URI 协议，标准 OpenAI 端点走 multipart/form-data；额度内免审批、产物自动发回当前聊天）。",
+  "_failover": "模型故障转移：在 config.json 配 models.fallback（或 env MINIPIBOT_FALLBACK_MODEL=provider/model-id，值必须是 models.json 里已声明且与主模型不同的条目）。主模型请求失败（5xx/429/网络等；用户中止与上下文溢出除外）时转移该模型并按会话黏贴，5 分钟后自动探测主模型恢复；不配置则无故障转移。"
 }

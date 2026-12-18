@@ -1,8 +1,29 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
+import { platformId, restrictToOwner } from "../infra/platform.ts";
+import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
 import { resolveChannelEnv } from "./setup.ts";
+import type { AcpEngineConfig } from "../../tools/acp-client.ts";
+import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigObject } from "./runtime-config.ts";
+
+/**
+ * repoDir 缺省解析（MINIPIBOT_REPO_DIR 未设时）：从 cwd 逐级上溯找 .git 仓库根。
+ * 守护进程 cwd 常被启动脚本钉在仓库子目录甚至调用方任意目录，而 /update 守卫与
+ * 自修均按仓库根校验——上溯消解「cwd 在仓库内却报不是 git 仓库」。找不到时回落
+ * cwd（保持既有错误指引：可用 MINIPIBOT_REPO_DIR 显式指定仓库目录）。
+ */
+export function resolveDefaultRepoDir(cwd: string): string {
+	let dir = path.resolve(cwd);
+	const root = path.parse(dir).root;
+	for (let i = 0; i < 32 && dir !== root; i++) {
+		if (fs.existsSync(path.join(dir, ".git"))) return dir;
+		dir = path.dirname(dir);
+	}
+	return path.resolve(cwd);
+}
 
 export interface WecomConfig {
 	enabled: boolean;
@@ -17,6 +38,52 @@ export interface WecomConfig {
 export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export const THINKING_LEVELS: readonly ThinkingLevelValue[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/** BRD-012：反思驱动的自我修复闭环配置（默认关；启用需管理员审批通道与 devDependencies 就绪）。 */
+export interface SelfRepairConfig {
+	/** 总开关（MINIPIBOT_SELF_REPAIR=1 或 config.json selfRepair.enabled） */
+	enabled: boolean;
+	/** 单次自修总超时预算（毫秒），覆盖分析+修复+门禁阶段，默认 20 分钟 */
+	timeoutMs: number;
+	/** 启动看门狗就绪窗口（秒，MINIPIBOT_REPAIR_BOOT_TIMEOUT_S），默认 30 */
+	bootTimeoutS: number;
+	/** 发布审阅卡待批 TTL（毫秒），默认 15 分钟 */
+	reviewTtlMs: number;
+	/** 全局每日最多完成的自修发布次数，默认 3 */
+	dailyQuota: number;
+	/** 同指纹冷却期（天），默认 7 */
+	cooldownDays: number;
+	/** 同指纹最多自动进入修复流程次数，默认 2 */
+	maxPerFingerprint: number;
+	/** 重启后验收测试预算（秒，D6 轻量快速验收），默认 60 */
+	verifyTimeoutS: number;
+	/** D3 保守开关：受保护安全文件被触碰时直接硬拒（默认 false = 允许补丁 + 强制标红 + 禁免审） */
+	strictProtectedDeny: boolean;
+	/** self 项目的默认交付模式：默认 "patch-only"（Pi 4 更安全，只交付修复分支/补丁）；"full" 显式开启本地安装与自动重启闭环 */
+	selfApplyMode: "patch-only" | "full";
+}
+
+/** BRD-023：单条验证检查（config.json verify.checks[]）。 */
+export interface VerifyCheckConfig {
+	/** 检查稳定 ID（缺省按序派生 check-1..n）。 */
+	id?: string;
+	/** 验证命令（单条；执行经既有编码门禁链 runCodingCommand，敏感/硬拒先行）。 */
+	cmd: string;
+	/** 检查范围标签：build/typecheck/lint/test 或自定义（缺省 custom）。 */
+	scope?: string;
+	/** 单检查超时毫秒（缺省 verify.checkTimeoutMs）。 */
+	timeoutMs?: number;
+}
+
+/** BRD-023：编码交付验证配置（未配置 = 现状行为 unverified 不阻塞；需重启）。 */
+export interface VerifyConfig {
+	/** 所需检查集（AC-4 空集短路为 unverified 的输入；来源优先级见 02 §4.2）。 */
+	checks: VerifyCheckConfig[];
+	/** 验证失败后定向修复尝试上限（默认 2，0..5；共享委派/工作单预算而非额外预算）。 */
+	fixAttempts: number;
+	/** 单检查超时毫秒（默认 300000，5000..600000）。 */
+	checkTimeoutMs: number;
+}
+
 export interface AppConfig {
 	stateDir: string;
 	agentDir: string;
@@ -28,24 +95,76 @@ export interface AppConfig {
 	modelsJsonPath: string;
 	modelProvider: string;
 	modelId: string;
+	/** 角色化模型键 "provider/id"（多模型自适应切换）：图片理解视觉模型；undefined = 未配置（全部回退现行为）。env MINIPIBOT_VISION_MODEL > config.json models.vision。需重启生效 */
+	visionModel?: string;
+	/** 角色化模型键 "provider/id"：图片生成模型（models.json provider 条目提供 baseUrl/apiKey）。env MINIPIBOT_IMAGEGEN_MODEL > config.json models.imageGen。需重启生效 */
+	imageGenModel?: string;
+	/** 角色化模型键 "provider/id"（模型故障转移）：fallback 模型——主模型不可用时转移并按会话黏贴（BRD-020）。undefined = 未配置（无故障转移）。env MINIPIBOT_FALLBACK_MODEL > config.json models.fallback。需重启生效 */
+	fallbackModel?: string;
+	/** 角色化模型键 "provider/id"（BRD-026 可选增强）：独立代码评审模型——评审子会话整轮用该模型；undefined = 未配置（评审回退当前运行时模型）。env MINIPIBOT_REVIEW_MODEL > config.json models.review。需重启生效 */
+	reviewModel?: string;
 	sessionIdleTtlMs: number;
 	/** 单轮对话超时：超时 abort，队列等 prompt 真正结束后才放行下一条 */
 	turnTimeoutMs: number;
 	/** 编码任务超时（模型编码轮与外部 CLI 运行共用）；默认 600s，编码耗时显著高于普通对话 */
 	codingTimeoutMs: number;
+	/** 编码命令执行后端（BRD-003 R6 + BRD-013 R5.3 + BRD-008）：local = bash -c 直跑宿主；wsl = Windows 经 WSL 发行版执行（fail-closed）；ssh = 远程后端（docker 容器后端已于 2026-12 移除） */
+	codingBackend: "local" | "wsl" | "ssh";
+	/** WSL 发行版名（BRD-013 R5.3，wsl 后端）；缺省 = 默认发行版 */
+	wslDistro: string;
+	/** 编码沙箱（BRD-004）：auto = Linux+bwrap 可用即开；on = 强制（不可用降级并记 error）；off = 门禁直跑（与历史行为逐字节一致） */
+	sandboxMode: "auto" | "on" | "off";
+	/** 沙箱网络：true = share-net（默认，编码需包安装）；false = --unshare-net */
+	sandboxNet: boolean;
 	maxActiveSessions: number;
 	/** 单会话忙时排队上限；排队消息在下一轮合并提交 */
 	queueMax: number;
 	/** JSONL 重开时的轮转阈值（保留一个 .old），不是运行中的硬上限 */
 	sessionMaxBytes: number;
+	/** BRD-017 R1：会话目录保留天数（0 = 关闭；默认 90）。到期且非活跃的 sessions/<chatKey>/ 整目录删除，每日随 tmp-cleanup 时刻执行 */
+	sessionRetentionDays: number;
+	/**
+	 * P3（2026-12，token 效率）：compaction 触发水位 reserve tokens（contextWindow − reserve
+	 * 即触发线；SDK 缺省 16384）。显式调大 → 长会话更早做小压缩；等于缺省时不下发 SDK
+	 *（形状与历史一致）。schema 限 2048..131072，session.* 需重启。
+	 */
+	compactionReserveTokens: number;
+	/**
+	 * P1（2026-12，token 效率）：privileged 会话与编码子会话挂载 SDK 原厂 codemode
+	 *（QuickJS 沙盒脚本编排工具——并发调用 + 沙盒内过滤聚合）。群聊/普通单聊/定时/one-shot
+	 * 不受此键影响（装配不变量：工具只在有权会话注入）。默认开；`tools.codemode=false` /
+	 * `MINIPIBOT_CODEMODE=0` 关闭（Pi 内存实测顾虑时的 kill-switch）。
+	 */
+	codemodeEnabled: boolean;
+	/** BRD-026 R4：编码委派验证成功后自动触发一次当前变更评审；默认关（计费/时延由运营者显式开启）。`review.afterCoding` / env MINIPIBOT_REVIEW_AFTER_CODING。 */
+	reviewAfterCoding: boolean;
 	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
 	memoryExtraction: boolean;
+	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
+	memoryCandidates: boolean;
+	/** BRD-011 R4/R7：派生历史检索索引（SQLite，JSONL 为正本）；默认关。 */
+	memoryHistory: boolean;
+	/** 单聊记忆选择器，每个有候选的用户轮额外调用一次模型。默认关。 */
+	memoryRouter: boolean;
+	memoryRouterModel?: string;
 	/** skill 反思：记忆中反复出现的任务触发反思并向用户提议沉淀为 skill，默认开启 */
 	skillReflection: boolean;
-	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆） */
+	/** skill 反思触发周期（每 N 轮 turn_end 分析一次记忆）；默认 20 */
 	skillReflectionTurns: number;
+	/** 复杂轮次轨迹反思（Hermes 式事后审查）：单轮工具调用 ≥ N 次即触发一次轨迹复盘（reflection.enabled 总开关下）；默认 15 */
+	skillReflectionToolCalls: number;
+	/** 复杂轮轨迹反思冷却（分钟）：同 chat 两次轨迹反思的最小间隔，防复杂轮密集时反复 LLM 反思；0 = 关闭；默认 120 */
+	skillReflectionTraceCooldownMin: number;
+	/** 每 chat 每日 skill 提案上限（当天产出过 N 个提案后不再反思，次日重置）；0 = 不限；默认 2 */
+	skillReflectionDailyProposals: number;
+	/** /skill skip 提案冷却（小时）：跳过后该会话冷却期内不再反思（持久化，跨重启生效）；0 = 关闭（跳过不记忆）；默认 24 */
+	skillReflectionSkipCooldownHours: number;
+	/** BRD-029：Shell 任务复盘与建议分流（证据驱动的只读流程提案/运维建议），默认关（reflection.taskReflection） */
+	taskReflection: boolean;
 	/** 命令自动审查员（auto-reviewer）：白名单未命中命令转人工前先经一次轻量 LLM 风险判决，默认开启 */
 	execReviewer: boolean;
+	/** BRD-006 R2：副作用后置校验追加清单（union 只增不减；空值回落默认）。 */
+	execReviewerSideEffects: string[];
 	/** 单个附件下载大小（MiB），默认 100，最高 100。 */
 	attachmentMaxMiB?: number;
 	/** 旧格式解析及 Markdown 预览的字符上限，分块阅读使用独立 token 预算。 */
@@ -58,6 +177,10 @@ export interface AppConfig {
 	commitmentTracking: boolean;
 	/** 失败复盘：每日低峰分析失败会话并提出改进（本地小时 0..23） */
 	postmortemHour: number;
+	/** BRD-012：反思驱动的自我修复闭环（诊断反思 + 受控代码自修 + 防变砖回滚），默认关 */
+	selfRepair: SelfRepairConfig;
+	/** BRD-023：编码交付验证（project_verify + 交付验收态），未配置=现状行为 */
+	verify: VerifyConfig;
 	/** IANA timezone used for newly configured chat workflows. */
 	workflowTimezone?: string;
 	/** 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转；默认 100 MiB */
@@ -65,11 +188,13 @@ export interface AppConfig {
 	/** 每种日志保留文件数（含当前，1..10）；轮转最旧的被覆盖，默认 3 */
 	logFiles: number;
 	/** 临时目录定时清理：每天到达 hour（本地时区）后执行一次，删除 mtime 早于 olderThanDays 的条目 */
-	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number };
+	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
 	toolCallLimit: number;
+	/** BRD-006 R4：工具结果溢出阈值（字符；超出落盘返回桩）。 */
+	toolResultMaxChars: number;
 	adminUserids: string[];
 	fetchDnsServers?: string[];
 	/** MINIPIBOT_TOOLS_FOR_ALL_USERS=1 给普通单聊开放白名单运维命令。 */
@@ -86,6 +211,14 @@ export interface AppConfig {
 	approvalMode: "off" | "admin";
 	/** 审批待批 TTL（毫秒）：企微对话节奏下 60s 过紧（60s sweeper 清除后 /approve 落入「没有待批准」），默认 5 分钟 */
 	approvalTtlMs?: number;
+	/** BRD-014 R3/D3：每 chatKey 并存待批上限（默认 5，超出最旧按 expired 结算） */
+	approvalPendingMax?: number;
+	/** BRD-014 R2：进程级审批同步挂起上限（默认 1——Pi 2GB 档；超出回退异步唤醒模式） */
+	approvalWaitLimit?: number;
+	/** BRD-014 R9：同一 chatKey 每分钟出卡上限（默认 6，超出合并为汇总卡） */
+	approvalCardRatePerMin?: number;
+	/** BRD-009 R5：审批结局事件驱动续跑总开关（默认开；0 = 全部结局退回纯被动 note） */
+	approvalResume: boolean;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
@@ -93,15 +226,87 @@ export interface AppConfig {
 	a2aServerPort: number;
 	/** A2A server 绑定地址（默认 127.0.0.1；非 loopback 绑定强制要求 a2aServerToken） */
 	a2aServerBind: string;
+	/** A2A server 可选对外公网/反代 URL（如 https://bot.example.com；配置后 agent card url 固定返回该值） */
+	a2aPublicUrl?: string;
 	/** A2A server Bearer token（Authorization: Bearer <token>） */
 	a2aServerToken: string;
-	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝） */
+	/** A2A 可调用的 skill 名单（指定调用范围；不在名单的 skill 拒绝；空 = 回落 gatewaySkills） */
 	a2aSkills: string[];
+	/** BRD-015 Gateway 公共默认凭据（各协议未单独配 token 时共用；token 仅允许 env/$ENV，禁写 config.json） */
+	gatewayToken: string;
+	/** BRD-015 跨协议共享并发槽上限（1..4，默认 1——Pi 2GB 档） */
+	gatewayMaxConcurrency: number;
+	/** BRD-015 每分钟请求上限（固定窗口限流，默认 60；各监听器独立计数） */
+	gatewayRateLimit: number;
+	/** BRD-021 Gateway 单请求处理超时（默认 600000ms；与聊天轮超时解耦——prompt skill 一次 LLM 会话可能较慢） */
+	gatewayRequestTimeoutMs: number;
+	/** BRD-015 全局默认暴露 skill 名单（各协议未单独指定时继承） */
+	gatewaySkills: string[];
+	/** BRD-015 允许的跨域 Origin（携带 Origin 且不在列表 → 403；防 DNS Rebinding） */
+	gatewayAllowedOrigins: string[];
+	/** BRD-015 MCP 协议独立监听端口（0 = 关闭） */
+	mcpServerPort: number;
+	/** BRD-015 MCP 协议绑定地址（默认 127.0.0.1） */
+	mcpServerBind: string;
+	/** BRD-015 MCP 协议独立 token（可选覆盖 gatewayToken） */
+	mcpServerToken: string;
+	/** BRD-015 MCP 暴露 skill 名单（空 = 回落 gatewaySkills） */
+	mcpSkills: string[];
+	/** BRD-015 P1：将 prompt 类 skill 的 SKILL.md 正文投影为 MCP Prompts 只读模板（默认关） */
+	mcpExposePrompts: boolean;
 	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
 	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
-	codingCli?: { claude: string; agy: string };
+	/** claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；默认 200） */
+	claudeMaxTurns: number;
+	/** BRD-034：ask_user 问题卡同步等待预算（env 专用旋钮，默认 15min 对齐 CLARIFY_TTL_MS） */
+	clarifyWaitMs: number;
+	/** BRD-034：全进程同步等待槽（默认 1，对齐 approval.waitLimit 缺省；槽满回退异步卡） */
+	clarifyWaitSlots: number;
+	/** BRD-034：单次引擎运行问题额度（默认 6；超限引导引擎自行决策并标注假设） */
+	clarifyMaxPerRun: number;
+	codingCli?: { claude: string; agy: string; codex?: string };
+	/** ACP 外部编码代理注册表（config.json acp.engines；如 agy / codex 等） */
+	acpEngines?: Record<string, AcpEngineConfig>;
+	/** BRD-008 B（R04）：网页搜索提供方（none = 未配置：工具不声明、零外呼）。 */
+	webSearchProvider: "none" | "searxng";
+	/** R04：searxng JSON API 端点（运营者 config.json 明示的集成端点；URL 禁内嵌凭据）。 */
+	webSearchBaseUrl: string;
+	/** R04：凭据环境变量名（header 注入 ${ENV} 值；空 = 无凭据）。 */
+	webSearchApiKeyEnv: string;
+	/** R04：搜索结果缺省条数（1..10）。 */
+	webSearchMaxResults: number;
+	/** R04：单次 web_extract URL 上限（1..5，缺省 3）。 */
+	webExtractMaxUrls: number;
+	/** R03 FR-2：后台作业并发上限（1..16，缺省 4）。 */
+	jobsMaxActive: number;
+	/** R03 FR-2：作业运行时限（1000..7200000ms，OBS-3；缺省 600s）。 */
+	jobsTimeoutMs: number;
+	/** R03 FR-2：作业输出环形缓冲（64KiB..2MiB，缺省 512KiB）。 */
+	jobsRingBufferBytes: number;
+	/** R03 FR-2：作业输出溢出落盘开关。 */
+	jobsSpillEnabled: boolean;
+	/** R03 FR-1：检查点开关（关闭时受管写入仍允许但无回退能力）。 */
+	checkpointEnabled: boolean;
+	/** R03 FR-1：每工作区检查点保留份数（1..100，缺省 20，先到先淘汰）。 */
+	checkpointMaxFiles: number;
+	/** R03 FR-1：检查点总量上限（1..256MiB，缺省 64MiB）。 */
+	checkpointMaxTotalBytes: number;
+	/** BRD-025 R6：编码任务记录保留天数（0..3650，0=关；缺省 30）。 */
+	codingTasks: { retentionDays: number; maxPerChat: number };
+	/** BRD-027：编码经验学习（默认关；候选→确认→注入；项目×主体隔离）。 */
+	codingExperience: { enabled: boolean; retentionDays: number; maxPerProject: number };
+	/** R07 FR-7：每主体活跃面板任务上限（1..500，缺省 100）。 */
+	panelMaxActiveTasks: number;
+	/** R07 FR-7：终态任务保留天数（1..365，缺省 30）。 */
+	panelRetentionDays: number;
+	/** R07 FR-7：到期动作开关。 */
+	panelDueActions: boolean;
+	/** R07 FR-6：委派并行子任务上限（1..4，缺省 2）。 */
+	maxParallelSubtasks: number;
+	/** R06 FR-5：MCP 每 server 在途调用上限（1..8，缺省 4）。 */
+	mcpMaxInFlight: number;
 	wecom: WecomConfig;
 }
 
@@ -146,9 +351,10 @@ export function ensureGlobalHome(stateDir: string): void {
 		fs.mkdirSync(path.join(stateDir, dir), { recursive: true });
 	}
 	try {
-		fs.chmodSync(stateDir, 0o700);
+		// BRD-013 R4：收紧走平台单点（POSIX 即 chmod 700 原口径；win32 icacls 切继承+仅当前用户），失败不致命。
+		restrictToOwner(stateDir, { dir: true });
 	} catch {
-		/* chmod 失败不致命 */
+		/* 收紧失败不致命（doctor permissions 项呈现） */
 	}
 	const dotenv = path.join(stateDir, ".env");
 	if (!fs.existsSync(dotenv)) {
@@ -159,7 +365,8 @@ export function ensureGlobalHome(stateDir: string): void {
 			"",
 		].join("\n"), { mode: 0o600 });
 	}
-	fs.chmodSync(path.join(stateDir, "tmp"), 0o700);
+	try { restrictToOwner(dotenv); } catch { /* 密钥文件 ACL 收紧失败：doctor permissions 项呈现 */ }
+	try { restrictToOwner(path.join(stateDir, "tmp"), { dir: true }); } catch { /* 收紧失败不致命 */ }
 }
 
 /** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */
@@ -189,9 +396,15 @@ function unionEnvList(envf: (name: string, fallback?: string) => string, name: s
 	return [...seen];
 }
 
-/** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。 */
+/** Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9；前缀经非法字符替换后不可能含点，故只需锚定整词）：
+ * 目录/文件名组件不可用，前缀 `_` 规避（哈希后缀保唯一性）。 */
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/** 可读前缀 + 原始 key 的摘要，避免替换特殊字符/截断导致跨用户目录碰撞。
+ * BRD-013 R4：前缀命中 Windows 保留名时加 `_` 前缀——NTFS 上 `CON-xxx` 这类目录会静默创建失败。 */
 export function sanitizeId(raw: string): string {
-	const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
+	let prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "unknown";
+	if (WINDOWS_RESERVED_NAME.test(prefix)) prefix = `_${prefix}`;
 	return `${prefix}-${createHash("sha256").update(raw).digest("hex")}`;
 }
 
@@ -209,6 +422,11 @@ function intInRange(name: string, fallback: number, min: number, max: number, lo
 	return value;
 }
 
+/** Gateway 暴露名单归一：小写 + 去重 + 过滤非法名（与 SKILL_NAME_RE 同口径；fail-closed 静默滤除）。 */
+function normalizeSkillNames(raw: string[]): string[] {
+	return [...new Set(raw.map((v) => v.trim().toLowerCase()).filter((v) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(v)))];
+}
+
 /**
  * 解析 MINIPIBOT_A2A_AGENTS：逗号分隔的 name=url 条目，url 可后缀 "@TOKEN"。
  * 例: coder=http://10.0.0.5:41241,reviewer=https://a2a.example.com@sk-xxx
@@ -224,7 +442,9 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 			const name = entry.slice(0, eq).trim();
 			let target = entry.slice(eq + 1).trim();
 			let token: string | undefined;
-			const at = target.lastIndexOf("@");
+			const schemeEnd = target.indexOf("://");
+			// 首个 `@`（在 scheme:// 之后）作为 url 与 token 分隔符，允许 token 自身包含 `@`。
+			const at = schemeEnd >= 0 ? target.indexOf("@", schemeEnd + 3) : -1;
 			if (at > 0 && target.startsWith("http")) {
 				token = target.slice(at + 1);
 				target = target.slice(0, at);
@@ -236,8 +456,14 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 		});
 }
 
+export function configuredStateDir(): string {
+	// os.homedir()：POSIX 读 $HOME（行为与原先一致），Windows 读 USERPROFILE——原先的
+	// process.env.HOME 在 Windows 上几乎恒为空，状态目录会静默落到进程 cwd（./.minipibot）。
+	return path.resolve(env("MINIPIBOT_STATE_DIR", path.join(os.homedir(), ".minipibot")));
+}
+
 export function loadConfig(): AppConfig {
-	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR", path.join(process.env.HOME || ".", ".minipibot")));
+	const stateDir = configuredStateDir();
 	ensureGlobalHome(stateDir);
 	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
 	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则
@@ -251,12 +477,69 @@ export function loadConfig(): AppConfig {
 	};
 	mergeEnvFile(path.join(stateDir, ".env"));
 	const envf = makeEnvLookup(stateDir);
+	// BRD-006 R6：旧文件一次性迁入 config.json（幂等；旧文件保留作回滚副本），
+	// schema 校验 fail-closed（非法键/类型拒启，不静默忽略）。
+	migrateLegacyConfig(stateDir);
+	// BRD-010：run-state.json 退出 config.json（一次性反向迁移，幂等；遥测 fail-open，
+	// 失败不阻塞启动——config 段残留无害，下次启动重试）。
+	migrateRunStateOut(stateDir);
+	const configDoc = readConfigJson(stateDir);
+	const schemaErrors = validateConfigObject(configDoc);
+	if (schemaErrors.length) throw new Error(`config.json 校验失败：${schemaErrors.join("；")}`);
+	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
+	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
+	const fromJson = (section: string, key: string): import("./runtime-config.ts").OperatorKeyValue | undefined => operatorValue(configDoc, section, key);
+	const envKey = (name: string): string | undefined => {
+		const v = process.env[name];
+		return v === undefined || v === "" ? undefined : v;
+	};
+	/** 数值型分层：env > .env（envf 逐 key 检测需显式传 fallback）> config.json > 默认。 */
+	const layeredInt = (envName: string, section: string, key: string, fallback: number): number => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
+		const value = Number(raw ?? String(fallback));
+		if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${envName}/${section}.${key} must be a positive integer`);
+		return value;
+	};
+	const layeredBool = (envName: string, section: string, key: string, fallback: boolean): boolean => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "boolean" ? String(fromJson(section, key)) : undefined) ?? String(fallback);
+		return raw === "1" || raw === "true";
+	};
+	const layeredIntInRange = (envName: string, section: string, key: string, fallback: number, min: number, max: number): number => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
+		const value = Number(raw ?? String(fallback));
+		if (!Number.isInteger(value) || value < min || value > max) {
+			throw new Error(`${envName}/${section}.${key} must be an integer in [${min}, ${max}]`);
+		}
+		return value;
+	};
+	/** BRD-034：env 专用数值（不读 config.json——执行面旋钮不进会同步的运营配置）。 */
+	const intInRangeEnvOnly = (envName: string, fallback: number, min: number, max: number): number => {
+		const raw = envKey(envName);
+		const value = Number(raw ?? String(fallback));
+		if (!Number.isInteger(value) || value < min || value > max) {
+			throw new Error(`${envName} must be an integer in [${min}, ${max}]`);
+		}
+		return value;
+	};
+	const layeredList = (envName: string, section: string, key: string, fallback: string[]): string[] => {
+		const raw = envKey(envName);
+		if (raw !== undefined) return splitList(raw);
+		const fromConfig = fromJson(section, key);
+		return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? fromConfig as string[] : fallback;
+	};
+	/** 角色化模型键分层（env > config.json > 未配置；格式非法 fail-closed 拒启）。 */
+	const layeredRoleKey = (envName: string, section: string, key: string): string | undefined => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
+		if (raw === undefined) return undefined;
+		if (!/^[^/\s]+\/\S+$/.test(raw)) throw new Error(`${envName}/${section}.${key} 必须是 "provider/id" 形式：${raw}`);
+		return raw;
+	};
 	const workflowTimezone = envf("MINIPIBOT_WORKFLOW_TIMEZONE", "Asia/Shanghai");
 	try { new Intl.DateTimeFormat("en", { timeZone: workflowTimezone }); }
 	catch { throw new Error("MINIPIBOT_WORKFLOW_TIMEZONE must be a valid time zone (e.g. Asia/Shanghai)"); }
 	const agentDir = path.join(stateDir, ".pi");
 	fs.mkdirSync(agentDir, { recursive: true });
-	return {
+	const config: AppConfig = {
 		stateDir,
 		agentDir,
 		tmpDir: path.join(stateDir, "tmp"),
@@ -264,29 +547,105 @@ export function loadConfig(): AppConfig {
 		modelsJsonPath: envf("MINIPIBOT_MODELS_JSON", path.join(stateDir, "models.json")),
 		modelProvider: envf("MINIPIBOT_MODEL_PROVIDER", "anthropic"),
 		modelId: envf("MINIPIBOT_MODEL_ID", "claude-haiku-4-5"),
-		sessionIdleTtlMs: positiveInt("MINIPIBOT_SESSION_IDLE_TTL_MS", 900000, envf),
-		turnTimeoutMs: positiveInt("MINIPIBOT_TURN_TIMEOUT_MS", 120000, envf),
-		codingTimeoutMs: positiveInt("MINIPIBOT_CODING_TIMEOUT_MS", 600000, envf),
+		visionModel: layeredRoleKey("MINIPIBOT_VISION_MODEL", "models", "vision"),
+		imageGenModel: layeredRoleKey("MINIPIBOT_IMAGEGEN_MODEL", "models", "imageGen"),
+		fallbackModel: layeredRoleKey("MINIPIBOT_FALLBACK_MODEL", "models", "fallback"),
+		reviewModel: layeredRoleKey("MINIPIBOT_REVIEW_MODEL", "models", "review"),
+		sessionIdleTtlMs: layeredInt("MINIPIBOT_SESSION_IDLE_TTL_MS", "session", "idleTtlMs", 900000),
+		turnTimeoutMs: layeredInt("MINIPIBOT_TURN_TIMEOUT_MS", "session", "turnTimeoutMs", 120000),
+		codingTimeoutMs: layeredInt("MINIPIBOT_CODING_TIMEOUT_MS", "session", "codingTimeoutMs", 600000),
+		codingBackend: (() => {
+			const raw = envf("MINIPIBOT_CODING_BACKEND", "local");
+			if (raw === "local" || raw === "wsl" || raw === "ssh") return raw;
+			throw new Error(`MINIPIBOT_CODING_BACKEND must be "local", "wsl" or "ssh"（docker 后端已移除）: ${raw}`);
+		})(),
+		// BRD-013 R5.3：WSL 发行版（wsl 后端；缺省 = 默认发行版）。
+		wslDistro: envf("MINIPIBOT_WSL_DISTRO", "").trim(),
+		sandboxMode: (() => {
+			const raw = envf("MINIPIBOT_SANDBOX", "auto");
+			if (raw === "auto" || raw === "on" || raw === "off") return raw;
+			throw new Error(`MINIPIBOT_SANDBOX must be "auto", "on" or "off": ${raw}`);
+		})(),
+		sandboxNet: envf("MINIPIBOT_SANDBOX_NET", "1") !== "0",
 		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
-		queueMax: positiveInt("MINIPIBOT_QUEUE_MAX", 8, envf),
+		queueMax: layeredInt("MINIPIBOT_QUEUE_MAX", "session", "queueMax", 8),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
+		// BRD-017 R1：0 = 关闭保留期清理（保留天数上限 10 年防手滑）。
+		sessionRetentionDays: layeredIntInRange("MINIPIBOT_SESSION_RETENTION_DAYS", "session", "retentionDays", 90, 0, 3650),
+		// P3：compaction 触发水位（session.* 需重启；等于 SDK 缺省 16384 时 settings 不下发该键）。
+		compactionReserveTokens: layeredIntInRange("MINIPIBOT_COMPACTION_RESERVE_TOKENS", "session", "compactionReserveTokens", 16384, 2048, 131072),
+		// P1：codemode 编排工具（privileged/编码子会话；tools.codemode / MINIPIBOT_CODEMODE kill-switch）。
+		codemodeEnabled: layeredBool("MINIPIBOT_CODEMODE", "tools", "codemode", true),
+		// BRD-026 R4：编码验证成功后自动评审当前变更（review.afterCoding / MINIPIBOT_REVIEW_AFTER_CODING，计费面缺省关）。
+		reviewAfterCoding: layeredBool("MINIPIBOT_REVIEW_AFTER_CODING", "review", "afterCoding", false),
 		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
-		skillReflection: envf("MINIPIBOT_SKILL_REFLECTION", "1") === "1",
-		skillReflectionTurns: positiveInt("MINIPIBOT_SKILL_REFLECTION_TURNS", 10, envf),
-		execReviewer: envf("MINIPIBOT_EXEC_REVIEWER", "1") === "1",
+		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
+		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
+		memoryRouter: layeredBool("MINIPIBOT_MEMORY_ROUTER", "memory", "router", false),
+		memoryRouterModel: layeredRoleKey("MINIPIBOT_MEMORY_ROUTER_MODEL", "memory", "routerModel"),
+		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
+		// 2026-12 提频治理：轮数节奏 10→20、复杂轮阈值 10→15；新增三道门槛（轨迹冷却/每日提案上限/skip 冷却）。
+		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 20),
+		skillReflectionToolCalls: layeredInt("MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "reflection", "toolCalls", 15),
+		skillReflectionTraceCooldownMin: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN", "reflection", "traceCooldownMin", 120, 0, 1440),
+		skillReflectionDailyProposals: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS", "reflection", "dailyProposals", 2, 0, 50),
+		skillReflectionSkipCooldownHours: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS", "reflection", "skipCooldownHours", 24, 0, 720),
+		// BRD-029：Shell 任务复盘（证据驱动建议分流；reflection.taskReflection / MINIPIBOT_TASK_REFLECTION，默认关）。
+		taskReflection: layeredBool("MINIPIBOT_TASK_REFLECTION", "reflection", "taskReflection", false),
+		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
+		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
+		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
 		correctionLearning: envf("MINIPIBOT_CORRECTION_LEARNING", "1") === "1",
 		correctionTurns: positiveInt("MINIPIBOT_CORRECTION_TURNS", 5, envf),
 		commitmentTracking: envf("MINIPIBOT_COMMITMENT_TRACKING", "1") === "1",
 		postmortemHour: positiveInt("MINIPIBOT_POSTMORTEM_HOUR", 4, envf),
+		selfRepair: {
+			enabled: layeredBool("MINIPIBOT_SELF_REPAIR", "selfRepair", "enabled", false),
+			timeoutMs: layeredInt("MINIPIBOT_REPAIR_TIMEOUT_MS", "selfRepair", "timeoutMs", 1_200_000),
+			bootTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_BOOT_TIMEOUT_S", "selfRepair", "bootTimeoutS", 30, 10, 300),
+			reviewTtlMs: layeredInt("MINIPIBOT_REPAIR_REVIEW_TTL_MS", "selfRepair", "reviewTtlMs", 900_000),
+			dailyQuota: layeredInt("MINIPIBOT_REPAIR_DAILY_QUOTA", "selfRepair", "dailyQuota", 3),
+			cooldownDays: layeredInt("MINIPIBOT_REPAIR_COOLDOWN_DAYS", "selfRepair", "cooldownDays", 7),
+			maxPerFingerprint: layeredInt("MINIPIBOT_REPAIR_MAX_PER_FINGERPRINT", "selfRepair", "maxPerFingerprint", 2),
+			verifyTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_VERIFY_TIMEOUT_S", "selfRepair", "verifyTimeoutS", 60, 10, 600),
+			strictProtectedDeny: layeredBool("MINIPIBOT_REPAIR_STRICT_PROTECTED_DENY", "selfRepair", "strictProtectedDeny", false),
+			selfApplyMode: (() => {
+				const raw = envKey("MINIPIBOT_REPAIR_SELF_APPLY_MODE")
+					?? (typeof fromJson("selfRepair", "selfApplyMode") === "string" ? String(fromJson("selfRepair", "selfApplyMode")) : undefined)
+					?? "patch-only";
+				if (raw === "patch-only" || raw === "full") return raw;
+				throw new Error(`MINIPIBOT_REPAIR_SELF_APPLY_MODE/selfRepair.selfApplyMode must be "patch-only" or "full": ${raw}`);
+			})(),
+		},
 		workflowTimezone,
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
 		tmpCleanup: {
-			enabled: envf("MINIPIBOT_TMP_CLEANUP", "1") === "1",
-			olderThanDays: positiveInt("MINIPIBOT_TMP_CLEANUP_DAYS", 3, envf),
-			hour: intInRange("MINIPIBOT_TMP_CLEANUP_HOUR", 4, 0, 23, envf),
+			enabled: layeredBool("MINIPIBOT_TMP_CLEANUP", "tmp", "cleanup", true),
+			olderThanDays: layeredInt("MINIPIBOT_TMP_CLEANUP_DAYS", "tmp", "days", 3),
+			hour: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_HOUR", "tmp", "hour", 4, 0, 23),
+			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
+			maxTotalMiB: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_MAX_MIB", "tmp", "maxTotalMiB", 0, 0, 1048576),
+		},
+		verify: {
+			fixAttempts: layeredIntInRange("MINIPIBOT_VERIFY_FIX_ATTEMPTS", "verify", "fixAttempts", 2, 0, 5),
+			checkTimeoutMs: layeredIntInRange("MINIPIBOT_VERIFY_CHECK_TIMEOUT_MS", "verify", "checkTimeoutMs", 300_000, 5000, 600_000),
+			checks: (() => {
+				const raw = fromJson("verify", "checks");
+				if (raw === undefined) return [];
+				if (!Array.isArray(raw)) throw new Error("verify.checks 必须是数组");
+				return raw.map((entry, i) => {
+					if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`verify.checks[${i}] 必须是对象`);
+					const e = entry as Record<string, unknown>;
+					if (typeof e.cmd !== "string" || !e.cmd.trim()) throw new Error(`verify.checks[${i}].cmd 必须是非空字符串`);
+					if (e.id !== undefined && typeof e.id !== "string") throw new Error(`verify.checks[${i}].id 必须是字符串`);
+					if (e.scope !== undefined && typeof e.scope !== "string") throw new Error(`verify.checks[${i}].scope 必须是字符串`);
+					if (e.timeoutMs !== undefined && (typeof e.timeoutMs !== "number" || !Number.isSafeInteger(e.timeoutMs) || e.timeoutMs <= 0)) throw new Error(`verify.checks[${i}].timeoutMs 必须是正整数`);
+					return { id: e.id as string | undefined, cmd: e.cmd, scope: e.scope as string | undefined, timeoutMs: e.timeoutMs as number | undefined };
+				});
+			})(),
 		},
 		thinkingLevel: (() => {
 			const raw = envf("MINIPIBOT_THINKING_LEVEL", "medium");
@@ -294,39 +653,107 @@ export function loadConfig(): AppConfig {
 			if (!level) throw new Error(`MINIPIBOT_THINKING_LEVEL must be one of ${THINKING_LEVELS.join(", ")}: ${raw}`);
 			return level;
 		})(),
-		toolCallLimit: positiveInt("MINIPIBOT_TOOL_CALL_LIMIT", 20, envf),
+		toolCallLimit: layeredInt("MINIPIBOT_TOOL_CALL_LIMIT", "limits", "toolCallLimit", 20),
+		// BRD-006 R4：溢出落盘阈值（对齐 Hermes 100K；env 可调；config.json limits.toolResultMaxChars 分层）。
+		toolResultMaxChars: layeredInt("MINIPIBOT_TOOL_RESULT_MAX_CHARS", "limits", "toolResultMaxChars", 100_000),
 		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
 		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
 		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
 		// replace——白名单本就是运营者自定义集。
+		// BRD-013 R3：默认值 = 通用 ∪ 平台专属（tools/guard-defaults.ts 单点）；DENY 类仍走
+		// unionEnvList（默认 ∪ env，env 只增不减，空值回落平台默认）。Linux 默认与改造前逐字节一致。
 		sensitivePatterns: unionEnvList(envf, "MINIPIBOT_SENSITIVE_PATTERNS",
-			".env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential"),
+			defaultSensitive(platformId()).join(",")),
 		shellHardDeny: unionEnvList(envf, "MINIPIBOT_SHELL_HARD_DENY",
-			"mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard"),
-		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", process.cwd())),
+			defaultHardDeny(platformId()).join(",")),
+		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", resolveDefaultRepoDir(process.cwd()))),
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
 		approvalMode: (() => {
-			const raw = envf("MINIPIBOT_APPROVAL_MODE", "admin");
+			const raw = envKey("MINIPIBOT_APPROVAL_MODE")
+				?? (fromJson("approval", "mode") === "admin" || fromJson("approval", "mode") === "off" ? String(fromJson("approval", "mode")) : undefined)
+				?? "admin";
 			if (raw === "admin" || raw === "off") return raw;
 			throw new Error(`MINIPIBOT_APPROVAL_MODE must be "admin" or "off": ${raw}`);
 		})(),
-		approvalTtlMs: positiveInt("MINIPIBOT_APPROVAL_TTL_MS", 300_000, envf),
-		bashAllowlist: envf("MINIPIBOT_BASH_ALLOWLIST", "uptime,free -m,df -h,vcgencmd measure_temp")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
-		a2aAgents: parseA2aAgents(envf("MINIPIBOT_A2A_AGENTS", "")),
-		a2aServerPort: intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf),
-		a2aServerBind: envf("MINIPIBOT_A2A_SERVER_BIND", "127.0.0.1").trim() || "127.0.0.1",
-		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", ""),
-		a2aSkills: [...new Set(envf("MINIPIBOT_A2A_SKILLS", "")
-			.split(",")
-			.map((v) => v.trim().toLowerCase())
-			.filter((v) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(v)))],
+		approvalTtlMs: layeredInt("MINIPIBOT_APPROVAL_TTL_MS", "approval", "ttlMs", 300_000),
+		// BRD-014：Smart Approve 参数（D3 pending 上限 5 / D2 挂起上限 1 / R9 出卡限流 6/min）。
+		approvalPendingMax: layeredInt("MINIPIBOT_APPROVAL_PENDING_MAX", "approval", "pendingMax", 5),
+		approvalWaitLimit: layeredInt("MINIPIBOT_APPROVAL_WAIT_LIMIT", "approval", "waitLimit", 1),
+		approvalCardRatePerMin: layeredInt("MINIPIBOT_APPROVAL_CARD_RATE", "approval", "cardRatePerMin", 6),
+		// BRD-009 R5：审批事件续跑总开关（默认开；热加载键 approval.resume——60s sweeper 重读，关唤醒不需重启）。
+		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
+		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
+			defaultAllowlist(platformId())), // BRD-013 R3：Linux 四条原文不变；darwin/windows 平台默认
+		a2aAgents: (() => {
+			const rawEnv = envf("MINIPIBOT_A2A_AGENTS", "").trim();
+			if (rawEnv) return parseA2aAgents(rawEnv);
+			const fromCfg = fromJson("a2a", "agents");
+			if (!Array.isArray(fromCfg)) return [];
+			return fromCfg.map((item) => {
+				const rec = item as { name: string; baseUrl: string; tokenEnv?: string };
+				const resolved = rec.tokenEnv ? envf(rec.tokenEnv, "").trim() : "";
+				return {
+					name: rec.name.trim(),
+					baseUrl: rec.baseUrl.replace(/\/+$/, ""),
+					token: resolved || undefined,
+				};
+			});
+		})(),
+		a2aServerPort: (() => {
+			const rawEnv = envf("MINIPIBOT_A2A_SERVER_PORT", "").trim();
+			if (rawEnv) return intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf);
+			const cfgPort = fromJson("gateway", "a2aServerPort");
+			return typeof cfgPort === "number" ? cfgPort : 0;
+		})(),
+		a2aServerBind: (() => {
+			const rawEnv = envf("MINIPIBOT_A2A_SERVER_BIND", "").trim();
+			if (rawEnv) return rawEnv;
+			const cfgBind = fromJson("gateway", "a2aServerBind");
+			return typeof cfgBind === "string" && cfgBind.trim() ? cfgBind.trim() : "127.0.0.1";
+		})(),
+		a2aPublicUrl: (() => {
+			const raw = envf("MINIPIBOT_A2A_PUBLIC_URL", "").trim()
+				|| (typeof fromJson("gateway", "a2aPublicUrl") === "string" ? String(fromJson("gateway", "a2aPublicUrl")).trim() : "");
+			if (!raw) return undefined;
+			if (!/^https?:\/\/\S+$/.test(raw) || raw.includes("@")) {
+				throw new Error(`MINIPIBOT_A2A_PUBLIC_URL/gateway.a2aPublicUrl 必须为有效 http(s) URL 且不含 @: ${raw}`);
+			}
+			return raw.replace(/\/+$/, "");
+		})(),
+		a2aServerToken: envf("MINIPIBOT_A2A_SERVER_TOKEN", "").trim(),
+		// BRD-015 Gateway 配置段（config.json gateway.* 分层；token 仅 env——schema 拒绝明文写盘）。
+		gatewayToken: envf("MINIPIBOT_GATEWAY_TOKEN", "").trim(),
+		gatewayMaxConcurrency: layeredIntInRange("MINIPIBOT_GATEWAY_MAX_CONCURRENCY", "gateway", "maxConcurrency", 1, 1, 4),
+		gatewayRateLimit: layeredInt("MINIPIBOT_GATEWAY_RATE_LIMIT", "gateway", "rateLimit", 60),
+		// BRD-021 R4：Gateway 入站单请求超时独立调参（env > config.json > 默认 10min；chat 轮超时不再承担入站预算）。
+		gatewayRequestTimeoutMs: layeredInt("MINIPIBOT_GATEWAY_REQUEST_TIMEOUT_MS", "gateway", "requestTimeoutMs", 600000),
+		gatewayAllowedOrigins: layeredList("MINIPIBOT_MCP_ALLOWED_ORIGINS", "gateway", "allowedOrigins", []),
+		mcpServerPort: (() => {
+			const rawEnv = envf("MINIPIBOT_MCP_SERVER_PORT", "").trim();
+			if (rawEnv) return intInRange("MINIPIBOT_MCP_SERVER_PORT", 0, 0, 65535, envf);
+			const cfgPort = fromJson("gateway", "mcpServerPort");
+			return typeof cfgPort === "number" ? cfgPort : 0;
+		})(),
+		mcpServerBind: (() => {
+			const rawEnv = envf("MINIPIBOT_MCP_SERVER_BIND", "").trim();
+			if (rawEnv) return rawEnv;
+			const cfgBind = fromJson("gateway", "mcpServerBind");
+			return typeof cfgBind === "string" && cfgBind.trim() ? cfgBind.trim() : "127.0.0.1";
+		})(),
+		mcpServerToken: envf("MINIPIBOT_MCP_SERVER_TOKEN", "").trim(),
+		mcpExposePrompts: layeredBool("MINIPIBOT_MCP_EXPOSE_PROMPTS", "gateway", "exposePrompts", false),
+		gatewaySkills: normalizeSkillNames(layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", [])),
+		// skill 名单分层（BRD-015 R6）：协议显式名单（env > config.json）→ 全局 gatewaySkills 回落。
+		a2aSkills: normalizeSkillNames(layeredList("MINIPIBOT_A2A_SKILLS", "gateway", "a2aSkills",
+			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
+		mcpSkills: normalizeSkillNames(layeredList("MINIPIBOT_MCP_SKILLS", "gateway", "mcpSkills",
+			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
+		// BRD-008：受控 MCP 并发上限（config.json mcp.maxInFlight 分层）。
+		mcpMaxInFlight: layeredIntInRange("MINIPIBOT_MCP_MAX_IN_FLIGHT", "mcp", "maxInFlight", 4, 1, 8),
 		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
 			.split(",")
 			.map((s) => s.trim())
@@ -335,11 +762,78 @@ export function loadConfig(): AppConfig {
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
+		claudeMaxTurns: layeredInt("MINIPIBOT_CLAUDE_MAX_TURNS", "claude", "maxTurns", 200),
+		// BRD-034：执行面旋钮走 env 专用（不进 config.json——BRD-022 D5 同款理由）。
+		clarifyWaitMs: intInRangeEnvOnly("MINIPIBOT_CLARIFY_WAIT_MS", 900_000, 5_000, 3_600_000),
+		clarifyWaitSlots: intInRangeEnvOnly("MINIPIBOT_CLARIFY_WAIT_SLOTS", 1, 1, 8),
+		clarifyMaxPerRun: intInRangeEnvOnly("MINIPIBOT_CLARIFY_MAX_PER_RUN", 6, 1, 32),
 		fetchDnsServers: envf("MINIPIBOT_FETCH_DNS_SERVERS", "").split(",").map((server) => server.trim()).filter(Boolean),
 		codingCli: {
 			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),
 			agy: envf("MINIPIBOT_CODING_AGY_BIN", ""),
+			codex: envf("MINIPIBOT_CODING_CODEX_BIN", ""),
 		},
+		acpEngines: (() => {
+			const raw = fromJson("acp", "engines");
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+			const out: Record<string, AcpEngineConfig> = {};
+			for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
+				const rec = entry as AcpEngineConfig;
+				out[name] = {
+					protocol: rec.protocol,
+					command: rec.command.trim(),
+					args: [...rec.args],
+					...(rec.autoApprove !== undefined ? { autoApprove: rec.autoApprove } : {}),
+					...(rec.gate !== undefined ? { gate: rec.gate } : {}),
+					...(rec.envAllow?.length ? { envAllow: [...rec.envAllow] } : {}),
+					...(rec.homeMode !== undefined ? { homeMode: rec.homeMode } : {}),
+					...(rec.timeoutMs !== undefined ? { timeoutMs: rec.timeoutMs } : {}),
+				};
+			}
+			return out;
+		})(),
+		// ---- BRD-008 B 批新增段（02 §5.2/§5.3；分层 env > .env > config.json > 默认）----
+		// R04 网页搜索提供方（未配置 = none：工具不声明、零外呼）。
+		webSearchProvider: (() => {
+			const raw = envKey("MINIPIBOT_WEB_SEARCH_PROVIDER")
+				?? (fromJson("web", "searchProvider") === "none" || fromJson("web", "searchProvider") === "searxng" ? String(fromJson("web", "searchProvider")) : undefined)
+				?? "none";
+			if (raw === "none" || raw === "searxng") return raw;
+			throw new Error(`MINIPIBOT_WEB_SEARCH_PROVIDER must be "none" or "searxng": ${raw}`);
+		})(),
+		webSearchBaseUrl: (envKey("MINIPIBOT_WEB_SEARCH_BASE_URL")
+			?? (typeof fromJson("web", "searchBaseUrl") === "string" ? String(fromJson("web", "searchBaseUrl")) : "")).trim(),
+		webSearchApiKeyEnv: (envKey("MINIPIBOT_WEB_SEARCH_API_KEY_ENV")
+			?? (typeof fromJson("web", "searchApiKeyEnv") === "string" ? String(fromJson("web", "searchApiKeyEnv")) : "")).trim(),
+		webSearchMaxResults: layeredIntInRange("MINIPIBOT_WEB_SEARCH_MAX_RESULTS", "web", "searchMaxResults", 5, 1, 10),
+		webExtractMaxUrls: layeredIntInRange("MINIPIBOT_WEB_EXTRACT_MAX_URLS", "web", "extractMaxUrls", 3, 1, 5),
+		// R03 FR-2 后台作业（timeoutMs 上限 7200000 = OBS-3；缺省沿用 codingTimeoutMs 初值 600s）。
+		jobsMaxActive: layeredIntInRange("MINIPIBOT_JOBS_MAX_ACTIVE", "jobs", "maxActive", 4, 1, 16),
+		jobsTimeoutMs: layeredIntInRange("MINIPIBOT_JOBS_TIMEOUT_MS", "jobs", "timeoutMs", 600_000, 1000, 7_200_000),
+		jobsRingBufferBytes: layeredIntInRange("MINIPIBOT_JOBS_RING_BYTES", "jobs", "ringBufferBytes", 512 * 1024, 64 * 1024, 2 * 1024 * 1024),
+		jobsSpillEnabled: layeredBool("MINIPIBOT_JOBS_SPILL", "jobs", "spillEnabled", true),
+		// R03 FR-1 检查点（Q-8 裁决初值：20 份/64MiB，可逆）。
+		checkpointEnabled: layeredBool("MINIPIBOT_CHECKPOINTS", "checkpoints", "enabled", true),
+		checkpointMaxFiles: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_FILES", "checkpoints", "maxFiles", 20, 1, 100),
+		checkpointMaxTotalBytes: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_BYTES", "checkpoints", "maxTotalBytes", 64 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
+		// BRD-025 R6：编码任务记录保留期与每主体限额（复用每日低峰清理；记录本身 <256KiB 有界）。
+		codingTasks: {
+			retentionDays: layeredIntInRange("MINIPIBOT_CODING_TASK_RETENTION_DAYS", "codingTasks", "retentionDays", 30, 0, 3650),
+			maxPerChat: layeredIntInRange("MINIPIBOT_CODING_TASK_MAX_PER_CHAT", "codingTasks", "maxPerChat", 10, 1, 100),
+		},
+		// BRD-027：编码经验学习（默认关，与记忆候选同款开关语义；记录按 项目×主体 隔离，保留期约束）。
+		codingExperience: {
+			enabled: layeredBool("MINIPIBOT_CODING_EXPERIENCE", "codingExperience", "enabled", false),
+			retentionDays: layeredIntInRange("MINIPIBOT_CODING_EXPERIENCE_RETENTION_DAYS", "codingExperience", "retentionDays", 90, 0, 3650),
+			maxPerProject: layeredIntInRange("MINIPIBOT_CODING_EXPERIENCE_MAX_PER_PROJECT", "codingExperience", "maxPerProject", 64, 1, 500),
+		},
+		// R07 FR-7 任务面板。
+		panelMaxActiveTasks: layeredIntInRange("MINIPIBOT_PANEL_MAX_ACTIVE", "panel", "maxActiveTasks", 100, 1, 500),
+		panelRetentionDays: layeredIntInRange("MINIPIBOT_PANEL_RETENTION_DAYS", "panel", "retentionDays", 30, 1, 365),
+		panelDueActions: layeredBool("MINIPIBOT_PANEL_DUE_ACTIONS", "panel", "dueActions", true),
+		// R07 FR-6 委派并行度。
+		maxParallelSubtasks: layeredIntInRange("MINIPIBOT_MAX_PARALLEL_SUBTASKS", "agents", "maxParallelSubtasks", 2, 1, 4),
+		// R06 FR-5 MCP 在途并发（server 级）。
 		wecom: (() => {
 			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
 			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
@@ -356,4 +850,5 @@ export function loadConfig(): AppConfig {
 			};
 		})(),
 	};
+	return config;
 }

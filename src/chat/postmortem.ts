@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
+import { claimDailyRun } from "../config/config-files.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
 
@@ -76,6 +77,14 @@ export class Postmortem {
 		if (now.getHours() < this.opts.config.postmortemHour) return false;
 		const samples = readSamples(this.opts.config);
 		if (!samples.length) return false;
+		// 跨进程每日认领（wx 独占 token）：serve 与 minipibot chat 的 sweeper 可能共用同一
+		// stateDir 并存，防止同日双跑重复复盘推送；认领写不了（权限等）退回状态文件语义。
+		try {
+			if (!claimDailyRun(this.opts.config.stateDir, "postmortem-run", day)) {
+				this.markRunDay(day);
+				return false;
+			}
+		} catch { /* 标记失败最多导致重复复盘一次，无害 */ }
 		this.running = true;
 		try {
 			// 按会话分组：失败 ≥2 的才复盘（单次失败多为偶发噪声）

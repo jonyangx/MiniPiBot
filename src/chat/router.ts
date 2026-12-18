@@ -1,4 +1,6 @@
+import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runTurn, type BotModel, type TurnSession } from "../agent/session.ts";
 import { sanitizeId, type ThinkingLevelValue } from "../config/config.ts";
@@ -6,53 +8,32 @@ import { defaultCommands, type BotCommand } from "./commands.ts";
 import { log } from "../infra/logger.ts";
 import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
-import type { CodingWorkspace } from "../infra/workspaces.ts";
-import type { ExternalCodingEngine } from "../../tools/external-coding.ts";
 
-export interface ChatMeta {
-	isGroup: boolean;
-	fromUserid: string;
-	/** 轮次进度提示回调（思考中 / 检索中…）；由通道注入，router 只负责转发。 */
-	onProgress?: ProgressSink;
-}
-export interface CodingAccess {
-	workspace: CodingWorkspace;
-	executeExternal: (engine: ExternalCodingEngine, task: string) => Promise<string>;
-}
-export interface WebAccess {
-	read: (url: string) => Promise<string>;
-	summarize: (page: string) => Promise<string>;
-}
-export interface DocsAccess {
-	read: (path: string, member?: string) => Promise<string>;
-	pack: (source: string, output?: string) => Promise<string>;
-}
-export interface ChatResource {
-	session: TurnSession;
-	/** 会话 key（资源自描述：失败采集等按 key 归属）。 */
-	key?: string;
-	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
-	trust?: string;
-	web?: WebAccess;
-	coding?: CodingAccess;
-	docs?: DocsAccess;
-	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
-	detach?: () => void;
-	shutdown?: () => void;
-	/** 定时记忆刷新（serve 60s sweeper）：SOUL/MEMORY/USER 等外部变更检测钩子——返回 true 时宿主 retire 该会话（下一条消息重建注入新记忆）。 */
-	pollExternalMemory?: () => boolean | Promise<boolean>;
-	/** 当前 transcript 文件路径（SDK 时间戳/UUID 文件名，动态查询）；供 sweep 检查增长。 */
-	transcriptFile?: () => string | undefined;
-}
+import type { ChatMeta, ChatResource, HandleOptions } from "./router-resource.ts";
+export type { ChatMeta, ChatResource, CodingAccess, CodingPiHooks, DocsAccess, HandleOptions, WebAccess } from "./router-resource.ts";
+
 interface TurnCallbacks {
+	signal?: AbortSignal;
 	onDelta?: (delta: string) => void;
 	onProgress?: ProgressSink;
+	onToolEnd?: (toolName: string, isError: boolean) => void;
 }
 interface BufferedMessage {
 	text: string;
 	callbacks: TurnCallbacks;
 	resolve: (answer: string) => void;
+	/** 带图轮：图片只随批次首条消息生效（合并时其余消息的图片丢弃、文字保留）。 */
+	images?: ImageContent[];
 }
+/** 宿主通知（审批结局等）：下一轮 LLM 输入前注入的上限。 */
+const MAX_NOTES_PER_KEY = 4;
+/** 单条通知长度上限（截断防滥用）。 */
+const MAX_NOTE_CHARS = 1500;
+/** 全局通知键数上限（不再发言的 chatKey 不永久占用）。 */
+const MAX_NOTE_KEYS = 512;
+/** 连续审批唤醒上限（无真实用户发言穿插时止损，防 expired → resume → 重新出卡无限循环）。 */
+const MAX_CONSECUTIVE_RESUMES = 3;
+
 interface Slot {
 	ready: Promise<ChatResource>;
 	queue: Promise<void>;
@@ -68,6 +49,11 @@ interface Slot {
 	running: boolean;
 	/** 在途轮的 abort 控制器（/stop 用） */
 	abort?: AbortController;
+	revoked?: boolean;
+	/** 视觉模型恢复失败标记：下次空闲回收或在下一普通轮强制重建/恢复，防黏在视觉模型。 */
+	modelDirty?: boolean;
+	/** 连续宿主 resume 计数（每次用户主动 handle 重置）。 */
+	consecutiveResumes: number;
 }
 export interface RouterOptions {
 	/** Shared catalog; commands never create another SDK runtime. */
@@ -90,7 +76,46 @@ export interface RouterOptions {
 	/** 活跃会话 JSONL 增长护栏：sweep 发现超限即 retire（重开时轮转 chat.old），防永不闲置的群聊写满 SD。 */
 	sessionMaxBytes?: number;
 	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
-	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error") => void;
+	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error", errorMessage?: string) => void;
+	/** BRD-017 R2：完成轮 usage 采集（宿主会话索引累计轮数/计费；error 抛出轮不触发）。 */
+	onTurnUsage?: (chatKey: string, usage: { tokens: number; cost: number }, model?: string) => void;
+	/** BRD-017 R2：进程内会话累计（/status Lifetime 行合并用；宿主注入 SessionIndexStore.peek）。 */
+	sessionUsage?: (chatKey: string) => { tokens: number; cost: number } | undefined;
+	/** BRD-011 R5：成功轮回调（记忆候选 observe 挂点；失败/超时轮不触发）。 */
+	onTurnAnswer?: (chatKey: string, input: string, answer: string) => void;
+	invalidateHistory?: (chatKey: string) => Promise<string>;
+	/**
+	 * pending 感知（R3，BRD-001）：每轮 LLM 输入前调用，返回当前待批事项说明（无则 undefined）。
+	 * 注入文本随输入进入模型上下文，使模型在有 pending 时不再盲提交新请求。
+	 */
+	/** 编码沙箱形态文案（BRD-004 R6）；注入后 /status 显示 Sandbox 行（降级原因可见，不静默）。 */
+	sandboxStatus?: () => string;
+	/** BRD-013 R8：平台行文案（os/arch/服务后端/沙箱能力摘要）；注入后 /status 显示 Platform 行。 */
+	platformLine?: () => string;
+	/** BRD-008 B（FR-8）：执行后端三元组（/status Backend 行）。 */
+	backendStatus?: () => Promise<string>;
+	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
+	taskStatus?: () => string;
+	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
+	selfRepairStatus?: () => string;
+	/** BRD-015：Gateway 行文案（各协议监听地址与暴露数）；未注入/未启用则该行省略。 */
+	gatewayStatus?: () => string;
+	/** BRD-014：审批形态行（待批/任务信封/放行规则摘要——Smart Approve 可见性）。 */
+	approvals?: (key: string) => string | undefined;
+	/** 带图轮视觉模型解析（多模型自适应切换；serve 注入 resolveVisionModel 闭包）。undefined/返回 undefined = 不切换、按当前模型处理。 */
+	resolveVisionModel?: () => BotModel | undefined;
+	/** 角色化模型状态（/status Model-Roles 行；serve 注入）。 */
+	roleModels?: () => { vision?: string; imageGen?: string; fallback?: string; review?: string; visionValid: boolean; imageGenReady: boolean; fallbackValid: boolean; reviewValid: boolean };
+	/** BRD-011 R4：历史检索（派生索引，运营者开关）；未注入时 /memory search 报未启用。 */
+	memoryHistory?: {
+		search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>;
+		status(): string;
+		clear(chatKey: string): Promise<string>;
+		clearAll(): Promise<string>;
+	};
+	/** BRD-011 R5：候选审阅（含 invalidateChat——记忆改删/清除时作废待确认候选）。 */
+	memoryCandidates?: { list(chatKey: string): string; accept(chatKey: string, idOrIndex: string, editedText?: string): Promise<string>; reject(chatKey: string, idOrIndex: string): string; invalidateChat(chatKey: string): number };
+	pendingNotice?: (key: string) => string | undefined;
 	create: (key: string, meta: ChatMeta) => Promise<ChatResource>;
 	ttlMs: number;
 	maxActiveSessions: number;
@@ -101,12 +126,23 @@ export interface RouterOptions {
 	queueMax?: number;
 	/** 命中注册表命令时的回调（供 hooks 挂钩命令事件）；未注入则不回调。 */
 	onCommand?: (text: string, isGroup: boolean, key: string) => void;
+	/** BRD-014 R4：/stop 成功中止在途轮时回调（宿主作废该会话的任务信封）。 */
+	onStop?: (chatKey: string) => void;
 	now?: () => number;
 }
 
+const CANCELLED_MESSAGE = `${ICON.stop} 该消息已取消。`;
 const QUEUE_FULL_REPLY = `${ICON.queue} 当前排队消息较多，请稍后重试。`;
 const MERGED_NOTICE = `${ICON.note} 已与前面排队的消息合并处理，回复见上一条。`;
 const ERROR_PREFIX = `${ICON.error} 出错了`;
+
+/**
+ * BRD-009 R1：宿主事件续跑（resume）的 synthetic 输入信封。
+ * 通知正文由 withNotices 唯一注入（不双注入）；本信封只是触发指令——
+ * 不含 "/" 前缀（不会命中命令注册表），不含任何正文旁路（D8）。
+ */
+const RESUME_ENVELOPE = "宿主事件通知到达：请基于本轮注入的系统通知直接给出结论或继续任务；若无待处理事项，简短确认即可。";
+const RESUME_INPUT_LABEL = "【宿主事件 · 自动续跑，非用户发言】";
 
 /** 每 key 队列；创建也占用容量，忙碌会话不被回收或驱逐。 */
 export class ChatRouter {
@@ -114,6 +150,8 @@ export class ChatRouter {
 	private readonly selectedThinking = new Map<string, ThinkingLevelValue>();
 	private readonly slots = new Map<string, Slot>();
 	private readonly retiring = new Map<string, Promise<void>>();
+	/** 宿主通知队列（R1，BRD-001：审批结局等）：下一轮普通 LLM 输入前注入并清空；命令轮不消耗。 */
+	private readonly notes = new Map<string, string[]>();
 	private readonly opts: RouterOptions;
 	private readonly commands: readonly BotCommand[];
 	private closed = false;
@@ -128,17 +166,117 @@ export class ChatRouter {
 
 	private readonly queueMax: number;
 
+	/** Chat model choice for isolated tasks triggered by this chat. */
+	selectedModel(key: string): BotModel | undefined {
+		return this.selectedModels.get(key);
+	}
+
 	/** 该 key 是否有 turn 在途（含缓冲合并轮）。供调用方在提交前展示排队反馈。 */
 	isBusy(key: string): boolean {
 		return this.slots.get(key)?.running ?? false;
 	}
 
-	handle(key: string, text: string, meta: ChatMeta, onDelta?: (delta: string) => void): Promise<string> {
+	/**
+	 * 宿主通知（R1，BRD-001：审批结局等）：入队后随下一轮普通 LLM 消息注入模型上下文
+	 * （命令轮不消耗，留待下一普通轮）。每 key 最多保留 4 条、单条截断 1500 字符，
+	 * 超限丢弃最旧；会话淘汰不影响（通知比会话生命周期更短，跨 TTL 仍送达下一轮）。
+	 */
+	note(key: string, text: string): void {
+		if (!text) return;
+		let queue = this.notes.get(key);
+		if (queue) {
+			this.notes.delete(key); // 刷新插入序（LRU 式驱逐最旧 key）
+		} else {
+			queue = [];
+		}
+		this.notes.set(key, queue);
+		queue.push(text.slice(0, MAX_NOTE_CHARS));
+		while (queue.length > MAX_NOTES_PER_KEY) queue.shift();
+		while (this.notes.size > MAX_NOTE_KEYS) this.notes.delete(this.notes.keys().next().value!);
+	}
+
+	/** /clear 联动：会话上下文已清空，未送达的通知一并丢弃。 */
+	clearNotes(): void {
+		this.notes.clear();
+	}
+
+	/** 取走该 key 的待注入通知（一次消耗）。 */
+	private drainNotes(key: string): string[] {
+		const queue = this.notes.get(key);
+		this.notes.delete(key);
+		return queue ?? [];
+	}
+
+	/**
+	 * BRD-009 R1：宿主事件驱动续跑——审批结局等宿主事件发生后主动拉起一轮 LLM。
+	 *
+	 * 语义（与用户轮共用 slot 串行链）：
+	 * - 无活跃 slot（TTL 已 dispose）→ 跳过不冷启动（D3）：note 留队，被动注入保底；
+	 * - slot 忙 → 挂到 slot.queue 结算链之后（busy-deferred）：当前轮 + 缓冲批次全部
+	 *   settle 后再判；结算瞬间被迟到的用户批抢占则放弃（其轮次会经 withNotices 消费
+	 *   同一批 note——天然去重）；
+	 * - slot 空闲且仍有未消费 note → 立即起轮（startResume）；
+	 * - 起轮时 note 已被并发的用户消息消费 → 空通知守卫：不调 LLM 直接结束（R1.2）。
+	 *
+	 * resume 轮不占 queueMax、不计 slot.pending（宿主轮）；lastUsed 照常刷新（TTL 一致）。
+	 * 返回该轮答复（无回复轮返回 null——调用方无需投递）；不抛错（失败返回错误文案，
+	 * 与普通轮 prompt 收尾口径一致）。
+	 */
+	resume(key: string): Promise<string | null> {
+		if (this.closed) return Promise.resolve(null);
+		const slot = this.slots.get(key);
+		if (!slot) {
+			log.info("[router] resume skipped (no-slot)", { key: sanitizeId(key) });
+			return Promise.resolve(null);
+		}
+		slot.lastUsed = this.now();
+		if (slot.running) {
+			log.info("[router] resume deferred (busy)", { key: sanitizeId(key) });
+			return slot.queue.then(() => this.fireResume(key, slot));
+		}
+		return this.fireResume(key, slot);
+	}
+
+	/** resume 触发点：空闲判定 + 空通知守卫 + 起轮。 */
+	private fireResume(key: string, slot: Slot): Promise<string | null> {
+		if (this.closed || this.slots.get(key) !== slot) return Promise.resolve(null);
+		if (slot.running) {
+			// 迟到的用户批已抢占（startRun 的 late-batch fallback）：它的轮次会消费同一批 note。
+			log.info("[router] resume skipped (busy at fire time)", { key: sanitizeId(key) });
+			return Promise.resolve(null);
+		}
+		const notes = this.notes.get(key);
+		if (!notes?.length) {
+			log.info("[router] resume skipped (no-note)", { key: sanitizeId(key) });
+			return Promise.resolve(null);
+		}
+		if (slot.consecutiveResumes >= MAX_CONSECUTIVE_RESUMES) {
+			log.warn("[router] resume skipped (consecutive limit reached)", { key: sanitizeId(key), limit: MAX_CONSECUTIVE_RESUMES });
+			return Promise.resolve(null);
+		}
+		slot.consecutiveResumes++;
+		return this.startResume(key, slot);
+	}
+
+	/**
+	 * 宿主续跑期间到达的用户消息照常入缓冲，宿主轮本身不占 slot.pending。
+	 */
+	private startResume(key: string, slot: Slot): Promise<string | null> {
+		slot.running = true;
+		const result = slot.queue.then(() => this.runOnce(key, slot, RESUME_ENVELOPE, {}, RESUME_INPUT_LABEL));
+		this.drainAfterTurn(key, slot, result, false);
+		return result;
+	}
+
+	handle(key: string, text: string, meta: ChatMeta, opts?: HandleOptions | ((delta: string) => void)): Promise<string> {
+		// 兼容旧形态：第 4 参直接传 onDelta 函数（terminal-chat / 既有测试）。
+		const options: HandleOptions = typeof opts === "function" ? { onDelta: opts } : opts ?? {};
 		if (this.closed) return Promise.reject(new Error("router is shutting down"));
+		if (options.signal?.aborted) return Promise.resolve(CANCELLED_MESSAGE);
 		let slot = this.slots.get(key);
 		if (!slot) {
 			if (this.slots.size >= this.opts.maxActiveSessions) {
-				const idle = [...this.slots].filter(([, s]) => s.pending === 0)
+				const idle = [...this.slots].filter(([, s]) => s.pending === 0 && !s.running)
 					.sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
 				if (!idle) return Promise.resolve("当前会话繁忙，请稍后重试。");
 				this.retire(idle[0], idle[1]);
@@ -163,14 +301,15 @@ export class ChatRouter {
 				}
 				return resource;
 			});
-			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false };
+			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false, consecutiveResumes: 0 };
 			this.slots.set(key, created);
 			slot = created;
 			// create 完成后回填 transcriptFile；sweep 据此检查活跃会话 JSONL 增长。
 			void ready.then((resource) => { created.transcriptFile = resource.transcriptFile; }, () => {});
 		}
 		const current = slot;
-		const callbacks = { onDelta, onProgress: meta.onProgress };
+		const callbacks = { onDelta: options.onDelta, onProgress: meta.onProgress, onToolEnd: meta.onToolEnd, signal: options.signal };
+		current.consecutiveResumes = 0;
 		current.pending++;
 		current.lastUsed = this.now();
 
@@ -181,10 +320,22 @@ export class ChatRouter {
 				return Promise.resolve(QUEUE_FULL_REPLY);
 			}
 			return new Promise<string>((resolve) => {
-				current.buffer.push({ text, callbacks, resolve });
+				const abortQueued = () => {
+					const index = current.buffer.indexOf(message);
+					if (index < 0) return;
+					current.buffer.splice(index, 1);
+					current.pending--;
+					message.resolve(CANCELLED_MESSAGE);
+				};
+				const message: BufferedMessage = { text, callbacks, images: options.images, resolve: (answer) => {
+					options.signal?.removeEventListener("abort", abortQueued);
+					resolve(answer);
+				} };
+				current.buffer.push(message);
+				options.signal?.addEventListener("abort", abortQueued, { once: true });
 			});
 		}
-		return this.startRun(key, current, text, callbacks);
+		return this.startRun(key, current, text, callbacks, undefined, options.images);
 	}
 
 	/** 注册表命中：按注入顺序取第一个 matches 的命令；无命令返回 undefined。 */
@@ -217,10 +368,10 @@ export class ChatRouter {
 		return mutable.thinkingLevel ?? level;
 	}
 
-	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。 */
-	private startRun(key: string, slot: Slot, text: string, callbacks: TurnCallbacks, batch?: BufferedMessage[]): Promise<string> {
+	/** 处理排队的批次；命令作为排序屏障单独成轮。batch 非空表示本轮由收尾兜底拉起。images：带图轮（只随本轮生效）。 */
+	private startRun(key: string, slot: Slot, text: string, callbacks: TurnCallbacks, batch?: BufferedMessage[], images?: ImageContent[]): Promise<string> {
 		slot.running = true;
-		const result = slot.queue.then(() => this.runOnce(key, slot, text, callbacks));
+		const result = slot.queue.then(() => this.runOnce(key, slot, text, callbacks, undefined, images));
 		if (batch) {
 			void result.then(
 				(reply) => {
@@ -233,27 +384,7 @@ export class ChatRouter {
 				},
 			);
 		}
-		// 本轮 settle（无论成败）后合并处理缓冲区，直到清空；期间新到达的消息继续入队，形成后续批次。
-		slot.queue = result.then(() => {}, () => {}).then(async () => {
-			while (slot.buffer.length > 0) {
-				const next = this.nextBatch(slot);
-				try {
-					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks);
-					this.settleBatch(next, reply);
-				} catch (err) {
-					this.settleBatch(next, err as Error);
-				}
-			slot.lastUsed = this.now();
-			}
-		}).then(() => {}, () => {}).finally(() => {
-			slot.running = false;
-			if (!batch) slot.pending--; // 发起轮的那条消息；兜底批已在上方续体结算
-			slot.lastUsed = this.now();
-			// 兑底：清空循环退出后迟到的缓冲消息（handle 入队与循环退出的竞速窗口），
-			// 开新链处理，避免其 Promise 永不 settle。
-			const late = this.nextBatch(slot);
-			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late);
-		});
+		this.drainAfterTurn(key, slot, result, !batch);
 		// 创建失败的 slot 不留在缓存中，后续消息可重建。
 		void slot.ready.catch(() => {
 			if (this.slots.get(key) === slot) this.slots.delete(key);
@@ -261,10 +392,38 @@ export class ChatRouter {
 		return result;
 	}
 
+	private drainAfterTurn(key: string, slot: Slot, result: Promise<string>, countInitialMessage: boolean): void {
+		// 本轮 settle（无论成败）后合并处理缓冲区，直到清空；期间新到达的消息继续入队，形成后续批次。
+		slot.queue = result.then(() => {}, () => {}).then(async () => {
+			while (slot.buffer.length > 0) {
+				const next = this.nextBatch(slot);
+				try {
+					// 图片只随批次首条消息生效；合并批中其余消息的图片丢弃、文字保留。
+					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks, undefined, next[0].images);
+					this.settleBatch(next, reply);
+				} catch (err) {
+					this.settleBatch(next, err as Error);
+				} finally {
+					slot.pending = Math.max(0, slot.pending - next.length);
+				}
+				slot.lastUsed = this.now();
+			}
+		}).then(() => {}, () => {}).finally(() => {
+			slot.running = false;
+			if (countInitialMessage) slot.pending = Math.max(0, slot.pending - 1);
+			slot.lastUsed = this.now();
+			// 兑底：清空循环退出后迟到的缓冲消息（handle 入队与循环退出的竞速窗口），
+			// 开新链处理，避免其 Promise 永不 settle。
+			const late = this.nextBatch(slot);
+			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late, late[0].images);
+			else if (slot.modelDirty && slot.pending === 0) this.retire(key, slot);
+		});
+	}
+
 	/** 批次结算：首条拿完整答复，其余拿合并提示；整批失败则每条回错误文案。 */
 	private settleBatch(batch: BufferedMessage[], reply: string | Error): void {
 		if (reply instanceof Error) {
-			const msg = `${ERROR_PREFIX}: ${reply.message}`;
+			const msg = `${ERROR_PREFIX}: ${readableError(reply)}`;
 			for (const m of batch) m.resolve(msg);
 			return;
 		}
@@ -276,8 +435,8 @@ export class ChatRouter {
 	private nextBatch(slot: Slot): BufferedMessage[] {
 		if (!slot.buffer.length) return [];
 		const batch = [slot.buffer.shift()!];
-		if (!this.isBarrier(batch[0].text)) {
-			while (slot.buffer.length && !this.isBarrier(slot.buffer[0].text)) batch.push(slot.buffer.shift()!);
+		if (!batch[0].callbacks.signal && !this.isBarrier(batch[0].text)) {
+			while (slot.buffer.length && !slot.buffer[0].callbacks.signal && !this.isBarrier(slot.buffer[0].text)) batch.push(slot.buffer.shift()!);
 		}
 		return batch;
 	}
@@ -316,60 +475,157 @@ export class ChatRouter {
 		return true;
 	}
 
-	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
-	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks): Promise<string> {
-		const resource = await slot.ready;
-		const { session } = resource;
-		const command = this.findCommand(input);
-		if (command) {
-			this.opts.onCommand?.(input, slot.meta.isGroup, key);
-			return command.execute({
-				key,
-				session,
-				startNewSession: () => this.startNewSession(key, slot, resource),
-				coding: resource.coding,
-				web: resource.web,
-				docs: resource.docs,
-				promptPi: (task) => this.prompt(resource, task, callbacks),
-				isGroup: slot.meta.isGroup,
-				trust: resource.trust,
-				runtime: this.opts.modelRuntime,
-				configuredModels: this.opts.configuredModels,
-				getSelectedModel: () => this.selectedModels.get(key),
-				setSelectedModel: (model) => { this.selectedModels.set(key, model); },
-				currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
-				switchModel: (model) => this.switchModel(session, model),
-				fromUserid: slot.meta.fromUserid,
-				currentThinking: () => this.currentThinking(session),
-				switchThinking: (level) => this.switchThinking(session, level),
-				getSelectedThinking: () => this.selectedThinking.get(key),
-				setSelectedThinking: (level) => { this.selectedThinking.set(key, level); },
-				// /status 用的进程级只读状态：活跃会话数 + 排队消息总数。
-				stats: () => ({
-					sessions: this.slots.size,
-					pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
-				}),
-				platformStatus: this.opts.platformStatus,
-				appVersion: this.opts.appVersion,
-			}, input);
+	/** 清除本单聊历史：开启空白会话（旧 transcript 不再续接）+ 派生索引清除（墓碑防复活）。 */
+	private async clearChatHistory(key: string, slot: Slot, resource: ChatResource): Promise<string> {
+		if (!await this.startNewSession(key, slot, resource)) return "未能新建空白会话，历史未清除。";
+		this.notes.delete(key);
+		try {
+			const index = await this.opts.invalidateHistory?.(key);
+			return ["已开启空白会话；本单聊历史已从检索与续接中移除（派生索引已清、旧会话不再续接），长期记忆仍保留。", index].filter(Boolean).join("\n");
+		} catch {
+			return "已开启空白会话，旧历史清除未全部完成，请重试。";
 		}
+	}
+
+	/** Commands bypass the LLM; ordinary messages use the normal turn lifecycle. */
+	private async runOnce(key: string, slot: Slot, input: string, callbacks: TurnCallbacks, inputLabel?: string, images?: ImageContent[]): Promise<string> {
+		const resource = await slot.ready;
+		if (slot.revoked || callbacks.signal?.aborted) return CANCELLED_MESSAGE;
+		const { session } = resource;
+		// 带图消息仅在 caption 以 / 开头命中斜杠命令时直答（防问候直答「你好」等非斜杠命令误吞附带图片）。
+		const command = images?.length && !input.trimStart().startsWith("/") ? undefined : this.findCommand(input);
 		const abort = new AbortController();
 		slot.abort = abort;
+		const cancel = () => abort.abort();
+		callbacks.signal?.addEventListener("abort", cancel, { once: true });
 		try {
-			return await this.prompt(resource, input, callbacks, abort);
+			if (command) {
+				this.opts.onCommand?.(input, slot.meta.isGroup, key);
+				return await command.execute({
+					key,
+					signal: abort.signal,
+					session,
+					startNewSession: () => this.startNewSession(key, slot, resource),
+					coding: resource.coding,
+					web: resource.web,
+					docs: resource.docs,
+					isGroup: slot.meta.isGroup,
+					trust: resource.trust,
+					runtime: this.opts.modelRuntime,
+					configuredModels: this.opts.configuredModels,
+					getSelectedModel: () => this.selectedModels.get(key),
+					setSelectedModel: (model) => { this.selectedModels.set(key, model); },
+					currentModel: () => (session as TurnSession & Partial<Pick<AgentSession, "model">>).model,
+					switchModel: (model) => this.switchModel(session, model),
+					fromUserid: slot.meta.fromUserid,
+					currentThinking: () => this.currentThinking(session),
+					switchThinking: (level) => this.switchThinking(session, level),
+					getSelectedThinking: () => this.selectedThinking.get(key),
+					setSelectedThinking: (level) => { this.selectedThinking.set(key, level); },
+					// /status 用的进程级只读状态：活跃会话数 + 排队消息总数。
+					stats: () => ({
+						sessions: this.slots.size,
+						pending: [...this.slots.values()].reduce((n, s) => n + s.pending, 0),
+					}),
+					// BRD-017 R2：持久会话索引的进程内累计（/status Lifetime 行跨轮转/重启合并）。
+					sessionUsage: () => this.opts.sessionUsage?.(key),
+					platformStatus: this.opts.platformStatus,
+					appVersion: this.opts.appVersion,
+					roleModels: this.opts.roleModels,
+					sandboxStatus: this.opts.sandboxStatus,
+					platformLine: this.opts.platformLine,
+					backendStatus: this.opts.backendStatus,
+					tasks: this.opts.taskStatus,
+					selfRepairStatus: this.opts.selfRepairStatus,
+					gatewayStatus: this.opts.gatewayStatus,
+					approvals: (k) => this.opts.approvals?.(k),
+					memoryAdmin: () => resource.memoryAdmin?.(),
+					memoryRouterStatus: resource.memoryRouterStatus,
+					history: this.opts.memoryHistory,
+					candidates: this.opts.memoryCandidates,
+					clearHistory: () => this.clearChatHistory(key, slot, resource),
+				}, input);
+			}
+			const memoryQuery = !slot.meta.isGroup && inputLabel === undefined && !input.startsWith("/") ? input : undefined;
+			if (memoryQuery !== undefined && resource.memoryAdmin?.()) {
+				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;
+				return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, report, images, slot, memoryQuery);
+			}
+			return await this.prompt(resource, this.withNotices(key, input, inputLabel), callbacks, abort, undefined, images, slot);
 		} finally {
+			callbacks.signal?.removeEventListener("abort", cancel);
 			if (slot.abort === abort) slot.abort = undefined;
 		}
 	}
 
-	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController): Promise<string> {
+	/**
+	 * 通知与 pending 感知注入（R1/R3，BRD-001）：普通 LLM 轮输入前拼入宿主系统通知段；
+	 * 命令轮不注入（宿主直答不经模型，注入无意义，通知留待下一普通轮）。
+	 * inputLabel：输入段的标签——普通轮是用户消息；resume 轮（BRD-009）是宿主事件，
+	 * 显式标注非用户发言，防模型把续跑指令当成用户新诉求。
+	 */
+	private withNotices(key: string, input: string, inputLabel = "【用户消息】"): string {
+		const notices = this.drainNotes(key);
+		const pending = this.opts.pendingNotice?.(key);
+		if (!notices.length && !pending) return input;
+		const lines = [...notices, ...(pending ? [pending] : [])].join("\n");
+		return `【系统通知 · 宿主注入，非用户发言】\n${lines}\n（请将以上通知纳入你的上下文认知；不要复述本段，不要重复提交已完结的请求。）\n\n${inputLabel}\n${input}`;
+	}
+
+	/**
+	 * 带图轮视觉模型切换（多模型自适应切换 2026-12）：prompt 前切到视觉模型，settle 后恢复基线。
+	 * - 切换失败不中止轮：继续用当前模型（其 input 无 image 时 SDK 把图片降级为占位文本，caption 仍按文字回答——可观测的降级而非失败）；
+	 * - finally 恢复覆盖超时/abort/异常全路径；persist:false 不写 selectedModels，TTL 重建逻辑零交互。
+	 */
+	private async prompt(resource: ChatResource, input: string, callbacks: TurnCallbacks, abort?: AbortController, onAnswer?: (answer: string) => void, images?: ImageContent[], slot?: Slot, memoryQuery?: string): Promise<string> {
 		const timeoutMs = resource.coding ? this.opts.codingTimeoutMs ?? this.opts.timeoutMs : this.opts.timeoutMs;
-		const run = () => runTurn(resource.session, input, { timeoutMs, signal: abort?.signal, ...callbacks });
-		const answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
+		const session = resource.session;
+		const baseline = (session as TurnSession & Partial<Pick<AgentSession, "model">>).model as BotModel | undefined;
+		let switched = false;
+		if (images?.length) {
+			const vision = this.opts.resolveVisionModel?.();
+			if (vision && baseline && (vision.provider !== baseline.provider || vision.id !== baseline.id)) {
+				try {
+					await this.switchModel(session, vision);
+					switched = true;
+				} catch (err) {
+					log.warn("[router] vision model switch failed; using current model:", err);
+				}
+			}
+		}
+		const run = () => runTurn(session, input, { ...callbacks, timeoutMs, signal: abort?.signal, images, memoryQuery });
+		let answer;
+		try {
+			answer = await (resource.coding ? resource.coding.workspace.run(run) : run());
+		} catch (err) {
+			// BRD-012 R1：runTurn 抛错（重试耗尽等）计入 onTurnResult error 车道，再按原路径上抛。
+			this.opts.onTurnResult?.(resource.key ?? "unknown", input, "error", err instanceof Error ? err.message : String(err));
+			throw err;
+		} finally {
+			if (switched && baseline) {
+				try { await this.switchModel(session, baseline); }
+				catch (err) {
+					log.warn("[router] vision model restore failed; marking slot for retirement:", err);
+					if (slot) slot.modelDirty = true;
+				}
+			}
+		}
+		// BRD-017 R2：完成轮 usage 采集（含 stopped/timeout/empty——已产生的计费照实入账；
+		// runTurn 抛错路径无 usage 可采，由 catch 分支跳过）。
+		if (this.opts.onTurnUsage) {
+			try {
+				this.opts.onTurnUsage(resource.key ?? "unknown", answer.usage, baseline ? `${baseline.provider}/${baseline.id}` : undefined);
+			} catch (err) {
+				log.warn("[router] turn usage record failed:", err);
+			}
+		}
 		if (answer.stopped) return `${ICON.stop} 已停止本轮处理。`;
 		// 失败采集（自我进化复盘的输入）：只报状态，不抛错、不阻塞回复。
-		const reason = answer.text ? "ok" : answer.timedOut ? "timeout" : "empty";
+		let reason: "ok" | "timeout" | "empty" = "ok";
+		if (!answer.text) reason = answer.timedOut ? "timeout" : "empty";
 		if (reason !== "ok") this.opts.onTurnResult?.(resource.key ?? "unknown", input, reason);
+		// BRD-011 R5：成功轮回调（记忆候选 observe 挂点）；失败/超时轮不产候选。
+		if (reason === "ok" && !answer.timedOut) onAnswer?.(answer.text);
 		return answer.text || (answer.timedOut ? `${ICON.warn} 本次处理超时，请稍后重试。` : `${ICON.warn} 本轮未得到有效回复，请重试。`);
 	}
 
@@ -386,7 +642,18 @@ export class ChatRouter {
 		slot.pending -= queued.length;
 		for (const message of queued) message.resolve(`${ICON.stop} 已停止，该消息未处理。`);
 		slot.lastUsed = this.now();
+		// BRD-014 R4：/stop 作废该会话的任务信封（计划级自动放行随任务中止失效）。
+		if (stopped) this.opts.onStop?.(chatKey);
 		return stopped;
+	}
+
+	/** 撤权立即关闭旧会话，新会话等待旧资源释放后按当前权限创建。 */
+	revoke(chatKey: string): void {
+		const slot = this.slots.get(chatKey);
+		if (!slot) return;
+		slot.revoked = true;
+		slot.abort?.abort();
+		this.retire(chatKey, slot);
 	}
 
 	/** 立即回收空闲会话（信任升级等场景）：在途/排队会话不动；回收后下一条消息按新状态重建。 */
@@ -458,7 +725,7 @@ export class ChatRouter {
 		this.closed = false;
 	}
 
-	/** 定时记忆刷新（serve 60s sweeper 调用）：遍历活跃会话调 resource.pollExternalMemory；变更且空闲即 retire（下一条消息重建、注入新记忆快照）。返回 retire 数。 */
+	/** 60s sweeper 回收标记为需重试记忆初始化的空闲会话，返回回收数。 */
 	async refreshExternalMemory(): Promise<number> {
 		let retired = 0;
 		for (const [key, slot] of [...this.slots]) {
@@ -479,5 +746,13 @@ export class ChatRouter {
 			if (this.retireIfIdle(key)) retired += 1;
 		}
 		return retired;
+	}
+
+	/**
+	 * BRD-017 R1：进程内持有会话的 chatKey（slots + 在途回收）。
+	 * 会话保留期清理把它列为活跃保护名单——即使 JSONL 长期未动也不删其目录。
+	 */
+	activeKeys(): string[] {
+		return [...new Set([...this.slots.keys(), ...this.retiring.keys()])];
 	}
 }

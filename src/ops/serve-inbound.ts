@@ -1,0 +1,241 @@
+import { readableError } from "../infra/error-message.ts";
+import { resolveCodingSandbox } from "../../tools/coding-sandbox.ts";
+import { stopCodingJobs } from "../../tools/job-process.ts";
+import { isMediaEditReady } from "../../tools/media.ts";
+import fs from "node:fs";
+import path from "node:path";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { BotModel } from "../agent/session.ts";
+import { createAttachmentInbox } from "../channel/attachment-service.ts";
+import type { WeComBotClient } from "../channel/wecom.ts";
+import type { ApprovalGate } from "../chat/approval.ts";
+import type { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
+import type { ClarifyService } from "../chat/clarify.ts";
+import { trustFor } from "../chat/assembly.ts";
+import type { MemoryAdmin } from "../chat/memory-admin.ts";
+import type { MemoryCandidates } from "../chat/memory-candidates.ts";
+import type { MemoryHistory } from "../chat/memory-history.ts";
+import { resolveVisionModel } from "../chat/model-roles.ts";
+import type { ChatRouter } from "../chat/router.ts";
+import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
+import type { SessionIndexStore } from "../chat/session-index.ts";
+import type { TaskWorkOrders } from "../chat/task-workorder.ts";
+import { ICON } from "../chat/ui.ts";
+import type { AppConfig } from "../config/config.ts";
+import { pairedAdmins } from "../config/pairing.ts";
+import { log } from "../infra/logger.ts";
+import type { HookPayload } from "./hooks.ts";
+import { parseSystemCommand, systemCommandReply, type OpsDeps } from "./ops.ts";
+import type { WorkflowScheduler } from "./workflow-scheduler.ts";
+
+export interface InboundDeps {
+	config: AppConfig;
+	runtime: { modelRuntime: ModelRuntime; model: BotModel };
+	client: WeComBotClient | null;
+	router: ChatRouter;
+	approvalGate?: ApprovalGate;
+	approvalEnvelopes?: ApprovalEnvelopes;
+	/** BRD-034：问题答复路由（审批 handleText 之后拦截 /clarify 族与裸数字快捷答复）。 */
+	clarify?: ClarifyService;
+	workflows?: WorkflowScheduler;
+	workOrders?: TaskWorkOrders;
+	selfRepair?: SelfRepairManager;
+	memoryCandidates: MemoryCandidates;
+	memoryHistory?: MemoryHistory;
+	/** BRD-017 R2：会话索引——/clear 清盘 sessions/ 后必须一并作废内存条目（防 flush 复活已删数据）。 */
+	sessionIndex?: SessionIndexStore;
+	memoryAdmins: Map<string, Promise<MemoryAdmin>>;
+	lastTrust: Map<string, string>;
+	/** 系统 ops 依赖（不含 restart——重启按消息在下方逐条注入，回复送达后才触发）。 */
+	opsDeps: OpsDeps;
+	/** 独立重启器（update=true 走 /update 事务启动验证链）。 */
+	restart: (update: boolean) => Promise<boolean>;
+	/** 在途运维操作（reply 后动作；shutdown 等它跑完再停通道）。 */
+	opsInFlight: Set<Promise<void>>;
+	isStopping: () => boolean;
+	/** /update 候选启动验证期间（confirm 前）拒收新消息。 */
+	isCandidateBoot?: () => boolean;
+	emitHook: (payload: HookPayload) => void;
+}
+
+/**
+ * 装配企微入站通道与附件收件箱，处理 /stop、/clear（带互斥屏障）、系统命令、信任升级与主路由。
+ */
+export async function startInboundChannel(deps: InboundDeps): Promise<{
+	inbox?: ReturnType<typeof createAttachmentInbox>;
+}> {
+	const {
+		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify,
+		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
+		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
+	} = deps;
+
+	const refreshTrust = (m: { chatKey: string; isGroup: boolean; fromUserid: string }) => {
+		const prior = lastTrust.get(m.chatKey);
+		if (!prior || m.isGroup) return;
+		const current = trustFor(m, config);
+		if (prior === current) return;
+		if (current === "admin") {
+			if (router.retireIfIdle(m.chatKey)) lastTrust.delete(m.chatKey);
+		} else if (prior === "admin" || prior === "all-users") {
+			router.revoke(m.chatKey);
+			stopCodingJobs(config, m.chatKey);
+			resolveCodingSandbox(config).authority.revokeChat(m.chatKey);
+			lastTrust.delete(m.chatKey);
+			approvalEnvelopes?.end(m.chatKey);
+			workOrders?.stop(m.chatKey);
+			selfRepair?.stop(m.chatKey);
+		}
+	};
+
+	const inbox = client ? createAttachmentInbox(config, runtime, {
+		notify: ({ fromUserid }, text) => client.pushMarkdown(fromUserid, text),
+		selectedModel: ({ chatKey }) => router.selectedModel(chatKey),
+		visionModel: () => resolveVisionModel(config, runtime.modelRuntime),
+		visionTurn: async ({ message, file, caption, signal }) => {
+			if (message.isGroup || clearing || isStopping()) return null;
+			if (!file.imageMime) return null;
+			const vision = resolveVisionModel(config, runtime.modelRuntime);
+			const canEdit = isMediaEditReady(config);
+			if (!vision && !canEdit) return null;
+			const images = vision
+				? [{ type: "image" as const, mimeType: file.imageMime, data: await fs.promises.readFile(file.file, { signal, encoding: "base64" }) }]
+				: undefined;
+			if (signal?.aborted || clearing || isStopping()) return null;
+			refreshTrust(message);
+			if (trustFor(message, config) !== "admin") return null;
+			const input = canEdit && !caption.trimStart().startsWith("/")
+				? `【当前会话附件图片 · 宿主注入】ref=att:${file.id}（${file.imageMime}，${Math.max(1, Math.round(file.bytes / 1024))} KB）。如需换背景或编辑图片，请先通过 tool_search 查找 media 工具再调用 media(op="edit_image", sourceImage="att:${file.id}", prompt="...")；若仅询问图片内容请直接回答。\n\n${caption}`
+				: caption;
+			return await router.handle(message.chatKey, input, { isGroup: false, fromUserid: message.fromUserid }, {
+				...(images ? { images } : {}), signal,
+			});
+		},
+	}) : undefined;
+
+	await inbox?.restore();
+
+	let clearing = false;
+	let restartQueued = false;
+	client?.start(async (m) => {
+		if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
+		if (clearing) return `${ICON.warn} 正在清空会话，请稍候重试。`;
+		if (isCandidateBoot?.()) return `${ICON.info} 更新后正在启动，请稍后重试。`;
+		const started = Date.now();
+		try {
+			refreshTrust(m);
+			const approvalReply = await approvalGate?.handleText(m, m.text);
+			if (approvalReply != null) return approvalReply;
+			// BRD-034：问题答复路由（审批先行——裸数字到此处即审批未认领；并存时澄清不猜数字）。
+			const clarifyReply = clarify?.handleText(m, m.text);
+			if (clarifyReply != null) return clarifyReply;
+			const scheduledReply = await workflows?.handleText(m, m.text);
+			if (scheduledReply != null) return scheduledReply;
+			const attachmentReply = await inbox?.handleText(m, m.text);
+			if (attachmentReply != null) return attachmentReply;
+
+			if (m.text.trim().toLowerCase() === "/stop") {
+				const stoppedOrder = workOrders?.stop(m.chatKey) ?? false;
+				const stoppedRepair = selfRepair?.stop(m.chatKey) ?? false;
+				const stoppedTurn = router.stop(m.chatKey);
+				const stoppedJobs = stopCodingJobs(config, m.chatKey);
+				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
+				return `${ICON.info} 当前没有正在处理的任务。`;
+			}
+
+			if (m.text.trim().toLowerCase() === "/clear") {
+				if (m.isGroup) return `${ICON.warn} /clear 仅单聊管理员可用。`;
+				const admins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+				if (!admins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可执行 /clear。`;
+				if (clearing) return `${ICON.warn} 正在清空会话，请稍候重试。`;
+				clearing = true;
+				try {
+					const draining = router.clearAll();
+					approvalGate?.clear();
+					stopCodingJobs(config);
+					resolveCodingSandbox(config).authority.clearTemporary();
+					await draining;
+					router.clearNotes();
+					approvalEnvelopes?.voidAll();
+					memoryCandidates.invalidateAll();
+					memoryAdmins.clear();
+					lastTrust.clear();
+					// BRD-017 R2：sessions/ 清盘后同步作废索引内存——防下次 flush 复活已删数据。
+					sessionIndex?.clear();
+					const sessionsDir = path.join(config.stateDir, "sessions");
+					try {
+						fs.rmSync(sessionsDir, { recursive: true, force: true });
+						fs.mkdirSync(sessionsDir, { recursive: true });
+					} catch (error) {
+						log.warn("[ops] /clear session files cleanup failed:", error);
+						return `${ICON.warn} 内存会话已清理，持久化记录删除失败，请重试。`;
+					}
+					try { await memoryHistory?.clearAll(true); }
+					catch (error) {
+						log.warn("[ops] /clear history index cleanup failed:", error);
+						return `${ICON.warn} 会话记录已清理，历史索引清理失败，请重试。`;
+					}
+					log.info("[ops] /clear executed", { by: m.fromUserid });
+					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
+					return `${ICON.ok} 已清空所有会话（在途轮已收尾、持久化记录已删除）。下一条消息将开启全新会话。`;
+				} catch (error) {
+					log.error("[ops] /clear failed:", error);
+					return `${ICON.error} 清理会话失败：${readableError(error).slice(0, 200)}`;
+				} finally {
+					clearing = false;
+				}
+			}
+
+			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
+			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。
+			// 重启类命令（/update、/restart）采用「回复先行重启」：此处仅置位，真实重启器在
+			// 答复送达后由 afterReply 触发（/update 事务化收口——restart(update=true) 拉起的新
+			// 实例经启动验证才提交事务，重启器失败即回滚）。管理员 = env ∪ pairings.json 并集，
+			// 仅命中系统命令才读配对文件。
+			const systemCommand = parseSystemCommand(m.text);
+			if (systemCommand && !m.isGroup) {
+				if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
+				const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
+				const allowed = admins.includes(m.fromUserid);
+				if (allowed && restartQueued) return `${ICON.info} 服务已安排重启，请稍后重试。`;
+				let restartRequested = false;
+				if (allowed) {
+					let replySettled!: () => void;
+					const reply = new Promise<void>((resolve) => { replySettled = resolve; });
+					opsInFlight.add(reply);
+					m.afterReply(async () => {
+						opsInFlight.delete(reply);
+						replySettled();
+						if (!restartRequested) return;
+						try {
+							if (!await restart(systemCommand === "update") && !isStopping()) {
+								await client?.pushMarkdown(m.fromUserid, `${ICON.error} 重启未完成，请查看 logs/restart.log。`);
+							}
+						} finally { restartQueued = false; }
+					});
+				}
+				const sysReply = await systemCommandReply(
+					m.text,
+					{ userid: m.fromUserid, isGroup: false },
+					admins,
+					{ ...opsDeps, restart: () => { restartQueued = true; restartRequested = true; } },
+				);
+				if (sysReply !== null) {
+					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: false });
+					emitHook({ event: "turn_end", text: m.text, answer: sysReply, chatKey: m.chatKey, isGroup: false });
+					return sysReply;
+				}
+			}
+
+			const answer = await router.handle(m.chatKey, m.text, m);
+			emitHook({ event: "turn_end", text: m.text, answer, chatKey: m.chatKey, isGroup: m.isGroup });
+			return answer;
+		} finally {
+			log.info("[chat] turn completed", { durationMs: Date.now() - started, rss: process.memoryUsage().rss });
+		}
+	}, inbox ? async (meta, file) => (isStopping() || clearing)
+		? `${ICON.warn} 服务暂不可用，请稍后重试。`
+		: inbox.receive(meta, file) : undefined);
+
+	return { inbox };
+}

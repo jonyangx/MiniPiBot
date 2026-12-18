@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { atomicReplace, restrictToOwner } from "../infra/platform.ts";
 
 /**
  * 配置文件统一读写：JSON 为唯一权威格式（与 pi agent 配置一致）。
@@ -8,16 +9,49 @@ import { randomUUID } from "node:crypto";
  * 写入一律回 JSON；写回后可用 removeLegacyYaml 清理旧文件。
  */
 
-/** 原子写私有 JSON 文件（600）；写入失败保留原文件。 */
+/** 原子写私有 JSON 文件（600）；写入失败保留原文件。Windows 上目标被占用时有界重试（BRD-013 R4 atomicReplace）。
+ * BRD-013 R4：写回后收紧为仅属主（POSIX 与临时文件 0600 模式一致，幂等；win32 mode 位无效——icacls 切继承+仅当前用户），
+ * 失败吞错不阻塞（doctor permissions 项会呈现过宽）。 */
 export function writeJsonAtomic(file: string, value: unknown): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const temporary = `${file}.${randomUUID()}.tmp`;
 	try {
 		fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-		fs.renameSync(temporary, file);
+		atomicReplace(temporary, file);
+		try { restrictToOwner(file); } catch { /* ACL 收紧失败不阻塞写入 */ }
 	} finally {
 		if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
 	}
+}
+
+/**
+ * 每日任务跨进程认领：`wx` 独占创建 `<dir>/<prefix>-<day>.token`（O_EXCL 语义，与
+ * workspace 锁同款原子性），成功返回 true；token 已存在 = 本进程或其他进程已认领当日，
+ * 返回 false。崩溃安全（无需释放，文件名内嵌日期，自动清理 8 天前旧 token——有界磁盘纪律）。
+ * 用于每日低峰单次车道（反思 / 复盘）防止重启窗口双进程并存或状态文件写丢失时的同日双跑重复推送。
+ * 目录不可写等异常原样抛出，由调用方决定回退策略。
+ */
+export function claimDailyRun(dir: string, prefix: string, day: string): boolean {
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const file = path.join(dir, `${prefix}-${day}.token`);
+	try {
+		fs.writeFileSync(file, `${JSON.stringify({ day, claimedAt: new Date().toISOString() })}\n`, { mode: 0o600, flag: "wx" });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw err;
+	}
+	// 清理 8 天前的旧 token（YYYY-MM-DD 字典序即时间序；失败不阻塞认领）
+	try {
+		const cutoff = new Date(`${day}T00:00:00`);
+		cutoff.setDate(cutoff.getDate() - 8);
+		const cutoffDay = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
+		for (const name of fs.readdirSync(dir)) {
+			const m = /^(\d{4}-\d{2}-\d{2})\.token$/.exec(name.slice(prefix.length + 1));
+			if (!m || m[1]! >= cutoffDay) continue;
+			fs.rmSync(path.join(dir, name), { force: true });
+		}
+	} catch { /* 清理失败不影响本次认领 */ }
+	return true;
 }
 
 /** 同名旧 yaml 路径（迁移期）；非 .json 文件返回 null。 */

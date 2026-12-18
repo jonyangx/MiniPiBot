@@ -1,0 +1,278 @@
+import { emitDiagnostic } from "../infra/diagnostics.ts";
+import type { InvocationScope, ManagedInvocation as ManagedInvocationType } from "../agent/tool-invocation.ts";
+import { createCodingInvocation, managedScopeRef } from "./tool-assembly.ts";
+import type { PiCodingInvocation } from "../../tools/pi-coding.ts";
+import { runPiCodingTurn, type PiCodingAgentDeps, type PiCodingAgentRunOptions } from "./coding-agent.ts";
+import {
+	failureFingerprint,
+	nextRepairStop,
+	sessionFallback,
+	type AcceptanceStatus,
+	type RepairStopReason,
+	type SessionStatus,
+} from "./verify-acceptance.ts";
+import {
+	refreshVerification,
+	resolveVerifyChecks,
+	runVerification,
+	snapshotTestFiles,
+	testSnapshotTampered,
+	type RunVerificationOpts,
+	type VerifyCheckSpec,
+	type VerifyReport,
+} from "./project-verify.ts";
+import { renderDeliveryReport, renderVerifyReceiptSummary, type FixLoopReport, type FixLoopRound } from "./delivery-report.ts";
+
+/**
+ * BRD-023：编码交付编排单点（架构 02 §4.4，GATE2 过审版）。
+ *
+ * 三入口共用（pi_code_agent / /code pi / 工作单）：委派轮（现状语义不变）→ 宿主确定性验证（每轮一次受管
+ * invoke 收口，needsApproval:false——审计三边界完整，命令级审批由 runCodingCommand 门禁链承担，D9）
+ * → verification_failed 时定向修复循环（≤fixAttempts，OBS-1 三检测点快照复核，FR-4 停止条件）
+ * → 交付报告段追加（FR-6）。workspace.run 锁内同链执行（AsyncLocalStorage 重入）。
+ *
+ * 验收权威关系：本函数内的宿主验证 pass 是交付验收权威；模型侧 project_verify 工具调用产出独立证据
+ * 与回执，不写入委派验收（防「模型自报」绕道）。
+ */
+
+export interface DeliveryOptions extends PiCodingAgentRunOptions {
+	/** 委派、验证与修复的共享预算。工作单传入整单剩余时间。 */
+	budgetMs?: number;
+	/** 修复尝试上限（缺省 config.verify.fixAttempts）。 */
+	maxFixAttempts?: number;
+	/** 批准方案快照（工作单/信封批准时刻宿主捕获；存在即整体取代 config 命令集）。 */
+	approvedChecks?: readonly VerifyCheckSpec[];
+	approvedChecksFor?: (root: string) => readonly VerifyCheckSpec[] | undefined;
+	/** 验证受管收口实例（缺省新建；audit/results 取 toolAssemblyFor 进程级单例）。 */
+	invoke?: ManagedInvocationType;
+	/** 验证收口作用域（pi_code_agent=wecom/terminal；工作单=workorder+taskId）。 */
+	scope?: InvocationScope;
+	/** 测试注入：验证执行器。 */
+	runVerify?: typeof runVerification;
+	/** 测试注入：测试文件快照（OBS-1 检测点②）。 */
+	snapshotTestFiles?: typeof snapshotTestFiles;
+	/** 测试注入：委派轮执行器（默认 runPiCodingTurn）。 */
+	runTurn?: typeof runPiCodingTurn;
+}
+
+export interface DeliveryResult {
+	/** 兼容字段（= sessionStatus）：既有消费方零改动。 */
+	status: SessionStatus;
+	/** 回执文本 = 委派回复 + 交付报告段（FR-6）。 */
+	text: string;
+	sessionStatus: SessionStatus;
+	/** FR-1 七值验收态（含会话级映射值）。 */
+	acceptance: AcceptanceStatus;
+	verify?: VerifyReport;
+	fix?: FixLoopReport;
+	/** 全程墙钟（工作单 spentMs 口径，Q8）。 */
+	elapsedMs: number;
+}
+
+/** 模型发起的检查和交付验收使用同一受管执行及证据收口。 */
+export async function runManagedVerification(
+	config: PiCodingAgentDeps["config"],
+	coding: PiCodingInvocation,
+	options: Omit<RunVerificationOpts, "callId" | "scopeRef">,
+	resolved: ReturnType<typeof resolveVerifyChecks>,
+	runVerify: typeof runVerification = runVerification,
+): Promise<VerifyReport> {
+	let report: VerifyReport | undefined;
+	const receipt = await coding.invocation.invoke({
+		toolId: "minipibot/project_verify",
+		verb: "verify",
+		effectiveArgs: { source: resolved.source, checkCount: resolved.checks.length, setDigest: resolved.setDigest },
+		target: options.workspaceRoot,
+		backend: "host:project-verify",
+		effect: "write",
+	}, coding.scope, {
+		needsApproval: false,
+		signal: options.signal,
+		execute: async (_plan, scope, signal, callId) => {
+			report = await runVerify({ config, results: coding.results }, {
+				...options,
+				signal,
+				callId,
+				scopeRef: managedScopeRef(config.stateDir, scope),
+			});
+			const summary = renderVerifyReceiptSummary({ acceptance: report.acceptance, verify: report });
+			if (report.acceptance === "cancelled") return { text: "", error: "检查已取消" };
+			const denied = report.checks.find((check) => check.terminal === "approval_denied");
+			if (denied) return { text: "", error: summary, rejected: denied.reasonCode ?? "approval_denied" };
+			if (report.checks.some((check) => ["exec_failed", "tool_error", "timed_out"].includes(check.terminal))) {
+				return { text: "", error: summary };
+			}
+			return { text: summary };
+		},
+	});
+	if (report && receipt.auditStatus === "committed") {
+		return { ...report, callId: receipt.callId, candidates: resolved.candidates };
+	}
+	const reason = receipt.reasonCode ?? receipt.status;
+	emitDiagnostic({ kind: "verify-stop", summary: `验证结算异常（${reason}）`, detail: `callId=${receipt.callId}`, chatKey: coding.scope.chatKey });
+	return {
+		workspaceRoot: options.workspaceRoot,
+		callId: receipt.callId,
+		source: resolved.source,
+		candidates: resolved.candidates,
+		checks: [],
+		acceptance: options.signal?.aborted ? "cancelled" : receipt.status === "rejected" ? "blocked" : "unverified",
+		rule: "empty_set",
+		digest: `unavailable:invocation_${receipt.status}`,
+		digestTruncated: false,
+		setDigest: resolved.setDigest,
+		startedAt: Date.now(),
+		endedAt: Date.now(),
+		reasons: [`验证结算异常（${reason}），未取得可用于交付验收的证据`],
+	};
+}
+
+function failedCheck(report: VerifyReport) {
+	return report.checks.find((check) => check.terminal === "exec_failed");
+}
+
+function fingerprint(report: VerifyReport): string | undefined {
+	const check = failedCheck(report);
+	return check && failureFingerprint({
+		specId: check.specId,
+		cmd: check.cmd,
+		exitCode: check.exitCode,
+		outputTail: check.failureOutput ?? check.reason ?? "",
+	});
+}
+
+export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string, opts: DeliveryOptions = {}): Promise<DeliveryResult> {
+	return deps.workspace.run(async (root) => {
+		const { config } = deps;
+		const started = Date.now();
+		const remaining = () => Math.max(0, (opts.budgetMs ?? opts.timeoutMs ?? config.codingTimeoutMs) - (Date.now() - started));
+		const timeout = () => Math.min(opts.timeoutMs ?? config.codingTimeoutMs, remaining());
+		const runTurn = opts.runTurn ?? runPiCodingTurn;
+		// 交付已持有工作区锁，委派和验证必须使用同一个固定根目录。
+		const lockedDeps: PiCodingAgentDeps = {
+			...deps,
+			workspace: { root: () => root, run: (action) => action(root) },
+		};
+		const getChecks = () => resolveVerifyChecks({ config, workspaceRoot: root, approvedChecks: opts.approvedChecks ?? opts.approvedChecksFor?.(root) });
+		const selection = getChecks();
+		const maxAttempts = opts.maxFixAttempts ?? config.verify.fixAttempts;
+		const snapshot = opts.snapshotTestFiles ?? snapshotTestFiles;
+		const baseline = maxAttempts > 0 && selection.checks.length ? await snapshot(root).catch(() => undefined) : undefined;
+		const startedTurn = await runTurn(lockedDeps, task, { ...opts, timeoutMs: Math.max(1, timeout()) });
+		let sessionStatus = startedTurn.status;
+		let modelSummary = startedTurn.text;
+		let fallback = sessionFallback(sessionStatus);
+		let verify: VerifyReport | undefined;
+		let fix: FixLoopReport | undefined;
+		let stopReason: RepairStopReason | undefined;
+		const scope: InvocationScope = opts.scope ?? deps.coding?.()?.scope ?? {
+			botId: "local", subject: "coding-delivery", entry: "delivery", chatKey: deps.chatKey ?? "coding",
+		};
+
+		const checkScope = async () => {
+			if (getChecks().setDigest !== selection.setDigest) return false;
+			const current = await snapshot(root).catch(() => undefined);
+			return Boolean(baseline && current && !testSnapshotTampered(baseline.files, current.files));
+		};
+
+		if (!fallback) {
+			const coding = deps.coding?.() ?? createCodingInvocation(config, scope, deps.authorize);
+			const verifyOnce = () => runManagedVerification(config, { ...coding, scope, invocation: opts.invoke ?? coding.invocation }, {
+				workspaceRoot: root,
+				checks: selection.checks,
+				source: selection.source,
+				gate: deps.bashGate,
+				chatKey: deps.chatKey,
+				authorize: deps.authorize,
+				signal: opts.signal,
+				budgetMs: remaining(),
+			}, selection, opts.runVerify);
+
+			if (getChecks().setDigest === selection.setDigest) verify = await verifyOnce();
+			else stopReason = "scope_tampered";
+
+			const rounds: FixLoopRound[] = [];
+			const fingerprints: string[] = [];
+			const firstFailure = verify && fingerprint(verify);
+			if (firstFailure) fingerprints.push(firstFailure);
+			if (verify?.acceptance === "verification_failed" && maxAttempts > 0 && startedTurn.executionBlocked) {
+				stopReason = "approval_denied";
+			} else if (verify?.acceptance === "verification_failed" && maxAttempts > 0) {
+				while (verify) {
+					const stop = nextRepairStop({
+						attempts: rounds.length,
+						maxAttempts,
+						fingerprints,
+						lastChecks: verify.checks,
+						remainingBudgetMs: remaining(),
+						signalAborted: Boolean(opts.signal?.aborted),
+					});
+					if (stop) { stopReason = stop.reason; break; }
+					if (verify.acceptance !== "verification_failed") break;
+					if (!(await checkScope())) { stopReason = "scope_tampered"; break; }
+					if (timeout() <= 0) { stopReason = "budget_exhausted"; break; }
+
+					const excerpts = verify.checks.filter((check) => check.terminal === "exec_failed").slice(0, 2)
+						.map((check) => `- [${check.scope}] \`${check.cmd}\`：${check.reason ?? check.terminal}
+${check.failureOutput?.slice(0, 1500) ?? ""}${check.artifactRef ? `
+证据 ${check.artifactRef}` : ""}`)
+						.join("\n");
+					const repairTask = `${task}
+
+[定向修复] 宿主验证发现以下失败：
+${excerpts}
+严禁修改/删除测试文件、断言与验证配置。`;
+					const repair = await runTurn(lockedDeps, repairTask, {
+						...opts, timeoutMs: timeout(), onDelta: undefined,
+					});
+					modelSummary = repair.text;
+					const index = rounds.length + 1;
+					if (repair.status !== "ok") {
+						sessionStatus = repair.status;
+						fallback = sessionFallback(repair.status);
+						rounds.push({ index, verdict: fallback?.acceptance ?? "unverified" });
+						if (repair.status === "cancelled") stopReason = "cancelled";
+						if (repair.status === "timed_out") stopReason = "budget_exhausted";
+						break;
+					}
+					if (repair.executionBlocked) {
+						stopReason = "approval_denied";
+						rounds.push({ index, verdict: "blocked" });
+						break;
+					}
+					if (!(await checkScope())) {
+						stopReason = "scope_tampered";
+						rounds.push({ index, verdict: "verification_failed" });
+						break;
+					}
+
+					verify = await verifyOnce();
+					const current = fingerprint(verify);
+					if (current) fingerprints.push(current);
+					rounds.push({ index, fingerprint: current, verdict: verify.acceptance });
+					emitDiagnostic({ kind: "verify-stop", summary: `定向修复第 ${index} 轮验收：${verify.acceptance}`,
+						detail: `fingerprint=${current?.slice(0, 12) ?? "-"} callId=${verify.callId ?? "-"}`, chatKey: deps.chatKey });
+					if (verify.acceptance === "verified") break;
+				}
+				fix = { attempts: rounds.length, rounds, stopReason };
+			}
+		}
+
+		if (verify && getChecks().setDigest !== selection.setDigest) stopReason = "scope_tampered";
+		if (!opts.runVerify && verify && !opts.signal?.aborted) verify = await refreshVerification(verify);
+		if (opts.signal?.aborted || verify?.acceptance === "cancelled") stopReason = "cancelled";
+		if (stopReason) emitDiagnostic({ kind: "verify-stop", summary: `编码交付停止（${stopReason}）`, chatKey: deps.chatKey });
+		if (stopReason === "scope_tampered" && verify) {
+			verify = { ...verify, acceptance: "verification_failed", digest: "unavailable:scope_changed",
+				reasons: ["验证范围发生变化，需要人工审查后重新验证", ...verify.reasons] };
+		}
+		const acceptance = stopReason === "cancelled" ? "cancelled"
+			: stopReason === "approval_denied" && fix?.rounds.at(-1)?.verdict === "blocked" ? "blocked"
+			: fallback?.acceptance ?? (stopReason === "scope_tampered" ? "verification_failed" : verify?.acceptance ?? "unverified");
+		const report = renderDeliveryReport({
+			sessionStatus, acceptance, workspaceRoot: root,
+			modelSummary, verify, fix, stopReason, skipReason: fallback?.reason,
+		});
+		return { status: sessionStatus, text: `${startedTurn.text}\n\n${report}`, sessionStatus, acceptance, verify, fix, elapsedMs: Date.now() - started };
+	});
+}

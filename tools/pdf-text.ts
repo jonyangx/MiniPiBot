@@ -93,7 +93,9 @@ function readLiteral(text: string, start: number): { bytes: Buffer; next: number
 			else if (next === "t") raw += "\t";
 			else if (next === "b" || next === "f") raw += " ";
 			else if (next >= "0" && next <= "7") {
-				const octal = /^([0-7]{1,3})/.exec(text.slice(i + 1))?.[1] ?? "";
+				const octalRe = /[0-7]{1,3}/y;
+				octalRe.lastIndex = i + 1;
+				const octal = octalRe.exec(text)?.[0] ?? "";
 				if (octal) { raw += String.fromCharCode(parseInt(octal, 8)); i += octal.length; }
 				else raw += next;
 			} else raw += next;

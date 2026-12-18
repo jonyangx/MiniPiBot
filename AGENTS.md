@@ -1,243 +1,375 @@
 # AGENTS.md
 
-本文件为 AI 编码代理（Claude Code 等）提供本仓库的工作指南（单一来源，CLAUDE.md 指向此文件）。
+本文件为 AI 编码代理（Claude Code 等）提供本仓库的工作指南（单一来源，CLAUDE.md 指向此文件）。记述原则：只写**现行行为契约与硬约束**；历史决策与修复过程看 git log / `docs/brd/`。
 
 ## 项目定位
 
-MiniPiBot：基于 **pi coding agent（Pi Agent）SDK** 的、面向**树莓派**长期运行的**低资源占用 Bot**。
+MiniPiBot：基于 **pi coding agent SDK** 的、面向**树莓派**长期运行的**低资源占用 Bot**。
 
-- 仓库已有可运行的 TypeScript 实现（`src/` + `package.json` + `tsconfig.json`）；企业微信通道已定为智能机器人 AI Bot 方案（见「通道」），验证边界见「验证状态」。
-- 硬件基准（用户已确认）：**Raspberry Pi 4**（4 核 Cortex-A72 @1.5GHz，ARM64，千兆网口，microSD 存储）。RAM 档位（1/2/4/8GB）未指定——默认按 **2GB 档**设计、保证 1GB 档可用（待用户确认）。
-- 核心产品形态（用户已确认）：
-  1. 双向对话（IM 聊天）—— **企业微信**单聊/群聊里与 bot 对话
-  2. 定时自主任务（监控/汇总/主动推送）
-  3. 系统运维助手（管理 Pi 本机/家庭设备；管理员专属 + 白名单 bash）
-  4. 通道层：**企业微信·智能机器人（AI Bot API），官方 `@wecom/aibot-node-sdk`，WebSocket 长连接**——纯出站连接，无需公网 IP / 回调 URL（用户确认"双向、不做 webhook 回调"）；LAN Web UI 不做
-- LLM 接入方式（用户已确认）：**云端大模型 API** 为主（局域网 Ollama / vLLM 经 models.json 亦可），Pi 只做轻客户端。
-- Agent 底座（用户已确认）：**完整 coding-agent SDK**，按"装配不变量"最小化装配以控内存（Pi 稳态为估算 150–200MB+，贴近候选预算线；实测边界见「验证状态」）。
-- **复用原则（用户确认）**：能用开源/官方现成件满足的能力，不重复开发（例：memory 用现成扩展 `@amaster.ai/pi-memory`、企微通道用官方 `@wecom/aibot-node-sdk`）；自研仅限生态中没有、过重或不安全的部件。每引入一个扩展都要评估其内存与依赖代价。
-- **外部模型配置（用户需求）**：`<stateDir>/models.json`（pi 原生 `modelsPath` 机制，JSON 格式保持 pi 约定不变，示例见 `deploy/models.example.json`）——支持任意 OpenAI 兼容端点 / Ollama / vLLM / 代理，`apiKey` 支持 `$ENV` 插值；文件存在即生效，**模型目录在进程启动时加载一次，改文件后需重启生效**，无需改代码。`MINIPIBOT_MODEL_PROVIDER` / `MINIPIBOT_MODEL_ID` 选默认模型，凭据用 `<PROVIDER>_API_KEY` 环境变量、`<stateDir>/.env` 或 `<stateDir>/.pi/auth.json`。
-- **多轮对话（用户需求）**：ChatRouter 按会话 key（`<botId>:u:<userid>` 单聊 / `<botId>:g:<chatid>` 群聊）维持会话；闲置 TTL（默认 15min，`MINIPIBOT_SESSION_IDLE_TTL_MS` 可调）到点 dispose **只释放内存资源**——会话持久化为 JSONL，下次消息重开即恢复完整上下文；跨 TTL/重启的长期记忆由 memory 扩展承接（见「记忆与权限策略」）。
-- 技术栈（已落地）：Node.js + TypeScript **erasable 语法**（禁 enum/namespace/参数属性），Node `--experimental-strip-types` 直接运行（engines `>=22.19`；Pi 上装 Node 24 LTS）。
+- 硬件基准：**Raspberry Pi 4**（4 核 A72 @1.5GHz，ARM64，microSD）。默认按 **2GB 档**设计、保证 1GB 档可用。
+- 产品形态（单 Node 进程承载全部）：① 企微双向对话（单聊/群聊）② 定时自主任务/主动推送 ③ 系统运维助手（管理员专属 + 白名单 bash）④ Gateway 对外服务（A2A/MCP）。
+- 通道：**企业微信·智能机器人（AI Bot API），官方 `@wecom/aibot-node-sdk`，WebSocket 长连接**——纯出站、无需公网 IP/回调 URL（用户拍板，不做 webhook）；LAN Web UI 不做。
+- LLM：**云端大模型 API** 为主（局域网 Ollama/vLLM 经 models.json 亦可），Pi 只做轻客户端。
+- Agent 底座：**完整 coding-agent SDK**，按「装配不变量」最小化装配控内存。
+- **复用原则（用户确认）**：能用开源/官方现成件满足的能力不重复开发（memory 用 `@amaster.ai/pi-memory`、企微通道用官方 SDK）；自研仅限生态中没有、过重或不安全的部件；每引入一个扩展都评估内存与依赖代价。
+- 外部模型：`<stateDir>/models.json`（pi 原生 `modelsPath` 机制，示例 `deploy/models.example.json`），支持任意 OpenAI 兼容端点；`apiKey` 支持 `$ENV` 插值；**启动时加载一次，改文件需重启**。
+- 多轮对话：ChatRouter 按会话 key（`<botId>:u:<userid>` / `<botId>:g:<chatid>`）维持会话；闲置 TTL（默认 15min）dispose 只释放内存——JSONL 持久化，重开恢复完整上下文；跨 TTL/重启长期记忆由 memory 扩展承接。
+- 技术栈：Node.js + TypeScript **erasable 语法**（禁 enum/namespace/参数属性），Node `--experimental-strip-types` 直接运行（engines `>=22.19`；Pi 上装 Node 24 LTS）。
 
-## Pi Agent 基础（已在本机验证）
+## Pi Agent 基础
 
-本机 pi CLI：`/opt/homebrew/bin/pi`，v1.6.1（npm 包 `@earendil-works/pi-coding-agent@1.6.1`）。
+依赖 `@earendil-works/pi-coding-agent`（开发依赖与私有运行时清单均锁定 1.10.0）。集成方式：完整 SDK headless 进程内嵌：
 
-- **集成方式（已确认：完整 SDK，headless 进程内嵌）**：
+```typescript
+import { createAgentSession } from "@earendil-works/pi-coding-agent";
+const { session } = await createAgentSession();
+```
 
-  ```typescript
-  import { createAgentSession } from "@earendil-works/pi-coding-agent";
-  const { session } = await createAgentSession();
-  ```
-
-- 本地权威文档：`/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/docs/`（重点：`sdk.md`、`extensions.md`、`packages.md`、`configuration.md`、`providers.md`、`cli-integration.md`）；配套示例 `examples/sdk/01-minimal.ts` … `14-codemode-mcp.ts`。
-- 子包：`pi-ai`（LLM 抽象/多 provider）、`pi-agent-core`（agent 循环）、`pi-tui`（终端 UI——本 Bot 不使用）。
-- 资源相关要点：
-  - `SessionManager.inMemory()` 可完全避免会话落盘（SD 卡友好）；持久会话用 `SessionManager.continueRecent(stateDir, dir)` 续接指定目录里最近的会话 JSONL（本 Bot 聊天即用此方式）。
-  - SDK 会话**不会**自动加载 CLI 默认的 codemode / tool_search / MCP 内置扩展，按需显式添加即可省内存。
-  - 凭据与配置目录（`settings.json`、`auth.json`、`models.json`）经 `agentDir` 指到 bot 自己的状态目录，勿用用户 `~/.pi/agent`。
+- 本地权威文档：`/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/docs/`（重点 `sdk.md`/`extensions.md`/`packages.md`/`configuration.md`/`providers.md`/`cli-integration.md`）。
+- 子包：`pi-ai`（LLM 抽象）、`pi-agent-core`（agent 循环）、`pi-tui`（终端 UI——本 Bot 不使用）。
+- 资源要点：
+  - `SessionManager.inMemory()` 完全不落盘（定时任务用）；聊天用 `SessionManager.continueRecent(stateDir, dir)` 续接 JSONL。
+  - SDK 会话**不会**自动加载 CLI 默认扩展（codemode/tool_search/MCP），按需显式添加即省内存。
+  - 凭据与配置目录经 `agentDir` 指到 bot 自己的状态目录，勿用用户 `~/.pi/agent`。
   - 若必须进程隔离，用 `docs/cli-integration.md` 的 RPC 子进程方式，不要拉起 TUI。
-- 工作区内 `../pi-ease-harness` 是 pi 的开发流程 harness 包，与本 Bot 的运行时无关，勿引用。
+- 工作区内 `../pi-ease-harness` 是 pi 的开发流程 harness 包，与本 Bot 运行时无关，勿引用。
 
 ## 架构设计（已实现）
 
-单 Node 进程承载全部形态；pi SDK 进程内嵌一次，**进程级唯一 ModelRuntime**（`src/agent/session.ts` 的 `createBotRuntime`；多个含 pi 的进程会互相挤压 2GB 档内存）。超预算退路：RPC 子进程隔离（pi 导出 `./rpc-entry`，见 docs/cli-integration.md）。
+单 Node 进程；pi SDK 进程内嵌一次，**进程级唯一 ModelRuntime**（`src/agent/session.ts` `createBotRuntime`）。超预算退路：RPC 子进程隔离（pi 导出 `./rpc-entry`）。
 
 ### 模型接入
 
-- 凭据：`authPath = <stateDir>/.pi/auth.json`；外部模型 `modelsPath = <stateDir>/models.json`（路径可经 `MINIPIBOT_MODELS_JSON` 改）——文件存在传路径，**不存在时必须显式传 `null`**：省略会让 SDK 静默回退全局 `~/.pi/agent/models.json`（破坏隔离），`null` 显式禁用全局模型配置、改用内存模型库。
-- 默认模型：`MINIPIBOT_MODEL_PROVIDER`（默认 `anthropic`）+ `MINIPIBOT_MODEL_ID`（默认 `claude-haiku-4-5`）；运行时 API key 取 `<PROVIDER>_API_KEY`（如 `ANTHROPIC_API_KEY`）注入，或 auth.json。
-- 找不到配置的 provider/id 时回退第一个可用模型；**模型目录加载异常为致命错误**（`createBotRuntime` 直接 throw，启动失败）。
-- **models.json / 模型目录在启动时加载一次——改模型配置需重启进程。**
+- 凭据：`authPath = <stateDir>/.pi/auth.json`；外部模型 `modelsPath = <stateDir>/models.json`（`MINIPIBOT_MODELS_JSON` 可改）——**文件不存在时必须显式传 `null`**（省略会静默回退全局 `~/.pi/agent/models.json`，破坏隔离）。
+- 默认模型：`MINIPIBOT_MODEL_PROVIDER`（默认 anthropic）+ `MINIPIBOT_MODEL_ID`（默认 claude-haiku-4-5）；API key 取 `<PROVIDER>_API_KEY` 或 auth.json。找不到配置回退第一个可用模型；**模型目录加载异常为致命错误**（`createBotRuntime` throw）。
+- 模型目录/角色键启动加载一次，改配置需重启。
 
-### 会话策略（已实现；闲置回收自建，pi 无内置）
+### 多模型角色与故障转移（`src/chat/model-roles.ts`）
 
-| 形态 | 会话与持久化 | 工具 / 记忆 |
+- 角色键：config.json `models.vision` / `models.imageGen` / `models.fallback` / `models.review`（值 = `provider/id`，schema fail-closed）+ env `MINIPIBOT_VISION_MODEL` / `MINIPIBOT_IMAGEGEN_MODEL` / `MINIPIBOT_FALLBACK_MODEL` / `MINIPIBOT_REVIEW_MODEL` 覆盖；`minipibot model set-vision|set-image|set-fallback|set-review|clear-*` 写 config.json。视觉条目必须显式 `"input": ["text","image"]`；review 供 BRD-026 评审子会话整轮使用（无额外能力要求）。
+- 解析语义：**配置期 fail-closed**（loadConfig 拒非法格式），**运行期 fail-open**（键缺失/目录无此模型/无 image 声明 → warn + undefined，调用方回退现状）。
+- **图片理解**：管理员单聊 mixed（图+caption）经附件 inbox `onVisionHandoff` → 主会话带图轮整轮切 vision 模型（`setModel persist:false`，失败仅 warn），`finally` 恢复基线；纯图走附件菜单（见「通道·附件图片」）。忙时合并批图片只随批内第一条生效。
+- **图片生成/编辑 = media 工具**：`resolveImagesMediaProvider`（imageGen 键 + models.json baseUrl/apiKey）→ `openai-images` provider；`media.enabled` 是独立计费门（缺省 false）。
+- **故障转移（BRD-020）**：配置 fallback 时注册 `minipibot/failover` 虚拟模型并设为默认——SDK 路由缝：主模型请求失败（retry 理由；aborted 与上下文溢出除外）→ 转 fallback；**黏贴语义**：轮内黏 previous，轮间黏 fallback（路由状态持久化在会话分支），5min 冷却后下一用户轮探测主模型；fallback 自己失败单级链继续黏贴。未配置/目录无此模型/与主模型同键 → 不注册（行为与历史一致）。显式 `/model` 切物理模型即绕过。
+- 可观测：`/status` Model-Roles 行；doctor `model-roles` 体检。
+
+### Token 效率层（P1/P2/P3）
+
+- **P1 codemode 编排**：privileged 会话与编码子会话挂 SDK 原厂 `createCodemodeExtension({mode:"on"})`——模型写 QuickJS 沙盒 JS 并发调工具，只回传输出。关键装配事实：**激活不走 defaultTools**（`noTools` 传参时被 SDK 忽略），须在 discovery 收窄**之后** `setActiveToolsByName` 按名追加；沙盒 worker 首次调用才加载；沙盒无 Node API，`tools.<name>()` 经会话执行链（门禁/审批/熔断全继承）。群聊/普通单聊/定时任务恒关。开关：`MINIPIBOT_CODEMODE=0` / config.json `tools.codemode: false`。
+- **P2 deferred 宽化**：低频重 schema 工具（`tool_result_read`/`cronjob_manage` + 六族 browser/browser_vault/desktop/media/connectors/message_agent）缺省 exposure=deferred——注册但不声明，tool_search（BM25）检索激活后同会话持续可用。高频/管理工具保持 direct。
+- **P3 compaction 水位**：`session.compactionReserveTokens`（默认 16384，2048..131072）——触发线 = contextWindow − reserve；等于缺省时 settings 不下发该键（`createSessionSettings` 单源）。
+
+### 会话策略
+
+| 形态 | 会话与持久化 | 工具/记忆 |
 |---|---|---|
-| 双向对话（单聊/群聊） | 每 chatKey 一个会话，JSONL 持久化到 `<stateDir>/sessions/<净化 chatKey>/`（`SessionManager.continueRecent`，目录名经 `sanitizeId` 生成：可读前缀（非法字符替换 `_`、截断 40）+ 原始 key 的 SHA256 摘要，防替换/截断导致的跨用户目录碰撞）；闲置 TTL dispose **只释放内存资源**，下次消息重开 JSONL 恢复完整上下文；`MINIPIBOT_SESSION_MAX_BYTES`（默认 2MB）两道护栏：**重开时**对实际 transcript 文件（`getSessionFile()`——SDK 用时间戳/UUID 文件名）检查轮转 `chat.old`（仅保留一份）开新会话；**运行中** ChatRouter sweep（60s）发现活跃会话（永不闲置的群聊赶不上 TTL）transcript 超限即 retire → 下次重开轮转；进行中的一轮不受实时硬限 | 单聊：`memory_*`（该 chatKey 私有 scope）；**admin/终端操作员单聊** = bash+a2a+claude_code（审批模式 admin 另有 `run_shell_script` 脚本审批执行），**TOOLS_FOR_ALL_USERS 单聊 = 仅白名单 bash**；**群聊：无 memory、无 bash** |
-| 本机定时任务/推送 | 每 job 每次运行新建 `SessionManager.inMemory()` 会话，`runTurn` 结束立即 dispose，不落盘 | 白名单 bash（job prompt 由运营者配置）；结果经通道推送到 `WECOM_NOTIFY_CHATID`，离线时输出到日志 |
-| 企微定时工作流 | 管理员单聊以自然语言创建草稿，成功试跑后启用。`scheduled-workflows.json` 保存任务所有者、Bot、时区及下次运行时间 | 独立无记忆会话，只注入 `fetch_url`。到期无需重复审批，试跑与正式结果推送原单聊 |
+| 双向对话 | 每 chatKey 一会话，JSONL 持久化 `<stateDir>/sessions/<sanitizeId(chatKey)>/`；TTL dispose 只释放内存；`MINIPIBOT_SESSION_MAX_BYTES`（2MB）重开轮转 `chat.old` + 运行中 sweep retire | 单聊 memory_*；admin/操作员单聊 = 白名单 bash+a2a+claude_code；TOOLS_FOR_ALL_USERS 普通单聊 = 仅白名单 bash；群聊无工具无 memory |
+| 本机定时任务 | 每 job 每次新建 `inMemory()` 会话即用即弃 | 白名单 bash / fetch_url；结果推 `WECOM_NOTIFY_CHATID`；不支持编码任务（BRD-003 R5） |
+| 企微定时工作流 | 管理员单聊自然语言创建，试跑后启用；`scheduled-workflows.json` 持久化 | 独立无记忆会话，仅 fetch_url；到期免重复审批 |
 
-同一 chatKey 的消息严格串行（上一轮经 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 才算完成——`prompt()` 单独返回不足以判定，SDK 自动重试/队列都在其后）；**忙时新消息进入宿主层缓冲队列**（`ChatRouter`，非 SDK steer/followUp）：当前轮 settle 后把缓冲消息合并为一条 `[第 n 条] …` 输入提交下一轮；首批消息返回完整答案，其余返合并提示避免重复回复；排队上限 `MINIPIBOT_QUEUE_MAX`（默认 8），超限直接回繁忙提示，会话关闭时挂起队列一律 settle；终端 chat 入队即回显提示，并在退出时等在途答复收尾。单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（默认 120s）到点 abort；超时轮已产生的部分输出可能仍会返回（非整轮作废）。会话内发送 `/stop`（`ChatRouter.stop`）可中止在途轮（abort 信号，回复「已停止本轮处理」），排队消息以未处理回执结算；编码会话轮预算独立为 `MINIPIBOT_CODING_TIMEOUT_MS`（默认 600s）。
+- 同 chatKey 严格串行：`prompt()` + `waitForIdle()` 到 `agent_settled` 才算完成；忙时新消息进宿主缓冲队列（上限 `MINIPIBOT_QUEUE_MAX`=8），settle 后合并为 `[第 n 条] …` 提交。单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（120s）abort；编码轮独立 `MINIPIBOT_CODING_TIMEOUT_MS`（600s）。会话内 `/stop` 中止在途轮。
+
+### 会话派生索引与保留期（BRD-017）
+
+- **派生索引**（`src/chat/session-index.ts`）：`sessions/<…>/index.json`（0600 原子写）承载 turns/tokens/costUsd/model/lineage；`runTurn` 返回 usage → `onTurnUsage` 采集；60s 节流 flush + 关停兜底；fail-open。正本 JSONL 不动。
+- **保留期**（`src/ops/session-retention.ts`）：每日随 tmp-cleanup 时刻清理 transcript mtime 早于 `session.retentionDays`（默认 90，0=关）的会话目录；index.json 不续命；活跃会话跳过；CLI `session prune` 默认 dry-run。
+- 测试隔离守卫：测试进程 stateDir 指向真实 `~/.minipibot` 直接抛错（`test/helpers.ts`）。
 
 ### 装配不变量（省内存硬规则，违反即评审不通过）
 
-1. 最小装配（已落地 `src/agent/session.ts`）：`DefaultResourceLoader` 显式 `noExtensions/noSkills/noPromptTemplates/noThemes/noContextFiles`；内建 read/bash/edit/write 全关（`noTools: "builtin"`），能力一律经 `customTools` 注入。需要新能力时**优先复用开源 pi 扩展/包**（复用原则），逐个评估内存与依赖后按需加载——不为省开发堆扩展，也不为洁癖重造轮子。注意不能传 `tools: []`：显式空 allowlist 会连同 customTools 一起过滤掉。
-2. `SettingsManager.inMemory()`；`cacheWarming: "off"`（闲置保温烧云 API 钱）；**thinkingLevel 默认 `medium`**（`MINIPIBOT_THINKING_LEVEL` 可调 off/minimal/low/medium/high/xhigh/max；会话内 `/thinking <档位>` 即时切换、按 chatKey 记忆、TTL 重建恢复，与 /model 同构）；`compaction: { enabled: true }` 仅兑底。
-3. 工具按信任档位注入（单点 `src/chat/assembly.ts` 的 `trustFor`/`chatToolsFor`，勿在别处复制判断逻辑）：单聊 = `memory_*`；**admin 单聊 / 终端操作员 = 白名单 bash + a2a + claude_code**（审批模式下另注入 `run_shell_script` 脚本审批执行工具）；**`MINIPIBOT_TOOLS_FOR_ALL_USERS=1` 的普通单聊用户 = 仅白名单 bash**（claude_code 子 claude 的 Bash 属白名单外任意执行面，绝不全员放开；配对/审批/脚本工具同样不放开）；群聊 = 无工具、无 memory（不受任何开关影响）；定时任务 = 白名单 bash（job 由运营者配置）。工具集每进程构造一次（`buildChatToolset`——claude_code busy 锁进程级单并发语义）。管理员 = `MINIPIBOT_ADMIN_USERIDS` ∪ `<stateDir>/pairings.json` 已配对 userid（trustFor 动态读取，配对完成即时生效）。
-8. **工具循环熔断（host 层保障 customTools，`src/agent/tool-breaker.ts`）**：全部 customTools（含 memory_*）的 execute 外包单轮计数——同一工具单轮调用超 `MINIPIBOT_TOOL_CALL_LIMIT`（默认 20）即熔断，该工具本轮返回引导信息（「无可用工具，请直接用文字回复」）强制模型止损；计数在 runTurn 开始时重置（单轮语义），SDK 无此内建。
-4. 聊天会话持久化 JSONL + TTL dispose（释放资源、重开恢复）；定时任务会话 inMemory 即用即弃；均不靠 compaction 续命。
-5. retry 保留默认 3 次；`runTurn` 内置单轮超时（默认 120s，超时 abort 信号），`prompt()` 真正 settle（含重试）后才返回——防云 API 卡死，也保证同会话消息不并发。
-6. `agentDir`/`authPath`/`modelsPath` 全部指向 bot 自己的状态目录（`<stateDir>/.pi/`、`<stateDir>/models.json`；models.json 缺失时 modelsPath 显式 `null`，省略会静默回退全局 `~/.pi/agent/models.json`）——勿用用户 `~/.pi/agent`。
-7. 完成判定以 `prompt()` + `session.waitForIdle()` 到 `agent_settled` 为准（`prompt()` 单独返回不足以判定——SDK 自动重试/队列在其后）；本轮文本只取**本轮** `message_end` 的 assistant 文本——`getLastAssistantText()` 在失败/中止轮会漏回上一轮答案，勿用。
+1. 最小装配（`src/agent/session.ts`）：`DefaultResourceLoader` 显式 `noExtensions/noSkills/noPromptTemplates/noThemes/noContextFiles`；内建工具全关（`noTools: "builtin"`），能力一律经 `customTools` 注入。**不能传 `tools: []`**（显式空 allowlist 连 customTools 一起过滤）。新能力优先复用开源 pi 扩展，逐个评估内存与依赖。
+2. `SettingsManager.inMemory()`；`cacheWarming: "off"`；thinkingLevel 默认 `medium`（`/thinking` 可切）；`compaction: { enabled: true }` 仅兜底。
+3. 工具按信任档位注入（单点 `src/chat/assembly.ts` `trustFor`/`chatToolsFor`，勿在别处复制判断）：admin = `MINIPIBOT_ADMIN_USERIDS` ∪ `pairings.json` 已配对（动态并集，配对即时生效 + 信任提升自动回收空闲会话重建）。
+4. **工具循环熔断**（`src/agent/tool-breaker.ts`）：全部 customTools 单轮同工具超 `MINIPIBOT_TOOL_CALL_LIMIT`（20）即熔断返回引导信息强制止损；runTurn 开始重置。
+5. 聊天 JSONL + TTL dispose；定时任务 inMemory 即用即弃；不靠 compaction 续命。
+6. retry 默认 3 次；runTurn 内置单轮超时 abort；`prompt()` 真正 settle 后才返回。
+7. `agentDir`/`authPath`/`modelsPath` 全指向 bot 状态目录；models.json 缺失显式 `null`。
+8. 完成判定以 `agent_settled` 为准；本轮文本只取**本轮** `message_end`——勿用 `getLastAssistantText()`（失败轮会漏回上一轮答案）。
 
 ### 资源预算（Pi 4；除标注外均为估算，无实测）
 
 | 项 | 数值 | 状态 |
 |---|---|---|
-| 裸 Node RSS（Pi 4） | ~35–50MB | 估算 |
-| 完整 SDK import RSS | 92.5MB 实测(macOS)；Pi ~120–150MB | 估算 |
-| Pi 4 稳态 | 150–200MB+，贴近 200MB 候选预算线 | 估算 |
+| 裸 Node RSS | ~35–50MB | 估算 |
+| SDK import RSS | 92.5MB 实测(macOS)；Pi ~120–150MB | 估算 |
+| Pi 4 稳态 | 150–200MB+，贴近 200MB 预算线 | 估算 |
 | systemd 护栏 | MemoryHigh=350M / MemoryMax=450M | 建议值 |
 
-上机实测三点定案：import 后 RSS、10 轮会话后 RSS、峰值 RSS（systemd MemoryCurrent + process.memoryUsage() 打点）。实测前上述数字不得对外表述为实测结论。
+**上机待办三点实测**：import 后 RSS、10 轮会话后 RSS、峰值 RSS（含 QuickJS worker / MCP SDK 懒加载增量）。实测前上述数字不得对外表述为实测结论。
 
-### 通道：企业微信·智能机器人（AI Bot，官方 SDK WebSocket；已替代弃用的微信客服 sync_msg 轮询方案）
+### 通道：企业微信·智能机器人（`src/channel/wecom.ts`）
 
-- **已确认弃用**微信客服 KF sync_msg 游标轮询，改为**智能机器人（AI Bot API）+ 官方 `@wecom/aibot-node-sdk`** WebSocket 长连接（用户拍板）。长连接是纯出站连接，NAT 友好，无需公网 IP / 回调 URL。
-- 收信：`message.text` 事件 → 归一化（单聊 key=`from.userid`，群聊 key=`chatid`）；会话 key 统一加 botId 前缀（`<botId>:u:<userid>` / `<botId>:g:<chatid>`），多 bot 互不串。
-- **收信（附件）**。仅管理员单聊可直接发文件或发送 `/attachment <HTTPS 下载链接>`。`AttachmentInbox` 先回任务号，再由 `downloadAttachmentToFile` 经 HTTPS 和逐跳 SSRF 校验流式接收、解密及落盘，默认上限 100 MiB，可用 `MINIPIBOT_ATTACHMENT_MAX_MIB` 调低。每进程最多两个下载、八个保留附件和一个全文总结。临时附件、索引和检查点在 `<stateDir>/tmp/wecom-attachments/` 下，普通附件 15 分钟过期，总结任务保留 24 小时。取消、新附件替换、过期会清理文件。启动恢复已落盘的任务，完整下载的源文件可复用。Markdown、TXT 和文本层 PDF 支持分块问答和后台全文总结。分块保留章节、行号或页码，使用关键词选取证据，PDF 使用 `pdftotext`。问答按模型窗口估算输入预算，并在摘要或问答中报告覆盖范围。兼容解析器仍处理其他格式，其字符上限由 `MINIPIBOT_ATTACHMENT_MAX_CHARS` 控制。分块问答将证据放在问题之前，支持的 Anthropic 接口在证据后标记缓存断点。模型调用无工具，附件文字作为引用资料。知识库写入由宿主决定路径，大附件可流式归档。
-- 回信：`replyStream` Markdown，单帧 ≤20480 字节，超限按 UTF-8 码点边界切分多条流式消息。
-- 主动推送（定时任务）：`sendMessage(chatid, markdown)`，目标 `WECOM_NOTIFY_CHATID`（单聊填 userid，群聊填 chatid）。
-- SDK 内置认证 / 心跳 / 指数退避重连；其 debug 日志会打印完整消息帧，故注入静音 logger，业务日志统一走本模块。
-- msgid 去重：进程内有界 LRU（512 条），防断线重连后的重复投递。
-- **新 bot 配对（bootstrap 管理员，`src/config/pairing.ts`）**：单聊发送「配对」/「/pair」→ 生成 6 位配对码（安全字母表去 I/O/0/1，10 分钟有效；同 userid 复用、pending 上限 16 防刷）并回复配对指令 `minipibot setup channel wecom pair <code>`；用户到后台执行该指令（`setup channel wecom pair`）即把发起配对的 userid 写入 `<stateDir>/pairings.json` 的 admins（与 `MINIPIBOT_ADMIN_USERIDS` 取并集；trustFor/系统命令门禁动态读取，服务无需重启）。**配对完成后下一条消息自动升级**：serve 记录会话创建时的信任档位，发现提升（none/all-users → admin）即回收空闲会话重建（`router.retireIfIdle`，在途/排队不动），管理员工具随即生效——免 /new（/new 仍是立即手段）；配对前创建的旧会话不再需要用户记着发 /new。
-- 生命周期：`disconnected` 在**每次瞬断都会触发**——只记日志，重连交给 SDK（指数退避）；仅**终态**才退出进程交 systemd Restart 拉起：`error` 事件带错误码 `WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED`（认证/重连耗尽，SDK 不再自动重连），或 `event.disconnected_event`（被新连接踢下线）。
-- 前置条件：企业微信管理台开通**智能机器人**，取得 botId + secret；凭据放环境变量 / EnvironmentFile，勿入库。
-- 实现：`src/channel/wecom.ts`（`WeComBotClient` + 归一化/分帧工具函数，测试可注入 fake transport）。
+- 收信：`message.text` 事件 → 归一化（单聊 key=`from.userid`、群聊 key=`chatid`，统一加 botId 前缀）。msgid 去重：进程内 LRU（512）。
+- 回信：`replyStream` Markdown，单帧 ≤20480 字节，超限按 UTF-8 码点切分多条。主动推送 `sendMessage(chatid, markdown)` → `WECOM_NOTIFY_CHATID`。
+- SDK 内置认证/心跳/指数退避重连；debug 日志会打印完整消息帧，注入静音 logger。瞬断只记日志交 SDK 重连；**终态才退出进程**交 systemd Restart：`WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED` / 被新连接踢下线。
+- **新 bot 配对**（`src/config/pairing.ts`）：单聊发「配对」→ 6 位配对码（10min）→ 运营者执行 `minipibot admin pair <code>` 写入 pairings.json；配对后下一条消息自动升级管理员（回收空闲会话重建，免 /new）。
 
-### A2A 入站 server（其他 agent 经 A2A 协议调用 MiniPiBot，2026-12 已实现）
+### 通道·附件与图片（`src/channel/attachments.ts` + `attachment-service.ts`）
 
-- **协议**：A2A 0.3 JSON-RPC over HTTP（零依赖，node:http）——`GET /.well-known/agent-card.json`（与 0.2 `agent.json` 双路径同卡，客户端探测顺序对称于 `tools/agent-calls.ts`）；`POST message/send`（同步执行，返回终态 Task：completed/failed）；`tasks/get`（最近任务查询，64 条 LRU、1h TTL）。
-- **调用范围严格限定 skill 名单**（`MINIPIBOT_A2A_SKILLS`）：消息文本 `skill <name> <指令>`——名单外 -32602 拒绝；agent card 的 skills 数组即暴露面。
-- **skill 执行两类**：script skill（已采纳固定脚本——`readAdoptedScript` 哈希校验 + `runShellScript` 全套护栏，无参固定动作）；prompt skill（SKILL.md 正文剥 frontmatter + `createOneShotAsk` 一次性无工具 LLM 会话——无 bash/memory，同 exec-reviewer/skill 反思信任模型）。
-- **安全**：Bearer 认证（token 配置后 POST 必须 `Authorization: Bearer`，card GET 免认证）；**非 loopback 绑定且无 token 在 start() 内 fail-closed 拒启**；单并发（busy -32000，Pi 资源保护）；body 上限 256KB。
-- **挂载**：serve.ts（`config.a2aServerPort > 0` 时启动，shutdown 关停）；实现 `src/channel/a2a-server.ts`（`createA2aServer` + `createFileSkillResolver` + `fileSkillDescription`，执行层注入可测）。
+- 仅管理员单聊可发文件或 `/attachment <HTTPS 链接>`；先回任务号后台下载（SSRF 校验流式接收，默认上限 100MiB）；每进程 ≤2 下载、8 保留附件、1 全文总结；普通附件 15min 过期、总结 24h；启动恢复已落盘任务。Markdown/TXT/文本层 PDF 分块问答 + 后台全文总结（PDF 用 pdftotext）；无效附件事件回错误提示不静默丢弃。
+- **纯图菜单与选项 A 路由（2026-12）**：
+  - 菜单：`1` 提取 Markdown / `2` 总结 / `3` 直接提问 / `4` 保存知识库 / **`5` 编辑·换背景（canEdit=isMediaEditReady 时展示：media.enabled 且生效 provider 声明 edit_image）** / `0` 取消。
+  - **选项 A 分流**（`handleText`）：`0/取消`、`1/2/4/保存` 维持确定性附件流；`3/5` 引导文案；**其余自由文本统一经 `onVisionHandoff` 交接主会话**（模型自动判断回答图片问题或调 media `edit_image`），交接 null/异常无缝回退附件问答。
+  - 交接成功置 `handedOffToMain`：后续普通文本全部放回主会话（**连续多轮精修**），仅 保存/取消/`/attachment` 留附件流；`inbox.resolveImage` 受控查找并顺延 15min TTL。
+  - serve `visionTurn`：vision 已配置 → 带图整轮；无 vision 但 canEdit → 注入 `att:<id>` 宿主指引（tool_search → media edit_image，兼容 P2 deferred）。
+- **media edit_image 安全收口**（`tools/batch-tools.ts`）：`sourceImage` 仅接受 `latest` / `att:<id>`（用户上传原图）/ `media:<文件名>`（本会话生成/编辑产物），经 `confineAttachmentImage` 附件目录围栏（拒符号链接/越界/任意路径与 URL）；产物记 `ref=media:<文件名>` 支持连续精修；额度内免审批与自动投递同 generate_image。
+- **provider 双协议**（`tools/media-minimax.ts` / `media.ts`）：MiniMax 端点走 JSON data URI `/images/edits`（`isMinimaxImagesEndpoint` 识别），标准 OpenAI 兼容端点走 multipart/form-data；GIF 拒绝；`media.maxUploadBytes`（1..100MiB，缺省 10MiB）峰值内存护栏。
 
-### 记忆与权限策略（已实现）
+### Gateway 对外服务网关（BRD-015，`src/gateway/`）
 
-- **memory（按 chatKey 私有）**：`@amaster.ai/pi-memory` Mode 2 宿主控制——每个单聊 scope 一个私有 `MemoryStore`（`<stateDir>/memories/<sanitizeId(chatKey)>/`——按完整 chatKey（含 botId 前缀）派生目录，单聊即 bot+用户私有），MEMORY.md / USER.md 均不跨用户共享；`memory_*` 工具注入该会话，MEMORY/USER 摘要经 `appendSystemPrompt` 注入（快照语义：只在 `store.loadFromDisk()` 重建，写类工具成功后宿主刷新，见 `src/chat/memory.ts` 包装层）。**群聊无 memory。**
-- **记忆文件定时刷新（2026-12）**：serve 60s sweeper 检查 SOUL.md / corrections/*.md 全局 mtime（`src/chat/refresh.ts` createGlobalMemoryWatch）与每 scope 的 MEMORY/USER.md（`MemoryScope.pollChanged`——外部变更 → loadFromDisk 重建快照）——变更即 retire 空闲会话（`router.refreshExternalMemory`/`retireAllIdle`），下一条消息重建注入新记忆（SDK 无运行时 updateSystemPrompt，retire 重建即刷新）；在途轮不动，下一 sweep 再试。**记忆写前备份**（`src/infra/backup.ts` backupFileRotating）：agent 经 memory_* 工具改 MEMORY/USER.md、或宿主写 corrections 前，先轮换备份 `<file>.bak.1`…`.bak.5`（最多 5 份，最旧被覆盖）——直接操作原文件，不区分工作区/宿主区，备份失败不阻塞写入。
-- **后台记忆抽取默认关闭**：`MINIPIBOT_MEMORY_EXTRACTION=1` 开启（每 5 turn 经 `turn_end` 派生 LLM 调用，用主 provider/模型，进程内 ModelRegistry，不摸用户全局凭据）。`memory_*` 工具本身始终可用（单聊）。
-- **bash（聊天侧按信任档位）**：单聊工具注入分档（`src/chat/assembly.ts` trustFor/chatToolsFor，安全边界单点）：**admin（`MINIPIBOT_ADMIN_USERIDS` ∪ pairings.json 已配对，动态并集）与终端操作员 = 白名单 bash + a2a + claude_code**；**`MINIPIBOT_TOOLS_FOR_ALL_USERS=1` 的普通单聊用户 = 仅白名单 bash**——claude_code 子 claude 的 Bash 不经门禁（`--allowedTools` 预授权），属白名单外任意执行面，绝不全员放开（对抗性评审 HIGH 结论）；群聊无任何工具。例外：定时任务会话注入白名单 bash（job prompt 由运营者配置，非聊天用户输入）。白名单模式逗号分隔、`*` 通配、锚定匹配（`tools/bash.ts`），默认 `uptime, free -m, df -h, vcgencmd measure_temp`；**不经 shell**：按空白切分后直接 argv `execFile` 执行，无引号/变量/glob 展开；含 shell 控制字符（`;` `&` `|` `$` 反引号 `<` `>` `(` `)` 引号、反斜杠、换行）的命令一律拒绝——即使 `*` 通配能匹配；**硬拒清单匹配 argv 全词及其 basename**（`/sbin/shutdown` 绕过无效；`nice dd`/`sudo nice reboot` 等任意深度包装器均拦——全词探测同时覆盖 busybox/toybox 子命令；代价：参数 basename 撞词条也拒如 `df -h /mnt/dd`，fail-closed 方向可接受）；**路径段含 `..` 拒绝**（相对路径穿越，白名单内也不放行）；**命令超 4096 字符拒绝**（ReDoS/滥用面）；超时 120s 且 SIGKILL 必杀（忽略 SIGTERM 的子进程不会悬挂）、输出截断 2 万字符。
-- **shell 安全原则（用户定则）与系统 slash 命令**：自由 shell 必须零风险——白名单之外一律拒绝，且**敏感目标**（`MINIPIBOT_SENSITIVE_PATTERNS` 子串命中，如 .env/auth.json）与**硬拒清单**（`MINIPIBOT_SHELL_HARD_DENY`，argv 首词+basename、busybox 子命令、`*` 后缀通配）即使在白名单内也拒绝（`classifyCommand`，`tools/bash.ts`）。高危运维只以**宿主实现的固定 slash 命令**提供（`src/ops/ops.ts`，内容不经模型生成）：`/update`（守卫：git 仓库 + 干净工作树；**进行中互斥**——并发 git reset + npm ci 会损坏 node_modules；fetch → reset --hard origin/<MINIPIBOT_UPDATE_REF> → npm ci --omit=dev → 自动重启；任一步失败不重启，stderr 以代码围栏回显防伪"✅"）与 `/clear`（清空所有会话：内存 dispose + 删 `<stateDir>/sessions/` JSONL + 丢弃全部审批 pending；仅单聊管理员，宿主直答——**router clearAll 后保持可用**，下一条消息开全新会话，/model //thinking 选择记忆一并清）与 `/restart`（先回 ack，延迟 2s 触发 `scripts/restart.sh`——脚本 stop 段 SIGTERM 本进程走既有优雅关停、等退出后 nohup 拉起新实例并写 pid 文件，**不依赖 systemd**（2026-12 修复：原先 exit(0) 等 systemd Restart=always 拉起，非 systemd 部署下服务直接下线）；脚本不可用（无 scripts/ 或无 /bin/sh）回退 exit(0) 旧语义；终端形态同款 restart.sh 优先，回退 `minipibot restart`）。仅**单聊管理员**可用，命中即宿主直答——不经 LLM、不建 SDK 会话、不受轮超时约束；单聊非管理员回权限文案，群聊穿透。审计：每次触发/拒绝/步骤结果均 log.info/error。已知边界：`claude_code` 子 claude 的 Bash 不经此门禁（workdir 白名单约束，可用 `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` 置空收紧）。
-- **命令审批（Hermes 式三级，`src/chat/approval.ts`）**：审批模式下管理员单聊白名单外命令不执行，回复 emoji 编号审批卡（仅本次 `/approve`、会话内同命令 `/approve session`、永久 `/approve always`、`/deny` 取消），同一 chatKey 新请求**直接替换**旧 pending（覆盖语义，2026-12 修复：旧行为新请求被「已有待批准」拒——用户 /approve 批到旧命令或超时清后落空「没有待批准」，模型不知道 pending 内容而反复重提）；待批 TTL 默认 5 分钟（`MINIPIBOT_APPROVAL_TTL_MS`，2026-12 修复：60s 太紧——用户在 60~120s 回复时 pending 已被 60s sweeper 清掉落入「当前没有待批准」无解释文案）未批 fail-closed 自动取消；`/clear` 清空会话时同步丢弃全部 pending（`approvalGate.clear()`，残留卡必落空）；/approve 落空时若 10 分钟内刚被超时清除则回解释性文案（该审批已超时自动取消、请重新发起）；会话作用域随会话淘汰，永久作用域持久化 `<stateDir>/approvals.json` 并可 `/approvals list|clear`；敏感目标与硬拒清单先于审批拒绝、不可经审批放行；shell 元字符命令维持直接拒绝（argv 直跑无 shell 的不变量不变）。**auto-reviewer（2026-12，OpenClaw auto 模式借鉴）**：审批模式下白名单未命中命令在转人工前先经轻量 LLM 风险判决（`tools/exec-reviewer.ts`，`MINIPIBOT_EXEC_REVIEWER` 默认开）：allow=本次放行（不记忆）/ deny=拒并带理由（模型可改用更安全等价命令）/ ask=转审批卡；判决链为 元字符→硬拒→敏感→白名单→auto-reviewer→人工审批——**只是降噪层不改安全边界**，前三层硬拒不可经审查放行；审查失败/输出不可解析一律 ask（fail-closed 到人工）；每次 miss 一次独立 LLM 调用（共享 `createOneShotAsk` 无工具无扩展一次性会话）。**Hermes 式审批卡（2026-12 升级）**：卡片含「标记原因（Why it was flagged）」段——命令卡 = auto-reviewer ask 判决理由或白名单未命中说明；脚本卡固定「shell 脚本是任意执行面——可创建子进程、修改文件，不经命令级白名单审查；本次批准仅对这一份脚本一次性生效」；脚本主体以 bash 围栏展示；超时提示明确「不会执行」。why 经 onNeedsApproval/requestApproval 第二参贯穿（bash/coding-exec → assembly → gate.request 的 opts.why）。修复（同批）：原审批放行 fall-through 缺陷——`/approve session|always` 已放行后 bash 工具重放误入 REJECTED（verdict 未置 run），已修并补回归测试。**审批结果回流（2026-12 修复，审批断链根因）**：`/approve` 放行（及 `/deny` 拒绝）的执行结果此前只作为直答回复发给用户——模型不知道已批准、拿不到输出，多步任务在每次审批处断链（模型重提同一脚本死循环、误判超时、重复执行同一脚本）；现 `handleText` 返回 `{ reply, continueWith }`，serve 将 `continueWith`（`[系统] 用户已批准执行（作用域）：…执行结果：…` / 拒绝告知）经 `router.handle` 注入模型会话**自动续轮**，续轮答复追加在回执之后一并发送（含失败/诊断/修订卡文本）；管理性直答（`/approvals list|clear`、落空、超时）不触发续轮。
-- **编码 bash 门禁（2026-12 去沙箱，用户拍板：去掉 bwrap，危险命令须用户确认）**：pi SDK 不提供沙箱（全库无 bwrap/sandbox-exec——bash 工具默认 spawn 裸跑宿主），自研 bwrap 薄层已移除；`/code pi` 的 bash 与外部引擎不再 sandbox 隔离，执行后端统一为门禁链（`tools/coding-exec.ts` 的 `runCodingCommand`）：**敏感/硬拒命令文本扫描（复用 classifyScript 尽力扫描，同脚本口径）→ auto-reviewer（空白名单基线：编码命令是 shell 串，管道/重定向合法，不适用白名单 bash 的元字符拒绝与 argv 直跑不变量；allow 一次放行/deny 带理由/ask 转审批卡）→ 审批卡（/approve 三级作用域放行后 bash -c 直跑宿主）**。无审批通道（终端 operator / 审批模式关）时 reviewer ask fail-closed 拒；reviewer prompt 明确删除/覆盖写类命令一律 ask/deny 不得 allow（去沙箱后此层是 rm 的主要防线）。外部引擎（/code claude|agy）直跑宿主（独立 HOME 凭据种子、cwd=工作区、超时 SIGKILL）；引擎与 claude_code 子 claude 的内部 Bash 均不经门禁（既有已知边界，workdir 约束）。风险声明：编码会话从「沙箱兜底」变为「门禁前段」，模型任意命令跑在 Pi 宿主，防线=敏感/硬拒扫描+LLM 审查+用户审批（审批防意外不防盲批——OpenClaw 原话 approvals reduce accidental execution risk, not a per-user auth boundary）；此前与 claude_code 工具的信任水平即已双轨不一，本调整拉平统一。
-- **脚本审批执行（`tools/script-shell.ts` 的 `run_shell_script` 工具，approvalMode=admin 时管理员单聊注入）**：模型提交完整 bash 脚本（≤16KB）替代把脚本源码贴进回复让用户手动执行——审批卡（kind=script，同 /approve /deny /session /always 三级作用域）后宿主创建 0600 临时脚本文件（专用 tmp/scripts/ 目录）以 bash 执行：超时 SIGKILL 必杀、输出截断 2 万字符、执行完删除脚本文件；敏感目标/硬拒对脚本文本尽力扫描，命中即拒、不可经审批放行（任意 shell 理论可混淆——真实门禁是管理员会话 + 逐脚本显式审批，与单命令审批同一信任模型）；promptGuidelines 引导模型优先用工具提交。
-- **skill 反思与沉淀（`src/chat/skill-reflection.ts`，`MINIPIBOT_SKILL_REFLECTION` 默认开启）**。每 `MINIPIBOT_SKILL_REFLECTION_TURNS` 轮（默认 10）根据最近的用户请求与记忆快照评估重复任务，向原单聊推送完整草稿。用户可用 `/skill adopt` 批准、`/skill skip` 跳过或 `/skill never` 不再提示。待决提案内存保留 24 小时。批准后宿主异步发布 `skills/<name>/SKILL.md` 并通知结果，构建失败保留草稿供重试。新会话自动加载。管理员和终端会话用 SDK 原生机制，普通单聊由 `adoptedSkillsPrompt()` 注入正文。采纳和拒绝状态写入 `skill-proposals.json`。 **`/skill install <本地目录|git URL>`（2026-12，`src/chat/skill-install.ts`）**：用户明示安装外部 skill——宿主固定动作（文件复制、无执行面）：git clone（--depth 1、超时 SIGKILL、https/git/ssh/file 协议）或本地目录（拒符号链接）→ 定位 SKILL.md（根目录或唯一子目录，多候选/无候选拒绝）→ frontmatter name 校验（同 SKILL_NAME_RE）→ 同名冲突 fail-closed 不覆盖 → 复制（0700/0600、跳过 .git/.gitignore/.DS_Store、单文件 512KB/总量 2MB 上限、失败清理半装目录）→ Hermes 式安装报告（位置 = skills/<name>/ 唯一发现路径、来源、frontmatter 身份、逐文件 SHA-256 指纹、冲突检查、会话生效说明——新会话自动加载、当前会话清单是启动快照建议 /new、外部安装 skill 自带的 script.sh 安装即自动固化——哈希 pin 写入 skill-proposals.json 的 solidified 表，免审批执行、内容漂移即拒；无 script.sh 的 skill 仍只有提示态；启动/解析时 ensureInstalledSkillsSolidified / resolveExecutableSkillScript 自动补登记，/skill solidify <name> [--refresh] 手动登记或显式更新漂移哈希）。反思去重：`installedSkillInfos` 把全部已安装 skill（名字+描述）注入反思 prompt，`parseProposal` 按名字相似（相同/词子集包含/共享 ≥2 词）跳过硬编码的近似提案。门禁：仅单聊 admin/operator（全局操作），群聊与非管理员拒。
-- **自我进化体系（2026-12，P0+P1 落地）**：SOUL 人格（SOUL.md，OpenClaw 同款、用户可编辑、全会话注入+当前时间感知）+ 纠错学习（每 N 轮 agent_settled 自动提取纠正 + 显式 /correct → corrections/<chatKey>.md 注入）+ 能力自述（实际注入工具×技能×记忆边界，新会话自动更新）+ 承诺跟踪（对话托付 → 60s sweeper 到期主动推送 /commitments 可查可撤）+ 失败复盘（router onTurnResult 采集超时/空回复 → 每日低峰 ≥2 失败会话批量反思 → 改进提议推送，/correct 采纳）+ 进化账本（evolution.jsonl：correction/skill 事件留痕，/evolution list/forget 可回滚）。宪法约束：进化产物全部是提示层/数据层，不可触碰工具/审批/配置；自动学习后 notify 用户（透明性），进化必须可见可查可回滚。
-- **已采纳 skill 固定脚本（采纳即审批，`run_adopted_skill` 工具，用户 2026-12 拍板）**：反思 prompt 引导「固定流程可用 shell 表达时在 draft 末尾给 ```bash 围栏」；adopt 提取首个围栏 → 落盘 `skills/<name>/script.sh`（0600）+ **sha256 哈希 pin 进 skill-proposals.json**（OpenClaw 式内容绑定防漂移）；审批模式管理员单聊注入 `run_adopted_skill(skillName)`：读回脚本验哈希（漂移即拒）→ 复用 `runShellScript` 全套护栏执行——**免审批**（采纳时的用户审阅即审批，等价逐脚本「永久」作用域）；敏感/硬拒扫描仍生效（采纳不免除，反思 prompt 已引导不写破坏性/读密钥内容）；注入范围与 run_shell_script 相同（管理员单聊+审批模式，群聊/普通用户不注入）。
-- **无工具会话能力说明（`src/chat/assembly.ts` 的 `CAPABILITY_HINT`）**：非管理员单聊/群聊（trust=none）会话的系统提示注入能力边界——没有联网/执行工具、**不得编造外部实时信息（天气/行情等）**、**不得把可执行脚本或命令交给用户手动执行**（安全原则：bot 无法核验脚本安全性）、引导用户发送「配对」申请管理员。根治「会话没工具 → 模型把脚本贴给用户跑」的反模式。
-- **/status 信任自查**：`/status` 增加 `Trust` 行（会话创建时的信任档位；none 提示「发送「配对」可申请管理员」），聊天内即可定位「为什么我没有工具」。
-- **memory 初始化失败会使该单聊本轮失败**（当前实现：`createMemoryScope` 抛错 → 该轮以通用错误回复；无"无记忆降级"路径）；scope 目录按需惰性创建（无聊天前不建 `memories/`）。
+- **按协议分端口**：A2A（`MINIPIBOT_A2A_SERVER_PORT`，默认 0=关）与 MCP（`MINIPIBOT_MCP_SERVER_PORT`）独立 bind/token/名单；冲突 fail-fast、监听失败全量回滚；`GET /healthz` 免认证。
+- **统一安全中间件**：恒定时间 Bearer；**非 loopback 绑定无 token fail-closed 拒启**；Origin 校验；跨协议共享并发槽（默认 1，满即拒不排队）；固定窗口限流（60/min）；结构化审计（绝不记 token 原文与请求参数）。
+- **CapabilityCatalog 单一真相源**：仅白名单内 skill 暴露（**空名单=全拒**）；script skill = 哈希 pin 校验；prompt skill = SKILL.md 正文 ≤16KiB + 一次性无工具 LLM；**绝不暴露内置工具/私有记忆/自由 bash/审批面**，无「一键暴露」开关。
+- **A2A**：0.3 JSON-RPC over HTTP；agent-card 双路径；`message/send` 同步终态；消息 `skill <name> <指令>`。
+- **MCP**：官方 SDK StreamableHTTP `/mcp`（无状态 JSON 模式）；工具 `skill_<name>`；**端口 0 时零加载零内存**；MCP 2026-07-28 前向兼容（BRD-021：版本门禁 -32022 / `server/discover` 宿主直答 / 缓存提示注入 / SDK 未知版本头改写；`npm run check:mcp-sdk` 钉 Phase 2）。
+- **mcp-stdio 薄壳**：`minipibot gateway mcp-stdio`（bin 最早分派直跑）stdin↔loopback 纯转发，绝不加载 Pi SDK。
+- token 仅允许环境变量提供（明文写 config.json 拒绝）；`minipibot gateway status` / doctor 体检；测试 `test/gateway/`。
 
-### 日志与临时目录维护（已实现，src/infra/logger.ts + src/ops/tmp-cleanup.ts）
+### 受管工具体系（BRD-008）
 
-- 零依赖轮转文件日志：`<stateDir>/logs/minipibot.log`（当前）+ `.1`…`.N-1`；单文件默认上限 100 MiB、每种日志默认保留 3 个文件，轮转整体位移、**最旧的被删除覆盖**。`MINIPIBOT_LOG_MAX_BYTES`（≤ 100 MiB 硬顶）与 `MINIPIBOT_LOG_FILES`（1..10）可调。
-- 级别默认 `info`，env `MINIPIBOT_LOG_LEVEL`（debug/info/warn/error）控制；默认镜像 stdout（systemd 下 journald 可见）。`log.init()` 之前的调用只输出 stdout，不落盘。
-- **临时目录定时清理**：每天到达 `MINIPIBOT_TMP_CLEANUP_HOUR`（默认 4，本地时区）后随 60s sweeper 执行一次，递归删除 `<stateDir>/tmp` 下 mtime 早于 `MINIPIBOT_TMP_CLEANUP_DAYS`（默认 3 天）的文件/目录树；年轻目录只清老条目、清空后移除；symlink 按自身 mtime 判定、绝不跟随；`MINIPIBOT_TMP_CLEANUP=0` 关闭。进行中的附件与编码工作区文件 mtime 较新，不受影响。
+宿主工具统一「目录 → 投影 → 受管 invoke 收口」三段管道；装配不变量不回退。
 
-### 部署要点（建议值，实施时细化）
+- **目录**（`src/agent/tool-catalog.ts`）：稳定 ID `minipibot/<名称>`；`tools.groups.<group>=off|direct|deferred` 现读；冲突候选撤下；诊断不连外部。
+- **发现**（`tool-discovery.ts`）：SDK 原厂 tool_search 扩展；deferred 激活请求过滤为当前可见集合；deferred 工具经 ctx.executeTool 到达也实时复查资格。
+- **invoke 收口**（`tool-invocation.ts`）：callId+检查点 → audit:requested → authorize → ApprovalGate(kind=managed) → audit → dispatch 检查点 → 最终复查 → 后端；三处强制审计边界任一失败 → audit_unavailable 且后端执行 0；重启恢复恰结算一个终态。
+- **持久原语**：`writeJsonDurable` 三态；受管审计独立轮转 JSONL（尾校验和、排他锁）；受管结果 = tmp/tool-results 不透明 ID + HMAC（跨主体零路径泄漏）。
+- **宿主工具集**（`src/chat/host-tools.ts` + `tool-assembly.ts` 装配单点）：session_search/skills_list/skill_view/skill_manage/clarify/todo_list/tool_result_read/cronjob_manage + delegate_task/task_panel/message_agent + web_search/web_extract + desktop/media/connectors + browser/browser_vault。
+- **MCP 受控装配**（`mcp-assembly.ts`）：config.json `mcp.servers` 单源；缺省 exposure=deferred；宿主守卫在 hook 层收口授权/审批（armed-retry：首调 block 出卡 → /approve 武装 HMAC 绑定 → 原样重发恰放行一次）/审计/熔断；结构变更 60s sweeper 重建生效。
+- **delegate_task** 有界子任务委派（并行度默认 2，第 3 个排队；独立 inMemory 子会话；/stop 贯通）；**task_panel** 私有任务面板（CAS 状态机）；**workflow**（`cronjob_manage`）：模型侧入口 + 原单聊确认启用 + claimOccurrence 唯一键 + 投递状态机。
+- 可观测：`minipibot doctor --tools`（目录矩阵）/ `--tool-audit <callId>`（审计对账）。
 
-- Node 24 LTS 经 NodeSource apt（pi 要求 engines >=22.19；Pi OS 自带 apt Node 太旧；nvm 不适合系统服务；OS 大版本升级后需重装）。
-- 依赖安装：源码部署执行 `npm ci --omit=dev`，再由服务用户执行 `minipibot pi install`。SDK 与 pi-memory 位于 `<stateDir>/runtime`。
-- systemd：**先 Type=simple 起步**（pi 不带 sd_notify，看门狗心跳需应用层自实现，实现后再升级 Type=notify + WatchdogSec=30s）；Restart=always / RestartSec=5（通道终态退出——重连/认证耗尽或被踢下线——依赖它拉起）；内存护栏 MemoryHigh=350M / MemoryMax=450M（见 unit）；硬件看门狗 `dtparam=watchdog=on` + `RuntimeWatchdogSec=10s`。
-- SD 保护：保持 Pi OS 默认 journald volatile + fstab `noatime` + 禁用 dphys-swapfile；进程写盘点均有界——会话 JSONL（重开时检查轮转）、memory 快照、日志（轮转）、tmp 临时文件（每日清理）。
-- 更新流：管理员 `/update` 更新应用、私有 Pi 运行时及 npm 扩展，成功后重启。手工部署见 `docs/INSTALL.md`。
-- 主要风险：断电坏 SD（第一故障源）、OOM 杀进行中会话（聊天会话可从 JSONL 恢复，进行中的一轮会丢）、NodeSource 随 OS 升级损坏。
+### CLI 模块化（BRD-016，`src/cli/`）
 
-### 复用清单（复用原则的落实账本，随实现更新）
+- `index.ts`（main + COMMANDS 注册表 + LOADERS 懒加载）+ `framework.ts`（零依赖解析框架）+ `output.ts`（Out 封套 + 自动脱敏）+ `terminal-chat.ts` + `commands/*`；只做解析/校验/渲染/退出码，业务规则留领域层。
+- 命令树：服务与系统（start/run/stop/restart/status/logs/update/version/service/doctor/pi）、对话（chat/ask）、配置（model/channel/job/hook/config/project/workspace/sandbox/admin）、业务域（skill/memory/session/approval/task/tmp/evolution/reflect/gateway）；**`setup` 100% 兼容别名**；`self-repair` 在 loadConfig 前拦截。
+- 退出码：0 成功 / 1 运行时错 / 2 参数错·未确认·服务存活拒绝 / 3 status 未运行或 doctor 有 error。全局选项须置动词前；任一级 `--help`。
+- **懒加载不变量**：重模块（Pi SDK/serve/WeCom SDK/MCP SDK）仅在命令 run() 内动态 import；冷启动守卫测试钉死轻命令零加载重模块。
+- `ask [提问]` 默认 `--no-tools` + inMemory（纯问答零副作用）；显式 `--tools` 放开 operator 工具面。
+- 破坏性操作经 `confirmDestructive`（非 TTY 无 `--yes` 拒绝）；服务存活时 `session clear`/`memory clear` 等直接拒绝（防内存态与磁盘互踩）。
+- 脱敏单源 `src/infra/redact.ts`；`--json` stdout 恒为合法 JSON。
+- setup 分步向导（TTY）：`minipibot setup` 交互配 provider/模型/角色键/media 计费门，每步即时落盘；非 TTY 保持旧一次性命令行为。
+
+### 记忆与权限策略
+
+**memory（按 chatKey 私有）**
+
+- `@amaster.ai/pi-memory` Mode 2 宿主控制。每单聊一个私有 MemoryStore（`memories/<sanitizeId(chatKey)>/`），MEMORY/USER.md 按当前文件版本生成过滤快照，由 SDK 当轮提示投影注入。更正、删除和新增下一轮生效。**群聊无 memory**。
+- 60s sweeper 检查 SOUL.md/corrections/skills 并回收受影响的空闲会话。单聊记忆文件在模型轮开始时检查版本。记忆变更前按宿主入口规则轮换备份。
+- BRD-011 的 `/memory` 是宿主直答入口（status/list/search/accept/reject/clear 和「记住/更正/忘掉」）。基础模式只向模型提供脱敏 `memory_read`，写路径由宿主独占。历史检索和待确认候选默认关。
+- `MINIPIBOT_MEMORY_ROUTER=1` 或 `memory.router` 启用单聊按需召回（缺省关，需重启）。候选限当前私有范围，以逻辑文件名、短描述和所属文件 mtime 传给无工具选择模型。严格校验返回名单，最多五条，同一 JSONL 分支去重。按需模式撤下全量 `memory_read`，选择为空或失败则本轮无记忆注入。`/memory status` 显示最近召回结果。可通过 `MINIPIBOT_MEMORY_ROUTER_MODEL` 或 `memory.routerModel` 配置文本模型。
+
+**bash 白名单与 shell 安全（用户定则：自由 shell 必须零风险）**
+
+- 单点 `tools/bash.ts`：模式白名单（`*` 通配线性 glob，无正则回溯）+ **不经 shell**（argv 直跑 execFile，无引号/变量/glob 展开）；含 shell 元字符一律拒；**硬拒清单**匹配 argv 全词+basename（`nice dd` 等任意深度包装器均拦）；`..` 穿越拒；超 4096 字符拒；超时 120s SIGKILL；输出截断 2 万字符（超阈值 spill 落盘）。
+- **shell 方言（2026-12 用户拍板：win32 弃 git-bash）**：白名单命令恒 argv 直跑（不经任何 shell）；脚本与命令串执行按平台方言，单点 `src/infra/platform.ts` `resolveShell`/`shellScriptSpec`/`shellCommandSpec`/`checkShellReady`——POSIX 固定 `/bin/bash`（逐字节不变）；win32 = **cmd.exe（ComSpec）** 优先、失效回退 **powershell.exe**。win32 脚本自动 `.cmd` 落盘 + `@echo off` 静默 + CRLF + 尾部 `exit /b %errorlevel%` 显式透传退出码（`scriptFileContent`/`writeCommandBatchFile`）；命令串经临时批处理（`mpb-cmd-*.cmd`，结算后删除）而非内联 `/c` 引号拼接（规避 `%`/换行转义陷阱）；执行前 `checkShellReady` 校验 shell 本体与脚本文件（PATH/ComSpec 缺失 fail-closed 给可读原因）。编码/作业/技能脚本同口径。
+- **敏感目标与硬拒先行且不可经审批放行**；SENSITIVE/HARD_DENY 均 union 语义（env 只增不减）。
+- 注入分档（`assembly.ts` trustFor/chatToolsFor 单点）：admin/终端操作员 = 白名单 bash + a2a + claude_code（审批模式另注入 `run_shell_script`）；TOOLS_FOR_ALL_USERS 普通单聊 = 仅白名单 bash；**群聊恒无工具**（不受任何开关影响）；定时任务 = 白名单 bash。
+- 内置只读免审（`matchesReadOnly` 三层清单：简单只读/子命令白名单/token 守卫）——读文件不付 reviewer/审批；有副作用的命令刻意不收录。
+- 高危运维只以**宿主固定 slash 命令**提供（`src/ops/ops.ts`，内容不经模型生成）：`/update`（git 守卫 + 更新互斥 + 下载/编译/落位/运行时刷新/按部署形态重启，失败回滚）与 `/clear`（清空所有会话+审批 pending）与 `/restart`（先 ack，**触发时懒解析部署形态**：systemd 优雅退出 / 脚本托管执行 restart.sh / 其余 Node 重启器）；仅单聊管理员，宿主直答不经 LLM。
+
+**命令审批（BRD-001 + BRD-014 Smart Approve）**
+
+- 审批模式（`MINIPIBOT_APPROVAL_MODE=admin`）下管理员单聊白名单外命令出审批卡；判决链 = 元字符→硬拒→敏感→白名单→内置只读→**autoAllow（信封/规则）**→**auto-reviewer LLM 判决**（allow 一次/deny 带理由/ask 转卡；副作用后置校验——allow 只对只读成立）→ 人工卡；审查失败一律 ask（fail-closed）。reviewer 判决缓存 10min + 审计留痕。BRD-031 R2：reviewer 的 allow 恒为推断（确定性白名单/只读命中在更早分类器，到不了本层），判决 note 带证据前缀区分「推断·只读形态/推断·无副作用/推断」，prompt 要求指认不出依据就判 ask；deny 无理由（不可核查）fail-closed 转 ask。
+- BRD-001 六项：审批结局回注会话（宿主通知注入）；审批卡宿主直推通道（用户最后看到的卡==pending）；pending 对模型可见注入；作用域放行抗文本方差（规范化匹配，刻意 fail-closed——换文件/加参数必重新出卡）；内置只读免审；落空文案永有解释。
+- **BRD-014 Smart Approve**（`docs/brd/014`，安全不变量不变——敏感/硬拒先行、删除与网络外发永不自动放行）：
+  - R1 执行快照：批准后按 pending 时快照的工作区执行；R2 同步等待 `requestAndWait`（编码子会话原工具调用内 await 决策；挂起上限默认 1，超出回退异步卡；TimeoutPause 暂停轮超时）；
+  - R3 多请求编号队列（`/approve <n>|all`、数字快捷回复 1/2/0）；R4 计划信封（`propose_plan` → 批准注册命令族+路径前缀，链式命令全段校验，TTL 30min）；
+  - R5 结构化副作用判定（`tools/risk.ts` 分段解析——tee/重定向/sed -i 精确判定）；R6 风险分级+影响预览+`/undo`（删除/覆盖写执行前快照，10min 窗口撤销）；
+  - R7 规则学习（同族 7 天 3 批准 0 拒绝 → 建议卡 → `/approve rule` 确认；规则存 config.json）；R8 韧性（到期提醒/`/approve later` 延期/pending 持久化重启恢复）；R9 统计+出卡限流+盲批检测（`/approvals stats`）。
+  - **门禁自改写永不自动放行（BRD-035 R4）**：写门禁载体（`config.json`/`pairings.json`/`approvals-pending.json`/`sandbox-grants.json`/`channels.json`/`models.enabled.json`/`projects.json`——唯一名 basename 命中即判、通用名需 `.minipibot`/`$MINIPIBOT_STATE_DIR` 路径线索；只看写目标，读不受影响）→ `requiresIndividualApproval` 强制人工卡，信封/规则/reviewer/scope 放行全排除（单点 `tools/risk.ts`）；免审批脚本（`run_adopted_skill`）经 `scriptTouchesGateCarrier` 拒并引导显式卡；宿主固定 slash 命令不经门禁链，不受影响。
+  - 配置键：`approval.pendingMax/waitLimit/cardRatePerMin`（schema POSITIVE_INT，需重启）。
+
+**编码委派与执行**
+
+- **委派**（BRD-003，`src/chat/coding-agent.ts`）：privileged 主会话收敛为单一 `pi_code_agent(task)`——宿主建临时 inMemory 子会话挂全套编码工具，workspace 锁内一轮跑完即 dispose（编码过程不进主 transcript）。**workspace 锁同异步链可重入**（AsyncLocalStorage 沿执行链传播；跨链/跨进程 wx fail-fast）。普通单聊/群聊注入 CODING_BOUNDARY_RULES（无执行面、不贴脚本）。编码子会话挂载 `<stateDir>/skills` 技能（read 只读放行、write 拒绝）；任务文本引用已装 skill 时宿主读正文注入委派提示。委派提示头部恒注入**子代理宪法 + 编码纪律五条 + 反捷径披露条款**（BRD-035 R1/R2/R5，单点 `src/chat/worker-charter.ts`——bar 上限/阻塞两分/禁问令/新鲜子代理、prove-it-works 等五条纪律、验证器改动强制披露；claude 引擎 BASE_RULES 前同注入；禁复制文本，标志句被 e2e 装配级断言钉死）。
+- **任务工作单**（BRD-005，`task-workorder.ts`）：`/task run --skill <name>` → SKILL.md Steps 解析 → 工作单卡（task kind 审批）→ 逐阶段委派 + 阶段推送；`/task resume|status|list|cancel`；断点续跑；工作单批准 ≠ 命令豁免。
+- **执行后端**（`tools/coding-backend.ts`）：`local`（默认，宿主 shell 直跑——POSIX bash -c / win32 cmd.exe 批处理，`shellCommandSpec` 单点）/ `wsl`（Windows 经 WSL，Linux 语义）/ `ssh`（远端）；**docker 已移除**（残留配置启动报错）。后台作业 `process_manage`（`tools/job-process.ts`）win32 本地亦支持（命令经 cmd.exe 批处理，临时文件在作业结算时删除；仅非 local 后端拒绝）。
+- **门禁链 + bwrap 沙箱（BRD-004，现行状态）**：门禁链在前（准入：敏感/硬拒扫描 → 只读免审 → 信封/规则 autoAllow → reviewer → 同步等待 → 异步审批卡）+ bwrap 沙箱在后（视图：Linux+bwrap 可用时四层挂载——基础只读系统层→workspace→外部授权 `/ext/<alias>`→敏感遮蔽最后；`MINIPIBOT_SANDBOX=auto|on|off`，macOS 降级 gate-only 并在 /status/doctor 明示）。敏感遮蔽不因授权失效；`request_workspace_mount` 动态授权卡复用三级作用域（once 10min/session 30min/always 持久化 `<stateDir>/sandbox-grants.json`）。
+- **外部引擎 `/code <engine>`**（`tools/external-coding.ts`）：claude 走 BRD-022 Agent SDK；**agy/codex 走官方 ACP SDK**（`tools/acp-client.ts`；config.json `acp.engines` 显式配置 protocol acp|codex-exec，`minipibot setup acp` 配置；未配置时 agy 保持旧 CLI 向后兼容；`MINIPIBOT_CODING_CODEX_BIN` 兜底 codex-exec）；引擎内部命令不经门禁链（既有已知边界，workdir/沙箱挂载表约束）。
+- **claude 引擎交互澄清（BRD-034，`src/chat/clarify.ts` + `src/chat/clarify-cards.ts`）**：交互缝 = SDK 顶层 `mcpServers` in-process server 的 `mcp__minipibot__ask_user` 工具（SDK server 工具免提示经 allowedTools 追加；入参宿主侧 fail-closed 校验；zod 惰性 import 保持懒加载不变量）。澄清服务在 `TaskInteractionStore` 之上加 waiter 层，**不进 ApprovalGate 队列**（审批裸数字 1/2/0 与澄清序号撞车=误批风险；serve-inbound 审批先行、并存时裸数字一律不猜，要求 `/clarify <ID> <序号>` 显式寻址）。ask 四态：answered（同步等待内答复）/ unconfirmed（timeout/cancelled——引擎不得臆测）/ aborted（/stop）/ fallback（等待槽满或单次运行额度用尽——标注假设继续或收尾）；同步等待期间挂起引擎超时计时（deadline 簿记 + suspend/resume，挂起下限 1s）。`/clarify` 直答族（列表/详情/序号/自由答复 `其他：`/cancel）+ 裸数字快捷答复（答最新挂起）；已结算问题可寻址给「此前已答复不重复派发」反馈；无 waiter 答复（pi 路径历史形态）经 `onUnwaitedAnswer` 宿主续投（note+resume）。重启语义：启动时 `expireAbandoned()` 作废全部 `engine:` 前缀挂起问题（waiter 随进程消亡不可复活）。prompt 契约单点 `tools/claude-engine-prompt.ts`（工作约定 + ask_user 纪律 + `--spec` 规格流三节，`---` 分隔任务原文）；`--spec`（需求澄清 → BRD 文档落盘 → BRD 确认卡 → 设计/编码）仅 claude 引擎且澄清通道可用时生效，未确认不进设计/编码。env 三键：`MINIPIBOT_CLARIFY_WAIT_MS`（900000）/`_WAIT_SLOTS`（1）/`_MAX_PER_RUN`（6）——env-only 不进 config.json。doctor `claude-clarify` 体检。
+- **claude_code 工具**（BRD-022，`tools/claude-sdk.ts`）：官方 `@anthropic-ai/claude-agent-sdk` 进程内 query；懒加载（未用零加载）；`settingSources` 显式常量；隔离 HOME 种子凭据；SDK 缺失 fail-open 装配（工具不注入 + doctor 披露），**绝不静默回退 CLI**。门禁缝 `MINIPIBOT_CLAUDE_GATE=1`：撤 Bash 预授权改 canUseTool 接宿主门禁链（reviewer ask 无转人工通道，fail-closed 拒）；默认关。仍绝不随 TOOLS_FOR_ALL_USERS 放开。
+- **编码任务持久化**（BRD-025，`src/chat/coding-task-store.ts`）：非只读编码委派自动建任务记录 `<stateDir>/coding-tasks/<id>.json`（0600 原子写；≤256KiB 上限含裁剪；chatKey 绑定授权——跨主体统一「任务不存在或无权访问」零数据）。记录任务 ID/主体/目标/工作区身份/git 基线/步骤/变更清单（pre·post sha256）/检查点引用/验证证据/剩余工作；受管写入经 journal 记 pending→written 两态，中断后按 sha 三态推断（=postSha 推断已写 / =preSha 未写 / 其余冲突）。**/code 任务子命令**：`status|diff|checkpoints|resume|cancel|rollback`（id 形态 `ct-*` 分派任务流，非 id 参数回落 `/code` 自由任务文本）；**续跑核账**（`resumeCodingTask`）：权限→工作区身份（realpath）→基线漂移（git HEAD）→在途副作用未知→冲突全拦，逐项给可读原因与下一步，`--confirm` 仅放行漂移/未知副作用；只续跑已确认步骤，无确认边界即阻断。**coding_resume** 模型侧工具 + 编码子会话 `multi_patch`（多文件变更集全目标预校验后顺序写，journal 必须 fail-closed）/`checkpoint_manage`（list/preview/rollback 走持久化视图）；检查点回退保留用户后改内容、新建文件只列出不动、实体过 tmp 清理期明示「仅存变更记录无法回退」。保留期 `codingTasks.retentionDays`（默认 30 天，0=关）+ `maxPerChat`（默认 10）每日随 sweeper 清理。
+- **编码经验学习**（BRD-027，`src/chat/coding-experience.ts`，默认关 `codingExperience.enabled`）：完成的编码任务（BRD-025 记录 completed 且带验证证据）在 finalize 后 fire-and-forget 提取经验候选（一次性无工具 LLM，绝不占用聊天轮）——类别 build-test/linkage/environment/failure-handling，含来源（任务 id/人工更正）与验证时间；候选过滤凭据形态/代码围栏/过短（与记忆候选同款 `credentialLike` 防线），**一次执行的令牌、完整日志、无适用范围的猜测不进库**。R2 复用记忆候选确认方式：宿主内存 pending（24h TTL、每 chat ≤8）→ `/experience` 直答候选与已接受条目**分别呈现**，accept <序号> [修改]（修正后接受重捕锚）/reject（去重账本永不再重提）/forget 删除。R3 隔离与注入：记录 `<stateDir>/coding-experiences/<sanitizeId(项目根)>/<sanitizeId(chatKey)>.json`（项目×主体双隔离，跨主体/跨项目零数据）；非只读编码委派 `experiencesPrompt` 注入子会话（≤6 条/≤2KiB），锚=锁文件内容摘要（pnpm-lock.yaml 等十种）+ 项目 HEAD（BRD-031 R3 起双锚），锚漂移**二分**（`classifyAnchorDrift`）：锁文件漂移而代码未变 = 经验过时（标「可能过时：先核实」）；锁文件与代码 HEAD 同变 = 目标语义变更（注入升级标注「目标已变，很可能整体失效」进入修订分析输入 + 宿主 log 留痕，overview 建议修正或删除）并声明「冲突以当前证据为准」——**经验只是提示资料，不改变工具/审批/配置边界**。R4 节奏：同 chat 冷却 60min + 每日 2 次提案 + 规范化去重账本（256 条封顶）；保留期 `codingExperience.retentionDays`（默认 90，0=关）每日 pruner（与任务记录同款低峰去重）。
+
+- **独立代码评审**（BRD-026，`src/chat/code-review.ts`）：`/review` 宿主直答 + 受管工具 `code_review`（privileged 编码面，与 pi_code_agent 同注入面免审批——评审只读无副作用）。目标四形态：空=当前变更（暂存+未暂存+未跟踪）／`--staged`=仅暂存／`--base <引用>`=差异基线／`<提交引用>`=指定提交／`<文件>`=单文件；**范围由宿主 git 采集单点保证**（读取范围与请求一致），报告头部为确定性范围声明（实际基线@sha、三类计数、截断时未读文件清单，差异总量上限 80K 按文件粒度截断）。评审在只读子会话（runPiCodingTurn readOnly，仅 read/ls/find/grep 检索，即用即弃）；R3 输出契约注入提示：发现按严重度排序（文件:行号/触发条件/后果/建议，禁虚构行号），**每条发现必须标注证据等级**（BRD-031 R1：`run-proven`=引用宿主验证回执条目 / `code-pointed`=file:line+触发条件 / `inferred`=显式推断；无标注=报告缺陷，纯猜测不进发现列表），无发现时输出审阅范围/检查局限/未验证项；报告头 = 确定性范围声明 + **证据声明**（`reviewEvidenceDeclaration`：只读评审未运行任何代码，run-proven 只能引用回执——Pi 侧恒无回执时相关测试状态为未验证）；关注面：业务逻辑/异常处理/并发与资源释放/兼容性/测试缺口/Pi 资源影响。测试覆盖以宿主验证回执为准（读 `<stateDir>/tmp` 回执 fail-open，未启用 BRD-023 时明示「未验证」）；BRD-035 R3：评审提示增证据正面标准（「核实过」=亲读 file:line 上下文或引回执）+ **Dropped 清单（必给）** + 首行三值终态 `结论：PASS/ISSUES/BLOCKED`（末行 `评审结论` 保留对应）；`delegate_task` spawn 结果同口径（`[验收 <acceptance>·三值]`，宿主映射单点 worker-charter.ts）。评审回执落盘 `tmp/reviews/`（随 tmp 清理）。可选独立模型角色 `models.review`（env `MINIPIBOT_REVIEW_MODEL`，`model set-review` 写 config.json）；`review.afterCoding`（env `MINIPIBOT_REVIEW_AFTER_CODING`，缺省关）编码验证成功后自动评审当前变更，与编码串行（workspace 锁）。
+
+- **Shell 运维任务执行与验收**（BRD-028，`src/chat/shell-task.ts`）：受管工具 `shell_task`（privileged 管理面）——模型一次提交结构化多步任务（goal ≤500 字、≤8 步、command/script 二选一、dependsOn 先决、受限 check：output-contains/exit-zero/numeric-ge|le（label+target±unit，正则禁用），fail-closed 解析）。**统一启动器**（`tools/shell-launcher.ts` `launchValidatedCommand`）：直跑与审批后执行共用同一 argv 直跑路径（不经 shell 解释），结构化 exitCode/aborted/killed/truncated——退出码非零/信号终止/截断绝不判成功。八类结果判定（verified/acceptance_failed/executed_unverified/partial/not_executed/launch_failed/exec_failed/terminated）**单终态一次写入**（先到先得不被覆盖）；诊断任务构造性零变更（每步必须 matchesReadOnly）；verifyCommand 过只读门禁（curl 等拒后保留未验证项，不虚报）；只读步超时原预算内自动重试恰一次；硬拒/敏感/无审批通道 → not_executed + 明示禁止换工具拆段重试；脚本审批卡只出一次、超时 → terminated + 核对现场；任务 ID `st-*` 跨主体零数据（chatKey 绑定）。记录 `<stateDir>/shell-tasks/<id>.json`（fail-open、保留 30 天每日随 sweeper 清理）；等待审批步由 serve-approval `onOutcome` 全局对账结算（deny/expire → not_executed）。R7 结论四段渲染（结论/关键数值/未完成项/下一步）。R8 任务面板接入（/shell status|stop）P1 延后。
+
+- **任务复盘与建议分流**（BRD-029，`src/chat/task-reflection.ts`，默认关 `reflection.taskReflection` / env `MINIPIBOT_TASK_REFLECTION`）：Shell 任务终态（BRD-028 store `onTerminal`，进程内同终态重放只计一次）→ TaskPerformance 证据（**TaskTrace/TaskPerformance 扩展 shell 主体**——owner 强制绑定 chatKey 私有记录，禁全局聚合；TaskFailure 扩展 goal-unmet/unverified/denied/cancelled/launch-failed，denied/cancelled 单列不是待消除失败；证据只存脱敏目标标签+检查标签+终态+计数，**绝不存命令原文/脚本/输出**）。每日低峰（postmortemHour 后）跨进程认领复盘：同目标分组 → 14 天 ≥3 次已验证只读流程 → 私有 Skill 提案（一次性无工具 LLM，**全进程每日 ≤2 次模型调用**、每次 ≤8 条摘要/4000 字符，命中才调用；经 `SkillReflection.offerExternal` 沿用 /skill adopt|skip|never 与每日提案上限）；7 天 ≥2 次同类未达成 → 运维建议（零模型调用，7 天冷却）；拒绝/中止/未验证单列零推送。R6 `/evolution feedback <任务ID> <有用|需要修正> [说明]`（按任务 ID 关联，一任务一份有效反馈，补充评价不覆盖宿主事实）；R7 `/evolution summary`（本会话摘要：处理数/单列过滤原因/待决/已采纳）+ `/evolution pause|resume`（暂停自动分析不影响执行与手动管理）。R1：企微形态补齐 corrections 传入会话装配 + `/correct` `/evolution` 命令注册（终端原已有，双入口同权）。状态 `<stateDir>/task-reflection.json`；sweeper 60s 驱动 `maybeRun`。
+
+**脚本与技能**
+
+- `run_shell_script`（审批模式管理员单聊）：模型提交完整 shell 脚本（≤16KB；**win32 按 cmd/PowerShell 方言编写**）→ 审批卡 → 0600 临时脚本按平台方言落盘执行（POSIX `.sh` / win32 `.cmd`，`@echo off` 静默；超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行（`classifyScript` 按平台分类器）。
+- `run_adopted_skill`：反思采纳时提取脚本围栏（POSIX ```bash/```sh；win32 优先 ```cmd/```powershell、回退 bash）落盘 `script.<sh|cmd|ps1>`（按当前平台）+ sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。接入版本库（BRD-030）后经 `resolveVersion` 解析该 chatKey 生效版本的固化脚本（按版本内容哈希 pin），结果经 `scriptOutcome` 记录验收（subject=skill 版本）。
+- **skill 反思**（`skill-reflection.ts`）：轮数节奏（默认 20 轮）+ 复杂轮轨迹复盘（≥15 工具调用）双车道 → 提案推送 → `/skill adopt|skip|never`；提频三道闸（轨迹冷却 120min/每日 2 提案上限/skip 冷却 24h，全部热键）。反思提示注入已安装 skills（name+description），与已有 skill 同名/近名的提案跳过（换名/拆子步骤也不重复提案）。`/skill install <目录|git URL>`：宿主固定动作（clone/复制、frontmatter 校验、同名冲突拒、SHA-256 指纹报告）；仅 admin/operator。**已安装 skill 固化（solidify）**：带固定脚本的已安装 skill 在安装/启动/解析时自动登记 sha256 pin（`<stateDir>/skill-proposals.json` solidified 表；pin 不一致=漂移不自动覆盖，`/skill solidify <name> [--refresh]` 显式刷新并同步采纳条目旧 pin）——`run_adopted_skill` 免审批执行已采纳/已固化脚本（内容漂移即拒；敏感/硬拒扫描仍生效）；gateway 暴露面维持仅采纳 skill（BRD-015 fail-closed 语义，不做隐式固化）。
+- **Skill 版本生命周期与效果评估**（BRD-030，`skill-evolution.ts` + `skill-versions.ts`，serve/cli 双入口接线）：版本库 `<stateDir>/skill-versions.json`（单文件 ≤4MiB，128 skills × 8 版本，工作流版本 pin 绑定 ≤32）。
+  - 生命周期 draft→trial→enable：`/skill adopt` 经 `stage` 钩子**暂存私有草稿版本**（不再直接发布；`skill-staged` 入账本）；`/skill draft <名>` 展示与生效版差异（LCS 行级 diff）/证据来源/验收规则/撤销方式；`/skill trial <名> <样例>` 试跑——提示型=一次性无工具会话按草稿执行+验收检查；**固定脚本=管理员单聊单独审批**（`requestScriptTrial`；无审批通道 fail-closed 拒，终端零脚本试跑）；**无有效验收规则试跑被拒**（fail-closed，不标已验证）；`/skill enable <名> <版本>` 显式启用已试跑版本（activate 只放行 tested；脚本启用时明示授权范围：按内容哈希免审批、不全局分享、不进定时工作流、硬拒/敏感仍生效）。
+  - 修订与下线：`/skill checks <JSON>` 定义验收规则（变化→新版本、旧试跑失效）；`/skill rollback` 回退上一生效版（只切指针，不撤历史外部影响）；无旧版 `/skill archive` 归档（工作流绑定保留、会话调用禁止）；`/skill share` 全局候选（admin/operator、脚本禁全局）；`/skill versions|draft|stats|feedback|review` 版本列表/草稿/按版本统计（BRD-030 §4 口径：正式达成率=已验证/已启动、取消/拒绝出分母单列、trial 单列、retry 顶替同任务 scheduled、中位耗时/首次即过辅助指标、同主体多版本新旧对比——各取最近 10 次正式运行、任一 <5 次证据不足、新版达成率低于旧版随行给回退建议）/反馈（绑定运行 ID，一运行一份）/复核提示（30 天闲置或 reviewDue）。
+  - 运行记录与修订分析：`/skill run` 与工作流运行经 `runWorkflow` 按绑定版本执行（无绑定语义不变）并记录 TaskPerformance（subject kind=skill/workflow，owner 绑定 chatKey；跨主体零数据）；每日低峰 `maybeDailyReview` 按 TaskPerformance 复核信号（连续 2 次失败/同类纠正，游标先行防重放）——**skill 主体先走回退建议车道**（存在更早版本且其正式达成率严格更高（双方各 ≥5 次正式运行，§4 口径）→ 确定性推送回退建议，零模型调用、不自动回退，环境变化提示先行），无对照数据再走一次性无工具 LLM 最小修订 → 暂存新版本 notify（**不自动启用**）；workflow 主体推复核建议卡（零自动变更）。账本事件 skill-staged/enabled/rolled-back/archived（R8：`/evolution forget` 只删记录不撤销对象）。关停 `close()` 中止在途分析并等待结算。
+- **自我进化**：SOUL 人格（SOUL.md 注入）+ 纠错学习（每 N 轮自动提取 + `/correct`）+ 能力自述（实际注入工具×技能×记忆）+ 承诺跟踪（到期主动推送）+ 失败复盘（每日低峰）+ 进化账本（evolution.jsonl 可回滚）。宪法约束：进化产物全部是提示层/数据层，不可触碰工具/审批/配置；自动学习 notify 用户。
+
+**能力说明与输出规范**
+
+- CAPABILITY_HINT：无工具会话（群聊/普通单聊）注入能力边界——不得编造实时信息、不得把可执行脚本交给用户、引导配对。
+- SHELL_OUTPUT_REPORT_RULE：skill / CLI / shell 执行结果原样进模型上下文，但**给用户的回复只给关键摘要**——不返回原始 JSON/完整 Markdown 原文，不展示临时结果/中间文件/临时路径（例外：用户明确要原始输出）；审批直答宿主侧同纪律（成功只发简短回执，失败只补关键摘要行，输出经 modelResult 进结局 note；摘要自动剔除 /tmp 等临时路径）；bash/script/skill_view/shell_task 工具 promptGuidelines 同步要求。
+- `/status` 含 Trust 行（信任档位自查）；memory 初始化失败会使该单聊本轮失败（scope 目录惰性创建）。
+
+### 日志与临时目录
+
+- 零依赖轮转日志 `<stateDir>/logs/minipibot.log` + `.1..N`（默认 100MiB×3）；级别 env 控制；默认镜像 stdout。
+- **工具结果溢出落盘**（`src/infra/spillover.ts`）：超 `MINIPIBOT_TOOL_RESULT_MAX_CHARS`（100K）原文落 `tmp/spillover/`（3 天过期），上下文留桩；写盘失败回退纯截断。
+- **tmp 清理**（`src/ops/tmp-cleanup.ts`，BRD-018）：每日 `MINIPIBOT_TMP_CLEANUP_HOUR`（默认 4）清 mtime 早于 3 天的 `<stateDir>/tmp`；symlink 绝不跟随；STRUCTURAL_ROOTS 八容器绝不整树删除（新生产者准入契约 + 扫描守卫 `test/ops/tmp-cleanup-ledger.test.ts`）；容量护栏 `tmp.maxTotalMiB`（热键，默认关——超限按 mtime 升序驱逐，无新鲜下限的最后手段阀门）；CLI `tmp status|clean`（默认 dry-run）；doctor tmp 体检。
+
+### 反思驱动自我修复（BRD-012，`MINIPIBOT_SELF_REPAIR=1` 开启）
+
+设计原则：**宿主做调度器与看门人**（诊断/Issue 仓库/worktree/门禁/红线/事务/重启/回滚全宿主代码），模型只在 analyze/fix 两阶段干活；与 /update 共用 `withRuntimeLock` 互斥；不新增常驻进程。
+
+- **诊断流**（`src/infra/diagnostics.ts`）：events.jsonl（脱敏、256KiB 轮转）；采集点：轮次异常/工具熔断/编码委派失败/工作单失败/非正常退出/显式上报。
+- **反思分流**（`self-repair/reflection.ts`）：每日低峰或 `/reflect now` → 一次性无工具 LLM 三路分流：behavior（建议规则）/ ops（排查建议）/ code-defect（结构化 Issue）；Issue 仓库同指纹合并、dismiss 冷却。
+- **修复编排**（`self-repair/repair.ts`）：`/reflect fix <id>` 闸门 1 → worktree 隔离修复（analyze 只读 → fix 聚焦最小改动）→ 宿主确定性门禁（build→test，≤2 次自修重试）→ 红线扫描（受保护路径标红禁免审）→ 闸门 2 审阅卡（kind="repair"，diff+门禁+安装计划+回滚基线）→ 原子安装（源码 ff 合入 / 二进制备份替换 / 外部项目 cmd）→ 受控重启。**失败前证据（BRD-035 R8）**：fix 阶段前探针（worktree 基线态跑一次 test 命令，预算 ≤ 剩余 1/3 且 ≤300s，脱敏 ≤10 行）记入记录 optional `failingBefore`（fail-open；审阅卡/patch 消息缺失时明示「未采集」）；评审对修复类差异缺失该证据时声明「无失败前证据」。
+- **防变砖**：事务单 active.json + boot-ready 握手 + `scripts/boot-guard.sh` 看门狗（超时 → boot-rollback → 重拉服务）；重启后验收（doctor+通道健康+定向回归）失败自动回滚基线。
+- **治理熔断**：每日配额 3（真实发布才扣）、同指纹上限 2、连续 2 次回滚冻结（`/reflect resume` 解冻）；`/reflect rollback` 人工回滚。self 项目默认 **patch-only**（仅交付分支与补丁，不自动安装）。
+- 项目注册表 `<stateDir>/projects.json`（`setup project` 管理，模型不可改写）。
+
+### 跨平台支持（BRD-013 + BRD-032）
+
+- **平台抽象层**（`src/infra/platform.ts` 唯一来源）：executable/spawnSpec 解析（win32 默认读 `PATH`/`PATHEXT` + cmd.exe 引号规则）、**shell 方言单点**（`resolveShell` ComSpec→PowerShell 兜底；`shellScriptSpec`/`shellCommandSpec`/`checkShellReady`/`scriptFileExt`/`scriptFileContent`/`writeCommandBatchFile`，win32 弃 git-bash）、killTree、owner 权限（win32 跨语言 SDDL 优先 + icacls 兜底）、nofollow 打开（分隔符与盘符归一）、原子替换（win32 退避）、mergeEnv（win32 大小写去重）、syncDirIfSupported（持久化/审计目录 fsync 降级单点收口，doctor `win-durability` 明示）、编码 env 最小白名单（win32 PATH 追加 git cmd 段，`windowsGitCmdDir` 标准位置→git-bash→PATH 三路解析）、processIdentity（修 pid 复用盲杀）、路径互转与外部依赖按平台安装提示。**除白名单与测试外禁读 `process.platform` 及硬编码 `/bin/bash`、`/bin/sh`**（`test/infra/platform-guard.test.ts` 扫描守卫）。
+- **门禁平台化**（`tools/guard-defaults.ts` 单点）：硬拒/敏感/白名单/只读清单「通用 ∪ 平台专属」；Windows 分类器 `\` 合法分隔符、剥 .exe 等；`shell-launcher`/`job-process` 均走平台层解析、代码页解码与 `killTree`。
+- **服务托管与跨平台脚本**（`service-install.ts` + `scripts/`）：systemd / launchd / 任务计划程序 / daemon；**控制通道**优雅关停（POSIX unix socket / win32 命名管道 + token，含 `start.ps1` 优先走控制通道）；pid 文件 `<pid> <identity>` 身份校验。`/restart`/`/update` 末尾按部署形态分发（含 Windows `schtasks`、`start.ps1` 托管与平台分集 `OPS_SCRIPTS`），**触发时懒解析**；`boot-guard.mjs` 提供跨平台自修看门狗（POSIX 留 `boot-guard.sh` 纯 shell 兜底）。开发/构建脚本以 `dev.mjs`/`dev-deps.mjs`/`build.mjs` 为单一真相源（`.sh` 薄包装转发），`package.json` `test`/`dev` 零 POSIX 内联语法，`install-windows.ps1` 保持默认 SSH（支持 `-RepoUrl`）+ UTF-8 BOM + `>=22.19` 校验 + `pi install`。
+- **编码面**：Windows 原生默认关闭（`MINIPIBOT_CODING_NATIVE_CONFIRM=1` 显式开放）；wsl 后端探测失败 fail-closed 不回退。
+- 体检：doctor 平台分组（服务后端/沙箱能力/控制通道/win32 专属含 `win-durability`）；`/status` Platform 行。
+- 定案：Windows 服务=任务计划程序零依赖；macOS 沙箱=gate-only（**用户定则不用 docker**，容器后端不做）；状态目录 `~/.minipibot`；**win32 shell 方言 = cmd.exe（ComSpec）优先、PowerShell 兜底，弃 git-bash**（脚本/命令/作业/编码同口径，见「bash 白名单与 shell 安全」）；官方 Docker 镜像不做。
+
+### 部署要点
+
+- Node 24 LTS 经 NodeSource apt（OS 自带太旧）；`npm ci --omit=dev` + `minipibot pi install`（SDK 与扩展装 `<stateDir>/runtime`，stage 冒烟后原子激活）。
+- systemd：Type=simple 起步；Restart=always/5s（通道终态退出靠它拉起）；MemoryHigh=350M/MemoryMax=450M；硬件看门狗。
+- SD 保护：journald volatile + noatime + 禁 swap；进程写盘点均有界（JSONL 轮转/memory/日志轮转/tmp 每日清理）。
+- 更新流：`/update` 更新应用+私有运行时+扩展后按形态重启；自修启用时 start.sh/systemd ExecStartPost 拉起 boot-guard 看门狗。
+- 主要风险：断电坏 SD（第一故障源）、OOM 杀进行中会话（聊天可从 JSONL 恢复，进行中一轮会丢）。
+
+### 复用清单（复用原则的落实账本）
 
 | 能力 | 方案 | 说明 |
 |---|---|---|
-| 跨会话 memory | **复用扩展 `@amaster.ai/pi-memory@^0.1.42`（已集成，e2e 验证）** | Mode 2 宿主控制，每 chatKey 私有 MemoryStore（`stateDir/memories/<sanitizeId(chatKey)>/`，单聊才有，群聊无）；`memory_*` 工具 + `appendSystemPrompt` 快照注入；快照只在 `store.loadFromDisk()` 重建——写类工具成功后宿主刷新（`src/chat/memory.ts` 包装层）；后台 extraction 默认关（`MINIPIBOT_MEMORY_EXTRACTION=1`），开启时每 5 turn 经 `turn_end` 驱动、用主模型。**为什么不换 pi-memory@0.4.2（jayzeng）**：它是 extension 单例设计（模块级全局 MEMORY_DIR，无 per-scope 概念），多用户并发聊天会互串；qmd 语义搜索依赖外部二进制，与 2GB 内存预算冲突；其 systemPrompt 注入走 extension hook，与最小装配（noExtensions）冲突 |
-| 压缩 compaction | **SDK 内建（已启用兜底）** | `SettingsManager.inMemory({compaction:{enabled:true}})`；短会话主要靠 dispose，compaction 仅兜底 |
-| Session 管理 | **SDK 内建 + 宿主路由（已实现）** | 聊天 = `SessionManager.continueRecent` 持久 JSONL（`stateDir/sessions/<净化 chatKey>/`）+ TTL dispose 释放资源、重开恢复上下文；定时任务 = `SessionManager.inMemory()` 即用即弃；重开时超 `MINIPIBOT_SESSION_MAX_BYTES` 轮转 `chat.old`（非实时硬限） |
-| 权限 | **自研白名单（已实现，e2e 验证；pi-permission-system 评估后未引入）** | **SDK 无内建 per-call 审批**（headless 无审批 UI）。pi-permission-system@0.8.0 评估结论：其 `ask` 政策在无 UI 时降级为 block（headless 下等于全拒，Bot 场景不可用）；`allow/deny` 政策能用但与自研白名单等价且更重（660KB、含 TUI dialog/设置面板）。自研：内建工具全关（`noTools:"builtin"`）；bash：管理员单聊（或 TOOLS_FOR_ALL_USERS）+ 运营者定时任务注入 `run_whitelisted_command`（模式白名单 + 直接 argv 无 shell（元字符拒绝）+ 超时 + 截断，`tools/bash.ts`）；群聊无 bash。交互式审批已评估（2026-11）并按用户 shell 安全原则**否决**：自由 shell 必须零风险、不设审批层——白名单之上再叠敏感目标硬拒与硬拒清单（`classifyCommand`），高危运维以宿主实现的固定 slash 命令提供（`/update`、`/restart`，`src/ops/ops.ts`，仅单聊管理员、宿主直答不经 LLM） |
-| 定时调度 | `src/ops/scheduler.ts` 与 `src/ops/workflow-scheduler.ts` | 应用进程内调度。本机 `jobs.json` 保留原间隔任务及旧 jobs.yaml 兼容。企微工作流支持每天、每周、间隔三种频率，启用后串行运行，启动前持久化下一次触发时间 |
-| 企微通道 | **官方 `@wecom/aibot-node-sdk@^1.0.7`（已集成）** | AI Bot WebSocket 长连接，纯出站（NAT 友好）；SDK 承担认证/心跳/退避重连；上层 `WeComBotClient`（`src/channel/wecom.ts`）做 msgid 去重、Markdown 分帧（≤20480B）、瞬断交 SDK 重连、终态（重连/认证耗尽或被踢下线）退出交 systemd。弃用早期自研 KF sync_msg 轮询方案 |
+| 跨会话 memory | `@amaster.ai/pi-memory@0.1.47`（Mode 2 宿主控制） | 不换 pi-memory@0.4.2：extension 单例无 per-scope、qmd 依赖外部二进制、hook 注入与最小装配冲突 |
+| compaction | SDK 内建 | `createSessionSettings` 单源；短会话靠 dispose，compaction 仅兜底 |
+| Session 管理 | SDK 内建 + 宿主路由 | 聊天 continueRecent JSONL + TTL dispose；定时任务 inMemory 即用即弃 |
+| 权限 | 自研白名单 | pi-permission-system 评估后未引入（headless 下 ask 降级全拒、allow/deny 等价但更重） |
+| 定时调度 | `src/ops/scheduler.ts` + `workflow-scheduler.ts` | 进程内调度 |
+| 企微通道 | 官方 `@wecom/aibot-node-sdk` | WebSocket 长连接；弃用早期自研 KF 轮询 |
+| MCP Server | 官方 `@modelcontextprotocol/sdk` | 懒加载——端口 0 零加载；Pi RSS 增量待实测 |
 
 ## 验证状态（重要：勿把估算当实测）
 
-- **已验证（macOS，Node v26.13.1）**：`npm run build` 类型检查通过；`npm test` 全绿（数量不写入文档，避免过时）；离线冒烟（`MINIPIBOT_WECOM_ENABLED=0` + 临时 stateDir 子进程）确认文件日志落盘、memory 惰性初始化（无用例前不建 memories 目录）、SIGTERM 优雅退出（exit 0）。
-- **已验证（Windows 开发机，Node v24.12）**：tsc 干净；本机存在 15 个环境性失败（EPERM symlink、0600/0700 文件 mode、claude CLI ENOENT、hooks argv 等），经干净 HEAD 对照复跑确认为 Windows 限制而非回归；新增特性域（tool-breaker / pairing / script-shell / router /thinking / session 熔断与档位 / e2e 配对与脚本注入 / exec-reviewer / skill 反思与采纳脚本 / 编码 bash 门禁去沙箱）全绿。
-- **集成 e2e（`test/e2e.test.ts`，真实 SDK 装配、无网络）**：单聊注入 `memory_*` + `run_whitelisted_command` 且内建工具不暴露；群聊无任何工具；系统提示含记忆快照（写后刷新），无 memory 时不注入；白名单 bash 在真会话工具上放行/拒绝；配对管理员（pairings.json 并集）即时生效且 `run_shell_script` 仅审批模式管理员会话注入（含 system prompt 引导断言）+ `run_adopted_skill` 同范围注入；`/thinking` 在真实会话即时切换；skill 反思闭环（提案→采纳→新会话自动加载）与 run_adopted_skill 免审批全链路（含围栏草稿采纳、哈希绑定、篡改拒绝）真会话验证。去沙箱后编码 bash 门禁（敏感/硬拒文本拒绝进工具结果、无 reviewer 出审批卡、/approve 放行执行）真会话验证。自我进化 e2e（SOUL/时间/纠错规则/能力自述进系统提示、attach 自动提取、账本留痕）真会话验证。集成判断方法：新增集成能力时必须在 e2e 加装配级断言（工具可见性 + system prompt 内容），库接缝单测不算数。
-- **未连接真实企业微信**：通道与 SDK 交互经 fake transport 做单元测试，真实智能机器人凭据/联通性未验证。
-- **未在树莓派上运行**：上文资源预算表与 systemd 护栏数值，除 macOS 的 SDK import RSS（92.5MB 实测）外均为估算/建议值；对外表述不得写成 Pi 实测。
-- **上机待办三点实测**：import 后 RSS、10 轮会话后 RSS、峰值 RSS（systemd MemoryCurrent + process.memoryUsage() 打点）。
-- **对抗性安全评审（2026-11-29，src/ 全量 + delta 复核）**：无 critical；门禁顺序/bash 分类器/msgid 去重经对抗推演无绕过；默认配置无可达注入→shell 提权路径。已修复并经复核确认 CLOSED：**HIGH** claude_code+TOOLS_FOR_ALL_USERS 组合（全员放开收敛为仅白名单 bash，复核确认无绕回 adminExtraTools 的路径）；MED 硬拒 basename/busybox 绕过（含 `/bin/busybox dd` 路径限定形态）、`..` 穿越、**白名单匹配改线性 glob（`globMatch`，无正则回溯——旧 `*`→`.*` 翻译实测 2 通配×4KB 输入阻塞事件循环 ~36s）**、.env 密钥断链（并入 process.env）、/update 无互斥、活跃会话 JSONL 无界增长（sweep 超限 retire，复核确认不丢消息/不双 dispose）、claude_code busy 锁早返回泄漏、共享装配 sessionManager 创建移入 try（防 SD 满时泄漏 memory scope，delta 复核新发现）；LOW 关停 jobsInFlight 失败转 unclean、群聊 /model 可切共享会话、execFile 仅 SIGTERM 悬挂（改 SIGKILL）、/update stderr 伪 markdown（代码围栏）。**已知未修（记录在案）**：pid 复用误判 live/盲杀（recovery/service，需进程身份校验）；模型回复 markdown 直通（聊天 UX 固有，token 上限兜底）；selectedModels 按 chatKey 有界增长（保留 TTL 重建恢复特性）；**/update 互斥为进程内**——服务进程与 `minipibot chat` 终端进程并发触发互不可见（调试场景，避免双开）；SIGKILL 后继承管道的孙进程理论上可延迟 stdio close（默认白名单四条命令不产孙进程）。已销项：`nice dd` 包装器绕过硬拒（2026-11-29 硬拒改 argv 全词+basename 探测修复，回归测试 pin 扩白名单场景）；DENY 类配置 replace 语义（改 union——env 只增不减，补「追加意图不可缩小默认保护」测试）。
+- **已验证（macOS）**：`npm run build` 干净；全量 `npm test` 全绿（数量不写入文档避免过时）；离线冒烟（`MINIPIBOT_WECOM_ENABLED=0`）确认启动/日志/SIGTERM 优雅退出；compaction 行为级全链路脚本 `npm run verify:compaction`（真实 LLM，产生计费，**实机冒烟尚未跑**）。
+- **已验证（Windows 开发机）**：tsc 干净；本机 15 个环境性失败（EPERM symlink、文件 mode、claude CLI ENOENT 等）经干净 HEAD 对照确认为平台限制非回归；`pi install` 全链路可用（npm 直跑 npm-cli.js、junction 指针、replace-registry-host=never）。
+- **集成 e2e**（`test/e2e*.test.ts`，真实 SDK 装配、无网络）：工具可见性/system prompt 内容/审批闭环/编码门禁/选项 A 路由/进化注入等装配级断言。**集成判断方法：新增集成能力时必须在 e2e 加装配级断言（工具可见性 + system prompt 内容），库接缝单测不算数。**
+- **未验证**：真实企业微信联通（SDK 交互经 fake transport）；**未在树莓派运行**（资源预算与护栏数值除 macOS SDK import RSS 92.5MB 外均为估算，不得表述为 Pi 实测）；MiniMax 真实端点联通（fetch 注入测试口径）；真实局域网 MCP 客户端（仅 loopback 验证）。
+- **实测记录纪律（BRD-031 R4）**：上机实测/性能数字采纳七问清单（见 `deploy/onboard-verify.md`：limiter、两侧调优对齐、算术界、错误计数、≥5 次交替 A/B 取中位与极差、端到端占比、工作确实发生）；实测记录必须带**单位+次数+波动范围+limiter**，缺任一项按「不可测差异/inconclusive」表述，不得表述为实测结论。
+- **对抗性安全评审（2026-11-29）**：无 critical；已修复项与**已知未修**（markdown 直通固有；selectedModels 有界增长；/update 互斥为进程内；SIGKILL 后孙进程 stdio 理论延迟）记录在 git history 与原评审文档。
 
-## Git 工作流与部署
+## 开发守卫规范（BRD-031 R5 + BRD-035 R7）
 
-- 远程：`git@github.com:jonyangx/MiniPiBot.git`。日常开发在 **develop** 分支，稳定后合入 main；develop 目前仅本地存在，首次推送用 `git push -u origin develop`。
-- 开发在 macOS 本机进行，设备端验证部署到树莓派：git 同步后以 systemd 服务方式常驻（详见「部署要点」与 `deploy/minipibot.service`）。
-- 本仓库位于多项目工作区 `/Users/jon/opensource` 内；父目录另有独立 git 仓库（origin 指向 claude-evolver），两者互不相干，勿混淆。
+- 新增检查/守卫测试（schema 校验、扫描守卫、回执对账等）必须在**真实历史错误**上失败过才算落地：提交时附该检查捕获的那次错误的复现证据（测试用例或 issue 指针）。没抓过真错误的检查是装饰。
+- 同类错误**发生两次才算一类**（一次是事故，两次是模式）；单次错误先修复本身，重复出现再建守卫。
+- 修复优先级（从高到低）：**架构消除 → 类型强制 → lint/CI（错误信息点名替换方案）→ 行为测试 → 文档最后**（agent/开发者会跳过文档，但跳不过 lint）。能用结构防住的不写更多文字；例外写在违规行旁并带理由与期限。
+- 每条规则注明**执行者**（lint / 测试 / 评审 checklist / 人）——无执行者的规则标记「仅约定」；规则文本与执行者必须成对出现（对照表纪律）。
+- 无强制的规则**复发即提级**：同一违规第二次发生时，必须配强制（lint/测试/守卫）或升级红线，不得第三次口头重申。
+- 结构已消除的错误（类型/lint 使其不可再发生）→ **删除**对应的行为测试与规则文本——规则留下的唯一理由是「它还能再发生」。
+- 纠正日志记「发生了什么 + 判据」，不记叙事故事；文档同一事实只写一处，**绝不留重复散文**（改一处漏一处的温床）。
 
-## 构建 / 测试
+## Git 工作流
 
-技术栈：TypeScript **erasable 语法**（禁 enum/namespace/参数属性），Node strip-types 直接运行（>=22.19，Pi 上装 Node 24 LTS）。
+- 远程 `git@github.com:jonyangx/MiniPiBot.git`；日常开发在 **develop**，稳定后合入 main。
+- 开发在 macOS 本机；设备端验证部署到树莓派（systemd 常驻，见「部署要点」与 `deploy/minipibot.service`）。
+- 本仓库位于多项目工作区 `/Users/jon/opensource` 内；父目录另有独立 git 仓库（origin 指向 claude-evolver），互不相干勿混淆。
+- 提交消息末尾加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+
+## 构建与测试
 
 ```bash
-npm install        # 应用依赖及类型检查、测试依赖
+npm install        # 依赖
 npm run build      # tsc --noEmit 类型检查（必须过）
-npm run build:bin  # 构建独立二进制 dist/minipibot（需 bun；macOS 自动 ad-hoc codesign）
-npm test           # node --test test/（wecom / session / router / bash / scheduler / memory / logger；session 等含真实本地 SDK 装配用例，非全部 fake）
-npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器（env 见 src/config/config.ts）
+npm run build:bin  # 独立产物 dist/minipibot（node shebang JS 全平台单文件 ~3.6MB；bun 仅构建期打包器；Pi 端 /update 重编译需要）
+npm test           # node --test（含真实本地 SDK 装配用例，非全部 fake）
+npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
-- 跑单个测试：`node --experimental-strip-types --test test/wecom.test.ts`
-- 模型配置：`minipibot setup`（无参列表 / `--set <provider> <modelId>` / `--add-provider <name> [--base-url URL] [--api-key KEY]` / `--add-model <provider> <modelId>` / `--copy-global [--overwrite]` / `--remove <provider>`）；可配置多 provider / 多 model；**生效列表 `<stateDir>/models.enabled.json`**（`{"models":["provider/id",...]}`）：`--set` / `--add-model` 同时写入，`--copy-global` 只复制目录不自动生效；会话内 `/models` 查看生效列表（enabled ∪ 默认模型；enabled 缺失/为空回退整个 models.json 目录），`/model <provider>/<modelId>` 切换（仅限列表内；终端与企微均可用，选择按 chatKey 记忆，TTL 重建后恢复），`/thinking [off|minimal|low|medium|high|xhigh|max]` 切换思考档位（即时生效、按 chatKey 记忆、TTL 重建恢复，群聊拒绝）；`/status` 直答会话状态（Session ID/创建与最近活动时间/模型/上下文用量与窗口百分比/累计计费 tokens 与成本/活跃会话数与排队消息/通道连接状态——只读聚合，单聊群聊均可用）
-- 通道配置：`minipibot setup channel wecom`（查看，掩码+来源）/ `setup channel wecom --bot-id ID --secret SECRET [--notify-chatid ID] [--enable | --disable]` / `setup channel wecom pair <配对码>`（完成配对：绑定发起配对请求的 userid 为管理员并打印，码一次性、10 分钟有效）；**主存储为 `<stateDir>/channels.json`（与 pi 配置一致的 JSON 格式，600 权限，启动自动加载，支持 `"$ENV"` secret 插值，迁移期兼容读旧 channels.yaml），同时同步 `<stateDir>/env`**；配置优先级：真实环境变量 > `.env` > channels.json > state/env > 默认；doctor 可验证生效值
-- 定时任务配置：`minipibot setup job`（列表）/ `setup job add <name> --every <1h\|30m\|90s\|ms> --prompt <文本>`（添加/覆盖）/ `setup job remove <name>`；写入 `<stateDir>/jobs.json`（迁移期兼容读旧 jobs.yaml），重启服务生效，结果经 `WECOM_NOTIFY_CHATID` 推送
-- 钩子配置（hooks）：`minipibot setup hook`（列表）/ `setup hook add <id> --event <message|turn_end|command> (--cmd <program> [参数…] | --url <https://…>)` / `setup hook remove <id>`；写入 `<stateDir>/hooks.json`，**改完即生效（每次触发重读配置，不需重启）**；事件：`message`（消息到达）/ `turn_end`（一轮结束，带答复）/ `command`（宿主直答命令）；信任边界：仅运营者本机配置（等同 systemd unit），**聊天文本只经环境变量 `MINIPIBOT_HOOK_TEXT` 传递、绝不进入命令行**；钩子失败只记日志、不影响对话主流程
-- **消息图标与进度提示约定**：系统消息、命令直答、错误提示统一带 emoji（图标目录在 `src/chat/ui.ts`，唯一来源）；等待期播报「🤔 思考中…/🔍 检索中…/💻 执行命令中…」（`src/chat/progress.ts`，SDK 事件映射）——**企微侧与最终答复共用一条流式气泡（同一 streamId 覆写内容）**，首条提示延迟 1.2s（秒回轮次不提示），轮次结束丢弃未发出的提示
-- **配置文件格式统一 JSON**（与 pi agent 配置一致）：channels.json / jobs.json / models.json / hooks.json 全部 JSON；`.env` 保持 dotenv（密钥文件约定，systemd 兼容）；迁移读取在 `src/config/config-files.ts`（读 JSON，缺失时回退旧 yaml）
-- 私有 Pi：`minipibot pi install` 按 `deploy/pi-runtime.json` 安装 SDK 和 pi-memory，可追加 `npm:<包>@<版本>` 安装扩展。`pi update --extensions` 更新私有依赖，`pi uninstall` 移除运行时与扩展并保留配置和数据。
-- 二进制启动器：`npm run build:bin` 生成 `dist/minipibot`。内嵌应用由 Node 执行，Pi SDK 从 `<stateDir>/runtime/current` 动态加载。二进制部署仍需 Node；设备端执行 `/update` 重新编译时需要 Bun。
-- 部署与跨平台构建见 `docs/INSTALL.md`。
+- 跑单个：`node --experimental-strip-types --test test/wecom.test.ts`
+- 会话内命令：`/models` `/model <p>/<id>` `/thinking <档位>` `/status` `/stop` `/new`；CLI 模型配置 `minipibot model [list|set|add-provider|add-model|import|remove]`（生效列表 `models.enabled.json`）。
+- 配置文件统一 JSON（channels/jobs/models/hooks）；`.env` 保持 dotenv；`<stateDir>/config.json` 为运营参数 + 状态段单一载体（BRD-006：优先级 env > .env > config.json > 默认；schema fail-closed；运行段写入 `updateRuntimeSection` 不丢运营者键；热键 bash.allowlist/tmp.*/limits.*/reflection.* 60s 重读，approval/models/凭据/session.* 需重启）。
+
+## env 变量表
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot`（HOME 不存在时 `./.minipibot`） | 全局目录：启动时自动创建 skills/commands/logs/**memories**/tmp 与 `.env` 模板（600，权限检查在 doctor），启动优先加载/检查；记忆在 `memories/<scope>/`（MEMORY.md/USER.md 按 chatKey 私有）；会话/日志/jobs.json/channels.json/models.json/hooks.json/.pi/run-state.json 均在此；本地扩展目录为 `<stateDir>/extensions/`；`<stateDir>/skills/` 是 skill 的唯一挂载点（additionalSkillPaths 显式挂载），全局/项目 skill 自动发现保持关闭 |
-| `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 新建企微定时工作流使用的 IANA 时区 |
-| `MINIPIBOT_WECOM_ENABLED` | `1` | `0` = 离线模式：不连企业微信，仅跑定时任务 |
-| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企业微信智能机器人凭据（亦可由 `<stateDir>/channels.json` 持久化，真实环境变量优先） |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/shell-tasks/task-traces（task-performance.json/task-reflection.json）/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
+| `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 企微定时工作流 IANA 时区 |
+| `MINIPIBOT_WECOM_ENABLED` | `1` | `0`=离线模式（不连企微，仅跑定时任务） |
+| `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企微智能机器人凭据（channels.json 可持久化，真实 env 优先；勿入库） |
 | `WECOM_NOTIFY_CHATID` | 空 | 定时任务推送目标（单聊 userid / 群聊 chatid） |
-| `MINIPIBOT_MODELS_JSON` | `<stateDir>/models.json` | pi 原生外部模型配置；存在才加载，启动时读一次 |
-| `MINIPIBOT_MODEL_PROVIDER` | `anthropic` | 默认 provider（可由 `setup --set` 持久化到 `<stateDir>/env`） |
-| `MINIPIBOT_MODEL_ID` | `claude-haiku-4-5` | 默认模型 id（可由 `setup --set` 持久化到 `<stateDir>/env`） |
-| `<PROVIDER>_API_KEY` | 空 | 运行时凭据（如 `ANTHROPIC_API_KEY`）；或 `.pi/auth.json`；**写在 `<stateDir>/.env` 亦生效**（loadConfig 把 .env 并入 process.env，不覆盖真实环境变量；channels.json 的 `$ENV` 插值同样受益） |
-| `MINIPIBOT_SESSION_IDLE_TTL_MS` | `900000` | 聊天会话闲置 TTL（15min）；dispose 只释放内存，上下文持久化可恢复 |
-| `MINIPIBOT_TURN_TIMEOUT_MS` | `120000` | 单轮对话超时 |
-| `MINIPIBOT_CODING_TIMEOUT_MS` | `600000` | 编码任务超时（模型编码轮与外部 CLI 共用） |
-| `MINIPIBOT_MAX_ACTIVE_SESSIONS` | `16` | 同时活跃会话数上限 |
-| `MINIPIBOT_QUEUE_MAX` | `8` | 单会话忙时排队上限；排队消息在下一轮合并提交 |
-| `MINIPIBOT_A2A_AGENTS` | 空 | A2A 远端 agent：`name=http(s)://host[:port][@token]` 逗号分隔；管理员单聊/终端注入 `a2a_call` |
-| `MINIPIBOT_A2A_SERVER_PORT` | `0` | A2A 入站 server 端口（`0` = 关闭）；其他 agent 经 A2A 协议调用本 bot，可调范围限 `MINIPIBOT_A2A_SKILLS` 名单 |
-| `MINIPIBOT_A2A_SERVER_BIND` | `127.0.0.1` | A2A server 绑定地址；非 loopback 绑定强制要求 token（fail-closed） |
-| `MINIPIBOT_A2A_SERVER_TOKEN` | 空 | A2A server Bearer 认证 token（`Authorization: Bearer <token>`；agent card GET 免认证） |
-| `MINIPIBOT_A2A_SKILLS` | 空 | A2A 可调用的 skill 名单（逗号分隔，kebab-case；消息格式 `skill <name> <指令>`；名单外一律拒绝）。script skill = 已采纳固定脚本（哈希校验+全套护栏，无参执行）；prompt skill = SKILL.md 正文 + 一次性无工具 LLM 会话 |
-| `MINIPIBOT_CODING_CLAUDE_BIN` / `MINIPIBOT_CODING_AGY_BIN` | 空 | 外部编码引擎 CLI 绝对路径（/code --engine 使用）；claude 凭据自动种子自 `~/.claude/settings.json` |
-| `MINIPIBOT_CLAUDE_WORKDIRS` | 空 | 本地 Claude CLI 允许的工作目录（逗号分隔）；管理员单聊/终端注入 `claude_code`；权限模式由运营者配置，模型不可覆盖 |
-| `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | 额外放行给子 claude 的工具（逗号分隔，经 `--allowedTools`）；默认 `Bash` 使子 claude 能执行 shell——acceptEdits 仅覆盖文件编辑，不含 shell |
-| `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开时的 JSONL 轮转阈值（非实时硬上限）：超限转 `chat.old` 并开新会话 |
-| `MINIPIBOT_MEMORY_EXTRACTION` | `0` | `1` = 开启后台记忆抽取（每 5 turn 调 LLM） |
-| `MINIPIBOT_THINKING_LEVEL` | `medium` | 默认思考档位（off/minimal/low/medium/high/xhigh/max）；会话内 `/thinking` 可即时切换并按 chatKey 记忆（TTL 重建恢复） |
-| `MINIPIBOT_TOOL_CALL_LIMIT` | `20` | 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（无可用工具、请直接文字回复）强制止损 |
-| `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔）；仅管理员单聊注入 bash |
-| `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1` = 所有单聊用户注入白名单 bash（**不含 a2a/claude_code**——白名单外执行面只给管理员/终端操作员；群聊仍无工具） |
-| `MINIPIBOT_BASH_ALLOWLIST` | `uptime,free -m,df -h,vcgencmd measure_temp` | 白名单命令模式（逗号分隔，`*` 通配） |
-| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential` | 敏感目标子串硬拒（大小写不敏感；白名单也不可越过）；**union 语义**（默认 ∪ env，env 只增不减——「追加」意图不会静默缩小默认保护；空值回落默认） |
-| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename，`*` 后缀通配；任何配置不可越过）；**union 语义**（默认 ∪ env，只增不减；空值回落默认） |
-| `MINIPIBOT_APPROVAL_MODE` | `admin` | 命令审批（Hermes 式三级）：管理员单聊白名单外命令转审批卡（仅本次/会话内同命令/永久，TTL 默认 5 分钟未批自动取消，`MINIPIBOT_APPROVAL_TTL_MS` 可调；/approve 落空时 10 分钟内刚超时清除的回解释性文案）；`off` = 维持纯白名单拒绝。敏感目标与硬拒清单不可经审批放行 |
-| `MINIPIBOT_EXEC_REVIEWER` | `1` | 命令自动审查员：审批模式下白名单未命中命令先经 LLM 风险判决（allow 一次放行/deny 带理由/ask 转人工），`0` = 全部转人工审批卡 |
-| `MINIPIBOT_ATTACHMENT_MAX_MIB` | `100` | MiniPiBot 单附件接收大小上限，可设为 1–100 MiB |
-| `MINIPIBOT_ATTACHMENT_MAX_CHARS` | `200000` | 兼容解析器和 Markdown 预览的字符上限，分块问答与总结另按模型输入预算 |
-| `MINIPIBOT_CORRECTION_LEARNING` | `1` | 纠错学习：对话中自动提取用户纠正并持久生效（每 N 轮） |
-| `MINIPIBOT_CORRECTION_TURNS` | `5` | 纠错自动提取周期（每 N 轮对话分析一次） |
-| `MINIPIBOT_COMMITMENT_TRACKING` | `1` | 承诺跟踪：对话托付（提醒/到期检查）到期主动推送 |
-| `MINIPIBOT_POSTMORTEM_HOUR` | `4` | 失败复盘：每日低峰分析失败会话并提出改进（本地小时） |
-| `MINIPIBOT_REPO_DIR` | 进程 cwd | `/update` 的 git 仓库目录 |
-| `MINIPIBOT_UPDATE_REF` | `main` | `/update` 拉取的远端 ref（origin/<ref>） |
-| `MINIPIBOT_LOG_LEVEL` | `info` | 日志级别 debug/info/warn/error |
-| `MINIPIBOT_LOG_MAX_BYTES` | `104857600` | 日志单文件上限（≤ 100 MiB 硬顶），超过即轮转 |
-| `MINIPIBOT_LOG_FILES` | `3` | 每种日志保留文件数（含当前，1..10），轮转最旧的被覆盖 |
-| `MINIPIBOT_TMP_CLEANUP` | `1` | 每日临时目录清理开关（`0` 关闭），作用 `<stateDir>/tmp` |
-| `MINIPIBOT_TMP_CLEANUP_DAYS` | `3` | 清理 mtime 早于 N 天的临时文件/目录 |
-| `MINIPIBOT_TMP_CLEANUP_HOUR` | `4` | 每日清理时刻（本地时区 0..23，到点后随 sweeper 执行一次） |
+| `MINIPIBOT_MODELS_JSON` | `<stateDir>/models.json` | pi 原生外部模型配置；存在才加载，启动读一次 |
+| `MINIPIBOT_MODEL_PROVIDER` / `MINIPIBOT_MODEL_ID` | `anthropic` / `claude-haiku-4-5` | 默认模型 |
+| `MINIPIBOT_VISION_MODEL` | 空 | 视觉角色键 `provider/id`（config.json `models.vision` 同义）：管理员单聊带图轮切该模型；条目须 `"input":["text","image"]` |
+| `MINIPIBOT_IMAGEGEN_MODEL` | 空 | 图片生成角色键（config.json `models.imageGen` 同义）：指向有 baseUrl/apiKey 的条目；配合 `media.enabled=true` 注入 media 工具 |
+| `MINIPIBOT_FALLBACK_MODEL` | 空 | 故障转移角色键（config.json `models.fallback` 同义）：主模型失败转移并按会话黏贴，5min 冷却探测恢复 |
+| `MINIPIBOT_REVIEW_MODEL` | 空 | 独立评审角色键（config.json `models.review` 同义，BRD-026）：代码评审子会话整轮用该模型；未配置回退当前模型 |
+| `MINIPIBOT_REVIEW_AFTER_CODING` | `0` | `1`=编码验证成功后自动评审当前变更（config.json `review.afterCoding` 同义；缺省关，与编码串行） |
+| `<PROVIDER>_API_KEY` | 空 | 运行时凭据（写 `<stateDir>/.env` 亦生效） |
+| `MINIPIBOT_SESSION_IDLE_TTL_MS` | `900000` | 聊天会话闲置 TTL |
+| `MINIPIBOT_TURN_TIMEOUT_MS` / `MINIPIBOT_CODING_TIMEOUT_MS` | `120000` / `600000` | 单轮对话 / 编码任务超时 |
+| `MINIPIBOT_CODING_BACKEND` | `local` | 编码执行后端：`local`/`wsl`/`ssh`；`docker` 已移除（残留配置启动报错） |
+| `MINIPIBOT_WSL_DISTRO` | 空 | wsl 后端发行版名 |
+| `MINIPIBOT_CODING_NATIVE_CONFIRM` | 空 | `1`=显式开放 Windows 原生编码执行面（默认关闭） |
+| `MINIPIBOT_CODING_ENV_ALLOW` | 空 | Windows 编码 env 白名单追加键名（union 只增不减） |
+| `MINIPIBOT_SANDBOX` | `auto` | 编码沙箱：auto=Linux+bwrap 可用即开（否则 gate-only 并明示）；`off` 关闭 |
+| `MINIPIBOT_SANDBOX_NET` | `1` | `0`=沙箱 --unshare-net |
+| `MINIPIBOT_MAX_ACTIVE_SESSIONS` / `MINIPIBOT_QUEUE_MAX` | `16` / `8` | 活跃会话上限 / 单会话排队上限 |
+| `MINIPIBOT_A2A_AGENTS` | 空 | A2A 远端 agent：`name=url[@token]` 逗号分隔；注入 `a2a_call` |
+| `MINIPIBOT_A2A_SERVER_PORT` / `_BIND` / `_TOKEN` / `_SKILLS` | `0` / `127.0.0.1` / 空 / 空 | Gateway A2A 端口（0=关）/绑定/token（仅 env）/skill 名单 |
+| `MINIPIBOT_MCP_SERVER_PORT` / `_BIND` / `_TOKEN` / `_SKILLS` | `0` / `127.0.0.1` / 空 / 空 | Gateway MCP 端口（0=关且零加载）/绑定/token/skill 名单（工具名 `skill_<name>`） |
+| `MINIPIBOT_MCP_EXPOSE_PROMPTS` | `0` | `1`=MCP Prompts 投影（SKILL.md 只读模板） |
+| `MINIPIBOT_MCP_ALLOWED_ORIGINS` | 空 | Gateway Origin 白名单 |
+| `MINIPIBOT_GATEWAY_TOKEN` / `_SKILLS` | 空 | Gateway 公共 token/名单（协议独立未配置时兜底） |
+| `MINIPIBOT_GATEWAY_MAX_CONCURRENCY` / `_RATE_LIMIT` / `_REQUEST_TIMEOUT_MS` | `1` / `60` / `600000` | 共享并发槽（1..4）/每分钟限流/入站单请求超时 |
+| `MINIPIBOT_CODING_CLAUDE_BIN` / `_AGY_BIN` / `_CODEX_BIN` | 空 | claude=SDK 逃生舱（不再必填）；agy/codex=CLI 兜底路径 |
+| `MINIPIBOT_CLAUDE_GATE` | `0` | `1`=claude 两接入点撤 Bash 预授权改 canUseTool 门禁缝（reviewer ask fail-closed 拒） |
+| `MINIPIBOT_CLAUDE_WORKDIRS` / `_ALLOWED_TOOLS` | 空 / `Bash` | claude_code 工作目录白名单 / 额外预授权工具 |
+| `MINIPIBOT_CLAUDE_MAX_TURNS` | `200` | claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；config.json `claude.maxTurns` 同义） |
+| `MINIPIBOT_CLARIFY_WAIT_MS` / `_WAIT_SLOTS` / `_MAX_PER_RUN` | `900000` / `1` / `6` | BRD-034 澄清同步等待预算 / 全进程等待槽 / 单次运行问题额度（env-only 不进 config.json，需重启） |
+| `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开轮转阈值 |
+| `MINIPIBOT_SESSION_RETENTION_DAYS` | `90` | 会话目录保留天数（0=关；config.json `session.retentionDays` 同义） |
+| `MINIPIBOT_CODING_TASK_RETENTION_DAYS` / `_MAX_PER_CHAT` | `30` / `10` | 编码任务记录保留天数（0=关；config.json `codingTasks.retentionDays`）/ 每 chat 上限（超限淘汰最旧已完成） |
+| `MINIPIBOT_CODING_EXPERIENCE` / `_RETENTION_DAYS` / `_MAX_PER_PROJECT` | `0` / `90` / `64` | BRD-027 编码经验学习开关（config.json `codingExperience.enabled`）/ 保留天数（0=关）/ 每项目×主体上限 |
+| `MINIPIBOT_CODEMODE` | `1` | `0`=关 codemode 编排（config.json `tools.codemode` 同义） |
+| `MINIPIBOT_COMPACTION_RESERVE_TOKENS` | `16384` | compaction 水位（2048..131072；需重启） |
+| `MINIPIBOT_MEMORY_EXTRACTION` / `_CANDIDATES` / `_HISTORY` | `0` | 旧行为映射/记忆候选/历史检索（均默认关） |
+| `MINIPIBOT_THINKING_LEVEL` | `medium` | 默认思考档位；`/thinking` 即时切换按 chatKey 记忆 |
+| `MINIPIBOT_TOOL_CALL_LIMIT` / `_TOOL_RESULT_MAX_CHARS` | `20` / `100000` | 单轮同工具熔断阈值 / 溢出落盘阈值 |
+| `MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS` | 空 | reviewer allow 副作用后置校验追加清单（union） |
+| `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔；与 pairings.json 并集） |
+| `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1`=所有单聊注入白名单 bash（不含 a2a/claude_code；群聊不受影响） |
+| `MINIPIBOT_BASH_ALLOWLIST` | `uptime,free -m,df -h,vcgencmd measure_temp` | 白名单命令模式（`*` 通配） |
+| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential` | 敏感目标子串硬拒（union；白名单也不可越） |
+| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename；任何配置不可越） |
+| `MINIPIBOT_APPROVAL_MODE` / `MINIPIBOT_EXEC_REVIEWER` | `admin` / `1` | 审批模式 / LLM 自动审查开关 |
+| `MINIPIBOT_ATTACHMENT_MAX_MIB` / `_MAX_CHARS` | `100` / `200000` | 附件大小 / 兼容解析器字符上限 |
+| `MINIPIBOT_CORRECTION_LEARNING` / `_CORRECTION_TURNS` | `1` / `5` | 纠错学习开关 / 提取周期 |
+| `MINIPIBOT_SKILL_REFLECTION`（`_TURNS`/`_TOOL_CALLS`/`_TRACE_COOLDOWN_MIN`/`_DAILY_PROPOSALS`/`_SKIP_COOLDOWN_HOURS`） | `1`（`20`/`15`/`120`/`2`/`24`） | skill 反思总开关与节奏（config.json `reflection.*` 热键） |
+| `MINIPIBOT_TASK_REFLECTION` | `0` | BRD-029 Shell 任务复盘与建议分流开关（config.json `reflection.taskReflection` 同义；证据记录恒开，提案默认关） |
+| `MINIPIBOT_COMMITMENT_TRACKING` | `1` | 承诺跟踪 |
+| `MINIPIBOT_POSTMORTEM_HOUR` | `4` | 失败复盘时刻（self-repair 启用时接管） |
+| `MINIPIBOT_SELF_REPAIR` | `0` | `1`=反思驱动自我修复闭环（BRD-012） |
+| `MINIPIBOT_REPAIR_SELF_APPLY_MODE` | `patch-only` | self 项目发布形态 |
+| `MINIPIBOT_REPAIR_TIMEOUT_MS` / `_BOOT_TIMEOUT_S` / `_REVIEW_TTL_MS` / `_DAILY_QUOTA` / `_COOLDOWN_DAYS` / `_MAX_PER_FINGERPRINT` / `_VERIFY_TIMEOUT_S` / `_STRICT_PROTECTED_DENY` | `1200000`/`30`/`900000`/`3`/`7`/`2`/`60`/`0` | 自修编排预算/看门狗窗口/审阅卡 TTL/每日配额/冷却/指纹上限/验收预算/受保护路径硬拒 |
+| `MINIPIBOT_REPO_DIR` / `MINIPIBOT_UPDATE_REF` | cwd / `main` | `/update` 仓库目录 / 远端 ref |
+| `MINIPIBOT_LOG_LEVEL` / `_LOG_MAX_BYTES` / `_LOG_FILES` | `info` / `104857600` / `3` | 日志级别 / 单文件上限 / 保留数 |
+| `MINIPIBOT_TMP_CLEANUP`（`_DAYS`/`_HOUR`/`_MAX_MIB`） | `1`（`3`/`4`/`0`） | tmp 清理开关/天数/时刻/容量护栏（config.json `tmp.*` 热键） |
 
-- 部署单元：`deploy/minipibot.service`（Type=simple 起步，实现 sd_notify 心跳后升级 Type=notify）。
-- 结构：`src/agent/session.ts`（进程级 ModelRuntime、会话工厂、runTurn，customTools 统一收口包单轮熔断，`createOneShotAsk` 一次性 LLM 调用助手——skill 反思/exec-reviewer 等宿主后台分析共享）、`src/agent/tool-breaker.ts`（工具循环熔断：单轮同工具超阈值返回引导信息强制止损）、`src/chat/assembly.ts`（共享装配：`buildChatToolset` 工具集（进程级单例）、`configuredModelList`（/models、/model 只看生效列表：models.enabled.json ∪ 默认模型，缺失回退整个目录）、`chatToolsFor`（信任矩阵单点：群聊永远无工具；单聊管理员/operator = bash+扩展工具，all-users = 仅 bash）、`createChatResource`（memory + 持久 JSONL 会话 + 工具注入，serve 服务形态与 cli 终端形态唯一来源））、`src/channel/wecom.ts`（智能机器人 WebSocket 客户端）、`src/channel/a2a-server.ts`（A2A 入站 server：agent card/message-send/tasks-get + skill 白名单门禁 + Bearer 认证，执行层注入）、`src/chat/router.ts`（ChatRouter：按 chatKey 的会话路由、闲置 TTL 回收 + 忙时消息合并队列；纯生命周期，命令经 `RouterOptions.commands` 注册表注入，默认 `defaultCommands()`，并向命令上下文注入进程级只读 stats 与 platformStatus）、`src/chat/commands.ts`（宿主直答命令注册表：`BotCommand {matches, barrier, execute}` + `CommandContext`——新命令实现接口注入即可，不改 router；/models、/model、/thinking、/status 是默认命令（/status 直答 Session ID/模型/上下文用量/累计计费 tokens/活跃会话与排队/通道连接，只读、群聊可用）；/update、/restart 留在 ops.ts 的 stage-0 门禁（连 SDK 会话都不建）、/exit 留在终端 REPL，均不进注册表）、`src/chat/ui.ts`（消息图标目录 `ICON` + `icon()`/`iconForTool()`——全系统 emoji 唯一来源）、`src/chat/progress.ts`（进度提示：SDK 事件 → 「思考中/检索中/执行命令中…」文案 + `TurnProgress` 去重与首条延迟）、`src/ops/hooks.ts`（hooks：hooks.json 配置 + 事件触发（命令/webhook）+ setup hook 子命令）、`src/config/setup-cli.ts`（`minipibot setup` 子命令分发：模型/任务/钩子/通道各一函数）、`tools/bash.ts`（白名单 bash：三级分类 run/reject-sensitive/reject-harddeny + auto-reviewer 钩子）、`tools/exec-reviewer.ts`（命令风险自动审查员：allow/deny/ask 判决，fail-closed）、`tools/script-shell.ts`（`run_shell_script` 脚本审批执行 + `run_adopted_skill` 已采纳脚本免审批执行（哈希绑定），审批后创建 0600 临时脚本以 bash 执行，敏感/硬拒扫描 + 超时 SIGKILL + 输出截断 + 执行后清理）、`tools/fetch-url.ts`（公开网页抓取 + `downloadPublicAttachment` 附件下载，DNS 固定/SSRF 校验单点）、`tools/archives.ts`（zip 原生读写/解压 + gzip/tar + 7z 复用 p7zip，zip-slip 与解压炸弹防护）、`tools/ooxml.ts`（docx/xlsx 零依赖提取）、`tools/pdf-text.ts`（PDF 文本层：原生解析 + pdftotext 回退）、`tools/doc-read.ts`（`read_document`/`pack_archive` 工具与 `/doc`、`/pack` 命令，工作区边界 + 敏感路径检查）、`src/channel/attachments.ts`（企微附件接收/暂存/确认流程）、`src/ops/ops.ts`（系统 slash 命令 /update、/restart：解析 + 门禁 + 宿主直答）、`src/ops/scheduler.ts`（jobs.json 调度）、`src/infra/logger.ts`（轮转日志）、`src/chat/memory.ts`（pi-memory 集成）、`src/config/config.ts`（全部配置默认值 + `~/.minipibot` 全局目录与 `.env` 加载）、`src/config/config-files.ts`（JSON 配置原子读写 + 旧 yaml 迁移读取）、`src/config/pairing.ts`（WeCom 新 bot 配对：pairings.json（pending+admins）、6 位安全配对码、配对完成绑定）、`src/ops/serve.ts`（服务主循环 `serveMain`/`serveFatal`：通道→ChatRouter、scheduler、系统命令门禁（含配对管理员并集）、hooks 触发、退出处理；工具/会话装配经 chat/assembly.ts——常驻命令的退出所有权单点）、`src/index.ts`（服务入口薄壳：`serveMain().catch(serveFatal)`，systemd ExecStart 直跑；模块归位后根部仅保留此入口）、`src/cli/cli.ts` + `bin/minipibot.js`（CLI：run/start/stop/restart/status/chat/setup/doctor，npm link 全局安装；终端 chat 复用 chat/assembly.ts，operator 形态；`serveForever` 保证常驻命令 main() 永不 resolve）、`src/cli/bin-entry.ts`（编译二进制 bundle 入口，scripts/build-bin.sh 指向）、`src/ops/service.ts`（服务管理：systemd 转发 / 内置守护进程 + pid 文件）、`src/config/setup.ts`（模型/通道/任务配置：models.json + models.enabled.json + channels.json/jobs.json 读写与校验）、`src/ops/doctor.ts`（doctor 体检项与 --fix）。
+## 目录布局
 
-目录布局（分模块）：`src/{agent,channel,chat,config,infra,ops,cli}` 按职责分包（chat=路由/命令/审批/UI/装配/反思，config=配置与 setup，infra=logger/sdk/workspaces/bundled-skills，ops=运维与生命周期（含服务主循环 serve），cli=CLI 命令与入口），`tools/` 为宿主工具模块（bash/script-shell/exec-reviewer/fetch-url/archives/ooxml/pdf-text/doc-read/pi-coding/external-coding/coding-exec/agent-calls）。**编码沙箱已移除（2026-12 用户拍板去 bwrap）**：编码 bash 与外部引擎不再 sandbox 隔离，统一走门禁链（见「命令审批」段）——进程管理内核（detached 进程组、超时 SIGKILL、输出截断、onData 流式）保留在 `tools/coding-exec.ts`；Windows 开发形态经 PATH 解析 bash（git-bash），POSIX 用固定白名单 PATH。模块归位后根部仅保留 Node 入口薄壳 `src/index.ts`（package.json start / systemd ExecStart / bin 引用）：装配在 `src/chat/assembly.ts`、服务主循环在 `src/ops/serve.ts`、CLI 与编译入口在 `src/cli/`（cli.ts + bin-entry.ts）、bundled-skills 在 `src/infra/`。测试镜像同布局于 `test/{agent,channel,chat,config,infra,ops,tools}`，helpers/e2e/assembly/cli 留在 test 根。
+- `src/{agent,channel,gateway,chat,config,infra,ops,cli}`：agent=运行时/会话/工具目录熔断；channel=企微与附件；gateway=BRD-015 网关；chat=路由/命令/审批/装配/UI/反思/编码任务持久化（coding-task-store.ts，BRD-025）/编码经验学习（coding-experience.ts，BRD-027）；config=配置与 setup 领域读写；infra=logger/sdk/redact/workspaces/diagnostics；ops=运维生命周期（serve/doctor/scheduler/self-repair/service）；cli=BRD-016 框架与命令。
+- `tools/`：宿主工具模块（bash/script-shell/exec-reviewer/fetch-url/archives/ooxml/pdf-text/doc-read/pi-coding/external-coding/acp-client/coding-exec/coding-backend/coding-sandbox/risk/agent-calls/claude-sdk/batch-tools/media/media-minimax/desktop-adapter/connectors）。
+- `src/chat/` 审批域：approval.ts + approval-{envelope,rules,stats,undo}.ts。
+- 根部仅入口薄壳 `src/index.ts`（package.json start / systemd ExecStart / bin 引用）；测试镜像同布局于 `test/{agent,channel,gateway,chat,config,infra,ops,tools,cli}`（+ `test/helpers/` 冷启动守卫）。

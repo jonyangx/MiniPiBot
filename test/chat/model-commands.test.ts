@@ -178,10 +178,10 @@ test("/model switch persists across subsequent turns of same session", async () 
 	const session = new FakeSession();
 	const router = routerWith(session, state);
 	await router.handle("a", "/model p/b", meta);
-	const turn = router.handle("a", "hi", meta);
+	const turn = router.handle("a", "ping", meta);
 	await flush();
 	session.finish();
-	assert.equal(await withTimeout(turn), "answer:hi");
+	assert.equal(await withTimeout(turn), "answer:ping");
 	assert.deepEqual(session.modelCalls, [{ provider: "p", id: "b", persist: false }]);
 	await router.disposeAll();
 });

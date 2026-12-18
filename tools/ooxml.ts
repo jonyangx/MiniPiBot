@@ -283,14 +283,19 @@ function slideLines(xml: string): string[] {
 	return lines.slice(0, MAX_LINES_PER_SLIDE);
 }
 
+/** 单个 OOXML 文档累计提取字符预算（防 XLSX sharedStrings / 多页 PPTX 膨胀炸弹击穿 Pi 4 内存）。 */
+const MAX_OOXML_OUTPUT_CHARS = 2 * 1024 * 1024;
+
 /** PPTX：按演示文稿顺序提取各页文本（跳过母版/主题等非页面部件）。 */
 export async function extractPptx(readMember: ReadMember): Promise<string> {
 	const refs = collectSlideRefs((await readMember("ppt/presentation.xml")).toString("utf8"));
 	if (!refs.length) throw new Error("PPTX 中没有幻灯片。");
 	const relTargets = collectRelTargets((await readMember("ppt/_rels/presentation.xml.rels")).toString("utf8"));
 	const sections: string[] = [];
+	let totalChars = 0;
 	let index = 0;
 	for (const rid of refs) {
+		if (totalChars >= MAX_OOXML_OUTPUT_CHARS) break;
 		index++;
 		const target = relTargets[rid];
 		if (!target) continue;
@@ -298,12 +303,16 @@ export async function extractPptx(readMember: ReadMember): Promise<string> {
 		if (!member.startsWith("ppt/slides/")) continue;
 		try {
 			const lines = slideLines((await readMember(member)).toString("utf8"));
-			if (lines.length) sections.push(`## 幻灯片 ${index}\n${lines.join("\n")}`);
+			if (lines.length) {
+				const sec = `## 幻灯片 ${index}\n${lines.join("\n")}`;
+				sections.push(sec);
+				totalChars += sec.length;
+			}
 		} catch { /* 单页损坏跳过 */ }
 	}
 	const joined = sections.join("\n\n").trim();
 	if (!joined) throw new Error("PPTX 中没有可提取的文本。");
-	return joined;
+	return joined.length > MAX_OOXML_OUTPUT_CHARS ? joined.slice(0, MAX_OOXML_OUTPUT_CHARS) : joined;
 }
 
 export async function extractXlsx(readMember: ReadMember): Promise<string> {
@@ -313,16 +322,20 @@ export async function extractXlsx(readMember: ReadMember): Promise<string> {
 	let shared: string[] = [];
 	try { shared = collectSharedStrings((await readMember("xl/sharedStrings.xml")).toString("utf8")); } catch { /* 可选部件 */ }
 	const sections: string[] = [];
+	let totalChars = 0;
 	for (const ref of refs) {
+		if (totalChars >= MAX_OOXML_OUTPUT_CHARS) break;
 		const target = relTargets[ref.rid];
 		if (!target) continue;
 		const member = sheetMemberPath(target);
 		try {
 			const rows = sheetRows((await readMember(member)).toString("utf8"), shared);
-			sections.push(`## ${ref.name}\n${rows.join("\n")}`);
+			const sec = `## ${ref.name}\n${rows.join("\n")}`;
+			sections.push(sec);
+			totalChars += sec.length;
 		} catch { /* 单个坏表跳过 */ }
 	}
 	const joined = sections.join("\n\n").trim();
 	if (!joined) throw new Error("XLSX 中没有可提取的内容。");
-	return joined;
+	return joined.length > MAX_OOXML_OUTPUT_CHARS ? joined.slice(0, MAX_OOXML_OUTPUT_CHARS) : joined;
 }

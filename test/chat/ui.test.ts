@@ -1,12 +1,43 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { hintForEvent, toolHint, TurnProgress } from "../../src/chat/progress.ts";
-import { ICON, icon, iconForTool } from "../../src/chat/ui.ts";
+import { ICON, icon, iconForState, iconForTool, OPT, RISK, SPINNER_FRAMES, STATE } from "../../src/chat/ui.ts";
 
 test("icon prefixes text once and keeps the original wording", () => {
 	assert.equal(icon("已切换模型", "ok"), `${ICON.ok} 已切换模型`);
 	assert.equal(icon(`${ICON.ok} 已切换模型`, "ok"), `${ICON.ok} 已切换模型`, "已有图标前缀不重复加");
 	assert.equal(icon("完成", "info").endsWith("完成"), true);
+});
+
+test("iconForState 映射矩阵（BRD-019 R1/R3：语义对齐 Hermes 子任务 overlay）", () => {
+	assert.equal(iconForState("pending"), STATE.pending);
+	assert.equal(iconForState("queued"), STATE.pending);
+	assert.equal(iconForState("todo"), STATE.pending);
+	assert.equal(iconForState("running"), STATE.running);
+	assert.equal(iconForState("in_progress"), STATE.running);
+	assert.equal(iconForState("review"), STATE.running);
+	assert.equal(iconForState("sending"), STATE.running);
+	assert.equal(iconForState("done"), STATE.done);
+	assert.equal(iconForState("delivered"), STATE.done);
+	assert.equal(iconForState("failed"), STATE.failed);
+	assert.equal(iconForState("error"), STATE.failed);
+	assert.equal(iconForState("cancelled"), STATE.interrupted);
+	assert.equal(iconForState("interrupted"), STATE.interrupted);
+	assert.equal(iconForState("stopped"), STATE.interrupted);
+	assert.equal(iconForState("timeout"), STATE.timeout);
+	assert.equal(iconForState("unconfirmed"), STATE.timeout);
+	assert.equal(iconForState("expired"), STATE.timeout);
+	assert.equal(iconForState("paused"), STATE.paused);
+	assert.equal(iconForState("blocked"), STATE.paused);
+	assert.equal(iconForState("unknown_state"), STATE.pending, "未知状态回退 pending 不抛错");
+	assert.equal(iconForState("DONE"), STATE.done, "大小写不敏感");
+});
+
+test("词典五族常量齐备（R1 准入契约：新增符号只进 ui.ts）", () => {
+	assert.equal(Object.keys(RISK).length, 3);
+	assert.equal(Object.keys(OPT).length, 4);
+	assert.ok(SPINNER_FRAMES.length >= 8, "braille 帧序列");
+	for (const frame of SPINNER_FRAMES) assert.equal(Array.from(frame).length, 1);
 });
 
 test("iconForTool maps tool names to semantic icons; unknown tools fall back", () => {
@@ -34,6 +65,8 @@ test("hintForEvent covers tool start, thinking and text start; other events are 
 	assert.match(hintForEvent({ type: "message_update", assistantMessageEvent: { type: "text_start" } })!, /组织回答/);
 	assert.equal(hintForEvent({ type: "message_end" }), undefined);
 	assert.equal(hintForEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta" } }), undefined);
+	// BRD-019 D5：工具收束事件不进 IM 进度气泡（终端状态行经 onToolEnd 专线消费）。
+	assert.equal(hintForEvent({ type: "tool_execution_end", toolName: "bash", isError: false }), undefined);
 });
 
 test("TurnProgress dedupes repeated hints and tolerates a missing sink", () => {

@@ -1,41 +1,174 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
+import { codingEnv } from "../src/infra/platform.ts";
+import { codingEntryGate } from "./coding-backend.ts";
+import { runAcpTask, runCodexExecTask, type AcpEngineConfig } from "./acp-client.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
+import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type TimeoutPauseHandle } from "./claude-sdk.ts";
+import { buildClaudeEnginePrompt } from "./claude-engine-prompt.ts";
+import { spillResult } from "../src/infra/spillover.ts";
+// 纯类型导入（运行时零加载——懒加载不变量不破）；服务实例经 opts.interact 注入。
+import type { ClarifyService } from "../src/chat/clarify.ts";
 
-export type ExternalCodingEngine = "claude" | "agy";
+export type ExternalCodingEngine = string;
 
-function engineArgs(engine: ExternalCodingEngine, config: AppConfig): string[] {
-	if (engine === "agy") return ["--print", "--input-format", "text", "--output-format", "json", "--mode", "accept-edits", "--disable-slash-commands"];
-	return ["-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--max-turns", "30",
-		...(config.claudeAllowedTools.length ? ["--allowedTools", ...config.claudeAllowedTools] : [])];
+export interface ExternalCodingRunOptions {
+	signal?: AbortSignal;
+	onProgress?: (text: string) => void;
+	/** BRD-034：--spec 规格流（需求分析 → BRD 文档 → 确认 → 设计/编码；仅 claude 引擎生效）。 */
+	spec?: boolean;
+	/** BRD-034：交互澄清（ask_user 卡片 + 同步等待）；缺省不注入（行为与现状一致）。 */
+	interact?: { service: ClarifyService; chatKey: string };
 }
 
-export async function runExternalCoding(config: AppConfig, root: string, engine: ExternalCodingEngine, input: string): Promise<string> {
-	const configured = config.codingCli?.[engine];
-	if (!configured) throw new Error(`尚未配置 ${engine} CLI。请设置 MINIPIBOT_CODING_${engine.toUpperCase()}_BIN。`);
-	const executable = resolveEngineExecutable(configured);
-	const state = fs.realpathSync(config.stateDir);
+/** 列出当前可用的外部编码引擎（内置 claude/agy + config.json acp.engines + MINIPIBOT_CODING_CODEX_BIN）。 */
+export function availableExternalEngines(config: AppConfig): string[] {
+	const set = new Set<string>(["claude", "agy"]);
+	for (const name of Object.keys(config.acpEngines ?? {})) set.add(name);
+	if (config.codingCli?.codex) set.add("codex");
+	return [...set];
+}
+
+/** agy 旧 CLI 路径参数（未在 config.json acp.engines 配置 agy 时保持向后兼容）。 */
+function legacyAgyArgs(): string[] {
+	return ["--print", "--input-format", "text", "--output-format", "json", "--mode", "accept-edits", "--disable-slash-commands"];
+}
+
+/** 编码引擎隔离 HOME（0700 + realpath symlink 守卫，BRD-022 R2 隔离态保持）。 */
+function engineHome(state: string, engine: string): string {
 	const homes = path.join(state, "coding-homes");
 	fs.mkdirSync(homes, { recursive: true, mode: 0o700 });
 	if (fs.realpathSync(homes) !== homes) throw new Error("编码 CLI 的主目录不允许使用符号链接。");
 	const home = path.join(homes, engine);
 	fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 	if (fs.realpathSync(home) !== home) throw new Error("编码 CLI 的主目录不允许使用符号链接。");
-	// 外部引擎凭据：种子用户 claude 配置（代理网关地址与令牌在 settings.json env 块），
-	// 否则引擎在独立 home 中无法认证而挂起。
+	return home;
+}
+
+/**
+ * BRD-022 R2：claude 引擎走官方 Agent SDK（一次性 query）。
+ * - 隔离 HOME：<stateDir>/coding-homes/claude/（0700 + symlink 守卫）；凭据种子复制保持——
+ *   SDK settingSources 含 "user" 时读到的即种子副本（代理网关地址与令牌在 settings.json env 块）。
+ * - env 整体替换语义（SDK Options.env）：基座用 codingEnv(root)（与 CLI 现状逐字节一致，
+ *   不继承宿主密钥），HOME 覆写为隔离 home——D2 的「保 PATH」以更保守的 codingEnv 实现。
+ * - MINIPIBOT_CODING_CLAUDE_BIN 不再必填（SDK 自带捆绑二进制），转为 pathToClaudeCodeExecutable 逃生舱。
+ * - MINIPIBOT_CLAUDE_GATE=1（R4）：子 claude 的 Bash 过宿主门禁链（敏感/硬拒先行不可放行 →
+ *   只读/白名单放行 → 其余 fail-closed 拒——SDK 回调无转人工通道），不预授权 Bash。
+ */
+async function runClaudeEngineSdk(config: AppConfig, root: string, input: string, opts?: ExternalCodingRunOptions): Promise<string> {
+	const state = fs.realpathSync(config.stateDir);
+	const home = engineHome(state, "claude");
 	const userClaudeSettings = path.join(os.homedir(), ".claude", "settings.json");
-	if (engine === "claude" && fs.existsSync(userClaudeSettings)) {
+	if (fs.existsSync(userClaudeSettings)) {
 		fs.mkdirSync(path.join(home, ".claude"), { recursive: true, mode: 0o700 });
 		fs.copyFileSync(userClaudeSettings, path.join(home, ".claude", "settings.json"));
 	}
+	const gateOn = claudeGateEnabled();
+	// BRD-034：交互 sink（可用性 fail-open——服务缺席/无推送通道即不注入，行为与现状一致）。
+	const interact = opts?.interact?.service && opts.interact.service.isAvailable() ? opts.interact : undefined;
+	const spec = opts?.spec === true;
+	const runId = interact ? `engine-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}` : "";
+	// D6：引擎超时暂停句柄（runClaudeSdkTask 启动前回传；ask 等待期间挂起计时）。
+	let timeoutPause: TimeoutPauseHandle | undefined;
+	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn, interact: Boolean(interact), spec });
+	const env = codingEnv(root);
+	env.HOME = home;
+	const result = await runClaudeSdkTask({
+		stateDir: config.stateDir,
+		cwd: fs.realpathSync(root),
+		// BRD-034 D3：宿主提示契约 + 任务文本（替代 raw 直传）。
+		prompt: buildClaudeEnginePrompt(input, { interact: Boolean(interact), spec }),
+		permissionMode: "acceptEdits",
+		maxTurns: config.claudeMaxTurns,
+		allowedTools: gateOn ? config.claudeAllowedTools.filter((t) => !t.startsWith("Bash")) : config.claudeAllowedTools,
+		canUseTool: gateOn ? createClaudeSdkCanUseTool({
+			allowlist: config.bashAllowlist,
+			sensitivePatterns: config.sensitivePatterns,
+			hardDeny: config.shellHardDeny,
+		}) : undefined,
+		env,
+		timeoutMs: config.codingTimeoutMs,
+		signal: opts?.signal,
+		pathToClaudeCodeExecutable: config.codingCli?.claude || undefined,
+		label: "engine-claude",
+		interact: interact
+			? { ask: (question) => interact.service.ask(
+				{
+					chatKey: interact.chatKey,
+					runId,
+					signal: opts?.signal,
+					timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
+				},
+				question,
+			) }
+			: undefined,
+		timeoutPauseSink: (handle) => { timeoutPause = handle; },
+	});
+	if (result.subtype !== "success") {
+		log.warn("[coding] claude engine failed", { subtype: result.subtype, errors: result.errors.slice(0, 3) });
+		throw new Error(`claude 引擎执行失败（${result.subtype}）${result.errorMessage ? `：${result.errorMessage}` : ""}`);
+	}
+	if (result.isError) throw new Error("claude 引擎报告任务失败。");
+	const text = result.result;
+	if (!text.trim()) throw new Error("claude 引擎没有返回可识别的任务结果。");
+	// BRD-006 R4：超阈值完整结果落盘返回桩（首尾预览+分页读取提示），不再纯截断丢尾。
+	const spilled = spillResult({ stateDir: config.stateDir, tool: "engine-claude", output: text, maxChars: config.toolResultMaxChars });
+	return spilled?.stub ?? text.slice(0, 20_000);
+}
 
+async function runConfiguredEngine(
+	config: AppConfig,
+	root: string,
+	engineName: string,
+	entry: AcpEngineConfig,
+	input: string,
+	opts?: ExternalCodingRunOptions,
+): Promise<string> {
+	if (entry.protocol === "acp" || entry.protocol === "codex-exec") {
+		log.info("[coding] starting configured external engine", { engine: engineName, protocol: entry.protocol, autoApprove: entry.autoApprove === true, gate: entry.gate === true });
+		const taskOpts = {
+			engineName,
+			engine: entry,
+			stateDir: config.stateDir,
+			cwd: root,
+			prompt: input,
+			timeoutMs: entry.timeoutMs ?? config.codingTimeoutMs,
+			signal: opts?.signal,
+			onProgress: opts?.onProgress,
+			gateConfig: {
+				allowlist: config.bashAllowlist,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+			},
+		};
+		const res = entry.protocol === "acp" ? await runAcpTask(taskOpts) : await runCodexExecTask(taskOpts);
+		const text = res.text.trim();
+		if (!text) throw new Error(`${engineName} 没有返回可识别的任务结果（stopReason=${res.stopReason}）。`);
+		const spilled = spillResult({ stateDir: config.stateDir, tool: `engine-${engineName}`, output: text, maxChars: config.toolResultMaxChars });
+		return spilled?.stub ?? text.slice(0, 20_000);
+	}
+	// protocol === "cli"
+	return await runLegacyCliEngine(config, root, engineName, entry.command, entry.args, input, opts);
+}
+
+async function runLegacyCliEngine(
+	config: AppConfig,
+	root: string,
+	engine: string,
+	configured: string,
+	args: string[],
+	input: string,
+	opts?: ExternalCodingRunOptions,
+): Promise<string> {
+	const executable = resolveEngineExecutable(configured);
+	const state = fs.realpathSync(config.stateDir);
+	const home = engineHome(state, engine);
 	log.info("[coding] starting explicit external CLI", { engine });
-	// 2026-12 去沙箱（用户拍板）：外部引擎直跑宿主（独立 HOME 凭据种子、cwd=工作区、超时 SIGKILL）；
-	// 引擎内部 Bash 是既有已知边界（同 claude_code 工具，workdir 约束）。
-	const result = await runExternalEngine({ executable, args: engineArgs(engine, config), home, root, input, timeoutMs: config.codingTimeoutMs });
+	const result = await runExternalEngine({ executable, args, home, root, input, timeoutMs: config.codingTimeoutMs, signal: opts?.signal });
 	if (result.code !== 0) {
 		log.warn("[coding] external CLI failed", { engine, code: result.code });
 		throw new Error(`${engine} CLI 执行失败（退出码 ${result.code ?? "未知"}）。请检查隔离环境及该 CLI 的登录状态。`);
@@ -47,8 +180,52 @@ export async function runExternalCoding(config: AppConfig, root: string, engine:
 		if ("is_error" in reply && reply.is_error === true) throw new Error(`${engine} CLI 报告任务失败。`);
 		for (const field of ["result", "response", "message", "text"] as const) {
 			const text = (reply as Record<string, unknown>)[field];
-			if (typeof text === "string" && text.trim()) return text.slice(0, 20_000);
+			// BRD-006 R4：超阈值完整结果落盘返回桩（首尾预览+分页读取提示），不再纯截断丢尾。
+			if (typeof text === "string" && text.trim()) {
+				const spilled = spillResult({ stateDir: config.stateDir, tool: `engine-${engine}`, output: text, maxChars: config.toolResultMaxChars });
+				return spilled?.stub ?? text.slice(0, 20_000);
+			}
 		}
 	}
 	throw new Error(`${engine} CLI 没有返回可识别的任务结果。`);
+}
+
+export async function runExternalCoding(
+	config: AppConfig,
+	root: string,
+	engine: ExternalCodingEngine,
+	input: string,
+	opts?: ExternalCodingRunOptions,
+): Promise<string> {
+	const gate = codingEntryGate(config, true);
+	if (!gate.allowed) throw new Error(gate.reason);
+	// 1. config.json acp.engines 显式配置优先（支持 agy / codex / 任意自定义 ACP 引擎）
+	const configuredAcp = config.acpEngines?.[engine];
+	if (configuredAcp) {
+		if (config.sandboxMode !== "off" && configuredAcp.protocol === "codex-exec"
+			&& configuredAcp.args?.includes("--dangerously-bypass-approvals-and-sandbox")) {
+			throw new Error("Codex 仍配置为跳过隔离与审批，请更新引擎参数后重试。");
+		}
+		return await runConfiguredEngine(config, root, engine, configuredAcp, input, opts);
+	}
+	// 2. 内置 claude（BRD-022 官方 Agent SDK）
+	if (engine === "claude") return runClaudeEngineSdk(config, root, input, opts);
+	// 3. 环境变量兜底：MINIPIBOT_CODING_CODEX_BIN → codex-exec
+	if (engine === "codex" && config.codingCli?.codex) {
+		return await runConfiguredEngine(config, root, "codex", {
+			protocol: "codex-exec",
+			command: config.codingCli.codex,
+			args: [],
+			autoApprove: false,
+			homeMode: "inherit",
+			envAllow: ["OPENAI_API_KEY"],
+		}, input, opts);
+	}
+	// 4. 向后兼容旧 agy CLI（未配 acp.engines.agy 时走原 MINIPIBOT_CODING_AGY_BIN）
+	if (engine === "agy") {
+		const configured = config.codingCli?.agy;
+		if (!configured) throw new Error("尚未配置 agy。请运行 minipibot setup acp add agy（写入 config.json），或设置 MINIPIBOT_CODING_AGY_BIN。");
+		return await runLegacyCliEngine(config, root, "agy", configured, legacyAgyArgs(), input, opts);
+	}
+	throw new Error(`未配置外部编码引擎「${engine}」。请运行 minipibot setup acp add ${engine} 配置。`);
 }

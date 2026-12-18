@@ -109,9 +109,9 @@ flowchart LR
 来源: deploy/minipibot.service:8 (WorkingDirectory) [查看源码](../../deploy/minipibot.service#L8)；来源: deploy/minipibot.service:11 (ExecStart) [查看源码](../../deploy/minipibot.service#L11)
 
 <a id="run-compiled-launcher"></a>
-**`observed`** build:bin 用 Bun 先生成面向 Node 的 ESM 应用，再编译带应用负载的启动器，macOS 构建执行临时签名。启动器在临时目录写出负载，调用 PATH 上的 node 执行并传递原执行文件路径。二进制部署仍依赖 Node 和状态目录内的私有 Pi 运行时。
+**`observed`** build:bin 用 Bun 打包出面向 Node 的 ESM 应用并前置 node shebang（全平台单一 JS 产物，无交叉编译），由系统 Node（≥22.19，需在 PATH）直接执行；产物启动时自声明 `MINIPIBOT_COMPILED_EXECUTABLE` 为自身路径。二进制部署仍依赖 Node 和状态目录内的私有 Pi 运行时。
 
-来源: scripts/build-bin.sh:28 (bun build) [查看源码](../../scripts/build-bin.sh#L28)；来源: scripts/build-bin.sh:38 (codesign) [查看源码](../../scripts/build-bin.sh#L38)
+来源: scripts/build-bin.mjs (bun build) [查看源码](../../scripts/build-bin.mjs)；来源: src/cli/bin-entry.ts (自声明) [查看源码](../../src/cli/bin-entry.ts)
 
 <a id="run-service-backends"></a>
 **`observed`** CLI 在 Linux 检测到 systemd 及已安装 unit 时通过 systemctl 管理服务，否则使用内置守护进程及状态目录下的 minipibot.pid。编译版 start 直接在前台运行。另有发布脚本以 nohup 启动二进制的 run 子命令，通过 launcher.pid 中保存的进程标识定位待停止进程。

@@ -21,7 +21,7 @@ test("memory writes refresh prompt and scopes cannot see each other's data", asy
 	const config = fakeConfig(dir);
 	const a = await createMemoryScope(config, runtime, "bot:u:A");
 	const b = await createMemoryScope(config, runtime, "bot:u:B");
-	t.after(() => { a.shutdown(); b.shutdown(); });
+
 	assert.ok(a.tools.some((tool) => tool.name === "memory_read"));
 	await add(a, "memory", "private-A-only");
 	assert.match(a.appendSystemPrompt.join(""), /private-A-only/);
@@ -34,10 +34,9 @@ test("memory persists across scope reopening, including formerly colliding keys"
 	const config = fakeConfig(dir);
 	const first = await createMemoryScope(config, runtime, "user:a");
 	await add(first, "user", "prefers-Chinese");
-	first.shutdown();
-	const reopened = await createMemoryScope(config, runtime, "user:a");
+		const reopened = await createMemoryScope(config, runtime, "user:a");
 	const other = await createMemoryScope(config, runtime, "user_a");
-	t.after(() => { reopened.shutdown(); other.shutdown(); });
+
 	assert.match(reopened.appendSystemPrompt.join(""), /prefers-Chinese/);
 	assert.doesNotMatch(other.appendSystemPrompt.join(""), /prefers-Chinese/);
 });
@@ -47,7 +46,7 @@ test("pollChanged：外部改动 MEMORY.md → 刷新快照并返回 true；memo
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
 	const mem = await createMemoryScope(config, runtime, "bot:u:A");
-	t.after(() => mem.shutdown());
+
 	assert.equal(await mem.pollChanged(), false, "首次基线");
 	await add(mem, "memory", "entry-1");
 	assert.equal(await mem.pollChanged(), false, "memory_* 工具写入已刷新基线（loadFromDisk 同步）");
@@ -65,7 +64,7 @@ test("memory 写工具写前备份 MEMORY/USER.md（轮换 .bak.1，外部手改
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
 	const mem = await createMemoryScope(config, runtime, "bot:u:B");
-	t.after(() => mem.shutdown());
+
 	const scopeDir = path.join(dir, "memories", (await import("../../src/config/config.ts")).sanitizeId("bot:u:B"));
 	// 首条写入前无备份文件（首次无可备份）
 	await add(mem, "memory", "first");

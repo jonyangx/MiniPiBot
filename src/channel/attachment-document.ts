@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, type BigIntStats } from "node:fs";
 import { mkdtemp, open, readFile, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { externalToolInstallHint, spawnSpec } from "../infra/platform.ts";
 
 export interface PrepareAttachmentDocumentOptions {
 	file: string;
@@ -40,7 +41,8 @@ const MAX_CHUNK_CHARS = 64 * 1024;
 const READ_BYTES = 64 * 1024;
 const LINE_FRAGMENT_CHARS = 16 * 1024;
 const MAX_CHUNKS = 100_000;
-const MAX_INDEX_BYTES = 256 * 1024 * 1024;
+const MAX_INDEX_BYTES = 128 * 1024 * 1024;
+const PDFTOTEXT_TIMEOUT_MS = 60_000;
 const MAX_QUERY_CHARS = 1024;
 const MAX_WARNING_PAGES = 12;
 const ASCII = /^[\x00-\x7f]*$/;
@@ -227,8 +229,15 @@ class Chunker {
 }
 
 async function* pdfText(file: string, signal: AbortSignal, warnings: string[]): AsyncGenerator<string> {
-	const child = spawn("pdftotext", ["-enc", "UTF-8", "-eol", "unix", file, "-"], {
-		stdio: ["ignore", "pipe", "pipe"], windowsHide: true, signal, killSignal: "SIGKILL",
+	const combined = AbortSignal.any([signal, AbortSignal.timeout(PDFTOTEXT_TIMEOUT_MS)]);
+	let spec: { program: string; args: string[]; windowsVerbatimArguments: boolean };
+	try {
+		spec = spawnSpec("pdftotext", ["-enc", "UTF-8", "-eol", "unix", file, "-"]);
+	} catch {
+		throw new Error(`为 PDF 建立带页码的索引需要 pdftotext，${externalToolInstallHint("pdftotext")}。`);
+	}
+	const child = spawn(spec.program, spec.args, {
+		stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments, signal: combined, killSignal: "SIGKILL",
 	});
 	let error: NodeJS.ErrnoException | undefined;
 	let hasDiagnostics = false;
@@ -239,7 +248,7 @@ async function* pdfText(file: string, signal: AbortSignal, warnings: string[]): 
 		for await (const text of child.stdout.setEncoding("utf8")) yield text;
 		const code = await closed;
 		signal.throwIfAborted();
-		if (error?.code === "ENOENT") throw new Error("为 PDF 建立带页码的索引需要 pdftotext，请安装 Poppler（poppler-utils）。");
+		if (error?.code === "ENOENT") throw new Error(`为 PDF 建立带页码的索引需要 pdftotext，${externalToolInstallHint("pdftotext")}。`);
 		if (error || code !== 0) throw new Error("PDF 无法读取，文件可能已加密或损坏。");
 		if (hasDiagnostics) warnings.push("PDF 提取程序报告解析警告，部分页面文本可能不完整。");
 	} finally {
@@ -459,7 +468,8 @@ export async function prepareAttachmentDocument(options: PrepareAttachmentDocume
 		signal.throwIfAborted();
 		try { await rename(working, target); }
 		catch (error) {
-			if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST") throw error;
+			const code = errorCode(error);
+			if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "EPERM" && code !== "EACCES") throw error;
 			const winner = await loadIndex(target, signal);
 			if (!winner) throw error;
 			signal.throwIfAborted();

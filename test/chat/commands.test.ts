@@ -245,6 +245,46 @@ test("statusCommand：元数据缺失回退未知，未注入 stats/platform 省
 	assert.ok(!out2.includes("群聊不支持"));
 });
 
+test("statusCommand：注入 selfRepairStatus 输出 Self-Repair 行，未注入省略（BRD-012 R7）", async () => {
+	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
+	const out = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		selfRepairStatus: () => "事务无；在途修复无；今日发布 0/3；正常",
+	}), "/status");
+	assert.match(out, /Self-Repair: 事务无；在途修复无；今日发布 0\/3；正常/, "serve 注入 selfRepairStatus 时该行可见");
+	// 未注入（CLI 终端形态 / 流水线未启用）省略该行
+	const plain = await cmd.execute(fakeCtx({ session: statusSession() }), "/status");
+	assert.ok(!plain.includes("Self-Repair"), "未注入 selfRepairStatus 不应出现占位行");
+});
+
+test("statusCommand：Model-Roles 行三态（有效/无效/未配置），未注入省略（多模型自适应切换 + fallback）", async () => {
+	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
+	// 双角色有效
+	const healthy = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		roleModels: () => ({ vision: "minimax/vision-1", imageGen: "minimax/img-1", fallback: "other/fb-1", review: "minimax/review-1", visionValid: true, imageGenReady: true, fallbackValid: true, reviewValid: true }),
+	}), "/status");
+	assert.match(healthy, /Model-Roles: vision=minimax\/vision-1 · imageGen=minimax\/img-1 · fallback=other\/fb-1 · review=minimax\/review-1/);
+	// vision 无效（目录无此模型/未声明 image）与 imageGen 未生效（media.enabled=false 等）标注
+	const degraded = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		roleModels: () => ({ vision: "minimax/vision-x", imageGen: "minimax/img-x", fallback: "other/fb-x", review: "minimax/review-x", visionValid: false, imageGenReady: false, fallbackValid: false, reviewValid: false }),
+	}), "/status");
+	assert.match(degraded, /vision=minimax\/vision-x（无效/);
+	assert.match(degraded, /imageGen=minimax\/img-x（未生效/);
+	assert.match(degraded, /fallback=other\/fb-x（无效/);
+	assert.match(degraded, /review=minimax\/review-x（无效/);
+	// 键未配置
+	const unset = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		roleModels: () => ({ vision: undefined, imageGen: undefined, fallback: undefined, review: undefined, visionValid: false, imageGenReady: false, fallbackValid: false, reviewValid: false }),
+	}), "/status");
+	assert.match(unset, /vision=未配置（图片走附件流程） · imageGen=未配置 · fallback=未配置 · review=未配置/);
+	// 未注入 roleModels（CLI 终端等）→ 无该行（回归钉）
+	const plain = await cmd.execute(fakeCtx({ session: statusSession() }), "/status");
+	assert.ok(!plain.includes("Model-Roles"), "未注入 roleModels 不应出现占位行");
+});
+
 test("命令注册表：默认注册表含 /status，经真实 router 直答并注入 stats/platformStatus", async () => {
 	const session = new FakeSession();
 	const router = new ChatRouter({
@@ -307,4 +347,17 @@ test("命令注册表：barrier 命令排队时单独成轮，不与普通消息
 	} finally {
 		await router.disposeAll();
 	}
+});
+
+test("问候直答：整句问候不调模型直接回「在。有活直接说!」；非整句照常进模型", async () => {
+	const greeting = defaultCommands()[0]!;
+	assert.ok(greeting.matches("/status") === false && greeting.matches("你好"), "问候命令应居 defaultCommands 首位且只命中整句问候");
+	for (const text of ["hi", "HI", "Hello!", "hello！！", "你好", "您好！", "你好呀", "哈喽~", "在吗", "在吗？", "在么", "在不在？", "yo!", "大家好。", "  hi  "]) {
+		assert.equal(greeting.matches(text), true, `应命中: ${JSON.stringify(text)}`);
+	}
+	for (const text of ["hello world", "你好，帮我查下天气", "hi there", "大家好，今天聊X", "/status", "", "你好啊朋友", "总结一下"]) {
+		assert.equal(greeting.matches(text), false, `不应命中: ${JSON.stringify(text)}`);
+	}
+	const reply = await greeting.execute(fakeCtx(), "你好");
+	assert.match(reply, /在。有活直接说!/);
 });

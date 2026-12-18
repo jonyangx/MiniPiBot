@@ -326,6 +326,8 @@ async function writeCheckpoint(file: string, text: string, signal: AbortSignal):
 	}
 }
 
+const MAX_SUMMARY_CHUNKS = 500;
+
 export async function summarizeAttachment(document: AttachmentDocument, options: ReadingOptions & { dir: string; modelKey?: string }): Promise<string> {
 	const { dir, documentId, modelKey, signal } = options;
 	signal.throwIfAborted();
@@ -335,8 +337,11 @@ export async function summarizeAttachment(document: AttachmentDocument, options:
 	const warnings = noteWarnings(document);
 	if (!total) return `附件没有可用于总结的片段。\n\n总结覆盖：0/0 个片段。${warnings}`;
 	if (limit < 32) return `输入预算不足，无法提取附件摘要。\n\n总结覆盖：0/${total} 个片段。${warnings}`;
+	if (total > MAX_SUMMARY_CHUNKS) {
+		return `附件片段数（${total}）超过全文总结上限（${MAX_SUMMARY_CHUNKS}），已拒绝以避免过度调用模型；请改用针对性提问按需检索。${warnings}`;
+	}
 
-	const checkpointKey = createHash("sha256").update(JSON.stringify([1, documentId, modelKey ?? null])).digest("hex");
+	const checkpointKey = createHash("sha256").update(JSON.stringify([1, documentId, modelKey ?? null, budget, total])).digest("hex");
 	const checkpoints = path.join(dir, `summaries-${checkpointKey}`);
 	await mkdir(checkpoints, { recursive: true, mode: 0o700 });
 	const tree = new SummaryTree();
