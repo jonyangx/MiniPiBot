@@ -242,6 +242,15 @@ export class SkillEvolution {
 				// testResult 受版本库 2000 字节限制：按字节截断，CJK 输出也不会在 markTested 处失败。
 				await this.versions.markTested(chatKey, version.name, version.version, `真实试跑通过 · ${clampBytes(result.text, 1800)}`);
 				return this.trialResult(version, result.text, "真实试跑通过（固定脚本，已单次审批）");
+			}, {
+				title: `Skill ${version.name} ${version.version} · 固定脚本试跑`,
+				checks,
+				validate: async () => {
+					const pending = await this.versions.pending(chatKey, version.name);
+					return pending?.version === version.version && pending.sourceHash === version.sourceHash
+						&& extractSkillScript(pending.draft) === script
+						&& JSON.stringify(validateResultChecks(pending.checks)) === JSON.stringify(checks);
+				},
 			});
 		}
 		if (!input) return `${ICON.info} 请提供一个代表性样例：/skill trial ${version.name} <输入>`;
@@ -287,8 +296,10 @@ export class SkillEvolution {
 	}
 
 	async script(chatKey: string, name: string): Promise<{ script: string | null; version?: SkillVersion } | undefined> {
-		const version = await this.versions.get(chatKey, name);
-		if (!version) return;
+		if (!NAME.test(name)) return { script: null };
+		const version = await this.versions.effectiveScriptVersion(chatKey, name);
+		if (version === undefined) return;
+		if (version === null) return { script: null };
 		return { script: version.scope === "chat" && version.owner === chatKey ? extractSkillScript(version.draft) : null, version };
 	}
 

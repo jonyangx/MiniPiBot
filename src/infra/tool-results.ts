@@ -112,6 +112,16 @@ export class ToolResultStore {
 		return createHmac("sha256", this.secret).update(payload).digest("base64url");
 	}
 
+	signMetadata(purpose: string, subject: string, payload: string): string {
+		return this.sign(JSON.stringify(["metadata", purpose, subject, payload]));
+	}
+
+	verifyMetadata(purpose: string, subject: string, payload: string, signature: string): boolean {
+		const expected = Buffer.from(this.signMetadata(purpose, subject, payload));
+		const actual = Buffer.from(signature);
+		return expected.length === actual.length && timingSafeEqual(expected, actual);
+	}
+
 	/** 签名 artifactId：id + 到期 + HMAC。 */
 	artifactToken(id: string, expiresAt: number): string {
 		const payload = `${id}.${expiresAt}`;

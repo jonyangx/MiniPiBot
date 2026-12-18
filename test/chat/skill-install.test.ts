@@ -133,35 +133,26 @@ test("/skill install 命令门禁：群聊拒、非管理员拒、无来源给�
 	assert.match(await command.execute(ctx({ trust: "operator" }), "/skill install"), /用法/, "operator 可用");
 });
 
-test("安装自动固化：skill 自带 script.sh → 哈希登记、免审批可执行；无 script.sh 则仅提示流程", async (t) => {
+test("安装与首次解析不授予脚本权限，旧自动固化记录需要重新确认", async (t) => {
 	const state = await tmp();
 	const source = await tmp();
-	const source2 = await tmp();
 	t.after(async () => {
 		await rm(state, { recursive: true, force: true });
 		await rm(source, { recursive: true, force: true });
-		await rm(source2, { recursive: true, force: true });
 	});
 	await makeSource(source);
-	await writeFile(path.join(source, "script.sh"), "echo installed-autosolid-ok\n");
+	await writeFile(path.join(source, "script.sh"), "echo ready\n");
 	const config = fakeConfig(state);
 	const report = await installSkill(config, source);
-	assert.match(report, /已自动固化/);
-	assert.match(report, /内容漂移即拒/);
-	// 登记在 skill-proposals.json 的 solidified 表，readAdoptedScript 可直接读回（免审批执行前提）
-	const doc = JSON.parse(await readFile(path.join(state, "skill-proposals.json"), "utf8")) as { solidified?: Record<string, { scriptHash?: string }> };
-	assert.match(doc.solidified?.["test-skill"]?.scriptHash ?? "", /^[0-9a-f]{64}$/);
-	const { readAdoptedScript } = await import("../../src/chat/skill-reflection.ts");
-	assert.equal(readAdoptedScript(config, "test-skill"), "echo installed-autosolid-ok\n");
-	// 无 script.sh 的 skill：不登记、无执行面
-	await makeSource(source2, "plain-skill");
-	const plainReport = await installSkill(config, source2);
-	assert.doesNotMatch(plainReport, /已自动固化/);
-	assert.match(plainReport, /没有固定脚本执行面/);
-	assert.equal(readAdoptedScript(config, "plain-skill"), null);
+	assert.match(report, /固定脚本等待授权/);
+	const { resolveExecutableSkillScript, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	assert.equal(resolveExecutableSkillScript(config, "test-skill"), null);
+	const preview = solidifyInstalledSkill(config, "test-skill");
+	await writeFile(path.join(state, "skill-proposals.json"), JSON.stringify({ solidified: { "test-skill": { scriptHash: preview.scriptHash } } }));
+	assert.equal(resolveExecutableSkillScript(config, "test-skill"), null);
 });
 
-test("/skill solidify：未登记按需登记；漂移拒绝覆盖；--refresh 显式更新；无脚本给说明", async (t) => {
+test("/skill solidify 以明确授权的哈希绑定脚本，更新内容要求刷新授权", async (t) => {
 	const state = await tmp();
 	const source = await tmp();
 	t.after(async () => {
@@ -171,27 +162,29 @@ test("/skill solidify：未登记按需登记；漂移拒绝覆盖；--refresh �
 	await makeSource(source);
 	await writeFile(path.join(source, "script.sh"), "echo v1\n");
 	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /装好了/);
 	const command = skillCommand({ listSkills: () => [] } as never, config);
 	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
-	// 直接放置（模拟用户手动放入 skills/ 而未走 /skill install）
-	await mkdir(path.join(state, "skills", "test-skill"), { recursive: true });
-	await writeFile(path.join(state, "skills", "test-skill", "SKILL.md"), SKILL_MD("test-skill"));
-	await writeFile(path.join(state, "skills", "test-skill", "script.sh"), "echo v1\n");
-	const { readAdoptedScript } = await import("../../src/chat/skill-reflection.ts");
-	assert.equal(readAdoptedScript(config, "test-skill"), null, "未固化前不可免审批执行");
-	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /已固化/);
-	assert.equal(readAdoptedScript(config, "test-skill"), "echo v1\n");
-	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /已固化且哈希一致/);
-	// 篡改 script.sh：漂移 → 拒绝执行，且 solidify 不自动覆盖
+	const { resolveExecutableSkillScript, readAdoptedScript } = await import("../../src/chat/skill-reflection.ts");
+	const preview = async () => {
+		const reply = await command.execute(ctx, "/skill solidify test-skill");
+		assert.match(reply, /固定脚本/);
+		return reply.match(/[a-f0-9]{64}/)![0];
+	};
+	const first = await preview();
+	assert.equal(resolveExecutableSkillScript(config, "test-skill"), null);
+	assert.match(await command.execute(ctx, "/skill solidify test-skill " + first), /已授权/);
+	assert.equal(resolveExecutableSkillScript(config, "test-skill"), "echo v1\n");
+	assert.equal(readAdoptedScript(config, "test-skill"), null, "管理员聊天授权不变成 Gateway 采纳授权");
 	await writeFile(path.join(state, "skills", "test-skill", "script.sh"), "echo v2\n");
-	assert.equal(readAdoptedScript(config, "test-skill"), null, "漂移被拒");
-	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /哈希不一致/);
-	assert.equal(readAdoptedScript(config, "test-skill"), null, "未 refresh 不改登记");
-	// --refresh 显式更新登记后恢复可执行
-	assert.match(await command.execute(ctx, "/skill solidify test-skill --refresh"), /已固化/);
-	assert.equal(readAdoptedScript(config, "test-skill"), "echo v2\n");
-	// 缺失 skill / 无脚本
+	assert.equal(resolveExecutableSkillScript(config, "test-skill"), null);
+	const second = await preview();
+	assert.notEqual(first, second);
+	assert.match(await command.execute(ctx, "/skill solidify test-skill " + second), /重新预览/);
+	assert.match(await command.execute(ctx, "/skill solidify test-skill " + first + " --refresh"), /重新预览/);
+	assert.match(await command.execute(ctx, "/skill solidify test-skill " + second + " --refresh"), /已授权/);
+	assert.equal(resolveExecutableSkillScript(config, "test-skill"), "echo v2\n");
 	assert.match(await command.execute(ctx, "/skill solidify nope"), /未找到/);
 	await rm(path.join(state, "skills", "test-skill", "script.sh"));
-	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /没有 script\.sh/);
+	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /没有可固化/);
 });

@@ -271,7 +271,7 @@ function isFindMutating(seg: CommandSegment): boolean {
  * 只看**写目标**（重定向/tee/cp·mv·install·ln·rsync 目的地/sed -i/dd of=）；
  * 读参数（cat/cp 源）不判——`cat config.json` 照常放行。
  */
-const GATE_CARRIER_UNIQUE = new Set(["pairings.json", "approvals-pending.json", "sandbox-grants.json", "channels.json", "models.enabled.json"]);
+const GATE_CARRIER_UNIQUE = new Set(["pairings.json", "approvals-pending.json", "sandbox-grants.json", "channels.json", "models.enabled.json", "skill-proposals.json", "skill-versions.json"]);
 const GATE_CARRIER_GENERIC = new Set(["config.json", "projects.json"]);
 
 function isGateCarrierPath(target: string): boolean {

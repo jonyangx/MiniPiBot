@@ -5,6 +5,7 @@ import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-age
 import { createBotSession, createOneShotAsk, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
+import { managedApprovalReply } from "./approval-cards.ts";
 import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
@@ -435,7 +436,7 @@ export async function createChatResource(
 					{ kind: "script", goal },
 				),
 			}));
-			// 已采纳 / 用户安装（自动固化）skill 的固定脚本：哈希绑定防内容漂移，执行免审批；
+			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。
 			// 敏感/硬拒扫描仍生效（不免除），注入范围与 run_shell_script 相同。
 			tools.push(createRunAdoptedSkillTool({
 				tmpDir: config.tmpDir,
@@ -443,6 +444,7 @@ export async function createChatResource(
 				timeoutMs: config.turnTimeoutMs,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
+				authorize: opts.authorize,
 				resolveScript: (name) => resolveExecutableSkillScript(config, name),
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
@@ -461,7 +463,7 @@ export async function createChatResource(
 								resume: () => { resumeTimeouts?.(); },
 							});
 						},
-						requestScriptTrial: (script, test) => approvalGate.requestScriptTrial(gateMeta, script, test),
+						requestScriptTrial: (script, test) => approvalGate.requestScriptTrial(gateMeta, script, test, { push: true, title: "Shell 任务 · 脚本单次执行" }),
 					},
 					guards: { allowlist: config.bashAllowlist, sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny },
 					cwd: config.stateDir,
@@ -499,7 +501,7 @@ export async function createChatResource(
 			})
 			: undefined;
 		const codingDeps = workspace && {
-			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key,
+			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key, approvedChecksFor,
 			owner: opts.meta.fromUserid,
 			authorize: opts.authorize, coding: () => codingInvocation,
 			...(codingTaskStore ? { taskStore: codingTaskStore } : {}),
@@ -598,10 +600,7 @@ export async function createChatResource(
 						why: req.why,
 						approvalId: req.binding.approvalId,
 						allowedScopes: req.binding.allowedScopes,
-						executeManaged: async (approvedScope) => {
-							const receipt = await req.approve(approvedScope);
-							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
-						},
+						executeManaged: async (approvedScope) => managedApprovalReply(await req.approve(approvedScope)),
 						denyManaged: () => req.deny(),
 					})
 					: undefined,
@@ -618,10 +617,7 @@ export async function createChatResource(
 						why: req.why,
 						approvalId: req.binding.approvalId,
 						allowedScopes: req.binding.allowedScopes,
-						executeManaged: async (approvedScope) => {
-							const receipt = await req.approve(approvedScope);
-							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
-						},
+						executeManaged: async (approvedScope) => managedApprovalReply(await req.approve(approvedScope)),
 						denyManaged: () => req.deny(),
 					})
 					: undefined,
@@ -701,18 +697,14 @@ export async function createChatResource(
 				chatKey: opts.key,
 				fromUserid: opts.meta.fromUserid,
 				hasApprovalChannel: Boolean(approvalGate) && config.approvalMode === "admin",
+				authorize: opts.authorize,
 				requestManagedApproval: approvalGate && config.approvalMode === "admin"
 					? (req) => approvalGate.request(gateMeta, req.display, {
 						kind: "managed",
 						why: req.why,
 						approvalId: req.binding.approvalId,
 						allowedScopes: req.binding.allowedScopes,
-						executeManaged: async (scope) => {
-							const receipt = await req.approve(scope);
-							return receipt.status === "succeeded"
-								? receipt.summary
-								: `${receipt.status}${receipt.reasonCode ? `（${receipt.reasonCode}）` : ""}：${receipt.summary}`;
-						},
+						executeManaged: async (scope) => managedApprovalReply(await req.approve(scope)),
 						denyManaged: () => req.deny(),
 					})
 					: undefined,
@@ -752,10 +744,7 @@ export async function createChatResource(
 						why: req.why,
 						approvalId: req.binding.approvalId,
 						allowedScopes: req.binding.allowedScopes,
-						executeManaged: async (approvedScope) => {
-							const receipt = await req.approve(approvedScope);
-							return receipt.status === "succeeded" ? receipt.summary : `${receipt.status}（${receipt.reasonCode ?? ""}）：${receipt.summary}`;
-						},
+						executeManaged: async (approvedScope) => managedApprovalReply(await req.approve(approvedScope)),
 						denyManaged: () => req.deny(),
 					})
 					: undefined,
@@ -939,7 +928,7 @@ async function dispatchCodingTaskCommand(
 			return formatRollbackOutcome(outcome, false);
 		}
 		case "resume":
-			return await resumeCodingTask(deps, arg || undefined, { confirm: flags.confirm });
+			return await resumeCodingTask(deps, arg || undefined, { confirm: flags.confirm, approveValidatorChange: flags.confirm });
 		case "cancel": {
 			const tokens = arg.split(/\s+/).filter(Boolean);
 			const record = tokens.length ? store.load(tokens[0], chatKey) : store.list(chatKey)[0];

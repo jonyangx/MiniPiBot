@@ -40,10 +40,11 @@ test("BRD-012 R4：request ttlMs 单次生效——卡片尾注、sweep 与超�
 	assert.match(note ?? "", /rep-ttl001/);
 	// 未到期 → /approve 正常进入执行（task kind → executeTask）
 	now += 1_000;
-	// 无 executeTask 注入 → 抛「任务工作单未启用」但 pending 已消费； outcomes=executed
+	// 无 executeTask 注入 -> 保留批准事实并记录执行失败。
 	const early = await g.handleText(meta, "/approve");
 	assert.match(early ?? "", /任务工作单未启用|执行失败/);
-	assert.equal(outcomes[0]?.kind, "executed");
+	assert.equal(outcomes[0]?.kind, "approved_failed");
+	assert.equal(outcomes[0]?.terminal, "tool_error");
 });
 
 test("BRD-012 R4：ttlMs 到期 sweep 清理 → expired 结局回执带单次 TTL 秒数", async (t) => {

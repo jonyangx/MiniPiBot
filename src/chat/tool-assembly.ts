@@ -14,7 +14,7 @@ import { SkillCatalog } from "./skill-catalog.ts";
 import { SkillVersionStore } from "./skill-versions.ts";
 import type { PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { listWorkOrders } from "./workorder-store.ts";
-import { installSkill } from "./skill-install.ts";
+import { installSkillPackage } from "./skill-install.ts";
 import {
 	createCronjobManageTool,
 	createInteractionTools,
@@ -60,7 +60,7 @@ export function toolAssemblyFor(config: AppConfig): {
 			skillCatalog: new SkillCatalog({
 				stateDir: config.stateDir,
 				store: new SkillVersionStore(config.stateDir),
-				install: (source) => installSkill(config, source),
+				install: (skill, source, authorize) => installSkillPackage(config, skill, source, authorize),
 			}),
 			catalog: sharedToolCatalog(),
 		};
@@ -108,6 +108,7 @@ export interface ManagedToolsOptions {
 	fromUserid: string;
 	/** 受管审批通道（企微管理员审批模式；终端模型 = false → skill_manage 拒绝）。 */
 	hasApprovalChannel: boolean;
+	authorize?: () => boolean;
 	/** 需审工具的出卡闭包（宿主接线 ApprovalGate.request(kind=managed)）。 */
 	requestManagedApproval?: ManagedToolDeps["invocation"] extends never ? never : ConstructorParameters<typeof ManagedInvocation>[0]["requestApproval"];
 	/** 模型侧定时工作流管理器（serve/cli 装配；缺省不注入 cronjob_manage）。 */
@@ -136,7 +137,7 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 		config: { stateDir: options.config.stateDir },
 		audit: assembled.audit,
 		results: assembled.results,
-		authorize: () => ({ ok: true }),
+		authorize: () => options.authorize?.() === false ? { ok: false, reasonCode: "authorization_revoked" } : { ok: true },
 		requestApproval: options.requestManagedApproval,
 		// OBSP-1（GATE2 跨批缺陷修复）：生产装配不再占位——按 toolId 路由到真实执行段。
 		// 旧占位 `execute: async () => ({ text: "" })` 导致模型侧 skill_manage 四 op 显式批准后
@@ -144,7 +145,7 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 		execute: async (plan) => {
 			if (plan.toolId === "minipibot/skill_manage") {
 				const args = plan.effectiveArgs as { name?: unknown; sourceId?: unknown; expectedVersion?: unknown; fingerprint?: unknown; candidate?: unknown };
-				const result = await assembled.skillCatalog.manage({ ...skillScope }, {
+				const result = await assembled.skillCatalog.manage({ ...skillScope, authorize: options.authorize }, {
 					op: plan.verb as "install" | "update" | "archive" | "rollback",
 					name: typeof args.name === "string" ? args.name : String(plan.target ?? ""),
 					sourceId: typeof args.sourceId === "string" ? args.sourceId : undefined,

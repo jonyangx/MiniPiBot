@@ -68,6 +68,11 @@ function hash(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
 }
 
+function sourceHashOf(input: SkillVersionInput): string {
+	const { name, owner, scope, title, summary, draft, evidence, checks } = input;
+	return hash(JSON.stringify([name, owner, scope, title, summary, draft, evidence, checks]));
+}
+
 function validateName(name: string): void {
 	if (typeof name !== "string" || name.length > 40 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
 		throw new Error("Invalid skill name. Use lowercase letters or digits separated by hyphens (up to 40 characters).");
@@ -210,7 +215,7 @@ export class SkillVersionStore {
 		const checks = input.checks === undefined ? undefined : copyChecks(input.checks);
 		const evidence = input.evidence?.trim() || undefined;
 		if (evidence) requireText(evidence, "evidence");
-		const sourceHash = hash(JSON.stringify([name, owner, scope, title, summary, draft, evidence, checks]));
+		const sourceHash = sourceHashOf({ name, owner, scope, title, summary, draft, evidence, checks });
 		return this.change((state) => {
 			const { privateHistory, globalHistory } = historiesFor(state, owner, name);
 			let history = scope === "chat" ? privateHistory : globalHistory;
@@ -243,6 +248,18 @@ export class SkillVersionStore {
 			? current(privateHistory) ?? current(globalHistory)
 			: visibleRevision(state, chatKey, name, version)?.revision;
 		return revision && view(revision, chatKey);
+	}
+
+	/** null 表示该命名空间曾发布且已归档，undefined 才可交给已安装技能解析。 */
+	async effectiveScriptVersion(chatKey: string, name: string): Promise<SkillVersion | null | undefined> {
+		validateName(name);
+		const { privateHistory, globalHistory } = historiesFor(await this.read(), chatKey, name);
+		for (const history of [privateHistory, globalHistory]) {
+			const revision = current(history);
+			if (revision) return sourceHashOf(revision) === revision.sourceHash ? view(revision, chatKey) : null;
+			if (history?.versions.some((known) => known.activatedAt !== undefined)) return null;
+		}
+		return undefined;
 	}
 
 	async list(chatKey: string): Promise<SkillVersion[]> {

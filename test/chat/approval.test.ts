@@ -327,11 +327,12 @@ test("R2 宿主直推首张卡，窗口内后续请求合并发送", async (t) =
 	assert.match(pushes[1].text, /second\.log/, "最后一张卡包含新请求");
 	assert.match(pushes[1].text, /app\.log/, "汇总卡同时列出既有待批（合并窗口）");
 	assert.match(pushes[1].text, /approve all|approve <编号>|逐条处理/, "汇总卡带批量决策指引");
-	// push 失败不影响审批流（pending 仍建立，卡丢失降级为模型转述）
+	// 卡片投递失败时结束请求，审批人不会处理一张未看到的卡。
 	const failing = gate(t, { push: async () => { throw new Error("channel down"); } });
 	const ack2 = await failing.box.request(meta, "echo ok");
-	assert.match(ack2 ?? "", /审批卡已直接发送给用户/);
-	assert.match((await failing.box.handleText(meta, "/approve")) ?? "", /out:echo ok/, "push 失败不阻塞批准执行");
+	assert.match(ack2 ?? "", /审批卡发送失败/);
+	assert.match((await failing.box.handleText(meta, "/approve")) ?? "", /没有待批准/);
+	assert.deepEqual(failing.calls, []);
 });
 
 test("R3 pending 感知：describePending 返回摘要+剩余时间，无 pending 为 undefined", async (t) => {
@@ -602,4 +603,97 @@ test("BRD-013 R5.4：未注入 sandboxNote → 卡片保持原形态（Linux 激
 	const card = (await box.request(meta, "curl example.com", {})) ?? "";
 	assert.doesNotMatch(card, /无沙箱兜底/);
 	assert.match(card, /标记原因/);
+});
+
+test("审批持久认领写入失败时不派发，恢复存储后原请求可批准", async (t) => {
+	const { stateDir, box, calls } = gate(t);
+	await box.request(meta, "fixture command");
+	const pending = path.join(stateDir, "approvals-pending.json");
+	const backup = pending + ".original";
+	fs.renameSync(pending, backup);
+	fs.mkdirSync(pending);
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /认领未能持久化/);
+	assert.deepEqual(calls, []);
+	assert.equal(box.pendingCount(meta.chatKey), 1);
+	fs.rmdirSync(pending);
+	fs.renameSync(backup, pending);
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /out:fixture command/);
+	assert.deepEqual(calls, ["fixture command"]);
+});
+
+test("恢复时报告已认领但未结算的请求，且已结算回执可再次查询", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approved-recovery-"));
+	const secondState = mkdtempSync(path.join(tmpdir(), "mpb-approved-copy-"));
+	t.after(() => rmSync(secondState, { recursive: true, force: true }));
+	let unblock!: () => void;
+	const execution = new Promise<void>((resolve) => { unblock = resolve; });
+	const one = gate(t, { stateDir, execute: async () => { await execution; return "done"; } });
+	const id = "180bfb7e-ec6d-450a-8803-31d57195a792";
+	await one.box.request(meta, "fixture command", { approvalId: id });
+	const reply = one.box.handleText(meta, "/approve " + id);
+	try {
+		fs.copyFileSync(path.join(stateDir, "approvals-pending.json"), path.join(secondState, "approvals-pending.json"));
+		const recovery = gate(t, { stateDir: secondState });
+		assert.deepEqual(recovery.box.restorePersisted().unknown, [{ chatKey: meta.chatKey, seq: 1 }]);
+		assert.equal(recovery.box.pendingCount(meta.chatKey), 0);
+		assert.match((await recovery.box.handleText(meta, "/approve " + id)) ?? "", /结果待核对/);
+		assert.deepEqual(recovery.calls, []);
+	} finally {
+		unblock();
+		await reply;
+	}
+	const restarted = gate(t, { stateDir });
+	assert.deepEqual(restarted.box.restorePersisted().unknown, []);
+	assert.match((await restarted.box.handleText(meta, "/approve " + id)) ?? "", /已被批准并执行完成/);
+});
+
+test("脚本试跑展示精确内容，显式 ID 仅批准一次", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-script-once-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const calls: string[] = [];
+	const gate = new ApprovalGate({
+		stateDir,
+		isAllowed: () => true,
+		execute: async () => "unexpected",
+		executeScript: async (script) => {
+			calls.push(script);
+			return { status: "ok", text: "check passed", exitCode: 0 };
+		},
+	});
+	const script = "# ".padEnd(720, "x") + "\nprintf 'check passed'";
+	const card = await gate.requestScriptTrial(meta, script, async (result) => result.text, {
+		title: "fixture v1", checks: ["check passed"], validate: async () => true,
+	});
+	assert.ok(card.includes(script));
+	assert.match(card, /fixture v1/);
+	const id = card.match(/\/approve ([a-f0-9-]+)/)![1];
+	for (const reply of ["1", "/approve", "/approve session " + id, "/approve always " + id]) {
+		await gate.handleText(meta, reply);
+	}
+	assert.deepEqual(calls, []);
+	assert.equal(await gate.handleText(meta, "/approve " + id), "check passed");
+	await gate.handleText(meta, "/approve " + id);
+	assert.deepEqual(calls, [script]);
+	const settings = JSON.parse(fs.readFileSync(path.join(stateDir, "approvals-pending.json"), "utf8"));
+	assert.equal(settings.settled[0]?.kind, "executed");
+});
+
+test("受管授权与执行失败分别回注，只有已启动结算才称执行", async (t) => {
+	const { box, outcomes } = gate(t);
+	const armedId = "220bfb7e-ec6d-450a-8803-31d57195a792";
+	const failedId = "230bfb7e-ec6d-450a-8803-31d57195a792";
+	await box.request(meta, "arm managed action", {
+		kind: "managed", approvalId: armedId,
+		executeManaged: async () => ({ reply: "已授权下一次调用", approvedOnly: true }),
+	});
+	await box.handleText(meta, "/approve " + armedId);
+	assert.equal(outcomes.at(-1)?.kind, "approved_only");
+	assert.match(approvalOutcomeNote(outcomes.at(-1)!), /实际执行仍待发起/);
+	await box.request(meta, "managed action", {
+		kind: "managed", approvalId: failedId,
+		executeManaged: async () => ({ reply: "派发前资格已撤销", exitCode: 1, terminal: "rejected_security" }),
+	});
+	await box.handleText(meta, "/approve " + failedId);
+	assert.equal(outcomes.at(-1)?.kind, "approved_failed");
+	assert.equal(outcomes.at(-1)?.terminal, "rejected_security");
 });

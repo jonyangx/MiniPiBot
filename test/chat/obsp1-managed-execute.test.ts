@@ -27,27 +27,35 @@ interface CapturedRequest {
 
 /** 装配 + 发起一次 skill_manage 请求；requestManagedApproval 触发时 resolve（生产装配闭包真接线）。 */
 async function issueSkillManage(config: ReturnType<typeof fakeConfig>, chatKey: string, params: Record<string, unknown>): Promise<{ request: CapturedRequest; ackText: string }> {
-	const request = await new Promise<CapturedRequest>((resolve) => {
-		const options: ManagedToolsOptions = {
-			config,
-			scope: { entry: "wecom", subject: "u-admin", botId: "demo", trust: "admin" },
-			chatKey,
-			fromUserid: "u-admin",
-			hasApprovalChannel: true,
-			requestManagedApproval: (req) => {
-				resolve(req as unknown as CapturedRequest);
-				return "已提交审批，等待用户确认。";
-			},
-			isTerminal: false,
-		};
-		const managed = buildManagedTools(options);
-		assert.ok(managed, "privileged 会话应有受管工具集");
-		const skillManage = managed.direct.find((tool) => tool.name === "skill_manage") as unknown as ToolLike;
-		assert.ok(skillManage, "skill_manage 应注入");
-		void skillManage.execute("call-1", params);
-	});
-	// 出卡后的工具结果（生产路径 ack 由 push 配置决定；这里直接验证绑定存在即可）。
-	return { request, ackText: "" };
+	let request: CapturedRequest | undefined;
+	const options: ManagedToolsOptions = {
+		config,
+		scope: { entry: "wecom", subject: "u-admin", botId: "demo", trust: "admin" },
+		chatKey,
+		fromUserid: "u-admin",
+		hasApprovalChannel: true,
+		requestManagedApproval: (req) => {
+			request = req as unknown as CapturedRequest;
+			return "已提交审批，等待用户确认。";
+		},
+		isTerminal: false,
+	};
+	const managed = buildManagedTools(options);
+	assert.ok(managed, "privileged 会话应有受管工具集");
+	const skillManage = managed.direct.find((tool) => tool.name === "skill_manage") as unknown as ToolLike;
+	assert.ok(skillManage, "skill_manage 应注入");
+	if (params.op === "install") {
+		const skillView = [...managed.direct, ...managed.deferred].find((tool) => tool.name === "skill_view") as unknown as ToolLike;
+		assert.ok(skillView);
+		const preview = await skillView.execute("preview", { name: params.name, sourceId: params.sourceId });
+		const { fingerprint } = (preview.details ?? {}) as { fingerprint?: string };
+		assert.match(fingerprint ?? "", /^[a-f0-9]{64}$/);
+		params = { ...params, fingerprint };
+	}
+	const result = await skillManage.execute("call-1", params);
+	const ackText = result.content?.[0]?.text ?? "";
+	assert.ok(request, ackText);
+	return { request, ackText };
 }
 
 function seedSource(stateDir: string, name: string): void {
@@ -56,7 +64,7 @@ function seedSource(stateDir: string, name: string): void {
 	writeFileSync(path.join(sourceRoot, name, "SKILL.md"), `---\nname: ${name}\ndescription: demo\n---\n\n# Demo\n\n正文。\n`, { mode: 0o600 });
 	updateRuntimeSection(stateDir, "skills", (current) => {
 		const base = (current && typeof current === "object" && !Array.isArray(current) ? { ...(current as Record<string, unknown>) } : {}) as Record<string, unknown>;
-		base.sources = [{ id: "testsrc", root: sourceRoot, scope: "operator" }];
+		base.sources = [{ id: "testsrc", root: sourceRoot, scope: "shared" }];
 		return base;
 	});
 }
@@ -66,12 +74,14 @@ test("OBSP-1：生产装配——skill_manage install 批准后真实安装（sk
 	const config = fakeConfig(dir);
 	try {
 		seedSource(dir, "demo-skill");
+		seedSource(dir, "sibling-skill");
 		const { request } = await issueSkillManage(config, "demo:u:admin", { op: "install", name: "demo-skill", sourceId: "testsrc" });
 		assert.ok(request.binding.approvalId, "应生成一次性审批 ID");
 		assert.ok(!existsSync(path.join(config.stateDir, "skills", "demo-skill")), "批准前不得真实安装（0 写入）");
 		const receipt = await request.approve("once") as { status?: string; summary?: string };
 		assert.equal(receipt.status, "succeeded");
 		assert.ok(existsSync(path.join(config.stateDir, "skills", "demo-skill", "SKILL.md")), "批准后 SKILL.md 必须真实落盘（OBSP-1 修复点）");
+		assert.ok(!existsSync(path.join(config.stateDir, "skills", "sibling-skill")));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

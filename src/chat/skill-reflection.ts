@@ -11,7 +11,8 @@ import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
 import { ICON, NUM } from "./ui.ts";
 import { log } from "../infra/logger.ts";
-import { normalizeScriptNewlines, scriptFileExt } from "../infra/platform.ts";
+import { normalizeScriptNewlines, safeOpenNoFollow, scriptFileExt } from "../infra/platform.ts";
+import { MAX_SCRIPT_CHARS } from "../../tools/script-shell.ts";
 import { classifierPlatform } from "../../tools/bash.ts";
 
 /**
@@ -141,7 +142,7 @@ export function adoptedSkillNames(config: AppConfig): string[] {
 
 /** 该 name 是否已在全局已采纳列表（任一 chat 采纳即算）。 */
 export function isAdoptedSkill(config: AppConfig, name: string): boolean {
-	return adoptedSkillNames(config).includes(name) || Boolean(readSolidified(config)[name]);
+	return adoptedSkillNames(config).includes(name);
 }
 
 /** 该 name 是否存在已采纳脚本哈希绑定（用于区分「未采纳普通 skill」与「已采纳但脚本漂移/缺失」）。 */
@@ -151,10 +152,8 @@ export function hasAdoptedScriptPin(config: AppConfig, name: string): boolean {
 
 /* ---------------- 已安装 skill 固化（solidify）：脚本哈希 pin = 免审批执行的信任依据 ---------------- */
 
-/** 用户主动安装/已有 skill 的固化状态：脚本哈希 pin（免审批执行、防漂移）。 */
-interface SolidifiedSkill { scriptHash: string }
+interface SolidifiedSkill { scriptHash: string; authorizedBy: string; authorizedAt: number; source: string }
 
-/** 固化表落盘 `<stateDir>/skill-proposals.json`（仅 solidified 表；采纳状态在 config.json reflection.state）。 */
 function solidifiedPathOf(config: AppConfig): string {
 	return path.join(config.stateDir, "skill-proposals.json");
 }
@@ -163,54 +162,61 @@ function readSolidified(config: AppConfig): Record<string, SolidifiedSkill> {
 	try {
 		const doc = JSON.parse(fs.readFileSync(solidifiedPathOf(config), "utf8")) as { solidified?: Record<string, SolidifiedSkill> };
 		return doc?.solidified && typeof doc.solidified === "object" ? doc.solidified : {};
-	} catch {
-		return {};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw error;
 	}
 }
 
-/** 读取 skill 的固定脚本 pin：固化表（skill-proposals.json）与采纳条目（config.json reflection.state）取其一。 */
 function findScriptPin(config: AppConfig, name: string): string | undefined {
 	if (!SKILL_NAME_RE.test(name)) return undefined;
-	const solid = readSolidified(config)[name];
-	if (solid && typeof solid.scriptHash === "string") return solid.scriptHash;
-	try {
-		const doc = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
-		for (const state of Object.values(doc?.state ?? {})) {
-			for (const entry of state?.adopted ?? []) {
-				if ((typeof entry === "string" ? entry : entry?.name) === name && typeof entry === "object" && entry?.scriptHash) {
-					return entry.scriptHash;
-				}
-			}
+	const doc = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
+	for (const state of Object.values(doc?.state ?? {})) {
+		for (const entry of state?.adopted ?? []) {
+			if (typeof entry === "object" && entry?.name === name && entry.scriptHash) return entry.scriptHash;
 		}
-	} catch { /* ignore */ }
+	}
 	return undefined;
 }
 
-/**
- * 读取已采纳/已固化 skill 的固定脚本：哈希校验记录值，内容漂移（文件被改）或符号链接即拒。
- * 返回 null 表示：未采纳/未固化 / 文件缺失 / 符号链接 / 哈希不匹配。
- */
+function installedScript(config: AppConfig, name: string, requireManifest = true): { script: string; scriptHash: string; source: string } | undefined {
+	if (!SKILL_NAME_RE.test(name)) return undefined;
+	const root = path.join(config.stateDir, "skills");
+	const dir = path.join(root, name);
+	if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) return undefined;
+	if (requireManifest && !fs.lstatSync(path.join(dir, "SKILL.md")).isFile()) return undefined;
+	for (const base of new Set([`script.${scriptFileExt()}`, "script.sh"])) {
+		const file = path.join(dir, base);
+		let fd: number;
+		try {
+			fd = safeOpenNoFollow(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw error;
+		}
+		try {
+			const stat = fs.fstatSync(fd);
+			if (!stat.isFile() || stat.size > MAX_SCRIPT_CHARS * 4) return undefined;
+			const bytes = Buffer.alloc(stat.size + 1);
+			const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+			if (length !== stat.size) return undefined;
+			const script = bytes.subarray(0, length).toString("utf8");
+			if (!script.trim() || script.length > MAX_SCRIPT_CHARS) return undefined;
+			return { script, scriptHash: createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex"), source: fs.realpathSync(file) };
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+}
+
+/** 仅从历史采纳记录读取固定脚本，供 Gateway 等采纳入口使用。 */
 export function readAdoptedScript(config: AppConfig, name: string): string | null {
-	if (!SKILL_NAME_RE.test(name)) return null;
 	try {
 		const pin = findScriptPin(config, name);
-		if (!pin) return null;
-		const skillDir = path.join(config.stateDir, "skills", name);
-		if (fs.lstatSync(skillDir).isSymbolicLink()) return null;
-		// 平台化落盘文件名：script.<ext>（win32 = script.cmd / script.ps1，POSIX = script.sh）；旧部署遗留
-		// script.sh 仍回退读取（哈希 pin 是内容哈希，与文件名无关，平台迁移仍可校验）。symlink 检查对解析到的那个文件做。
-		for (const base of [`script.${scriptFileExt()}`, "script.sh"]) {
-			const file = path.join(skillDir, base);
-			if (!fs.existsSync(file)) continue;
-			if (fs.lstatSync(file).isSymbolicLink()) return null;
-			const script = fs.readFileSync(file, "utf8");
-			// 哈希双算（BRD-013 R3）：新 pin = 归一化文本哈希；旧部署 raw 哈希仍接受——漂移拒绝语义不变。
-			const canon = createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex");
-			const raw = createHash("sha256").update(script).digest("hex");
-			if (canon !== pin && raw !== pin) return null; // 内容漂移
-			return script;
-		}
-		return null;
+		const current = pin && installedScript(config, name, false);
+		if (!current) return null;
+		const raw = createHash("sha256").update(current.script).digest("hex");
+		return current.scriptHash === pin || raw === pin ? current.script : null;
 	} catch {
 		return null;
 	}
@@ -218,66 +224,32 @@ export function readAdoptedScript(config: AppConfig, name: string): string | nul
 
 export interface SolidifyOutcome {
 	name: string;
-	status: "solidified" | "already" | "drift" | "missing" | "no-script";
+	status: "solidified" | "already" | "drift" | "missing" | "no-script" | "preview";
 	scriptHash?: string;
+	script?: string;
 }
 
-/**
- * 固化已安装 skill：把 skills/<name>/script.<ext>（回退 script.sh）的 sha256 pin 写入
- * skill-proposals.json 的 solidified 表（免审批执行的信任依据，等价于采纳时用户审阅）。
- * - 已有 pin 且一致 → already；已有 pin 不一致 → drift（不自动覆盖，需显式 refresh）；
- * - 无 pin → 写入；无固定脚本 → no-script（仅提示流程，无执行面）。
- * - refresh 时同步 config.json reflection.state 中该 name 采纳条目的旧 pin，避免两处不一致。
- */
 export function solidifyInstalledSkill(
 	config: AppConfig,
 	rawName: string,
-	opts?: { refresh?: boolean },
+	opts?: { refresh?: boolean; expectedHash?: string; authorizedBy?: string },
 ): SolidifyOutcome {
 	const name = rawName.trim().toLowerCase();
-	if (!SKILL_NAME_RE.test(name)) return { name, status: "missing" };
-	const dir = path.join(config.stateDir, "skills", name);
-	if (!fs.existsSync(path.join(dir, "SKILL.md"))) return { name, status: "missing" };
-	let scriptHash: string | undefined;
-	// 与 readAdoptedScript 同名解析口径：平台文件名优先，script.sh 回退；symlink 拒。
-	for (const base of [`script.${scriptFileExt()}`, "script.sh"]) {
-		try {
-			const stat = fs.lstatSync(path.join(dir, base));
-			if (stat.isFile() && !stat.isSymbolicLink()) {
-				scriptHash = createHash("sha256").update(normalizeScriptNewlines(fs.readFileSync(path.join(dir, base), "utf8"))).digest("hex");
-				break;
-			}
-		} catch { /* 该名不存在，试下一个 */ }
+	if (!SKILL_NAME_RE.test(name) || !fs.existsSync(path.join(config.stateDir, "skills", name, "SKILL.md"))) {
+		return { name, status: "missing" };
 	}
-	if (!scriptHash) return { name, status: "no-script" };
-	const pinned = findScriptPin(config, name);
-	if (pinned === scriptHash) return { name, status: "already", scriptHash };
-	if (pinned && pinned !== scriptHash && !opts?.refresh) return { name, status: "drift", scriptHash };
-	writeJsonAtomic(solidifiedPathOf(config), { solidified: { ...readSolidified(config), [name]: { scriptHash } } });
-	if (opts?.refresh) {
-		try {
-			updateRuntimeSection(config.stateDir, "reflection", (current) => {
-				const doc = (current ?? {}) as { state?: Record<string, ChatReflectionState> };
-				const state = doc.state ?? {};
-				let touched = false;
-				const nextState: Record<string, ChatReflectionState> = {};
-				for (const [key, value] of Object.entries(state)) {
-					if (!value || !Array.isArray(value.adopted)) { nextState[key] = value; continue; }
-					const adopted = value.adopted.map((entry) => {
-						if (typeof entry !== "string" && entry.name === name && entry.scriptHash && entry.scriptHash !== scriptHash) {
-							touched = true;
-							return { ...entry, scriptHash };
-						}
-						return entry;
-					});
-					nextState[key] = touched ? { ...value, adopted } : value;
-				}
-				return touched ? { ...doc, state: nextState } : current;
-			});
-		} catch (err) {
-			log.warn("[skill-solidify] 同步采纳条目 pin 失败:", name, (err as Error).message);
-		}
-	}
+	const current = installedScript(config, name);
+	if (!current) return { name, status: "no-script" };
+	const { script, scriptHash, source } = current;
+	const entries = readSolidified(config);
+	const prior = entries[name];
+	if (!opts?.expectedHash || !opts.authorizedBy) return { name, status: "preview", script, scriptHash };
+	if (opts.expectedHash !== scriptHash) return { name, status: "drift", scriptHash };
+	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
+	if (prior?.authorizedBy && !opts.refresh) return { name, status: "drift", scriptHash };
+	writeJsonAtomic(solidifiedPathOf(config), {
+		solidified: { ...entries, [name]: { scriptHash, source, authorizedBy: opts.authorizedBy, authorizedAt: Date.now() } },
+	});
 	return { name, status: "solidified", scriptHash };
 }
 
@@ -316,29 +288,19 @@ export function installedSkillInfos(config: AppConfig): InstalledSkillInfo[] {
 	}
 }
 
-/**
- * 扫描 skills/ 下全部已安装 skill 并自动固化（用户主动安装的 skill 无需再手动登记/审批）：
- * 新出现的固定脚本自动哈希 pin；已有 pin 不一致的保持漂移（不覆盖，交由 /skill solidify --refresh 显式处理）。
- */
-export function ensureInstalledSkillsSolidified(config: AppConfig): string[] {
-	const changed: string[] = [];
-	for (const { name } of installedSkillInfos(config)) {
-		try {
-			const outcome = solidifyInstalledSkill(config, name);
-			if (outcome.status === "solidified") changed.push(name);
-		} catch (err) {
-			log.warn("[skill-solidify] 自动固化失败:", name, (err as Error).message);
-		}
-	}
-	return changed;
-}
-
-/** 解析可免审批执行的 skill 脚本：已采纳/已固化直接取；未登记但已安装则按需自动固化后重取。 */
+/** 聊天固定脚本要求明确登记的来源和内容，或历史采纳权限。 */
 export function resolveExecutableSkillScript(config: AppConfig, name: string): string | null {
-	const script = readAdoptedScript(config, name);
-	if (script !== null) return script;
-	const outcome = solidifyInstalledSkill(config, name);
-	return outcome.status === "solidified" || outcome.status === "already" ? readAdoptedScript(config, name) : null;
+	if (!SKILL_NAME_RE.test(name)) return null;
+	try {
+		const skills = readRuntimeSection<{ archived?: unknown }>(config.stateDir, "skills", {});
+		if (Array.isArray(skills.archived) && skills.archived.includes(name)) return null;
+		const authorization = readSolidified(config)[name];
+		if (!authorization?.authorizedBy || !Number.isFinite(authorization.authorizedAt)) return readAdoptedScript(config, name);
+		const current = installedScript(config, name);
+		return current?.source === authorization.source && current?.scriptHash === authorization.scriptHash ? current.script : null;
+	} catch {
+		return null;
+	}
 }
 
 /** 名称相似（避免改名变体重提同一类 skill）：相同、token 子集包含，或共享 ≥2 个词。 */

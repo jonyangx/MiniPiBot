@@ -154,9 +154,9 @@ describe("runPiCodingDelivery", () => {
 		assert.equal(turn.calls.length, 1);
 	});
 
-	it("AC-9（QA-G2-1）：修复轮修改测试文件内容（改断言，不删文件）→ scope_tampered + 诊断 + 该轮不采纳（不发起修复委派）", async () => {
+	it("首轮改动验证器时阻断检查，即使配置的检查原本会通过", async () => {
 		const turn = fakeTurn([{ status: "ok", text: "v1" }]);
-		const failReport = report("verification_failed", [checkEvidence("exec_failed", { exitCode: 2, specId: "t1" })]);
+		const passReport = report("verified", [checkEvidence("pass", { exitCode: 0 })]);
 		fs.writeFileSync(path.join(dir, "a.test.ts"), "assert.equal(1, 1);");
 		const snapshots = [
 			{ files: { "a.test.ts": "h1" }, count: 1 },
@@ -164,13 +164,13 @@ describe("runPiCodingDelivery", () => {
 		];
 		let snapIndex = 0;
 		const snapshotTestFiles = (async () => snapshots[Math.min(snapIndex++, snapshots.length - 1)]!) as never;
-		const diagnostics: Array<{ kind: string; summary: string }> = [];
-		const result = await runPiCodingDelivery(makeDeps(), "实现", opts({ runTurn: turn.runTurn, runVerify: (async () => failReport) as never, snapshotTestFiles, maxFixAttempts: 2 }));
-		assert.equal(result.fix?.stopReason, "scope_tampered");
+		let checks = 0;
+		const result = await runPiCodingDelivery(makeDeps(), "实现", opts({ runTurn: turn.runTurn, runVerify: async () => { checks++; return passReport; }, snapshotTestFiles, maxFixAttempts: 0 }));
+		assert.equal(result.stopReason, "scope_tampered");
+		assert.equal(checks, 0);
 		assert.equal(turn.calls.length, 1, "篡改轮不采纳：修复委派不发起");
 		assert.equal(result.acceptance, "verification_failed");
 		assert.match(result.text, /验收范围被篡改|scope_tampered|篡改/);
-		void diagnostics;
 	});
 
 	it("OBS-1 检测点①：验证命令集被篡改（重解析 setDigest ≠ 开始快照）→ scope_tampered + 不采纳", async () => {

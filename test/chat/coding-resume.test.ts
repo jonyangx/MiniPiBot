@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { createBotRuntime } from "../../src/agent/session.ts";
 import { CodingWorkspace } from "../../src/infra/workspaces.ts";
 import { createCodingResumeTool, resumeCodingTask, type PiCodingAgentDeps } from "../../src/chat/coding-agent.ts";
+import { runPiCodingDelivery } from "../../src/chat/coding-delivery.ts";
 import { CodingTaskStore } from "../../src/chat/coding-task-store.ts";
 import { fakeConfig } from "../helpers.ts";
 
@@ -155,7 +156,9 @@ test("coding_resume：从已确认边界续跑——变更对账进提示，完�
 	assert.ok(captured[0].includes("补测试并跑通"), "续跑提示含剩余工作");
 	const final = store.load(record.id, deps.chatKey!)!;
 	assert.equal(final.status, "completed");
-	assert.equal(final.verification, "全部完成，测试通过");
+	assert.equal(final.acceptance?.status, "unverified");
+	assert.match(final.verification ?? "", /未配置验证检查/);
+	assert.doesNotMatch(final.verification ?? "", /全部完成，测试通过/);
 	assert.equal(final.resumeBlock, undefined, "成功续跑清除受阻标记");
 });
 
@@ -187,4 +190,30 @@ test("coding_resume 工具：privileged 会话模型侧入口，零数据回复�
 	const ok = await exec("t2", {}) as { content: Array<{ text: string }> };
 	void captured;
 	assert.match(ok.content[0].text, /任务不存在或无权访问/, "无可续跑任务时同样零数据（该 chat 无记录）");
+});
+
+test("宿主验收失败保留续跑，复验通过后同一任务才完成并进入经验候选", async (t) => {
+	const { state } = fixture(t);
+	const { deps, workspace, store } = await buildDeps(state);
+	deps.config.verify = { checks: [{ cmd: "test -f verification-marker" }], fixAttempts: 0, checkTimeoutMs: 2000 };
+	const evidence: string[] = [];
+	deps.experience = { observeTask: (input) => { evidence.push(input.verification); } };
+	const first = await runPiCodingDelivery(deps, "确认交付", {
+		createSession: stubSessionFactory([], "模型报告完成"),
+	});
+	const record = store.latestResumeable(deps.chatKey!)!;
+	assert.equal(first.acceptance, "verification_failed");
+	assert.equal(record.status, "paused");
+	assert.equal(record.acceptance?.status, "verification_failed");
+	assert.deepEqual(evidence, []);
+
+	fs.writeFileSync(path.join(workspace.root(), "verification-marker"), "verified");
+	const second = await resumeCodingTask(deps, record.id, { createSession: stubSessionFactory([], "继续验收") });
+	assert.match(second, /交付验收.*已验证/);
+	assert.equal(store.list(deps.chatKey!).length, 1);
+	const completed = store.load(record.id, deps.chatKey!)!;
+	assert.equal(completed.status, "completed");
+	assert.equal(completed.acceptance?.status, "verified");
+	assert.equal(evidence.length, 1);
+	assert.match(evidence[0], /已验证/);
 });

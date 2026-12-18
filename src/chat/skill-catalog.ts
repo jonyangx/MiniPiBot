@@ -22,7 +22,7 @@ import { redactText } from "../infra/redact.ts";
 
 export const SKILL_PAGE_BYTES = 8192;
 export const SKILLS_PAGE_SIZE = 20;
-const SENSITIVE_SKILL_PATTERNS = [".env", ".pem", "id_rsa", "auth.json", "credential", "shadow"];
+import { isSensitiveSkillPath, readSkillPackage, type SkillPackage } from "./skill-install.ts";
 
 export interface SkillSource {
 	id: string;
@@ -51,7 +51,7 @@ export interface SkillCatalogDeps {
 		archive(chatKey: string, name: string, scope?: "chat" | "global"): Promise<unknown>;
 	};
 	/** 安装（既有 installSkill：目录识别/名称规则/约束/指纹由其承担）。 */
-	install?: (source: string) => Promise<string>;
+	install?: (skill: SkillPackage, source: string, authorize: () => boolean) => Promise<string>;
 	now?: () => number;
 }
 
@@ -93,8 +93,7 @@ function safeSkillPath(root: string, relative: string): string | undefined {
 	if (relative.includes("..") || path.isAbsolute(relative)) return undefined;
 	const full = path.resolve(root, relative);
 	if (full !== root && !full.startsWith(root + path.sep)) return undefined;
-	const lowered = relative.toLowerCase();
-	if (SENSITIVE_SKILL_PATTERNS.some((pattern) => lowered.includes(pattern))) return undefined;
+	if (isSensitiveSkillPath(relative)) return undefined;
 	try {
 		if (fs.lstatSync(full).isSymbolicLink()) return undefined;
 		const real = fs.realpathSync(full);
@@ -135,6 +134,15 @@ export class SkillCatalog {
 
 	private sources(): SkillSource[] {
 		return readSkillSources(this.deps.stateDir);
+	}
+
+	private async sourcePackage(scope: SkillCatalogScope, sourceId: string, name: string): Promise<SkillPackage | undefined> {
+		const source = this.sources().find((candidate) => candidate.id === sourceId);
+		if (!source || !sourceVisible(source, scope)) return undefined;
+		const skillFile = safeSkillPath(source.root, path.join(name, "SKILL.md"));
+		if (!skillFile) return undefined;
+		const skill = await readSkillPackage(path.dirname(skillFile));
+		return skill.name === name ? skill : undefined;
 	}
 
 	/** 已安装技能目录（<stateDir>/skills/<name>/SKILL.md；唯一挂载点）。 */
@@ -224,25 +232,35 @@ export class SkillCatalog {
 		// 正文来源：显式来源文件优先；否则已装目录；版本化正文（draft）兜底。
 		let body: string | undefined;
 		let fingerprint: string | undefined;
-		if (input.sourceId && input.sourceId !== "installed") {
-			const source = this.sources().find((candidate) => candidate.id === input.sourceId);
-			if (!source || !sourceVisible(source, scope)) return { ok: false, reason: "not_found" };
-			const relative = input.file ?? path.join(name, "SKILL.md");
-			const full = safeSkillPath(source.root, relative);
-			if (!full) return { ok: false, reason: "not_found" };
+		if (input.version || (!input.sourceId && !input.file && record)) {
+			if (!record || input.file || (input.sourceId && input.sourceId !== "installed")) return { ok: false, reason: "not_found" };
+			body = record.draft;
+			fingerprint = record.sourceHash;
+		} else if (input.sourceId && input.sourceId !== "installed") {
 			try {
-				body = fs.readFileSync(full, "utf8");
-				fingerprint = sha256Of(body);
+				const skill = await this.sourcePackage(scope, input.sourceId, name);
+				const relative = input.file?.replaceAll("\\", "/") ?? "SKILL.md";
+				const key = relative.startsWith(`${name}/`) ? relative.slice(name.length + 1) : relative;
+				const file = skill?.files.get(key);
+				if (!skill || !file) return { ok: false, reason: "not_found" };
+				body = file.content.toString("utf8");
+				fingerprint = skill.fingerprint;
+				record = undefined;
 			} catch {
 				return { ok: false, reason: "not_found" };
 			}
 		} else {
-			const installed = path.join(this.deps.stateDir, "skills", name, input.file ?? "SKILL.md");
-			const safe = input.file ? safeSkillPath(path.join(this.deps.stateDir, "skills", name), input.file) : installed;
+			const root = path.join(this.deps.stateDir, "skills");
+			const directory = path.join(root, name);
+			const relative = input.file ?? "SKILL.md";
+			const safe = !path.isAbsolute(relative) && safeSkillPath(root, name)
+				? safeSkillPath(directory, relative)
+				: undefined;
 			if (safe && fs.existsSync(safe)) {
 				try {
 					body = fs.readFileSync(safe, "utf8");
 					fingerprint = sha256Of(body);
+					record = undefined;
 				} catch {
 					body = undefined;
 				}
@@ -275,7 +293,7 @@ export class SkillCatalog {
 	 * `confirm` 为宿主续办结果（企微原单聊 ApprovalGate once；终端操作员显式 /skill）。
 	 * 无审批通道时四项返回 approval_unavailable 且 0 写入。
 	 */
-	async manage(scope: SkillCatalogScope & { isOperator?: boolean }, input: {
+	async manage(scope: SkillCatalogScope & { authorize?: () => boolean }, input: {
 		op: "install" | "update" | "archive" | "rollback";
 		sourceId?: string;
 		name: string;
@@ -289,21 +307,25 @@ export class SkillCatalog {
 		if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) return { ok: false, reason: "invalid_input" };
 		// 无人审通道：四种变更请求直接拒绝，正式写入/存储草稿/生效变更数 0（AC-5 终端模型）。
 		if (!input.confirmed) return { ok: false, reason: "approval_unavailable", detail: "需要人工确认：请在原单聊回复审批，或由运营者使用 /skill 显式执行。" };
+		if (scope.authorize?.() === false) return { ok: false, reason: "authorization_revoked" };
 		try {
 			if (input.op === "install") {
 				if (!this.deps.install) return { ok: false, reason: "not_supported" };
-				const source = input.sourceId && input.sourceId !== "installed"
-					? this.sources().find((candidate) => candidate.id === input.sourceId)?.root
-					: undefined;
-				if (!source) return { ok: false, reason: "not_found" };
-				// 指纹绑定：预览内容的 SHA-256 与当前来源一致才安装（输入变化 → 重新预览）。
-				const skillFile = safeSkillPath(source, path.join(name, "SKILL.md"));
-				if (!skillFile) return { ok: false, reason: "not_found" };
-				const body = fs.readFileSync(skillFile, "utf8");
-				if (input.fingerprint && sha256Of(body) !== input.fingerprint) {
+				if (!input.sourceId || !input.fingerprint || !/^[a-f0-9]{64}$/.test(input.fingerprint)) {
+					return { ok: false, reason: "invalid_input", detail: "请用 skill_view 获取指定来源和技能的包指纹。" };
+				}
+				const sourceId = input.sourceId;
+				const source = this.sources().find((candidate) => candidate.id === sourceId);
+				if (!source || !sourceVisible(source, scope)) return { ok: false, reason: "not_found" };
+				const skill = await this.sourcePackage(scope, sourceId, name);
+				if (!skill) return { ok: false, reason: "not_found" };
+				if (skill.fingerprint !== input.fingerprint) {
 					return { ok: false, reason: "fingerprint_mismatch", detail: "来源内容已变化，请重新预览后安装。" };
 				}
-				const report = await this.deps.install(source);
+				const authorize = () => scope.authorize?.() !== false && this.sources().some((current) =>
+					current.id === sourceId && current.root === source.root && sourceVisible(current, scope));
+				if (!authorize()) return { ok: false, reason: "authorization_revoked" };
+				const report = await this.deps.install(skill, sourceId, authorize);
 				return { ok: true, detail: redactText(report) };
 			}
 			if (input.op === "update") {
@@ -333,7 +355,7 @@ export class SkillCatalog {
 				if (!current) return { ok: false, reason: "not_found" };
 				await this.deps.store.archive(scope.chatKey, name);
 				// 归档标记进 config.json 运行段（有权作用域保留，防名称下落）。
-				updateRuntimeSection(this.deps.stateDir, "skills", (currentSection) => {
+				if (current.scope === "global") updateRuntimeSection(this.deps.stateDir, "skills", (currentSection) => {
 					const base = currentSection && typeof currentSection === "object" && !Array.isArray(currentSection)
 						? { ...(currentSection as Record<string, unknown>) }
 						: {};

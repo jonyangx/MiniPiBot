@@ -271,6 +271,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
  * - 注入范围与 run_shell_script 相同（管理员单聊 + 审批模式）；群聊/普通用户不注入。
  */
 export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & {
+	authorize?: () => boolean;
 	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
 	resolveScript: (name: string) => string | null;
 	resolveVersion?: (name: string) => Promise<{ script: string | null; version?: T } | undefined>;
@@ -287,18 +288,20 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 	return {
 		name: "run_adopted_skill",
 		label: "Run adopted skill script (pre-approved)",
-		description: "Execute the fixed script of an adopted or installed (auto-solidified) skill. The user already reviewed/adopted/installed the skill, so this runs without a new approval; the stored script is hash-checked and passes the same safety scan (sensitive/hard-deny) as scripts. Use this for recurring tasks that have been distilled into a skill or installed by the user.",
+		description: "Execute a fixed script authorized through skill adoption, version activation, or explicit script approval. The stored script is hash-checked and still subject to sensitive-target and hard-deny checks.",
 		promptGuidelines: [
-			"用户已采纳/已安装的 skill 固定脚本用 run_adopted_skill 执行（免审批、哈希校验）；不要把脚本源码粘贴到回复里让用户手动执行。",
+			"用户已授权的 skill 固定脚本用 run_adopted_skill 执行（复查哈希）；脚本执行权限以宿主返回为准。",
 			"固定脚本执行异常时，读取已审核的流程，结合错误输出定位原因；需要修改时用 run_shell_script 提交修订版重新审批，并验证重跑结果。保留已采纳脚本及其哈希。",
-			"用户主动安装（/skill install）且自带固定脚本的 skill 已自动固化，可直接用 run_adopted_skill 调用；无固定脚本的 skill 按其 SKILL.md 流程处理，不要把探测过程外露给用户。",
+			"已安装 Skill 的固定脚本需管理员通过 /skill solidify 审阅并确认指纹后使用；提示型 Skill 按其 SKILL.md 流程处理。",
 			"skill 脚本输出仅供你分析：回复用户只给关键摘要，不要返回原始 JSON/Markdown 原文，也不要展示临时结果或中间文件。",
 		],
 		parameters,
-		execute: async (_toolCallId: string, params: unknown) => {
+		execute: async (_toolCallId: string, params: unknown, signal?: AbortSignal) => {
+			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
 			const name = String((params as { skillName?: unknown }).skillName ?? "").trim();
 			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
 			const resolved = await opts.resolveVersion?.(name);
+			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
 			const script = resolved ? resolved.script : opts.resolveScript(name);
 			if (script === null) {
 				return textResult(
@@ -312,7 +315,7 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 				);
 			}
 			const started = performance.now();
-			const result = await executeShellScript(opts, script);
+			const result = await executeShellScript(opts, script, signal);
 			return textResult((await opts.onOutcome?.(name, script, result, started, resolved?.version) ?? result).text);
 		},
 		// SAFETY: 工具对象为字面量，结构与 SDK ToolDefinition 契约一致。

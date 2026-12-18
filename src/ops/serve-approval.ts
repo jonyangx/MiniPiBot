@@ -58,11 +58,16 @@ export interface ApprovalStack {
  */
 export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 	const { config, runtime, client, scriptGuards, getRouter, getSelfRepair, emitHook } = deps;
-	const pushApprovalCard = client
+	const sendApprovalCard = client
+		? async (chatKey: string, text: string) => {
+			const separator = chatKey.indexOf(":u:");
+			if (separator === -1) throw new Error("审批通知需要原单聊。");
+			await client.pushMarkdown(chatKey.slice(separator + 3), text);
+		}
+		: undefined;
+	const pushApprovalCard = sendApprovalCard
 		? (chatKey: string, text: string) => {
-			if (!chatKey.includes(":u:")) return;
-			void client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text)
-				.catch((err: unknown) => log.warn("[approval] push failed:", (err as Error).message));
+			void sendApprovalCard(chatKey, text).catch((err: unknown) => log.warn("[approval] push failed:", (err as Error).message));
 		}
 		: undefined;
 
@@ -123,7 +128,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			isAllowed: (meta) => trustFor(meta, config) === "admin",
 			pendingTtlMs: config.approvalTtlMs,
 			sandboxNote: () => gateOnlyApprovalNote(config),
-			push: pushApprovalCard,
+			push: sendApprovalCard,
 			validateCodingBackend: async (snapshot, signal, chatKey) =>
 				codingBackendChanged(snapshot, await resolveApprovalBackend(snapshot, signal, chatKey)) ? "执行后端或发行版已变更" : undefined,
 			executeCoding: async (command, snapshot, signal, chatKey) => {
@@ -285,6 +290,9 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 		}
 		for (const item of recovery.voided) {
 			add(item.chatKey, `- ${item.kind} 已作废（服务重启，未执行）：${item.command.replaceAll("`", "'").slice(0, 80)}`);
+		}
+		for (const item of recovery.unknown) {
+			add(item.chatKey, `#${item.seq} 已认领，重启后执行结果待核对。请先核对现场。`);
 		}
 		for (const [chatKey, lines] of byChat) {
 			recoveryNotices.push({ chatKey, text: `${ICON.info} 服务重启后的审批状态\n${lines.join("\n")}` });

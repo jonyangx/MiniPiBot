@@ -19,7 +19,7 @@ import { SessionIndexStore } from "../chat/session-index.ts";
 import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import { SelfRepairManager } from "../chat/self-repair/repair.ts";
-import { reflectionAsk, SkillReflection, ensureInstalledSkillsSolidified } from "../chat/skill-reflection.ts";
+import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
 import { ensureSoul } from "../chat/soul.ts";
@@ -208,13 +208,6 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		}
 	};
 	ensureSoul(config);
-	// 启动自动固化：已安装 skill 若带固定脚本且未登记哈希，直接登记（免审批执行的信任依据）。
-	try {
-		const solidified = ensureInstalledSkillsSolidified(config);
-		if (solidified.length) log.info("[skill-solidify] auto-solidified installed skills", { skills: solidified });
-	} catch (err) {
-		log.warn("[skill-solidify] 启动自动固化失败:", (err as Error).message);
-	}
 	// BRD-029 R1：企微形态补齐纠错/进化接线——corrections 传入会话装配（correctionsPrompt 注入）
 	// 并注册 /correct、/evolution 宿主命令（终端形态本就有，原企微缺失）。
 	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, runtime), notify: notifyChat });

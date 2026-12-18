@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
+import { readConfigObjectSafe } from "../config/config-files.ts";
+import { writeJsonDurable } from "../config/durable-write.ts";
 import { updateApprovalConfig } from "../config/approval-config.ts";
 import { readRuntimeSection } from "../config/runtime-config.ts";
 import { commandScopeMatches } from "../../tools/bash.ts";
@@ -46,6 +47,8 @@ interface PendingStoreDoc {
 	savedAt: number;
 	counters: Record<string, number>;
 	pendings: PersistedPending[];
+	claimed?: Array<{ chatKey: string; seq: number; approvalId?: string }>;
+	settled?: Array<{ chatKey: string; seq: number; approvalId?: string; kind: "executed" | "approved_only" | "approved_failed"; exitCode?: number | null; terminal?: ApprovalOutcomeEvent["terminal"] }>;
 }
 
 interface SessionGrant {
@@ -57,6 +60,10 @@ interface SessionGrant {
 
 function isPersistedKind(kind: PendingKind): kind is "command" | "script" | "mount" {
 	return kind === "command" || kind === "script" || kind === "mount";
+}
+
+export function isRecoverableApproval(pending: PendingCommand): boolean {
+	return isPersistedKind(pending.kind) && !pending.test;
 }
 
 function sameApprovedCommand(approved: string, command: string): boolean {
@@ -89,6 +96,8 @@ export class ApprovalStore {
 	private readonly history = new Map<string, OutcomeRecord>();
 	private readonly sessionOk = new Map<string, Map<string, SessionGrant>>();
 	private readonly settledIds = new Map<string, { kind: ApprovalOutcomeEvent["kind"]; at: number }>();
+	private recoveredClaims: NonNullable<PendingStoreDoc["claimed"]> = [];
+	private executionHistory: NonNullable<PendingStoreDoc["settled"]> = [];
 
 	constructor(opts: { stateDir: string; now: () => number; maxAlways?: number; sessionTtlMs?: number }) {
 		this.stateDir = opts.stateDir;
@@ -176,6 +185,9 @@ export class ApprovalStore {
 		if (record) {
 			const reason = ({
 				executed: "已被批准并执行完成",
+				approved_only: "已获批准，实际执行仍待发起",
+				approved_failed: "已获批准，执行未成功结算",
+				unknown: "已获批准，重启后执行结果待核对",
 				denied: "已被你取消（/deny），未执行",
 				expired: "已超时自动取消，未执行",
 				superseded: "已被更新的审批请求替换，未执行",
@@ -185,13 +197,23 @@ export class ApprovalStore {
 		return `${ICON.warn} 该审批 ID 无效或已不在保留范围内；请按当前审批卡上的 ID 操作（或让 bot 重新发起请求）。`;
 	}
 
-	persistPendings(seqCounters: Map<string, number>, pending: Map<string, Map<number, PendingCommand>>): void {
-		const doc: PendingStoreDoc = { version: 1, savedAt: this.now(), counters: {}, pendings: [] };
+	recordExecution(pending: PendingCommand, event: NonNullable<PendingStoreDoc["settled"]>[number]["kind"], execution: { exitCode?: number | null; terminal?: ApprovalOutcomeEvent["terminal"] }): void {
+		const { chatKey, seq, approvalId } = pending;
+		this.executionHistory.push({ chatKey, seq, approvalId, kind: event, ...execution });
+		if (this.executionHistory.length > MAX_SETTLED_IDS) this.executionHistory.shift();
+	}
+
+	persistPendings(seqCounters: Map<string, number>, pending: Map<string, Map<number, PendingCommand>>, claimed: ReadonlySet<PendingCommand>): boolean {
+		const doc: PendingStoreDoc = {
+			version: 1, savedAt: this.now(), counters: {}, pendings: [],
+			claimed: [...this.recoveredClaims, ...[...claimed].map(({ chatKey, seq, approvalId }) => ({ chatKey, seq, approvalId }))],
+			settled: this.executionHistory,
+		};
 		for (const [chatKey, seq] of seqCounters) doc.counters[chatKey] = seq;
 		for (const list of pending.values()) {
 			for (const p of list.values()) {
 				if (doc.pendings.length >= MAX_PERSISTED) break;
-				const recoverable = isPersistedKind(p.kind) && !p.test;
+				const recoverable = isRecoverableApproval(p);
 				doc.pendings.push({
 					chatKey: p.chatKey, seq: p.seq, command: recoverable ? p.command : p.command.slice(0, 160), kind: p.kind,
 					recoverable, approvalId: p.approvalId, mode: p.mode, mountWorkspaceRoot: p.mountWorkspaceRoot, expires: p.expires, createdAt: p.createdAt, ttlMs: p.ttlMs,
@@ -200,19 +222,19 @@ export class ApprovalStore {
 				});
 			}
 		}
-		try {
-			writeJsonAtomic(this.pendingStorePath(), doc);
-		} catch (err) {
-			log.warn("[approval] pending persist failed:", (err as Error).message);
-		}
+		const result = writeJsonDurable(this.pendingStorePath(), doc);
+		if (result.kind === "committed") return true;
+		log.warn("[approval] pending persist failed:", result.reason);
+		return false;
 	}
 
 	restorePendings(
 		seqCounters: Map<string, number>,
 		insertPending: (p: PendingCommand) => void,
-	): { restored: { chatKey: string; seq: number; command: string; snapshot?: ExecutionSnapshot }[]; voided: { chatKey: string; command: string; kind: string }[] } {
+	): { restored: { chatKey: string; seq: number; command: string; snapshot?: ExecutionSnapshot }[]; voided: { chatKey: string; command: string; kind: string }[]; unknown: { chatKey: string; seq: number }[] } {
 		const restored: { chatKey: string; seq: number; command: string; snapshot?: ExecutionSnapshot }[] = [];
 		const voided: { chatKey: string; command: string; kind: string }[] = [];
+		const unknown: { chatKey: string; seq: number }[] = [];
 		let doc: PendingStoreDoc | undefined;
 		try {
 			if (fs.existsSync(this.pendingStorePath())) {
@@ -224,9 +246,30 @@ export class ApprovalStore {
 		}
 		if (doc) {
 			for (const [chatKey, seq] of Object.entries(doc.counters ?? {})) seqCounters.set(chatKey, seq);
+			this.executionHistory = (Array.isArray(doc.settled) ? doc.settled : []).slice(-MAX_SETTLED_IDS).filter((item) =>
+				item && typeof item.chatKey === "string" && Number.isSafeInteger(item.seq)
+				&& (item.kind === "executed" || item.kind === "approved_only" || item.kind === "approved_failed"));
+			for (const item of this.executionHistory) {
+				this.recordHistory(item.chatKey, item.kind, `#${item.seq}`);
+				if (typeof item.approvalId === "string") this.rememberSettledId(item.chatKey, item.approvalId, item.kind);
+			}
+			const claimed = new Set<string>();
+			for (const item of Array.isArray(doc.claimed) ? doc.claimed : []) {
+				if (!item || typeof item.chatKey !== "string" || !Number.isSafeInteger(item.seq)) continue;
+				claimed.add(JSON.stringify([item.chatKey, item.seq]));
+				this.recoveredClaims.push({
+					chatKey: item.chatKey, seq: item.seq,
+					approvalId: typeof item.approvalId === "string" ? item.approvalId : undefined,
+				});
+				if (this.recoveredClaims.length > MAX_SETTLED_IDS) this.recoveredClaims.shift();
+				unknown.push({ chatKey: item.chatKey, seq: item.seq });
+				this.recordHistory(item.chatKey, "unknown", `#${item.seq}`);
+				if (typeof item.approvalId === "string") this.rememberSettledId(item.chatKey, item.approvalId, "unknown");
+			}
 			for (const p of doc.pendings.slice(0, MAX_PERSISTED)) {
 				if (!p || typeof p.chatKey !== "string" || typeof p.command !== "string"
 					|| !Number.isSafeInteger(p.seq) || !Number.isFinite(p.expires) || p.expires <= this.now()) continue;
+				if (claimed.has(JSON.stringify([p.chatKey, p.seq]))) continue;
 				if (!isPersistedKind(p.kind) || p.recoverable === false || p.kind === "command" && p.recoverable !== true) {
 					voided.push({ chatKey: p.chatKey, kind: p.kind, command: p.command });
 					continue;
@@ -241,12 +284,13 @@ export class ApprovalStore {
 				restored.push({ chatKey: p.chatKey, seq: p.seq, command: p.command, ...(p.snapshot && { snapshot: p.snapshot }) });
 			}
 		}
-		return { restored, voided };
+		return { restored, voided, unknown };
 	}
 
-	clear(): void {
+	clearHistory(): void {
 		this.history.clear();
 		this.settledIds.clear();
-		try { fs.rmSync(this.pendingStorePath(), { force: true }); } catch { /* 忽略 */ }
+		this.recoveredClaims = [];
+		this.executionHistory = [];
 	}
 }

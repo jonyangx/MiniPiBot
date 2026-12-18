@@ -9,11 +9,12 @@ import { fakeConfig } from "../helpers.ts";
 import {
 	buildReviewPrompt,
 	collectReviewDiff,
-	readVerificationReceipt,
 	reviewEvidenceDeclaration,
 	runCodeReview,
 	saveReceipt,
 } from "../../src/chat/code-review.ts";
+import { captureReviewBaseline, readVerificationReceipt, saveVerificationEvidence } from "../../src/chat/project-verify-evidence.ts";
+import { computeChangeDigest } from "../../src/chat/project-verify.ts";
 import type { CodingSessionFactory } from "../../src/chat/coding-agent.ts";
 import type { TurnSession } from "../../src/agent/session.ts";
 
@@ -148,7 +149,7 @@ test("buildReviewPrompt：范围头 + 差异 + R3 输出契约 + 证据等级要
 	const root = setupRepo(t);
 	writeFileSync(path.join(root, "base.txt"), "base line\nedited\n");
 	const scope = collectReviewDiff(root, "");
-	const prompt = buildReviewPrompt(scope, fakeConfig(root));
+	const prompt = buildReviewPrompt(scope);
 	assert.match(prompt, /评审范围：基线 HEAD@[0-9a-f]/);
 	assert.match(prompt, /```diff/);
 	assert.match(prompt, /edited/);
@@ -176,33 +177,31 @@ test("buildReviewPrompt：范围头 + 差异 + R3 输出契约 + 证据等级要
 	assert.match(prompt, /无失败前证据/, "缺失时明示，不推断修复有效");
 });
 
-test("reviewEvidenceDeclaration：有回执/无回执两态（宿主确定性生成）", () => {
-	const state = mkdtempSync(path.join(tmpdir(), "mpb-review-decl-"));
-	try {
-		const config = fakeConfig(state);
-		assert.match(reviewEvidenceDeclaration(config), /本次无回执/);
-		mkdirSync(path.join(state, "tmp"), { recursive: true });
-		writeFileSync(path.join(state, "tmp", "verify-receipt.md"), "tests: 1 pass");
-		assert.match(reviewEvidenceDeclaration(config), /本次已附回执/);
-		assert.ok(!reviewEvidenceDeclaration(config).includes("本次无回执"));
-	} finally {
-		rmSync(state, { recursive: true, force: true });
-	}
-});
-
-test("验证回执 fail-open：有回执文件则注入，无则 undefined", () => {
+test("评审只接收当前主体、工作区、HEAD、索引和内容匹配的宿主验证回执", async (t) => {
+	const root = setupRepo(t);
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-review-receipt-"));
-	try {
-		const config = fakeConfig(state);
-		assert.equal(readVerificationReceipt(config), undefined);
-		mkdirSync(path.join(state, "tmp"), { recursive: true });
-		writeFileSync(path.join(state, "tmp", "verify-receipt.md"), "tests: 47 pass 0 fail");
-		const receipt = readVerificationReceipt(config);
-		assert.match(receipt!, /47 pass/);
-		assert.match(receipt!, /宿主验证回执/);
-	} finally {
-		rmSync(state, { recursive: true, force: true });
-	}
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const chatKey = "bot:u:alice";
+	mkdirSync(path.join(state, "tmp"), { recursive: true });
+	writeFileSync(path.join(state, "tmp", "verify-receipt.md"), "tests: 47 pass 0 fail");
+	assert.equal(await readVerificationReceipt(state, root, chatKey), undefined);
+	assert.match(reviewEvidenceDeclaration(), /本次无回执/);
+
+	const baseline = await captureReviewBaseline(root);
+	const { digest } = await computeChangeDigest(root);
+	await saveVerificationEvidence(state, chatKey, {
+		workspaceRoot: root, source: "config", callId: "verify-fixture",
+		candidates: [], checks: [{ specId: "check", scope: "test", cmd: "npm test", terminal: "pass", exitCode: 0, workspaceRoot: root, durationMs: 1, digest }],
+		acceptance: "verified", rule: "A1", digest, digestTruncated: false, setDigest: "checks",
+		startedAt: 0, endedAt: 1, reasons: [],
+	}, baseline);
+	const receipt = await readVerificationReceipt(state, root, chatKey);
+	assert.match(receipt ?? "", /verify-fixture.*verified/);
+	assert.match(reviewEvidenceDeclaration(receipt), /本次已附回执/);
+	assert.equal(await readVerificationReceipt(state, root, "bot:u:bob"), undefined);
+	assert.equal(await readVerificationReceipt(state, setupRepo(t), chatKey), undefined);
+	writeFileSync(path.join(root, "untracked.txt"), "changed after verification");
+	assert.equal(await readVerificationReceipt(state, root, chatKey), undefined);
 });
 
 test("评审回执落盘 tmp/reviews（后续任务可引用；fail-open 不阻断）", () => {

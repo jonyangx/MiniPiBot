@@ -31,6 +31,7 @@ const LEDGER = new Set([
 	"jobs", // tools/job-process.ts job 输出产物（❌ 每次运行新建顶层文件，根 mtime 恒新鲜）
 	"self-repair", // src/chat/self-repair/repair.ts worktree 隔离目录（✅ 在途自修 worktree 不可整树删）
 	"reviews", // src/chat/code-review.ts 评审回执落盘（❌ flat 文件，BRD-026）
+	"verify", // src/chat/project-verify-evidence.ts 验证回执（❌ flat 文件，可重新生成）
 ]);
 
 /** 总账中 ✅ 结构化容器（活跃子项语义）。 */
