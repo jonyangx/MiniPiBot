@@ -5,6 +5,7 @@ import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-age
 import { createBotSession, createOneShotAsk, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
+import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
 import { adoptedSkillsPrompt, readAdoptedScript, type SkillReflection } from "./skill-reflection.ts";
@@ -387,7 +388,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; authorize?: () => boolean; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -835,8 +836,11 @@ export async function createChatResource(
 					availableEngines: () => ["pi", ...(codingEntryGate(config, true).allowed ? availableExternalEngines(config) : [])],
 					executeExternal: (engine, task, hooks) => workspace.run((root) => {
 						if (opts.authorize?.() === false) throw new Error("当前会话已无编码权限。");
-						return runExternalCoding(config, root, engine, task, { signal: hooks?.signal, onProgress: hooks?.onProgress });
+						// BRD-034：交互 sink（服务缺席/无推送通道 → undefined，行为与现状一致）。
+						const interact = opts.clarify?.isAvailable() ? { service: opts.clarify, chatKey: opts.key } : undefined;
+						return runExternalCoding(config, root, engine, task, { signal: hooks?.signal, onProgress: hooks?.onProgress, spec: hooks?.spec, interact });
 					}),
+					clarifyAvailable: () => Boolean(opts.clarify?.isAvailable()),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
 					runPi: async (task, hooks) => {
 						const result = await runPiCodingDelivery(codingDeps, task, {

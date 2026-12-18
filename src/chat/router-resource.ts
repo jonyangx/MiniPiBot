@@ -29,7 +29,9 @@ export interface CodingPiHooks {
 }
 export interface CodingAccess {
 	workspace: CodingWorkspace;
-	executeExternal: (engine: ExternalCodingEngine, task: string, hooks?: { signal?: AbortSignal; onProgress?: ProgressSink }) => Promise<string>;
+	executeExternal: (engine: ExternalCodingEngine, task: string, hooks?: { signal?: AbortSignal; onProgress?: ProgressSink; /** BRD-034：--spec 规格流（仅 claude 引擎生效）。 */ spec?: boolean }) => Promise<string>;
+	/** BRD-034：交互澄清可用性（--spec 前置校验：企微单聊推送通道/终端在场）。 */
+	clarifyAvailable?: () => boolean;
 	/** 可用引擎列表（含内置 pi/claude/agy 及 config.json acp.engines 配置的 codex 等）。 */
 	availableEngines?: () => string[];
 	/** BRD-003 R2 方案 A：/code pi 不经主会话 LLM，宿主直接委派 pi_code_agent 子会话。 */

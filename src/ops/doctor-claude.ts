@@ -49,5 +49,11 @@ export function claudeSdkDoctorChecks(config: AppConfig, ctx: DoctorContext): Do
 			? "MINIPIBOT_CLAUDE_GATE=1：子 claude 的 Bash 过宿主门禁链（敏感/硬拒先行不可放行 → 只读/白名单放行 → 其余 fail-closed 拒）"
 			: "默认：Bash 经 allowedTools 预授权（既有已知边界——设 MINIPIBOT_CLAUDE_GATE=1 接入宿主门禁链）",
 	});
+	// BRD-034：引擎交互澄清（ask_user）配置态（R6 体检）。
+	const waitMinutes = Math.round(config.clarifyWaitMs / 60_000);
+	checks.push({
+		id: "claude-clarify", label: "claude 交互澄清", status: "ok",
+		detail: `ask_user 卡片：同步等待 ${waitMinutes} 分钟/题（MINIPIBOT_CLARIFY_WAIT_MS）· 并发槽 ${config.clarifyWaitSlots} · 单轮额度 ${config.clarifyMaxPerRun}；卡片直推需企微单聊推送通道（终端形态内联呈现，离线形态不注入）`,
+	});
 	return checks;
 }

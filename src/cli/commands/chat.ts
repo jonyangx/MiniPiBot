@@ -53,6 +53,25 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { ensureSoul } = await import("../../chat/soul.ts");
 	const { operatorOpsDeps } = await import("./service.ts");
 	const { platformLine } = await import("../../ops/doctor.ts");
+	// BRD-034：终端同权接入引擎交互澄清（ask_user 卡片内联打印；答复经 gate 拦截，零双轨）。
+	const { ClarifyService } = await import("../../chat/clarify.ts");
+	const { clarifyShortId } = await import("../../chat/clarify-cards.ts");
+	const { TaskInteractionStore } = await import("../../chat/task-interaction.ts");
+	const clarify = new ClarifyService({
+		store: new TaskInteractionStore({ stateDir: config.stateDir }),
+		push: (_chatKey, text) => { process.stdout.write(`\n${text}\n`); },
+		// 终端无审批域；无 waiter 答复（pi 路径历史形态）与 serve 同款 note + resume 续投。
+		onUnwaitedAnswer: (chatKey, clarification) => {
+			router.note(chatKey, `澄清已答复（${clarifyShortId(clarification.id)}）：${clarification.question.slice(0, 120)}\n用户答复：${clarification.answer?.slice(0, 400) ?? ""}`);
+			void router.resume(chatKey).then((reply) => {
+				if (reply) process.stdout.write(`\n${reply}\n`);
+			}).catch(() => {});
+		},
+		waitMs: config.clarifyWaitMs,
+		waitSlots: config.clarifyWaitSlots,
+		maxPerRun: config.clarifyMaxPerRun,
+	});
+	clarify.expireAbandoned();
 
 	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
 	const appVersion = readAppVersion(config.repoDir);
@@ -164,6 +183,8 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			evolution: skillEvolution,
 			correctionLearning: corrections,
 			commitments,
+			// BRD-034：终端 /code claude 交互澄清（卡片内联打印 + gate 拦截答复）。
+			clarify,
 			// BRD-008 §4.7：终端真会话的本地草稿/试跑（local_stdout；无外部推送）。
 			workflowManager: terminalWorkflowManager ? { manage: (scope, input) => terminalWorkflowManager.manage(scope, input as never) } : undefined,
 		}),
@@ -178,9 +199,13 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		router,
 		chatKey,
 		meta: { isGroup: false, fromUserid: username },
-		gate: async (text) => parseSystemCommand(text)
-			? systemCommandReply(text, { userid: username, isGroup: false }, [username], operatorOpsDeps(config))
-			: null,
+		gate: async (text) => {
+			if (parseSystemCommand(text)) {
+				return systemCommandReply(text, { userid: username, isGroup: false }, [username], operatorOpsDeps(config));
+			}
+			// BRD-034：问题答复拦截（/clarify 族 + 裸数字快捷答复）；未命中 null 穿透给 router。
+			return clarify.handleText({ chatKey, isGroup: false, fromUserid: username }, text);
+		},
 		onProgress: (hint: string) => process.stdout.write(`\n${hint}\n`),
 	});
 	try {

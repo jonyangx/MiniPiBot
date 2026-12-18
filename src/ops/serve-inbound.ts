@@ -10,6 +10,7 @@ import { createAttachmentInbox } from "../channel/attachment-service.ts";
 import type { WeComBotClient } from "../channel/wecom.ts";
 import type { ApprovalGate } from "../chat/approval.ts";
 import type { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
+import type { ClarifyService } from "../chat/clarify.ts";
 import { trustFor } from "../chat/assembly.ts";
 import type { MemoryAdmin } from "../chat/memory-admin.ts";
 import type { MemoryCandidates } from "../chat/memory-candidates.ts";
@@ -34,6 +35,8 @@ export interface InboundDeps {
 	router: ChatRouter;
 	approvalGate?: ApprovalGate;
 	approvalEnvelopes?: ApprovalEnvelopes;
+	/** BRD-034：问题答复路由（审批 handleText 之后拦截 /clarify 族与裸数字快捷答复）。 */
+	clarify?: ClarifyService;
 	workflows?: WorkflowScheduler;
 	workOrders?: TaskWorkOrders;
 	selfRepair?: SelfRepairManager;
@@ -62,7 +65,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 	inbox?: ReturnType<typeof createAttachmentInbox>;
 }> {
 	const {
-		config, runtime, client, router, approvalGate, approvalEnvelopes,
+		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
 	} = deps;
@@ -123,6 +126,9 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			refreshTrust(m);
 			const approvalReply = await approvalGate?.handleText(m, m.text);
 			if (approvalReply != null) return approvalReply;
+			// BRD-034：问题答复路由（审批先行——裸数字到此处即审批未认领；并存时澄清不猜数字）。
+			const clarifyReply = clarify?.handleText(m, m.text);
+			if (clarifyReply != null) return clarifyReply;
 			const scheduledReply = await workflows?.handleText(m, m.text);
 			if (scheduledReply != null) return scheduledReply;
 			const attachmentReply = await inbox?.handleText(m, m.text);

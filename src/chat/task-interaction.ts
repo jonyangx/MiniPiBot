@@ -192,8 +192,10 @@ export class TaskInteractionStore {
 	 * 答复澄清：同 scope 的持久 CAS 校验 pending/期限/候选后只接受一次；
 	 * 写入不可变 answer + taskId + 接受时间，保留原 ID 与到期时间。
 	 * 返回 continuation（宿主派发绑定续轮）；重复 reply 只查原接受状态，绝不再派发。
+	 * BRD-034：opts.freeText = true 时允许自由答复文本（引擎 ask_user 卡的「其他」路径）；
+	 * 缺省保持既有严格 choices 校验（pi 路径语义不变）。
 	 */
-	replyClarification(chatKey: string, id: string, answer: string): InteractionReply {
+	replyClarification(chatKey: string, id: string, answer: string, opts?: { freeText?: boolean }): InteractionReply {
 		const text = answer.trim();
 		if (!text || text.length > INTERACTION_TEXT_MAX) return { ok: false, reason: "invalid_input" };
 		const out = this.withLock(chatKey, (doc) => {
@@ -209,7 +211,7 @@ export class TaskInteractionStore {
 				delete doc.clarifications[id];
 				return { value: { ok: false, reason: "expired" } as InteractionReply, doc };
 			}
-			if (clarify.choices.length && !clarify.choices.includes(text)) {
+			if (clarify.choices.length && !opts?.freeText && !clarify.choices.includes(text)) {
 				return { value: { ok: false, reason: "invalid_choice" } as InteractionReply };
 			}
 			clarify.answer = text;
@@ -219,6 +221,75 @@ export class TaskInteractionStore {
 		}, { skipPrune: true });
 		if (out.write && out.write.kind !== "committed") return { ok: false, reason: "store_failed" };
 		return out.value ?? { ok: false, reason: "store_failed" };
+	}
+
+	/** BRD-034：读取单条澄清（含已结算；惰性过期清理先行）。 */
+	getClarification(chatKey: string, id: string): Clarification | undefined {
+		return this.withLock(chatKey, (doc) => ({ value: doc.clarifications[id] })).value;
+	}
+
+	/** BRD-034：列出本 chatKey 挂起问题（惰性过期清理先行；按创建序返回）。 */
+	listPendingClarifications(chatKey: string): Clarification[] {
+		return this.withLock(chatKey, (doc) => ({
+			value: Object.values(doc.clarifications).filter((c) => c.phase === "pending"),
+		})).value ?? [];
+	}
+
+	/** BRD-034 R3：列出本 chatKey 全部问题（含已结算历史——迟到答复/重复答复寻址用；cancelled 随惰性清理不可见）。 */
+	listClarifications(chatKey: string): Clarification[] {
+		return this.withLock(chatKey, (doc) => ({ value: Object.values(doc.clarifications) })).value ?? [];
+	}
+
+	/**
+	 * BRD-034：CAS 取消挂起问题（仅 pending → cancelled）。
+	 * 到期超时/用户 0 取消均走此路；已接受的记录不受影响（并发答复安全）。
+	 */
+	cancelPendingClarification(chatKey: string, id: string): boolean {
+		const out = this.withLock(chatKey, (doc) => {
+			const clarify = doc.clarifications[id];
+			if (!clarify || clarify.phase !== "pending") return { value: false };
+			clarify.phase = "cancelled";
+			return { value: true, doc };
+		}, { skipPrune: true });
+		return out.value ?? false;
+	}
+
+	/**
+	 * BRD-034：启动恢复——引擎 ask_user 的挂起问题跨重启必死（引擎轮随进程消亡，waiter 不可复活），
+	 * 全部标记 cancelled；pi 路径无 waiter 的澄清不在本范围（沿用既有「重启后原 ID 可查/可答」语义）。
+	 */
+	expireEnginePending(): number {
+		let entries: string[];
+		try {
+			entries = fs.readdirSync(this.dir).filter((name) => name.endsWith(".json") && !name.startsWith("."));
+		} catch {
+			return 0;
+		}
+		let expired = 0;
+		for (const entry of entries) {
+			const file = path.join(this.dir, entry);
+			let doc: InteractionDoc;
+			try {
+				doc = JSON.parse(fs.readFileSync(file, "utf8")) as InteractionDoc;
+			} catch {
+				continue;
+			}
+			let changed = false;
+			for (const clarify of Object.values(doc.clarifications ?? {})) {
+				if (clarify.phase === "pending" && clarify.taskId.startsWith("engine:")) {
+					clarify.phase = "cancelled";
+					changed = true;
+					expired++;
+				}
+			}
+			if (changed) {
+				const result = writeJsonDurable(file, doc);
+				if (result.kind !== "committed") {
+					log.warn("[interaction] engine-pending expiry write failed:", result.kind === "uncertain" ? result.reason : "");
+				}
+			}
+		}
+		return expired;
 	}
 
 	/** 续轮派发前 CAS：accepted → dispatching（记录 dispatchOwner；真正提交模型轮前才消耗）。 */

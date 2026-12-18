@@ -7,6 +7,7 @@ import { test } from "node:test";
 import {
 	buildClaudeSdkOptions, summarizeClaudeResultMessage, createClaudeSdkCanUseTool, claudeGateEnabled,
 	setClaudeQueryImplForTests, runClaudeSdkTask, claudeAgentSdkLoaded, CLAUDE_SETTING_SOURCES, CLAUDE_DEFAULT_MAX_TURNS, claudeMaxTurnsFromEnv,
+	CLAUDE_ASK_USER_TOOL, CLAUDE_ASK_SERVER_NAME, createAskUserServer, formatAskOutcome, type TimeoutPauseHandle,
 } from "../../tools/claude-sdk.ts";
 
 type GateCall = (toolName: string, input: Record<string, unknown>) => Promise<{ behavior: string; message?: string }>;
@@ -205,5 +206,149 @@ test("BRD-022 回归：claude maxTurns 默认 200 且可由 MINIPIBOT_CLAUDE_MAX
 	} finally {
 		if (saved === undefined) delete process.env.MINIPIBOT_CLAUDE_MAX_TURNS;
 		else process.env.MINIPIBOT_CLAUDE_MAX_TURNS = saved;
+	}
+});
+
+// ---- BRD-034：ask_user 交互缝 ----
+
+test("BRD-034 D7：buildClaudeSdkOptions——interact 追加 ask_user 免提示且去重；无 interact 现状不变", () => {
+	const base = buildClaudeSdkOptions({ cwd: "/w" });
+	assert.equal(base.allowedTools, undefined);
+	assert.equal((base as Record<string, unknown>).mcpServers, undefined, "无 interact 不注入 mcpServers");
+
+	const withAsk = buildClaudeSdkOptions({ cwd: "/w", interact: { ask: async () => ({ status: "aborted" }) } });
+	assert.deepEqual(withAsk.allowedTools, [CLAUDE_ASK_USER_TOOL], "交互 sink 在场 → ask_user 免提示（纯交互无副作用）");
+
+	const dedup = buildClaudeSdkOptions({
+		cwd: "/w",
+		allowedTools: ["Bash", CLAUDE_ASK_USER_TOOL],
+		interact: { ask: async () => ({ status: "aborted" }) },
+	});
+	assert.deepEqual(dedup.allowedTools, ["Bash", CLAUDE_ASK_USER_TOOL], "调用方已声明时不重复追加");
+
+	const untouched = buildClaudeSdkOptions({ cwd: "/w", allowedTools: ["Bash"] });
+	assert.deepEqual(untouched.allowedTools, ["Bash"], "无 interact 时 allowedTools 逐字节现状");
+});
+
+test("BRD-034 R5：formatAskOutcome 四态矩阵——answered/unconfirmed(timeout|cancelled)/aborted/fallback(slots|limit)", () => {
+	const answered = formatAskOutcome({ status: "answered", choice: 2, label: "方案B", isFreeText: false, text: "方案B" });
+	assert.match(answered, /【用户答复】/);
+	assert.match(answered, /方案 2（方案B）/);
+	assert.match(answered, /严格按该答复继续/);
+
+	const free = formatAskOutcome({ status: "answered", isFreeText: true, text: "用 Postgres" });
+	assert.match(free, /自由答复/);
+	assert.match(free, /用 Postgres/);
+
+	const timeout = formatAskOutcome({ status: "unconfirmed", reason: "timeout" });
+	assert.match(timeout, /【未确认：等待超时】/);
+	assert.match(timeout, /不得臆测/);
+	assert.match(timeout, /不得进入设计\/编码/);
+
+	const cancelled = formatAskOutcome({ status: "unconfirmed", reason: "cancelled" });
+	assert.match(cancelled, /【未确认：用户取消】/);
+	assert.match(cancelled, /不得臆测/);
+
+	const aborted = formatAskOutcome({ status: "aborted" });
+	assert.match(aborted, /【已中止】/);
+	assert.match(aborted, /立即停止/);
+
+	const limit = formatAskOutcome({ status: "fallback", reason: "limit" });
+	assert.match(limit, /【问题额度用尽】/);
+	assert.match(limit, /标注假设/);
+
+	const slots = formatAskOutcome({ status: "fallback", reason: "slots" });
+	assert.match(slots, /【转为异步】/);
+	assert.match(slots, /不要等待该答复/);
+});
+
+test("BRD-034 D6：timeoutPause——suspend 冻结剩余预算越过原期限、resume 重启计时直至超时", async () => {
+	const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	// 场景一：挂起后越过原始期限仍存活，resume 后正常完成（未挂起时 120ms 即超时）。
+	{
+		let handle: TimeoutPauseHandle | undefined;
+		setClaudeQueryImplForTests(() => (async function* () {
+			handle?.suspend();
+			await sleep(160);
+			handle?.resume();
+			await sleep(60);
+			yield { type: "result", subtype: "success", result: "done", is_error: false, num_turns: 1 };
+		})());
+		try {
+			const r = await runClaudeSdkTask({ cwd: "/w", prompt: "t", timeoutMs: 120, timeoutPauseSink: (h) => { handle = h; } });
+			assert.equal(r.result, "done", "同步等待挂起期间不计时");
+		} finally {
+			setClaudeQueryImplForTests(null);
+		}
+	}
+	// 场景二：挂起后 resume，剩余预算耗尽仍按挂起前剩余值超时（deadline 簿记恢复）。
+	{
+		let handle: TimeoutPauseHandle | undefined;
+		setClaudeQueryImplForTests((params) => {
+			const options = params.options as { abortController: AbortController };
+			return (async function* () {
+				handle?.suspend();
+				await sleep(60);
+				handle?.resume();
+				await new Promise<never>((_, reject) => {
+					options.abortController.signal.addEventListener("abort", () => reject(options.abortController.signal.reason), { once: true });
+				});
+				yield { type: "result", subtype: "success" };
+			})();
+		});
+		try {
+			const started = Date.now();
+			await assert.rejects(
+				runClaudeSdkTask({ cwd: "/w", prompt: "t", timeoutMs: 200, timeoutPauseSink: (h) => { handle = h; } }),
+				/Claude 任务中止.*超时（上限 200ms）/,
+			);
+			const elapsed = Date.now() - started;
+			assert.ok(elapsed >= 1000, `resume 后按挂起下限剩余预算（≥1s）超时，实际 ${elapsed}ms`);
+		} finally {
+			setClaudeQueryImplForTests(null);
+		}
+	}
+});
+
+test("BRD-034 R1：createAskUserServer——in-process server 装配 + ask 往返 + 入参 fail-closed（真 SDK）", async (t) => {
+	if (process.env.MINIPIBOT_TEST_SDK !== "1") return t.skip("需 MINIPIBOT_TEST_SDK=1（真 SDK 装配冒烟）");
+	const sdk = await import("@anthropic-ai/claude-agent-sdk").catch(() => null);
+	if (!sdk) return t.skip("claude-agent-sdk 未安装");
+	const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+	const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+
+	const seen: Array<{ question: string; choices?: string[]; context?: string }> = [];
+	const sink = {
+		ask: async (input: { question: string; choices?: string[]; context?: string }) => {
+			seen.push(input);
+			return { status: "answered" as const, choice: 1, label: "用 A", isFreeText: false, text: "用 A" };
+		},
+	};
+	const server = await createAskUserServer(sdk, sink);
+	assert.equal((server as { name?: string }).name, CLAUDE_ASK_SERVER_NAME, "in-process server 名单点");
+	assert.equal((server as { type?: string }).type, "sdk");
+
+	const client = new Client({ name: "mpb-test", version: "0.0.0" });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await Promise.all([
+		client.connect(clientTransport),
+		(server as { instance: { connect: (t: unknown) => Promise<void> } }).instance.connect(serverTransport),
+	]);
+	try {
+		const ok = await client.callTool({ name: "ask_user", arguments: { question: "选哪个？", choices: ["用 A", "用 B"], context: "数据层选型" } });
+		assert.equal((ok as { isError?: boolean }).isError ?? false, false);
+		const text = (ok as { content: Array<{ text: string }> }).content[0]!.text;
+		assert.match(text, /【用户答复】/);
+		assert.match(text, /方案 1（用 A）/);
+		assert.deepEqual(seen[0], { question: "选哪个？", choices: ["用 A", "用 B"], context: "数据层选型" });
+
+		const bad = await client.callTool({ name: "ask_user", arguments: { question: "   " } });
+		assert.equal((bad as { isError?: boolean }).isError, true, "空 question fail-closed");
+		assert.match((bad as { content: Array<{ text: string }> }).content[0]!.text, /参数无效/);
+
+		const badChoice = await client.callTool({ name: "ask_user", arguments: { question: "q", choices: [Array.from({ length: 9 }, (_, i) => `选项${i}`)] } });
+		assert.equal((badChoice as { isError?: boolean }).isError, true, "choices 超 8 项 fail-closed");
+	} finally {
+		await client.close();
 	}
 });

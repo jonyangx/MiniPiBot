@@ -283,7 +283,7 @@ const codeCommand: BotCommand = {
 		if (!ctx.coding || ctx.isGroup) return codingDenied;
 		const engines = ctx.coding.availableEngines?.() ?? ["pi", "claude", "agy"];
 		const body = text.trim().slice("/code".length).trim();
-		if (!body) return `用法：/code <任务> 或 /code --engine <${engines.join("|")}> <任务>\n${CODE_SUB_USAGE}`;
+		if (!body) return `用法：/code <任务> 或 /code --engine <${engines.join("|")}> <任务>（claude 引擎可加 --spec 进入规格流：需求澄清 → BRD 文档 → 确认 → 设计/编码）\n${CODE_SUB_USAGE}`;
 		const sub = CODE_SUBCOMMAND.exec(body);
 		if (sub) {
 			const [, verb, rawArg = ""] = sub;
@@ -302,13 +302,24 @@ const codeCommand: BotCommand = {
 			// 非 id 形态：落入下方自由任务解析（engine=pi 默认）。
 		}
 		const explicit = /^--engine(?:\s|=|$)/.test(body);
-		const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(body);
+		// BRD-034：--spec 规格流（需求分析 → BRD 文档 → 确认 → 设计/编码；仅 claude 引擎生效）。
+		const specFlag = /(?:^|\s)--spec(?=\s|$)/i.test(body);
+		const bodyNoSpec = body.replace(/(?:^|\s)--spec(?=\s|$)/i, "").trim();
+		const bodyForParse = bodyNoSpec || body;
+		const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(bodyForParse);
 		const engine = match?.[1]?.toLowerCase() ?? (explicit ? "" : "pi");
-		const task = explicit ? (match?.[2]?.trim() ?? "") : body;
+		const task = explicit ? (match?.[2]?.trim() ?? "") : bodyForParse;
 		if (!engines.includes(engine)) return `可用引擎为 ${engines.join("、")}。`;
 		if (!task) return "请在引擎名称后写明编码任务。";
+		const spec = specFlag && engine === "claude";
+		if (specFlag && engine !== "claude") {
+			return `${ICON.warn} --spec 规格流仅 claude 引擎支持（当前引擎 ${engine}）。`;
+		}
+		if (spec && !ctx.coding.clarifyAvailable?.()) {
+			return `${ICON.warn} --spec 需要交互确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
+		}
 		try {
-			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal });
+			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal, spec });
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
 			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal }) : "Pi 编码会话未启用。";
 		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }

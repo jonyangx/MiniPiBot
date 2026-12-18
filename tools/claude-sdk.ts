@@ -27,6 +27,38 @@ export const CLAUDE_SETTING_SOURCES: ("user" | "project" | "local")[] = ["user",
 /** 最大 agent 轮数默认值：30 对多步编码任务过紧（频繁 `error_max_turns: Reached maximum number of turns (30)`）。 */
 export const CLAUDE_DEFAULT_MAX_TURNS = 200;
 
+// ---- BRD-034：ask_user 交互缝（in-process SDK MCP 工具）----
+
+/** ask_user 对模型生效的工具名（mcp__<server>__<tool>；server=minipibot）。 */
+export const CLAUDE_ASK_USER_TOOL = "mcp__minipibot__ask_user";
+/** in-process MCP server 名（顶层 Options.mcpServers 键）。 */
+export const CLAUDE_ASK_SERVER_NAME = "minipibot";
+
+/** 引擎侧问题入参（MCP 工具 schema 已在服务端校验；此处为结构契约）。 */
+export interface ClaudeAskInput {
+	question: string;
+	choices?: string[];
+	context?: string;
+}
+
+/** 问题结算结果（BRD-034 R1/R5：answered / unconfirmed / aborted / fallback 四态）。 */
+export type ClaudeAskOutcome =
+	| { status: "answered"; choice?: number; label?: string; isFreeText: boolean; text: string }
+	| { status: "unconfirmed"; reason: "timeout" | "cancelled" }
+	| { status: "aborted" }
+	| { status: "fallback"; reason: "slots" | "limit" };
+
+/** 引擎交互 sink（宿主 ClarifyService 注入；外部编码引擎经此提问并同步等待）。 */
+export interface ClaudeInteractionSink {
+	ask(input: ClaudeAskInput): Promise<ClaudeAskOutcome>;
+}
+
+/** 引擎超时暂停句柄（同步等待期间挂起 runClaudeSdkTask 自身超时定时器——D6）。 */
+export interface TimeoutPauseHandle {
+	suspend(): void;
+	resume(): void;
+}
+
 /** 读取 MINIPIBOT_CLAUDE_MAX_TURNS（正整数；非法/未设回落默认值）——供未注入 config 的调用点兜底。 */
 export function claudeMaxTurnsFromEnv(): number {
 	const raw = process.env.MINIPIBOT_CLAUDE_MAX_TURNS?.trim();
@@ -90,6 +122,8 @@ export interface ClaudeSdkOptionsInput {
 	canUseTool?: ClaudeCanUseTool;
 	env?: Record<string, string | undefined>;
 	pathToClaudeCodeExecutable?: string;
+	/** BRD-034：交互 sink 在场 → allowedTools 追加 ask_user 免提示（纯交互无副作用，D7）。 */
+	interact?: unknown;
 }
 
 export function buildClaudeSdkOptions(input: ClaudeSdkOptionsInput): ClaudeSdkOptions {
@@ -100,7 +134,9 @@ export function buildClaudeSdkOptions(input: ClaudeSdkOptionsInput): ClaudeSdkOp
 		// R3：显式传，绝不依赖 SDK 默认值。
 		settingSources: [...CLAUDE_SETTING_SOURCES],
 	};
-	if (input.allowedTools?.length) options.allowedTools = [...input.allowedTools];
+	const allowed = input.allowedTools?.length ? [...input.allowedTools] : [];
+	if (input.interact && !allowed.includes(CLAUDE_ASK_USER_TOOL)) allowed.push(CLAUDE_ASK_USER_TOOL);
+	if (allowed.length) options.allowedTools = allowed;
 	if (input.canUseTool) options.canUseTool = input.canUseTool;
 	if (input.env) options.env = { ...input.env };
 	if (input.pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = input.pathToClaudeCodeExecutable;
@@ -166,13 +202,35 @@ export interface ClaudeSdkTaskParams {
 	signal?: AbortSignal;
 	pathToClaudeCodeExecutable?: string;
 	label?: string;
+	/** BRD-034：交互 sink 在场 → 注入 in-process ask_user MCP server（顶层 mcpServers，D1）。 */
+	interact?: ClaudeInteractionSink;
+	/** BRD-034 D6：查询启动前回传引擎超时暂停句柄（同步等待期间挂起计时）。 */
+	timeoutPauseSink?: (handle: TimeoutPauseHandle) => void;
 }
 
 export async function runClaudeSdkTask(params: ClaudeSdkTaskParams): Promise<ClaudeSdkTaskResult> {
 	const label = params.label ?? "claude-sdk";
 	const timeoutMs = params.timeoutMs ?? 120_000;
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(new Error(`超时（上限 ${timeoutMs}ms）`)), timeoutMs);
+	// BRD-034 D6：可挂起超时计时（deadline 簿记 + suspend/resume 重设定时器；
+	// 挂起下限 1s 防 0 计时立即触发）。
+	let remaining = timeoutMs;
+	let deadlineAt = Date.now() + timeoutMs;
+	let timerClosed = false;
+	const fireTimeout = () => controller.abort(new Error(`超时（上限 ${timeoutMs}ms）`));
+	let timer: ReturnType<typeof setTimeout> = setTimeout(fireTimeout, timeoutMs);
+	const timeoutPause: TimeoutPauseHandle = {
+		suspend: () => {
+			if (timerClosed || controller.signal.aborted) return;
+			clearTimeout(timer);
+			remaining = Math.max(1_000, deadlineAt - Date.now());
+		},
+		resume: () => {
+			if (timerClosed || controller.signal.aborted) return;
+			deadlineAt = Date.now() + remaining;
+			timer = setTimeout(fireTimeout, remaining);
+		},
+	};
 	const onExternalAbort = () => controller.abort(new Error("外部中止"));
 	if (params.signal) {
 		if (params.signal.aborted) controller.abort(new Error("外部中止"));
@@ -183,11 +241,15 @@ export async function runClaudeSdkTask(params: ClaudeSdkTaskParams): Promise<Cla
 	const started = Date.now();
 	log.info("[claude-sdk] task start", { label, cwd: params.cwd, timeoutMs });
 	try {
+		params.timeoutPauseSink?.(timeoutPause);
 		let last: unknown;
 		if (fakeQuery) {
 			for await (const message of fakeQuery({ prompt: params.prompt, options })) last = message;
 		} else {
 			const sdk = await loadClaudeSdk(params.stateDir);
+			if (params.interact) {
+				options.mcpServers = { [CLAUDE_ASK_SERVER_NAME]: await createAskUserServer(sdk, params.interact) };
+			}
 			const q = sdk.query({ prompt: params.prompt, options });
 			for await (const message of q) {
 				if ((message as { type?: unknown }).type === "result") last = message;
@@ -207,8 +269,67 @@ export async function runClaudeSdkTask(params: ClaudeSdkTaskParams): Promise<Cla
 		}
 		throw error;
 	} finally {
+		timerClosed = true;
 		clearTimeout(timer);
 		params.signal?.removeEventListener("abort", onExternalAbort);
+	}
+}
+
+// ---- ask_user in-process MCP server（BRD-034 R1/D1）----
+
+/**
+ * 构造 ask_user in-process MCP server（需已加载 SDK 模块——tool/createSdkMcpServer 取自模块实例；
+ * zod 惰性动态 import，保持 claude-sdk.ts 模块加载图与懒加载不变量不变）。
+ * 入参在宿主侧 fail-closed 校验；结算结果按四态格式化为引擎可读的中文指引（R5 措辞纪律）。
+ */
+export async function createAskUserServer(sdk: ClaudeSdkModule, sink: ClaudeInteractionSink): Promise<NonNullable<ClaudeSdkOptions["mcpServers"]>[string]> {
+	const { z } = await import("zod");
+	const invalid = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
+	const askTool = sdk.tool(
+		"ask_user",
+		"Ask the end user a decision question (requirement clarification, design choice, destructive trade-off). One question per call; the host renders a card on the user's message channel and synchronously waits for the answer. Do not ask things you can resolve by reading the workspace.",
+		{
+			question: z.string().describe("The question, max 2000 chars. Concrete and self-contained."),
+			choices: z.array(z.string().max(200)).max(8).optional().describe("Up to 8 short option labels; '0 = cancel' is appended by the host automatically."),
+			context: z.string().max(1000).optional().describe("Brief background (task title / phase / doc path), max 1000 chars."),
+		},
+		async (args) => {
+			const question = (args.question ?? "").trim();
+			if (!question || question.length > 2000) return invalid("参数无效：question 必填且不超过 2000 字。");
+			const rawChoices = Array.isArray(args.choices) ? args.choices : [];
+			const choices = rawChoices.map((c) => String(c).trim()).filter(Boolean).slice(0, 8);
+			if (choices.some((c) => c.length > 200)) return invalid("参数无效：每个选项不超过 200 字，且最多 8 项。");
+			const context = typeof args.context === "string" ? args.context.trim().slice(0, 1000) : undefined;
+			const outcome = await sink.ask({ question, choices: choices.length ? choices : undefined, context });
+			return { content: [{ type: "text" as const, text: formatAskOutcome(outcome) }] };
+		},
+	);
+	return sdk.createSdkMcpServer({
+		name: CLAUDE_ASK_SERVER_NAME,
+		version: "1.0.0",
+		tools: [askTool],
+	});
+}
+
+/** 结算结果 → 引擎工具结果文本（R5：区分拒绝与超时；fail-closed 指引明确）。 */
+export function formatAskOutcome(outcome: ClaudeAskOutcome): string {
+	switch (outcome.status) {
+		case "answered": {
+			const head = outcome.isFreeText
+				? "用户已自由答复"
+				: `用户已选定方案 ${outcome.choice}${outcome.label ? `（${outcome.label}）` : ""}`;
+			return `【用户答复】${head}。\n答复内容：${outcome.text}\n这是用户的明确决定，请严格按该答复继续执行；不要再次就同一分歧提问。`;
+		}
+		case "unconfirmed":
+			return outcome.reason === "cancelled"
+				? "【未确认：用户取消】用户明确取消回答该问题（不是超时）。不得就同一分歧重复出卡，也不得臆测关键分歧点：停止当前步骤，在最终回复中列出「未决项 + 已完成 + 下一步」。"
+				: "【未确认：等待超时】问题在等待预算内未获用户答复。不得臆测关键分歧点：停止当前步骤，在最终回复中列出「未决项 + 已完成 + 下一步」（规格流中不得进入设计/编码阶段）。";
+		case "aborted":
+			return "【已中止】任务已被用户中止（/stop）。立即停止工作，不要继续执行任何步骤。";
+		case "fallback":
+			return outcome.reason === "limit"
+				? "【问题额度用尽】本轮提问额度已用完。请基于已知信息继续并显式标注假设，或结束本轮并在最终回复中汇总待确认项。"
+				: "【转为异步】同步等待槽占用，问题卡已推送给用户（答复稍后送达）。请基于已知信息继续并显式标注假设，或结束本轮并在最终回复中汇总待确认项；不要等待该答复。";
 	}
 }
 

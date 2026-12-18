@@ -260,6 +260,12 @@ export interface AppConfig {
 	claudeAllowedTools: string[];
 	/** claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；默认 200） */
 	claudeMaxTurns: number;
+	/** BRD-034：ask_user 问题卡同步等待预算（env 专用旋钮，默认 15min 对齐 CLARIFY_TTL_MS） */
+	clarifyWaitMs: number;
+	/** BRD-034：全进程同步等待槽（默认 1，对齐 approval.waitLimit 缺省；槽满回退异步卡） */
+	clarifyWaitSlots: number;
+	/** BRD-034：单次引擎运行问题额度（默认 6；超限引导引擎自行决策并标注假设） */
+	clarifyMaxPerRun: number;
 	codingCli?: { claude: string; agy: string; codex?: string };
 	/** ACP 外部编码代理注册表（config.json acp.engines；如 agy / codex 等） */
 	acpEngines?: Record<string, AcpEngineConfig>;
@@ -506,6 +512,15 @@ export function loadConfig(): AppConfig {
 		}
 		return value;
 	};
+	/** BRD-034：env 专用数值（不读 config.json——执行面旋钮不进会同步的运营配置）。 */
+	const intInRangeEnvOnly = (envName: string, fallback: number, min: number, max: number): number => {
+		const raw = envKey(envName);
+		const value = Number(raw ?? String(fallback));
+		if (!Number.isInteger(value) || value < min || value > max) {
+			throw new Error(`${envName} must be an integer in [${min}, ${max}]`);
+		}
+		return value;
+	};
 	const layeredList = (envName: string, section: string, key: string, fallback: string[]): string[] => {
 		const raw = envKey(envName);
 		if (raw !== undefined) return splitList(raw);
@@ -748,6 +763,10 @@ export function loadConfig(): AppConfig {
 			.map((s) => s.trim())
 			.filter(Boolean),
 		claudeMaxTurns: layeredInt("MINIPIBOT_CLAUDE_MAX_TURNS", "claude", "maxTurns", 200),
+		// BRD-034：执行面旋钮走 env 专用（不进 config.json——BRD-022 D5 同款理由）。
+		clarifyWaitMs: intInRangeEnvOnly("MINIPIBOT_CLARIFY_WAIT_MS", 900_000, 5_000, 3_600_000),
+		clarifyWaitSlots: intInRangeEnvOnly("MINIPIBOT_CLARIFY_WAIT_SLOTS", 1, 1, 8),
+		clarifyMaxPerRun: intInRangeEnvOnly("MINIPIBOT_CLARIFY_MAX_PER_RUN", 6, 1, 32),
 		fetchDnsServers: envf("MINIPIBOT_FETCH_DNS_SERVERS", "").split(",").map((server) => server.trim()).filter(Boolean),
 		codingCli: {
 			claude: envf("MINIPIBOT_CODING_CLAUDE_BIN", ""),

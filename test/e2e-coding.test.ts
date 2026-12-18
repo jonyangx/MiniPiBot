@@ -15,6 +15,8 @@ import { runPiCodingTurn, type CodingSessionFactory } from "../src/chat/coding-a
 import { ChatRouter } from "../src/chat/router.ts";
 import { type CommandContext } from "../src/chat/commands.ts";
 import type { TaskWorkOrders } from "../src/chat/task-workorder.ts";
+import { ClarifyService } from "../src/chat/clarify.ts";
+import { TaskInteractionStore } from "../src/chat/task-interaction.ts";
 import { canSymlink, fakeConfig, hasUnixShell, skipUnless } from "./helpers.ts";
 
 /**
@@ -126,7 +128,16 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 		assert.ok((opts.extraPrompt ?? "").includes("以当前证据为准"), "注入含冲突处理声明");
 		return codingSessionStub(stubTools(opts.customTools ?? []), script, "index.txt ready");
 	};
-	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset, codingSessionFactory: factory });
+	// BRD-034：交互澄清服务进装配（engine claude ask_user 同步等待缝；卡推送捕获进数组）。
+	const clarifyState = path.join(state, "clarify");
+	mkdirSync(clarifyState);
+	const clarifyFixture = (() => {
+		const store = new TaskInteractionStore({ stateDir: clarifyState });
+		const pushed: string[] = [];
+		const service = new ClarifyService({ store, push: (_chatKey, text) => pushed.push(text), waitMs: 60_000 });
+		return { service, pushed };
+	})();
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset, codingSessionFactory: factory, clarify: clarifyFixture.service });
 	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
 	try {
 		const session = resource.session as AgentSession;
@@ -183,16 +194,60 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 			// BRD-022：claude 引擎走 Agent SDK——真 SDK 冒烟见 test/tools/agent-calls.test.ts；
 			// 此处经 fake query 缝验证路由与工作区标注（不装 SDK、不触 LLM）。
 			const { setClaudeQueryImplForTests } = await import("../tools/claude-sdk.ts");
+			const prompts: string[] = [];
 			setClaudeQueryImplForTests(async function* (params) {
 				const prompt = (params as { prompt?: string }).prompt ?? "";
+				prompts.push(prompt);
 				writeFileSync(path.join(project, "claude.txt"), prompt);
 				yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
 			});
 			try {
 				assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
-				assert.equal(readFileSync(path.join(project, "claude.txt"), "utf8"), "same workspace");
+				{
+					// BRD-034 D3：prompt = 契约节 + 任务原文；交互通道在场 → 注入 ask_user 纪律；未带 --spec 无规格流节。
+					const prompt = prompts[0] ?? "";
+					assert.match(prompt, /same workspace/, "任务原文仍在提示中");
+					assert.match(prompt, /工作约定（宿主注入）/, "宿主注入工作约定契约节");
+					assert.match(prompt, /ask_user/, "澄清通道在场 → ask_user 纪律节注入（BRD-034 R1）");
+					assert.doesNotMatch(prompt, /规格流/, "未带 --spec 时不注入规格流节");
+				}
+				{
+					// BRD-034 R6：--spec 规格流——阶段协议 + BRD 文档约定 + 确认卡门禁进入引擎提示。
+					assert.equal(await router.handle(key, "/code --engine claude --spec 整理需求成 BRD 文档并实现", meta), "claude result");
+					const specPrompt = prompts[1] ?? "";
+					assert.match(specPrompt, /整理需求成 BRD 文档并实现/, "--spec 任务原文仍在提示中");
+					assert.match(specPrompt, /规格流/, "--spec 注入规格流阶段协议");
+					assert.match(specPrompt, /BRD 确认卡/, "确认卡门禁注入（未确认不进设计/编码）");
+					assert.match(specPrompt, /ask_user/, "规格流依赖 ask_user");
+				}
+				{
+					// BRD-034：--spec 仅 claude 引擎生效；非 claude 引擎带 --spec → 明确警告不执行。
+					const reply = await router.handle(key, "/code --engine agy --spec 试一下规格流", meta);
+					assert.match(reply, /--spec/, "非 claude 引擎 --spec 拒绝并解释");
+				}
 			} finally {
 				setClaudeQueryImplForTests(null);
+			}
+			{
+				// BRD-034 D7：无澄清通道的会话 → claude prompt 不注入 ask_user（交互可用性 fail-open）。
+				const resource2 = await createChatResource(config, runtime, { key: "local:u:noclarify", meta, trust: "operator", toolset });
+				const router2 = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource2 });
+				const { setClaudeQueryImplForTests } = await import("../tools/claude-sdk.ts");
+				setClaudeQueryImplForTests(async function* (params) {
+					const prompt = (params as { prompt?: string }).prompt ?? "";
+					writeFileSync(path.join(project, "claude2.txt"), prompt);
+					yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
+				});
+				try {
+					assert.equal(await router2.handle("local:u:noclarify", "/code --engine claude no channel", meta), "claude result");
+					const prompt = readFileSync(path.join(project, "claude2.txt"), "utf8");
+					assert.match(prompt, /no channel/);
+					assert.match(prompt, /工作约定（宿主注入）/);
+					assert.doesNotMatch(prompt, /ask_user/, "无澄清通道 → 不注入 ask_user 纪律节");
+				} finally {
+					setClaudeQueryImplForTests(null);
+					await router2.disposeAll();
+				}
 			}
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
 			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "agy result");

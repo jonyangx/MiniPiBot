@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import { log } from "./logger.ts";
-import { containsPathFs } from "./platform.ts";
+import { containsPathFs, isPosix } from "./platform.ts";
 
 /** BRD-013 R4：包含判断升格为大小写感知的单点（platform.containsPathFs）。
  * 语义保持「包含即含相等」（原实现 relative === "" → true）——workspace===home 拒绝、
@@ -140,7 +140,7 @@ function closeRootLock(handle: RootLockHandle): void {
 /** 进程是否仍存活（POSIX kill(pid,0)；Windows 退化为文件存在判断，避免误清在途锁）。 */
 function processAlive(pid: number): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	if (process.platform === "win32") return true;
+	if (!isPosix()) return true;
 	try {
 		process.kill(pid, 0);
 		return true;

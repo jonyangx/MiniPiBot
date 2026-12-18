@@ -6,6 +6,9 @@ import { buildChatToolset, configuredModelList, createChatResource, createCoding
 import { correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
+import { ClarifyService } from "../chat/clarify.ts";
+import { clarifyShortId } from "../chat/clarify-cards.ts";
+import { TaskInteractionStore } from "../chat/task-interaction.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
@@ -14,7 +17,7 @@ import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
 import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
-import { ICON } from "../chat/ui.ts";
+import { ICON, icon } from "../chat/ui.ts";
 import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
@@ -319,6 +322,32 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution: skillEvolution });
 	const { workflowManager, scheduler, workflows, jobsInFlight } = bg;
 
+	// BRD-034：引擎交互澄清服务（ask_user 卡片 + 同步等待 + 答复路由）。
+	// push 形态与 pushApprovalCard 同源（仅 :u: 单聊）；R7 无 waiter 答复走审批结局回注形态（note + resume）。
+	const clarifyPush = client
+		? (chatKey: string, text: string) => {
+			if (!chatKey.includes(":u:")) return;
+			void client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text)
+				.catch((err: unknown) => log.warn("[clarify] push failed:", (err as Error).message));
+		}
+		: undefined;
+	const clarify = new ClarifyService({
+		store: new TaskInteractionStore({ stateDir: config.stateDir }),
+		push: clarifyPush,
+		hasApprovalPending: (key) => (approvalGate?.pendingCount(key) ?? 0) > 0,
+		onUnwaitedAnswer: (chatKey, clarification) => {
+			router.note(chatKey, `澄清已答复（${clarifyShortId(clarification.id)}）：${clarification.question.slice(0, 120)}\n用户答复：${clarification.answer?.slice(0, 400) ?? ""}`);
+			void router.resume(chatKey).then((reply) => {
+				if (!reply) return;
+				clarifyPush?.(chatKey, icon(reply, "resume"));
+			}).catch((err: unknown) => log.warn("[clarify] resume turn failed:", (err as Error).message));
+		},
+		waitMs: config.clarifyWaitMs,
+		waitSlots: config.clarifyWaitSlots,
+		maxPerRun: config.clarifyMaxPerRun,
+	});
+	clarify.expireAbandoned();
+
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
 	const router: ChatRouter = new ChatRouter({
@@ -402,6 +431,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				key, meta, trust, toolset, workspace, approvalGate, skillReflection,
 				evolution: skillEvolution,
 				shellTaskStore,
+				// BRD-034：引擎交互澄清（ask_user 卡片 + 同步等待；无推送通道时服务自报不可用）。
+				clarify,
 				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
 				correctionLearning: corrections,
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
@@ -440,6 +471,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
 		sessionIndex,
 		memoryAdmins, lastTrust, opsDeps,
+		// BRD-034：问题答复路由（审批 handleText 之后插入）。
+		clarify,
 		restart, opsInFlight,
 		isStopping: () => stopping,
 		isCandidateBoot: () => candidateStateDir !== undefined,

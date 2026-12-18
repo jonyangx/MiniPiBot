@@ -1,20 +1,28 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { codingEnv } from "../src/infra/platform.ts";
 import { codingEntryGate } from "./coding-backend.ts";
 import { runAcpTask, runCodexExecTask, type AcpEngineConfig } from "./acp-client.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
-import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask } from "./claude-sdk.ts";
+import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type TimeoutPauseHandle } from "./claude-sdk.ts";
+import { buildClaudeEnginePrompt } from "./claude-engine-prompt.ts";
 import { spillResult } from "../src/infra/spillover.ts";
+// 纯类型导入（运行时零加载——懒加载不变量不破）；服务实例经 opts.interact 注入。
+import type { ClarifyService } from "../src/chat/clarify.ts";
 
 export type ExternalCodingEngine = string;
 
 export interface ExternalCodingRunOptions {
 	signal?: AbortSignal;
 	onProgress?: (text: string) => void;
+	/** BRD-034：--spec 规格流（需求分析 → BRD 文档 → 确认 → 设计/编码；仅 claude 引擎生效）。 */
+	spec?: boolean;
+	/** BRD-034：交互澄清（ask_user 卡片 + 同步等待）；缺省不注入（行为与现状一致）。 */
+	interact?: { service: ClarifyService; chatKey: string };
 }
 
 /** 列出当前可用的外部编码引擎（内置 claude/agy + config.json acp.engines + MINIPIBOT_CODING_CODEX_BIN）。 */
@@ -60,13 +68,20 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 		fs.copyFileSync(userClaudeSettings, path.join(home, ".claude", "settings.json"));
 	}
 	const gateOn = claudeGateEnabled();
-	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn });
+	// BRD-034：交互 sink（可用性 fail-open——服务缺席/无推送通道即不注入，行为与现状一致）。
+	const interact = opts?.interact?.service && opts.interact.service.isAvailable() ? opts.interact : undefined;
+	const spec = opts?.spec === true;
+	const runId = interact ? `engine-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}` : "";
+	// D6：引擎超时暂停句柄（runClaudeSdkTask 启动前回传；ask 等待期间挂起计时）。
+	let timeoutPause: TimeoutPauseHandle | undefined;
+	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn, interact: Boolean(interact), spec });
 	const env = codingEnv(root);
 	env.HOME = home;
 	const result = await runClaudeSdkTask({
 		stateDir: config.stateDir,
 		cwd: fs.realpathSync(root),
-		prompt: input,
+		// BRD-034 D3：宿主提示契约 + 任务文本（替代 raw 直传）。
+		prompt: buildClaudeEnginePrompt(input, { interact: Boolean(interact), spec }),
 		permissionMode: "acceptEdits",
 		maxTurns: config.claudeMaxTurns,
 		allowedTools: gateOn ? config.claudeAllowedTools.filter((t) => !t.startsWith("Bash")) : config.claudeAllowedTools,
@@ -80,6 +95,18 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 		signal: opts?.signal,
 		pathToClaudeCodeExecutable: config.codingCli?.claude || undefined,
 		label: "engine-claude",
+		interact: interact
+			? { ask: (question) => interact.service.ask(
+				{
+					chatKey: interact.chatKey,
+					runId,
+					signal: opts?.signal,
+					timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
+				},
+				question,
+			) }
+			: undefined,
+		timeoutPauseSink: (handle) => { timeoutPause = handle; },
 	});
 	if (result.subtype !== "success") {
 		log.warn("[coding] claude engine failed", { subtype: result.subtype, errors: result.errors.slice(0, 3) });
