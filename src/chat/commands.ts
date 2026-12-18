@@ -7,6 +7,7 @@ import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
+import { solidifyInstalledSkill } from "./skill-reflection.ts";
 import type { MemoryAdmin } from "./memory-admin.ts";
 import { installSkill } from "./skill-install.ts";
 import { REVIEW_USAGE } from "./code-review.ts";
@@ -504,6 +505,23 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 			if (arg === "skip") return reflection.skip(ctx.key);
 			if (arg === "never") return reflection.never(ctx.key);
 			if (arg === "list") return `${ICON.info} 已加载 skills：${reflection.listSkills().join("、") || "（无）"}`;
+			if (arg.startsWith("solidify")) {
+				if (ctx.isGroup) return `${ICON.deny} 群聊不支持固化 skill；请在单聊使用。`;
+				if (ctx.trust !== "admin" && ctx.trust !== "operator") {
+					return `${ICON.deny} 固化 skill 是全局操作（登记执行哈希、影响后续所有会话），仅管理员可用。发送「配对」可申请管理员。`;
+				}
+				if (!config) return `${ICON.warn} 当前形态未接入固化器。`;
+				const rest = text.trim().slice("/skill".length).trim().slice("solidify".length).trim();
+				const refresh = /\s--refresh\b/.test(rest);
+				const name = rest.replace(/\s--refresh\b/, "").trim().split(/\s+/)[0] ?? "";
+				if (!name) return `${ICON.info} 用法：/skill solidify <name> [--refresh]`;
+				const outcome = solidifyInstalledSkill(config, name, { refresh });
+				if (outcome.status === "missing") return `${ICON.warn} 未找到 skill「${name}」的 SKILL.md。`;
+				if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有 script.sh，无脚本执行面（仅提示流程）；放置 skills/${name}/script.sh 后再固化。`;
+				if (outcome.status === "drift") return `${ICON.warn} skill「${name}」的固定脚本与已登记哈希不一致（内容漂移）；确认可信后发 /skill solidify ${name} --refresh 更新登记。`;
+				if (outcome.status === "already") return `${ICON.ok} skill「${name}」已固化且哈希一致（免审批执行）。`;
+				return `${ICON.ok} 已固化 skill「${name}」：固定脚本哈希已登记（${outcome.scriptHash?.slice(0, 12)}…），免审批执行、内容漂移即拒。`;
+			}
 			if (arg.startsWith("install")) {
 				if (ctx.isGroup) return `${ICON.deny} 群聊不支持安装 skill；请在单聊使用。`;
 				if (ctx.trust !== "admin" && ctx.trust !== "operator") {

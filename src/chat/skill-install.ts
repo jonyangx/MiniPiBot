@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import type { AppConfig } from "../config/config.ts";
 import { ICON } from "./ui.ts";
 import { log } from "../infra/logger.ts";
+import { solidifyInstalledSkill } from "./skill-reflection.ts";
 
 const execFileP = promisify(execFile);
 
@@ -141,7 +142,9 @@ export async function installSkill(config: AppConfig, source: string): Promise<s
 			return `${ICON.warn} 源目录没有可安装的文件。`;
 		}
 		log.info("[skill-install] installed", { name, files: files.length });
-		// 5) Hermes 式安装报告
+		// 5) 自动固化：带固定脚本的已安装 skill 直接登记哈希 pin（免审批执行的信任依据，内容漂移即拒）。
+		const solid = solidifyInstalledSkill(config, name);
+		// 6) Hermes 式安装报告
 		const lines = [
 			`${ICON.ok} 装好了，已校验可用。`,
 			"",
@@ -154,7 +157,13 @@ export async function installSkill(config: AppConfig, source: string): Promise<s
 		const existing = (await fsp.readdir(skillsRoot, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name).filter((n) => n !== name);
 		lines.push("", `${ICON.gear} 冲突检查：无同名副本${existing.length ? `（其余已装 skills：${existing.join("、")}）` : ""}。`);
 		lines.push("", `${ICON.retry} 会话生效：新会话自动加载（发 /new 立即生效）。当前会话的技能清单是启动时注入的快照，不含新 skill——安装后建议 /new 开新会话再使用。`);
-		lines.push("", `${ICON.warn} 提示：SKILL.md 内容会进入后续会话的系统提示；它没有脚本执行面（免审批脚本执行仅限「反思采纳」的 skill），请自行确认来源可信。`);
+		if (solid.status === "solidified" || solid.status === "already") {
+			lines.push("", `${ICON.ok} 已自动固化固定脚本（SHA-256 哈希 pin 登记，内容漂移即拒）——该 skill 的脚本可免审批直接执行（敏感/硬拒扫描仍生效）。`);
+		} else if (solid.status === "drift") {
+			lines.push("", `${ICON.warn} 固定脚本与已登记哈希不一致（内容漂移）——本次不自动覆盖；确认改动可信后用 /skill solidify ${name} --refresh 显式刷新。`);
+		} else if (solid.status === "no-script") {
+			lines.push("", `${ICON.warn} 提示：SKILL.md 内容会进入后续会话的系统提示；它没有固定脚本执行面（免审批脚本执行需固化/采纳的固定脚本），请自行确认来源可信。`);
+		}
 		return lines.join("\n");
 	} catch (error) {
 		const message = readableError(error).slice(0, 300);

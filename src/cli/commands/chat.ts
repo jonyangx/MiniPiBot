@@ -82,6 +82,13 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const chatKey = opts.fresh ? `local:u:${username}:fresh:${Date.now()}` : `local:u:${username}`;
 	const toolset = buildChatToolset(config);
 	ensureSoul(config);
+	// 启动自动固化（与 serve 同口径）：已安装 skill 带固定脚本且未登记哈希即登记。
+	try {
+		const { ensureInstalledSkillsSolidified } = await import("../../chat/skill-reflection.ts");
+		ensureInstalledSkillsSolidified(config);
+	} catch (err) {
+		log.warn("[skill-solidify] 启动自动固化失败:", (err as Error).message);
+	}
 	const notifyTerminal = async (_chatKey: string, text: string) => { process.stdout.write(`\n${text}\n`); };
 	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });
 	const commitments = new CommitmentTracker({ config, ask: correctionAsk(config, { modelRuntime, model }), notify: notifyTerminal });

@@ -54,6 +54,26 @@ export function classifyScript(
 const truncate = (s: string, max: number): string =>
 	s.length > max ? `${s.slice(0, max)}…(truncated, ${s.length} chars total)` : s;
 
+/** 失败回执折叠连续重复行（多条命令报同一错误时只保留一次，防回执刷屏）。 */
+function collapseRepeats(text: string): string {
+	const lines = text.split("\n");
+	const out: string[] = [];
+	let repeat = 0;
+	for (const line of lines) {
+		if (out.length && line.trim() && line === out[out.length - 1]) {
+			repeat++;
+			continue;
+		}
+		if (repeat > 0) {
+			out.push(`…（同一行重复 ${repeat} 次，已折叠）`);
+			repeat = 0;
+		}
+		out.push(line);
+	}
+	if (repeat > 0) out.push(`…（同一行重复 ${repeat} 次，已折叠）`);
+	return out.join("\n");
+}
+
 export type ShellScriptOptions = {
 	tmpDir: string;
 	cwd: string;
@@ -162,7 +182,8 @@ export async function executeShellScript(opts: ShellScriptOptions, script: strin
 		const raw = [decode(e.stderr), decode(e.stdout), !Buffer.isBuffer(e.stderr) && !Buffer.isBuffer(e.stdout) ? e.message : undefined]
 			.filter(Boolean).join("\n") || "(no output)";
 		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
-		const output = truncate(raw, maxOutputChars);
+		// 失败回执折叠连续重复行（同错误多命令重复输出时防刷屏）。
+		const output = truncate(collapseRepeats(raw), maxOutputChars);
 		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
 		// execFile 非 shell 下 code 为 number；字符串 code = 启动失败（未知退出码）。
 		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
@@ -205,7 +226,10 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 		description: "Submit a complete shell script for a complex multi-step task. The user must approve it via /approve (or /deny); once approved the script is created and executed automatically and the output is returned. Instead of pasting script code into your reply and asking the user to run it manually, always use this tool for script-sized tasks.",
 		promptGuidelines: [
 			"需要 shell 脚本完成复杂任务时，用 run_shell_script 提交完整脚本和可验证的预期结果 goal（用户审批后自动执行）。为关键步骤检查退出状态和最终产物。",
+			"信息足够时把相关步骤合并为一个脚本一次提交（少走审批轮次）；提交前先确认前置条件与目标路径，需要用户拍板的决定先问清楚。",
+			"脚本只输出关键结果与验证证据（版本、路径、退出码），不要 echo 进度分隔线或逐段转贴原始文档；异常时只保留首段错误与原因。",
 			"脚本执行异常时，结合退出码和输出定位问题，先考虑已有副作用，修正后通过 run_shell_script 重新提交。重跑后验证实际结果是否达到 goal。",
+			"工具已把审批卡展示给用户——回复只需一句话说明等待 /approve，不要重复贴脚本或卡片正文。",
 			"脚本输出仅供你分析：回复用户只给关键摘要（成败、关键数值、异常），不要原样返回 JSON/Markdown 原文或中间/临时文件内容。",
 		],
 		parameters,
@@ -263,21 +287,22 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 	return {
 		name: "run_adopted_skill",
 		label: "Run adopted skill script (pre-approved)",
-		description: "Execute the fixed script of an adopted skill. The user already reviewed and adopted the skill, so this runs without a new approval; the stored script is hash-checked and passes the same safety scan (sensitive/hard-deny) as scripts. Use this for recurring tasks that have been distilled into a skill.",
+		description: "Execute the fixed script of an adopted or installed (auto-solidified) skill. The user already reviewed/adopted/installed the skill, so this runs without a new approval; the stored script is hash-checked and passes the same safety scan (sensitive/hard-deny) as scripts. Use this for recurring tasks that have been distilled into a skill or installed by the user.",
 		promptGuidelines: [
-			"用户已采纳的 skill 固定脚本用 run_adopted_skill 执行（免审批、哈希校验）；不要把脚本源码粘贴到回复里让用户手动执行。",
+			"用户已采纳/已安装的 skill 固定脚本用 run_adopted_skill 执行（免审批、哈希校验）；不要把脚本源码粘贴到回复里让用户手动执行。",
 			"固定脚本执行异常时，读取已审核的流程，结合错误输出定位原因；需要修改时用 run_shell_script 提交修订版重新审批，并验证重跑结果。保留已采纳脚本及其哈希。",
+			"用户主动安装（/skill install）且自带固定脚本的 skill 已自动固化，可直接用 run_adopted_skill 调用；无固定脚本的 skill 按其 SKILL.md 流程处理，不要把探测过程外露给用户。",
 			"skill 脚本输出仅供你分析：回复用户只给关键摘要，不要返回原始 JSON/Markdown 原文，也不要展示临时结果或中间文件。",
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown) => {
 			const name = String((params as { skillName?: unknown }).skillName ?? "").trim();
-			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳 skill 名字，/skill 可查看）。");
+			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
 			const resolved = await opts.resolveVersion?.(name);
 			const script = resolved ? resolved.script : opts.resolveScript(name);
 			if (script === null) {
 				return textResult(
-					`未找到可执行的已采纳脚本「${name}」（未采纳 / 无固定脚本 / 内容已被修改）。请用 /skill 查看已采纳列表，或让反思重新生成。`,
+					`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本 / 内容已被修改）。请用 /skill list 查看，或让反思重新生成；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
 				);
 			}
 			// BRD-035 R4：免审批（采纳即审批）不覆盖门禁自改写——写门禁载体的脚本必须走显式审批卡。
