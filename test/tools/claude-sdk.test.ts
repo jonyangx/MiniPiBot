@@ -352,3 +352,29 @@ test("BRD-034 R1：createAskUserServer——in-process server 装配 + ask 往�
 		await client.close();
 	}
 });
+
+test("BRD-035：onEvent 流式转发——assistant 文本与工具调用名", async () => {
+	const events: Array<{ kind: string; text?: string; name?: string }> = [];
+	setClaudeQueryImplForTests(async function* () {
+		yield { type: "system", subtype: "init" };
+		yield { type: "assistant", message: { role: "assistant", content: [
+			{ type: "text", text: "开始分析任务" },
+			{ type: "tool_use", name: "Bash", input: { command: "ls" } },
+		] } };
+		yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "" }] } };
+		yield { type: "result", subtype: "success", result: "done", is_error: false, permission_denials: [], num_turns: 2 };
+	});
+	try {
+		const r = await runClaudeSdkTask({
+			cwd: "/w", prompt: "任务", label: "stream-test",
+			onEvent: (e) => events.push(e as { kind: string }),
+		});
+		assert.equal(r.result, "done");
+		assert.deepEqual(events, [
+			{ kind: "assistant", text: "开始分析任务" },
+			{ kind: "tool", name: "Bash" },
+		], "空文本块不转发；文本与工具名按序转发");
+	} finally {
+		setClaudeQueryImplForTests(null);
+	}
+});
