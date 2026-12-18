@@ -59,6 +59,11 @@ export interface TimeoutPauseHandle {
 	resume(): void;
 }
 
+/** 引擎流式事件（BRD-035）：子 claude 的 assistant 文本 / 工具调用名，宿主转发给用户通道。 */
+export type ClaudeStreamEvent =
+	| { kind: "assistant"; text: string }
+	| { kind: "tool"; name: string };
+
 /** 读取 MINIPIBOT_CLAUDE_MAX_TURNS（正整数；非法/未设回落默认值）——供未注入 config 的调用点兜底。 */
 export function claudeMaxTurnsFromEnv(): number {
 	const raw = process.env.MINIPIBOT_CLAUDE_MAX_TURNS?.trim();
@@ -206,6 +211,8 @@ export interface ClaudeSdkTaskParams {
 	interact?: ClaudeInteractionSink;
 	/** BRD-034 D6：查询启动前回传引擎超时暂停句柄（同步等待期间挂起计时）。 */
 	timeoutPauseSink?: (handle: TimeoutPauseHandle) => void;
+	/** BRD-035：流式事件转发（assistant 文本 / 工具调用名）——宿主推给用户通道（WeCom 流式气泡）。 */
+	onEvent?: (event: ClaudeStreamEvent) => void;
 }
 
 export async function runClaudeSdkTask(params: ClaudeSdkTaskParams): Promise<ClaudeSdkTaskResult> {
@@ -242,9 +249,27 @@ export async function runClaudeSdkTask(params: ClaudeSdkTaskParams): Promise<Cla
 	log.info("[claude-sdk] task start", { label, cwd: params.cwd, timeoutMs });
 	try {
 		params.timeoutPauseSink?.(timeoutPause);
+		// BRD-035：assistant 消息内容块 → 流式事件转发（文本块 + 工具调用名）。
+		const emitStreamEvents = (message: unknown): void => {
+			if (!params.onEvent) return;
+			const m = message as { type?: unknown; message?: { content?: unknown } };
+			if (m?.type !== "assistant") return;
+			const content = m.message?.content;
+			if (!Array.isArray(content)) return;
+			for (const block of content as Array<{ type?: unknown; text?: unknown; name?: unknown }>) {
+				if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
+					params.onEvent({ kind: "assistant", text: block.text });
+				} else if (block?.type === "tool_use" && typeof block.name === "string" && block.name) {
+					params.onEvent({ kind: "tool", name: block.name });
+				}
+			}
+		};
 		let last: unknown;
 		if (fakeQuery) {
-			for await (const message of fakeQuery({ prompt: params.prompt, options })) last = message;
+			for await (const message of fakeQuery({ prompt: params.prompt, options })) {
+				emitStreamEvents(message);
+				last = message;
+			}
 		} else {
 			const sdk = await loadClaudeSdk(params.stateDir);
 			if (params.interact) {
@@ -252,6 +277,7 @@ export async function runClaudeSdkTask(params: ClaudeSdkTaskParams): Promise<Cla
 			}
 			const q = sdk.query({ prompt: params.prompt, options });
 			for await (const message of q) {
+				emitStreamEvents(message);
 				if ((message as { type?: unknown }).type === "result") last = message;
 			}
 		}

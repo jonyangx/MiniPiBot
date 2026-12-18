@@ -8,7 +8,7 @@ import { codingEnv } from "../src/infra/platform.ts";
 import { codingEntryGate } from "./coding-backend.ts";
 import { runAcpTask, runCodexExecTask, type AcpEngineConfig } from "./acp-client.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
-import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type TimeoutPauseHandle } from "./claude-sdk.ts";
+import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeAskOutcome, type ClaudeStreamEvent, type TimeoutPauseHandle } from "./claude-sdk.ts";
 import { buildClaudeEnginePrompt } from "./claude-engine-prompt.ts";
 import { spillResult } from "../src/infra/spillover.ts";
 // 纯类型导入（运行时零加载——懒加载不变量不破）；服务实例经 opts.interact 注入。
@@ -74,9 +74,58 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 	const runId = interact ? `engine-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}` : "";
 	// D6：引擎超时暂停句柄（runClaudeSdkTask 启动前回传；ask 等待期间挂起计时）。
 	let timeoutPause: TimeoutPauseHandle | undefined;
-	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn, interact: Boolean(interact), spec });
+	// BRD-035：交互确认（canUseTool 审查员）——白名单外 Bash 出确认卡同步等待用户裁决；
+	// 敏感/硬拒在 createClaudeSdkCanUseTool 内先行拒绝，不可经用户确认放行（不变量保持）。
+	const askUser = interact
+		? async (question: string, choices: string[], context?: string): Promise<ClaudeAskOutcome> =>
+			interact.service.ask(
+				{
+					chatKey: interact.chatKey,
+					runId,
+					signal: opts?.signal,
+					timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
+				},
+				{ question, choices, ...(context ? { context } : {}) },
+			)
+		: undefined;
+	const permissionReviewer = askUser
+		? async (command: string): Promise<{ verdict: "allow" | "deny"; reason: string }> => {
+			const outcome = await askUser(
+				"Claude 引擎请求执行以下命令（白名单外），是否允许？",
+				["允许本次", "拒绝"],
+				command.slice(0, 1000),
+			);
+			if (outcome.status === "answered") {
+				// 自由文本从严判定（"不允许"不得误判为放行）——只有明确肯定语才放行。
+				const allow = outcome.choice === 0
+					|| (outcome.isFreeText && /^(允许|同意|可以|ok|okay|yes|继续)/i.test(outcome.text.trim()));
+				const deniedText = outcome.isFreeText ? outcome.text : (outcome.label ?? outcome.text);
+				return allow
+					? { verdict: "allow", reason: "用户已确认放行" }
+					: { verdict: "deny", reason: `用户拒绝：${deniedText.slice(0, 120)}` };
+			}
+			const reason = outcome.status === "aborted" ? "任务已中止" : outcome.status === "fallback" ? "确认通道不可用" : "确认等待超时";
+			return { verdict: "deny", reason: `未获用户确认（${reason}）` };
+		}
+		: undefined;
+	// 门控启用面：MINIPIBOT_CLAUDE_GATE=1（宿主门禁）或交互确认通道在场 → canUseTool 生效
+	// 并撤 Bash 预授权（改为过门禁链：白名单/只读自动放行，其余出卡等用户）。
+	const gateActive = gateOn || Boolean(permissionReviewer);
+	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn, interact: Boolean(interact), spec, confirm: Boolean(permissionReviewer) });
 	const env = codingEnv(root);
 	env.HOME = home;
+	// BRD-035：流式转发——assistant 文本/工具调用名 → 进度 sink（WeCom 流式气泡覆写展示）。
+	const onEngineEvent = opts?.onProgress
+		? (event: ClaudeStreamEvent): void => {
+			if (event.kind === "tool") {
+				opts.onProgress?.(`⚙️ ${event.name}`);
+				return;
+			}
+			const body = event.text.trim().replace(/\s+\n/g, "\n");
+			if (!body) return;
+			opts.onProgress?.(`🤖 ${body.length > 400 ? `${body.slice(0, 400)}…` : body}`);
+		}
+		: undefined;
 	const result = await runClaudeSdkTask({
 		stateDir: config.stateDir,
 		cwd: fs.realpathSync(root),
@@ -84,11 +133,12 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 		prompt: buildClaudeEnginePrompt(input, { interact: Boolean(interact), spec }),
 		permissionMode: "acceptEdits",
 		maxTurns: config.claudeMaxTurns,
-		allowedTools: gateOn ? config.claudeAllowedTools.filter((t) => !t.startsWith("Bash")) : config.claudeAllowedTools,
-		canUseTool: gateOn ? createClaudeSdkCanUseTool({
+		allowedTools: gateActive ? config.claudeAllowedTools.filter((t) => !t.startsWith("Bash")) : config.claudeAllowedTools,
+		canUseTool: gateActive ? createClaudeSdkCanUseTool({
 			allowlist: config.bashAllowlist,
 			sensitivePatterns: config.sensitivePatterns,
 			hardDeny: config.shellHardDeny,
+			reviewer: permissionReviewer,
 		}) : undefined,
 		env,
 		timeoutMs: config.codingTimeoutMs,
@@ -107,6 +157,7 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 			) }
 			: undefined,
 		timeoutPauseSink: (handle) => { timeoutPause = handle; },
+		onEvent: onEngineEvent,
 	});
 	if (result.subtype !== "success") {
 		log.warn("[coding] claude engine failed", { subtype: result.subtype, errors: result.errors.slice(0, 3) });

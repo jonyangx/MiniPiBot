@@ -8,6 +8,7 @@ import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../con
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
 import { solidifyInstalledSkill } from "./skill-reflection.ts";
+import type { ProgressSink } from "./progress.ts";
 import type { MemoryAdmin } from "./memory-admin.ts";
 import { installSkill } from "./skill-install.ts";
 import { REVIEW_USAGE } from "./code-review.ts";
@@ -36,6 +37,8 @@ import { formatApprovalCommand } from "./approval-cards.ts";
 export interface CommandContext {
 	key: string;
 	signal?: AbortSignal;
+	/** BRD-035：轮次进度 sink（企微流式气泡 / 终端打印；命令长任务如 /code 引擎流式汇报）。 */
+	onProgress?: ProgressSink;
 	/** 本轮的会话（命令直答不经 LLM，但 /model 切换要改会话模型）。 */
 	session: TurnSession;
 	startNewSession?: () => Promise<boolean>;
@@ -321,9 +324,10 @@ const codeCommand: BotCommand = {
 			return `${ICON.warn} --spec 需要交互确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
 		}
 		try {
-			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal, spec });
+			// BRD-035：onProgress 贯通（claude 引擎 assistant 文本/工具名 → WeCom 流式气泡 / 终端）。
+			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal, spec, onProgress: ctx.onProgress });
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
-			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal }) : "Pi 编码会话未启用。";
+			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal, onProgress: ctx.onProgress }) : "Pi 编码会话未启用。";
 		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
 	},
 };

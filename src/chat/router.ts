@@ -504,6 +504,8 @@ export class ChatRouter {
 				return await command.execute({
 					key,
 					signal: abort.signal,
+					// BRD-035：命令内长任务（/code 引擎流式汇报）经此 sink 到达通道层。
+					onProgress: callbacks.onProgress,
 					session,
 					startNewSession: () => this.startNewSession(key, slot, resource),
 					coding: resource.coding,
