@@ -114,6 +114,18 @@ export function platformId(): PlatformId {
 	return platformInfo().os;
 }
 
+/**
+ * BRD-013 发布矩阵键：`<platform>-<arch>`（linux-arm64 / win32-x64 / darwin-arm64）——
+ * /update 预构建产物布局 `<base>/<platformArchKey>/` 与发布产物目录同名。
+ * 未知平台归一 other；arch 归一为 [a-z0-9_]（异常值回退 unknown，键格式恒稳定）。
+ * 显式传参 = 注入缝（按目标平台取键，不必是当前平台）。
+ */
+export function platformArchKey(deps?: { platform?: string; arch?: string }): string {
+	const os = normalizePlatform(deps?.platform ?? process.platform);
+	const arch = (deps?.arch ?? process.arch).toLowerCase().replace(/[^a-z0-9_]/g, "") || "unknown";
+	return `${os}-${arch}`;
+}
+
 export function isPosix(): boolean {
 	return platformId() !== "win32";
 }
