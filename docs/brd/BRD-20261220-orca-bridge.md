@@ -40,6 +40,7 @@
 - **白名单**：10/10 代表用例按设计匹配（只读查询放行；worker-start/run-create/deny/check/computer 均不命中 → 走审批）。
 - **单测**：`test/ops/orca-bridge.test.ts` 8/8 通过；`npm run build` 干净。
 - limiter 总注：以上均为单轮功能验证（每项 1–2 次），未做长时间稳定性/内存实测；全量 `npm test` 因本机 Node 26 对 `--test test/` 目录参数解析问题需 glob 形式运行（环境问题，非本变更引入）。
+- **既有卡死（非本变更）**：`test/ops/workflow-runs.test.ts` 在本机（ARM/Node v26.0.0）加载即满核旋耗、零用例完成——基线 commit 6aa3b82（本变更之前）worktree 复跑 5 分钟超时复现（exit 124），且 2026-12-19 21:49 的历史运行在同一文件卡 3.5h。全量套件在本机需排除该文件运行；参考环境（macOS）全绿见 AGENTS.md「验证状态」。
 
 ## 5. 边界与已知限制
 
