@@ -69,6 +69,9 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
    `env ORCA_USER_DATA_PATH=<stateDir>/.config/orca orca-ide <命令>`
    （本机即 `env ORCA_USER_DATA_PATH=/home/jonyang/.minipibot/.config/orca orca-ide …`；config.json `orca.userDataPath` 是同一口径的宿主侧单源。）不带此前缀会报 `runtime_unavailable: Could not read Orca runtime metadata`。
 2. **编排归属句柄**：所有 orchestration 变更命令（run-create/task-create/worker-start/dispatch/gate-resolve/reply/deny…）必须 `--from <自己专属的终端句柄>`，否则报 `no_active_sender_terminal`。专属句柄由宿主 Orca 桥维护：`cat <stateDir>/orca-bridge.json` 读 `terminalHandle`（cat 只读免审）。**绝不借用其他终端的句柄**（会占用别人的邮箱）。
+   - **句柄时效**：会话历史/旧 transcript 里的 `term_*` 句柄可能已随终端守护重启而失效——**每次编排动作前现读 orca-bridge.json 取当前句柄**，不要沿用历史轮次记下的句柄；旧句柄失效的特征是 unknown terminal / no_active_sender_terminal。
+   - **接管历史 run**：要继续协调旧会话创建的 run（其原句柄已死），先 `orca-ide orchestration run-use --id <run_id> --from <当前桥句柄>` 重绑协调权，再继续 task/worker 操作。
+   - **环境探测**：验证终端 HOME/env 等环境时，用桥句柄对应的常驻终端（`terminal read --terminal <桥句柄>`）探测；**不要为探测一次性 `terminal create`**（命令退出后终端即消失，读回为空会误判环境异常）。
 3. **worktree 选型**：调用方不在 Orca 管理的工作区里，`--worktree new-child` 会报 workspace 无法解析——用 `--worktree new-top-level --repo <repo-id|路径>`（repo id 用 `repo list --json` 查）。
 4. **查询命令用 flag 不用位置参数**：`run-show --run <id>`、`task-list --run <id>`；写 `orchestration run-show run_xxx` 会报 Unknown command。
 5. **禁止 `--wait`**：`check --wait`/`ask --wait` 会阻塞到 10 分钟，超过 bash 工具 120s 超时。等待由宿主 Orca 桥承担（见下）。
