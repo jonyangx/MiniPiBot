@@ -164,6 +164,7 @@ state/
 
 # Built standalone binary (npm run build:bin)
 dist/minipibot
+bin/minipibot
 *.bun-build
 
 # ease harness 会话产物（流程状态/检查单，与运行时无关）
