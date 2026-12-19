@@ -104,6 +104,14 @@ const { session } = await createAgentSession();
 - SDK 内置认证/心跳/指数退避重连；debug 日志会打印完整消息帧，注入静音 logger。瞬断只记日志交 SDK 重连；**终态才退出进程**交 systemd Restart：`WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED` / 被新连接踢下线。
 - **新 bot 配对**（`src/config/pairing.ts`）：单聊发「配对」→ 6 位配对码（10min）→ 运营者执行 `minipibot admin pair <code>` 写入 pairings.json；配对后下一条消息自动升级管理员（回收空闲会话重建，免 /new）。
 
+### 通道·Orca 编排桥（BRD-20261220，`src/ops/orca-bridge.ts`，默认关）
+
+- **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca-ide` SKILL.md「Headless 调用要点」）。
+- **旁观口径**：只读 `orchestration inbox --json`（绝不 `check`——消费式会夺走 agent 的邮件）；worker 间邮件（`to: dispatch:*`）不推；首轮基线跳过（存量不推）；Orca 不可达/CLI 缺失静默待恢复。
+- **专属终端句柄**：`terminal create` 一次落 `<stateDir>/orca-bridge.json`（0600 原子写），模型侧编排命令统一 `--from <该句柄>`；运营者可用 `orca.bridgeTerminalHandle` 固定。
+- **数据根单源**：`orca.userDataPath`（env `MINIPIBOT_ORCA_USER_DATA_PATH`）→ 桥子进程注入 `ORCA_USER_DATA_PATH`（无头 serve 独立 profile）；模型侧经 `env ORCA_USER_DATA_PATH=… orca-ide …` 前缀（bash 工具 argv 直跑，`VAR=x cmd` 语法不可用）。
+- 推送失败不标 seen（下轮重试）；tick 异常绝不外抛；`orca.*` 需重启。
+
 ### 通道·附件与图片（`src/channel/attachments.ts` + `attachment-service.ts`）
 
 - 仅管理员单聊可发文件或 `/attachment <HTTPS 链接>`；先回任务号后台下载（SSRF 校验流式接收，默认上限 100MiB）；每进程 ≤2 下载、8 保留附件、1 全文总结；普通附件 15min 过期、总结 24h；启动恢复已落盘任务。Markdown/TXT/文本层 PDF 分块问答 + 后台全文总结（PDF 用 pdftotext）；无效附件事件回错误提示不静默丢弃。
@@ -306,7 +314,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/shell-tasks/task-traces（task-performance.json/task-reflection.json）/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/shell-tasks/task-traces（task-performance.json/task-reflection.json）/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair/orca-bridge.json/.pi；启动自动创建；测试守卫拒指真实目录 |
 | `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 企微定时工作流 IANA 时区 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0`=离线模式（不连企微，仅跑定时任务） |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企微智能机器人凭据（channels.json 可持久化，真实 env 优先；勿入库） |
@@ -368,6 +376,9 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_REPO_DIR` / `MINIPIBOT_UPDATE_REF` | cwd / `main` | `/update` 仓库目录 / 远端 ref |
 | `MINIPIBOT_LOG_LEVEL` / `_LOG_MAX_BYTES` / `_LOG_FILES` | `info` / `104857600` / `3` | 日志级别 / 单文件上限 / 保留数 |
 | `MINIPIBOT_TMP_CLEANUP`（`_DAYS`/`_HOUR`/`_MAX_MIB`） | `1`（`3`/`4`/`0`） | tmp 清理开关/天数/时刻/容量护栏（config.json `tmp.*` 热键） |
+| `MINIPIBOT_ORCA_BRIDGE` | `0` | `1`=开启 Orca 编排桥（config.json `orca.bridgeEnabled` 同义；需重启） |
+| `MINIPIBOT_ORCA_BIN` / `MINIPIBOT_ORCA_USER_DATA_PATH` | `orca-ide` / 空 | Orca CLI 路径 / 无头 serve 数据根（config.json `orca.bin`/`orca.userDataPath`；桥注入 ORCA_USER_DATA_PATH，skill 侧 `env` 前缀同口径） |
+| `MINIPIBOT_ORCA_BRIDGE_POLL_MS` | `60000` | Orca 桥轮询间隔（15000..3600000；config.json `orca.bridgePollMs`） |
 
 ## 目录布局
 

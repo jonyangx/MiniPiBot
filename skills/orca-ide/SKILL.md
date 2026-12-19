@@ -61,6 +61,22 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - 14 条命令有别名(如 `rm`/`remove`、`get`/`show`),`orca-help --aliases` 可查;查询工具已同时按别名匹配。
 - CLI 报"Unknown command"时会带 suggestions,可直接采纳。
 
+## Headless 调用要点（minipibot bash 工具 / 无 Orca 终端环境）——必读
+
+从 minipibot 的 bash 工具（argv 直跑、不经 shell、120s 超时）调用 orca-ide 时：
+
+1. **数据根**：无头 serve 用独立 profile，必须带 env 前缀（bash 工具不支持 `VAR=x cmd` 语法，用 `env`）：
+   `env ORCA_USER_DATA_PATH=<stateDir>/.config/orca orca-ide <命令>`
+   （本机即 `env ORCA_USER_DATA_PATH=/home/jonyang/.minipibot/.config/orca orca-ide …`；config.json `orca.userDataPath` 是同一口径的宿主侧单源。）不带此前缀会报 `runtime_unavailable: Could not read Orca runtime metadata`。
+2. **编排归属句柄**：所有 orchestration 变更命令（run-create/task-create/worker-start/dispatch/gate-resolve/reply/deny…）必须 `--from <自己专属的终端句柄>`，否则报 `no_active_sender_terminal`。专属句柄由宿主 Orca 桥维护：`cat <stateDir>/orca-bridge.json` 读 `terminalHandle`（cat 只读免审）。**绝不借用其他终端的句柄**（会占用别人的邮箱）。
+3. **worktree 选型**：调用方不在 Orca 管理的工作区里，`--worktree new-child` 会报 workspace 无法解析——用 `--worktree new-top-level --repo <repo-id|路径>`（repo id 用 `repo list --json` 查）。
+4. **查询命令用 flag 不用位置参数**：`run-show --run <id>`、`task-list --run <id>`；写 `orchestration run-show run_xxx` 会报 Unknown command。
+5. **禁止 `--wait`**：`check --wait`/`ask --wait` 会阻塞到 10 分钟，超过 bash 工具 120s 超时。等待由宿主 Orca 桥承担（见下）。
+6. **澄清/通知到达方式**：worker 的 ask/escalation/完成事件由宿主 Orca 桥轮询邮箱并推送到企微；答复时执行
+   `orca-ide orchestration reply --id <消息id> --body '<答复>' --from <专属句柄>`（含引号文本经 run_shell_script 提交）。
+7. **claude worker 的环境前置**：worker 终端里的 `claude` 读 `~/.claude/settings.json` 的 `env` 段（ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN 等）与 `model` 键；缺失时 worker 启动即失败，escalation 显示 "Unable to connect to Anthropic services"。修复后用 `worker-start --retry-of <dispatchId> --task <taskId>` 重试同一任务。
+8. **启动无头运行时**（仅当 status 显示未运行且用户要求）：`ORCA_USER_DATA_PATH=<上述根> orca-ide serve --project-root <仓库> --supervise`（前台进程，后台化运行；已在运行时重复启动会 exit 3，无害）。
+
 ## 维护
 
 - `orca-help --refresh`:Orca 升级后强制重拉 schema(平时自动检测版本变化,并缓存于 `cache/schema.json`,二进制不在时回退缓存)。

@@ -1,0 +1,287 @@
+/**
+ * Orca 编排桥（BRD-20261220）：把 Orca orchestration 邮箱（澄清 ask / 权限升级
+ * escalation / worker 完成等）推送到企微，补齐「orca 侧事件 → 用户」的断链。
+ *
+ * 设计约束：
+ * - 旁观口径（Orca 官方约定）：只读 `orchestration inbox`，绝不 `check`（消费式，会
+ *   夺走 agent 自己的邮件）——桥是「只旁观的脚本」，消费权留给会话内模型。
+ * - 专属终端句柄：`terminal create --json` 一次、持久化 `<stateDir>/orca-bridge.json`；
+ *   模型侧编排命令统一 `--from <该句柄>`，escalation/ask 才会落到被轮询的邮箱。
+ * - 首轮基线跳过：首次见到邮箱时只记 seen 不推送（防部署时旧邮件风暴）。
+ * - Orca 未运行 / CLI 缺失：debug 级静默跳过（状态翻转才记一次 info/warn），零噪音。
+ * - 失败隔离：tick 异常绝不外抛；推送失败不标 seen（下轮重试）。
+ * - 数据根显式化：`orca.userDataPath` → 子进程 env ORCA_USER_DATA_PATH（无头 serve
+ *   的独立 profile；bash 工具 argv 直跑无法用 `VAR=x cmd` 前缀，必须宿主注入）。
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { log } from "../infra/logger.ts";
+import { redactText } from "../infra/redact.ts";
+import { spawnSpec } from "../infra/platform.ts";
+import { restrictToOwner } from "../infra/platform.ts";
+import { writeJsonAtomic } from "../config/config-files.ts";
+import type { AppConfig } from "../config/config.ts";
+
+const STATE_FILE = "orca-bridge.json";
+const SEEN_CAP = 256;
+const CLI_TIMEOUT_MS = 30_000;
+const BODY_EXCERPT_CHARS = 600;
+const CARD_TOTAL_CHARS = 12_000;
+
+/** 桥状态（0600 原子写；仅句柄与已见消息 id，无敏感内容）。 */
+interface OrcaBridgeState {
+	terminalHandle?: string;
+	/** 已推送过的消息 id（有界 FIFO；首轮基线也记入）。 */
+	seen: string[];
+	/** 是否已完成首轮基线（未基线前不推送）。 */
+	baselined: boolean;
+}
+
+/** inbox --json 的消息行（字段按实测形状宽松解析）。 */
+export interface OrcaMailRow {
+	id: string;
+	type?: string;
+	from?: string;
+	to?: string;
+	subject?: string;
+	priority?: string;
+	handled?: boolean;
+	body?: string;
+	payload?: Record<string, unknown>;
+}
+
+export type OrcaCliRunner = (args: string[]) => Promise<{ ok: boolean; json?: Record<string, unknown>; error?: string }>;
+
+export interface OrcaBridgeHandle {
+	stop(): void;
+	/** 手动触发一轮（测试/诊断用）。 */
+	tickNow(): Promise<void>;
+}
+
+function emptyState(): OrcaBridgeState {
+	return { seen: [], baselined: false };
+}
+
+function readState(stateDir: string): OrcaBridgeState {
+	try {
+		const raw = fs.readFileSync(path.join(stateDir, STATE_FILE), "utf8");
+		const doc = JSON.parse(raw) as Partial<OrcaBridgeState>;
+		if (!doc || typeof doc !== "object" || !Array.isArray(doc.seen)) return emptyState();
+		return { terminalHandle: typeof doc.terminalHandle === "string" ? doc.terminalHandle : undefined, seen: doc.seen.filter((id) => typeof id === "string"), baselined: doc.baselined === true };
+	} catch {
+		return emptyState();
+	}
+}
+
+function writeState(stateDir: string, state: OrcaBridgeState): void {
+	try {
+		writeJsonAtomic(path.join(stateDir, STATE_FILE), state);
+		try { restrictToOwner(path.join(stateDir, STATE_FILE)); } catch { /* 收紧失败不致命 */ }
+	} catch (err) {
+		log.warn("[orca-bridge] 状态写入失败:", (err as Error).message);
+	}
+}
+
+/** 组装 CLI 执行器：argv 直跑（不经 shell）、超时 SIGKILL、数据根 env 注入。 */
+function defaultRunner(config: AppConfig): OrcaCliRunner {
+	const bin = config.orca.bin;
+	const extraEnv: Record<string, string> = {};
+	if (config.orca.userDataPath) extraEnv.ORCA_USER_DATA_PATH = config.orca.userDataPath;
+	return (args) => new Promise((resolve) => {
+		let spec;
+		try {
+			spec = spawnSpec(bin, args);
+		} catch (err) {
+			resolve({ ok: false, error: `orca CLI 解析失败: ${(err as Error).message}` });
+			return;
+		}
+		const child = spawn(spec.program, spec.args, {
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+			windowsVerbatimArguments: spec.windowsVerbatimArguments,
+			env: extraEnv.ORCA_USER_DATA_PATH ? { ...process.env, ...extraEnv } : process.env,
+			signal: AbortSignal.timeout(CLI_TIMEOUT_MS),
+			killSignal: "SIGKILL",
+		});
+		let out = "";
+		let errOut = "";
+		let spawnError: Error | undefined;
+		child.on("error", (e) => { spawnError = e; });
+		child.stdout?.on("data", (d: Buffer) => { out += d.toString("utf8"); });
+		child.stderr?.on("data", (d: Buffer) => { errOut += d.toString("utf8"); });
+		child.once("close", (code) => {
+			if (spawnError) {
+				const errno = (spawnError as NodeJS.ErrnoException).code;
+				resolve({ ok: false, error: errno === "ENOENT" ? `未找到 orca CLI（${bin}）` : spawnError.message });
+				return;
+			}
+			if (code !== 0) {
+				resolve({ ok: false, error: (errOut || out).trim().slice(0, 300) || `exit ${code}` });
+				return;
+			}
+			try {
+				const parsed = JSON.parse(out) as Record<string, unknown>;
+				resolve({ ok: true, json: parsed });
+			} catch {
+				resolve({ ok: false, error: `输出不是 JSON: ${out.slice(0, 120)}` });
+			}
+		});
+	});
+}
+
+function extractMessages(json: Record<string, unknown> | undefined): OrcaMailRow[] {
+	const result = json?.result;
+	const rows = result && typeof result === "object"
+		? (result as { messages?: unknown; rows?: unknown }).messages ?? (result as { rows?: unknown }).rows
+		: undefined;
+	if (!Array.isArray(rows)) return [];
+	return rows.filter((r): r is OrcaMailRow => !!r && typeof r === "object" && typeof (r as OrcaMailRow).id === "string");
+}
+
+function clip(text: string, max: number): string {
+	const t = text.trim();
+	return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+/** 依消息类型选图标与标题（未知类型走通用通知，绝不静默丢弃）。 */
+function cardHead(row: OrcaMailRow): { icon: string; label: string } {
+	const type = (row.type ?? "").toLowerCase();
+	if (type.includes("escalat")) return { icon: "⚠️", label: row.priority === "high" ? "Orca 升级（高优）" : "Orca 升级" };
+	if (type.includes("ask") || type.includes("question")) return { icon: "❓", label: "Orca 澄清" };
+	if (type.includes("done") || type.includes("complete") || type.includes("finish")) return { icon: "✅", label: "Orca worker 完成" };
+	if (type.includes("fail") || type.includes("stop") || type.includes("error")) return { icon: "❌", label: "Orca worker 失败" };
+	return { icon: "🔔", label: `Orca 通知（${row.type || "mail"}）` };
+}
+
+/** 回执命令提示：澄清→reply；升级→deny（approve 无 CLI 时提示界面处理）。 */
+function replyHint(row: OrcaMailRow): string {
+	const type = (row.type ?? "").toLowerCase();
+	const id = row.id;
+	if (type.includes("ask") || type.includes("question")) {
+		return `答复：让 bot 执行 \`orca-ide orchestration reply --id ${id} --body <答复>\`（或转述答复内容）`;
+	}
+	if (type.includes("escalat")) {
+		const payload = row.payload ?? {};
+		const dispatch = typeof payload.dispatchId === "string" ? payload.dispatchId : "";
+		const prompt = typeof payload.approvalId === "string" ? payload.approvalId : typeof payload.promptId === "string" ? payload.promptId : "";
+		if (dispatch && prompt) {
+			return `拒绝：\`orca-ide orchestration deny --dispatch ${dispatch} --prompt ${prompt} --reason <理由>\`；允许请在对话中说明（bot 转达或 \`orchestration approve\`，若无该 CLI 则需 Orca 界面处理）`;
+		}
+		return `处理：回复本消息说明意图，bot 会用 \`orchestration reply --id ${id}\` 或对应编排命令转达`;
+	}
+	return "";
+}
+
+/** 渲染推送卡（多条合并一条；全部经 redact 脱敏；总长有界）。 */
+export function renderOrcaCards(rows: OrcaMailRow[]): string {
+	const blocks: string[] = [];
+	for (const row of rows) {
+		const head = cardHead(row);
+		const lines: string[] = [`${head.icon} **${head.label}** · ${row.subject ? clip(redactText(row.subject), 120) : row.id}`];
+		if (row.body) lines.push("", clip(redactText(row.body), BODY_EXCERPT_CHARS));
+		const hint = replyHint(row);
+		if (hint) lines.push("", hint);
+		blocks.push(lines.join("\n"));
+		if (blocks.join("\n\n").length > CARD_TOTAL_CHARS) break;
+	}
+	const text = blocks.join("\n\n");
+	return rows.length > 1 ? `📬 Orca 邮箱有 ${rows.length} 条新消息：\n\n${text}` : text;
+}
+
+/** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。 */
+function isQuietError(error: string): boolean {
+	return error.includes("runtime_unavailable") || error.includes("未找到 orca CLI") || error.includes("no_active_sender_terminal") || error.includes("connect ECONNREFUSED") || error.includes("ENOENT");
+}
+
+export function startOrcaBridge(opts: {
+	config: AppConfig;
+	push: (markdown: string) => Promise<void>;
+	/** 测试注入：替换 CLI 执行器。 */
+	runner?: OrcaCliRunner;
+	pollMsOverride?: number;
+}): OrcaBridgeHandle | null {
+	if (!opts.config.orca.bridgeEnabled) return null;
+	const run = opts.runner ?? defaultRunner(opts.config);
+	const stateDir = opts.config.stateDir;
+	const pollMs = opts.pollMsOverride ?? opts.config.orca.bridgePollMs;
+	let state = readState(stateDir);
+	let inFlight = false;
+	let quiet = false; // 静默态去重：进入/离开只记一次
+	let stopped = false;
+
+	const markSeen = (ids: string[]): void => {
+		state.seen = [...state.seen, ...ids].slice(-SEEN_CAP);
+	};
+
+	const ensureHandle = async (): Promise<string | null> => {
+		if (opts.config.orca.bridgeTerminalHandle) return opts.config.orca.bridgeTerminalHandle;
+		if (state.terminalHandle) return state.terminalHandle;
+		const res = await run(["terminal", "create", "--title", "minipibot-bridge", "--json"]);
+		const handle = res.ok
+			? ((res.json?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle)
+			: undefined;
+		if (typeof handle !== "string" || !handle) {
+			log.debug("[orca-bridge] 专属终端创建失败:", res.error ?? "无 handle");
+			return null;
+		}
+		state.terminalHandle = handle;
+		writeState(stateDir, state);
+		log.info("[orca-bridge] 已创建专属编排终端", { handle });
+		return handle;
+	};
+
+	const tick = async (): Promise<void> => {
+		if (inFlight || stopped) return;
+		inFlight = true;
+		try {
+			const handle = await ensureHandle();
+			if (!handle) return;
+			// 旁观轮询：inbox 只读（绝不 check 消费）。无过滤列出全部邮箱——单用户 serve
+			// 实例上即本集成产生的全部邮件（含历史 run 的协调者邮箱）；worker 间邮件在
+			// 下游按 to 前缀过滤。句柄仅用于编排归属（模型侧 --from），不限定轮询范围。
+			const res = await run(["orchestration", "inbox", "--json", "--limit", "50"]);
+			if (!res.ok) {
+				if (isQuietError(res.error ?? "")) {
+					if (!quiet) { quiet = true; log.info("[orca-bridge] Orca 运行时不可达，暂停轮询（恢复后自动继续）"); }
+					return;
+				}
+				log.warn("[orca-bridge] inbox 轮询失败:", res.error);
+				return;
+			}
+			if (quiet) { quiet = false; log.info("[orca-bridge] Orca 运行时已恢复，继续轮询"); }
+			const rows = extractMessages(res.json);
+			if (!state.baselined) {
+				markSeen(rows.map((r) => r.id));
+				state.baselined = true;
+				writeState(stateDir, state);
+				log.info("[orca-bridge] 基线完成（存量邮件不推送）", { messages: rows.length, handle });
+				return;
+			}
+			const seenSet = new Set(state.seen);
+			// worker 间邮件（to: dispatch:...）是 agent 自治内容，不推给用户。
+			const fresh = rows.filter((r) => !seenSet.has(r.id) && !(r.to ?? "").startsWith("dispatch:"));
+			if (!fresh.length) return;
+			const text = renderOrcaCards(fresh);
+			await opts.push(text);
+			markSeen(fresh.map((r) => r.id));
+			writeState(stateDir, state);
+			log.info("[orca-bridge] 已推送 Orca 邮件", { pushed: fresh.length });
+		} catch (err) {
+			log.warn("[orca-bridge] tick 异常:", (err as Error).message);
+		} finally {
+			inFlight = false;
+		}
+	};
+
+	const timer = setInterval(() => { void tick(); }, pollMs);
+	const early = setTimeout(() => { void tick(); }, 3_000);
+	return {
+		stop(): void {
+			stopped = true;
+			clearInterval(timer);
+			clearTimeout(early);
+		},
+		tickNow(): Promise<void> { return tick(); },
+	};
+}

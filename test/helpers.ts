@@ -58,6 +58,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 	panelMaxActiveTasks: 100, panelRetentionDays: 30, panelDueActions: true,
 	maxParallelSubtasks: 2, mcpMaxInFlight: 4,
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
+		orca: { bridgeEnabled: false, bridgePollMs: 60_000, bin: "orca-ide" },
 	};
 }
 

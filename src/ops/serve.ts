@@ -22,6 +22,7 @@ import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
+import { startOrcaBridge } from "../ops/orca-bridge.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
@@ -348,6 +349,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 	clarify.expireAbandoned();
 
+	// BRD-20261220：Orca 编排桥——邮箱旁观轮询（澄清/升级/完成通知）推送企微；
+	// 默认关；无推送目标或离线模式不启动。首轮基线跳过，Orca 不可达静默待恢复。
+	const orcaNotifyChatid = config.orca.bridgeNotifyChatid || config.wecom.notifyChatid;
+	const orcaBridge = client && orcaNotifyChatid
+		? startOrcaBridge({
+			config,
+			push: (text) => client.pushMarkdown(orcaNotifyChatid, text),
+		})
+		: null;
+	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但缺少企微通道或推送目标（orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID），桥未启动");
+
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
 	const router: ChatRouter = new ChatRouter({
@@ -514,6 +526,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		scheduler.stop();
 		shutdownCodingJobs(config);
 		clearInterval(sweeper);
+		orcaBridge?.stop();
 		try { controlChannel?.close(); } catch (error) { log.debug(`[minipibot] 控制通道关闭失败（多为已关）：${(error as Error).message}`); }
 		const approvalShutdown = approvalGate?.close();
 		const chatShutdown = router.disposeAll()
