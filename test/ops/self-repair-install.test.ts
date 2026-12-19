@@ -23,7 +23,8 @@ function fixture(t: TestContext): { root: string; stateDir: string; repo: string
 	mkdirSync(stateDir, { recursive: true });
 	const git = (args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
 	mkdirSync(repo, { recursive: true });
-	git(["init", "-q", "-b", "main"]);
+	git(["init", "-q"]);
+	try { git(["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {};
 	git(["config", "user.email", "t@example.invalid"]);
 	git(["config", "user.name", "tester"]);
 	writeFileSync(path.join(repo, "README.md"), "base\n");
