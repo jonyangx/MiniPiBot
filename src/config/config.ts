@@ -308,7 +308,7 @@ export interface AppConfig {
 	/** R06 FR-5：MCP 每 server 在途调用上限（1..8，缺省 4）。 */
 	mcpMaxInFlight: number;
 	wecom: WecomConfig;
-	/** BRD-20261220：Orca 编排桥（默认关）——邮箱旁观轮询推送企微 + 专属终端句柄维护。 */
+	/** BRD-037：Orca 编排桥（默认关）——邮箱旁观轮询推送企微 + 专属终端句柄维护。 */
 	orca: {
 		bridgeEnabled: boolean;
 		bridgePollMs: number;
@@ -867,7 +867,7 @@ export function loadConfig(): AppConfig {
 				notifyChatid: pick("WECOM_NOTIFY_CHATID"),
 			};
 		})(),
-		// BRD-20261220：Orca 编排桥（orca.* 需重启；userDataPath/bin 供桥与 skill 的
+		// BRD-037：Orca 编排桥（orca.* 需重启；userDataPath/bin 供桥与 skill 的
 		// env 前缀共用单一数据根口径）。
 		orca: {
 			bridgeEnabled: layeredBool("MINIPIBOT_ORCA_BRIDGE", "orca", "bridgeEnabled", false),

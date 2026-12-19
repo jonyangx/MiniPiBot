@@ -419,7 +419,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		chronosTokenEnv: (v) => typeof v === "string" && v.length <= 64,
 		chronosPollIntervalMs: POSITIVE_INT,
 	},
-	// BRD-20261220：Orca 编排桥（邮箱旁观轮询 → 企微推送）。默认关；句柄/数据根/CLI
+	// BRD-037：Orca 编排桥（邮箱旁观轮询 → 企微推送）。默认关；句柄/数据根/CLI
 	// 路径均为运营键（userDataPath 是无头 serve 的独立 profile 根，拒 ".." 穿越）。
 	orca: {
 		bridgeEnabled: BOOL,

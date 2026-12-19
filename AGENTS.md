@@ -104,7 +104,7 @@ const { session } = await createAgentSession();
 - SDK 内置认证/心跳/指数退避重连；debug 日志会打印完整消息帧，注入静音 logger。瞬断只记日志交 SDK 重连；**终态才退出进程**交 systemd Restart：`WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED` / 被新连接踢下线。
 - **新 bot 配对**（`src/config/pairing.ts`）：单聊发「配对」→ 6 位配对码（10min）→ 运营者执行 `minipibot admin pair <code>` 写入 pairings.json；配对后下一条消息自动升级管理员（回收空闲会话重建，免 /new）。
 
-### 通道·Orca 编排桥（BRD-20261220，`src/ops/orca-bridge.ts`，默认关）
+### 通道·Orca 编排桥（BRD-037，`src/ops/orca-bridge.ts`，默认关）
 
 - **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca-ide` SKILL.md「Headless 调用要点」）。
 - **旁观口径**：只读 `orchestration inbox --json`（绝不 `check`——消费式会夺走 agent 的邮件）；worker 间邮件（`to: dispatch:*`）不推；首轮基线跳过（存量不推）；Orca 不可达/CLI 缺失静默待恢复。

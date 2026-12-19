@@ -1,5 +1,5 @@
 /**
- * Orca 编排桥（BRD-20261220）：把 Orca orchestration 邮箱（澄清 ask / 权限升级
+ * Orca 编排桥（BRD-037）：把 Orca orchestration 邮箱（澄清 ask / 权限升级
  * escalation / worker 完成等）推送到企微，补齐「orca 侧事件 → 用户」的断链。
  *
  * 设计约束：

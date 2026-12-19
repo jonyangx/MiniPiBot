@@ -349,7 +349,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 	clarify.expireAbandoned();
 
-	// BRD-20261220：Orca 编排桥——邮箱旁观轮询（澄清/升级/完成通知）推送企微；
+	// BRD-037：Orca 编排桥——邮箱旁观轮询（澄清/升级/完成通知）推送企微；
 	// 默认关；无推送目标或离线模式不启动。首轮基线跳过，Orca 不可达静默待恢复。
 	const orcaNotifyChatid = config.orca.bridgeNotifyChatid || config.wecom.notifyChatid;
 	const orcaBridge = client && orcaNotifyChatid

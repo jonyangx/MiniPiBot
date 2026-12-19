@@ -1,9 +1,17 @@
-# BRD-20261220-orca-bridge — Orca 编排集成修复（调 claude / 澄清卡 / 通知）
+# BRD-037：Orca 编排集成修复（调 claude / 澄清卡 / 通知）
 
-- **状态**：implemented（2026-12-20）
-- **提出**：用户目标（2026-12-19 会话失败链复盘）
-- **优先级**：P1
-- **关联**：`skills/orca-ide`（orca-ide CLI 技能）、`src/ops/orca-bridge.ts`（新）、`docs/brd/_digest/2026-12-19.md`
+| 项 | 内容 |
+|---|---|
+| 项目 | MiniPiBot |
+| 状态 | 已实现（2026-12-20；优先级 P1）——三个断链实测闭环（worker 1/1 succeeded、escalation/worker_done ≤60s 推送企微、跨重启复验），实测记录见 §4 |
+| 日期 | 2026-12-20（提出并实现）；同日按编号规范改名（原 BRD-20261220-orca-bridge，正文未重写） |
+| 来源 | 用户目标（2026-12-19 会话失败链复盘）：「定位和修复 minipibot 与 orca-ide 集成问题」 |
+| 目标用户 | 管理员企微单聊（经 orca-ide skill 委派 Orca agent 任务的用户）；无新增模型工具面 |
+| 需求一句话 | 修复三断链：①经 orca-ide CLI 调 Orca 跑 claude 任务；②Orca 澄清 ask/权限升级推送企微（澄清卡）；③worker 完成等邮箱事件推送（通知）——宿主侧新增旁观轮询桥，不触碰审批/门禁/硬拒语义。 |
+| 架构边界 | 新增 `src/ops/orca-bridge.ts`（默认关）+ config.json `orca.*` + env 四键 + serve 装配一行 + skill 文档层（Headless 调用要点）+ 本机运营白名单（只读 orca 查询）；**不改**信任矩阵、审批链、装配不变量；变更类 orca 命令刻意保留审批卡 |
+| 关联 | `skills/orca-ide`（orca-ide CLI 技能）、`src/ops/orca-bridge.ts`、`docs/brd/_digest/2026-12-19.md`、BRD-036（同为通知断链家族，minipibot 自身 digest 通知另案） |
+
+---
 
 ## 1. 背景与证据（2026-12-19 会话，sessions/…/2026-12-19T13-48-10Z）
 

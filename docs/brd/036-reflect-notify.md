@@ -1,10 +1,17 @@
-# BRD-20261217-reflect-notify — 反思 digest 生成后主动通知运营者
+# BRD-036：反思 digest 生成后主动通知运营者
 
-- **状态**：draft
-- **提出**：reflect-digest（自动）+ 会话提炼（当日首次提炼被中断，本稿为补落）
-- **提出日期**：2026-12-17
-- **优先级**：P1
-- **关联**：`_digest/2026-12-17.md`、systemd 用户单元 `minipibot-reflect.timer/.service`、`policy.json` notify 段、`evolution.jsonl`（缺失）
+| 项 | 内容 |
+|---|---|
+| 项目 | MiniPiBot |
+| 状态 | 草案（优先级 P1；§6 六问待运营者逐条答复后批准实施） |
+| 日期 | 2026-12-17（提出）；2026-12-20 按编号规范改名（原 BRD-20261217-reflect-notify，正文未重写） |
+| 来源 | reflect-digest（自动）+ 会话提炼（当日首次提炼被中断，本稿为补落） |
+| 目标用户 | 运营者（企微推送目标）；无新增模型面与命令面 |
+| 需求一句话 | 反思采集（digest）落盘后主动推送运营者（含路径与当日关键信号），消除「成文→批准」两步对运营者主动来问的依赖；不新增常驻进程、不动安全语义。 |
+| 架构边界 | `scripts/`（reflect-digest.sh 串联或新增 reflect-notify.sh、补 install-reflect-timer.sh）+ systemd 用户单元 + `docs/brd/policy.json`；不触碰审批链/白名单/硬拒语义、模型路由、turn 失败重试 |
+| 关联 | `_digest/2026-12-17.md`、systemd 用户单元 `minipibot-reflect.timer/.service`、`policy.json` notify 段、`evolution.jsonl`（缺失）；BRD-037（同为通知断链家族，orca 侧已由编排桥解决） |
+
+---
 
 ## 1. 背景与证据
 
