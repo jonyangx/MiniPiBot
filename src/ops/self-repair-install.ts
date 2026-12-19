@@ -16,6 +16,7 @@ import {
 	selfRepairPath, readTransaction, writeTransaction, archiveTransaction, resolveProject,
 	type RepairTransaction, type ResolvedProject,
 } from "./self-repair-store.ts";
+import { containsPath } from "../infra/workspaces.ts";
 
 /**
  * BRD-012 R5/R6：本地原子安装、发布快照与回滚。
@@ -346,9 +347,24 @@ async function rollbackTransaction(deps: InstallDeps, target: RepairTransaction,
 	return transaction;
 }
 
+/** repairId 合法形态（chat 输入 /reflect rollback <id> 防路径穿越：仅字母/数字/下划线/连字符，≤64）。 */
+const REPAIR_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * 读归档事务。repairId 来自 chat 文本，三重防线：
+ * ① 格式白名单；② 目录列举精确匹配（readHistory 同款，未列出即不存在，穿越串永不进 join）；
+ * ③ realpath 前缀校验（拒符号链接逃逸到 history 目录外）。
+ */
 function readArchived(config: AppConfig, repairId: string): RepairTransaction | undefined {
-	const file = selfRepairPath(config.stateDir, "history", `${repairId}.json`);
+	if (!REPAIR_ID_RE.test(repairId)) return undefined;
+	const dir = selfRepairPath(config.stateDir, "history");
+	const name = `${repairId}.json`;
+	let entries: string[];
+	try { entries = fs.readdirSync(dir); } catch { return undefined; }
+	if (!entries.includes(name)) return undefined;
+	const file = path.join(dir, name);
 	try {
+		if (!containsPath(fs.realpathSync(dir), fs.realpathSync(file))) return undefined;
 		const raw = JSON.parse(fs.readFileSync(file, "utf8")) as RepairTransaction;
 		if (raw && raw.repairId === repairId) return raw;
 	} catch { /* 忽略 */ }

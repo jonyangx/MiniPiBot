@@ -28,6 +28,8 @@ export const WINDOWS_HARD_DENY = [
 
 export const COMMON_SENSITIVE = [
 	".env", ".pem", "id_rsa", ".ssh", "auth.json", "shadow", "channels.json", "credential",
+	// 模型凭据面：<stateDir>/models.json 明文 provider apiKey（deploy/models.example.json 口径）+ SDK 模型缓存
+	"models.json", "models-store.json",
 ] as const;
 
 /** macOS 密钥面：钥匙串与 security 命令取密。 */

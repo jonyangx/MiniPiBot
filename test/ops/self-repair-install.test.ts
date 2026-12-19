@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -11,7 +11,7 @@ import {
 } from "../../src/ops/self-repair-install.ts";
 import { createWorktree, headCommit, hostExec } from "../../src/ops/self-repair-git.ts";
 import {
-	readHistory, readTransaction, saveProjects, selfRepairPath, writeTransaction,
+	archiveTransaction, readHistory, readTransaction, saveProjects, selfRepairPath, writeTransaction,
 	type RepairTransaction,
 } from "../../src/ops/self-repair-store.ts";
 
@@ -305,6 +305,52 @@ test("rollbackToBaseline：active 事务回滚（reset + boot-ready 清理 + pha
 	assert.equal(rolled2?.phase, "rolled-back");
 	// 人工回滚命中历史归档（active 已是其他事务时按 repairId 查 history）
 	assert.ok(readHistory(stateDir).length >= 0);
+});
+
+test("rollbackToBaseline：repairId 穿越/绝对路径/符号链接逃逸 fail-closed（安全评审 H1）", async (t) => {
+	const { root, stateDir, repo, config } = fixture(t);
+	const { baseCommit, worktree, branch } = await repairFixture(stateDir, repo, "rep-trav001", "readme");
+	const tx = baseTx(stateDir, repo, "rep-trav001", baseCommit, worktree, branch);
+	writeTransaction(stateDir, tx);
+	await installSelfSource({ config, run }, tx);
+	const headAfterInstall = await headCommit(run, repo);
+	// 归档清空 active——构造评审前提「无在途事务，/reflect rollback <id> 直读 history」
+	archiveTransaction(stateDir, readTransaction(stateDir)!);
+	assert.equal(readTransaction(stateDir), undefined);
+
+	// history 目录外伪造事务（repairId 字段 = 穿越串本身，旧实现 raw.repairId === repairId 校验会放行）
+	const historyDir = path.join(stateDir, "self-repair", "history");
+	const evilPath = path.join(root, "outside", "evil.json");
+	mkdirSync(path.dirname(evilPath), { recursive: true });
+	const traversal = path.relative(historyDir, evilPath).replaceAll(path.sep, "/").replace(/\.json$/, "");
+	writeFileSync(evilPath, JSON.stringify({
+		...baseTx(stateDir, repo, traversal, baseCommit, worktree, branch),
+		rollbackCommand: "echo pwned",
+	}));
+	// 相对穿越与绝对路径形态都必须拒绝：不加载记录、不写 active、不触发任何回滚动作
+	assert.equal(await rollbackToBaseline({ config, run }, { repairId: traversal, reason: "穿越回滚" }), undefined);
+	assert.equal(await rollbackToBaseline({ config, run }, { repairId: evilPath.replace(/\.json$/, ""), reason: "绝对路径" }), undefined);
+	assert.equal(readTransaction(stateDir), undefined, "被拒记录不得写入 active.json");
+	assert.equal(await headCommit(run, repo), headAfterInstall, "不得执行 git reset 等回滚动作");
+
+	// 符号链接逃逸：history/rep-link.json → 目录外伪造文件（仅 realpath 前缀校验能拦；win32 无 symlink 权限跳过）
+	if (process.platform !== "win32") {
+		const linkedPath = path.join(root, "outside", "linked.json");
+		writeFileSync(linkedPath, JSON.stringify({
+			...baseTx(stateDir, repo, "rep-link", baseCommit, worktree, branch),
+			rollbackCommand: "echo pwned",
+		}));
+		mkdirSync(historyDir, { recursive: true });
+		symlinkSync(linkedPath, path.join(historyDir, "rep-link.json"));
+		assert.equal(await rollbackToBaseline({ config, run }, { repairId: "rep-link", reason: "符号链接逃逸" }), undefined);
+		assert.equal(await headCommit(run, repo), headAfterInstall);
+	}
+
+	// 合法 repairId 回归 pin：归档读档（readArchived 正常路径）仍可回滚
+	const rolled = await rollbackToBaseline({ config, run }, { repairId: "rep-trav001", reason: "读档回滚" });
+	assert.equal(rolled?.phase, "rolled-back");
+	assert.equal(rolled?.repairId, "rep-trav001");
+	assert.equal(await headCommit(run, repo), baseCommit, "归档记录的 fromCommit 仍生效");
 });
 
 test("runBootRollbackCli：零 SDK 路径恢复基线（boot-guard 调用形态）", async (t) => {

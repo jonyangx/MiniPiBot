@@ -33,6 +33,7 @@ test("Linux 默认清单与迁移前逐字节一致（Pi 零回退）", () => {
 	]);
 	assert.deepEqual(defaultSensitive("linux"), [
 		".env", ".pem", "id_rsa", ".ssh", "auth.json", "shadow", "channels.json", "credential",
+		"models.json", "models-store.json", // 安全评审 H2：模型凭据面补入（其余项维持迁移前逐字节一致）
 	]);
 	assert.deepEqual(defaultAllowlist("linux"), ["uptime", "free -m", "df -h", "vcgencmd measure_temp"]);
 	assert.deepEqual([...COMMON_HARD_DENY], defaultHardDeny("linux"), "common 集即 Linux 全集");
