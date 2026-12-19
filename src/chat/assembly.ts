@@ -162,8 +162,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 
 /**
  * /models、/model 只看 minipibot 生效模型列表，不暴露 pi 内建目录。
- * 生效 = models.enabled.json（运营者经 setup --set / --add-model 显式启用）∪ 默认模型；
- * enabled 文件缺失/为空时回退整个 models.json 目录（向后兼容手工维护的配置，
+ * 生效 = config.json models.enabled 段（运营者经 setup --set / --add-model 显式启用）∪ 默认模型；
+ * enabled 段缺失/为空时回退整个 models.json 目录（向后兼容手工维护的配置，
  * copy-global 复制的整本目录在运营者显式启用前不进入列表）。
  * models.json 启动时加载一次，改配置需重启。
  */

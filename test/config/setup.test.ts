@@ -10,7 +10,6 @@ import {
 	addJob,
 	copyModelsJson,
 	enableModel,
-	enabledModelsPath,
 	ensureModel,
 	expandEnvRef,
 	listJobs,
@@ -552,14 +551,13 @@ test("ensureModel: 目录已有条目不报错（--add-model = 确保存在 + �
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const modelsPath = path.join(dir, "models.json");
 	fs.writeFileSync(modelsPath, GLOBAL_SAMPLE);
-	const enabled = enabledModelsPath(dir);
 
-	// copy-global 后的主路径：目录已有该模型 → 不报错，cli 侧紧随 enableModel
+	// copy-global 后的主路径：目录已有该模型 → 不报错，cli 侧紧随 enableModel（生效列表 = config.json models.enabled 段）
 	const r1 = ensureModel(modelsPath, "magpie", "zhipu/glm-5.3-flash");
 	assert.match(r1.summary, /已在目录中/);
 	assert.deepEqual(providerModelIds(readModelsJson(modelsPath)!.providers.magpie), ["group/free", "zhipu/glm-5.3-flash"], "目录不被破坏");
-	enableModel(enabled, "magpie", "zhipu/glm-5.3-flash");
-	assert.deepEqual(readEnabledModels(enabled), ["magpie/zhipu/glm-5.3-flash"]);
+	enableModel(dir, "magpie", "zhipu/glm-5.3-flash");
+	assert.deepEqual(readEnabledModels(dir), ["magpie/zhipu/glm-5.3-flash"]);
 
 	// 目录没有 → 正常新增
 	const r2 = ensureModel(modelsPath, "magpie", "minimax-cn/MiniMax-M3.1-Flash");
