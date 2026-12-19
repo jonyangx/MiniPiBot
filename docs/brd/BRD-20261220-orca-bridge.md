@@ -41,6 +41,8 @@
 - **单测**：`test/ops/orca-bridge.test.ts` 8/8 通过；`npm run build` 干净。
 - limiter 总注：以上均为单轮功能验证（每项 1–2 次），未做长时间稳定性/内存实测；全量 `npm test` 因本机 Node 26 对 `--test test/` 目录参数解析问题需 glob 形式运行（环境问题，非本变更引入）。
 - **既有卡死（非本变更）**：`test/ops/workflow-runs.test.ts` 在本机（ARM/Node v26.0.0）加载即满核旋耗、零用例完成——基线 commit 6aa3b82（本变更之前）worktree 复跑 5 分钟超时复现（exit 124），且 2026-12-19 21:49 的历史运行在同一文件卡 3.5h。全量套件在本机需排除该文件运行；参考环境（macOS）全绿见 AGENTS.md「验证状态」。
+- **排除卡死文件的全量回归**（本机，1584 用例）：1542 通过 / 39 失败 / 3 跳过。失败归类：37 个为本机环境类（git <2.28 不支持 `init -b`——/reflect、BRD-026 e2e、git 助手/update/boot-guard 家族同根因；另有 case-sensitivity、codex-exec、fixture 被自动发现误报）；1 个为被终止的卡死子进程；**1 个为本变更真回归（ui-guard 裸符号）已修复**（ICON 词典新增 notify/mailbox 两行 + bridge 改引 `src/chat/ui.ts` 单源，ui-guard 与 bridge 测试 10/10 复绿）。
+- **守护进程重启后复验**：注入测试邮件（msg_34fbd4412b9c）→ ≤75s 推送企微（18:26:21），seen 4→6 正确去重——桥跨重启状态延续。
 
 ## 5. 边界与已知限制
 

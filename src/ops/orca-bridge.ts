@@ -21,6 +21,7 @@ import { redactText } from "../infra/redact.ts";
 import { spawnSpec } from "../infra/platform.ts";
 import { restrictToOwner } from "../infra/platform.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
+import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 
 const STATE_FILE = "orca-bridge.json";
@@ -147,11 +148,11 @@ function clip(text: string, max: number): string {
 /** 依消息类型选图标与标题（未知类型走通用通知，绝不静默丢弃）。 */
 function cardHead(row: OrcaMailRow): { icon: string; label: string } {
 	const type = (row.type ?? "").toLowerCase();
-	if (type.includes("escalat")) return { icon: "⚠️", label: row.priority === "high" ? "Orca 升级（高优）" : "Orca 升级" };
-	if (type.includes("ask") || type.includes("question")) return { icon: "❓", label: "Orca 澄清" };
-	if (type.includes("done") || type.includes("complete") || type.includes("finish")) return { icon: "✅", label: "Orca worker 完成" };
-	if (type.includes("fail") || type.includes("stop") || type.includes("error")) return { icon: "❌", label: "Orca worker 失败" };
-	return { icon: "🔔", label: `Orca 通知（${row.type || "mail"}）` };
+	if (type.includes("escalat")) return { icon: ICON.warn, label: row.priority === "high" ? "Orca 升级（高优）" : "Orca 升级" };
+	if (type.includes("ask") || type.includes("question")) return { icon: ICON.question, label: "Orca 澄清" };
+	if (type.includes("done") || type.includes("complete") || type.includes("finish")) return { icon: ICON.ok, label: "Orca worker 完成" };
+	if (type.includes("fail") || type.includes("stop") || type.includes("error")) return { icon: ICON.error, label: "Orca worker 失败" };
+	return { icon: ICON.notify, label: `Orca 通知（${row.type || "mail"}）` };
 }
 
 /** 回执命令提示：澄清→reply；升级→deny（approve 无 CLI 时提示界面处理）。 */
@@ -186,7 +187,7 @@ export function renderOrcaCards(rows: OrcaMailRow[]): string {
 		if (blocks.join("\n\n").length > CARD_TOTAL_CHARS) break;
 	}
 	const text = blocks.join("\n\n");
-	return rows.length > 1 ? `📬 Orca 邮箱有 ${rows.length} 条新消息：\n\n${text}` : text;
+	return rows.length > 1 ? `${ICON.mailbox} Orca 邮箱有 ${rows.length} 条新消息：\n\n${text}` : text;
 }
 
 /** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。 */
