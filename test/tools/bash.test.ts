@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { classifyCommand, canonicalCommandParts, commandScopeMatches, createBashTool, globMatch, matchesAllowlist, matchesHardDeny, matchesReadOnly, matchesSensitive } from "../../tools/bash.ts";
+import { defaultSensitive } from "../../tools/guard-defaults.ts";
 
 test("matchesAllowlist prefix and wildcard patterns", () => {
 	const patterns = ["uptime", "free -m", "systemctl status *", "df -h"];
@@ -85,6 +86,18 @@ test("classifyCommand: 敏感目标优先于白名单（cat .env 被拒）", () 
 	const opts = { allowlist: ["cat *"], sensitivePatterns: [".env"] };
 	assert.equal(classifyCommand("cat /Users/jon/.minipibot/.env", opts), "reject-sensitive");
 	assert.equal(classifyCommand("cat /Users/jon/.minipibot/channels.json", { allowlist: ["cat *"], sensitivePatterns: ["channels.json"] }), "reject-sensitive");
+});
+
+test("classifyCommand: 模型凭据文件默认敏感（models.json 明文 apiKey，白名单/只读不可越）", () => {
+	// 安全评审 H2 回归 pin：<stateDir>/models.json 存明文 provider apiKey，.pi/models-store.json 为 SDK 缓存——
+	// 默认敏感清单必须命中（fail-closed 子串匹配，白名单也不可越）；示例文件名不误伤。
+	const patterns = defaultSensitive("linux");
+	assert.ok(patterns.includes("models.json"));
+	assert.ok(patterns.includes("models-store.json"));
+	const opts = { allowlist: ["cat *"], sensitivePatterns: patterns };
+	assert.equal(classifyCommand("cat /root/.minipibot/models.json", opts), "reject-sensitive");
+	assert.equal(classifyCommand("cat /root/.minipibot/.pi/models-store.json", opts), "reject-sensitive");
+	assert.equal(classifyCommand("cat /repo/deploy/models.example.json", opts), "run", "示例文件名不含 models.json 子串，不误伤");
 });
 
 test("bash tool 拒绝敏感文件读取且不执行（哨兵文件不被触碰）", async () => {
