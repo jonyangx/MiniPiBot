@@ -250,15 +250,7 @@ export function validateBaseUrl(url: string): string | null {
 	return null;
 }
 
-/**
- * 生效模型列表（BRD-006 R6：config.json models.enabled；旧 models.enabled.json 已迁移）：
- * 运营者经 `setup --set` / `--add-model` 显式启用的模型子集。
- */
-export function enabledModelsPath(stateDir: string): string {
-	return path.join(stateDir, "models.enabled.json");
-}
-
-/** 读生效列表（stateDir）：解析失败/条目非法（无 provider 前缀等）的条目跳过，不抛错。 */
+/** 读生效列表（stateDir → config.json models.enabled 段；旧独立文件已废弃仅剩迁移读取）：解析失败/条目非法（无 provider 前缀等）的条目跳过，不抛错。 */
 export function readEnabledModels(stateDir: string): string[] {
 	const section = readRuntimeSection<{ enabled?: unknown }>(stateDir, "models", {});
 	return modelKeys(section?.enabled);
