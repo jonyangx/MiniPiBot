@@ -29,7 +29,8 @@ const STATE_FILE = "orca-bridge.json";
 const SEEN_CAP = 256;
 const CLI_TIMEOUT_MS = 30_000;
 const BODY_EXCERPT_CHARS = 600;
-const CARD_TOTAL_CHARS = 12_000;
+/** WeCom markdown 内容上限 ~4096 字节（CJK 3B/字）——卡片总长 1200 字符留余量。 */
+const CARD_TOTAL_CHARS = 1_200;
 /** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。 */
 const LIVENESS_EVERY_N_TICKS = 5;
 
@@ -170,39 +171,41 @@ function cardHead(row: OrcaMailRow): { icon: string; label: string } {
 	return { icon: ICON.notify, label: `Orca 通知（${row.type || "mail"}）` };
 }
 
-/** 回执命令提示：澄清→reply；升级→deny（approve 无 CLI 时提示界面处理）。 */
+/** 回执命令提示：澄清→reply；升级→deny（approve 无 CLI 时提示界面处理）。
+ * WeCom markdown 兼容纪律：不用反引号/空行（实测标题行后正文不渲染的根因），
+ * 命令用「」包裹纯文本。 */
 function replyHint(row: OrcaMailRow): string {
 	const type = (row.type ?? "").toLowerCase();
 	const id = row.id;
 	if (type.includes("ask") || type.includes("question")) {
-		return `答复：让 bot 执行 \`orca-ide orchestration reply --id ${id} --body <答复>\`（或转述答复内容）`;
+		return `答复：在对话中直接回复内容，或让 bot 执行「orca-ide orchestration reply --id ${id} --body 答复」`;
 	}
 	if (type.includes("escalat")) {
 		const payload = row.payload ?? {};
 		const dispatch = typeof payload.dispatchId === "string" ? payload.dispatchId : "";
 		const prompt = typeof payload.approvalId === "string" ? payload.approvalId : typeof payload.promptId === "string" ? payload.promptId : "";
 		if (dispatch && prompt) {
-			return `拒绝：\`orca-ide orchestration deny --dispatch ${dispatch} --prompt ${prompt} --reason <理由>\`；允许请在对话中说明（bot 转达或 \`orchestration approve\`，若无该 CLI 则需 Orca 界面处理）`;
+			return `拒绝：「orca-ide orchestration deny --dispatch ${dispatch} --prompt ${prompt} --reason 理由」；允许请在对话中说明`;
 		}
-		return `处理：回复本消息说明意图，bot 会用 \`orchestration reply --id ${id}\` 或对应编排命令转达`;
+		return `处理：回复本消息说明意图，bot 会以「orchestration reply --id ${id}」转达`;
 	}
 	return "";
 }
 
-/** 渲染推送卡（多条合并一条；全部经 redact 脱敏；总长有界）。 */
+/** 渲染推送卡（多条合并一条；redact 脱敏；WeCom markdown 保守格式——无空行、无反引号、总长有界）。 */
 export function renderOrcaCards(rows: OrcaMailRow[]): string {
 	const blocks: string[] = [];
 	for (const row of rows) {
 		const head = cardHead(row);
 		const lines: string[] = [`${head.icon} **${head.label}** · ${row.subject ? clip(redactText(row.subject), 120) : row.id}`];
-		if (row.body) lines.push("", clip(redactText(row.body), BODY_EXCERPT_CHARS));
+		if (row.body) lines.push(clip(redactText(row.body), BODY_EXCERPT_CHARS));
 		const hint = replyHint(row);
-		if (hint) lines.push("", hint);
+		if (hint) lines.push(hint);
 		blocks.push(lines.join("\n"));
-		if (blocks.join("\n\n").length > CARD_TOTAL_CHARS) break;
+		if (blocks.join("\n").length > CARD_TOTAL_CHARS) break;
 	}
-	const text = blocks.join("\n\n");
-	return rows.length > 1 ? `${ICON.mailbox} Orca 邮箱有 ${rows.length} 条新消息：\n\n${text}` : text;
+	const text = blocks.join("\n");
+	return rows.length > 1 ? `${ICON.mailbox} Orca 邮箱有 ${rows.length} 条新消息：\n${text}` : text;
 }
 
 /** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。 */
