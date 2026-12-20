@@ -1,5 +1,5 @@
 ---
-name: orca-ide
+name: orca
 description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——先用本 skill 的 scripts/orca-help 查询再执行。
 ---
 
@@ -13,7 +13,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 ## 先查后跑(核心工作流)
 
 1. 不确定命令名 → 运行本 skill 目录下的 `scripts/orca-help <关键词>`
-   (完整路径 `<stateDir>/skills/orca-ide/scripts/orca-help`,本机即 `~/.minipibot/skills/orca-ide/scripts/orca-help`)
+   (完整路径 `<stateDir>/skills/orca/scripts/orca-help`,本机即 `~/.minipibot/skills/orca/scripts/orca-help`)
    - 唯一命中自动展开完整条目(usage / flags / 示例 / 备注);多个命中列出候选,加词精确化。
    - 例:`orca-help serve service`、`orca-help linear issue`、`orca-help worker`。
 2. 只知道大概功能 → `orca-help --search <文本>`(全文搜 summary/notes/examples)或 `orca-help --groups`(95 组按域浏览)。

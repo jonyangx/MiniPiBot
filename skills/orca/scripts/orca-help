@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""orca-help — Orca IDE CLI 命令查询工具（orca-ide skill 的唯一入口）。
+"""orca-help — Orca IDE CLI 命令查询工具（orca skill 的唯一入口）。
 
 数据源:`orca-ide agent-context --json`(权威 schema,含 usage/flags/examples/notes),
 本地快照缓存于 <skill>/cache/schema.json,binary 不在时自动回退到缓存。

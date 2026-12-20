@@ -106,7 +106,7 @@ const { session } = await createAgentSession();
 
 ### 通道·Orca 编排桥（BRD-037，`src/ops/orca-bridge.ts`，默认关）
 
-- **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca-ide` SKILL.md「Headless 调用要点」）。
+- **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca` SKILL.md）。
 - **旁观口径**：只读 `orchestration inbox --json`（绝不 `check`——消费式会夺走 agent 的邮件）；worker 间邮件（`to: dispatch:*`）不推；首轮基线跳过（存量不推）；Orca 不可达/CLI 缺失静默待恢复。
 - **句柄保活自愈**：每 5 轮 `terminal list` 验活——serve 重启会以新句柄恢复终端（空壳 tab `verdict: exited`）、空闲终端会被回收，句柄消亡即重建并更新状态文件（模型侧现读永得活句柄；运营者固定句柄只告警不重建）。
 - **模型侧执行入口 = `orca_exec` 受管工具**（`tools/orca-cli.ts`）：args 数组直传（长文本免引号）、`from:"@bridge"` 执行时现读活句柄注入 `--from`（仅 schema 声明接受的 orchestration 子命令）——模型永不手填 `term_*` 句柄与 env 前缀（2026-12-20 三次同型事故的根治层）。
