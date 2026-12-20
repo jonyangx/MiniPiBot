@@ -94,6 +94,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - **子命令名以 schema 为准**：臆造名（如 run-remove）会被 orca_exec 拦下并附有效清单。**编排状态清理的现实**：`orchestration reset` 仅三全域档（`--all|--tasks|--messages`），**没有按 run 删除**——空壳 run 只是 run-list 的登记行、无运行时占用，默认不动；切勿为「清理几个空 run」跑 `reset --all/--tasks`（会连 run_legacy_local 等全部记账一起全域重置）。
 - **用法探查免出卡**：任何命令加 `--help` 只打印用法——orca_exec 恒按只读直跑，无需审批。
 - **答复澄清卡**：先 `orca_exec {args:["orchestration","inbox","--json"]}`（或 gate-list）取该 ask 的消息 `id`，再 `reply --id <id> --body <答复>`；用户在对话中直接回复时由此路径代发。
+- **run 归属（多任务勿混挂）**：`worker-start` 缺省挂到协调者**当前绑定的 run**（一个时刻只绑一个）——无关任务会混进同一 run（邮箱/复盘归属混淆）。独立任务先 `run-create --objective <目标>` 建新 run，再 `worker-start … --run <run_id>` 显式指定；`run-use --id <run_id>` 可切换当前绑定（切换即解绑其他）。
 - **禁止 `--wait`**（工具已拒收）：澄清与完成通知由宿主 Orca 桥轮询邮箱推送企微；需要结果时轮询 `run-list`/`worker-read`/`inbox`。
 - **答复澄清/升级**：`orca_exec {"args": ["orchestration", "reply", "--id", "<消息id>", "--body", "<答复>"]}`（--from 自动注入）；升级的 deny 需 `--dispatch`/`--prompt`（在 escalation 消息 payload 里）。
 - **claude worker 的环境前置（沙箱）**：worker 终端 HOME=沙箱，`claude` 读 `~/.minipibot/.claude/settings.json` 的 `env` 段（ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN 等）与 `model` 键；缺失时 worker 启动即失败，escalation 显示 "Unable to connect to Anthropic services"（排障按 `references/sandbox-setup.md` 自检清单）。修复后用 `worker-start --retry-of <dispatchId> --task <taskId>` 重试同一任务。
