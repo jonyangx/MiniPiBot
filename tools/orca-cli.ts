@@ -99,6 +99,12 @@ function staleHandleHint(stderr: string): string {
 	if (/unknown terminal|no_active_sender_terminal|selector_not_found/i.test(stderr)) {
 		return "\n提示：桥句柄可能刚失效（serve 重启/终端回收，自愈窗口 ≤5 分钟）——稍候重试即可拿到重建后的句柄。";
 	}
+	if (/runtime_unavailable|Could not read Orca runtime metadata/i.test(stderr)) {
+		return "\n提示：Orca 运行时不可达（serve 可能未运行）——恢复口径见 orca skill「启动无头运行时」（HOME 必须为真实用户家目录）。";
+	}
+	if (/Unknown command:/i.test(stderr)) {
+		return "\n提示：长文本（目标/正文/答复）必须跟在 --objective/--spec/--body/--question 等 flag 后，不能作位置参数；用法先用 orca-help 查询。";
+	}
 	return "";
 }
 
@@ -119,6 +125,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 		},
 		promptGuidelines: [
 			"执行 orca-ide 命令一律用本工具，不要经 bash 拼 orca-ide 命令行（env 前缀/句柄/引号都已由宿主处理）。",
+			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
 			"查询命令细节用 skill 的 scripts/orca-help 或加 --help；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
 			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送，需要时轮询 run-list/worker-read/inbox。",
 			"输出仅供你分析：回复用户只给关键摘要与结论（SHELL_OUTPUT_REPORT_RULE 同纪律）。",

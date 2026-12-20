@@ -89,6 +89,8 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 
 - **worktree 选型**：调用方不在 Orca 管理的工作区里，`--worktree new-child` 会报 workspace 无法解析——用 `--worktree new-top-level --repo <repo-id|路径>`（repo id 用 `repo list --json` 查）。
 - **查询命令用 flag 不用位置参数**：`run-show --run <id>`、`task-list --run <id>`；写 `orchestration run-show run_xxx` 会报 Unknown command。
+- **长文本必须 flag 传参**：任务目标/正文/答复跟在 `--objective`/`--spec`/`--body`/`--question` 后作为独立元素——作位置参数会报 `Unknown command: orchestration run-create <正文>`。
+- **答复澄清卡**：先 `orca_exec {args:["orchestration","inbox","--json"]}`（或 gate-list）取该 ask 的消息 `id`，再 `reply --id <id> --body <答复>`；用户在对话中直接回复时由此路径代发。
 - **禁止 `--wait`**（工具已拒收）：澄清与完成通知由宿主 Orca 桥轮询邮箱推送企微；需要结果时轮询 `run-list`/`worker-read`/`inbox`。
 - **答复澄清/升级**：`orca_exec {"args": ["orchestration", "reply", "--id", "<消息id>", "--body", "<答复>"]}`（--from 自动注入）；升级的 deny 需 `--dispatch`/`--prompt`（在 escalation 消息 payload 里）。
 - **claude worker 的环境前置**：worker 终端里的 `claude` 读 `~/.claude/settings.json` 的 `env` 段（ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN 等）与 `model` 键；缺失时 worker 启动即失败，escalation 显示 "Unable to connect to Anthropic services"。修复后用 `worker-start --retry-of <dispatchId> --task <taskId>` 重试同一任务。
