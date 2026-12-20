@@ -60,6 +60,40 @@ const result = (text: string, isError = false) => ({
 	content: [{ type: "text" as const, text: text.length > MAX_OUTPUT ? `${text.slice(0, MAX_OUTPUT)}\n…（输出截断）` : text }], isError,
 });
 
+/** 承载长文本的 flag（值可含空格/换行，位置参数判定时豁免其后的值元素）。 */
+const TEXT_FLAGS = new Set([
+	"--spec", "--objective", "--body", "--question", "--reason", "--comment",
+	"--task-title", "--display-name", "--name", "--prompt", "--note", "--subject", "--resolution",
+]);
+
+/**
+ * orchestration 命令形态校验（提交审批/执行前拦截，2026-12-20 两次同型事故的结构性根治）：
+ * schema 里 orchestration 子命令全部参数都是 flag、无位置参数——任何「裸多词元素」
+ * （含空格/换行且不紧跟文本 flag、非 --flag=value 形态）即 spec 被当位置参数的错误形态；
+ * worker-start/run-create/task-create 另校验必需的载文 flag。
+ */
+function validateOrchestrationShape(args: string[]): string | null {
+	const sub = args[1] ?? "";
+	for (let i = 2; i < args.length; i++) {
+		const tok = args[i]!;
+		const prev = args[i - 1]!;
+		if (TEXT_FLAGS.has(prev)) continue;
+		if (/[\s\n]/.test(tok) && !tok.startsWith("--") && !tok.includes("=")) {
+			return `orchestration ${sub} 不接受位置参数——长文本必须跟在文本 flag 后（如 --spec/--objective/--body <文本> 作为独立元素）。收到的裸元素: ${tok.slice(0, 80)}…`;
+		}
+	}
+	const required: Record<string, string[][]> = {
+		"worker-start": [["--task"], ["--spec"], ["--spec-file"]],
+		"run-create": [["--objective"]],
+		"task-create": [["--spec"], ["--spec-file"]],
+	};
+	const alts = required[sub];
+	if (alts && !alts.some((group) => group.every((f) => args.includes(f)))) {
+		return `orchestration ${sub} 缺少必需参数（${alts.map((g) => g.join(" + ")).join(" 或 ")}）——任务文本放在对应 flag 的值里，不要作位置参数。`;
+	}
+	return null;
+}
+
 export interface OrcaExecOptions {
 	config: AppConfig;
 	/** 测试注入：替换底层执行器。 */
@@ -144,6 +178,11 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 				return result("ERROR: args 总长超 16KiB 上限（审批载体有界性）；超长任务文本请落盘后用 --spec-file <path> 引用", true);
 			}
 			const from = typeof params.from === "string" && params.from ? params.from : "@bridge";
+			// 形态校验先于一切（含审批提交）：位置参数事故在出卡前拦截。
+			if (args[0] === "orchestration") {
+				const shapeError = validateOrchestrationShape(args);
+				if (shapeError) return result(`ERROR: ${shapeError}`, true);
+			}
 			// --from 注入口径：仅 schema 声明接受 --from 的 orchestration 子命令、未显式给出时注入。
 			// 句柄惰性解析——status/terminal/run-list 等查询不依赖桥句柄，未初始化不应阻塞。
 			let finalArgs = args;

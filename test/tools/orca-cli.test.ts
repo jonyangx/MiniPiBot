@@ -136,6 +136,36 @@ test("变更类命令：无审批通道 fail-closed；有审批通道提交宿�
 		}
 });
 
+test("对抗用例：orchestration 位置参数形态在出卡前拦截（两次同型事故钉）", async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-shape-"));
+	try {
+		await writeFile(path.join(dir, "orca-bridge.json"), JSON.stringify({ terminalHandle: "term_bridge_live", seen: [], baselined: true }));
+		const config = fakeConfig(dir);
+		const approvals: string[] = [];
+		const tool = createOrcaExecTool({
+			config,
+			runner: () => Promise.resolve({ ok: true, exitCode: 0, stdout: "{}", stderr: "" }),
+			approval: (c) => { approvals.push(c); return Promise.resolve(null); },
+		});
+		const call = (i: unknown) => (tool as unknown as { execute: (id: string, i2: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", i);
+		// 事故原形态：整个任务文本作 worker-start 位置参数。
+		const r1 = await call({ args: ["orchestration", "worker-start", "MiniPiBot 冗余配置与死代码' develop 分支新建隔离 worktree） 任务：清理仓库中的冗余配置和死代码"] });
+		assert.ok(r1.isError, "位置参数形态应拒绝");
+		assert.match(r1.content[0]!.text, /不接受位置参数/);
+		// 缺必需载文 flag 的单词位置参数同样拦截。
+		const r2 = await call({ args: ["orchestration", "run-create", "清理任务"] });
+		assert.ok(r2.isError);
+		assert.match(r2.content[0]!.text, /缺少必需参数/);
+		// 正确形态：--spec 长文本 + 必需 flag 齐备 → 进审批（不出运行时错误）。
+		const r3 = await call({ args: ["orchestration", "worker-start", "--agent", "claude", "--spec", "多行\n任务正文 with spaces"] });
+		assert.ok(!r3.isError, "正确 flag 形态应放行至审批");
+		assert.equal(approvals.length, 1, "仅正确形态出卡");
+		assert.match(approvals[0]!, /--from term_bridge_live/);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+});
+
 test("对抗用例：引号不破坏硬拒整词；敏感子串与体量上限拒绝", async () => {
 	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-adv-"));
 	try {
