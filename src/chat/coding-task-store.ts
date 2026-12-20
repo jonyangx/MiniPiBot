@@ -6,7 +6,6 @@ import { promisify } from "node:util";
 import { sanitizeId, type AppConfig } from "../config/config.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
 import { log } from "../infra/logger.ts";
-import { readableError } from "../infra/error-message.ts";
 
 const execFileAsync = promisify(execFile);
 

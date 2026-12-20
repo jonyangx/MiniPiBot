@@ -233,9 +233,6 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 					return result(`ERROR: 审批提交失败: ${(err as Error).message}`, true);
 				}
 			}
-			const timeoutMs = typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
-				? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(params.timeoutMs)))
-				: DEFAULT_TIMEOUT_MS;
 			const res = await run(finalArgs);
 			if (res.error) return result(`ERROR: ${res.error}${staleHandleHint(res.error)}`, true);
 			const parts: string[] = [];

@@ -101,13 +101,3 @@ export function revokeSubject(stateDir: string, connector: string, subject: stri
 		saveGrants(stateDir, connector, doc);
 	}
 }
-
-/** 守卫追加判定（mcp-assembly 对 connectors_* server 的 tool_call 前置）：subject grant 检查。 */
-export function connectorQualifier(stateDir: string, serverName: string, scope: { botId: string; subject: string; entry: string; chatKey: string }): string | undefined {
-	if (!serverName.startsWith("connectors_")) return undefined; // 非 connectors server：不追加判定
-	const connector = serverName.slice("connectors_".length);
-	const { granted, accountRef } = subjectHasGrant(stateDir, connector, scope.subject);
-	if (!granted) return `连接器「${connector}」需要主体授权（subject ${scope.subject.slice(0, 8)}… 无未撤销 grant）——用 connectors op=connect 发起授权。`;
-	void accountRef; // accountRef 由调用方写入 ActionPlan.accountRef（审计/审批绑定——换账户重放出卡）
-	return undefined;
-}

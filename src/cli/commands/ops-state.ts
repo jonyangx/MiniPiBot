@@ -75,7 +75,7 @@ async function runSession(ctx: CliContext): Promise<number> {
 		}
 		if (verb === "prune") {
 			// BRD-017 R1：默认 dry-run 只列候选；--yes 才真删。运行中服务拒绝（D4，同 session clear）。
-			const daysArg = args.find((a, i) => args[i - 1] === "--days");
+			const daysArg = args.find((_, i) => args[i - 1] === "--days");
 			const days = daysArg !== undefined ? Number(daysArg) : ctx.config.sessionRetentionDays;
 			if (!Number.isSafeInteger(days) || days < 0 || days > 3650) {
 				throw new Error("用法: --days 必须是 0..3650 的整数（0 = 无候选）");
@@ -95,7 +95,7 @@ async function runSession(ctx: CliContext): Promise<number> {
 		}
 		if (verb === "clear") {
 			const all = args.includes("--all");
-			const scope = args.find((a, i) => args[i - 1] === "--scope");
+			const scope = args.find((_, i) => args[i - 1] === "--scope");
 			if (!all && !scope) throw new Error("用法: minipibot session clear --scope <chatKey> | --all [--yes]");
 			const alive = serviceAlive(ctx);
 			if (alive) {

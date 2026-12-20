@@ -26,7 +26,6 @@ import {
 	relativeTime,
 	renderManagedQuery,
 	renderPendingCard,
-	scriptApprovalCard,
 	shouldResumeOnApproval,
 	summaryCard,
 	type ApprovalGateOptions,

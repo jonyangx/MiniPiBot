@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
-import { snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
+import { snapshotInvalidReason } from "../../tools/coding-backend.ts";
 import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
 import { familyKey } from "./approval-stats.ts";
 import { log } from "../infra/logger.ts";

@@ -347,15 +347,6 @@ function segmentHasSideEffect(seg: CommandSegment): boolean {
 	return false;
 }
 
-const CATEGORY_OF: Record<string, RiskCategory> = {
-	rm: "delete", rmdir: "delete", unlink: "delete", shred: "delete", truncate: "delete", dd: "delete",
-	curl: "network", wget: "network", scp: "network", sftp: "network", ssh: "network", nc: "network", netcat: "network", telnet: "network", ftp: "network",
-	npm: "package", yarn: "package", pnpm: "package", pip: "package", pip3: "package", apt: "package", "apt-get": "package", brew: "package", gem: "package", cargo: "package",
-	systemctl: "service", service: "service", launchctl: "service", supervisorctl: "service",
-	git: "git",
-	kill: "process", pkill: "process", killall: "process", crontab: "process", useradd: "process", usermod: "process", passwd: "process", mount: "process", umount: "process", reboot: "process", shutdown: "process", halt: "process", poweroff: "process",
-};
-
 /**
  * 风险分级（R6）：宿主确定性。
  * - high：删除类；`git push --force` / `git reset --hard` / `git clean`；系统级不可逆操作；
@@ -491,26 +482,6 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 	};
 	walk("", 0, "");
 	return results;
-}
-
-/** 目录条目计数（有界递归，返回 [数量, 样本路径]）。 */
-function countDirEntries(abs: string): { count: number; samples: string[] } {
-	let count = 0;
-	const samples: string[] = [];
-	const walk = (dir: string, rel: string): void => {
-		if (count >= IMPACT_MAX_ENTRIES) return;
-		let entries: fs.Dirent[] = [];
-		try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-		for (const e of entries) {
-			if (count >= IMPACT_MAX_ENTRIES) return;
-			const childRel = rel ? `${rel}/${e.name}` : e.name;
-			count++;
-			if (samples.length < IMPACT_SAMPLE) samples.push(childRel);
-			if (e.isDirectory()) walk(path.join(dir, e.name), childRel);
-		}
-	};
-	walk(abs, path.basename(abs));
-	return { count, samples };
 }
 
 function defaultRun(argv: string[], cwd: string): Promise<string> {

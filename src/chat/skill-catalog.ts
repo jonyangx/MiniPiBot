@@ -52,7 +52,6 @@ export interface SkillCatalogDeps {
 	};
 	/** 安装（既有 installSkill：目录识别/名称规则/约束/指纹由其承担）。 */
 	install?: (skill: SkillPackage, source: string, authorize: () => boolean) => Promise<string>;
-	now?: () => number;
 }
 
 export interface SkillCatalogScope extends SkillSourceScope {
@@ -125,11 +124,9 @@ export interface SkillListPage {
 
 export class SkillCatalog {
 	private readonly deps: SkillCatalogDeps;
-	private readonly now: () => number;
 
 	constructor(deps: SkillCatalogDeps) {
 		this.deps = deps;
-		this.now = deps.now ?? Date.now;
 	}
 
 	private sources(): SkillSource[] {

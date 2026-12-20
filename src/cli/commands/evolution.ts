@@ -5,7 +5,6 @@
  * 明确指引而非半套实现（避免双轨编排逻辑漂移）。
  */
 import fs from "node:fs";
-import path from "node:path";
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out, renderRows } from "../output.ts";
 import { listEvolution, forgetEvolution } from "../../chat/evolution.ts";
@@ -103,6 +102,3 @@ export const commands: CliCommand[] = [
 	{ name: "evolution", summary: "进化账本审计与回滚（BRD-012 同源 evolution.jsonl）", usage: "evolution [list [--limit N] | forget <id>]", run: runEvolution },
 	{ name: "reflect", summary: "自修反思挂载点（status/list/show 只读；编排动作指引服务侧）", usage: "reflect [status | list | show <id>]", run: runReflect },
 ];
-
-/** 供测试引用：账本文件位置单点。 */
-export const evolutionFileFor = (stateDir: string): string => path.join(stateDir, "evolution.jsonl");

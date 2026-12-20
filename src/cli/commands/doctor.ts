@@ -5,7 +5,6 @@
  * --tools 输出工具目录状态矩阵（AC-1：ID/名称/组/来源/状态/缺失依赖）。
  */
 import { EXIT, type CliCommand } from "../framework.ts";
-import { Out } from "../output.ts";
 import { doctorExitCode, runDoctor, runToolAuditQuery, type DoctorCheck } from "../../ops/doctor.ts";
 import type { AppConfig } from "../../config/config.ts";
 
@@ -44,7 +43,6 @@ export const command: CliCommand = {
 	summary: "体检：环境/配置/服务/磁盘/日志/平台逐项诊断并给建议",
 	usage: "[--fix] [--tools] [--tool-audit <callId>] [--json]",
 	run: async (ctx) => {
-		const out = new Out(ctx.io, ctx.flags);
 		const fix = ctx.args.includes("--fix");
 		// BRD-008 B（OBSP-2）：--tool-audit <callId> 审计对账（先于常规诊断；轻命令零 SDK 负载）。
 		const auditIndex = ctx.args.indexOf("--tool-audit");

@@ -59,11 +59,9 @@ export class ControlledDesktopAdapter implements DesktopAdapter {
 	readonly log: Array<{ action: string; detail?: string }> = [];
 	private detached = false;
 	private readonly allowedWindows: string[];
-	private now: () => number;
 
-	constructor(opts?: { allowedWindows?: string[]; now?: () => number }) {
+	constructor(opts?: { allowedWindows?: string[] }) {
 		this.allowedWindows = opts?.allowedWindows ?? [];
-		this.now = opts?.now ?? Date.now;
 	}
 
 	/** 注入断连/失焦（下一次输入拒绝——fail-closed）。 */
@@ -86,7 +84,7 @@ export class ControlledDesktopAdapter implements DesktopAdapter {
 			},
 			screenshot: async (windowId) => {
 				if (this.detached) throw new Error("桌面连接已断开（detached）——下一次输入拒绝。");
-				if (!this.allowedWindows.some((title, index) => `win-${index}` === windowId)) {
+				if (!this.allowedWindows.some((_, index) => `win-${index}` === windowId)) {
 					throw new Error(`窗口 ${windowId} 不在授权清单内（allowedWindows fail-closed）。`);
 				}
 				this.log.push({ action: "screenshot", detail: windowId });
@@ -94,7 +92,7 @@ export class ControlledDesktopAdapter implements DesktopAdapter {
 			},
 			input: async (windowId, action, payload) => {
 				if (this.detached) throw new Error("桌面连接已断开（detached）——下一次输入拒绝（0 副作用）。");
-				if (!this.allowedWindows.some((title, index) => `win-${index}` === windowId)) {
+				if (!this.allowedWindows.some((_, index) => `win-${index}` === windowId)) {
 					throw new Error(`窗口 ${windowId} 不在授权清单内。`);
 				}
 				this.log.push({ action: `input:${action}`, detail: `${windowId} ${payload ?? ""}` });

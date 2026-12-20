@@ -129,7 +129,6 @@ export const MAX_COMMAND_CHARS = 4096;
 export const MAX_STEP_ATTEMPTS = 6;
 export const MAX_CHECK_TEXT_CHARS = 200;
 export const MAX_LABEL_CHARS = 40;
-export const MAX_RECORD_BYTES = 128 * 1024;
 const RETENTION_DAYS = 30;
 
 export interface ShellTaskSubmission {
@@ -225,7 +224,7 @@ export function parseSubmission(submission: ShellTaskSubmission): { goal: string
 		for (const [id, count] of [...remaining]) {
 			if (count === 0) { remaining.delete(id); progressed = true; }
 		}
-		for (const [id, count] of remaining) {
+		for (const [id] of remaining) {
 			const step = steps.find((s) => s.id === id)!;
 			remaining.set(id, step.dependsOn.filter((d) => remaining.has(d)).length);
 		}

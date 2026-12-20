@@ -8,7 +8,7 @@ import { readRuntimeSection, updateConfigJson } from "../src/config/runtime-conf
 import type { AppConfig } from "../src/config/config.ts";
 import { log } from "../src/infra/logger.ts";
 import { containsPath, workspaceRoots } from "../src/infra/workspaces.ts";
-import { globMatch, matchesSensitive } from "./bash.ts";
+import { globMatch } from "./bash.ts";
 import { runProcess } from "./coding-exec.ts";
 import { platformId } from "../src/infra/platform.ts";
 

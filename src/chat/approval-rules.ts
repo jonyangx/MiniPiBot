@@ -47,8 +47,6 @@ export interface ApprovalRulesOptions {
 	now?: () => number;
 	/** 建议阈值：窗口内批准次数（默认 3）。 */
 	suggestMinApprovals?: number;
-	/** 建议统计窗口（默认 7 天）。 */
-	suggestWindowMs?: number;
 	/** 规则上限。 */
 	maxRules?: number;
 	/** 进化账本回调（approval-rule-added / approval-rule-revoked）。 */
@@ -56,7 +54,6 @@ export interface ApprovalRulesOptions {
 }
 
 const DEFAULT_SUGGEST_MIN = 3;
-const DEFAULT_SUGGEST_WINDOW_MS = 7 * 86_400_000;
 const DEFAULT_MAX_RULES = 32;
 /** 建议被忽略后的冷却（期内不再为同族推送）。 */
 const SUGGEST_COOLDOWN_MS = 7 * 86_400_000;
@@ -67,7 +64,6 @@ export class ApprovalRules {
 	private readonly now: () => number;
 	private readonly stateDir: string;
 	private readonly suggestMin: number;
-	private readonly suggestWindowMs: number;
 	private readonly maxRules: number;
 	private readonly onLedger?: ApprovalRulesOptions["onLedger"];
 	private readonly stats: ApprovalStats;
@@ -80,7 +76,6 @@ export class ApprovalRules {
 		this.stateDir = opts.stateDir;
 		this.now = opts.now ?? Date.now;
 		this.suggestMin = opts.suggestMinApprovals ?? DEFAULT_SUGGEST_MIN;
-		this.suggestWindowMs = opts.suggestWindowMs ?? DEFAULT_SUGGEST_WINDOW_MS;
 		this.maxRules = opts.maxRules ?? DEFAULT_MAX_RULES;
 		this.onLedger = opts.onLedger;
 		this.stats = opts.stats ?? new ApprovalStats({ stateDir: opts.stateDir, now: this.now });
