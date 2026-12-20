@@ -61,7 +61,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - **收尾复核**:`file diff <path> --staged` · `file open-changed --mode both`;看过 diff、任务确认结束后才 `worktree rm --force`(不可逆)
 - **内容**:`docs` · `artifacts` · `skills get <name>`(取与当前版本匹配的 skill 指南)· `search`
 - **插件**:`plugin catalog list/add` · `plugin check` · `mcp` · `storage`
-- **开发任务闭环**(feature 分支→人审→合并推送):见 `references/playbook.md` 末节——worker 隔离分支产出、审核包+`/review` 独立评审、审批卡即合并确认、build/测试守卫后推送并清理。
+- **开发任务闭环**(feature 分支→人审→合并推送):见 `references/playbook.md`——worker 隔离分支产出、审核包+`/review` 独立评审、审批卡即合并确认、build/测试守卫后推送并清理。**用 ease skill 开发**:worker 沙箱已装 ease 插件,spec 点名流程即可(quick-develop/三阶段 flow/starter——模板见 playbook「派发时使用 ease skill」节)。
 
 ## 通用注意
 

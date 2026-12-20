@@ -84,6 +84,20 @@ worktree rm --worktree <sel> --force      # 不可逆:看过 diff、任务确认
 4. 长流程拆小循环:终端 `read→send→wait→read` 收口,浏览器 `snapshot→act→snapshot` 收口,每步可自查。
 5. 并行任务各自绑定独立 worktree;删除不可逆,看过 diff 放在最后。
 
+## 派发时使用 ease skill 开发（worker 侧已就绪）
+
+沙箱 worker 的 claude 已安装 ease 插件（skills 实测可见）。派发 spec 直接点名流程即可：
+
+- **小需求（<200 行）**：`使用 ease:quick-develop skill 完成 <需求>，遵循其 TDD 与两阶段审查纪律`
+- **规范三阶段**：`按 ease:flow-1-analyze-brd → ease:flow-2-design → ease:flow-3-implement 依次执行 <需求>`（技术类需求换 flow-1-analyze-trd）
+- **存量改造/逆向**：`ease:analyze-code`（提炼领域模型）；架构文档 `ease:arch-docs`
+- **整链一键**：`ease:starter`（BRD→设计→实现三阶段自动编排，含断点续跑）
+
+注意：
+1. worker 在隔离 worktree——ease 产物（BRD/docs/specs）落在 worktree 内，合并时随分支一并带回 ✓
+2. **澄清交互**：headless worker 无人值守——spec 明示「需澄清处按合理默认继续并在产出中标注假设」；重要决策点让 worker 用 `orchestration ask` 升级到协调者邮箱 → 宿主桥推企微 → 用户答复 → `reply --id` 转达（闭环既有通道）
+3. 插件升级两侧独立（沙箱 ~/.minipibot/.claude/plugins 与用户 ~/.claude/plugins 各自更新），版本可能漂移——任务对 skill 版本敏感时在 spec 里钉版本要求
+
 ## 开发任务闭环(feature 分支 → 人审 → 合并推送)
 
 minipibot 经 orca 跑开发任务的标准闭环。全程复用既有件,不造新轮:
