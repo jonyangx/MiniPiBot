@@ -105,11 +105,6 @@ export class ToolCatalog {
 		return this.entries.get(id);
 	}
 
-	private groupValue(group: ToolGroup): "off" | "direct" | "deferred" | undefined {
-		const raw = this.readGroups()[group];
-		return raw === "off" || raw === "direct" || raw === "deferred" ? raw : undefined;
-	}
-
 	/**
 	 * 会话投影：组值 ∩ 实时资格。冲突检测：同公开名在多个来源出现——有宿主所有者时保留
 	 * 宿主预留名、冲突来源撤下；无宿主所有者时相关候选都标 conflict 并撤下。

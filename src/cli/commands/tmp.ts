@@ -61,7 +61,7 @@ async function runTmp(ctx: CliContext): Promise<number> {
 	}
 
 	if (verb === "clean") {
-		const daysArg = args.find((a, i) => args[i - 1] === "--days");
+		const daysArg = args.find((_, i) => args[i - 1] === "--days");
 		const days = daysArg !== undefined ? Number(daysArg) : tmp.olderThanDays;
 		if (!Number.isInteger(days) || days < 1 || days > 3650) {
 			return out.error("用法: --days 必须是 1..3650 的整数（默认取 tmp.days；0/负数会删掉在途附件与检查点，不接受）", EXIT.usage);

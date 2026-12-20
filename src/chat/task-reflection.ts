@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readRuntimeSection } from "../config/runtime-config.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
 import { log } from "../infra/logger.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -412,15 +411,6 @@ export function taskReflectionExtras(reflection: ShellTaskReflection): {
 		pause: (chatKey) => reflection.pause(chatKey),
 		resume: (chatKey) => reflection.resume(chatKey),
 	};
-}
-
-/** 运行时读取 reflection.taskReflection 覆盖（config.json reflection.* 热键族；缺省用 config 值）。 */
-export function taskReflectionEnabled(config: AppConfig): boolean {
-	try {
-		const section = readRuntimeSection<{ taskReflection?: unknown }>(config.stateDir, "reflection", {});
-		if (section && typeof section.taskReflection === "boolean") return section.taskReflection;
-	} catch { /* 缺失/损坏按配置默认 */ }
-	return config.taskReflection;
 }
 
 // （无内部占位；失败标签见 task-performance.ts FAILURE_LABELS。）

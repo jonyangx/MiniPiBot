@@ -9,7 +9,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { log } from "./logger.ts";
-import type { AppConfig } from "../config/config.ts";
 
 /** 默认阈值（BRD-006 D4 裁定：对齐 Hermes 100K 字符）。 */
 export const DEFAULT_RESULT_MAX_CHARS = 100_000;

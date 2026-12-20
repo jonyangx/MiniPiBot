@@ -138,8 +138,6 @@ export interface AppConfig {
 	codemodeEnabled: boolean;
 	/** BRD-026 R4：编码委派验证成功后自动触发一次当前变更评审；默认关（计费/时延由运营者显式开启）。`review.afterCoding` / env MINIPIBOT_REVIEW_AFTER_CODING。 */
 	reviewAfterCoding: boolean;
-	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
-	memoryExtraction: boolean;
 	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
 	memoryCandidates: boolean;
 	/** BRD-011 R4/R7：派生历史检索索引（SQLite，JSONL 为正本）；默认关。 */
@@ -254,8 +252,6 @@ export interface AppConfig {
 	mcpSkills: string[];
 	/** BRD-015 P1：将 prompt 类 skill 的 SKILL.md 正文投影为 MCP Prompts 只读模板（默认关） */
 	mcpExposePrompts: boolean;
-	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
-	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
 	/** claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；默认 200） */
@@ -596,7 +592,6 @@ export function loadConfig(): AppConfig {
 		codemodeEnabled: layeredBool("MINIPIBOT_CODEMODE", "tools", "codemode", true),
 		// BRD-026 R4：编码验证成功后自动评审当前变更（review.afterCoding / MINIPIBOT_REVIEW_AFTER_CODING，计费面缺省关）。
 		reviewAfterCoding: layeredBool("MINIPIBOT_REVIEW_AFTER_CODING", "review", "afterCoding", false),
-		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
 		memoryRouter: layeredBool("MINIPIBOT_MEMORY_ROUTER", "memory", "router", false),
@@ -772,10 +767,6 @@ export function loadConfig(): AppConfig {
 			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
 		// BRD-008：受控 MCP 并发上限（config.json mcp.maxInFlight 分层）。
 		mcpMaxInFlight: layeredIntInRange("MINIPIBOT_MCP_MAX_IN_FLIGHT", "mcp", "maxInFlight", 4, 1, 8),
-		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
 		claudeAllowedTools: envf("MINIPIBOT_CLAUDE_ALLOWED_TOOLS", "Bash")
 			.split(",")
 			.map((s) => s.trim())

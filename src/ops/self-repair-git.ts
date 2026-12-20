@@ -56,11 +56,6 @@ export async function headCommit(run: HostRun, repoDir: string): Promise<string>
 	return (await git(run, ["rev-parse", "HEAD"], repoDir)).trim();
 }
 
-export async function currentBranch(run: HostRun, repoDir: string): Promise<string> {
-	const out = await git(run, ["rev-parse", "--abbrev-ref", "HEAD"], repoDir);
-	return out.trim();
-}
-
 export async function isClean(run: HostRun, repoDir: string): Promise<boolean> {
 	const out = await git(run, ["status", "--porcelain"], repoDir);
 	return out.trim() === "";

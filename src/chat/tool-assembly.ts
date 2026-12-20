@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
@@ -239,13 +237,4 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 export function managedScopeRef(stateDir: string, scope: string | InvocationScope): string {
 	if (typeof scope === "string") return scopeRefOf(stateDir, [scope]);
 	return scopeRefOf(stateDir, [scope.botId, scope.subject, scope.entry, scope.chatKey, scope.taskId]);
-}
-
-/** 结果产物目录纳入既有 tmp 清理范围（3 天过期由 ToolResultStore TTL 与 tmp-cleanup 双保险）。 */
-export function ensureToolResultDir(config: AppConfig): void {
-	try {
-		fs.mkdirSync(path.join(config.stateDir, "tmp", "tool-results"), { recursive: true, mode: 0o700 });
-	} catch {
-		/* 目录创建失败由 store 写入时再试 */
-	}
 }

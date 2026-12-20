@@ -37,7 +37,7 @@ import type { AppConfig } from "../../config/config.ts";
 const COMPILED_EXECUTABLE = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 const COMPILED = Boolean(COMPILED_EXECUTABLE);
 
-function backendOf(config: AppConfig): "systemd" | "daemon" {
+function backendOf(): "systemd" | "daemon" {
 	return resolveBackend((p) => fs.existsSync(p), platformId());
 }
 
@@ -50,7 +50,7 @@ async function serveForever(): Promise<never> {
 
 /** 运行判定：systemd → systemctl is-active minipibot；daemon → pid 文件 + 存活与身份校验。 */
 function serviceRunning(config: AppConfig): { running: boolean; pid?: number; backend: "systemd" | "daemon" } {
-	const backend = backendOf(config);
+	const backend = backendOf();
 	if (backend === "systemd") {
 		const cap = systemctlCapture(["is-active", "--quiet", SERVICE_NAME], platformId());
 		return { running: cap.status === 0, backend };
@@ -363,18 +363,18 @@ export const commands: CliCommand[] = [
 		summary: "启动服务（systemd → systemctl；否则内置守护进程；编译二进制回退前台运行）",
 		run: async (ctx) => {
 			if (COMPILED) { await serveForever(); return EXIT.ok; }
-			return backendOf(ctx.config) === "systemd" ? runSystemctl("start") : daemonStart(ctx.config);
+			return backendOf() === "systemd" ? runSystemctl("start") : daemonStart(ctx.config);
 		},
 	},
 	{ name: "run", summary: "前台运行服务（SIGTERM/SIGINT 优雅退出）", run: async () => { await serveForever(); return EXIT.ok; } },
-	{ name: "stop", summary: "停止服务（控制通道优雅关停优先，SIGTERM 兜底）", run: async (ctx) => backendOf(ctx.config) === "systemd" ? runSystemctl("stop") : daemonStop(ctx.config) },
+	{ name: "stop", summary: "停止服务（控制通道优雅关停优先，SIGTERM 兜底）", run: async (ctx) => backendOf() === "systemd" ? runSystemctl("stop") : daemonStop(ctx.config) },
 	{
 		name: "restart",
 		summary: "重启服务（改配置/代码后必须执行）",
 		run: async (ctx) => {
 			// BRD-013 R2：--detached = 重启器子进程模式（服务 /restart 与 spawnRestart 调用）。
 			if (ctx.args.includes("--detached")) return daemonRestartDetached(ctx.config);
-			return restartService(ctx.config, backendOf(ctx.config));
+			return restartService(ctx.config, backendOf());
 		},
 	},
 	{

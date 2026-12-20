@@ -27,16 +27,6 @@ export interface DurableWriteOptions {
 	fsyncDir?: (dir: string) => void;
 }
 
-/** 崩溃/半写后可能残留的暂存文件清理（尽力而为，不影响结果判定）。 */
-export function cleanupTempFiles(dir: string): void {
-	try {
-		for (const entry of fs.readdirSync(dir)) {
-			if (!entry.includes(".tmp")) continue;
-			try { fs.rmSync(path.join(dir, entry), { force: true }); } catch { /* 尽力清理 */ }
-		}
-	} catch { /* 目录不可读忽略 */ }
-}
-
 /**
  * 持久写 JSON：完整写入 + fsync + rename + 目录 fsync。
  * 写入失败保留原文件（failed）；rename 后目录同步失败为 uncertain（提交不可证实）。

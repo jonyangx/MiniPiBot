@@ -348,7 +348,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_GATEWAY_MAX_CONCURRENCY` / `_RATE_LIMIT` / `_REQUEST_TIMEOUT_MS` | `1` / `60` / `600000` | 共享并发槽（1..4）/每分钟限流/入站单请求超时 |
 | `MINIPIBOT_CODING_CLAUDE_BIN` / `_AGY_BIN` / `_CODEX_BIN` | 空 | claude=SDK 逃生舱（不再必填）；agy/codex=CLI 兜底路径 |
 | `MINIPIBOT_CLAUDE_GATE` | `0` | `1`=claude 两接入点撤 Bash 预授权改 canUseTool 门禁缝（reviewer ask fail-closed 拒） |
-| `MINIPIBOT_CLAUDE_WORKDIRS` / `_ALLOWED_TOOLS` | 空 / `Bash` | claude_code 工作目录白名单 / 额外预授权工具 |
+| `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | claude 引擎额外放行给子 claude 的预授权工具（BRD-035 R2 起 gate 模式下撤 Bash 预授权） |
 | `MINIPIBOT_CLAUDE_MAX_TURNS` | `200` | claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；config.json `claude.maxTurns` 同义） |
 | `MINIPIBOT_CLARIFY_WAIT_MS` / `_WAIT_SLOTS` / `_MAX_PER_RUN` | `900000` / `1` / `6` | BRD-034 澄清同步等待预算 / 全进程等待槽 / 单次运行问题额度（env-only 不进 config.json，需重启） |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开轮转阈值 |
@@ -357,7 +357,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_CODING_EXPERIENCE` / `_RETENTION_DAYS` / `_MAX_PER_PROJECT` | `0` / `90` / `64` | BRD-027 编码经验学习开关（config.json `codingExperience.enabled`）/ 保留天数（0=关）/ 每项目×主体上限 |
 | `MINIPIBOT_CODEMODE` | `1` | `0`=关 codemode 编排（config.json `tools.codemode` 同义） |
 | `MINIPIBOT_COMPACTION_RESERVE_TOKENS` | `16384` | compaction 水位（2048..131072；需重启） |
-| `MINIPIBOT_MEMORY_EXTRACTION` / `_CANDIDATES` / `_HISTORY` | `0` | 旧行为映射/记忆候选/历史检索（均默认关） |
+| `MINIPIBOT_MEMORY_CANDIDATES` / `_HISTORY` | `0` | 记忆候选/历史检索（均默认关） |
 | `MINIPIBOT_THINKING_LEVEL` | `medium` | 默认思考档位；`/thinking` 即时切换按 chatKey 记忆 |
 | `MINIPIBOT_TOOL_CALL_LIMIT` / `_TOOL_RESULT_MAX_CHARS` | `20` / `100000` | 单轮同工具熔断阈值 / 溢出落盘阈值 |
 | `MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS` | 空 | reviewer allow 副作用后置校验追加清单（union） |

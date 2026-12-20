@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import { readConfigObjectSafe, writeJsonAtomic } from "../config/config-files.ts";
 import { log } from "../infra/logger.ts";
