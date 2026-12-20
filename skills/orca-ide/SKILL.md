@@ -80,10 +80,10 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 
 示例：
 - 查状态：`{"args": ["status", "--json"]}`
-- 起 claude worker：`{"args": ["orchestration", "worker-start", "--agent", "claude", "--worktree", "current", "--task-title", "标题", "--spec", "任务正文多行文本…"]}`
+- 起 claude worker（变更类——会出审批卡，用户批准后由宿主执行）：`{"args": ["orchestration", "worker-start", "--agent", "claude", "--worktree", "current", "--task-title", "标题", "--spec", "任务正文多行文本…"]}`
 - 读 worker 输出：`{"args": ["orchestration", "worker-read", "--dispatch", "ctx_xxx", "--source", "auto"]}`
 
-bash 路径仅剩两个用途：`orca-help` 脚本查询命令用法（已白名单免审）；一次性运维动作（如 serve 启动）。
+只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。bash 路径仅剩两个用途：`orca-help` 脚本查询命令用法（已白名单免审）；一次性运维动作（如 serve 启动）。
 
 ## 编排领域要点（与执行入口无关的命令语义）
 
