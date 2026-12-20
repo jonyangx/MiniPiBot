@@ -112,8 +112,8 @@ function validateOrchestrationShape(args: string[]): string | null {
 
 export interface OrcaExecOptions {
 	config: AppConfig;
-	/** 测试注入：替换底层执行器。 */
-	runner?: (args: string[]) => Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string }>;
+	/** 测试注入：替换底层执行器（timeoutMs = 经钳位解析后的执行预算毫秒）。 */
+	runner?: (args: string[], timeoutMs: number) => Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string }>;
 	/**
 	 * 变更类命令的审批提交回调（宿主生成完整命令行与理由；批准后由既有审批执行链执行，
 	 * 结局经 BRD-009 审批回注续跑返回会话）。缺省 = 无审批通道 → 变更类 fail-closed 拒绝。
@@ -162,7 +162,7 @@ function staleHandleHint(stderr: string): string {
 
 export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 	const { config } = opts;
-	const run = opts.runner ?? ((args: string[]) => runOrcaCli({ bin: config.orca.bin, userDataPath: config.orca.userDataPath, timeoutMs: DEFAULT_TIMEOUT_MS }, args));
+	const run = opts.runner ?? ((args: string[], timeoutMs: number) => runOrcaCli({ bin: config.orca.bin, userDataPath: config.orca.userDataPath, timeoutMs }, args));
 	return {
 		name: "orca_exec", label: "Orca 编排 CLI",
 		description: "执行 orca-ide CLI 命令（编排/终端/查询）。args 为命令词数组（如 [\"orchestration\",\"run-list\",\"--json\"]），长文本参数（--spec/--body/--question）作为单个数组元素直接传入、无需引号。orchestration 子命令自动注入 --from <桥句柄>（勿手填句柄）。只读命令（status/各 list·show·read/inbox）直接执行；变更命令（worker-start/gate-resolve/reply/terminal send 等）提交审批卡由用户批准后执行。禁止 --wait（阻塞超预算）。",
@@ -236,7 +236,11 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 					return result(`ERROR: 审批提交失败: ${(err as Error).message}`, true);
 				}
 			}
-			const res = await run(finalArgs);
+			// timeoutMs 接线：有限数字钳位到 [MIN, MAX]（越界贴边），非法（非数字/NaN）回退缺省。
+			const timeoutMs = typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+				? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(params.timeoutMs)))
+				: DEFAULT_TIMEOUT_MS;
+			const res = await run(finalArgs, timeoutMs);
 			log.info("[orca-exec] 只读执行", { cmd: finalArgs.join(" ").slice(0, 200), exitCode: res.error ? "spawn-error" : res.exitCode });
 			if (res.error) return result(`ERROR: ${res.error}${staleHandleHint(res.error)}`, true);
 			const parts: string[] = [];

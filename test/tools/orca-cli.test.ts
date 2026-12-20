@@ -201,3 +201,38 @@ test("对抗用例：引号不破坏硬拒整词；敏感子串与体量上限�
 			await rm(dir, { recursive: true, force: true });
 		}
 });
+
+test("timeoutMs 接线：正常传参生效、越界钳位贴边、非法回退缺省", async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-tmo-"));
+	try {
+		const config = fakeConfig(dir);
+		const seen: number[] = [];
+		const tool = createOrcaExecTool({
+			config,
+			runner: (_args, timeoutMs) => {
+				seen.push(timeoutMs);
+				return Promise.resolve({ ok: true, exitCode: 0, stdout: "{}", stderr: "" });
+			},
+		});
+		const call = (i: unknown) => (tool as unknown as { execute: (id: string, i2: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", i);
+		// 正常传参生效（只读命令直跑路径才消费 timeoutMs）。
+		await call({ args: ["status", "--json"], timeoutMs: 12_345 });
+		assert.equal(seen.at(-1), 12_345, "合法 timeoutMs 原样传到执行器");
+		// 越界钳位贴边：低于下限贴 MIN、高于上限贴 MAX、小数向下取整。
+		await call({ args: ["status"], timeoutMs: 1 });
+		assert.equal(seen.at(-1), 5_000, "低于下限钳位到 5000");
+		await call({ args: ["status"], timeoutMs: 999_999 });
+		assert.equal(seen.at(-1), 180_000, "高于上限钳位到 180000");
+		await call({ args: ["status"], timeoutMs: 15_000.9 });
+		assert.equal(seen.at(-1), 15_000, "小数向下取整");
+		// 非法回退缺省：非数字/NaN/缺失。
+		await call({ args: ["status"], timeoutMs: "30000" });
+		assert.equal(seen.at(-1), 60_000, "字符串形态回退缺省");
+		await call({ args: ["status"], timeoutMs: Number.NaN });
+		assert.equal(seen.at(-1), 60_000, "NaN 回退缺省");
+		await call({ args: ["status"] });
+		assert.equal(seen.at(-1), 60_000, "未传回退缺省");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
