@@ -309,6 +309,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
 - 跑单个：`node --experimental-strip-types --test test/wecom.test.ts`
+- **服务重启一律 `bin/minipibot restart`**：stop→start 由 CLI 统一编排（控制通道优雅停机、pid 文件、干净环境）。不要直接后台拉 `node bin/minipibot run`——会继承当前 shell/会话的环境变量进 bot 进程，旧实例也未经控制通道停机（2026-12 两次实发：直接 spawn 导致 pid 文件缺失、后续 restart 实例冲突 exit 1；serve 已改为控制通道就绪后自写 pid 文件兜底）。
 - 会话内命令：`/models` `/model <p>/<id>` `/thinking <档位>` `/status` `/stop` `/new`；CLI 模型配置 `minipibot model [list|set|add-provider|add-model|import|remove]`（生效列表 `models.enabled.json`）。
 - 配置文件统一 JSON（channels/jobs/models/hooks）；`.env` 保持 dotenv；`<stateDir>/config.json` 为运营参数 + 状态段单一载体（BRD-006：优先级 env > .env > config.json > 默认；schema fail-closed；运行段写入 `updateRuntimeSection` 不丢运营者键；热键 bash.allowlist/tmp.*/limits.*/reflection.* 60s 重读，approval/models/凭据/session.* 需重启）。
 

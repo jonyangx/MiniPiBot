@@ -47,7 +47,7 @@ import { buildApprovalStack } from "./serve-approval.ts";
 import { shutdownCodingJobs } from "../../tools/job-process.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
-import { recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript } from "./service.ts";
+import { clearPidFile, readPidEntry, recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript, writePidFile } from "./service.ts";
 import { confirmPendingUpdateBoot, rollbackPendingUpdateBoot } from "./update-recovery.ts";
 
 let activeConfig: AppConfig | undefined;
@@ -517,11 +517,25 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	} catch (err) {
 		log.warn("[minipibot] 控制通道启动失败（stop 将走 SIGTERM 路径）:", (err as Error).message);
 	}
+	// pid 文件自写（BRD-013 R2 同语义）：`run` 被外部直接后台拉起（不经 start/restart 的
+	// daemonize 层）时无人写 pid 文件，后续 stop/restart 误判“未在运行”、新实例与活实例
+	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接 spawn `node bin/minipibot run`）。
+	// 控制通道绑定成功即单例凭据，此处补写自己的条目（与 daemonize 层写入同值幂等）；
+	// 关停最后一刻仅当条目仍是自己的才摘除（见 shutdown 内 removeOwnPidEntry）。
+	if (controlChannel) writePidFile(config, process.pid);
 
 	const shutdown = (signal: string, code = 0): void => {
 		if (stopping) return;
 		stopping = true;
 		resolveChannelReady?.(false);
+		// pid 文件最后一刻才摘除：优雅关停链最长 120s，期间进程还活着——提前摘会让并发的
+		// restart 误判“未在运行”再起一个实例（与在退实例冲突）。仅当条目仍是自己的才动，
+		// 被更新版/新实例覆盖时不误删。
+		const removeOwnPidEntry = (): void => {
+			try {
+				if (readPidEntry(config)?.pid === process.pid) clearPidFile(config);
+			} catch { /* 尽力 */ }
+		};
 		log.info(`[minipibot] ${signal}, shutting down`);
 		scheduler.stop();
 		shutdownCodingJobs(config);
@@ -583,6 +597,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			else markCleanShutdown(config, signal);
 			log.info("[minipibot] stopped");
 			log.close();
+			removeOwnPidEntry();
 			process.exit(failure ? 1 : code);
 		});
 		// 防僵尸看门狗：优雅关停链中任一 promise 挂起会让进程带着 stopping=true 存活——
@@ -595,6 +610,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		setTimeout(() => {
 			log.warn("[minipibot] 优雅关停超时（120s），强制退出", { pending: [...pending.keys()] });
 			try { markCleanShutdown(config, signal); } catch { /* 尽力落位 */ }
+			removeOwnPidEntry();
 			log.close();
 			process.exit(0);
 		}, 120_000);
