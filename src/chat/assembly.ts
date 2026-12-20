@@ -416,7 +416,10 @@ export async function createChatResource(
 			const roIdx = tools.findIndex((t) => t.name === "orca_exec");
 			const gated = createOrcaExecTool({
 				config,
-				approval: (commandLine, why) => approvalGate.request(gateMeta, commandLine, { why }),
+				// 变更类经 script 通道执行（bash 脚本文件、真 shell 引号语义）——command 通道的
+				// 审批执行闭包是 launchValidatedCommand（argv 直跑、空格切分不解析引号），
+				// 多词/引号参数会被碎裂（2026-12-20 #282 事故根因）。
+				approval: (commandLine, why) => approvalGate.request(gateMeta, `#!/bin/bash\n${commandLine}\n`, { kind: "script", goal: why }),
 			});
 			if (roIdx >= 0) tools[roIdx] = gated;
 			else tools.push(gated);

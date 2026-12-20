@@ -21,6 +21,7 @@
  */
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readBridgeTerminalHandle, runOrcaCli } from "../src/ops/orca-bridge.ts";
+import { log } from "../src/infra/logger.ts";
 import { matchesHardDeny, matchesSensitive } from "./bash.ts";
 import type { AppConfig } from "../src/config/config.ts";
 
@@ -228,8 +229,10 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 					: commandLine;
 				try {
 					const receipt = await opts.approval(full, why);
+					log.info("[orca-exec] 审批已提交", { mode: "approval", cmd: full.slice(0, 200), receipt: receipt?.slice(0, 120) ?? "" });
 					return result(`已提交审批（变更命令不直跑，批准后由宿主执行并回注结果）：\n${full.slice(0, 500)}\n${receipt?.slice(0, 200) ?? ""}`);
 				} catch (err) {
+					log.warn("[orca-exec] 审批提交失败", { cmd: full.slice(0, 200), error: (err as Error).message });
 					return result(`ERROR: 审批提交失败: ${(err as Error).message}`, true);
 				}
 			}
@@ -237,6 +240,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 				? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(params.timeoutMs)))
 				: DEFAULT_TIMEOUT_MS;
 			const res = await run(finalArgs);
+			log.info("[orca-exec] 只读执行", { cmd: finalArgs.join(" ").slice(0, 200), exitCode: res.error ? "spawn-error" : res.exitCode });
 			if (res.error) return result(`ERROR: ${res.error}${staleHandleHint(res.error)}`, true);
 			const parts: string[] = [];
 			const stdout = res.stdout.trim();
