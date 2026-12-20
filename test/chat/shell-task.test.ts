@@ -9,6 +9,7 @@ import {
 	createShellTaskTool,
 	evaluateCheck,
 	extractNumeric,
+	MAX_RECORD_BYTES,
 	parseCheck,
 	parseSubmission,
 	settleAwaitingShellTasks,
@@ -459,4 +460,39 @@ test("shell_task 工具：非法提交 REJECTED；合法诊断返回结论文本
 		assert.match((good.content[0] as { text: string }).text, /已验证/);
 		assert.equal(store.list("local:u:a").length, 1);
 	})();
+});
+
+test("BRD-028 MAX_RECORD_BYTES：超限记录拒绝落盘（fail-open 不抛）；常量在限内照常持久化；终态回调不受影响", (t) => {
+	const state = fixture(t);
+	const store = new ShellTaskStore(state);
+	const base = {
+		schema: 1 as const, chatKey: "local:u:a", goal: "g", kind: "mutation" as const,
+		createdAt: 1, updatedAt: 1,
+	};
+	// 超限形态：8 步 × 16.5KiB 脚本正文（提交期限额 8×16KiB 已贴近 128KiB，字节上限是
+	// 独立兜底——两套限额允许漂移，写路径必须自身强制）。
+	const big: ShellTaskRecord = {
+		...base, id: store.newId(),
+		steps: Array.from({ length: 8 }, (_, i) => ({
+			id: `s${i + 1}`, kind: "script" as const, content: "x".repeat(16_500), dependsOn: [],
+			status: "pending" as const, attempts: [],
+		})),
+	};
+	assert.ok(Buffer.byteLength(JSON.stringify(big), "utf8") > MAX_RECORD_BYTES, "测试前提：构造记录确实超限");
+	assert.doesNotThrow(() => store.save(big), "超限拒绝落盘不抛（fail-open）");
+	assert.equal(fs.existsSync(path.join(state, "shell-tasks", `${big.id}.json`)), false, "超限记录不落盘");
+	assert.equal(store.get(big.id, "local:u:a"), undefined, "读侧零数据");
+	// 对比：限内记录照常持久化。
+	const small: ShellTaskRecord = {
+		...base, id: store.newId(), outcome: "verified",
+		steps: [{ id: "s1", kind: "command", content: "df -h", dependsOn: [], status: "done", attempts: [{ at: 1, launched: true, exitCode: 0, terminal: "executed" }] }],
+	};
+	assert.ok(Buffer.byteLength(JSON.stringify(small), "utf8") <= MAX_RECORD_BYTES);
+	store.save(small);
+	assert.equal(store.get(small.id, "local:u:a")!.outcome, "verified", "限内记录正常落盘");
+	// 拒绝落盘是存储层裁决：终态回调（BRD-029 复盘桥）与写失败同路径仍触发。
+	let fired = 0;
+	store.onTerminal = () => { fired++; };
+	store.save({ ...big, id: store.newId(), outcome: "exec_failed" });
+	assert.equal(fired, 1, "超限不落盘但终态回调照常触发一次");
 });
