@@ -90,13 +90,15 @@ export function validateMountHost(
 	if (!exists) throw new Error(`挂载目录不存在：${host}`);
 	let resolved: string;
 	try { resolved = fs.realpathSync(host); } catch (error) { throw new Error(`挂载目录不可解析：${host}（${readableError(error)}）`); }
-	if (!fs.statSync(resolved).isDirectory()) throw new Error(`挂载目标必须是目录：${host}`);
+	// R1：黑名单先于形态校验——黑名单命中应报黑名单（文件形态如 /etc/shadow 不应先撞
+	// “必须是目录”），跨平台行为一致且不泄露多余探测信息。
 	const blacklist = sandboxBlacklist(opts.stateDir, opts.repoDir);
 	for (const banned of blacklist) {
 		if (resolved === banned || containsPath(resolved, banned) || containsPath(banned, resolved)) {
 			throw new Error(`挂载目标命中黑名单（系统凭据/容器接口/MiniPiBot 状态/应用仓库不可授权）：${host} → ${resolved}`);
 		}
 	}
+	if (!fs.statSync(resolved).isDirectory()) throw new Error(`挂载目标必须是目录：${host}`);
 	for (const ws of opts.workspaces ?? []) {
 		if (resolved === ws || containsPath(resolved, ws) || containsPath(ws, resolved)) {
 			throw new Error(`挂载目录与工作区互相嵌套：${host} ↔ ${ws}`);

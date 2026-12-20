@@ -90,7 +90,8 @@ test("repo_map and symbol_search paginate textual evidence and enforce the curre
 test("git_inspect reports current branch, staged, worktree, path-filtered history, base and linked worktrees", async (t) => {
 	const project = await fixture(t);
 	assert.equal((await project.call("git_inspect")).coverage.partial, true);
-	project.git("init", "-b", "main");
+	project.git("init");
+	try { project.git("symbolic-ref", "HEAD", "refs/heads/main"); } catch {} // 兼容 git < 2.28
 	project.git("config", "user.name", "Fixture");
 	project.git("config", "user.email", "fixture@example.test");
 	await project.add("app.ts", "const first = true;\n");
@@ -136,16 +137,17 @@ test("git_inspect reports current branch, staged, worktree, path-filtered histor
 
 test("git conflict stages and untracked pagination stay bounded", async (t) => {
 	const project = await fixture(t);
-	project.git("init", "-b", "main");
+	project.git("init");
+	try { project.git("symbolic-ref", "HEAD", "refs/heads/main"); } catch {} // 兼容 git < 2.28
 	project.git("config", "user.name", "Fixture");
 	project.git("config", "user.email", "fixture@example.test");
 	await project.add("conflict.ts", "base\n");
 	project.git("add", ".");
 	project.git("commit", "-m", "base");
-	project.git("switch", "-c", "other");
+	project.git("checkout", "-b", "other"); // checkout 代替 switch（兼容 git < 2.23）
 	await project.add("conflict.ts", "other\n");
 	project.git("commit", "-am", "other");
-	project.git("switch", "main");
+	project.git("checkout", "main");
 	await project.add("conflict.ts", "main\n");
 	project.git("commit", "-am", "main");
 	assert.throws(() => project.git("merge", "other"));
@@ -174,7 +176,8 @@ test("large symbol scans report partial coverage and stop at the file budget", a
 
 test("git_inspect gives partial branch evidence when Git is unavailable", async (t) => {
 	const project = await fixture(t);
-	project.git("init", "-b", "main");
+	project.git("init");
+	try { project.git("symbolic-ref", "HEAD", "refs/heads/main"); } catch {} // 兼容 git < 2.28
 	const previous = process.env.PATH;
 	process.env.PATH = project.home;
 	try {

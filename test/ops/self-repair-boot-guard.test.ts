@@ -20,7 +20,8 @@ function setupRepo(t: TestContext): { root: string; stateDir: string; repo: stri
 	mkdirSync(stateDir, { recursive: true });
 	mkdirSync(repo, { recursive: true });
 	const git = (args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
-	git(["init", "-q", "-b", "main"]);
+	git(["init", "-q"]);
+	try { git(["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {} // 兼容 git < 2.28
 	git(["config", "user.email", "t@example.invalid"]);
 	git(["config", "user.name", "tester"]);
 	writeFileSync(path.join(repo, "app.txt"), "baseline-v1\n");

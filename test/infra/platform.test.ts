@@ -684,9 +684,12 @@ test("containsPathFs: 默认排他（相等不算）、inclusive 相等算包含
 	assert.equal(containsPathFs("/a/b", "/a/B/c", { caseSensitive: true }), false, "敏感模式不折叠");
 });
 
-test("containsPathFs: caseSensitive 默认平台探测（linux/darwin 宿主为敏感，win32 为不敏感）", () => {
-	const expected = process.platform === "win32" ? false : true;
-	assert.equal(containsPathFs("/a/b", "/a/B/c"), expected);
+test("containsPathFs: caseSensitive 默认平台探测（默认值与探测同源，敏感宿主为不包含）", () => {
+	// 期望值取探测结果而非硬编码平台：macOS APFS 默认大小写不敏感（默认含）、linux
+	// ext4 敏感（默认不含）、win32 不敏感（默认含）——原断言按平台硬编码且方向写反，
+	// 只在大小写不敏感宿主上巧合通过。
+	const caseSensitive = platformInfo().caseSensitiveFs;
+	assert.equal(containsPathFs("/a/b", "/a/B/c"), caseSensitive ? false : true);
 });
 
 /* ---------------- BRD-032 R1 新增与缺陷回归 ---------------- */

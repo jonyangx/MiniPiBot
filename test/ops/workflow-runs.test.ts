@@ -103,7 +103,9 @@ test("发送认领存储失败：可证未提交 → 落盘 not_sent/attempt=non
 		store.settleRunWithDelivery({ runId: claim.run!.id, execution: "succeeded", summary: "ok", targetRef: "dm:a", authorizationRef: "original_dm" });
 		// 注入：mutate 写失败（让 writeJsonDurable 的 rename 失败——把目录变成只读不行，这里用损坏状态目录不可行；
 		// 改为直接验证语义层：注入 guard 后手动制造 failed 写。使用不可写的父目录）。
-		const brokenStore = new WorkflowRunStore({ file: "/proc/nonexistent/scheduled-workflows.json", instance: "broken" });
+		// 注：不可创建路径用 /dev/null/<子路径>（mkdir/open 即刻 ENOTDIR）——勿用 /proc/<子路径>，
+		// Node v26 的 recursive mkdirSync 在 procfs 上死循环（本机实测挂死满核，2026-12-20）。
+		const brokenStore = new WorkflowRunStore({ file: "/dev/null/nonexistent/scheduled-workflows.json", instance: "broken" });
 		const outcome = brokenStore.beginDelivery(claim.run!.id, () => ({ ok: true }));
 		// 存储不可写：lock/write 任一层失败都是 fail-closed——sendKey 永不发出（当次调用传输 0）。
 		assert.ok(outcome.storageFailed || outcome.busy, "存储失败按忙/不可用处理（fail-closed）");

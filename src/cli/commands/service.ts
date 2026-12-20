@@ -235,7 +235,9 @@ async function previewUpdate(config: AppConfig) {
 	const remote = match?.[0];
 	if (!remote || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(remote)) throw new Error(`远端分支不存在：origin/${updateRef}`);
 	const head = (await git(repoDir, ["rev-parse", "HEAD"], env)).trim();
-	const originalObjects = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], env)).trim();
+	// --absolute-git-dir（git 2.13+）代替 2.31 才有的 rev-parse --path-format=absolute。
+	const gitDir = (await git(repoDir, ["rev-parse", "--absolute-git-dir"], env)).trim();
+	const originalObjects = path.join(gitDir, "objects");
 	const objects = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-update-preview-"));
 	try {
 		const previewEnv = {
@@ -244,7 +246,24 @@ async function previewUpdate(config: AppConfig) {
 			GIT_ALTERNATE_OBJECT_DIRECTORIES: [JSON.stringify(originalObjects), env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(path.delimiter),
 		};
 		// 临时对象库保留真实提交计数，原仓库不写远端引用、FETCH_HEAD 或索引。
-		await git(repoDir, ["fetch", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance", "--refmap=", "origin", remote], previewEnv);
+		// --no-write-fetch-head/--no-auto-maintenance 是 git 2.27+/2.26+ flags；老 git（如 2.20）
+		// 不识别 → 回退：快照/还原 FETCH_HEAD 保同一“不写入”契约（老 git fetch 不触发 auto
+		// maintenance，FETCH_HEAD 是唯一写点）。
+		const fetchArgs = ["--no-tags", "--refmap=", "origin", remote];
+		try {
+			await git(repoDir, ["fetch", "--no-write-fetch-head", "--no-auto-maintenance", ...fetchArgs], previewEnv);
+		} catch (err) {
+			const stderr = String((err as { stderr?: string }).stderr ?? err);
+			if (!/unknown option/i.test(stderr)) throw err;
+			const fetchHead = path.join(gitDir, "FETCH_HEAD");
+			const snapshot = fs.existsSync(fetchHead) ? fs.readFileSync(fetchHead) : null;
+			try {
+				await git(repoDir, ["fetch", ...fetchArgs], previewEnv);
+			} finally {
+				if (snapshot === null) fs.rmSync(fetchHead, { force: true });
+				else fs.writeFileSync(fetchHead, snapshot);
+			}
+		}
 		const unpushed = Number((await git(repoDir, ["rev-list", "--count", `${remote}..HEAD`], previewEnv)).trim());
 		const behind = Number((await git(repoDir, ["rev-list", "--count", `HEAD..${remote}`], previewEnv)).trim());
 		const dirty = Boolean((await git(repoDir, ["status", "--porcelain"], env)).trim());
