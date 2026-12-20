@@ -148,6 +148,10 @@ test("对抗用例：orchestration 位置参数形态在出卡前拦截（两次
 			approval: (c) => { approvals.push(c); return Promise.resolve(null); },
 		});
 		const call = (i: unknown) => (tool as unknown as { execute: (id: string, i2: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", i);
+		// 臆造子命令（run-remove 不存在）出卡前拦截。
+		const r0 = await call({ args: ["orchestration", "run-remove", "run_x"] });
+		assert.ok(r0.isError, "臆造子命令应拒绝");
+		assert.match(r0.content[0]!.text, /没有子命令 "run-remove"/);
 		// 事故原形态：整个任务文本作 worker-start 位置参数。
 		const r1 = await call({ args: ["orchestration", "worker-start", "MiniPiBot 冗余配置与死代码' develop 分支新建隔离 worktree） 任务：清理仓库中的冗余配置和死代码"] });
 		assert.ok(r1.isError, "位置参数形态应拒绝");

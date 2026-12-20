@@ -67,13 +67,28 @@ const TEXT_FLAGS = new Set([
 ]);
 
 /**
- * orchestration 命令形态校验（提交审批/执行前拦截，2026-12-20 两次同型事故的结构性根治）：
- * schema 里 orchestration 子命令全部参数都是 flag、无位置参数——任何「裸多词元素」
- * （含空格/换行且不紧跟文本 flag、非 --flag=value 形态）即 spec 被当位置参数的错误形态；
- * worker-start/run-create/task-create 另校验必需的载文 flag。
+ * orchestration 子命令全集（schema v1.4.314 权威提取）——臆造子命令（如 run-remove）
+ * 出卡前拦截。Orca 升级新增子命令时更新此清单（fail-closed：未知名拒绝并提示）。
+ */
+const ORCHESTRATION_SUBS = new Set([
+	"ask", "brief", "check", "deny", "dispatch", "dispatch-show", "gate-create", "gate-list",
+	"gate-resolve", "inbox", "reply", "request-show", "reset", "run-create", "run-current",
+	"run-list", "run-show", "run-use", "send", "task-create", "task-list", "task-update",
+	"worker-abandon", "worker-keep-open", "worker-list", "worker-read", "worker-release",
+	"worker-show", "worker-start", "worker-stop",
+]);
+
+/**
+ * orchestration 命令形态校验（提交审批/执行前拦截，2026-12-20 同型事故的结构性根治）：
+ * ① 子命令名必须在本清单内（臆造名直接拒）；② schema 里全部参数都是 flag、无位置参数——
+ * 任何「裸多词元素」（含空格/换行且不紧跟文本 flag、非 --flag=value 形态）即 spec 被当
+ * 位置参数的错误形态；③ worker-start/run-create/task-create 另校验必需的载文 flag。
  */
 function validateOrchestrationShape(args: string[]): string | null {
 	const sub = args[1] ?? "";
+	if (!ORCHESTRATION_SUBS.has(sub)) {
+		return `orchestration 没有子命令 "${sub}"（有效：${[...ORCHESTRATION_SUBS].join(" ")}）——清理/重置编排状态用 reset；不确定用法先 orca-help <关键词> 查询。`;
+	}
 	for (let i = 2; i < args.length; i++) {
 		const tok = args[i]!;
 		const prev = args[i - 1]!;
