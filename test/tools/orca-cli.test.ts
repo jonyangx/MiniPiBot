@@ -160,6 +160,10 @@ test("对抗用例：orchestration 位置参数形态在出卡前拦截（两次
 		const r2 = await call({ args: ["orchestration", "run-create", "清理任务"] });
 		assert.ok(r2.isError);
 		assert.match(r2.content[0]!.text, /缺少必需参数/);
+		// --help 探查恒只读：变更类命令的用法查询不出卡、直跑。
+		const rh = await call({ args: ["orchestration", "reset", "--help"] });
+		assert.ok(!rh.isError, "--help 应按只读直跑（不出审批卡）");
+		assert.equal(approvals.length, 0, "--help 不产生审批卡");
 		// 正确形态：--spec 长文本 + 必需 flag 齐备 → 进审批（不出运行时错误）。
 		const r3 = await call({ args: ["orchestration", "worker-start", "--agent", "claude", "--spec", "多行\n任务正文 with spaces"] });
 		assert.ok(!r3.isError, "正确 flag 形态应放行至审批");

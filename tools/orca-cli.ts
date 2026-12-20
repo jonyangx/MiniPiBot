@@ -140,6 +140,8 @@ function resolveFrom(config: AppConfig, from: string): { ok: true; handle?: stri
 }
 
 function isReadOnly(args: string[]): boolean {
+	// --help 探查恒只读（只打印用法即退出）——变更类命令的用法查询不应出审批卡。
+	if (args.includes("--help")) return true;
 	return READONLY.some((prefix) => prefix.length <= args.length && prefix.every((w, i) => args[i] === w));
 }
 
