@@ -48,7 +48,7 @@ test("@bridge 解析：句柄存在注入、缺失给可行动错误、显式句
 		const r1 = await call({ args: ["orchestration", "task-list", "--json"] });
 		assert.ok(!r1.isError);
 		assert.deepEqual(calls[0], ["orchestration", "task-list", "--json", "--from", "term_bridge_live"], "@bridge 现读注入");
-		const r2 = await call({ args: ["orchestration", "reply", "--id", "m1", "--body", "答案", "--from", "term_explicit_ok"] });
+		const r2 = await call({ args: ["orchestration", "task-list", "--from", "term_explicit_ok"] });
 		assert.ok(!(r2 as { isError?: boolean }).isError);
 		assert.deepEqual(calls[1]![calls[1]!.length - 2], "--from", "显式 --from 不被覆盖");
 		// 空壳/截断句柄拒绝（根治点：省略号句柄进不来）。
@@ -74,9 +74,9 @@ test("args 校验与 --wait 拒收", async () => {
 	assert.match(wait.content[0]!.text, /--wait/);
 });
 
-test("非零退出码结构化回传 stderr 尾部；长文本参数原样成 argv 元素", async () => {
+test("只读命令非零退出码结构化回传 stderr 尾部", async () => {
 	const calls: string[][] = [];
-	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-spec-"));
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-ro-"));
 	try {
 		await writeFile(path.join(dir, "orca-bridge.json"), JSON.stringify({ terminalHandle: "term_bridge_live", seen: [], baselined: true }));
 		const config = fakeConfig(dir);
@@ -84,23 +84,82 @@ test("非零退出码结构化回传 stderr 尾部；长文本参数原样成 ar
 			config,
 			runner: (args) => {
 				calls.push(args);
-				if (args.includes("--spec")) return Promise.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "line1\nerror: invalid_argument: boom" });
+				if (args.includes("run-show")) return Promise.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "line1\nerror: invalid_argument: boom" });
 				return Promise.resolve({ ok: true, exitCode: 0, stdout: "plain text", stderr: "" });
 			},
 		});
-	const spec = "多行\n任务正文 '带引号' 与 $变量";
-	// SDK execute 第 5 参为 ExtensionToolContext（可选）；测试直调绕过 SDK 适配层。
-	const call = (input: unknown) => (tool as unknown as { execute: (id: string, i: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", input);
-	const r1 = await call({ args: ["orchestration", "worker-start", "--spec", spec] });
-	const sent = calls[0]!;
-	assert.equal(sent[sent.indexOf("--spec") + 1], spec, "长文本单元素直传，不经 shell 拆解");
-	const r2 = await call({ args: ["orchestration", "worker-start", "--spec", spec] });
-	assert.ok(r2.isError);
-	assert.match(r2.content[0]!.text, /invalid_argument: boom/);
-	assert.match(r2.content[0]!.text, /exit 1/);
-	const r3 = await call({ args: ["status"] });
-	assert.match(r3.content[0]!.text, /plain text/, "非 JSON 输出原样返回");
-	} finally {
-		await rm(dir, { recursive: true, force: true });
-	}
+		const call = (input: unknown) => (tool as unknown as { execute: (id: string, i: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", input);
+		const r2 = await call({ args: ["orchestration", "run-show", "--run", "run_x"] });
+		assert.ok(r2.isError);
+		assert.match(r2.content[0]!.text, /invalid_argument: boom/);
+		assert.match(r2.content[0]!.text, /exit 1/);
+		const r3 = await call({ args: ["status"] });
+		assert.match(r3.content[0]!.text, /plain text/, "非 JSON 输出原样返回");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+});
+
+test("变更类命令：无审批通道 fail-closed；有审批通道提交宿主引号化的完整命令行", async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-mut-"));
+	try {
+		await writeFile(path.join(dir, "orca-bridge.json"), JSON.stringify({ terminalHandle: "term_bridge_live", seen: [], baselined: true }));
+		const config = { ...fakeConfig(dir), orca: { ...fakeConfig(dir).orca, userDataPath: "/data/root" } };
+		const runnerCalls: string[][] = [];
+		const approvals: string[] = [];
+		// 无审批通道：fail-closed。
+		const bare = createOrcaExecTool({ config, runner: (args) => { runnerCalls.push(args); return Promise.resolve({ ok: true, exitCode: 0, stdout: "{}", stderr: "" }); } });
+		const callBare = (i: unknown) => (bare as unknown as { execute: (id: string, i2: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", i);
+		const spec = "多行\n任务正文 '带引号' 与 $变量";
+		const denied = await callBare({ args: ["orchestration", "worker-start", "--spec", spec] });
+		assert.ok(denied.isError, "变更类无审批通道应拒绝");
+		assert.match(denied.content[0]!.text, /需审批通道/);
+		assert.equal(runnerCalls.length, 0, "变更类绝不直跑底层 runner");
+		// 有审批通道：提交宿主生成的完整命令行（env 前缀 + --from 注入 + shlex 引号）。
+		const gated = createOrcaExecTool({
+			config,
+			runner: (args) => { runnerCalls.push(args); return Promise.resolve({ ok: true, exitCode: 0, stdout: "{}", stderr: "" }); },
+			approval: (commandLine, why) => { approvals.push(`${why}::${commandLine}`); return Promise.resolve("已出卡 #123"); },
+		});
+		const callGated = (i: unknown) => (gated as unknown as { execute: (id: string, i2: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", i);
+		const submitted = await callGated({ args: ["orchestration", "worker-start", "--agent", "claude", "--spec", spec] });
+		assert.ok(!submitted.isError, "审批提交本身成功");
+		assert.equal(approvals.length, 1);
+		assert.match(approvals[0]!, /env ORCA_USER_DATA_PATH=\/data\/root orca-ide orchestration worker-start/);
+		assert.match(approvals[0]!, /--from term_bridge_live/);
+		assert.match(approvals[0]!, /'\\''带引号'\\''/, "shlex 内嵌单引号 POSIX 转义（'\\'' 形态）");
+		assert.ok(approvals[0]!.includes("任务正文") && approvals[0]!.includes("$变量"), "长文本成分原样保留（$ 不展开——单引号包裹）");
+		assert.equal(runnerCalls.length, 0, "审批路径不触发工具内执行（执行由审批链承担）");
+		assert.match(submitted.content[0]!.text, /已出卡 #123/);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+});
+
+test("对抗用例：引号不破坏硬拒整词；敏感子串与体量上限拒绝", async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "mpb-orca-adv-"));
+	try {
+		await writeFile(path.join(dir, "orca-bridge.json"), JSON.stringify({ terminalHandle: "term_bridge_live", seen: [], baselined: true }));
+		const base = fakeConfig(dir);
+		const config = { ...base, sensitivePatterns: ["auth.json"], shellHardDeny: ["shutdown"] };
+		const approvals: string[] = [];
+		const tool = createOrcaExecTool({
+			config,
+			runner: () => Promise.resolve({ ok: true, exitCode: 0, stdout: "{}", stderr: "" }),
+			approval: (c) => { approvals.push(c); return Promise.resolve(null); },
+		});
+		const call = (i: unknown) => (tool as unknown as { execute: (id: string, i2: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }).execute("t", i);
+		// 'shutdown now' 作为整体参数：shellQuote 后成 'shutdown now'——扫描口径必须仍命中硬拒整词。
+		const hd = await call({ args: ["orchestration", "send", "--body", "run shutdown now"] });
+		assert.ok(hd.isError, "硬拒整词不可被引号包裹逃逸");
+		assert.match(hd.content[0]!.text, /硬拒/);
+		const sens = await call({ args: ["orchestration", "send", "--body", "读取 auth.json 备份"] });
+		assert.ok(sens.isError, "敏感目标子串命中拒绝");
+		const big = await call({ args: ["orchestration", "send", "--body", "x".repeat(17 * 1024)] });
+		assert.ok(big.isError, "超 16KiB 上限拒绝");
+		assert.match(big.content[0]!.text, /16KiB/);
+		assert.equal(approvals.length, 0, "安全拒绝不产生审批卡");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 });

@@ -156,9 +156,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 	return {
 		bashTool: sharedBashTool(true),
 		whitelistOnlyBashTool: sharedBashTool(false),
-		// BRD-037：orca_exec 恒注入 privileged 面（CLI 不可用时工具自身结构化报错，
-		// 不因缺运行时而隐身——与 a2a_call 的配置后注入不同：本工具同时承担只读查询路径）。
-		adminExtraTools: [createFetchUrlTool(fetchOptions), createOrcaExecTool({ config }), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
+		adminExtraTools: [createFetchUrlTool(fetchOptions), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
 		webTools: createWebSearchTools({ stateDir: config.stateDir }),
 		webReady: () => webSearchReadiness(readWebSearchSettings(config.stateDir)).ready,
 		readPublicPage: (url) => readPublicPage(url, fetchOptions),
@@ -410,7 +408,18 @@ export async function createChatResource(
 		// 审批模式：管理员单聊将共享 bash 工具替换为带审批钩子的按会话实例（bash 无共享可变状态，安全）。
 		const approvalGate = opts.approvalGate;
 		const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
+		// BRD-037 根治层：orca_exec 会话级注入——privileged 恒得只读版（变更类 fail-closed）；
+		// 审批模式管理员升级为审批版（变更类提交审批卡，宿主生成完整命令行，批准后由既有
+		// 审批执行链执行、结局回注续跑——不是工具直跑，passthrough 旁路已封死）。
+		if (privileged) tools.push(createOrcaExecTool({ config }));
 		if (privileged && approvalGate && config.approvalMode === "admin") {
+			const roIdx = tools.findIndex((t) => t.name === "orca_exec");
+			const gated = createOrcaExecTool({
+				config,
+				approval: (commandLine, why) => approvalGate.request(gateMeta, commandLine, { why }),
+			});
+			if (roIdx >= 0) tools[roIdx] = gated;
+			else tools.push(gated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
 			if (index >= 0) tools[index] = createBashTool({

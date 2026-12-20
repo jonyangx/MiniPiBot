@@ -267,7 +267,9 @@ export function startOrcaBridge(opts: {
 			return;
 		}
 		log.info("[orca-bridge] 句柄已失效（serve 重启恢复/终端回收），重建中", { stale: handle });
+		// 先持久化失效再重建：工具侧 @bridge 现读状态文件，重建失败期间读到死句柄不如 fail-fast。
 		state.terminalHandle = undefined;
+		writeState(stateDir, state);
 		await createTerminal();
 	};
 
@@ -280,7 +282,7 @@ export function startOrcaBridge(opts: {
 			// 旁观轮询：inbox 只读（绝不 check 消费）。无过滤列出全部邮箱——单用户 serve
 			// 实例上即本集成产生的全部邮件（含历史 run 的协调者邮箱）；worker 间邮件在
 			// 下游按 to 前缀过滤。句柄仅用于编排归属（模型侧 --from），不限定轮询范围。
-			const res = await run(["orchestration", "inbox", "--json", "--limit", "50"]);
+			const res = await run(["orchestration", "inbox", "--json", "--limit", "200"]);
 			if (!res.ok) {
 				if (isQuietError(res.error ?? "")) {
 					if (!quiet) { quiet = true; log.info("[orca-bridge] Orca 运行时不可达，暂停轮询（恢复后自动继续）"); }
