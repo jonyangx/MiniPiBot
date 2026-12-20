@@ -86,10 +86,15 @@ test("first tick baselines without pushing; new mail later pushes exactly once",
 		await bridge.tickNow();
 		assert.equal(pushed.length, 1);
 		assert.match(pushed[0]!, /Orca 澄清/);
+		// 反思缺陷 B：两卡同 tick → 逐卡独立推送（各占一条消息，不合并超字节限）。
+		mailbox.messages.push({ id: "msg_c", type: "escalation", to: "run:run_test", subject: "升", body: "y".repeat(880) + "尾部" });
+		await bridge.tickNow();
+		assert.equal(pushed.length, 2);
+		assert.match(pushed[1]!, /尾部/);
 		assert.match(pushed[0]!, /msg_b/);
 		assert.match(pushed[0]!, /reply --id msg_b/);
 		await bridge.tickNow();
-		assert.equal(pushed.length, 1, "seen ids must not re-push");
+		assert.equal(pushed.length, 2, "seen ids must not re-push");
 	});
 });
 

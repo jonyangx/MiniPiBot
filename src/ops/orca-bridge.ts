@@ -29,8 +29,7 @@ const STATE_FILE = "orca-bridge.json";
 const SEEN_CAP = 256;
 const CLI_TIMEOUT_MS = 30_000;
 const BODY_EXCERPT_CHARS = 600;
-/** WeCom markdown 内容上限 ~4096 字节（CJK 3B/字）——卡片总长 1200 字符留余量。 */
-const CARD_TOTAL_CHARS = 1_300;
+
 /** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。 */
 const LIVENESS_EVERY_N_TICKS = 5;
 
@@ -206,20 +205,17 @@ function replyHint(row: OrcaMailRow): string {
 	return "";
 }
 
-/** 渲染推送卡（多条合并一条；redact 脱敏；WeCom markdown 保守格式——无空行、无反引号、总长有界）。 */
+/** 渲染单张推送卡（redact 脱敏；WeCom markdown 保守格式——无空行、无反引号）。
+ * 逐卡独立推送（单卡 ≈ 标题120+正文≤900+提示 ≈3KB，天然处于 WeCom markdown 4096 字节限内；
+ * 合并多卡会按字节超限——2026-12-20 反思缺陷 B）。 */
 export function renderOrcaCards(rows: OrcaMailRow[]): string {
-	const blocks: string[] = [];
-	for (const row of rows) {
-		const head = cardHead(row);
-		const lines: string[] = [`${head.icon} **${head.label}** · ${row.subject ? clip(redactText(row.subject), 120) : row.id}`];
-		if (row.body) lines.push(clip(redactText(row.body), bodyBudget(row)));
-		const hint = replyHint(row);
-		if (hint) lines.push(hint);
-		blocks.push(lines.join("\n"));
-		if (blocks.join("\n").length > CARD_TOTAL_CHARS) break;
-	}
-	const text = blocks.join("\n");
-	return rows.length > 1 ? `${ICON.mailbox} Orca 邮箱有 ${rows.length} 条新消息：\n${text}` : text;
+	const row = rows[0]!;
+	const head = cardHead(row);
+	const lines: string[] = [`${head.icon} **${head.label}** · ${row.subject ? clip(redactText(row.subject), 120) : row.id}`];
+	if (row.body) lines.push(clip(redactText(row.body), bodyBudget(row)));
+	const hint = replyHint(row);
+	if (hint) lines.push(hint);
+	return lines.join("\n");
 }
 
 /** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。 */
@@ -322,11 +318,15 @@ export function startOrcaBridge(opts: {
 			// worker 间邮件（to: dispatch:...）是 agent 自治内容，不推给用户。
 			const fresh = rows.filter((r) => !seenSet.has(r.id) && !rowRecipient(r).startsWith("dispatch:"));
 			if (!fresh.length) return;
-			const text = renderOrcaCards(fresh);
-			await opts.push(text);
-			markSeen(fresh.map((r) => r.id));
+			// 逐卡独立推送（字节安全：单卡远低于 WeCom markdown 4096B；合并批次会超限）。
+			const delivered: string[] = [];
+			for (const row of fresh) {
+				await opts.push(renderOrcaCards([row]));
+				delivered.push(row.id);
+			}
+			markSeen(delivered);
 			writeState(stateDir, state);
-			log.info("[orca-bridge] 已推送 Orca 邮件", { pushed: fresh.length });
+			log.info("[orca-bridge] 已推送 Orca 邮件", { pushed: delivered.length });
 		} catch (err) {
 			log.warn("[orca-bridge] tick 异常:", (err as Error).message);
 		} finally {
