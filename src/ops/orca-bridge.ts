@@ -7,6 +7,8 @@
  *   夺走 agent 自己的邮件）——桥是「只旁观的脚本」，消费权留给会话内模型。
  * - 专属终端句柄：`terminal create --json` 一次、持久化 `<stateDir>/orca-bridge.json`；
  *   模型侧编排命令统一 `--from <该句柄>`，escalation/ask 才会落到被轮询的邮箱。
+ * - **句柄保活自愈**：serve 重启会以新句柄恢复终端、空闲终端会被回收——每 5 轮
+ *   `terminal list` 验活，句柄消亡即重建并更新状态文件（模型侧现读永得活句柄）。
  * - 首轮基线跳过：首次见到邮箱时只记 seen 不推送（防部署时旧邮件风暴）。
  * - Orca 未运行 / CLI 缺失：debug 级静默跳过（状态翻转才记一次 info/warn），零噪音。
  * - 失败隔离：tick 异常绝不外抛；推送失败不标 seen（下轮重试）。
@@ -18,8 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { log } from "../infra/logger.ts";
 import { redactText } from "../infra/redact.ts";
-import { spawnSpec } from "../infra/platform.ts";
-import { restrictToOwner } from "../infra/platform.ts";
+import { spawnSpec, restrictToOwner } from "../infra/platform.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -29,6 +30,8 @@ const SEEN_CAP = 256;
 const CLI_TIMEOUT_MS = 30_000;
 const BODY_EXCERPT_CHARS = 600;
 const CARD_TOTAL_CHARS = 12_000;
+/** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。 */
+const LIVENESS_EVERY_N_TICKS = 5;
 
 /** 桥状态（0600 原子写；仅句柄与已见消息 id，无敏感内容）。 */
 interface OrcaBridgeState {
@@ -64,7 +67,8 @@ function emptyState(): OrcaBridgeState {
 	return { seen: [], baselined: false };
 }
 
-function readState(stateDir: string): OrcaBridgeState {
+/** 桥状态读取（工具/诊断共用单点）：文件缺失/损坏按未初始化处理。 */
+export function readBridgeState(stateDir: string): OrcaBridgeState {
 	try {
 		const raw = fs.readFileSync(path.join(stateDir, STATE_FILE), "utf8");
 		const doc = JSON.parse(raw) as Partial<OrcaBridgeState>;
@@ -73,6 +77,11 @@ function readState(stateDir: string): OrcaBridgeState {
 	} catch {
 		return emptyState();
 	}
+}
+
+/** 当前桥句柄（工具侧 @bridge 解析单点；未初始化返回 undefined）。 */
+export function readBridgeTerminalHandle(stateDir: string): string | undefined {
+	return readBridgeState(stateDir).terminalHandle;
 }
 
 function writeState(stateDir: string, state: OrcaBridgeState): void {
@@ -84,17 +93,18 @@ function writeState(stateDir: string, state: OrcaBridgeState): void {
 	}
 }
 
-/** 组装 CLI 执行器：argv 直跑（不经 shell）、超时 SIGKILL、数据根 env 注入。 */
-function defaultRunner(config: AppConfig): OrcaCliRunner {
-	const bin = config.orca.bin;
+/** 共享 CLI 执行原语（桥与 orca_exec 工具同一 argv 直跑/超时/数据根注入口径）。 */
+export function runOrcaCli(opts: { bin: string; userDataPath?: string; timeoutMs?: number }, args: string[]): Promise<{
+	ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string;
+}> {
 	const extraEnv: Record<string, string> = {};
-	if (config.orca.userDataPath) extraEnv.ORCA_USER_DATA_PATH = config.orca.userDataPath;
-	return (args) => new Promise((resolve) => {
+	if (opts.userDataPath) extraEnv.ORCA_USER_DATA_PATH = opts.userDataPath;
+	return new Promise((resolve) => {
 		let spec;
 		try {
-			spec = spawnSpec(bin, args);
+			spec = spawnSpec(opts.bin, args);
 		} catch (err) {
-			resolve({ ok: false, error: `orca CLI 解析失败: ${(err as Error).message}` });
+			resolve({ ok: false, exitCode: null, stdout: "", stderr: "", error: `orca CLI 解析失败: ${(err as Error).message}` });
 			return;
 		}
 		const child = spawn(spec.program, spec.args, {
@@ -102,7 +112,7 @@ function defaultRunner(config: AppConfig): OrcaCliRunner {
 			windowsHide: true,
 			windowsVerbatimArguments: spec.windowsVerbatimArguments,
 			env: extraEnv.ORCA_USER_DATA_PATH ? { ...process.env, ...extraEnv } : process.env,
-			signal: AbortSignal.timeout(CLI_TIMEOUT_MS),
+			signal: AbortSignal.timeout(opts.timeoutMs ?? CLI_TIMEOUT_MS),
 			killSignal: "SIGKILL",
 		});
 		let out = "";
@@ -114,21 +124,26 @@ function defaultRunner(config: AppConfig): OrcaCliRunner {
 		child.once("close", (code) => {
 			if (spawnError) {
 				const errno = (spawnError as NodeJS.ErrnoException).code;
-				resolve({ ok: false, error: errno === "ENOENT" ? `未找到 orca CLI（${bin}）` : spawnError.message });
+				resolve({ ok: false, exitCode: null, stdout: out, stderr: errOut, error: errno === "ENOENT" ? `未找到 orca CLI（${opts.bin}）` : spawnError.message });
 				return;
 			}
-			if (code !== 0) {
-				resolve({ ok: false, error: (errOut || out).trim().slice(0, 300) || `exit ${code}` });
-				return;
-			}
-			try {
-				const parsed = JSON.parse(out) as Record<string, unknown>;
-				resolve({ ok: true, json: parsed });
-			} catch {
-				resolve({ ok: false, error: `输出不是 JSON: ${out.slice(0, 120)}` });
-			}
+			resolve({ ok: code === 0, exitCode: code, stdout: out, stderr: errOut });
 		});
 	});
+}
+
+/** 组装桥轮询用 runner：runOrcaCli 的 JSON 语义封装。 */
+function defaultRunner(config: AppConfig): OrcaCliRunner {
+	return async (args) => {
+		const res = await runOrcaCli({ bin: config.orca.bin, userDataPath: config.orca.userDataPath }, args);
+		if (res.error) return { ok: false, error: res.error };
+		if (!res.ok) return { ok: false, error: (res.stderr || res.stdout).trim().slice(0, 300) || `exit ${res.exitCode}` };
+		try {
+			return { ok: true, json: JSON.parse(res.stdout) as Record<string, unknown> };
+		} catch {
+			return { ok: false, error: `输出不是 JSON: ${res.stdout.slice(0, 120)}` };
+		}
+	};
 }
 
 function extractMessages(json: Record<string, unknown> | undefined): OrcaMailRow[] {
@@ -206,18 +221,17 @@ export function startOrcaBridge(opts: {
 	const run = opts.runner ?? defaultRunner(opts.config);
 	const stateDir = opts.config.stateDir;
 	const pollMs = opts.pollMsOverride ?? opts.config.orca.bridgePollMs;
-	let state = readState(stateDir);
+	let state = readBridgeState(stateDir);
 	let inFlight = false;
 	let quiet = false; // 静默态去重：进入/离开只记一次
 	let stopped = false;
+	let tickCount = 0;
 
 	const markSeen = (ids: string[]): void => {
 		state.seen = [...state.seen, ...ids].slice(-SEEN_CAP);
 	};
 
-	const ensureHandle = async (): Promise<string | null> => {
-		if (opts.config.orca.bridgeTerminalHandle) return opts.config.orca.bridgeTerminalHandle;
-		if (state.terminalHandle) return state.terminalHandle;
+	const createTerminal = async (): Promise<string | null> => {
 		const res = await run(["terminal", "create", "--title", "minipibot-bridge", "--json"]);
 		const handle = res.ok
 			? ((res.json?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle)
@@ -230,6 +244,31 @@ export function startOrcaBridge(opts: {
 		writeState(stateDir, state);
 		log.info("[orca-bridge] 已创建专属编排终端", { handle });
 		return handle;
+	};
+
+	const ensureHandle = async (): Promise<string | null> => {
+		if (opts.config.orca.bridgeTerminalHandle) return opts.config.orca.bridgeTerminalHandle;
+		if (state.terminalHandle) return state.terminalHandle;
+		return createTerminal();
+	};
+
+	/** 句柄验活：serve 重启后以新句柄恢复终端、空闲终端被回收——消亡即重建（运营者固定句柄只告警）。 */
+	const validateHandle = async (): Promise<void> => {
+		const handle = state.terminalHandle;
+		if (!handle) return;
+		const res = await run(["terminal", "list", "--json"]);
+		if (!res.ok) return; // 运行时不可达走既有静默/告警路径，不在此重复处理
+		const terminals = (res.json?.result as { terminals?: { handle?: unknown; writable?: unknown; verdict?: unknown }[] } | undefined)?.terminals;
+		const alive = Array.isArray(terminals) && terminals.some((t) =>
+			t?.handle === handle && t.writable !== false && t.verdict !== "exited");
+		if (alive) return;
+		if (opts.config.orca.bridgeTerminalHandle) {
+			log.warn("[orca-bridge] 运营者固定句柄已不可写（不自动重建，请更新 orca.bridgeTerminalHandle）", { handle });
+			return;
+		}
+		log.info("[orca-bridge] 句柄已失效（serve 重启恢复/终端回收），重建中", { stale: handle });
+		state.terminalHandle = undefined;
+		await createTerminal();
 	};
 
 	const tick = async (): Promise<void> => {
@@ -251,12 +290,13 @@ export function startOrcaBridge(opts: {
 				return;
 			}
 			if (quiet) { quiet = false; log.info("[orca-bridge] Orca 运行时已恢复，继续轮询"); }
+			if (++tickCount % LIVENESS_EVERY_N_TICKS === 0) await validateHandle();
 			const rows = extractMessages(res.json);
 			if (!state.baselined) {
 				markSeen(rows.map((r) => r.id));
 				state.baselined = true;
 				writeState(stateDir, state);
-				log.info("[orca-bridge] 基线完成（存量邮件不推送）", { messages: rows.length, handle });
+				log.info("[orca-bridge] 基线完成（存量邮件不推送）", { messages: rows.length, handle: state.terminalHandle ?? handle });
 				return;
 			}
 			const seenSet = new Set(state.seen);

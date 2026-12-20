@@ -19,6 +19,7 @@ import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool, sendA2aMessage } from "../../tools/agent-calls.ts";
+import { createOrcaExecTool } from "../../tools/orca-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
@@ -135,6 +136,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "direct", summary: "连接器（服务目录+主体授权层—— grants 分账）",
 				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
 			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "direct", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
+			// BRD-037 根治层：orca-ide CLI 受管入口（数据根/桥句柄/引号宿主化；--wait 拒收）。
+			{ id: "minipibot/orca_exec", name: "orca_exec", group: "agents", exposure: "direct", summary: "Orca 编排 CLI（自动注入数据根与桥句柄；查询直跑/编排变更 privileged）" },
 		]);
 	} catch {
 		/* 目录注册失败仅影响诊断投影；工具本身照常装配 */
@@ -153,7 +156,9 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 	return {
 		bashTool: sharedBashTool(true),
 		whitelistOnlyBashTool: sharedBashTool(false),
-		adminExtraTools: [createFetchUrlTool(fetchOptions), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
+		// BRD-037：orca_exec 恒注入 privileged 面（CLI 不可用时工具自身结构化报错，
+		// 不因缺运行时而隐身——与 a2a_call 的配置后注入不同：本工具同时承担只读查询路径）。
+		adminExtraTools: [createFetchUrlTool(fetchOptions), createOrcaExecTool({ config }), ...(config.a2aAgents.length ? [createA2ATool(config.a2aAgents)] : [])],
 		webTools: createWebSearchTools({ stateDir: config.stateDir }),
 		webReady: () => webSearchReadiness(readWebSearchSettings(config.stateDir)).ready,
 		readPublicPage: (url) => readPublicPage(url, fetchOptions),

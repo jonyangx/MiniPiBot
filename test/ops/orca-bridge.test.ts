@@ -210,6 +210,55 @@ test("terminal handle created once and persisted; operator pin skips creation", 
 	}
 });
 
+test("stale handle self-heals via terminal list liveness check", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	// terminals 列表由 runner 控制：前几轮句柄存活，之后消亡（模拟 serve 重启恢复空壳/回收）。
+	let aliveHandles = new Set(["term_aaa"]);
+	let createCount = 0;
+	const runner: OrcaCliRunner = async (args) => {
+		if (args[0] === "terminal" && args[1] === "create") {
+			createCount += 1;
+			return { ok: true, json: { result: { terminal: { handle: `term_new_${createCount}` } } } };
+		}
+		if (args[0] === "terminal" && args[1] === "list") {
+			return { ok: true, json: { result: { terminals: [...aliveHandles].map((h) => ({ handle: h, writable: true, verdict: "live" })) } } };
+		}
+		if (args[0] === "orchestration") return { ok: true, json: { result: { messages: mailbox.messages } } };
+		return { ok: false, error: "unexpected" };
+	};
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-orca-heal-"));
+	try {
+		const config = fakeConfig(stateDir);
+		const bridge = startOrcaBridge({ config: { ...config, orca: { ...config.orca, bridgeEnabled: true, bridgeTerminalHandle: "term_aaa" } }, push: async () => {}, runner, pollMsOverride: 3_600_000 });
+		// 运营者固定句柄不自动重建——先验证只告警不换。
+		assert.ok(bridge);
+		aliveHandles = new Set(["term_other"]);
+		await bridge.tickNow();
+		await bridge.tickNow();
+		await bridge.tickNow();
+		await bridge.tickNow();
+		await bridge.tickNow(); // 第 5 轮触发验活：固定句柄路径不重建
+		bridge.stop();
+		const pinned = JSON.parse(readFileSync(path.join(stateDir, "orca-bridge.json"), "utf8")) as { terminalHandle?: string };
+		assert.equal(pinned.terminalHandle, undefined, "运营者固定句柄不写入状态文件");
+		// 非固定句柄：第 1 轮创建 term_new_1，第 5 轮验活发现消亡 → 重建为 term_new_2。
+		const bridge2 = startOrcaBridge({ config: { ...config, orca: { ...config.orca, bridgeEnabled: true } }, push: async () => {}, runner, pollMsOverride: 3_600_000 });
+		assert.ok(bridge2);
+		try {
+			await bridge2.tickNow();
+			const first = JSON.parse(readFileSync(path.join(stateDir, "orca-bridge.json"), "utf8")) as { terminalHandle?: string };
+			assert.equal(first.terminalHandle, "term_new_1");
+			for (let i = 0; i < 4; i++) await bridge2.tickNow();
+			const healed = JSON.parse(readFileSync(path.join(stateDir, "orca-bridge.json"), "utf8")) as { terminalHandle?: string };
+			assert.equal(healed.terminalHandle, "term_new_2", "消亡句柄应重建为新终端");
+		} finally {
+			bridge2.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
 test("renderOrcaCards redacts secrets and formats unknown types generically", () => {
 	const card = renderOrcaCards([
 		{ id: "m1", type: "weird_type", subject: "note", body: "token sk-abcdefghijklmnop1234567890 in body" },

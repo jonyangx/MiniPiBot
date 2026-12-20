@@ -108,6 +108,8 @@ const { session } = await createAgentSession();
 
 - **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca-ide` SKILL.md「Headless 调用要点」）。
 - **旁观口径**：只读 `orchestration inbox --json`（绝不 `check`——消费式会夺走 agent 的邮件）；worker 间邮件（`to: dispatch:*`）不推；首轮基线跳过（存量不推）；Orca 不可达/CLI 缺失静默待恢复。
+- **句柄保活自愈**：每 5 轮 `terminal list` 验活——serve 重启会以新句柄恢复终端（空壳 tab `verdict: exited`）、空闲终端会被回收，句柄消亡即重建并更新状态文件（模型侧现读永得活句柄；运营者固定句柄只告警不重建）。
+- **模型侧执行入口 = `orca_exec` 受管工具**（`tools/orca-cli.ts`）：args 数组直传（长文本免引号）、`from:"@bridge"` 执行时现读活句柄注入 `--from`（仅 schema 声明接受的 orchestration 子命令）——模型永不手填 `term_*` 句柄与 env 前缀（2026-12-20 三次同型事故的根治层）。
 - **专属终端句柄**：`terminal create` 一次落 `<stateDir>/orca-bridge.json`（0600 原子写），模型侧编排命令统一 `--from <该句柄>`；运营者可用 `orca.bridgeTerminalHandle` 固定。
 - **数据根单源**：`orca.userDataPath`（env `MINIPIBOT_ORCA_USER_DATA_PATH`）→ 桥子进程注入 `ORCA_USER_DATA_PATH`（无头 serve 独立 profile）；模型侧经 `env ORCA_USER_DATA_PATH=… orca-ide …` 前缀（bash 工具 argv 直跑，`VAR=x cmd` 语法不可用）。
 - 推送失败不标 seen（下轮重试）；tick 异常绝不外抛；`orca.*` 需重启。
@@ -141,7 +143,7 @@ const { session } = await createAgentSession();
 - **发现**（`tool-discovery.ts`）：SDK 原厂 tool_search 扩展；deferred 激活请求过滤为当前可见集合；deferred 工具经 ctx.executeTool 到达也实时复查资格。
 - **invoke 收口**（`tool-invocation.ts`）：callId+检查点 → audit:requested → authorize → ApprovalGate(kind=managed) → audit → dispatch 检查点 → 最终复查 → 后端；三处强制审计边界任一失败 → audit_unavailable 且后端执行 0；重启恢复恰结算一个终态。
 - **持久原语**：`writeJsonDurable` 三态；受管审计独立轮转 JSONL（尾校验和、排他锁）；受管结果 = tmp/tool-results 不透明 ID + HMAC（跨主体零路径泄漏）。
-- **宿主工具集**（`src/chat/host-tools.ts` + `tool-assembly.ts` 装配单点）：session_search/skills_list/skill_view/skill_manage/clarify/todo_list/tool_result_read/cronjob_manage + delegate_task/task_panel/message_agent + web_search/web_extract + desktop/media/connectors + browser/browser_vault。
+- **宿主工具集**（`src/chat/host-tools.ts` + `tool-assembly.ts` 装配单点）：session_search/skills_list/skill_view/skill_manage/clarify/todo_list/tool_result_read/cronjob_manage + delegate_task/task_panel/message_agent + web_search/web_extract + desktop/media/connectors + browser/browser_vault + **orca_exec**（BRD-037：Orca CLI 受管入口——数据根/桥句柄自动注入、`--from` 仅 schema 声明接受的 orchestration 子命令注入、`--wait` 拒收、长文本参数免引号直传；privileged 恒注入）。
 - **MCP 受控装配**（`mcp-assembly.ts`）：config.json `mcp.servers` 单源；缺省 exposure=deferred；宿主守卫在 hook 层收口授权/审批（armed-retry：首调 block 出卡 → /approve 武装 HMAC 绑定 → 原样重发恰放行一次）/审计/熔断；结构变更 60s sweeper 重建生效。
 - **delegate_task** 有界子任务委派（并行度默认 2，第 3 个排队；独立 inMemory 子会话；/stop 贯通）；**task_panel** 私有任务面板（CAS 状态机）；**workflow**（`cronjob_manage`）：模型侧入口 + 原单聊确认启用 + claimOccurrence 唯一键 + 投递状态机。
 - 可观测：`minipibot doctor --tools`（目录矩阵）/ `--tool-audit <callId>`（审计对账）。

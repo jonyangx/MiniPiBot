@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | MiniPiBot |
-| 状态 | 已实现（2026-12-20；优先级 P1）——三个断链实测闭环（worker 1/1 succeeded、escalation/worker_done ≤60s 推送企微、跨重启复验），实测记录见 §4 |
+| 状态 | 已实现（2026-12-20；优先级 P1）——三个断链实测闭环（worker 1/1 succeeded、escalation/worker_done ≤60s 推送企微、跨重启复验），实测记录见 §4。**后续变更（同日）**：追加根治层 R6/R7——`orca_exec` 受管工具 + 桥句柄保活自愈（见 §6），v1.0.6 发布 |
 | 日期 | 2026-12-20（提出并实现）；同日按编号规范改名（原 BRD-20261220-orca-bridge，正文未重写） |
 | 来源 | 用户目标（2026-12-19 会话失败链复盘）：「定位和修复 minipibot 与 orca-ide 集成问题」 |
 | 目标用户 | 管理员企微单聊（经 orca-ide skill 委派 Orca agent 任务的用户）；无新增模型工具面 |
@@ -57,3 +57,12 @@
 - `orchestration approve` 不在 CLI schema（v1.4.314）——权限升级的「允许」侧无 CLI 通道时卡片明示需 Orca 界面处理；deny/reply/gate-resolve 均可 CLI 完成。
 - 桥推送的是邮箱事件；run/task 状态全景仍由模型按需 `run-list/run-show/task-list` 查询。
 - 无过滤轮询覆盖该 serve 实例全部邮箱（单用户集成形态）；多用户桌面 Orca 不适用本桥（应配 `bridgeTerminalHandle` 收窄）。
+
+## 6. 后续变更（2026-12-20 根治层，v1.0.6）
+
+三次同型事故（死句柄 term_9cd298aa / 空壳 tab term_29cadae2 / 一次性探测终端读空）证明：把「env 前缀 + 44 字符句柄 + 引号规约」压在模型每轮上下文里是设计错误——会话摘要截断句柄、serve 重启恢复空壳 tab、transcript 永久携带陈旧句柄。根治 = 把这三件事全部收进宿主：
+
+- **R6 `orca_exec` 受管工具**（`tools/orca-cli.ts`，privileged 恒注入）：args 字符串数组直传（`--spec` 长文本免引号单元素）；数据根 env 宿主注入；`from:"@bridge"` 执行时现读 `orca-bridge.json` 活句柄，**仅 schema 声明接受 `--from` 的 16 个 orchestration 子命令**注入（无差别注入会让只读命令报 Unknown flag）；`--wait` 拒收；截断/畸形句柄拒绝（省略号句柄事故根除点）；非零退出码结构化回传 stderr 尾部。e2e 装配断言钉死可见性（管理员有、未配对无）。
+- **R7 桥句柄保活自愈**（`src/ops/orca-bridge.ts`）：每 5 轮 `terminal list` 验活（`writable!==false && verdict!=="exited"`），消亡即重建并落盘——`orca-bridge.json` 永远指向活句柄；运营者固定句柄只告警不重建。
+- **SKILL.md 重写**：执行入口一律 orca_exec（示例 JSON args）；bash 仅剩 orca-help 查询与一次性运维（serve 启动）；领域知识（worktree 选型/run-use 接管/claude env 前置/空壳 tab 识别）保留。
+- 活体验证（真实运行时）：status/run-list（不注入）/task-list（注入）/inbox 四路经工具全通；单测 13/13、e2e 16/16。
