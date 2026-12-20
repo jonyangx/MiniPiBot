@@ -1,0 +1,85 @@
+# Orca 操作模式 Playbook(跨命令工作法)
+
+> 来源:社区指南 [air-xvc/orca-guide](https://github.com/air-xvc/orca-guide) `docs/cli-commands.md`(2026-07)。
+> 所有命令与 flag 已逐条对照本机 `orca-ide 1.4.314` schema 核验(2026-12-20);选择器语法与坐标语义以本机 `--help` 为准(比指南更全,本机支持 `identity:`/`folder:`/`name:` 等指南未列形式)。
+> 执行方式:除 `serve` 启动与 `orca-help` 查询外,一律经 `orca_exec` 工具传 args 数组,不走 bash 拼命令行(见 SKILL.md「执行入口」)。
+
+## 三层心智模型
+
+| 层 | 回答的问题 | 典型命令 |
+|---|---|---|
+| 运行时层 | Orca 服务在不在、能不能用 | `status --json` · `serve` |
+| 资源层 | 有哪些仓库/worktree,哪个是当前对象 | `repo list` · `worktree list/current/ps` |
+| 操作层 | 对终端/文件/浏览器/桌面的具体动作 | `terminal …` · `file …` · `goto/click …` |
+
+## 选择器:先锁定对象,别赌当前焦点
+
+| 选择器 | 形式 |
+|---|---|
+| `--repo` | `id:<id>` · `name:<name>` · `path:<path>` |
+| `--worktree` | `active` · `current` · `id:<repo-id>::<path>` · `identity:<identity>` · `folder:<id>` · `name:<显示名>` · `branch:<分支>` · `issue:<编号>` · `path:<绝对路径>` |
+
+orchestration 子命令另有 `new-child` / `new-top-level`(调用方不在 Orca 管理的工作区时用 `--worktree new-top-level --repo <id>`)。
+
+多 Agent 并行时焦点随时被抢:每轮动作前先用选择器/现查句柄确认对象有效。
+
+## 句柄现查现用(占位符不落盘)
+
+- 终端句柄 `<h>`:先 `terminal list --worktree <sel>` 取真句柄,不从会话历史复用。
+- 浏览器元素 `ref`(`@eN`):只信最近一次 `snapshot` 的输出;导航/点击后旧 ref 立即失效。
+- repo/worktree id:`repo list --json` / `worktree list --json` 现查。
+
+## 终端闭环:read → send → wait → read
+
+```text
+terminal list --worktree active
+terminal read --terminal <h>                          # 增量:--cursor <c> --limit 1000
+terminal send --terminal <h> --text "continue" --enter
+terminal wait --terminal <h> --for tui-idle --timeout-ms 300000
+```
+
+- `wait --for tui-idle`(或 `exit`)等命令跑完再读,避免读到半截输出;`--enter` 相当于替你敲回车。
+- serve 重启恢复的空壳 tab(`verdict: exited` / `ptyId: null`)可列不可写,可靠常驻终端见 SKILL.md「编排领域要点」。
+
+## 浏览器三步循环:snapshot → act → snapshot
+
+```text
+goto --url http://localhost:3000
+snapshot
+click --element @e3
+fill --element @e1 --value "user@example.com"
+wait --text "Welcome"
+snapshot
+```
+
+- 导航或点击之后必须重新 `snapshot`——页面变了旧 ref 就失效,不能沿用。
+- 取证与调试:`screenshot` · `full-screenshot` · `console --limit 50` · `network --limit 50` · `set device --name "iPhone 12"`。
+
+## 模拟器与桌面
+
+- 模拟器坐标是 **0..1 归一化**(`emulator tap 0.5 0.7` = 横向中点、纵向 70%),不是像素;硬件键 `emulator button home`,旋转 `emulator rotate landscape_left`。
+- 桌面按「应用 + 元素索引」操作:`computer list-apps` → `computer click --app <bundle-id> --element-index <n>`;粘贴 `computer paste-text --app <bundle-id> --text "…"`。
+
+## 收尾复核(删除放最后)
+
+```text
+file diff <path> --staged --worktree <sel>
+file open-changed --mode both --worktree <sel>
+worktree rm --worktree <sel> --force      # 不可逆:看过 diff、任务确认结束后才执行
+```
+
+## 端到端节奏示例(句柄以现场为准)
+
+1. **看现场**:`status --json` → `repo list`
+2. **开隔离 worktree 并派 Agent**:`worktree create --name fix-login --repo id:<id> --agent <id> --prompt "…"`(父子关系 `--parent-worktree active` / `--no-parent`;初始化 `--setup run|skip|inherit`;本机还支持 `--model`/`--effort`/`--base-branch`/`--linear-issue` 等)
+3. **跑测试读结果**:`terminal create --worktree <sel> --title "tests" --command "npm test"` → `read` → `wait --for tui-idle`
+4. **浏览器端到端验证**:`goto` → `snapshot` → `click` → `snapshot`
+5. **收尾**:`file diff`/`open-changed` 看变更 → 确认无误后 `worktree rm --force`
+
+## 五条铁律
+
+1. 参数不确定就 `--help`,别猜。
+2. 关键查询一律 `--json`,Agent 解析更稳。
+3. 先读后写:`status`/`list`/`show`/`read`/`snapshot` 把现场读清楚,再 `create`/`send`/`click` 动手。
+4. 长流程拆小循环:终端 `read→send→wait→read` 收口,浏览器 `snapshot→act→snapshot` 收口,每步可自查。
+5. 并行任务各自绑定独立 worktree;删除不可逆,看过 diff 放在最后。

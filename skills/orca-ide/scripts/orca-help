@@ -13,6 +13,7 @@
   orca-help --groups                  # 95 组按域列出(含条数)
   orca-help --domain 4                # 列某域全部命令
   orca-help --aliases                 # 别名对照表
+  orca-help --patterns                # 打印 references/playbook.md 操作模式速览
   orca-help --dump-md [过滤词|--all]  # 再生成 markdown 参考(整份或子集)
   orca-help --refresh                 # 强制重新拉取 schema
   orca-help --info                    # 二进制/版本/缓存状态
@@ -395,6 +396,13 @@ def main():
     if flag == "--aliases":
         data, _ = load_schema()
         show_aliases(data)
+        return
+    if flag == "--patterns":
+        pb = os.path.join(SKILL_DIR, "references", "playbook.md")
+        if os.path.exists(pb):
+            sys.stdout.write(open(pb, encoding="utf-8").read())
+        else:
+            sys.exit(f"[orca-help] 未找到 {pb}")
         return
     if flag == "--dump-md":
         data, _ = load_schema()

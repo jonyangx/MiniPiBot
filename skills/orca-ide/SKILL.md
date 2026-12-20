@@ -6,10 +6,9 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 # Orca IDE CLI 技能
 
 - 二进制:`orca-ide`(符号链接 `/usr/local/bin/orca-ide` → Orca 安装目录)
-- **执行入口：minipibot 会话内一律用 `orca_exec` 受管工具**（见「执行入口（必读）」节——数据根/编排句柄/引号全部宿主处理，勿经 bash 拼 orca-ide 命令）
 - 通式:`orca-ide <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
 - 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 441 条命令 / 95 组,schema v1)
-- **权威来源是 CLI 自身**:`orca-ide <命令> --help` 打印 usage/flags/notes;`orca-ide agent-context --json` 输出全量机器可读 schema。本 skill 的知识已全部收敛进 `scripts/orca-help`,不维护静态参考文档。
+- **权威来源是 CLI 自身**:`orca-ide <命令> --help` 打印 usage/flags/notes;`orca-ide agent-context --json` 输出全量机器可读 schema。命令参考不维护静态文档(全部收敛进 `scripts/orca-help`);跨命令操作模式见 `references/playbook.md`(或 `orca-help --patterns`)。
 
 ## 先查后跑(核心工作流)
 
@@ -26,6 +25,12 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - `--json` 输出机器可读 JSON(自动化/脚本场景优先加)
 - `--pairing-code <code>` 对远程 Orca 服务器执行(`orca://pair?...` 配对码)
 - `--environment <selector>` 对已保存的远程环境执行(id/name/WSL 中继/`local`)
+
+## 选择器与句柄(先锁定对象,别赌当前焦点)
+
+- repo 选择器:`id:<id>` · `name:<name>` · `path:<path>`
+- worktree 选择器:`active`/`current` · `id:<repo-id>::<path>` · `identity:<identity>` · `folder:<id>` · `name:<显示名>` · `branch:<分支>` · `issue:<编号>` · `path:<绝对路径>`(orchestration 另有 `new-child`/`new-top-level`,见编排领域要点)
+- 句柄一律**现查现用**:终端句柄先 `terminal list`;浏览器元素 `ref`(`@eN`)只信最近一次 `snapshot`(导航/点击后旧 ref 即失效);repo/worktree id 先 `list`/`current` 现查。多 Agent 并行时焦点随时被抢,每轮动作前确认对象仍有效。
 
 ## 能力地图(9 域 → 组名)
 
@@ -49,9 +54,11 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - **服务化/配对**:`serve service install/status/uninstall` 后台服务 · `pair` / `pair devices` / `pair revoke`
 - **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`
 - **开发资源**:`repo list` · `worktree` · `project` · `file` · `terminal list` · `tab list` · `vm` · `emulator`
+- **终端闭环**:`read → send → wait --for tui-idle → read`(`--cursor` 增量读;`--enter` 补回车;句柄先 `terminal list` 取)
 - **集成**:`linear issue` / `linear list-issues` · `jira issue` · `slack` · `calendar` · `drive` · `gmail` · `bot`
-- **桌面**:`computer`(应用元素点击/拖拽/热键/快照)· `screenshot` · `clipboard` · `dialog`
-- **浏览器**:域6 的原子命令逐个执行(`goto`、`click`、`fill`、`wait`…)
+- **桌面**:`computer`(应用元素点击/拖拽/热键/快照)· `screenshot` · `clipboard` · `dialog`;模拟器坐标是 0..1 归一化(`emulator tap 0.5 0.7`),不是像素
+- **浏览器闭环**:`snapshot → act(如 click --element @eN)→ snapshot`——ref 只信最近一次快照,导航/点击后旧 ref 失效
+- **收尾复核**:`file diff <path> --staged` · `file open-changed --mode both`;看过 diff、任务确认结束后才 `worktree rm --force`(不可逆)
 - **内容**:`docs` · `artifacts` · `skills get <name>`(取与当前版本匹配的 skill 指南)· `search`
 - **插件**:`plugin catalog list/add` · `plugin check` · `mcp` · `storage`
 
@@ -61,6 +68,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - `claude-teams` 是唯一 passthrough 命令:参数原样透传,无 flag 解析(也没有全局 flags)。
 - 14 条命令有别名(如 `rm`/`remove`、`get`/`show`),`orca-help --aliases` 可查;查询工具已同时按别名匹配。
 - CLI 报"Unknown command"时会带 suggestions,可直接采纳。
+- 长流程拆小循环、每步可自查:先读后写(`status`/`list`/`show`/`read`/`snapshot` 先行,再 `create`/`send`/`click`);并行任务各自绑定独立 worktree。完整模式见 `references/playbook.md`。
 
 ## 执行入口（必读）——orca_exec 工具
 
@@ -89,5 +97,6 @@ bash 路径仅剩两个用途：`orca-help` 脚本查询命令用法（已白名
 
 ## 维护
 
+- `orca-help --patterns`:打印 `references/playbook.md` 操作模式速览。
 - `orca-help --refresh`:Orca 升级后强制重拉 schema(平时自动检测版本变化,并缓存于 `cache/schema.json`,二进制不在时回退缓存)。
 - `orca-help --dump-md --all`:如需静态 markdown 参考(旧版 SKILL.md 的形态),可随时再生成,内容以 CLI schema 为准。
