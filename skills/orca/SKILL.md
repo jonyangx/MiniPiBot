@@ -94,10 +94,10 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - **答复澄清卡**：先 `orca_exec {args:["orchestration","inbox","--json"]}`（或 gate-list）取该 ask 的消息 `id`，再 `reply --id <id> --body <答复>`；用户在对话中直接回复时由此路径代发。
 - **禁止 `--wait`**（工具已拒收）：澄清与完成通知由宿主 Orca 桥轮询邮箱推送企微；需要结果时轮询 `run-list`/`worker-read`/`inbox`。
 - **答复澄清/升级**：`orca_exec {"args": ["orchestration", "reply", "--id", "<消息id>", "--body", "<答复>"]}`（--from 自动注入）；升级的 deny 需 `--dispatch`/`--prompt`（在 escalation 消息 payload 里）。
-- **claude worker 的环境前置**：worker 终端里的 `claude` 读 `~/.claude/settings.json` 的 `env` 段（ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN 等）与 `model` 键；缺失时 worker 启动即失败，escalation 显示 "Unable to connect to Anthropic services"。修复后用 `worker-start --retry-of <dispatchId> --task <taskId>` 重试同一任务。
+- **claude worker 的环境前置（沙箱）**：worker 终端 HOME=沙箱，`claude` 读 `~/.minipibot/.claude/settings.json` 的 `env` 段（ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN 等）与 `model` 键；缺失时 worker 启动即失败，escalation 显示 "Unable to connect to Anthropic services"（排障按 `references/sandbox-setup.md` 自检清单）。修复后用 `worker-start --retry-of <dispatchId> --task <taskId>` 重试同一任务。
 - **claude worker 权限模式（已实证）**：Orca 拉起 worker 的真实 argv 为 `claude --dangerously-skip-permissions --plugin-dir <orca-agent-view>`（2026-12-20 /proc cmdline 抓取确认）；叠加 `~/.claude/settings.json` `permissions.defaultMode: "bypassPermissions"` 双保险——写文件任务零 escalation 直接 succeeded。settings 的 `deny` 规则（如 `Bash(rm -rf :*)`）在 bypass 下仍生效。若重建环境丢失 settings 键，CLI flag 仍兜底免提示，但 deny 防线随之消失。
 - **终端 tab 会骗人**：`terminal list` 里 `verdict: exited`/`ptyId: null` 的是 serve 重启恢复的空壳 tab（可列不可写）；宿主桥终端（`orca-bridge.json` 的句柄，桥保活）是唯一可靠常驻终端。环境探测用它 `terminal read`，**不要为探测一次性 `terminal create`**（命令退出终端即消失，读回为空会误判环境异常）。
-- **启动无头运行时**（仅当 status 显示未运行且用户要求）：经 run_shell_script 后台执行 `env ORCA_USER_DATA_PATH=<stateDir>/.config/orca orca-ide serve --project-root <仓库> --supervise`（HOME 必须是真实用户家目录——serve 的 HOME 会被 worker 终端继承，配错则 worker 里 claude 读错 settings）。已在运行时重复启动会 exit 3，无害。
+- **启动无头运行时**（仅当 status 显示未运行且用户要求）：经 run_shell_script 后台执行 `HOME=<stateDir> ORCA_USER_DATA_PATH=<stateDir>/.config/orca orca-ide serve --project-root <仓库> --supervise`——**HOME 必须是 `~/.minipibot` 沙箱**（worker 终端继承它：claude 读沙箱 `.claude/settings.json`、PATH 由沙箱 `.zshenv` 注入；完整安装与自检清单见 `references/sandbox-setup.md`）。已在运行时重复启动会 exit 3 无害；重启须连 supervisor 一起停（只杀 orcad 会被以旧 HOME 复活）。
 
 ## 维护
 

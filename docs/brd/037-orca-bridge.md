@@ -60,6 +60,8 @@
 
 ## 6. 后续变更（2026-12-20 根治层，v1.0.6）
 
+> **同日再变更（沙箱拓扑）**：serve 改以 `HOME=~/.minipibot` 沙箱运行——worker 侧 claude/settings/PATH 全部收进沙箱（`.claude/settings.json` + `.zshenv`/`.bashrc` + `/usr/local/bin` 链接），与用户家目录隔离；安装与自检清单固化于 `skills/orca/references/sandbox-setup.md`。此前正文「HOME 必须是真实用户家目录」的口径作废（那是沙箱未建时的过渡方案）。
+
 三次同型事故（死句柄 term_9cd298aa / 空壳 tab term_29cadae2 / 一次性探测终端读空）证明：把「env 前缀 + 44 字符句柄 + 引号规约」压在模型每轮上下文里是设计错误——会话摘要截断句柄、serve 重启恢复空壳 tab、transcript 永久携带陈旧句柄。根治 = 把这三件事全部收进宿主：
 
 - **R6 `orca_exec` 受管工具**（`tools/orca-cli.ts`，privileged 恒注入）：args 字符串数组直传（`--spec` 长文本免引号单元素）；数据根 env 宿主注入；`from:"@bridge"` 执行时现读 `orca-bridge.json` 活句柄，**仅 schema 声明接受 `--from` 的 16 个 orchestration 子命令**注入（无差别注入会让只读命令报 Unknown flag）；`--wait` 拒收；截断/畸形句柄拒绝（省略号句柄事故根除点）；非零退出码结构化回传 stderr 尾部。e2e 装配断言钉死可见性（管理员有、未配对无）。
