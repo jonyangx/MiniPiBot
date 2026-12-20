@@ -83,3 +83,17 @@ worktree rm --worktree <sel> --force      # 不可逆:看过 diff、任务确认
 3. 先读后写:`status`/`list`/`show`/`read`/`snapshot` 把现场读清楚,再 `create`/`send`/`click` 动手。
 4. 长流程拆小循环:终端 `read→send→wait→read` 收口,浏览器 `snapshot→act→snapshot` 收口,每步可自查。
 5. 并行任务各自绑定独立 worktree;删除不可逆,看过 diff 放在最后。
+
+## 开发任务闭环(feature 分支 → 人审 → 合并推送)
+
+minipibot 经 orca 跑开发任务的标准闭环。全程复用既有件,不造新轮:
+
+1. **派发(隔离分支)**:`orca_exec` worker-start,`--worktree new-top-level --repo <id> --base-branch develop`;spec 约定:新建 `orca/<slug>` feature 分支、实现后自验证(build/test)、提交并在结束语输出结构化摘要(分支名/提交/改动文件/验证结果/遗留项)。
+2. **完成回收**:桥推 worker_done 卡 → `worker-read --source transcript` 取摘要;`run-show`/`task-list` 核状态。
+3. **审核引导(人审产出)**:向用户推「审核包」——分支、提交清单、diff 统计、worker 验证回执;叠加 minipibot 自身独立评审 `/review`(BRD-026,`--base develop` 对 feature 分支差异,证据分级报告)。给用户三选项:确认合并 / 需修改(worker 续跑或新 dispatch) / 放弃(删分支)。
+4. **确认后分支处理**:用户确认 → 经 run_shell_script 提交合并收尾脚本(**审批卡即人工确认动作**,用户看到确切命令):
+   `git checkout develop && git merge --no-ff orca/<slug> && npm run build && <定向测试> && git push origin develop && git branch -d orca/<slug>`
+   守卫:build/测试不过不 push。Orca 侧回收:`orca_exec {"args":["worktree","rm","--worktree",<sel>]}`(变更类,同走审批)。
+5. **回执**:push 结果 + 分支删除 + worktree 释放三项齐报,闭环。
+
+纪律:git 变更(merge/push/删分支)一律经审批卡;feature 分支统一 `orca/` 前缀便于识别清理;放弃路径同样要清 worktree(分支可留待人工复核后删)。
