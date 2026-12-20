@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { renderOrcaCards, startOrcaBridge, type OrcaCliRunner, type OrcaMailRow } from "../../src/ops/orca-bridge.ts";
 import { fakeConfig } from "../helpers.ts";
 
+const inboxCalls: string[][] = [];
+
 interface Mailbox {
 	messages: OrcaMailRow[];
 }
@@ -23,6 +25,7 @@ function fakeRunner(behavior: {
 			return { ok: true, json: { result: { terminal: { handle: behavior.createHandle ?? "term_fake" } } } };
 		}
 		if (args[0] === "orchestration" && args[1] === "inbox") {
+			inboxCalls.push(args);
 			if (behavior.failInbox) return { ok: false, error: behavior.failInbox };
 			return { ok: true, json: { result: { messages: read().messages } } };
 		}
@@ -208,6 +211,20 @@ test("terminal handle created once and persisted; operator pin skips creation", 
 	} finally {
 		await rm(stateDir, { recursive: true, force: true });
 	}
+});
+
+test("轮询带 --full 取全文；to_handle 归一过滤 worker 间邮件", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	await withBridge({ runner: fakeRunner({ mailbox }) }, async (bridge, pushed) => {
+		await bridge.tickNow(); // 基线
+		assert.ok(inboxCalls.some((a) => a.includes("--full")), "inbox 轮询必须带 --full（200 字符预览截断事故）");
+		mailbox.messages.push({ id: "msg_full_ask", type: "ask", to_handle: "run:run_x", subject: "选择", body: "x".repeat(800) + "尾部关键句" });
+		mailbox.messages.push({ id: "msg_full_w", type: "mail", to_handle: "dispatch:ctx_w", subject: "peer", body: "内部" });
+		await bridge.tickNow();
+		assert.equal(pushed.length, 1);
+		assert.match(pushed[0]!, /尾部关键句/, "长正文尾部可见（全文轮询+行动类配额）");
+		assert.doesNotMatch(pushed[0]!, /msg_full_w/, "to_handle 形态的 worker 间邮件不推");
+	});
 });
 
 test("stale handle self-heals via terminal list liveness check", async () => {

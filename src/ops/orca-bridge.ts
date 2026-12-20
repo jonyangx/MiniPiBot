@@ -30,7 +30,7 @@ const SEEN_CAP = 256;
 const CLI_TIMEOUT_MS = 30_000;
 const BODY_EXCERPT_CHARS = 600;
 /** WeCom markdown 内容上限 ~4096 字节（CJK 3B/字）——卡片总长 1200 字符留余量。 */
-const CARD_TOTAL_CHARS = 1_200;
+const CARD_TOTAL_CHARS = 1_300;
 /** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。 */
 const LIVENESS_EVERY_N_TICKS = 5;
 
@@ -48,7 +48,9 @@ export interface OrcaMailRow {
 	id: string;
 	type?: string;
 	from?: string;
+	/** 常规形态字段；--full 形态为 to_handle（接收方归一读取见 rowRecipient）。 */
 	to?: string;
+	to_handle?: string;
 	subject?: string;
 	priority?: string;
 	handled?: boolean;
@@ -161,6 +163,18 @@ function clip(text: string, max: number): string {
 	return t.length > max ? `${t.slice(0, max)}…` : t;
 }
 
+/** 接收方归一（常规 to / --full to_handle）——worker 间邮件过滤与渲染共用。 */
+function rowRecipient(row: OrcaMailRow): string {
+	return row.to ?? row.to_handle ?? "";
+}
+
+/** 正文配额：行动类（澄清 ask / 升级 escalation）给到 900 字符（200 预览截断事故的补偿——
+ * 正文里的问题/选项/答复指引必须在卡内完整可见），其余通知类 600。 */
+function bodyBudget(row: OrcaMailRow): number {
+	const type = (row.type ?? "").toLowerCase();
+	return type.includes("ask") || type.includes("question") || type.includes("escalat") ? 900 : BODY_EXCERPT_CHARS;
+}
+
 /** 依消息类型选图标与标题（未知类型走通用通知，绝不静默丢弃）。 */
 function cardHead(row: OrcaMailRow): { icon: string; label: string } {
 	const type = (row.type ?? "").toLowerCase();
@@ -198,7 +212,7 @@ export function renderOrcaCards(rows: OrcaMailRow[]): string {
 	for (const row of rows) {
 		const head = cardHead(row);
 		const lines: string[] = [`${head.icon} **${head.label}** · ${row.subject ? clip(redactText(row.subject), 120) : row.id}`];
-		if (row.body) lines.push(clip(redactText(row.body), BODY_EXCERPT_CHARS));
+		if (row.body) lines.push(clip(redactText(row.body), bodyBudget(row)));
 		const hint = replyHint(row);
 		if (hint) lines.push(hint);
 		blocks.push(lines.join("\n"));
@@ -285,7 +299,7 @@ export function startOrcaBridge(opts: {
 			// 旁观轮询：inbox 只读（绝不 check 消费）。无过滤列出全部邮箱——单用户 serve
 			// 实例上即本集成产生的全部邮件（含历史 run 的协调者邮箱）；worker 间邮件在
 			// 下游按 to 前缀过滤。句柄仅用于编排归属（模型侧 --from），不限定轮询范围。
-			const res = await run(["orchestration", "inbox", "--json", "--limit", "200"]);
+			const res = await run(["orchestration", "inbox", "--json", "--full", "--limit", "200"]);
 			if (!res.ok) {
 				if (isQuietError(res.error ?? "")) {
 					if (!quiet) { quiet = true; log.info("[orca-bridge] Orca 运行时不可达，暂停轮询（恢复后自动继续）"); }
@@ -306,7 +320,7 @@ export function startOrcaBridge(opts: {
 			}
 			const seenSet = new Set(state.seen);
 			// worker 间邮件（to: dispatch:...）是 agent 自治内容，不推给用户。
-			const fresh = rows.filter((r) => !seenSet.has(r.id) && !(r.to ?? "").startsWith("dispatch:"));
+			const fresh = rows.filter((r) => !seenSet.has(r.id) && !rowRecipient(r).startsWith("dispatch:"));
 			if (!fresh.length) return;
 			const text = renderOrcaCards(fresh);
 			await opts.push(text);
