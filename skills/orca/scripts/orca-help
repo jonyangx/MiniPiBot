@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+''''exec python3 -- "$0" "$@" # '''
 """orca-help — Orca IDE CLI 命令查询工具（orca skill 的唯一入口）。
 
 数据源:`orca-ide agent-context --json`(权威 schema,含 usage/flags/examples/notes),
