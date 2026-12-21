@@ -176,3 +176,7 @@ skills/*/cache/
 # Python 字节码缓存（skill 脚本 py_compile / 宿主安装器带入，M9 2026-12-21）
 __pycache__/
 *.pyc
+
+# BRD 闭环反思采集产物：改道后由运行时状态目录 <stateDir>/lessons.md 承载，不入库；
+# 历史 docs/brd/_digest/ 老文件保留在磁盘但不进入 git 提交（BRD 产物不提交约束）。
+docs/brd/_digest/
