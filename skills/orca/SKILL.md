@@ -84,7 +84,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 - 起 claude worker（变更类——会出审批卡，用户批准后由宿主执行）：`{"args": ["orchestration", "worker-start", "--agent", "claude", "--worktree", "current", "--task-title", "标题", "--spec", "任务正文多行文本…"]}`
 - 读 worker 输出：`{"args": ["orchestration", "worker-read", "--dispatch", "ctx_xxx", "--source", "auto"]}`
 
-只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。bash 路径仅剩三个用途：`orca-help` 脚本查询命令用法与 `orca-tasks` 脚本按日期/状态查任务（见下节）；一次性运维动作（如 serve 启动）。
+只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。worker-start/dispatch 派出后**宿主桥自动分任务跟进**（发现即注册跟踪 → 差分推送进展与 agentWait 卡 → 终态推卡即停止跟进），勿用 --wait 也不必手动轮询进度；用户问历史/跨天任务时用 scripts/orca-tasks（见下节）。bash 路径仅剩三个用途：`orca-help` 脚本查询命令用法与 `orca-tasks` 脚本按日期/状态查任务（见下节）；一次性运维动作（如 serve 启动）。
 
 ## 任务查询（按日期/状态）——scripts/orca-tasks
 

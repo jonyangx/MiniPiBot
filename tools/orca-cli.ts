@@ -119,6 +119,8 @@ export interface OrcaExecOptions {
 	 * 结局经 BRD-009 审批回注续跑返回会话）。缺省 = 无审批通道 → 变更类 fail-closed 拒绝。
 	 */
 	approval?: (commandLine: string, why: string) => Promise<string | null>;
+	/** BRD-038：变更派发注记（worker-start/dispatch 出卡前调用，开启桥的发现窗口）。 */
+	onMutation?: (sub: string) => void;
 }
 
 /** POSIX shlex 单引号转义（审批命令行展示与执行共用；宿主生成，模型永不手写）。 */
@@ -179,7 +181,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 			"执行 orca-ide 命令一律用本工具，不要经 bash 拼 orca-ide 命令行（env 前缀/句柄/引号都已由宿主处理）。",
 			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
 			"查询命令细节用 skill 的 scripts/orca-help 或加 --help；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
-			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送，需要时轮询 run-list/worker-read/inbox。",
+			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送；worker-start/dispatch 派出后宿主桥自动跟进任务进展并推送（终态即停），需要即时状态可用只读 worker-list/task-list 或 skill 的 scripts/orca-tasks。",
 			"输出仅供你分析：回复用户只给关键摘要与结论（SHELL_OUTPUT_REPORT_RULE 同纪律）。",
 		],
 		async execute(_id: string, input: unknown) {
@@ -223,6 +225,10 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 				if (!opts.approval) {
 					return result(`ERROR: 变更类命令需审批通道（当前会话无）：${commandLine.slice(0, 200)}\n改用 run_shell_script 提交，或在审批模式的管理员会话中使用本工具。`, true);
 				}
+				// BRD-038：任务型派发注记——出卡前开启桥的发现窗口（await 审批前注记：request 返回
+				// 收据无法区分批准/拒绝；30min 窗口覆盖常规批准延迟，隔夜批准为已知边界）。
+				const sub = args[1] ?? "";
+				if (opts.onMutation && (sub === "worker-start" || sub === "dispatch")) opts.onMutation(sub);
 				const why = `orca_exec 变更命令（数据根与编排句柄已由宿主注入）`;
 				const full = config.orca.userDataPath
 					? `env ORCA_USER_DATA_PATH=${shellQuote(config.orca.userDataPath)} ${commandLine}`

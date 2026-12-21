@@ -441,6 +441,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
+				// BRD-038：orca 变更派发注记 → 桥发现窗口（任务自动跟进，终态即停）。
+				orcaMutationNote: orcaBridge ? (sub) => orcaBridge.noteMutation() : undefined,
 				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
 				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
 				panelPush: client ? (chatKey, text) => {

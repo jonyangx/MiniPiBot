@@ -113,6 +113,7 @@ const { session } = await createAgentSession();
 - **专属终端句柄**：`terminal create` 一次落 `<stateDir>/orca-bridge.json`（0600 原子写），模型侧编排命令统一 `--from <该句柄>`；运营者可用 `orca.bridgeTerminalHandle` 固定。
 - **数据根单源**：`orca.userDataPath`（env `MINIPIBOT_ORCA_USER_DATA_PATH`）→ 桥子进程注入 `ORCA_USER_DATA_PATH`（无头 serve 独立 profile）；模型侧经 `env ORCA_USER_DATA_PATH=… orca-ide …` 前缀（bash 工具 argv 直跑，`VAR=x cmd` 语法不可用）。
 - 推送失败不标 seen（下轮重试）；tick 异常绝不外抛；`orca.*` 需重启。
+- **任务分任务跟踪监控（BRD-038，随桥启用，无新配置键）**：orca_exec 派发 `worker-start`/`dispatch` 出卡前注记 → 30min 发现窗口内 tick 经 `worker-list` 注册跟踪（title 经 `task-list` 补）→ 跟踪期差分状态 + 主动探测 `worker-show` 的 `observation.agentWait`（停在人答 prompt 是邮箱永远看不到的盲区，非 null 推高优卡、同一等待期一次、null 复位、absent 不计）→ 终态结算即注销（邮箱 worker_done payload 命中 dispatchId 先结算免重推；差分发现延迟 2 tick 给邮箱让路）→ 跟踪表清空回纯邮箱桥（零开销）；心跳汇总卡 10min（`lastPushAt` 含邮箱通道）、僵尸 6h 每任务一次「长时间无进展」（不自动停）、行消失 3 tick 经 task-list 定性（完成结算/否则丢失卡）；跟踪表 + lastMutationAt 持久化 `orca-bridge.json`（跨重启恢复）；已知边界：隔夜批准的审批卡在窗口外执行则不注册（邮箱通道仍推终态）。
 
 ### 通道·附件与图片（`src/channel/attachments.ts` + `attachment-service.ts`）
 
