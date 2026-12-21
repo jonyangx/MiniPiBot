@@ -41,6 +41,7 @@ async function startServer(over: {
 	skills?: string[];
 	token?: string;
 	bind?: string;
+	callers?: Array<{ name: string; tokenEnv: string; protocols?: string[]; skills?: string[] }>;
 	resolveSkill?: (name: string) => { kind: "script" | "prompt"; script?: string; body?: string } | null;
 	executors?: { runScript?: (n: string, s: string) => Promise<string>; runPrompt?: (n: string, b: string, i: string) => Promise<string> };
 }): Promise<Harness> {
@@ -57,6 +58,7 @@ async function startServer(over: {
 	});
 	const gateway = createGateway({
 		version: "test",
+		callers: over.callers,
 		a2a: { port: await freePort(), bind: over.bind ?? "127.0.0.1", token: over.token ?? "", skills, allowedOrigins: [], tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN" },
 		mcp: { port: 0, bind: "127.0.0.1", token: "", skills: [], allowedOrigins: [], exposePrompts: false, tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN" },
 		catalog,
@@ -74,8 +76,9 @@ async function startServer(over: {
 	return {
 		endpoint: base,
 		close: () => handle.close(),
-		send: (body) => doFetch(`${base}/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-		get: (url) => doFetch(url),
+		send: (body, headers: Record<string, string> = {}) =>
+			doFetch(`${base}/`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }),
+		get: (url, headers: Record<string, string> = {}) => doFetch(url, { headers }),
 	};
 }
 
@@ -100,6 +103,46 @@ test("agent card：两个 well-known 路径同卡，skills 列表即暴露范围
 		assert.deepEqual(json.skills.map((s: { id: string }) => s.id).sort(), ["report", "weather"]);
 		assert.match(json.description, /skill <name> <instruction>/);
 	}
+});
+
+test("R7.1 caller 投影：agent card 与 message/send 按 caller.skills 裁剪；越权与名单外同路径拒绝（不泄漏存在性）", async (t) => {
+	const prevToken = process.env.MPB_CI_TOKEN;
+	process.env.MPB_CI_TOKEN = "ci-secret-1";
+	t.after(() => {
+		if (prevToken === undefined) delete process.env.MPB_CI_TOKEN;
+		else process.env.MPB_CI_TOKEN = prevToken;
+	});
+	const h = await startServer({
+		skills: ["weather", "report"],
+		token: "pub-token",
+		callers: [{ name: "ci", tokenEnv: "MPB_CI_TOKEN", skills: ["weather"] }],
+	});
+	t.after(() => h.close());
+	const ci = { authorization: "Bearer ci-secret-1" };
+	const pub = { authorization: "Bearer pub-token" };
+
+	// agent card：caller 视野 = 生效名单；公共 token 看协议全名单
+	const ciCard = await h.get(`${h.endpoint}/.well-known/agent-card.json`, ci);
+	assert.deepEqual(ciCard.json.skills.map((s: { id: string }) => s.id), ["weather"], "caller card 只列生效名单");
+	const pubCard = await h.get(`${h.endpoint}/.well-known/agent-card.json`, pub);
+	assert.deepEqual(pubCard.json.skills.map((s: { id: string }) => s.id).sort(), ["report", "weather"], "公共 token 看全名单");
+
+	// caller 调生效名单内 skill → 正常执行
+	const ok = await h.send(messageSend("skill weather 今天天气"), ci);
+	assert.equal(ok.json.result?.status?.state, "completed", `生效名单内可调：${JSON.stringify(ok.json)}`);
+
+	// caller 调协议名单内但 caller.skills 外的 skill → 拒绝文案的「可调用」列表只回显生效名单
+	// （请求名回显是调用方自己供的，不算泄漏；旧实现此处会回显全名单 weather, report = 泄漏）
+	const leaked = await h.send(messageSend("skill report 月报"), ci);
+	assert.equal(leaked.json.error?.code, -32602);
+	const leakedMsg = String(leaked.json.error?.message);
+	assert.match(leakedMsg, /可调用：weather$/, `回显列表只含生效名单：${leakedMsg}`);
+	assert.ok(!leakedMsg.split("可调用：")[1]?.includes("report"), `可调用列表不得含视野外名字：${leakedMsg}`);
+
+	// 名单外 skill 同一错误码与文案形态（同路径拒绝——caller 无法借错误差异探测名单）
+	const outside = await h.send(messageSend("skill ghost 探测"), ci);
+	assert.equal(outside.json.error?.code, leaked.json.error?.code, "越权与名单外同错误码");
+	assert.match(String(outside.json.error?.message), /不在 A2A 暴露名单/);
 });
 
 test("message/send：prompt skill 执行并返回终态 Task（completed）", async (t) => {

@@ -32,7 +32,7 @@ interface Harness {
 
 const calls: Array<{ skill: string; body: string; instruction: string }> = [];
 
-async function startMcp(over: { skills?: string[]; token?: string; allowedOrigins?: string[]; exposePrompts?: boolean; slow?: boolean } = {}): Promise<Harness> {
+async function startMcp(over: { skills?: string[]; token?: string; allowedOrigins?: string[]; exposePrompts?: boolean; slow?: boolean; callers?: Array<{ name: string; tokenEnv: string; protocols?: string[]; skills?: string[] }> } = {}): Promise<Harness> {
 	calls.length = 0;
 	const skills = over.skills ?? ["health", "digest"];
 	const catalog = new CapabilityCatalog({
@@ -54,6 +54,7 @@ async function startMcp(over: { skills?: string[]; token?: string; allowedOrigin
 	});
 	const gateway = createGateway({
 		version: "test",
+		callers: over.callers,
 		a2a: { port: await freePort(), bind: "127.0.0.1", token: over.token ?? "", skills, allowedOrigins: over.allowedOrigins ?? [], tokenEnv: "MINIPIBOT_A2A_SERVER_TOKEN" },
 		mcp: { port: await freePort(), bind: "127.0.0.1", token: over.token ?? "", skills, allowedOrigins: over.allowedOrigins ?? [], exposePrompts: over.exposePrompts ?? false, tokenEnv: "MINIPIBOT_MCP_SERVER_TOKEN" },
 		catalog,
@@ -304,4 +305,44 @@ test("BRD-021 R1.3：augmentResultFor2026 纯函数矩阵（list 三字段 / cal
 	assert.equal(call.ttlMs, undefined, "call 非 cacheable——无 ttlMs");
 	assert.deepEqual(call, { content: [], isError: false, resultType: "complete" });
 	assert.deepEqual(augmentResultFor2026("ping", {}), { resultType: "complete" });
+});
+
+test("R7.1 caller 投影：tools/list 只注册生效名单；名单外工具调用走同一 not found 路径", async (t) => {
+	const prev = process.env.MPB_MCP_CI_TOKEN;
+	process.env.MPB_MCP_CI_TOKEN = "mcp-ci-secret";
+	t.after(() => {
+		if (prev === undefined) delete process.env.MPB_MCP_CI_TOKEN;
+		else process.env.MPB_MCP_CI_TOKEN = prev;
+	});
+	const h = await startMcp({
+		skills: ["health", "digest"],
+		token: "pub-token",
+		callers: [{ name: "ci", tokenEnv: "MPB_MCP_CI_TOKEN", skills: ["digest"] }],
+	});
+	t.after(() => h.close());
+	const ci = { authorization: "Bearer mcp-ci-secret" };
+	const pub = { authorization: "Bearer pub-token" };
+
+	// caller 视野：tools/list 只列 skill_digest
+	await handshake(h, ci);
+	const ciList = await h.rpc({ jsonrpc: "2.0", id: 61, method: "tools/list" }, ci);
+	const ciNames = (ciList.json.result?.tools ?? []).map((x: { name: string }) => x.name);
+	assert.deepEqual(ciNames, ["skill_digest"], `caller tools/list 只列生效名单：${JSON.stringify(ciNames)}`);
+
+	// 名单外工具调用：与任何未知工具同路径 not found（不泄漏 skill_health 存在）
+	const ciCall = await h.rpc({ jsonrpc: "2.0", id: 62, method: "tools/call", params: { name: "skill_health", arguments: {} } }, ci);
+	const ciCallText = JSON.stringify(ciCall.json);
+	assert.ok(/(Method not found|-32601|not found)/i.test(ciCallText), `名单外工具应 not found：${ciCallText}`);
+	const ghost = await h.rpc({ jsonrpc: "2.0", id: 63, method: "tools/call", params: { name: "skill_totally_absent", arguments: {} } }, ci);
+	assert.equal(JSON.stringify(ghost.json).length > 0, true);
+	assert.ok(
+		!/skill_health|巡检/.test(JSON.stringify(ghost.json)),
+		"未知工具错误不得提及被裁剪的 skill",
+	);
+
+	// 公共 token 视野：两工具都在（存量语义零改动）
+	await handshake(h, pub);
+	const pubList = await h.rpc({ jsonrpc: "2.0", id: 64, method: "tools/list" }, pub);
+	const pubNames = (pubList.json.result?.tools ?? []).map((x: { name: string }) => x.name).sort();
+	assert.deepEqual(pubNames, ["skill_digest", "skill_health"]);
 });

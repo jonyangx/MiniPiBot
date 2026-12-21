@@ -82,3 +82,17 @@ export function parseGatewayCallers(raw: string | undefined): GatewayCaller[] {
 export function callerAllowsProtocol(caller: GatewayCaller, protocol: string): boolean {
 	return !(caller.protocols ?? []).length || (caller.protocols ?? []).includes(protocol);
 }
+
+/**
+ * 该 caller 在指定协议上的生效 skill 名单（R7.1 投影单源，A2A/MCP 适配器共用）：
+ * caller.skills 缺省 = 继承协议名单不裁剪；配置则取与协议名单的**交集**——caller 配置
+ * 永远不可能扩权超出协议名单（skills 里的名单外名字只会被静默裁掉，doctor 负责提示）。
+ * 投影纪律：目录/agent card/tools list 按此名单裁剪；越权调用与名单外**同路径拒绝**
+ * （错误文案只回显生效名单，不泄漏调用方视野外的存在性）。
+ */
+export function callerEffectiveSkills(caller: GatewayCaller | undefined, protocolSkills: readonly string[]): string[] {
+	const subset = caller?.skills;
+	if (!subset || subset.length === 0) return [...protocolSkills];
+	const allowed = new Set(subset);
+	return protocolSkills.filter((s) => allowed.has(s));
+}

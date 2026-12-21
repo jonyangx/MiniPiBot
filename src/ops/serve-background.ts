@@ -18,6 +18,7 @@ import type { AppConfig } from "../config/config.ts";
 import { reloadHotConfig } from "../config/runtime-config.ts";
 import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../gateway/catalog.ts";
 import { GatewayConcurrency } from "../gateway/concurrency.ts";
+import { parseGatewayCallers } from "../gateway/callers.ts";
 import { createGateway, type GatewayHandle } from "../gateway/index.ts";
 import { log } from "../infra/logger.ts";
 import { resolveCodingBackend } from "../../tools/coding-backend.ts";
@@ -145,6 +146,9 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 
 	const startGateway = async (): Promise<GatewayHandle | undefined> => {
 		if (!(config.a2aServerPort > 0 || config.mcpServerPort > 0)) return undefined;
+		// R7.1 多 caller 凭据：仅 Gateway 启用时解析（配置错误 fail-closed——宁可 gateway 不可用，
+		// 绝不静默降级；Gateway 关闭时不影响 serve 其余功能，doctor 体检负责提示）。
+		const callers = parseGatewayCallers(process.env.MINIPIBOT_GATEWAY_CALLERS);
 		// BRD-021 R4：Gateway 入站执行器统一采用独立的 gatewayRequestTimeoutMs 预算（与聊天轮 turnTimeoutMs 解耦）。
 		const oneShot = createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs });
 		const scriptOpts = { tmpDir: config.tmpDir, cwd: config.stateDir, timeoutMs: config.gatewayRequestTimeoutMs, ...scriptGuards };
@@ -171,6 +175,7 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 			requestTimeoutMs: config.gatewayRequestTimeoutMs,
 			concurrency: new GatewayConcurrency(config.gatewayMaxConcurrency),
 			catalog,
+			callers,
 			a2a: {
 				port: config.a2aServerPort, bind: config.a2aServerBind,
 				token: config.a2aServerToken || config.gatewayToken,

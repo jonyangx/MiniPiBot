@@ -7,6 +7,7 @@ import path from "node:path";
 import { hasAdoptedScriptPin, readAdoptedScript, stripFrontmatter } from "../chat/skill-reflection.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { DoctorCheck } from "../ops/doctor.ts";
+import { callerAllowsProtocol, callerEffectiveSkills, parseGatewayCallers, type GatewayCaller } from "./callers.ts";
 import { bindsOverlap } from "./index.ts";
 import { isLoopback } from "./middleware.ts";
 import { scriptFileExt } from "../infra/platform.ts";
@@ -37,14 +38,69 @@ function skillHealth(config: AppConfig, name: string): { ok: boolean; detail: st
 	return { ok: true, detail: "prompt skill" };
 }
 
+/** R7.1 多 caller 凭据体检：解析非法 error；tokenEnv 未设 / skills 裁剪后为空 warn（纯配置检查）。 */
+function callerChecks(config: AppConfig, a2aOn: boolean, mcpOn: boolean): DoctorCheck[] {
+	const checks: DoctorCheck[] = [];
+	const raw = process.env.MINIPIBOT_GATEWAY_CALLERS;
+	if (!a2aOn && !mcpOn) {
+		if (raw && raw.trim()) {
+			checks.push({
+				id: "gateway-callers-inactive", label: "Gateway 多 caller", status: "warn",
+				detail: "已配置 MINIPIBOT_GATEWAY_CALLERS 但 Gateway 未启用——配置不生效",
+				suggestion: "如需启用请配置 MINIPIBOT_A2A_SERVER_PORT / MINIPIBOT_MCP_SERVER_PORT",
+			});
+		}
+		return checks;
+	}
+	let callers: GatewayCaller[];
+	try {
+		callers = parseGatewayCallers(raw);
+	} catch (err) {
+		checks.push({
+			id: "gateway-callers-parse", label: "Gateway 多 caller", status: "error",
+			detail: `MINIPIBOT_GATEWAY_CALLERS 非法：${err instanceof Error ? err.message : String(err)}`,
+			suggestion: "启用 Gateway 时该配置错误会 fail-closed 拒绝启动——修正或清空该环境变量",
+		});
+		return checks;
+	}
+	for (const caller of callers) {
+		if (!process.env[caller.tokenEnv]) {
+			checks.push({
+				id: `gateway-caller-${caller.name}-token`, label: `Gateway caller ${caller.name}`, status: "warn",
+				detail: `tokenEnv ${caller.tokenEnv} 未设置——该 caller 不生效（匹配时跳过）`,
+				suggestion: `设置 ${caller.tokenEnv} 或从 MINIPIBOT_GATEWAY_CALLERS 移除该条目`,
+			});
+		}
+		const protocolSkills = (protocol: "a2a" | "mcp", skills: string[]): string[] =>
+			callerAllowsProtocol(caller, protocol) ? skills : [];
+		const union = [...new Set([...protocolSkills("a2a", config.a2aSkills), ...protocolSkills("mcp", config.mcpSkills)])];
+		if (caller.skills && callerEffectiveSkills(caller, union).length === 0) {
+			checks.push({
+				id: `gateway-caller-${caller.name}-skills`, label: `Gateway caller ${caller.name}`, status: "warn",
+				detail: `skills 裁剪后为空（配置 ${caller.skills.join("/")} 均不在协议暴露名单）——该 caller 一切调用被拒`,
+				suggestion: "对齐 MINIPIBOT_A2A_SKILLS / MINIPIBOT_MCP_SKILLS 名单或修正 caller.skills",
+			});
+		}
+	}
+	if (callers.length) {
+		checks.push({
+			id: "gateway-callers", label: "Gateway 多 caller", status: "ok",
+			detail: `${callers.length} 个 named caller（token 经 tokenEnv 现读 env；skills 按调用方投影）`,
+		});
+	}
+	return checks;
+}
+
 export function gatewayDoctorChecks(config: AppConfig): DoctorCheck[] {
 	const checks: DoctorCheck[] = [];
 	const a2aOn = config.a2aServerPort > 0;
 	const mcpOn = config.mcpServerPort > 0;
 	if (!a2aOn && !mcpOn) {
 		checks.push({ id: "gateway", label: "Gateway 网关", status: "info", detail: "未启用（MINIPIBOT_A2A_SERVER_PORT / MINIPIBOT_MCP_SERVER_PORT 均为 0）" });
+		checks.push(...callerChecks(config, a2aOn, mcpOn));
 		return checks;
 	}
+	checks.push(...callerChecks(config, a2aOn, mcpOn));
 	// 端口冲突 fail-fast 前置呈现（start 阶段也会拒绝，这里给运营者可读提示）。
 	if (a2aOn && mcpOn && config.a2aServerPort === config.mcpServerPort && bindsOverlap(config.a2aServerBind, config.mcpServerBind)) {
 		checks.push({

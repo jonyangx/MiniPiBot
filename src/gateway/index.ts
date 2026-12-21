@@ -7,6 +7,7 @@
 import { createA2aAdapter } from "./protocols/a2a.ts";
 import { createMcpAdapter } from "./protocols/mcp.ts";
 import type { GatewayProtocolAdapter } from "./protocols/types.ts";
+import type { GatewayCaller } from "./callers.ts";
 import { createGatewayListener, type GatewayAuditEntry, type GatewayListener } from "./server.ts";
 import { isLoopback } from "./middleware.ts";
 import { log } from "../infra/logger.ts";
@@ -37,6 +38,8 @@ export interface GatewayDeps {
 	requestTimeoutMs: number;
 	/** 结构化审计接收器（缺省写标准结构化日志，绝不含 token 原文或参数）。 */
 	audit?: (entry: GatewayAuditEntry) => void;
+	/** named caller 凭据（BRD-015 R7.1；serve 装配经 parseGatewayCallers 解析后传入，跨协议共享） */
+	callers?: readonly GatewayCaller[];
 }
 
 export interface GatewayEndpoint {
@@ -112,6 +115,7 @@ export function createGateway(deps: GatewayDeps): { start(): Promise<GatewayHand
 					port: cfg.port,
 					version: deps.version,
 					token: cfg.token,
+					callers: deps.callers,
 					allowedOrigins: cfg.allowedOrigins,
 					rateLimitPerMin: deps.rateLimitPerMin,
 					requestTimeoutMs: deps.requestTimeoutMs,
