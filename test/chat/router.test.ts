@@ -231,17 +231,6 @@ test("配对指令：单聊「配对」生成 6 位配对码指令；群聊门�
 	} finally { await router.disposeAll(); }
 });
 
-test("/status 显示会话信任档位（none 提示配对路径）", async () => {
-	const session = new FakeSession();
-	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
-		create: async () => ({ session, trust: "none" }) });
-	try {
-		const status = await router.handle("a", "/status", meta);
-		assert.match(status, /Trust:\s+none/);
-		assert.match(status, /配对/);
-	} finally { await router.disposeAll(); }
-});
-
 test("retireIfIdle：空闲会话回收后下一条消息重建（信任升级）；在途会话不动", async () => {
 	const sessions: FakeSession[] = [];
 	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 1, timeoutMs: 1000,

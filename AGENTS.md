@@ -51,7 +51,7 @@ const { session } = await createAgentSession();
 - **图片理解**：管理员单聊 mixed（图+caption）经附件 inbox `onVisionHandoff` → 主会话带图轮整轮切 vision 模型（`setModel persist:false`，失败仅 warn），`finally` 恢复基线；纯图走附件菜单（见「通道·附件图片」）。忙时合并批图片只随批内第一条生效。
 - **图片生成/编辑 = media 工具**：`resolveImagesMediaProvider`（imageGen 键 + models.json baseUrl/apiKey）→ `openai-images` provider；`media.enabled` 是独立计费门（缺省 false）。
 - **故障转移（BRD-020）**：配置 fallback 时注册 `minipibot/failover` 虚拟模型并设为默认——SDK 路由缝：主模型请求失败（retry 理由；aborted 与上下文溢出除外）→ 转 fallback；**黏贴语义**：轮内黏 previous，轮间黏 fallback（路由状态持久化在会话分支），5min 冷却后下一用户轮探测主模型；fallback 自己失败单级链继续黏贴。未配置/目录无此模型/与主模型同键 → 不注册（行为与历史一致）。显式 `/model` 切物理模型即绕过。
-- 可观测：`/status` Model-Roles 行；doctor `model-roles` 体检。
+- 可观测：`/status` Model 行显示 failover 主/回退真实模型名（虚拟模型展示名由注册点 `BotRuntime.failover` 单源给出，无法解析显示 `unknown`）；角色键体检走 doctor `model-roles`。
 
 ### Token 效率层（P1/P2/P3）
 
@@ -224,7 +224,7 @@ const { session } = await createAgentSession();
 
 - CAPABILITY_HINT：无工具会话（群聊/普通单聊）注入能力边界——不得编造实时信息、不得把可执行脚本交给用户、引导配对。
 - SHELL_OUTPUT_REPORT_RULE：skill / CLI / shell 执行结果原样进模型上下文，但**给用户的回复只给关键摘要**——不返回原始 JSON/完整 Markdown 原文，不展示临时结果/中间文件/临时路径（例外：用户明确要原始输出）；审批直答宿主侧同纪律（成功只发简短回执，失败只补关键摘要行，输出经 modelResult 进结局 note；摘要自动剔除 /tmp 等临时路径）；bash/script/skill_view/shell_task 工具 promptGuidelines 同步要求。
-- `/status` 含 Trust 行（信任档位自查）；memory 初始化失败会使该单聊本轮失败（scope 目录惰性创建）。
+- memory 初始化失败会使该单聊本轮失败（scope 目录惰性创建）。
 
 ### 日志与临时目录
 

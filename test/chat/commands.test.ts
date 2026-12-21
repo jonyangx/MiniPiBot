@@ -6,7 +6,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
 import type { TurnSession } from "../../src/agent/session.ts";
 import type { BotModel } from "../../src/agent/session.ts";
-import { defaultCommands, modelCommands, type BotCommand, type CommandContext } from "../../src/chat/commands.ts";
+import { defaultCommands, formatStatusModelLine, modelCommands, type BotCommand, type CommandContext } from "../../src/chat/commands.ts";
 import { ChatRouter } from "../../src/chat/router.ts";
 
 class FakeSession {
@@ -221,7 +221,6 @@ test("statusCommand：/status 直答会话信息（模型/上下文/累计 token
 		assert.match(out, /Model:\s+magpie\/m1/);
 		assert.match(out, /Context:\s+121,361 \/ 262,144 \(46%\)/);
 		assert.match(out, /Lifetime tokens billed: 3,079,720（约 \$1\.23）/);
-		assert.match(out, /Agent Running: No/);
 		assert.match(out, /会话: 3 个活跃 \/ 2 条排队/);
 		assert.match(out, /Connected Platforms:\n\s+企业微信智能机器人/);
 	} finally {
@@ -245,6 +244,56 @@ test("statusCommand：元数据缺失回退未知，未注入 stats/platform 省
 	assert.ok(!out2.includes("群聊不支持"));
 });
 
+test("statusCommand：删除行不再输出（Model-Roles/Trust/Agent Running——2026-12 信息降噪整改）", async () => {
+	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
+	const out = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		trust: "admin",
+	}), "/status");
+	assert.ok(!out.includes("Model-Roles"), "Model-Roles 行已删除");
+	assert.ok(!out.includes("Trust:"), "Trust 行已删除");
+	assert.ok(!out.includes("Agent Running"), "Agent Running 行已删除（命令直答不经 LLM 是既定事实，不再占行）");
+});
+
+test("statusCommand：全量注入时按目标格式逐行输出且顺序固定（2026-12 整改）", async () => {
+	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
+	const out = await cmd.execute(fakeCtx({
+		session: statusSession({ usage: { tokens: 0, contextWindow: 204800, percent: 0 } }),
+		appVersion: () => "1.0.6 (757cc83)",
+		stats: () => ({ sessions: 1, pending: 1 }),
+		platformStatus: () => "企业微信智能机器人（WebSocket，已连接）",
+		platformLine: () => "Linux arm64 · 服务: daemon · 沙箱: bwrap（文件系统围栏 ✓ · 进程隔离 ✓ · 网络共享宿主）",
+		sandboxStatus: () => "bwrap（grants: 0，net: on）",
+		tasks: () => "无进行中工作单",
+		selfRepairStatus: () => "空闲",
+		gatewayStatus: () => "未启用",
+		backendStatus: async () => "local",
+	}), "/status");
+	const expected = [
+		/Session ID:\s+20261129_091733_ab12cd34/,
+		/Created:\s+未知/,
+		/Last Activity:\s+未知/,
+		/Model:\s+magpie\/m1/,
+		/Version:\s+1\.0\.6 \(757cc83\)/,
+		/Context:\s+0 \/ 204,800 \(0%\)/,
+		/会话: 1 个活跃 \/ 1 条排队/,
+		/Connected Platforms:/,
+		/企业微信智能机器人/,
+		/Platform:\s+Linux arm64/,
+		/Sandbox:\s+bwrap/,
+		/Tasks:\s+无进行中工作单/,
+		/Self-Repair:\s+空闲/,
+		/Gateway:\s+未启用/,
+		/Backend:\s+local/,
+	];
+	let cursor = -1;
+	for (const pattern of expected) {
+		const at = out.split("\n").findIndex((line, i) => i > cursor && pattern.test(line));
+		assert.ok(at >= 0, `应含且晚于上一行：${pattern}`);
+		cursor = at;
+	}
+});
+
 test("statusCommand：注入 selfRepairStatus 输出 Self-Repair 行，未注入省略（BRD-012 R7）", async () => {
 	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
 	const out = await cmd.execute(fakeCtx({
@@ -257,32 +306,52 @@ test("statusCommand：注入 selfRepairStatus 输出 Self-Repair 行，未注入
 	assert.ok(!plain.includes("Self-Repair"), "未注入 selfRepairStatus 不应出现占位行");
 });
 
-test("statusCommand：Model-Roles 行三态（有效/无效/未配置），未注入省略（多模型自适应切换 + fallback）", async () => {
+test("statusCommand：Model 行解析 failover 虚拟模型为真实主/回退模型名（2026-12 整改）", async () => {
 	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
-	// 双角色有效
-	const healthy = await cmd.execute(fakeCtx({
+	const failoverVirtual = { provider: "minipibot", id: "failover" } as BotModel;
+	// 会话模型 = failover 虚拟模型 + 宿主注入解析结果 → 主模型名 + fallback 追加
+	const resolved = await cmd.execute(fakeCtx({
 		session: statusSession(),
-		roleModels: () => ({ vision: "minimax/vision-1", imageGen: "minimax/img-1", fallback: "other/fb-1", review: "minimax/review-1", visionValid: true, imageGenReady: true, fallbackValid: true, reviewValid: true }),
+		currentModel: () => failoverVirtual,
+		statusModels: () => ({ primary: "gpt-prov/gpt-x", fallback: "gpt-prov/gpt-y" }),
 	}), "/status");
-	assert.match(healthy, /Model-Roles: vision=minimax\/vision-1 · imageGen=minimax\/img-1 · fallback=other\/fb-1 · review=minimax\/review-1/);
-	// vision 无效（目录无此模型/未声明 image）与 imageGen 未生效（media.enabled=false 等）标注
-	const degraded = await cmd.execute(fakeCtx({
+	assert.match(resolved, /Model:\s+gpt-prov\/gpt-x, fallback gpt-prov\/gpt-y/);
+	assert.ok(!resolved.includes("minipibot/failover"), "绝不输出占位字面量 minipibot/failover");
+	// 虚拟模型但宿主未注入解析结果（异常形态）→ unknown，同样不给占位字面量
+	const unresolved = await cmd.execute(fakeCtx({
 		session: statusSession(),
-		roleModels: () => ({ vision: "minimax/vision-x", imageGen: "minimax/img-x", fallback: "other/fb-x", review: "minimax/review-x", visionValid: false, imageGenReady: false, fallbackValid: false, reviewValid: false }),
+		currentModel: () => failoverVirtual,
 	}), "/status");
-	assert.match(degraded, /vision=minimax\/vision-x（无效/);
-	assert.match(degraded, /imageGen=minimax\/img-x（未生效/);
-	assert.match(degraded, /fallback=other\/fb-x（无效/);
-	assert.match(degraded, /review=minimax\/review-x（无效/);
-	// 键未配置
-	const unset = await cmd.execute(fakeCtx({
+	assert.match(unresolved, /Model:\s+unknown/);
+	assert.ok(!unresolved.includes("minipibot/failover"));
+	// /model 显式切到物理模型（绕过转移）→ 直接显示该模型，不追加 fallback
+	const explicit = await cmd.execute(fakeCtx({
 		session: statusSession(),
-		roleModels: () => ({ vision: undefined, imageGen: undefined, fallback: undefined, review: undefined, visionValid: false, imageGenReady: false, fallbackValid: false, reviewValid: false }),
+		getSelectedModel: () => fakeModel,
+		currentModel: () => failoverVirtual,
+		statusModels: () => ({ primary: "gpt-prov/gpt-x", fallback: "gpt-prov/gpt-y" }),
 	}), "/status");
-	assert.match(unset, /vision=未配置（图片走附件流程） · imageGen=未配置 · fallback=未配置 · review=未配置/);
-	// 未注入 roleModels（CLI 终端等）→ 无该行（回归钉）
-	const plain = await cmd.execute(fakeCtx({ session: statusSession() }), "/status");
-	assert.ok(!plain.includes("Model-Roles"), "未注入 roleModels 不应出现占位行");
+	assert.match(explicit, /Model:\s+magpie\/m1/);
+	assert.ok(!explicit.includes("fallback"), "显式物理模型无 fallback 段");
+	// 无会话模型 → unknown
+	const none = await cmd.execute(fakeCtx({
+		session: statusSession(),
+		currentModel: () => undefined,
+	}), "/status");
+	assert.match(none, /Model:\s+unknown/);
+});
+
+test("formatStatusModelLine：default+fallback 正常与缺省 unknown（纯函数单点）", () => {
+	const failover = { primary: "gpt-prov/gpt-x", fallback: "gpt-prov/gpt-y" };
+	// failover 虚拟模型：default+fallback 正常形态
+	assert.equal(formatStatusModelLine({ provider: "minipibot", id: "failover" } as BotModel, failover), "gpt-prov/gpt-x, fallback gpt-prov/gpt-y");
+	// failover 虚拟模型但解析结果缺失 → unknown
+	assert.equal(formatStatusModelLine({ provider: "minipibot", id: "failover" } as BotModel, undefined), "unknown");
+	// 物理模型直显；显式解析结果不越权覆盖物理模型显示
+	assert.equal(formatStatusModelLine({ provider: "magpie", id: "m1" } as BotModel, failover), "magpie/m1");
+	// 无模型 → unknown
+	assert.equal(formatStatusModelLine(undefined, failover), "unknown");
+	assert.equal(formatStatusModelLine(undefined, undefined), "unknown");
 });
 
 test("命令注册表：默认注册表含 /status，经真实 router 直答并注入 stats/platformStatus", async () => {

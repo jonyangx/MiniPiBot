@@ -76,7 +76,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	log.init({ dir: path.join(config.stateDir, "logs"), level: envLogLevel(), maxBytes: config.logMaxBytes, maxFiles: config.logFiles });
 	const appVersion = readAppVersion(config.repoDir);
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
-	const { modelRuntime, model } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
+	const { modelRuntime, model, failover } = await createBotRuntime(config, apiKey, { inMemoryModelStore: true });
 	const username = os.userInfo().username || "operator";
 	// R5.1：--fresh = 全新会话（独立 chatKey，不续接历史）；--model/--thinking = 启动预设（等价会话内 /model //thinking 语义）。
 	const chatKey = opts.fresh ? `local:u:${username}:fresh:${Date.now()}` : `local:u:${username}`;
@@ -155,6 +155,8 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		timeoutMs: config.turnTimeoutMs,
 		modelRuntime,
 		configuredModels: () => configuredModelList(config),
+		// /status Model 行：failover 虚拟模型的主/回退展示名（注册点解析；未注册不注入）。
+		statusModels: failover ? () => failover : undefined,
 		sessionMaxBytes: config.sessionMaxBytes,
 		commands: [...defaultCommands(), skillCommand(skillReflection, config, skillEvolution), correctionCommand(corrections), commitmentCommand(commitments), evolutionCommand(config, taskReflectionExtras(taskReflection))],
 		platformStatus: () => "终端（本机 REPL）",
