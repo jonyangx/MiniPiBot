@@ -273,6 +273,12 @@ test("刷新已安装本地目录扩展，缓存清理失败不否定已就绪�
 	fs.writeFileSync(manifest, JSON.stringify({ [SDK_PACKAGE]: sdkSpec(sdk), [MEMORY_PACKAGE]: memorySpec }));
 	await installRuntime(dir, { manifest, sources: [extension] });
 	const previous = currentRuntime(dir);
+	// 装配级断言（2026-12-21 /update E404 实发，公司镜像缺 @amaster.ai scope）：
+	// stage 必须钉死清单公共 scope 的 packument 来源，机器 registry 漂移不得改变运行时解析。
+	assert.match(
+		fs.readFileSync(path.join(previous!, ".npmrc"), "utf8"),
+		/^@amaster\.ai:registry=https:\/\/registry\.npmjs\.org\/$/m,
+	);
 	fs.writeFileSync(manifest, JSON.stringify({ [SDK_PACKAGE]: sdkSpec(nextSdk), [MEMORY_PACKAGE]: memorySpec }));
 	const remove = fs.rmSync.bind(fs);
 	const cleanup = t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
