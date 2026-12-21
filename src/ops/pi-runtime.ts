@@ -160,6 +160,22 @@ function runtimeEnv(stateDir: string): NodeJS.ProcessEnv {
 	return env;
 }
 
+/** 运行时清单内的公共 scoped 包钉死从 registry.npmjs.org 解析 packument。
+ * 判据（2026-12-21 /update 实发）：公司镜像 wnpm 无 @amaster.ai scope，运行时安装的
+ * `npm install` 以机器 registry 解析 packument 直接 404（E404 @amaster.ai/pi-memory
+ * not found）——tarball 侧早有 NPM_CONFIG_REPLACE_REGISTRY_HOST=never 钉死（上方
+ * runtimeEnv 注释记录的同型事故），packument 侧同口径钉死：行为不随机器 npm 配置漂移。
+ * 只钉死清单已知公共 scope；仅存在于机器内网 registry 的私有包不在此列，仍按机器配置
+ * 解析——绝不按 manifest 任意推导，防止把私有包错误改指公网。 */
+const RUNTIME_PUBLIC_REGISTRY = "https://registry.npmjs.org/";
+const RUNTIME_PINNED_SCOPES = ["@amaster.ai", "@anthropic-ai", "@earendil-works"] as const;
+
+/** 写入 stage 级 .npmrc（npm 以 cwd=stage 读取，覆盖机器 user 级 scope 映射）。 */
+function writeStageNpmrc(stage: string): void {
+	fs.writeFileSync(path.join(stage, ".npmrc"),
+		`${RUNTIME_PINNED_SCOPES.map((scope) => `${scope}:registry=${RUNTIME_PUBLIC_REGISTRY}`).join("\n")}\n`);
+}
+
 const VERIFY_RUNTIME = `
 import { pathToFileURL } from 'node:url';
 const sdk = await import(pathToFileURL(process.argv[1]));
@@ -313,6 +329,7 @@ export async function installRuntime(
 	let activated = false;
 	try {
 		writeJsonAtomic(path.join(stage, "package.json"), { name: "minipibot-pi-runtime", version: "1.0.0", private: true, dependencies });
+		writeStageNpmrc(stage);
 		const env = runtimeEnv(stateDir);
 		// npm 从 cwd 推导本地项目路径，锁文件里的依赖路径保持相对路径。
 		// BRD-002 R1：本地来源（tarball/目录）经 npm install --save 装入，npm 以包内真实
