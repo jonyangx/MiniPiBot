@@ -391,6 +391,49 @@ function updateFixture(root: string) {
 	return { deps, stateDir, repoDir, installDir, executable, modules, counters: () => ({ installs, builds }) };
 }
 
+test("runUpdate R7.4：预构建产物命中跳过本地编译；fallback 回退编译（两种来源都过冒烟）", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-pre-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	// 产物源 gate 是 env 驱动（未配置 = 行为不变，既有用例已覆盖）——注入 fake 也需配置非空值。
+	const envKey = "MINIPIBOT_UPDATE_ARTIFACT_URL";
+	const prevBase = process.env[envKey];
+	process.env[envKey] = "https://artifacts.example.com/minipibot";
+	t.after(() => {
+		if (prevBase === undefined) delete process.env[envKey];
+		else process.env[envKey] = prevBase;
+	});
+	// 命中路径：fetchPrebuilt 落盘产物 → builds === 0、部署位为预构建内容
+	const hit = updateFixture(root);
+	hit.deps.verifyRestart = true;
+	hit.deps.restart = async () => {
+		assert.equal(await beginPendingUpdateBoot(hit.stateDir), "candidate");
+		assert.equal(await confirmPendingUpdateBoot(hit.stateDir), true);
+	};
+	hit.deps.fetchPrebuilt = async (opts) => {
+		const candidate = path.join(opts.stageDir, "minipibot");
+		writeFileSync(candidate, "prebuilt-bin");
+		return { candidate };
+	};
+	assert.match(await runUpdate(hit.deps), /服务已通过启动验证/);
+	assert.equal(readFileSync(hit.executable, "utf8"), "prebuilt-bin", "部署位应为预构建产物");
+	assert.deepEqual(hit.counters(), { installs: 1, builds: 0 }, "命中预构建——零本地编译");
+
+	// fallback 路径：产物源不可用 → warn 回退本地编译（能力零回退）
+	const root2 = mkdtempSync(path.join(tmpdir(), "mpb-update-pre2-"));
+	t.after(() => rmSync(root2, { recursive: true, force: true }));
+	const miss = updateFixture(root2);
+	miss.deps.verifyRestart = true;
+	miss.deps.restart = async () => {
+		assert.equal(await beginPendingUpdateBoot(miss.stateDir), "candidate");
+		assert.equal(await confirmPendingUpdateBoot(miss.stateDir), true);
+	};
+	miss.deps.fetchPrebuilt = async () => ({ fallback: "产物源不可用（minipibot 非 2xx）" });
+	const reply = await runUpdate(miss.deps);
+	assert.match(reply, /预构建产物不可用/);
+	assert.equal(readFileSync(miss.executable, "utf8"), "candidate", "回退后部署位为本地编译产物");
+	assert.deepEqual(miss.counters(), { installs: 1, builds: 1 }, "fallback 走原编译路径");
+});
+
 test("runUpdate repairs an unverified same-HEAD install and releases its lock before boot", async (t) => {
 	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));

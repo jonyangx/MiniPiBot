@@ -9,6 +9,7 @@
  * 并发：执行类请求经跨协议共享并发槽（GatewayConcurrency），槽满回 -32000 busy。
  */
 import { randomUUID } from "node:crypto";
+import { callerEffectiveSkills } from "../callers.ts";
 import type { CapabilityCatalog } from "../catalog.ts";
 import type { GatewayConcurrency } from "../concurrency.ts";
 import type { GatewayProtocolAdapter, GatewayRequestContext } from "./types.ts";
@@ -96,23 +97,27 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 		}
 	};
 
-	const agentCard = (endpoint: string) => ({
-		name: "minipibot",
-		description: "MiniPiBot A2A server. Only the skills listed here are callable. Send message text as: 'skill <name> <instruction>'. Script skills run their fixed script (no arguments); prompt skills answer the instruction with a one-shot no-tools LLM turn.",
-		url: endpoint,
-		version: opts.version,
-		capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
-		defaultInputModes: ["text"],
-		defaultOutputModes: ["text"],
-		skills: skills.map((id) => ({
-			id,
-			name: id,
-			description: catalog.describe(id),
-			inputModes: ["text"],
-			outputModes: ["text"],
-			tags: ["minipibot"],
-		})),
-	});
+	/** agent card 按 caller 投影（R7.1）：named caller 配置 skills 子集时只列生效名单；匿名/公共 token 看协议全名单。 */
+	const agentCard = (endpoint: string, caller: GatewayRequestContext["caller"]) => {
+		const visible = callerEffectiveSkills(caller, skills);
+		return {
+			name: "minipibot",
+			description: "MiniPiBot A2A server. Only the skills listed here are callable. Send message text as: 'skill <name> <instruction>'. Script skills run their fixed script (no arguments); prompt skills answer the instruction with a one-shot no-tools LLM turn.",
+			url: endpoint,
+			version: opts.version,
+			capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+			defaultInputModes: ["text"],
+			defaultOutputModes: ["text"],
+			skills: visible.map((id) => ({
+				id,
+				name: id,
+				description: catalog.describe(id),
+				inputModes: ["text"],
+				outputModes: ["text"],
+				tags: ["minipibot"],
+			})),
+		};
+	};
 
 	const saveTask = (id: string, contextId: string, state: "completed" | "failed", text: string): A2aTask["result"] => {
 		const task: A2aTask["result"] = {
@@ -131,8 +136,10 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 		return task;
 	};
 
-	/** message/send 主体：skill 白名单 → 占并发槽 → 分流执行 → 终态 Task。 */
+	/** message/send 主体：skill 白名单（按 caller 投影）→ 占并发槽 → 分流执行 → 终态 Task。 */
 	const handleSend = async (ctx: GatewayRequestContext, rpcId: string | number | null, message: unknown): Promise<void> => {
+		// R7.1 投影：named caller 的生效名单（越权与名单外同路径拒绝，文案只回显生效名单）。
+		const allowed = callerEffectiveSkills(ctx.caller, skills);
 		const text = typeof message === "object" && message !== null
 			? String((message as { parts?: unknown }).parts && Array.isArray((message as { parts: unknown[] }).parts)
 				? ((message as { parts: Array<{ kind?: string; text?: unknown }> }).parts.find((p) => p?.kind === "text" && typeof p.text === "string")?.text ?? "")
@@ -141,14 +148,14 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 		const match = SKILL_MSG_RE.exec(text.trim());
 		if (!match) {
 			respondJson(ctx, 200, rpcError(rpcId, -32602,
-				`消息文本须为 'skill <name> <指令>'（name 限 agent card skills 列表）；当前暴露：${skills.join(", ") || "（空）"}`));
+				`消息文本须为 'skill <name> <指令>'（name 限 agent card skills 列表）；当前暴露：${allowed.join(", ") || "（空）"}`));
 			return;
 		}
 		const name = match[1] ?? "";
 		const instruction = (match[2] ?? "").trim();
-		if (!skills.includes(name)) {
+		if (!allowed.includes(name)) {
 			respondJson(ctx, 200, rpcError(rpcId, -32602,
-				`skill「${name}」不在 A2A 暴露名单（MINIPIBOT_A2A_SKILLS）；可调用：${skills.join(", ") || "（空）"}`));
+				`skill「${name}」不在 A2A 暴露名单（MINIPIBOT_A2A_SKILLS）；可调用：${allowed.join(", ") || "（空）"}`));
 			return;
 		}
 		const resolution = catalog.resolve(name);
@@ -213,7 +220,7 @@ export function createA2aAdapter(opts: A2aAdapterOptions): GatewayProtocolAdapte
 					const proto = forwardedProto(ctx.req.headers["x-forwarded-proto"]) ?? "http";
 					return `${proto}://${safeHost}`;
 				})();
-				respondJson(ctx, 200, JSON.stringify(agentCard(endpoint)));
+				respondJson(ctx, 200, JSON.stringify(agentCard(endpoint, ctx.caller)));
 				return;
 			}
 			if (ctx.req.method !== "POST") {

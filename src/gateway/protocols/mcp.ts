@@ -12,6 +12,7 @@
  * 版本声明门禁（-32022 + supported/requested）、server/discover 宿主直答、现代请求响应注入
  * resultType/ttlMs/cacheScope 缓存提示；legacy（initialize 握手）请求行为逐字节不变。
  */
+import { callerEffectiveSkills } from "../callers.ts";
 import type { CapabilityCatalog } from "../catalog.ts";
 import type { GatewayConcurrency } from "../concurrency.ts";
 import type { GatewayProtocolAdapter, GatewayRequestContext } from "./types.ts";
@@ -207,11 +208,14 @@ export function createMcpAdapter(opts: McpAdapterOptions): GatewayProtocolAdapte
 			}
 			// 无状态模式：每请求一个 McpServer + transport（官方 stateless 形态；注册时即读盘，
 			// 名单内 skill 更新免重启生效——BRD-015 R3.1 变更感知）。
+			// R7.1 投影：named caller 配置 skills 子集时只注册生效名单（tools/list 与
+			// tools/call 同视野——名单外工具 SDK 回 not found，不泄漏存在性）。
+			const visibleSkills = callerEffectiveSkills(ctx.caller, opts.skills);
 			const server = new McpServer(
 				{ name: "minipibot", version: opts.version },
 				{ capabilities: { tools: {}, ...(opts.exposePrompts ? { prompts: {} } : {}) } },
 			);
-			for (const name of opts.skills) {
+			for (const name of visibleSkills) {
 				const initial = opts.catalog.resolve(name);
 				const kind = initial?.kind;
 				// 名单内但本地不可解析（SKILL.md 缺失/脚本漂移）：注册为占位工具，
