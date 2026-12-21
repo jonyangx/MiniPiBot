@@ -207,6 +207,55 @@ export function registerFailoverModel(
 }
 
 /**
+ * 会话 JSONL 自愈（2026-12-21 实发缺陷）：content 数组中 {type:"text"} 缺 text 键的
+ * 损坏 part（历史上工具结果 text:undefined 序列化丢键产生）会让 SDK 侧 token 估算器
+ * 抛 undefined.length——该会话此后每一轮都在请求组装前崩掉（"本轮未得到有效回复"）。
+ * SDK 恢复层只兜 content==null，不兜 part 缺字段；宿主在 continueRecent 前净化：
+ * 缺 text 的 text part 补占位文本（原子替换）。只处理有损坏的文件，正常文件零开销。
+ */
+function sanitizeSessionTranscript(dir: string): void {
+	try {
+		const files = fs.readdirSync(dir).filter((name) => name.endsWith(".jsonl")).sort();
+		for (const name of files) {
+			const file = path.join(dir, name);
+			let raw: string;
+			try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
+			if (!raw.includes('"type":"text"')) continue; // 快速路径：无 text part
+			const lines = raw.split("\n");
+			let mutated = false;
+			for (let i = 0; i < lines.length; i++) {
+				if (!lines[i] || !lines[i].includes('"type":"text"')) continue;
+				let entry: Record<string, unknown>;
+				try { entry = JSON.parse(lines[i] as string) as Record<string, unknown>; } catch { continue; }
+				const message = entry.message as Record<string, unknown> | undefined;
+				const content = message?.content;
+				if (!Array.isArray(content)) continue;
+				let dirty = false;
+				for (const part of content) {
+					if (part && typeof part === "object" && (part as Record<string, unknown>).type === "text"
+						&& typeof (part as Record<string, unknown>).text !== "string") {
+						(part as Record<string, unknown>).text = "（内容缺失——历史损坏 part 已自愈）";
+						dirty = true;
+					}
+				}
+				if (dirty) {
+					lines[i] = JSON.stringify(entry);
+					mutated = true;
+				}
+			}
+			if (mutated) {
+				const tmp = `${file}.heal.tmp`;
+				fs.writeFileSync(tmp, lines.join("\n"), "utf8");
+				fs.renameSync(tmp, file);
+				log.warn(`[session] 损坏 toolResult part 已自愈：${file}`);
+			}
+		}
+	} catch (err) {
+		log.warn("[session] transcript 自愈扫描失败（不阻塞会话恢复）:", (err as Error).message);
+	}
+}
+
+/**
  * 每个会话一个私有目录的持久 JSONL（多轮对话跨 TTL/重启存续）。
  * 超过 sessionMaxBytes 轮转为 chat.old（仅保留一份），有界磁盘占用。
  * onRotate：BRD-017 R3 轮转血缘回调（宿主会话索引记 lineage）——仅在发生轮转时调用。
@@ -221,6 +270,7 @@ export async function openChatSessionManager(
 	const dir = path.join(config.stateDir, "sessions", sanitizeId(chatKey));
 	fs.mkdirSync(dir, { recursive: true });
 	if (fresh) return SessionManager.create(config.stateDir, dir);
+	sanitizeSessionTranscript(dir);
 	// SDK 使用时间戳/UUID 文件名，必须检查实际 getSessionFile()。
 	const manager = SessionManager.continueRecent(config.stateDir, dir);
 	const file = manager.getSessionFile();

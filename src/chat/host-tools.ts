@@ -364,7 +364,11 @@ export function createCronjobManageTool(deps: {
 			const input = params && typeof params === "object" ? params as Record<string, unknown> : {};
 			if (!input.op) return { content: [{ type: "text" as const, text: "参数无效：需要 op（create/list/get/update/trial/request_enable/pause/resume/remove/cancel_draft/cancel_run/history/request_retry）。" }], details: undefined };
 			const reply = await deps.manage({ owner: deps.owner, botId: deps.botId, chatKey: deps.chatKey, isTerminal: deps.isTerminal }, input);
-			return { content: [{ type: "text" as const, text: reply }], details: undefined };
+			// 防线：manage 隐式 undefined（如 switch 落空）不得产出 {type:"text"} 无 text 键的
+			// 损坏 toolResult——那种 part 落会话 JSONL 后，SDK 恢复历史会抛 undefined.length，
+			// 之后该会话每一轮都在调用前崩掉（2026-12-21 实发）。fail-closed 兜底文本。
+			const text = typeof reply === "string" ? reply : `内部错误：工作流管理器返回了 ${reply === undefined ? "undefined" : `非字符串（${typeof reply}）`}。`;
+			return { content: [{ type: "text" as const, text }], details: undefined };
 		},
 	};
 }
