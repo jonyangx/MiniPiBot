@@ -638,7 +638,7 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 					if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有可固化的固定脚本。`;
 					if (outcome.status === "preview") {
 						return [
-							`固定脚本「${name}」\n${formatApprovalCommand(outcome.script!)}`,
+							`固定脚本「${name}」（入口：${outcome.entry?.relative ?? "script"}）\n${formatApprovalCommand(outcome.script!)}`,
 							"授权后，管理员会话可按来源路径和脚本哈希复用此脚本。脚本可能读写文件、启动进程或访问网络。",
 							`确认授权 /skill solidify ${name} ${outcome.scriptHash}`,
 							`替换旧授权 /skill solidify ${name} ${outcome.scriptHash} --refresh`,

@@ -9,7 +9,7 @@ import { managedApprovalReply } from "./approval-cards.ts";
 import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
-import { adoptedSkillsPrompt, resolveExecutableSkillScript, type SkillReflection } from "./skill-reflection.ts";
+import { adoptedSkillsPrompt, resolveExecutableSkillScriptEntry, type SkillReflection } from "./skill-reflection.ts";
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
@@ -473,7 +473,9 @@ export async function createChatResource(
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
 				authorize: opts.authorize,
-				resolveScript: (name) => resolveExecutableSkillScript(config, name),
+				// 记录形态解析（含入口信息）：python 固定脚本入口（scripts/cli.py）按真实文件执行；
+				// shell 入口行为不变（字符串/对象形态同走 executeShellScript）。
+				resolveScript: (name) => resolveExecutableSkillScriptEntry(config, name),
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,

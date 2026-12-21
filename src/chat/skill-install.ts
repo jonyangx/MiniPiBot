@@ -7,10 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/config.ts";
-import { safeOpenAsyncNoFollow, scriptFileExt } from "../infra/platform.ts";
+import { safeOpenAsyncNoFollow } from "../infra/platform.ts";
 import { ICON } from "./ui.ts";
 import { log } from "../infra/logger.ts";
-import { parseSkillFrontmatter } from "./skill-reflection.ts";
+import { parseSkillFrontmatter, resolveSkillScriptEntry } from "./skill-reflection.ts";
 
 const execFileP = promisify(execFile);
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -123,7 +123,14 @@ export async function installSkillPackage(config: AppConfig, skill: SkillPackage
 
 	const { name, description, fingerprint, files } = skill;
 	log.info("[skill-install] installed", { name, files: files.size });
-	const hasScript = files.has(`script.${scriptFileExt()}`) || files.has("script.sh");
+	// 固定脚本入口判定与固化/执行链同源（resolveSkillScriptEntry 单点）：
+	// 根目录约定入口（script.<ext>/script.sh）优先，scripts/cli.py（或 scripts/ 下唯一 .py）兜底。
+	const hasScript = resolveSkillScriptEntry(
+		(relative) => files.has(relative),
+		() => [...files.keys()]
+			.map((file) => /^scripts\/([^/]+)$/.exec(file)?.[1] ?? "")
+			.filter((base) => base.endsWith(".py")),
+	) !== undefined;
 	return [
 		`${ICON.ok} 装好了，已校验可用。`,
 		`${ICON.location} 位置：skills/${name}/`,
