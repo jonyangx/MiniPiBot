@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""orca-tasks — 按日期/状态查询 Orca 编排任务详情（orca skill 的查询封装）。
+''''exec python3 -- "$0" "$@" # '''
+# 上一行是 sh/python 双语守护（同 orca-help）：sh/bash 直调本文件时 exec 重跑
+# python3——没有它 bash 会把下方 docstring 当命令执行并以用法错退出码收场（2026-12-21
+# 对抗评审 M5）。注意它是模块首个语句——__doc__ 恒为该行而非下方用法文本，因此 -h
+# 输出走显式 USAGE 常量，不能 print(__doc__)。
+USAGE = """orca-tasks — 按日期/状态查询 Orca 编排任务详情（orca skill 的查询封装）。
 
-背景:orca CLI 的 task-list 只有 --status 服务端过滤、run-list 无任何过滤,
-且两条命令都不暴露日期参数——「查当天/指定日期的任务」必须客户端过滤。
+背景:orca CLI 无日期过滤 API——task-list 需绑定 --run(--status/--ready 为仅有的
+服务端过滤),run-list 仅 --limit/--cursor 翻页(--full 才带时间戳,行内 status 恒
+null,run 级预滤经实证不可行)——「查当天/指定日期的任务」必须客户端过滤。
 本脚本封装完整链路:遍历 run-list(跳过 legacy 伪 run)→ 逐 run task-list
 → 按 created_at 本地日期与状态过滤 → 汇总输出(人或 --json)。
 
@@ -167,7 +173,7 @@ def parse_args(argv):
             opts["json"] = True
             i += 1
         elif a in ("-h", "--help"):
-            print(__doc__.strip())
+            print(USAGE.strip())
             sys.exit(0)
         else:
             raise UsageError(f"未知参数:{a}(--help 查看用法)")

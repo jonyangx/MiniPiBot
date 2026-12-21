@@ -172,3 +172,7 @@ bin/minipibot
 
 # skill 运行时缓存（orca-help 等脚本自动再生）
 skills/*/cache/
+
+# Python 字节码缓存（skill 脚本 py_compile / 宿主安装器带入，M9 2026-12-21）
+__pycache__/
+*.pyc
