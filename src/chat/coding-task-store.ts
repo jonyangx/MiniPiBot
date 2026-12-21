@@ -92,6 +92,10 @@ export interface CodingTaskRecord {
 	owner: string;
 	title: string;
 	goal: string;
+	/** BRD-040 R5：执行引擎名（缺省 pi）与跟踪模式（full=含文件 sha/检查点；lite=外部引擎仅元信息）。 */
+	engine?: string;
+	trackMode?: "full" | "lite";
+	lastPhase?: string;
 	plan?: string;
 	workspaceRoot: string;
 	workspaceAlias?: string;
@@ -434,6 +438,8 @@ export class CodingTaskStore {
 		plan?: string;
 		workspaceRoot: string;
 		workspaceAlias?: string;
+		engine?: string;
+		trackMode?: "full" | "lite";
 	}): Promise<CodingTaskRecord> {
 		const now = this.now();
 		const goal = clampChars(input.goal, GOAL_MAX_CHARS);
@@ -444,6 +450,8 @@ export class CodingTaskStore {
 			owner: input.owner,
 			title: input.goal.trim().split("\n")[0].slice(0, TITLE_MAX_CHARS) || "编码任务",
 			goal,
+			...(input.engine ? { engine: input.engine } : {}),
+			...(input.trackMode ? { trackMode: input.trackMode } : {}),
 			...(input.plan ? { plan: clampChars(input.plan, PLAN_MAX_CHARS) } : {}),
 			workspaceRoot: input.workspaceRoot,
 			...(input.workspaceAlias ? { workspaceAlias: input.workspaceAlias } : {}),
@@ -529,8 +537,9 @@ export class CodingTaskStore {
 		};
 	}
 
-	finish(record: CodingTaskRecord, input: { status: CodingTaskStatus; verification?: string; acceptance?: CodingTaskRecord["acceptance"]; remaining?: string; unverifiedRuntime?: boolean }): void {
+	finish(record: CodingTaskRecord, input: { status: CodingTaskStatus; verification?: string; acceptance?: CodingTaskRecord["acceptance"]; remaining?: string; unverifiedRuntime?: boolean; lastPhase?: string }): void {
 		record.status = input.status;
+		if (input.lastPhase) record.lastPhase = input.lastPhase;
 		if (input.verification) record.verification = clampChars(input.verification, SUMMARY_MAX_CHARS);
 		if (input.acceptance) {
 			record.acceptance = input.acceptance;

@@ -6,7 +6,7 @@
    与审批 seq 编号空间无关（D9——卡片措辞明确区分「问题」与「审批」，降低误答）。
  - 渲染产物在推送前经 redact 单源脱敏（调用方负责——本模块保持纯函数无依赖）。
  */
-import { ICON } from "./ui.ts";
+import { channelTag, ICON } from "./ui.ts";
 
 export interface ClarifyCardInfo {
 	id: string;
@@ -32,7 +32,7 @@ function remainLabel(expiresAt: number, now: number): string {
 /** 渲染问题卡（markdown 文本；与审批卡同族形态）。 */
 export function renderClarifyCard(info: ClarifyCardInfo, now = Date.now()): string {
 	const lines: string[] = [];
-	lines.push(`${ICON.question} 编码任务问题 · ${clarifyShortId(info.id)}`);
+	lines.push(`${ICON.question} ${channelTag("claude")} 编码任务问题 · ${clarifyShortId(info.id)}`);
 	if (info.context?.trim()) lines.push(`背景：${info.context.trim()}`);
 	lines.push("");
 	lines.push(info.question.trim());

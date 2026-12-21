@@ -411,6 +411,7 @@ export function saveReceipt(config: AppConfig, report: string): string | undefin
 export async function withPostCodingReview(deps: CodeReviewDeps, result: { status: string; text: string }, opts: CodeReviewOptions = {}): Promise<string> {
 	if (!deps.config.reviewAfterCoding || result.status !== "ok") return result.text;
 	try {
+		opts.onProgress?.(`${ICON.search} [评审] 独立代码评审中`);
 		const report = await runCodeReview(deps, "", { ...opts, signal: opts.signal });
 		return `${result.text}\n\n---\n${ICON.agent} 代码评审（编码验证后自动触发，review.afterCoding）\n\n${report}`;
 	} catch (error) {

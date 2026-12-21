@@ -137,6 +137,34 @@ test("orca-tasks：fake CLI 注入全链路（日期/状态/多 run/legacy/默�
 	assert.match(bad.stderr, /--date 仅接受/);
 });
 
+test("orca-tasks：bash 直调 polyglot 守护 + -h 走 USAGE 常量（对抗评审 M5 回归 2026-12-21）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-orca-tasks-pg-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fake = makeFakeOrca(dir);
+	const baseEnv = { ...process.env, TZ: "Asia/Shanghai", ORCA_BIN: fake };
+
+	// bash 直调（不经 shebang）：line 2 polyglot exec 重跑 python3，行为与直跑一致。
+	// 修复前 bash 把 docstring 当命令执行、以用法错退出码收场（撞 exit 2 语义）。
+	const sh = spawnSync("bash", [SCRIPT, "--date", "2026-11-27", "--status", "running", "--json"], {
+		cwd: REPO, encoding: "utf8", timeout: 30_000, env: baseEnv,
+	});
+	assert.equal(sh.status, 0, `bash 直调应 exit 0:${sh.stderr}`);
+	const doc = JSON.parse(sh.stdout) as JsonDoc;
+	assert.deepEqual(doc.runs[0]?.tasks.map((x) => x.id), ["t_utcnight"]);
+
+	// -h 打印用法文档而非 polyglot 残片——polyglot 行是模块首个语句（__doc__ 被它
+	// 占据），print(__doc__) 只会打出 'exec …（orca-help 修复前实况），用法文本必须
+	// 走显式 USAGE 常量。
+	for (const argv of [[python3!, SCRIPT, "--help"], ["bash", SCRIPT, "--help"]]) {
+		const h = spawnSync(argv[0]!, argv.slice(1), {
+			cwd: REPO, encoding: "utf8", timeout: 30_000, env: baseEnv,
+		});
+		assert.equal(h.status, 0, `${argv[0]} --help 应 exit 0:${h.stderr}`);
+		assert.match(h.stdout, /用法:\n {2}orca-tasks \[--date/);
+		assert.ok(!h.stdout.includes("'exec python3"), "-h 不得打出 polyglot 残片");
+	}
+});
+
 test("orca-tasks：CLI 全失败给可读原因并 exit 1", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-orca-tasks-err-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

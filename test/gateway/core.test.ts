@@ -161,3 +161,51 @@ test("R6：doctor 体检——非 loopback 无 token / 端口冲突 / 坏 skill 
 	const emptySkills = gatewayDoctorChecks({ ...config, a2aServerPort: 41241, a2aServerBind: "127.0.0.1", a2aServerToken: "k", a2aSkills: [], gatewaySkills: [], mcpServerPort: 0 });
 	assert.ok(emptySkills.some((c) => c.id === "gateway-a2a-skills" && c.status === "warn"));
 });
+
+test("R7.1：doctor 多 caller 体检——非法 error / tokenEnv 未设 warn / skills 交集空 warn / 未启用不生效提示", async (t) => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const path = await import("node:path");
+	const { gatewayDoctorChecks } = await import("../../src/gateway/doctor.ts");
+	const { fakeConfig } = await import("../helpers.ts");
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-gw-doc-caller-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const envKey = "MINIPIBOT_GATEWAY_CALLERS";
+	const prev = process.env[envKey];
+	const setEnv = (v: string | undefined): void => {
+		if (v === undefined) delete process.env[envKey];
+		else process.env[envKey] = v;
+	};
+	t.after(() => setEnv(prev));
+
+	// 未启用 + 已配置 → warn（配置不生效）
+	setEnv('[{"name":"ci","tokenEnv":"X"}]');
+	const off = gatewayDoctorChecks({ ...config, a2aServerPort: 0, mcpServerPort: 0 });
+	assert.ok(off.some((c) => c.id === "gateway-callers-inactive" && c.status === "warn"), "未启用应提示不生效");
+
+	// 启用 + 非法 JSON → error（启用时该配置 fail-closed 拒启）
+	setEnv("not json");
+	const bad = gatewayDoctorChecks({ ...config, a2aServerPort: 41241, a2aServerBind: "127.0.0.1", a2aServerToken: "k" });
+	assert.ok(bad.some((c) => c.id === "gateway-callers-parse" && c.status === "error"));
+
+	// 启用 + tokenEnv 未设 → warn；skills 全不在协议名单 → warn
+	setEnv(JSON.stringify([
+		{ name: "noenv", tokenEnv: "MPB_MISSING_TOKEN_X", skills: ["weather"] },
+		{ name: "emptycut", tokenEnv: "MPB_MISSING_TOKEN_Y", skills: ["ghost-a", "ghost-b"] },
+	]));
+	const warns = gatewayDoctorChecks({ ...config, a2aServerPort: 41241, a2aServerBind: "127.0.0.1", a2aServerToken: "k" });
+	assert.ok(warns.some((c) => c.id === "gateway-caller-noenv-token" && c.status === "warn"), "tokenEnv 未设应 warn");
+	assert.ok(warns.some((c) => c.id === "gateway-caller-emptycut-skills" && c.status === "warn"), "skills 交集空应 warn");
+
+	// 配置健康（tokenEnv 的 env 有值）→ ok 汇总行
+	const prevFine = process.env.MPB_MISSING_TOKEN_X;
+	process.env.MPB_MISSING_TOKEN_X = "value";
+	setEnv(JSON.stringify([{ name: "fine", tokenEnv: "MPB_MISSING_TOKEN_X" }]));
+	const okc = gatewayDoctorChecks({ ...config, a2aServerPort: 41241, a2aServerBind: "127.0.0.1", a2aServerToken: "k" });
+	assert.ok(okc.some((c) => c.id === "gateway-callers" && c.status === "ok"));
+	assert.ok(!okc.some((c) => c.status === "warn" && c.label.includes("caller")), "健康 caller 无 warn");
+	if (prevFine === undefined) delete process.env.MPB_MISSING_TOKEN_X;
+	else process.env.MPB_MISSING_TOKEN_X = prevFine;
+	setEnv(prev);
+});

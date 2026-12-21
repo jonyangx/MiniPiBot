@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 ''''exec python3 -- "$0" "$@" # '''
-"""orca-help — Orca IDE CLI 命令查询工具（orca skill 的唯一入口）。
+# 上一行是 sh/python 双语守护：sh/bash 直调本文件时 exec 重跑 python3（python 侧是
+# 字符串常量，无操作）。注意它是模块首个语句——__doc__ 恒为该行而非下方用法文本，
+# 因此 -h 输出必须走显式 USAGE 常量，不能 print(__doc__)（2026-12-21 M5 修正）。
+USAGE = """orca-help — Orca IDE CLI 命令查询工具（orca skill 的唯一入口）。
 
 数据源:`orca-ide agent-context --json`(权威 schema,含 usage/flags/examples/notes),
 本地快照缓存于 <skill>/cache/schema.json,binary 不在时自动回退到缓存。
@@ -8,7 +11,7 @@
 用法:
   orca-help serve                     # 唯一命中 -> 打印完整条目(usage/flags/示例/备注)
   orca-help serve service             # 多个命中 -> 列候选,加词精确化
-  orca-help linear issue create       # 多词模糊匹配
+  orca-help linear issue              # 多词命中真实命令（linear issue 是唯一命令）
   orca-help --list [前缀]             # 列命令(可按前缀过滤)
   orca-help --search <文本>           # 全文搜索 summary/usage/notes/examples
   orca-help --groups                  # 95 组按域列出(含条数)
@@ -367,7 +370,7 @@ def show_info(data, source):
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print(__doc__.strip())
+        print(USAGE.strip())
         return
 
     flag = args[0]

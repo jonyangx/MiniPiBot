@@ -8,6 +8,7 @@ import { atomicReplace, platformId } from "../infra/platform.ts";
 import { ICON, STATE } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { installRuntime, npmInvocation, withRuntimeLock } from "./pi-runtime.ts";
+import { fetchPrebuiltArtifact } from "./update-artifact.ts";
 import {
 	appInstallStamp, fileStamp, finishUpdateTransaction, hasPendingUpdate, newUpdateTransaction, opsScriptsForPlatform,
 	readUpdateTransaction, recoverInterruptedUpdate, restoreUpdateTransaction, rollbackPendingUpdateBoot,
@@ -56,6 +57,8 @@ export interface OpsDeps {
 	preserveDevDependencies?: boolean;
 	/** 安装私有运行时的测试注入点。 */
 	installRuntime?: typeof installRuntime;
+	/** 预构建产物拉取（BRD-013 R7.4）的测试注入点；缺省读 MINIPIBOT_UPDATE_ARTIFACT_URL 走真实现。 */
+	fetchPrebuilt?: typeof fetchPrebuiltArtifact;
 	/** 外部命令执行（测试可注入 fake）；固定 argv，不经 shell。 */
 	run?: (cmd: string, args: string[], timeoutMs: number, cwd?: string) => Promise<{ stdout: string; stderr: string }>;
 }
@@ -348,8 +351,26 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			const dir = updateBinStage(tx);
 			fs.mkdirSync(dir, { mode: 0o700 });
 			candidate = path.join(dir, platformId() === "win32" ? "minipibot.mjs" : "minipibot");
-			await runMutation(process.execPath, [path.join(deps.repoDir, "scripts/build-bin.mjs"), `--outfile=${candidate}`], NPM_TIMEOUT_MS, deps.repoDir);
+			// BRD-013 R7.4：产物源（MINIPIBOT_UPDATE_ARTIFACT_URL）已配置时先试预构建产物——
+			// 命中即跳过设备端 bun 编译（/update 最重一步）；模块绝不 throw，任一步失败
+			// 回 { fallback }，此处记 warn 走原编译路径（现有能力零回退）。未配置 = 行为不变。
+			const artifactBase = process.env.MINIPIBOT_UPDATE_ARTIFACT_URL;
+			let prebuilt = false;
+			if (artifactBase && artifactBase.trim()) {
+				const art = await (deps.fetchPrebuilt ?? fetchPrebuiltArtifact)({ baseUrl: artifactBase, stageDir: dir, expectedRev: remote });
+				if ("candidate" in art) {
+					candidate = art.candidate;
+					prebuilt = true;
+					steps.push("已拉取预构建产物（跳过本地编译）");
+				} else {
+					steps.push(`${ICON.warn} 预构建产物不可用（${art.fallback}），回退本地编译`);
+				}
+			}
+			if (!prebuilt) {
+				await runMutation(process.execPath, [path.join(deps.repoDir, "scripts/build-bin.mjs"), `--outfile=${candidate}`], NPM_TIMEOUT_MS, deps.repoDir);
+			}
 			// 产物是 node shebang 的 JS 文件——经 node 冒烟（win32 无法直接 execFile .mjs；node 忽略 shebang）。
+			// 预构建来源同样冒烟：sha256/REV 校验之外仍 prove-it-works，坏产物不进部署位。
 			await runMutation(process.execPath, [candidate, "help"], 30_000, deps.repoDir);
 			tx.executableBefore = fileStamp(executable);
 			fs.copyFileSync(executable, path.join(dir, "previous"), fs.constants.COPYFILE_EXCL);

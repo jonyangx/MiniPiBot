@@ -188,3 +188,87 @@ test("/skill solidify 以明确授权的哈希绑定脚本，更新内容要求�
 	await rm(path.join(state, "skills", "test-skill", "script.sh"));
 	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /没有可固化/);
 });
+
+/* ---------------- 固定脚本入口扩展：scripts/cli.py 形态（weoa-todo，2026-12） ---------------- */
+
+async function makeScriptsSource(dir: string, name: string, pyFiles: Record<string, string>): Promise<void> {
+	await mkdir(path.join(dir, name, "scripts"), { recursive: true });
+	await writeFile(path.join(dir, name, "SKILL.md"), SKILL_MD(name));
+	for (const [file, body] of Object.entries(pyFiles)) {
+		await writeFile(path.join(dir, name, "scripts", file), body);
+	}
+}
+
+test("scripts/cli.py 形态：安装识别固定脚本、solidify 预览列出入口、哈希 pin 与漂移复查正确", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	const cliBody = "import api_client\nprint(api_client.mark())\n";
+	await makeScriptsSource(source, "weoa-todo", { "cli.py": cliBody, "api_client.py": "def mark():\n    return 'ok'\n" });
+	const config = fakeConfig(state);
+	// hasScript：scripts/cli.py（+非入口 sibling）→ 安装报告提示固定脚本等待授权
+	assert.match(await installSkill(config, source), /固定脚本等待授权/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScript, resolveExecutableSkillScriptEntry, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	// solidify 预览列出固定脚本与入口路径；未授权前执行端解析为 null
+	const previewReply = await command.execute(ctx, "/skill solidify weoa-todo");
+	assert.match(previewReply, /固定脚本/);
+	assert.match(previewReply, /入口：scripts\/cli\.py/);
+	assert.match(previewReply, new RegExp(cliBody.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").slice(0, -1)));
+	const preview = solidifyInstalledSkill(config, "weoa-todo");
+	assert.equal(preview?.entry?.relative, "scripts/cli.py");
+	assert.equal(preview?.entry?.kind, "python");
+	assert.equal(resolveExecutableSkillScript(config, "weoa-todo"), null);
+	// 哈希 pin 授权后：执行端解析命中（脚本文本 + 入口 + 真实 source + skill 根）
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权/);
+	assert.equal(resolveExecutableSkillScript(config, "weoa-todo"), cliBody);
+	const record = resolveExecutableSkillScriptEntry(config, "weoa-todo");
+	assert.equal(record?.script, cliBody);
+	assert.equal(record?.entry?.kind, "python");
+	assert.equal(record?.entry?.relative, "scripts/cli.py");
+	assert.ok(record?.source?.endsWith(path.join("skills", "weoa-todo", "scripts", "cli.py")), "source 指向真实脚本文件");
+	assert.ok(record?.skillRoot?.endsWith(path.join("skills", "weoa-todo")));
+	// 内容漂移（真实文件被改）→ 复查失败即 null
+	await writeFile(path.join(state, "skills", "weoa-todo", "scripts", "cli.py"), "print('tampered')\n");
+	assert.equal(resolveExecutableSkillScript(config, "weoa-todo"), null);
+	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null);
+});
+
+test("入口优先级与歧义：根目录 script.sh 恒优先；scripts/ 多 .py 无 cli.py 不认；唯一非 cli .py 可认", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	const config = fakeConfig(state);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScript, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	// 根目录 script.sh 优先于 scripts/cli.py（既有已固化 skill 解析不变）
+	await makeScriptsSource(source, "root-wins", { "cli.py": "print('py')\n" });
+	await writeFile(path.join(source, "root-wins", "script.sh"), "echo shell-entry\n");
+	assert.match(await installSkill(config, source), /装好了/);
+	const rootPreview = solidifyInstalledSkill(config, "root-wins");
+	assert.equal(rootPreview?.entry?.kind, "shell");
+	const rootHash = rootPreview!.scriptHash!;
+	assert.match(await command.execute(ctx, `/skill solidify root-wins ${rootHash}`), /已授权/);
+	assert.equal(resolveExecutableSkillScript(config, "root-wins"), "echo shell-entry\n");
+	// scripts/ 多 .py 且无 cli.py → 歧义不猜：无固定脚本
+	const state2 = await tmp();
+	const source2 = await tmp();
+	t.after(async () => { await rm(state2, { recursive: true, force: true }); await rm(source2, { recursive: true, force: true }); });
+	await makeScriptsSource(source2, "ambiguous-skill", { "a.py": "print('a')\n", "b.py": "print('b')\n" });
+	const config2 = fakeConfig(state2);
+	const report2 = await installSkill(config2, source2);
+	assert.doesNotMatch(report2, /固定脚本等待授权/);
+	assert.match(await skillCommand({ listSkills: () => [] } as never, config2).execute(ctx, "/skill solidify ambiguous-skill"), /没有可固化/);
+	// scripts/ 下唯一非 cli .py → 认作固定脚本入口
+	const state3 = await tmp();
+	const source3 = await tmp();
+	t.after(async () => { await rm(state3, { recursive: true, force: true }); await rm(source3, { recursive: true, force: true }); });
+	await makeScriptsSource(source3, "unique-py-skill", { "tool.py": "print('tool')\n" });
+	const config3 = fakeConfig(state3);
+	assert.match(await installSkill(config3, source3), /固定脚本等待授权/);
+	const uniquePreview = solidifyInstalledSkill(config3, "unique-py-skill");
+	assert.equal(uniquePreview?.entry?.relative, "scripts/tool.py");
+	assert.equal(uniquePreview?.entry?.kind, "python");
+});

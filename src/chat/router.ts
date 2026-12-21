@@ -10,7 +10,7 @@ import type { ProgressSink } from "./progress.ts";
 import { ICON } from "./ui.ts";
 
 import type { ChatMeta, ChatResource, HandleOptions } from "./router-resource.ts";
-export type { ChatMeta, ChatResource, CodingAccess, CodingPiHooks, DocsAccess, HandleOptions, WebAccess } from "./router-resource.ts";
+export type { ChatMeta, ChatResource, CodingAccess, CodingPiHooks, DocsAccess, HandleOptions, OrcaCommandAccess, WebAccess } from "./router-resource.ts";
 
 interface TurnCallbacks {
 	signal?: AbortSignal;
@@ -96,6 +96,10 @@ export interface RouterOptions {
 	backendStatus?: () => Promise<string>;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	taskStatus?: () => string;
+	/** BRD-039 R4：Orca 编排桥状态行（仅启用时返回文案，关闭态返回 undefined 不占行）。 */
+	orcaStatus?: () => string | undefined;
+	/** BRD-040 R8：在途 `/code` 任务摘要行（按 chatKey 隔离，仅在途非空时返回）。 */
+	codingStatus?: (chatKey: string) => string | undefined;
 	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
 	selfRepairStatus?: () => string;
 	/** BRD-015：Gateway 行文案（各协议监听地址与暴露数）；未注入/未启用则该行省略。 */
@@ -511,6 +515,7 @@ export class ChatRouter {
 					coding: resource.coding,
 					web: resource.web,
 					docs: resource.docs,
+					orca: resource.orca,
 					isGroup: slot.meta.isGroup,
 					trust: resource.trust,
 					runtime: this.opts.modelRuntime,
@@ -538,6 +543,8 @@ export class ChatRouter {
 					platformLine: this.opts.platformLine,
 					backendStatus: this.opts.backendStatus,
 					tasks: this.opts.taskStatus,
+					orcaStatus: resource.orca ? this.opts.orcaStatus : undefined,
+					codingStatus: resource.coding ? this.opts.codingStatus : undefined,
 					selfRepairStatus: this.opts.selfRepairStatus,
 					gatewayStatus: this.opts.gatewayStatus,
 					approvals: (k) => this.opts.approvals?.(k),

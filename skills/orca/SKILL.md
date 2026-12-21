@@ -1,13 +1,20 @@
 ---
 name: orca
-description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——先用本 skill 的 scripts/orca-help 查询再执行。
+description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——先用本 skill 的 scripts/orca-help 查询再执行。
 ---
 
 # Orca IDE CLI 技能
 
+## Orca vs `/code` 快速分流（先选对通道）
+
+- **小改 / 当前工作区直改 / 需检查点回退**：优先本地 `/code <任务>`（`[local:pi]`）或 `pi_code_agent`；想在当前工作区用 Claude 澄清需求出 BRD 用 `/code --engine claude --spec`（`[local:claude:spec]`）。
+- **大需求 / 后台异步 / 隔离分支 / 多任务并行 / 点名 orca**：走本技能 + `orca_exec`（`[orca]`，审批后后台跑，不锁主工作区，宿主桥自动跟进推送）。
+- **只说「用 claude 写/改代码」未指定通道**：不要静默二选一——先按任务特征给出推荐，再附 2 选 1 短问（`1 [local:claude]` vs `2 [orca]`）。
+- 查在途任务可用 `/orca status` 或 `/orca tasks`（无参 `/code status` 也会一并汇总 `[orca]` 在途）。
+
 - 二进制:`orca`(2026-12 起 CLI 由 `orca-ide` 改名;旧名 `orca-ide` 仍受支持,脚本同时解析双名)
 - 通式:`orca <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
-- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 441 条命令 / 95 组,schema v1)
+- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 442 条命令 / 95 组,schema v1.4.316)
 - **权威来源是 CLI 自身**:`orca <命令> --help` 打印 usage/flags/notes;`orca agent-context --json` 输出全量机器可读 schema。命令参考不维护静态文档(全部收敛进 `scripts/orca-help`);跨命令操作模式见 `references/playbook.md`(或 `orca-help --patterns`)。
 
 ## 先查后跑(核心工作流)
@@ -41,7 +48,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 | 3 开发资源 | repo · worktree · project · file · terminal · tab · vm · emulator · ports |
 | 4 外部集成 | linear · jira · slack · calendar · drive · gmail · google · contacts · bot · cookie · speech · set |
 | 5 桌面控制 | computer · mouse · capture · clipboard · dialog · window · focus · screenshot · full-screenshot · snapshot · highlight |
-| 6 浏览器自动化 | goto · reload · back/forward · click · dblclick · hover · scroll · fill · select · inserttext · keypress · drag · get/is/find · wait · open-url · download · pdf · network · geolocation · browser |
+| 6 浏览器自动化 | goto · reload · back/forward · click · dblclick · hover · scroll/scrollintoview · fill · select/select-all · inserttext · keypress · drag · get/is/find · wait · open-url · download · pdf · network · geolocation · browser |
 | 7 内容与知识 | docs · artifacts · skills · reference · search · console · eval · chat |
 | 8 配置与插件 | plugin · mcp · extension · storage · profile · diagnostics · check |
 | 9 其他 | agent-context · clear · exec · sheets · terminal-daemon · type · uncheck · upload · viewport |
@@ -88,7 +95,7 @@ description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户�
 
 ## 任务查询（按日期/状态）——scripts/orca-tasks
 
-「今天/指定日期的编排任务」查询直接用本 skill 的封装脚本，不拼 CLI 链——CLI 无日期过滤 API（`run-list` 无时间戳、`task-list` 只有 `--status` 且必须绑定 `--run`），脚本负责遍历 run × task 客户端过滤：
+「今天/指定日期的编排任务」查询直接用本 skill 的封装脚本，不拼 CLI 链——CLI 无日期过滤 API（`run-list` 仅 `--limit/--cursor`，带 `--full` 才有 created/updated 时间戳但行内 `status` 恒 null；`task-list` 有 `--status/--ready` 且必须绑定 `--run`），日期过滤只能在客户端做：脚本遍历 run × task 逐个过滤——run 级预滤经实证不可行（run 行无 status；updated_at 不随任务活动推进，样本 run updated 02:51Z 而其任务活动到 03:15Z），任务级过滤不可省：
 
 ```bash
 skills/orca/scripts/orca-tasks --status running                # 今天在途（--date 缺省 today）

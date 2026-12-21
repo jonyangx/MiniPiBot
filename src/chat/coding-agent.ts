@@ -18,7 +18,7 @@ import { WORKER_CHARTER, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from ".
 import type { DeliveryResult } from "./coding-delivery.ts";
 import type { VerifyCheckSpec } from "./project-verify.ts";
 import type { ProgressSink } from "./progress.ts";
-import { ICON } from "./ui.ts";
+import { channelTag, ICON } from "./ui.ts";
 import { emitDiagnostic } from "../infra/diagnostics.ts";
 import { codingEntryGate } from "../../tools/coding-backend.ts";
 
@@ -43,6 +43,29 @@ export const CODING_ROUTING_RULES = [
 	"- 纯代码问答/解释/评审（不产生文件副作用）直接文字回答，不写文件。",
 	"- 编码意图存疑时先反问澄清（宁可漏判不误判——误进编码路径会产生文件副作用）。",
 ].join("\n");
+
+/**
+ * BRD-039 R1：按会话真实能力动态生成编码路由规则（能力与认知一致）。
+ * 当会话同时持有 `pi_code_agent` 与 `orca_exec` 且 `orca.bridgeEnabled` 为真时，注入三分流消歧规则。
+ */
+export function buildCodingRoutingRules(opts: { orcaAvailable?: boolean } = {}): string {
+	if (!opts.orcaAvailable) return CODING_ROUTING_RULES;
+	return [
+		"## 编码任务路由（本地 vs Orca 三分流）",
+		"- 明确小改 / 当前工作区直改 / 需检查点回退：调用 pi_code_agent（[local:pi]）；不得只在回复里贴代码，完成后转述工作区路径、产物清单与验证结果。",
+		"- 明确要求「后台 / 异步 / 并行 / 隔离分支 / worktree / 长期挂机」或点名「orca」：走 orca 编排（经 orca_exec 提交，变更命令走审批卡，派发后宿主桥自动跟进）。",
+		"- 用户只说「用 claude 写/改代码」且未指定通道时：不得静默二选一——先按任务大小与是否需隔离/并行给出推荐项，再附 2 选 1 短问（1. [local:claude] 当前工作区 /code --engine claude [--spec]；2. [orca] 后台隔离 worktree worker-start --agent claude），等用户确认后再动。",
+		"- 如实转述宿主给出的交付验收状态；需要独立核对时通过 tool_search 找 project_verify。模型回复属于变更自述。",
+		"- 纯代码问答/解释/评审（不产生文件副作用）直接文字回答，不写文件。",
+		"- 编码意图存疑时先反问澄清（宁可漏判不误判——误进编码路径会产生文件副作用）。",
+	].join("\n");
+}
+
+/** BRD-039 R5：锁忙冲突时附加 Orca 并行引导（严格保留核心子串「工作区已有任务运行」）。 */
+export function appendOrcaLockHint(message: string, orcaEnabled: boolean): string {
+	if (!orcaEnabled || !message.includes("工作区已有任务运行")) return message;
+	return `${message}\n若为独立需求且不想等待当前本地任务，可改走 ${channelTag("orca")} 隔离 worktree 并行（发 /orca 查看）。`;
+}
 
 /** R3 无编码工具会话的标准边界（群聊 / 普通单聊，系统提示注入，宿主单点）。 */
 export const CODING_BOUNDARY_RULES = [
@@ -76,6 +99,8 @@ export interface PiCodingAgentDeps {
 	taskStore?: CodingTaskStore;
 	/** BRD-027 编码经验学习（undefined = 不提炼——任务完成且有验证证据时宿主触发候选提取）。 */
 	experience?: { observeTask(ctx: { chatKey: string; projectRoot: string; taskSource: string; goal: string; verification: string; changedFiles?: string[]; correctionRules?: string[] }): void };
+	/** BRD-040 R1：实时在途编码任务注册表（undefined = 不登记，测试/离线零开销）。 */
+	tracker?: import("./coding-tracker.ts").ActiveCodingTracker;
 }
 
 /* ---------------- 方案一：skill 流程正文宿主注入（严格按 ease skill 走流程） ---------------- */
@@ -158,6 +183,8 @@ export interface PiCodingAgentRunOptions {
 	model?: BotModel;
 	/** BRD-025 续跑：复用既有任务记录（不新建；进度记录续写同一 id）。 */
 	record?: CodingTaskRecord;
+	/** BRD-040 R4：内部已登记任务 ID（由 delivery/external 透传，供进度事件更新 tracker）。 */
+	trackedId?: string;
 }
 
 /**
@@ -245,13 +272,24 @@ export async function runPiCodingTurn(
 			].filter(Boolean).join("\n\n"),
 		});
 		try {
+			const trackedId = opts.trackedId ?? record?.id;
+			const forwardProgress: ProgressSink | undefined = opts.onProgress || (trackedId && deps.tracker)
+				? (hint) => {
+					if (trackedId && deps.tracker) {
+						const isTool = /^\[#\d+\]|执行命令|写入中|检索资料|调用工具|委派子|读写记忆|调用远程/.test(hint);
+						deps.tracker.recordEvent(trackedId, hint, isTool ? "tool" : "info");
+					}
+					opts.onProgress?.(hint);
+				}
+				: undefined;
 			const answer = await runTurn(session, trimmed, {
 				timeoutMs: opts.timeoutMs ?? config.codingTimeoutMs,
 				signal: opts.signal,
-				onProgress: opts.onProgress,
+				onProgress: forwardProgress,
+				progressOptions: { delayMs: opts.onProgress ? 1_200 : 0, minIntervalMs: 3_000, includeCount: true },
 				onDelta: opts.onDelta,
 			});
-			const header = `${ICON.agent} 工作区 ${root}\n\n`;
+			const header = `${ICON.agent} ${channelTag("pi")} 工作区 ${root}\n\n`;
 			if (answer.stopped) {
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被停止（任务前 120 字：${trimmed.slice(0, 120)}）` });
 				return { status: "cancelled", text: `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。` };
@@ -277,7 +315,7 @@ function textResult(text: string) {
  * 委派工具（privileged 会话唯一编码入口）：主会话模型识别编码任务后调用，
  * abort 信号随工具调用贯通（/stop 或轮超时中止在途编码轮）。
  */
-export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) => Promise<string | DeliveryResult>): ToolDefinition {
+export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) => Promise<string | DeliveryResult>, opts?: { orcaEnabled?: boolean }): ToolDefinition {
 	const parameters = {
 		type: "object",
 		properties: {
@@ -291,7 +329,8 @@ export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) 
 		label: "Run coding task in workspace (pi coding agent)",
 		description: "Delegate a coding task (create/modify files, run and verify code, build a project) to a dedicated pi coding agent working in the MiniPiBot workspace with file tools and a gated shell. Returns the workspace path, produced artifacts and verification result. Use this for any task that needs files written or code executed; never paste runnable code for the user to run manually. Pure code Q&A/explanations do not need this tool.",
 		promptGuidelines: [
-			"编码任务（写文件/跑代码验证/改项目）用 pi_code_agent 委派：task 写清目标、相关上下文与验证方式；结果含工作区路径，向用户转述路径、产物清单与验证结果。",
+			"编码任务（写文件/跑代码验证/改项目）用 pi_code_agent 委派（[local:pi]，当前工作区同步快改）：task 写清目标、相关上下文与验证方式；结果含工作区路径，向用户转述路径、产物清单与验证结果。",
+			"若用户明确要求后台并行、隔离 worktree、独立分支或点名 orca（且本会话可用 orca_exec），改走 Orca 编排，不要抢跑本地工作区。",
 			"纯代码问答、解释、评审（无文件副作用）直接文字回答，不调用本工具。判定存疑先反问用户。",
 		],
 		parameters,
@@ -306,7 +345,7 @@ export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) 
 			} catch (error) {
 				// 工作区锁互斥（同 workspace 第二笔委派）、编码后端不可用等：友好文本进工具结果，
 				// 模型可向用户转述并稍后重试，不让整轮以异常收场。
-				return textResult(`${ICON.warn} ${readableError(error)}`);
+				return textResult(`${ICON.warn} ${appendOrcaLockHint(readableError(error), Boolean(opts?.orcaEnabled))}`);
 			}
 		},
 		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
@@ -404,6 +443,7 @@ export async function resumeCodingTask(
 	return await deps.workspace.run(async (root) => {
 		const record = taskId ? store.load(taskId, deps.chatKey!) : store.latestResumeable(deps.chatKey!);
 		if (!record) return UNIFORM_TASK_MISS;
+		if (record.trackMode === "lite") return `${ICON.info} 任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无检查点边界，不支持 /code resume；请直接重新发起 /code --engine ${record.engine ?? "claude"}。`;
 		if (record.status === "completed") return `${ICON.info} 任务 ${record.id}（${record.title}）已完成，无需续跑。`;
 		if (record.status === "cancelled") return `${ICON.info} 任务 ${record.id}（${record.title}）已取消。`;
 		const gate = await resumeGate(store, record, { root, confirm: opts.confirm, authorize: deps.authorize });
@@ -418,7 +458,7 @@ export async function resumeCodingTask(
 		const run = await runPiCodingDelivery({ ...deps, workspace: { root: () => root, run: (action) => action(root) } }, prompt, {
 			...opts, record, validatorsConfirmedAt: validatorsChanged ? Date.now() : undefined,
 		});
-		return `${ICON.agent} 续跑任务 ${record.id}（${record.title}）\n\n${run.text}`;
+		return `${ICON.agent} ${channelTag("pi")} 续跑任务 ${record.id}（${record.title}）\n\n${run.text}`;
 	});
 }
 
@@ -440,12 +480,14 @@ export function renderCodingTaskStatus(record: CodingTaskRecord, root?: string):
 		running: "进行中", paused: "已暂停（可续跑）", completed: "已完成", failed: "失败（可续跑）", cancelled: "已取消",
 	};
 	const lines = [
-		`任务 ${record.id}（${statusLabel[record.status]}）`,
+		`任务 ${record.id}（${statusLabel[record.status]}）${record.engine ? ` · ${channelTag(record.engine)}` : ""}`,
 		`标题：${record.title}`,
 		`主体：${record.owner || "-"}；工作区：${record.workspaceRoot}`,
 		`基线：${record.baseline.gitHead ? `HEAD ${record.baseline.gitHead.slice(0, 12)}` : "非 git"}（${new Date(record.baseline.capturedAt).toLocaleString()}）`,
 	];
-	if (surface) {
+	if (record.trackMode === "lite") {
+		lines.push(`跟踪模式：lite（外部引擎仅记录运行元数据${record.lastPhase ? `，最后阶段：${record.lastPhase}` : ""}；差异与回退请用 git 查看）`);
+	} else if (surface) {
 		lines.push(`变更面：${surface.intact} 已确认 / ${surface.conflict} 冲突 / ${surface.reverted} 已还原 / ${surface.missing} 缺失（${surface.inferredWritten} 中断推断已写、${surface.unwritten} 未写）`);
 		lines.push(`步骤：${surface.confirmedSteps} 已确认 / ${surface.conflictedSteps} 冲突 / 共 ${surface.steps.length}`);
 	} else {

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
@@ -243,4 +245,74 @@ test("run_adopted_skill: CRLF 存储脚本同样归一执行", async (t) => {
 	});
 	assert.match(await callSkill(tool, { skillName: "crlf-skill" }), /adopted1/);
 	assert.match(await callSkill(tool, { skillName: "crlf-skill" }), /adopted2/);
+});
+
+/* ---------------- python 固定脚本入口（scripts/cli.py 形态，2026-12 扩展） ---------------- */
+
+const execFileP = promisify(execFile);
+const pythonAvailable = await execFileP("python3", ["--version"]).then(() => true, () => false);
+
+function makePythonSkill(dir: string, cliBody: string): { skillRoot: string; cliPath: string; script: string } {
+	const skillRoot = path.join(dir, "skills", "weoa-like");
+	mkdirSync(path.join(skillRoot, "scripts"), { recursive: true });
+	writeFileSync(path.join(skillRoot, "scripts", "api_client.py"), "def mark():\n    return 'sibling-ok'\n");
+	const cliPath = path.join(skillRoot, "scripts", "cli.py");
+	const script = `import os\nimport api_client\nprint(api_client.mark())\nprint('env=' + os.environ.get('MPB_TEST_PY_ENV', 'missing'))\nprint('cwd-tail=' + os.path.basename(os.getcwd()))\n${cliBody}`;
+	writeFileSync(cliPath, script);
+	return { skillRoot, cliPath, script };
+}
+
+test("run_adopted_skill: python 入口按真实文件执行（sibling import / cwd=skill 根 / 进程 env 透传）", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "");
+	process.env.MPB_TEST_PY_ENV = "passed-through";
+	t.after(() => { delete process.env.MPB_TEST_PY_ENV; });
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),
+	});
+	const out = await callSkill(tool, { skillName: "weoa-like" });
+	assert.match(out, /sibling-ok/, "sibling 模块经真实路径 import 生效（不复制到 tmp）");
+	assert.match(out, /env=passed-through/, "SKILL.md 约定的运行时 env 由 bot 进程环境透传");
+	assert.match(out, /cwd-tail=weoa-like/, "cwd = skill 根目录（对齐手动执行约定）");
+});
+
+test("run_adopted_skill: python 入口执行前内容漂移即拒（哈希 pin 以真实文件为准）", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "");
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),
+	});
+	writeFileSync(cliPath, script + "print('tampered')\n");
+	const out = await callSkill(tool, { skillName: "weoa-like" });
+	assert.match(out, /不一致|不可读/, "解析→执行窗口内真实文件漂移必须拒绝");
+	assert.doesNotMatch(out, /tampered/);
+});
+
+test("run_adopted_skill: python 入口敏感/硬拒扫描同口径（采纳不免除此二层）", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "print(open('.env').read())\n");
+	const sensitive = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),
+	});
+	assert.match(await callSkill(sensitive, { skillName: "weoa-like" }), /DENIED/);
+	// 硬拒匹配按空白 token 尽力扫描（既有语义，与 shell 脚本同口径）：裸 token 命中即拒。
+	const { skillRoot: root2, cliPath: cli2, script: script2 } = makePythonSkill(dir + "2", "");
+	const hardDenyScript = script2 + "# 危险命令示例 mkfs.ext4 /dev/sda\n";
+	writeFileSync(cli2, hardDenyScript);
+	const hardDeny = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		hardDeny: ["mkfs*"],
+		resolveScript: () => ({ script: hardDenyScript, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cli2), skillRoot: root2 }),
+	});
+	assert.match(await callSkill(hardDeny, { skillName: "weoa-like" }), /FORBIDDEN/);
 });

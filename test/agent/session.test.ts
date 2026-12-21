@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -31,6 +31,31 @@ test("SDK session resumes real timestamp transcripts and rotates on reopening", 
 	assert.deepEqual(readdirSync(path.dirname(file)), ["chat.old"]);
 	assert.notEqual(sanitizeId("bot:u:a"), sanitizeId("bot_u_a"));
 	assert.notEqual(sanitizeId("x".repeat(100) + "a"), sanitizeId("x".repeat(100) + "b"));
+});
+
+test("损坏 toolResult part（text 缺键）恢复前自愈：上下文可构建，无 undefined.length（2026-12-21 回归）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-session-heal-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const session = await openChatSessionManager(config, "bot:u:h");
+	session.appendMessage({ role: "user", content: "fix-login", timestamp: Date.now() });
+	session.appendMessage({ role: "assistant", content: [{ type: "text", text: "ok" }],
+		api: "anthropic-messages", provider: "anthropic", model: "test", stopReason: "stop",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now() });
+	const file = session.getSessionFile()!;
+	// 落盘后注入实发损坏形态：cronjob_manage 曾返回 undefined → {type:"text"} 丢 text 键。
+	await new Promise((r) => setTimeout(r, 100)); // SDK 异步 flush 窗口
+	const raw = readFileSync(file, "utf8");
+	const corrupted = raw.replace('"text":"ok"', '"type":"text"');
+	assert.notEqual(corrupted, raw, "注入应生效");
+	writeFileSync(file, corrupted);
+	const healed = await openChatSessionManager(config, "bot:u:h");
+	assert.equal(healed.getSessionFile(), file);
+	// 自愈后上下文构建不抛（否则 SDK 估算器 undefined.length），损坏 part 已补占位文本。
+	const context = JSON.stringify(healed.buildSessionContext());
+	assert.ok(context.includes("内容缺失"), `占位文本未出现: ${context.slice(0, 300)}`);
+	assert.ok(!readFileSync(file, "utf8").includes('"type":"text"}'), "自愈后不应再有无 text 键的 part");
 });
 
 test("native external model example loads and invalid JSON fails startup", async (t) => {

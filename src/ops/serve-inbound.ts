@@ -17,6 +17,7 @@ import type { MemoryCandidates } from "../chat/memory-candidates.ts";
 import type { MemoryHistory } from "../chat/memory-history.ts";
 import { resolveVisionModel } from "../chat/model-roles.ts";
 import type { ChatRouter } from "../chat/router.ts";
+import type { ActiveCodingTracker } from "../chat/coding-tracker.ts";
 import type { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import type { SessionIndexStore } from "../chat/session-index.ts";
 import type { TaskWorkOrders } from "../chat/task-workorder.ts";
@@ -37,6 +38,8 @@ export interface InboundDeps {
 	approvalEnvelopes?: ApprovalEnvelopes;
 	/** BRD-034：问题答复路由（审批 handleText 之后拦截 /clarify 族与裸数字快捷答复）。 */
 	clarify?: ClarifyService;
+	/** BRD-040 R2：实时在途 `/code` 任务表（运行期只读旁路 + /stop 中止后台任务）。 */
+	codingTracker?: ActiveCodingTracker;
 	workflows?: WorkflowScheduler;
 	workOrders?: TaskWorkOrders;
 	selfRepair?: SelfRepairManager;
@@ -65,7 +68,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 	inbox?: ReturnType<typeof createAttachmentInbox>;
 }> {
 	const {
-		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify,
+		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify, codingTracker,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
 	} = deps;
@@ -80,6 +83,9 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		} else if (prior === "admin" || prior === "all-users") {
 			router.revoke(m.chatKey);
 			stopCodingJobs(config, m.chatKey);
+			for (const active of codingTracker?.listByChat(m.chatKey) ?? []) {
+				codingTracker?.abort(active.taskId, m.chatKey);
+			}
 			resolveCodingSandbox(config).authority.revokeChat(m.chatKey);
 			lastTrust.delete(m.chatKey);
 			approvalEnvelopes?.end(m.chatKey);
@@ -139,8 +145,32 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const stoppedRepair = selfRepair?.stop(m.chatKey) ?? false;
 				const stoppedTurn = router.stop(m.chatKey);
 				const stoppedJobs = stopCodingJobs(config, m.chatKey);
-				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
+				let stoppedBgCoding = false;
+				for (const active of codingTracker?.listByChat(m.chatKey) ?? []) {
+					if (codingTracker?.abort(active.taskId, m.chatKey)) stoppedBgCoding = true;
+				}
+				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs || stoppedBgCoding) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
 				return `${ICON.info} 当前没有正在处理的任务。`;
+			}
+
+			// BRD-040 R2：`/code status` 与 `/status` 只读监控旁路（绕过 router 队列与 workspace 锁）。
+			if (!m.isGroup && codingTracker) {
+				const active = codingTracker.listByChat(m.chatKey);
+				if (active.length) {
+					const trimmed = m.text.trim();
+					const codeStatusMatch = /^\/code\s+status(?:\s+(\S+))?$/i.exec(trimmed);
+					const isStatus = /^\/status$/i.test(trimmed) && router.isBusy(m.chatKey);
+					if (codeStatusMatch || isStatus) {
+						if (trustFor(m, config) === "admin") {
+							const reqId = codeStatusMatch?.[1];
+							const matched = reqId ? active.filter((t) => t.taskId === reqId) : active;
+							if (matched.length) {
+								const header = isStatus ? `${ICON.info} 当前会话正在执行 /code（以下为实时只读快照，不等待队列）：\n` : "";
+								return header + matched.map((t) => codingTracker.renderSnapshot(t)).join("\n\n");
+							}
+						}
+					}
+				}
 			}
 
 			if (m.text.trim().toLowerCase() === "/clear") {
@@ -153,6 +183,9 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					const draining = router.clearAll();
 					approvalGate?.clear();
 					stopCodingJobs(config);
+					for (const active of codingTracker?.listAll() ?? []) {
+						codingTracker?.abort(active.taskId, active.chatKey);
+					}
 					resolveCodingSandbox(config).authority.clearTemporary();
 					await draining;
 					router.clearNotes();

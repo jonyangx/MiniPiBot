@@ -23,6 +23,8 @@ import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
+import { orcaStatusLine } from "../ops/orca-status.ts";
+import { ActiveCodingTracker, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
@@ -348,16 +350,35 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 	clarify.expireAbandoned();
 
-	// BRD-037：Orca 编排桥——邮箱旁观轮询（澄清/升级/完成通知）推送企微；
-	// 默认关；无推送目标或离线模式不启动。首轮基线跳过，Orca 不可达静默待恢复。
+	// BRD-037/041：Orca 编排桥——邮箱旁观轮询（澄清/升级/完成通知）推送企微；
+	// 优先推回发起任务的管理员单聊 originChatKey，缺省回落 orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID；
+	// 澄清/升级/agentWait 推送成功后经 router.note 回注主会话上下文（免用户催促重新拉取）。
+	let routerRef: ChatRouter | undefined;
 	const orcaNotifyChatid = config.orca.bridgeNotifyChatid || config.wecom.notifyChatid;
-	const orcaBridge = client && orcaNotifyChatid
+	// BRD-041：即使未配置全局默认 notifyChatid，只要启用桥且有企微通道就启动（支持按任务 originChatKey 回推发起单聊）。
+	const orcaBridge = client
 		? startOrcaBridge({
 			config,
-			push: (text) => client.pushMarkdown(orcaNotifyChatid, text),
+			push: (text, targetChatid) => {
+				const dest = targetChatid || orcaNotifyChatid;
+				if (!dest) return Promise.reject(new Error("缺少推送目标（未记录发起单聊且未配置 orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID）"));
+				return client.pushMarkdown(dest, text);
+			},
+			onCardPushed: ({ chatKey, summary }) => { routerRef?.note(chatKey, summary); },
 		})
 		: null;
-	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但缺少企微通道或推送目标（orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID），桥未启动");
+	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但企微通道不可用，桥未启动");
+	else if (config.orca.bridgeEnabled && !orcaNotifyChatid) log.warn("[orca-bridge] 未配置默认推送目标（orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID）；仅可回推发起任务的单聊");
+
+	// BRD-040 R1 + R6：`/code` 实时在途注册表 + 按需心跳/静默监控（无在途零 timer）。
+	const codingTracker = new ActiveCodingTracker();
+	const codingPush = client
+		? (chatKey: string, text: string) => {
+			if (!chatKey.includes(":u:")) return Promise.resolve();
+			return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
+		}
+		: undefined;
+	const codingWatcher = codingPush ? startCodingWatcher({ tracker: codingTracker, push: codingPush }) : undefined;
 
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
@@ -399,6 +420,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		sandboxStatus: () => sandboxStatusLine(config),
 		backendStatus: () => backendStatusLine(config),
 		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
+		orcaStatus: () => orcaStatusLine(config),
+		codingStatus: (chatKey) => codingTracker.statusLine(chatKey),
 		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
 		gatewayStatus: () => gatewayHandle?.statusLine() ?? "未启用",
 		approvals: (key) => {
@@ -436,13 +459,16 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				shellTaskStore,
 				// BRD-034：引擎交互澄清（ask_user 卡片 + 同步等待；无推送通道时服务自报不可用）。
 				clarify,
+				// BRD-040 R1/R7：在途编码任务实时注册表 + 后台主动推送回调。
+				codingTracker,
+				codingPush,
 				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
 				correctionLearning: corrections,
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
-				// BRD-038：orca 变更派发注记 → 桥发现窗口（任务自动跟进，终态即停）。
-				orcaMutationNote: orcaBridge ? (sub) => orcaBridge.noteMutation() : undefined,
+				// BRD-038/041：orca 变更派发注记 → 桥发现窗口 + 记录发起单聊 + 短期加频核查。
+				orcaMutationNote: orcaBridge ? (_sub, chatKey) => orcaBridge.noteMutation(chatKey) : undefined,
 				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
 				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
 				panelPush: client ? (chatKey, text) => {
@@ -464,6 +490,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			});
 		},
 	});
+	routerRef = router;
 
 	approval.restoreOnBoot();
 	// BRD-029：Shell 任务终态 → 证据桥（重放同一终态只计一次；store 内进程内去重）。
@@ -478,6 +505,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		memoryAdmins, lastTrust, opsDeps,
 		// BRD-034：问题答复路由（审批 handleText 之后插入）。
 		clarify,
+		// BRD-040 R2：只读监控旁路（`/code status` 与 `/status` 不等待队列）。
+		codingTracker,
 		restart, opsInFlight,
 		isStopping: () => stopping,
 		isCandidateBoot: () => candidateStateDir !== undefined,
@@ -534,6 +563,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		shutdownCodingJobs(config);
 		clearInterval(sweeper);
 		orcaBridge?.stop();
+		codingWatcher?.stop();
+		for (const active of codingTracker.listAll()) {
+			codingTracker.abort(active.taskId, active.chatKey);
+		}
 		try { controlChannel?.close(); } catch (error) { log.debug(`[minipibot] 控制通道关闭失败（多为已关）：${(error as Error).message}`); }
 		const approvalShutdown = approvalGate?.close();
 		const chatShutdown = router.disposeAll()

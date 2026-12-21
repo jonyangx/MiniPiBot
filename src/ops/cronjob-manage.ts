@@ -180,6 +180,11 @@ export class WorkflowManager {
 			case "history": return this.history(scope, input);
 			case "request_retry": return this.requestRetry(scope, input);
 		}
+		// default：未知 op 落空时曾隐式返回 undefined——host-tools 组装 {type:"text",text:undefined}
+		// 序列化丢 text 键，损坏 toolResult 落会话 JSONL，SDK 恢复历史抛 undefined.length 后
+		// 该会话每轮秒败（2026-12-21 实发，模型传了 "create-draft" 而非 "create"）。fail-closed
+		// 兜底回执 + 显式提示合法 op 集。
+		return `参数无效：未知 op（${String((input as { op?: unknown }).op)}）。合法值：create/list/get/update/trial/request_enable/pause/resume/remove/cancel_draft/cancel_run/history/request_retry。`;
 	}
 
 	private pruneDrafts(): void {

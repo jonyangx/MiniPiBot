@@ -130,6 +130,7 @@ const { session } = await createAgentSession();
 
 - **按协议分端口**：A2A（`MINIPIBOT_A2A_SERVER_PORT`，默认 0=关）与 MCP（`MINIPIBOT_MCP_SERVER_PORT`）独立 bind/token/名单；冲突 fail-fast、监听失败全量回滚；`GET /healthz` 免认证。
 - **统一安全中间件**：恒定时间 Bearer；**非 loopback 绑定无 token fail-closed 拒启**；Origin 校验；跨协议共享并发槽（默认 1，满即拒不排队）；固定窗口限流（60/min）；结构化审计（绝不记 token 原文与请求参数）。
+- **多 caller 凭据（R7.1）**：`MINIPIBOT_GATEWAY_CALLERS`（仅 env）named caller 命中即认证并携带命名身份（审计 `caller:<name>`），protocols/skills 按调用方投影裁剪（agent card / tools list / 调用门同视野，越权与名单外同路径拒绝不泄漏存在性，caller 配置不可扩权超出协议名单——取交集）；未命中走公共 token 兜底（存量零改动）；token 仅经 tokenEnv 现读 env（撤销即时生效），明文凭据键解析即拒，配置非法在 Gateway 启用时 fail-closed 拒启。
 - **CapabilityCatalog 单一真相源**：仅白名单内 skill 暴露（**空名单=全拒**）；script skill = 哈希 pin 校验；prompt skill = SKILL.md 正文 ≤16KiB + 一次性无工具 LLM；**绝不暴露内置工具/私有记忆/自由 bash/审批面**，无「一键暴露」开关。
 - **A2A**：0.3 JSON-RPC over HTTP；agent-card 双路径；`message/send` 同步终态；消息 `skill <name> <指令>`。
 - **MCP**：官方 SDK StreamableHTTP `/mcp`（无状态 JSON 模式）；工具 `skill_<name>`；**端口 0 时零加载零内存**；MCP 2026-07-28 前向兼容（BRD-021：版本门禁 -32022 / `server/discover` 宿主直答 / 缓存提示注入 / SDK 未知版本头改写；`npm run check:mcp-sdk` 钉 Phase 2）。
@@ -214,7 +215,7 @@ const { session } = await createAgentSession();
 
 - `run_shell_script`（审批模式管理员单聊）：模型提交完整 shell 脚本（≤16KB；**win32 按 cmd/PowerShell 方言编写**）→ 审批卡 → 0600 临时脚本按平台方言落盘执行（POSIX `.sh` / win32 `.cmd`，`@echo off` 静默；超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行（`classifyScript` 按平台分类器）。
 - `run_adopted_skill`：反思采纳时提取脚本围栏（POSIX ```bash/```sh；win32 优先 ```cmd/```powershell、回退 bash）落盘 `script.<sh|cmd|ps1>`（按当前平台）+ sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。接入版本库（BRD-030）后经 `resolveVersion` 解析该 chatKey 生效版本的固化脚本（按版本内容哈希 pin），结果经 `scriptOutcome` 记录验收（subject=skill 版本）。
-- **skill 反思**（`skill-reflection.ts`）：轮数节奏（默认 20 轮）+ 复杂轮轨迹复盘（≥15 工具调用）双车道 → 提案推送 → `/skill adopt|skip|never`；提频三道闸（轨迹冷却 120min/每日 2 提案上限/skip 冷却 24h，全部热键）。反思提示注入已安装 skills（name+description），与已有 skill 同名/近名的提案跳过（换名/拆子步骤也不重复提案）。`/skill install <目录|git URL>`：宿主固定动作（clone/复制、frontmatter 校验、同名冲突拒、SHA-256 指纹报告）；仅 admin/operator。**已安装 skill 固化（solidify）**：`/skill solidify <name>` 展示固定脚本，管理员用 `/skill solidify <name> <SHA-256> [--refresh]` 确认来源路径与脚本哈希；旧自动固化记录需要重新确认。受管安装绑定可见来源、具体目录和完整包指纹，发布同一份已核对快照。固定脚本执行前复查权限和哈希，归档版本禁止回退到同名安装脚本；Gateway 固定脚本仅认历史采纳记录。
+- **skill 反思**（`skill-reflection.ts`）：轮数节奏（默认 20 轮）+ 复杂轮轨迹复盘（≥15 工具调用）双车道 → 提案推送 → `/skill adopt|skip|never`；提频三道闸（轨迹冷却 120min/每日 2 提案上限/skip 冷却 24h，全部热键）。反思提示注入已安装 skills（name+description），与已有 skill 同名/近名的提案跳过（换名/拆子步骤也不重复提案）。`/skill install <目录|git URL>`：宿主固定动作（clone/复制、frontmatter 校验、同名冲突拒、SHA-256 指纹报告）；仅 admin/operator。**已安装 skill 固化（solidify）**：`/skill solidify <name>` 展示固定脚本，管理员用 `/skill solidify <name> <SHA-256> [--refresh]` 确认来源路径与脚本哈希；旧自动固化记录需要重新确认。固定脚本入口判定单点 `resolveSkillScriptEntry`：根目录约定入口（平台方言 `script.<ext>` → legacy `script.sh`，既有优先级不变）→ `scripts/cli.py` → `scripts/` 下唯一 `.py`（多 `.py` 无 cli.py 歧义不认）；python 入口执行 = `python3 <真实文件>`（sibling import 依赖真实路径，不复制 tmp；cwd=skill 根；env 继承 bot 进程环境承接 SKILL.md 运行约定；执行前按真实文件字节复核解析层验证内容，漂移即拒）；shell 入口维持内容写 tmp 经平台 shell 执行。受管安装绑定可见来源、具体目录和完整包指纹，发布同一份已核对快照。固定脚本执行前复查权限和哈希，归档版本禁止回退到同名安装脚本；Gateway 固定脚本仅认历史采纳记录。
 - **Skill 版本生命周期与效果评估**（BRD-030，`skill-evolution.ts` + `skill-versions.ts`，serve/cli 双入口接线）：版本库 `<stateDir>/skill-versions.json`（单文件 ≤4MiB，128 skills × 8 版本，工作流版本 pin 绑定 ≤32）。
   - 生命周期 draft→trial→enable：`/skill adopt` 经 `stage` 钩子**暂存私有草稿版本**（不再直接发布；`skill-staged` 入账本）；`/skill draft <名>` 展示与生效版差异（LCS 行级 diff）/证据来源/验收规则/撤销方式；`/skill trial <名> <样例>` 试跑——提示型=一次性无工具会话按草稿执行+验收检查；**固定脚本=管理员单聊单独审批**（`requestScriptTrial` 展示脚本全文、版本和验收条件，只接受凭卡片 ID 单次批准；执行前复核待试跑版本；无审批通道拒绝）；**无有效验收规则试跑被拒**（fail-closed，不标已验证）；`/skill enable <名> <版本>` 显式启用已试跑版本（activate 只放行 tested；脚本启用时明示授权范围：按内容哈希免审批、不全局分享、不进定时工作流、硬拒/敏感仍生效）。
   - 修订与下线：`/skill checks <JSON>` 定义验收规则（变化→新版本、旧试跑失效）；`/skill rollback` 回退上一生效版（只切指针，不撤历史外部影响）；无旧版 `/skill archive` 归档（工作流绑定保留、会话调用禁止）；`/skill share` 全局候选（admin/operator、脚本禁全局）；`/skill versions|draft|stats|feedback|review` 版本列表/草稿/按版本统计（BRD-030 §4 口径：正式达成率=已验证/已启动、取消/拒绝出分母单列、trial 单列、retry 顶替同任务 scheduled、中位耗时/首次即过辅助指标、同主体多版本新旧对比——各取最近 10 次正式运行、任一 <5 次证据不足、新版达成率低于旧版随行给回退建议）/反馈（绑定运行 ID，一运行一份）/复核提示（30 天闲置或 reviewDue）。
@@ -258,7 +259,7 @@ const { session } = await createAgentSession();
 - Node 24 LTS 经 NodeSource apt（OS 自带太旧）；`npm ci --omit=dev` + `minipibot pi install`（SDK 与扩展装 `<stateDir>/runtime`，stage 冒烟后原子激活）。
 - systemd：Type=simple 起步；Restart=always/5s（通道终态退出靠它拉起）；MemoryHigh=350M/MemoryMax=450M；硬件看门狗。
 - SD 保护：journald volatile + noatime + 禁 swap；进程写盘点均有界（JSONL 轮转/memory/日志轮转/tmp 每日清理）。
-- 更新流：`/update` 更新应用+私有运行时+扩展后按形态重启；自修启用时 start.sh/systemd ExecStartPost 拉起 boot-guard 看门狗。
+- 更新流：`/update` 更新应用+私有运行时+扩展后按形态重启；配置 `MINIPIBOT_UPDATE_ARTIFACT_URL` 时先拉与目标 commit 全等（REV 校验+SHA-256）的预构建二进制跳过设备端编译，不可用回退本地编译（两种来源都过 node 冒烟）；自修启用时 start.sh/systemd ExecStartPost 拉起 boot-guard 看门狗。
 - 主要风险：断电坏 SD（第一故障源）、OOM 杀进行中会话（聊天可从 JSONL 恢复，进行中一轮会丢）。
 
 ### 复用清单（复用原则的落实账本）
@@ -310,7 +311,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
 - 跑单个：`node --experimental-strip-types --test test/wecom.test.ts`
-- **服务重启一律 `bin/minipibot restart`**：stop→start 由 CLI 统一编排（控制通道优雅停机、pid 文件、干净环境）。不要直接后台拉 `node bin/minipibot run`——会继承当前 shell/会话的环境变量进 bot 进程，旧实例也未经控制通道停机（2026-12 两次实发：直接 spawn 导致 pid 文件缺失、后续 restart 实例冲突 exit 1；serve 已改为控制通道就绪后自写 pid 文件兜底）。
+- **服务重启一律 `dist/minipibot restart`**：stop→start 由 CLI 统一编排（控制通道优雅停机、pid 文件、干净环境）。构建产物统一在 `dist/minipibot`（`npm run build:bin` 默认输出；不使用 `bin/minipibot` 自定义产物路径——`bin/` 只放 npm bin shim `minipibot.js`）。改代码后先 `npm run build:bin` 再 restart。不要直接后台拉 `node dist/minipibot run`——会继承当前 shell/会话的环境变量进 bot 进程，旧实例也未经控制通道停机（2026-12 两次实发：直接 spawn 导致 pid 文件缺失、后续 restart 实例冲突 exit 1；serve 已改为控制通道就绪后自写 pid 文件兜底）。
 - 会话内命令：`/models` `/model <p>/<id>` `/thinking <档位>` `/status` `/stop` `/new`；CLI 模型配置 `minipibot model [list|set|add-provider|add-model|import|remove]`（生效列表 `models.enabled.json`）。
 - 配置文件统一 JSON（channels/jobs/models/hooks）；`.env` 保持 dotenv；`<stateDir>/config.json` 为运营参数 + 状态段单一载体（BRD-006：优先级 env > .env > config.json > 默认；schema fail-closed；运行段写入 `updateRuntimeSection` 不丢运营者键；热键 bash.allowlist/tmp.*/limits.*/reflection.* 60s 重读，approval/models/凭据/session.* 需重启）。
 
@@ -347,6 +348,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_MCP_ALLOWED_ORIGINS` | 空 | Gateway Origin 白名单 |
 | `MINIPIBOT_GATEWAY_TOKEN` / `_SKILLS` | 空 | Gateway 公共 token/名单（协议独立未配置时兜底） |
 | `MINIPIBOT_GATEWAY_MAX_CONCURRENCY` / `_RATE_LIMIT` / `_REQUEST_TIMEOUT_MS` | `1` / `60` / `600000` | 共享并发槽（1..4）/每分钟限流/入站单请求超时 |
+| `MINIPIBOT_GATEWAY_CALLERS` | 空 | Gateway 多 caller 凭据（R7.1，仅 env）：JSON 数组 `[{name, tokenEnv, protocols?, skills?}]`；token 仅经 tokenEnv 引用 env；非法配置在 Gateway 启用时 fail-closed 拒启 |
 | `MINIPIBOT_CODING_CLAUDE_BIN` / `_AGY_BIN` / `_CODEX_BIN` | 空 | claude=SDK 逃生舱（不再必填）；agy/codex=CLI 兜底路径 |
 | `MINIPIBOT_CLAUDE_GATE` | `0` | `1`=claude 两接入点撤 Bash 预授权改 canUseTool 门禁缝（reviewer ask fail-closed 拒） |
 | `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | claude 引擎额外放行给子 claude 的预授权工具（BRD-035 R2 起 gate 模式下撤 Bash 预授权） |
@@ -378,6 +380,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_REPAIR_SELF_APPLY_MODE` | `patch-only` | self 项目发布形态 |
 | `MINIPIBOT_REPAIR_TIMEOUT_MS` / `_BOOT_TIMEOUT_S` / `_REVIEW_TTL_MS` / `_DAILY_QUOTA` / `_COOLDOWN_DAYS` / `_MAX_PER_FINGERPRINT` / `_VERIFY_TIMEOUT_S` / `_STRICT_PROTECTED_DENY` | `1200000`/`30`/`900000`/`3`/`7`/`2`/`60`/`0` | 自修编排预算/看门狗窗口/审阅卡 TTL/每日配额/冷却/指纹上限/验收预算/受保护路径硬拒 |
 | `MINIPIBOT_REPO_DIR` / `MINIPIBOT_UPDATE_REF` | cwd / `main` | `/update` 仓库目录 / 远端 ref |
+| `MINIPIBOT_UPDATE_ARTIFACT_URL` | 空 | `/update` 预构建产物源（BRD-013 R7.4）：`<base>/<platform>/` 布局（minipibot + sha256 + REV）；可用时跳过本地编译，不可用回退 |
 | `MINIPIBOT_LOG_LEVEL` / `_LOG_MAX_BYTES` / `_LOG_FILES` | `info` / `104857600` / `3` | 日志级别 / 单文件上限 / 保留数 |
 | `MINIPIBOT_TMP_CLEANUP`（`_DAYS`/`_HOUR`/`_MAX_MIB`） | `1`（`3`/`4`/`0`） | tmp 清理开关/天数/时刻/容量护栏（config.json `tmp.*` 热键） |
 | `MINIPIBOT_ORCA_BRIDGE` | `0` | `1`=开启 Orca 编排桥（config.json `orca.bridgeEnabled` 同义；需重启） |

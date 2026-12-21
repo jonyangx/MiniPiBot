@@ -48,39 +48,55 @@ export function hintForEvent(event: {
  */
 export class TurnProgress {
 	private last = "";
+	private lastSentAt = 0;
+	private toolCount = 0;
 	private delivered = false;
 	private timer?: NodeJS.Timeout;
 	private readonly sink?: ProgressSink;
 	private readonly delayMs: number;
+	private readonly minIntervalMs: number;
+	private readonly includeCount: boolean;
+	private readonly now: () => number;
 
-	constructor(sink?: ProgressSink, opts?: { delayMs?: number }) {
+	constructor(sink?: ProgressSink, opts?: { delayMs?: number; minIntervalMs?: number; includeCount?: boolean; now?: () => number }) {
 		this.sink = sink;
 		this.delayMs = opts?.delayMs ?? 0;
+		this.minIntervalMs = opts?.minIntervalMs ?? 0;
+		this.includeCount = opts?.includeCount ?? false;
+		this.now = opts?.now ?? Date.now;
 	}
 
-	/** 播报一条提示（与上一条相同则忽略）。 */
-	hint(text: string): void {
-		if (!this.sink || text === this.last) return;
+	/** 播报一条提示（force=true 绕过延迟/节流/去重——用于启动回执与阶段切换）。 */
+	hint(text: string, opts?: { force?: boolean }): void {
+		if (!this.sink) return;
+		const force = opts?.force === true;
+		if (!force && text === this.last) return;
+		const ts = this.now();
+		if (!force && this.delivered && !this.timer && this.minIntervalMs > 0 && ts - this.lastSentAt < this.minIntervalMs) return;
 		this.last = text;
 		if (this.timer) {
 			// 首条提示还在等待：取消等待，用更具体的新提示立即播报。
 			clearTimeout(this.timer);
 			this.timer = undefined;
+			this.lastSentAt = ts;
 			this.sink(text);
 			return;
 		}
 		if (!this.delivered) {
 			this.delivered = true;
-			if (this.delayMs <= 0) {
+			if (force || this.delayMs <= 0) {
+				this.lastSentAt = ts;
 				this.sink(text);
 				return;
 			}
 			this.timer = setTimeout(() => {
 				this.timer = undefined;
+				this.lastSentAt = this.now();
 				this.sink?.(text);
 			}, this.delayMs);
 			return;
 		}
+		this.lastSentAt = ts;
 		this.sink(text);
 	}
 
@@ -92,9 +108,15 @@ export class TurnProgress {
 		}
 	}
 
-	/** 按事件推导并播报；无提示的事件静默忽略。 */
+	/** 按事件推导并播报；includeCount=true 时携带递增计数打破连续同族去重。 */
 	fromEvent(event: Parameters<typeof hintForEvent>[0]): void {
 		const hint = hintForEvent(event);
-		if (hint) this.hint(hint);
+		if (!hint) return;
+		if (event.type === "tool_execution_start" && this.includeCount) {
+			this.toolCount += 1;
+			this.hint(`[#${this.toolCount}] ${hint}`);
+			return;
+		}
+		this.hint(hint);
 	}
 }

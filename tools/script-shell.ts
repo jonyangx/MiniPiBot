@@ -7,7 +7,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { classifierPlatform, matchesHardDeny, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
 import { scriptTouchesGateCarrier } from "./risk.ts";
 import { log } from "../src/infra/logger.ts";
-import { checkShellReady, decodeConsoleOutput, hostShellEnv, normalizeScriptNewlines, scriptFileContent, scriptFileExt, shellScriptSpec } from "../src/infra/platform.ts";
+import { checkShellReady, decodeConsoleOutput, hostShellEnv, mergeEnv, normalizeScriptNewlines, safeOpenNoFollow, scriptFileContent, scriptFileExt, spawnSpec, shellScriptSpec } from "../src/infra/platform.ts";
 
 const execFileP = promisify(execFile);
 
@@ -198,6 +198,86 @@ function textResult(text: string) {
 }
 
 /**
+ * python 固定脚本入口执行（scripts/cli.py 形态 skill 的固定脚本，2026-12）。
+ *
+ * 与 executeShellScript（shell 方言：内容写 tmp 后经 shell 执行）的关键差异：
+ * - 直接执行 skill 目录内**真实入口文件**（`python3 <source>`）——python 入口依赖同目录
+ *   sibling 模块（如 cli.py import api_client），复制到 tmp 会破坏 import，故不复制；
+ * - 哈希 pin 的绑定对象是真实文件（解析层 source+scriptHash 双比对）；执行前再按真实文件
+ *   字节与解析层验证内容复核一次，解析→执行窗口内漂移即拒（fail-closed，TOCTOU 收窄）；
+ * - cwd = skill 根目录（对齐运营者在 skill 根手动执行的约定）；env 继承 bot 进程环境——
+ *   SKILL.md 约定的运行时环境变量（如 AAS_CLI_PASSPHRASE）由运营者配置在服务 env /
+ *   `<stateDir>/.env`，宿主代码与文档不落凭据。此路径仅限已固化（用户预览全文并确认
+ *   哈希）的固定脚本；敏感/硬拒/门禁载体扫描在调用侧与 shell 路径同口径先行。
+ * - 超时 SIGKILL、输出截断、中止语义与 executeShellScript 一致。
+ */
+async function executePythonSkillScript(
+	opts: ShellScriptOptions,
+	target: ResolvedSkillScript & { source: string },
+	signal?: AbortSignal,
+): Promise<ShellScriptResult> {
+	if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: "脚本执行已中止。" };
+	const timeoutMs = opts.timeoutMs ?? 120_000;
+	const maxOutputChars = opts.maxOutputChars ?? 20_000;
+	// 敏感/硬拒扫描与 shell 路径同口径（采纳/固化不免除此二层，命中即拒不可放行）。
+	const verdict = classifyScript(target.script, opts);
+	if (verdict === "reject-harddeny") return { status: "rejected", text: "FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" };
+	if (verdict === "reject-sensitive") return { status: "rejected", text: "DENIED: 脚本命中敏感目标（密钥/凭据文件），拒绝执行。" };
+	if (verdict === "reject") return { status: "rejected", text: `REJECTED: 脚本为空或超过长度上限（${MAX_SCRIPT_CHARS} 字符）。` };
+	// 执行前内容复查：真实文件字节与解析层验证内容一致才执行（哈希 pin 仍以真实脚本文件为准）。
+	let fd: number;
+	try {
+		fd = safeOpenNoFollow(target.source, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+	} catch {
+		return { status: "rejected", exitCode: undefined, text: "DENIED: 固定脚本入口文件已不可读（可能已被移动或删除），拒绝执行。请重新 /skill solidify 预览确认。" };
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) return { status: "rejected", exitCode: undefined, text: "DENIED: 固定脚本入口不是常规文件，拒绝执行。" };
+		const bytes = Buffer.alloc(stat.size);
+		const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+		if (length !== stat.size || !bytes.equals(Buffer.from(target.script, "utf8"))) {
+			return { status: "rejected", exitCode: undefined, text: "DENIED: 固定脚本入口文件内容与授权指纹不一致（可能已被修改），拒绝执行。请重新 /skill solidify 预览并重新授权。" };
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+	try {
+		const spec = spawnSpec("python3", [target.source]);
+		log.info("[script] executing adopted python entry", { entry: target.entry?.relative, timeoutMs });
+		const { stdout, stderr } = await execFileP(spec.program, spec.args, {
+			cwd: target.skillRoot ?? opts.cwd,
+			env: mergeEnv(process.env, { LANG: process.env.LANG ?? "C.UTF-8" }),
+			timeout: timeoutMs,
+			signal,
+			killSignal: "SIGKILL",
+			maxBuffer: 4 * 1024 * 1024,
+			encoding: "buffer",
+			windowsVerbatimArguments: spec.windowsVerbatimArguments,
+		});
+		const stdoutText = decodeConsoleOutput(stdout as Buffer);
+		const stderrText = decodeConsoleOutput(stderr as Buffer);
+		const output = [stdoutText, stderrText].filter(Boolean).join("\n") || "(no output)";
+		return {
+			status: "ok", exitCode: 0,
+			truncated: output.length > maxOutputChars,
+			text: `脚本已执行完成：\n${truncate(output, maxOutputChars)}`,
+		};
+	} catch (err) {
+		const e = err as { stdout?: unknown; stderr?: unknown; killed?: boolean; code?: string | number; message?: string };
+		const decode = (chunk: unknown): string =>
+			decodeConsoleOutput(Buffer.isBuffer(chunk) ? chunk : Buffer.from(typeof chunk === "string" ? chunk : "", "utf8"));
+		const raw = [decode(e.stderr), decode(e.stdout), !Buffer.isBuffer(e.stderr) && !Buffer.isBuffer(e.stdout) ? e.message : undefined]
+			.filter(Boolean).join("\n") || "(no output)";
+		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
+		const output = truncate(collapseRepeats(raw), maxOutputChars);
+		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
+		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
+		return { status: "failed", exitCode: undefined, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
+	}
+}
+
+/**
  * run_shell_script 工具：模型提交完整脚本（win32 按 cmd/PowerShell 方言编写）→
  * onNeedsApproval（审批卡或已放行 null）→ 放行后 runShellScript 创建文件执行。
  * promptGuidelines 引导模型优先用本工具，而不是把脚本源码贴进回复。
@@ -257,6 +337,17 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 	} satisfies ToolDefinition;
 }
 
+/** resolveScript 对象形态：带入口信息的固定脚本（python 入口按真实文件执行，见 executePythonSkillScript）。 */
+export interface ResolvedSkillScript {
+	script: string;
+	/** 相对 skill 根的入口路径（如 "scripts/cli.py"）。 */
+	entry?: { relative: string; kind: "shell" | "python" };
+	/** 真实脚本文件绝对路径（python 入口执行对象与复查对象）。 */
+	source?: string;
+	/** skill 根目录绝对路径（python 入口 cwd 约定）。 */
+	skillRoot?: string;
+}
+
 /**
  * 已采纳 skill 固定脚本执行（run_adopted_skill，win32 按 cmd/PowerShell 方言执行）。
  *
@@ -264,16 +355,18 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
  * 看过完整草稿并 `/skill adopt`，等同逐脚本审批的「永久」作用域，此后执行不再打扰。
  *
  * 信任模型（与 run_shell_script 同向，但审批前置到采纳时刻）：
- * - resolveScript 由 assembly 注入：读 `<stateDir>/skills/<name>/script.sh` 并校验采纳时
- *   记录的 sha256（内容漂移即拒，OpenClaw 式绑定防 TOCTOU/事后改脚本）；
- * - 执行复用 runShellScript 全部护栏：敏感/硬拒扫描（命中即拒——采纳也不免除此二层）、
- *   超时 SIGKILL、输出截断、临时文件即用即删；
+ * - resolveScript 由 assembly 注入：读约定入口（`<stateDir>/skills/<name>/script.<ext>`/`script.sh`，
+ *   或 scripts/ python 入口）并校验采纳时记录的 sha256（内容漂移即拒，OpenClaw 式绑定防
+ *   TOCTOU/事后改脚本）；返回字符串 = shell 方言内容（写 tmp 经 shell 执行，既有路径），
+ *   返回对象带 python 入口 = 按真实文件 `python3` 执行（scripts/cli.py 形态，sibling import 依赖）；
+ * - 执行复用全部护栏：敏感/硬拒扫描（命中即拒——采纳也不免除此二层）、门禁载体拒免审批、
+ *   超时 SIGKILL、输出截断、临时文件即用即删（shell 路径）；
  * - 注入范围与 run_shell_script 相同（管理员单聊 + 审批模式）；群聊/普通用户不注入。
  */
 export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & {
 	authorize?: () => boolean;
 	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
-	resolveScript: (name: string) => string | null;
+	resolveScript: (name: string) => string | ResolvedSkillScript | null;
 	resolveVersion?: (name: string) => Promise<{ script: string | null; version?: T } | undefined>;
 	onOutcome?: (name: string, script: string, result: ShellScriptResult, started: number, version?: T) => Promise<ShellScriptResult>;
 }): ToolDefinition {
@@ -302,8 +395,13 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
 			const resolved = await opts.resolveVersion?.(name);
 			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
-			const script = resolved ? resolved.script : opts.resolveScript(name);
-			if (script === null) {
+			// 版本化脚本恒为 shell 方言内容（反思围栏提取）；对象形态仅来自 resolveScript（固化/采纳解析）。
+			const versioned = resolved ? resolved.script : undefined;
+			const record = versioned === undefined ? opts.resolveScript(name) : undefined;
+			const script = typeof versioned === "string" ? versioned
+				: typeof record === "string" ? record
+					: record?.script;
+			if (script == null) {
 				return textResult(
 					`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本 / 内容已被修改）。请用 /skill list 查看，或让反思重新生成；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
 				);
@@ -315,7 +413,13 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 				);
 			}
 			const started = performance.now();
-			const result = await executeShellScript(opts, script, signal);
+			// python 入口（scripts/cli.py 形态）：按真实文件执行 + 执行前字节复核；其余走 shell 方言路径。
+			const pythonTarget = record && typeof record !== "string" && record.entry?.kind === "python" && record.source
+				? record as ResolvedSkillScript & { source: string }
+				: undefined;
+			const result = pythonTarget
+				? await executePythonSkillScript(opts, pythonTarget, signal)
+				: await executeShellScript(opts, script, signal);
 			return textResult((await opts.onOutcome?.(name, script, result, started, resolved?.version) ?? result).text);
 		},
 		// SAFETY: 工具对象为字面量，结构与 SDK ToolDefinition 契约一致。

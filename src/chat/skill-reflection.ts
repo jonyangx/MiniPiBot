@@ -179,47 +179,105 @@ function findScriptPin(config: AppConfig, name: string): string | undefined {
 	return undefined;
 }
 
-function installedScript(config: AppConfig, name: string, requireManifest = true): { script: string; scriptHash: string; source: string } | undefined {
+/* ---------------- 固定脚本入口解析（单点：安装报告 hasScript / installedScript / 执行端共用） ---------------- */
+
+export type SkillScriptEntryKind = "shell" | "python";
+
+export interface SkillScriptEntry {
+	/** 相对 skill 根目录的入口路径（POSIX 分隔符，与 SkillPackage 文件名同口径）。 */
+	relative: string;
+	kind: SkillScriptEntryKind;
+}
+
+/** scripts/ 目录（仅一层，不递归）python 入口判定：cli.py 优先；无 cli.py 时唯一 .py 才认（多 .py 歧义不猜）。 */
+export function pythonEntryUnderScripts(listNames: () => string[]): SkillScriptEntry | undefined {
+	const pys = [...new Set(listNames().filter((name) => name.endsWith(".py")))].sort();
+	if (pys.includes("cli.py")) return { relative: "scripts/cli.py", kind: "python" };
+	return pys.length === 1 ? { relative: `scripts/${pys[0]}`, kind: "python" } : undefined;
+}
+
+/**
+ * 固定脚本入口判定单点（安装报告 hasScript 与固化/执行链一致性的根基）：
+ * 优先级 = 根目录约定入口（平台方言 script.<ext> → legacy script.sh，既有语义不变）
+ * → scripts/cli.py → scripts/ 下唯一 .py 入口（scripts/ 结构 skill 的固定脚本，如 weoa-todo）。
+ * python 入口仅在无根目录 shell 入口时生效——既有已固化 skill 的解析结果逐字节不变。
+ */
+export function resolveSkillScriptEntry(
+	hasFile: (relative: string) => boolean,
+	listScriptsDirNames: () => string[] = () => [],
+): SkillScriptEntry | undefined {
+	for (const base of [...new Set([`script.${scriptFileExt()}`, "script.sh"])]) {
+		if (hasFile(base)) return { relative: base, kind: "shell" };
+	}
+	return pythonEntryUnderScripts(listScriptsDirNames);
+}
+
+interface InstalledScript { script: string; scriptHash: string; source: string; entry: SkillScriptEntry }
+
+function installedScript(config: AppConfig, name: string, requireManifest = true): InstalledScript | undefined {
 	if (!SKILL_NAME_RE.test(name)) return undefined;
 	const root = path.join(config.stateDir, "skills");
 	const dir = path.join(root, name);
 	if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) return undefined;
 	if (requireManifest && !fs.lstatSync(path.join(dir, "SKILL.md")).isFile()) return undefined;
-	for (const base of new Set([`script.${scriptFileExt()}`, "script.sh"])) {
-		const file = path.join(dir, base);
-		let fd: number;
-		try {
-			fd = safeOpenNoFollow(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-			throw error;
-		}
-		try {
-			const stat = fs.fstatSync(fd);
-			if (!stat.isFile() || stat.size > MAX_SCRIPT_CHARS * 4) return undefined;
-			const bytes = Buffer.alloc(stat.size + 1);
-			const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
-			if (length !== stat.size) return undefined;
-			const script = bytes.subarray(0, length).toString("utf8");
-			if (!script.trim() || script.length > MAX_SCRIPT_CHARS) return undefined;
-			return { script, scriptHash: createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex"), source: fs.realpathSync(file) };
-		} finally {
-			fs.closeSync(fd);
-		}
+	// 入口优先级单点（resolveSkillScriptEntry）：根目录 shell 入口优先，scripts/ python 入口兜底。
+	const entry = resolveSkillScriptEntry(
+		(relative) => {
+			try {
+				return fs.statSync(path.join(dir, relative)).isFile();
+			} catch {
+				return false;
+			}
+		},
+		() => {
+			try {
+				return fs.readdirSync(path.join(dir, "scripts"), { withFileTypes: true })
+					.filter((item) => item.isFile()).map((item) => item.name);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+				throw error;
+			}
+		},
+	);
+	if (!entry) return undefined;
+	const file = path.join(dir, entry.relative);
+	let fd: number;
+	try {
+		fd = safeOpenNoFollow(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile() || stat.size > MAX_SCRIPT_CHARS * 4) return undefined;
+		const bytes = Buffer.alloc(stat.size + 1);
+		const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+		if (length !== stat.size) return undefined;
+		const script = bytes.subarray(0, length).toString("utf8");
+		if (!script.trim() || script.length > MAX_SCRIPT_CHARS) return undefined;
+		return { script, scriptHash: createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex"), source: fs.realpathSync(file), entry };
+	} finally {
+		fs.closeSync(fd);
 	}
 }
 
-/** 仅从历史采纳记录读取固定脚本，供 Gateway 等采纳入口使用。 */
-export function readAdoptedScript(config: AppConfig, name: string): string | null {
+/** 仅从历史采纳记录读取固定脚本（记录形态，含入口信息），供 Gateway 等采纳入口使用。 */
+function readAdoptedScriptRecord(config: AppConfig, name: string): InstalledScript | null {
 	try {
 		const pin = findScriptPin(config, name);
 		const current = pin && installedScript(config, name, false);
 		if (!current) return null;
 		const raw = createHash("sha256").update(current.script).digest("hex");
-		return current.scriptHash === pin || raw === pin ? current.script : null;
+		return current.scriptHash === pin || raw === pin ? current : null;
 	} catch {
 		return null;
 	}
+}
+
+/** 仅从历史采纳记录读取固定脚本文本，供 Gateway 等采纳入口使用。 */
+export function readAdoptedScript(config: AppConfig, name: string): string | null {
+	return readAdoptedScriptRecord(config, name)?.script ?? null;
 }
 
 export interface SolidifyOutcome {
@@ -227,6 +285,8 @@ export interface SolidifyOutcome {
 	status: "solidified" | "already" | "drift" | "missing" | "no-script" | "preview";
 	scriptHash?: string;
 	script?: string;
+	/** 解析出的固定脚本入口（预览卡展示入口路径，python 入口执行语义见 resolveExecutableSkillScriptEntry）。 */
+	entry?: SkillScriptEntry;
 }
 
 export function solidifyInstalledSkill(
@@ -240,10 +300,10 @@ export function solidifyInstalledSkill(
 	}
 	const current = installedScript(config, name);
 	if (!current) return { name, status: "no-script" };
-	const { script, scriptHash, source } = current;
+	const { script, scriptHash, source, entry } = current;
 	const entries = readSolidified(config);
 	const prior = entries[name];
-	if (!opts?.expectedHash || !opts.authorizedBy) return { name, status: "preview", script, scriptHash };
+	if (!opts?.expectedHash || !opts.authorizedBy) return { name, status: "preview", script, scriptHash, entry };
 	if (opts.expectedHash !== scriptHash) return { name, status: "drift", scriptHash };
 	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
 	if (prior?.authorizedBy && !opts.refresh) return { name, status: "drift", scriptHash };
@@ -288,19 +348,43 @@ export function installedSkillInfos(config: AppConfig): InstalledSkillInfo[] {
 	}
 }
 
-/** 聊天固定脚本要求明确登记的来源和内容，或历史采纳权限。 */
-export function resolveExecutableSkillScript(config: AppConfig, name: string): string | null {
+/** 执行端解析结果：脚本文本 + 入口信息（python 入口按真实文件执行，见 tools/script-shell.ts）。 */
+export interface ExecutableSkillScript {
+	script: string;
+	/** 真实脚本文件绝对路径（哈希 pin 与执行前复查的对象）。 */
+	source: string;
+	entry: SkillScriptEntry;
+	/** skill 根目录绝对路径（python 入口 cwd 约定：对齐运营者在 skill 根手动执行）。 */
+	skillRoot: string;
+}
+
+/**
+ * 聊天固定脚本执行端解析（记录形态）：明确登记的来源和内容，或历史采纳权限。
+ * 哈希 pin 与复查始终以真实脚本文件为准（source 为 skill 目录内真实路径，入口移动/内容漂移即拒）。
+ */
+export function resolveExecutableSkillScriptEntry(config: AppConfig, name: string): ExecutableSkillScript | null {
 	if (!SKILL_NAME_RE.test(name)) return null;
 	try {
 		const skills = readRuntimeSection<{ archived?: unknown }>(config.stateDir, "skills", {});
 		if (Array.isArray(skills.archived) && skills.archived.includes(name)) return null;
+		const skillRoot = path.join(config.stateDir, "skills", name);
 		const authorization = readSolidified(config)[name];
-		if (!authorization?.authorizedBy || !Number.isFinite(authorization.authorizedAt)) return readAdoptedScript(config, name);
+		if (!authorization?.authorizedBy || !Number.isFinite(authorization.authorizedAt)) {
+			const legacy = readAdoptedScriptRecord(config, name);
+			return legacy ? { script: legacy.script, source: legacy.source, entry: legacy.entry, skillRoot } : null;
+		}
 		const current = installedScript(config, name);
-		return current?.source === authorization.source && current?.scriptHash === authorization.scriptHash ? current.script : null;
+		return current?.source === authorization.source && current?.scriptHash === authorization.scriptHash
+			? { script: current.script, source: current.source, entry: current.entry, skillRoot }
+			: null;
 	} catch {
 		return null;
 	}
+}
+
+/** 聊天固定脚本文本解析（既有字符串契约：Gateway/CLI/测试沿用）。 */
+export function resolveExecutableSkillScript(config: AppConfig, name: string): string | null {
+	return resolveExecutableSkillScriptEntry(config, name)?.script ?? null;
 }
 
 /** 名称相似（避免改名变体重提同一类 skill）：相同、token 子集包含，或共享 ≥2 个词。 */

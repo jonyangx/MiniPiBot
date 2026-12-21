@@ -3,8 +3,8 @@ import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "../agent/session.ts";
 import { isFailoverModel } from "../agent/session.ts";
-import { ICON } from "./ui.ts";
-import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
+import { channelTag, ICON } from "./ui.ts";
+import type { CodingAccess, DocsAccess, OrcaCommandAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
@@ -13,6 +13,7 @@ import type { ProgressSink } from "./progress.ts";
 import type { MemoryAdmin } from "./memory-admin.ts";
 import { installSkill } from "./skill-install.ts";
 import { REVIEW_USAGE } from "./code-review.ts";
+import { appendOrcaLockHint } from "./coding-agent.ts";
 import { createMemoryCommand } from "./memory-command.ts";
 import { type CorrectionLearning } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
@@ -46,6 +47,8 @@ export interface CommandContext {
 	coding?: CodingAccess;
 	web?: WebAccess;
 	docs?: DocsAccess;
+	/** BRD-039 R3：`/orca` 只读宿主命令访问（admin/operator 单聊注入）。 */
+	orca?: OrcaCommandAccess;
 	/** 会话形态：群聊共享会话，/model 切换影响全群——命令须自行门禁。 */
 	isGroup: boolean;
 	/** 共享模型目录（进程级 ModelRuntime；命令不另建 SDK runtime）。 */
@@ -84,6 +87,10 @@ export interface CommandContext {
 	platformLine?: () => string;
 	/** 任务工作单状态文案（BRD-005 R6）；注入后 /status 显示 Tasks 行。 */
 	tasks?: () => string;
+	/** BRD-039 R4：Orca 编排桥状态行（仅启用时返回文案）。 */
+	orcaStatus?: () => string | undefined;
+	/** BRD-040 R8：在途 `/code` 任务摘要行（按 chatKey 隔离，仅在途非空时返回）。 */
+	codingStatus?: (chatKey: string) => string | undefined;
 	/** BRD-012 R7：自修流水线状态（/status Self-Repair 行）。 */
 	selfRepairStatus?: () => string;
 	/** BRD-015：Gateway 行（各协议监听地址与暴露数）；未注入则该行省略。 */
@@ -134,6 +141,33 @@ function fmtDate(ms: number): string {
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/**
+ * /status Created/Last Activity 的数据源：会话管理器内存态（JSONL 续接/加载后即权威），
+ * 不依赖转录文件存在（fresh 会话尚无文件时旧实现恒「未知」）：
+ * - Created = session header.timestamp——会话创建时间，跨重启/轮转恒有；
+ * - Last Activity = 活动分支最后一条 user/assistant 消息时间；尚无消息回退 header 时间
+ *   （对齐 SDK buildSessionInfo 的 modified 回退链：lastActivity ?? headerTime ?? mtime）。
+ */
+function sessionTimes(sm: {
+	getHeader?: () => { timestamp?: string } | null;
+	getBranch?: () => Array<{ timestamp?: string; message?: { role?: unknown } }>;
+}): { created: number | undefined; lastActivity: number | undefined } {
+	const parse = (v: string | undefined): number | undefined => {
+		if (!v) return undefined;
+		const t = Date.parse(v);
+		return Number.isNaN(t) ? undefined : t;
+	};
+	const created = parse(sm.getHeader?.()?.timestamp);
+	let lastActivity = created;
+	for (const entry of sm.getBranch?.() ?? []) {
+		const role = entry.message?.role;
+		if (role !== "user" && role !== "assistant") continue;
+		const t = parse(entry.timestamp);
+		if (t !== undefined) lastActivity = t; // 分支按根→叶顺序，最后一条即最新
+	}
+	return { created, lastActivity };
+}
+
 interface UsageLike { totalTokens?: number; cost?: { total?: number } }
 
 /** 生命周期累计：assistant 消息 usage 求和（totalTokens / cost.total）。 */
@@ -178,12 +212,19 @@ const statusCommand: BotCommand = {
 		try {
 			const sm = session.sessionManager;
 			sessionId = sm.getSessionId() || sessionId;
-			// JSONL 会话才有文件（定时任务的 inMemory 会话不走命令路径，防御性兜底）
-			const file = sm.getSessionFile?.();
-			if (file && fs.existsSync(file)) {
-				const st = fs.statSync(file);
-				created = fmtDate(st.birthtimeMs);
-				lastActivity = fmtDate(st.mtimeMs);
+			// 会话创建/活动时间取自会话数据（header.timestamp + 分支消息时间），
+			// 不依赖转录文件存在（fresh 会话尚无文件时也能给出真实时间）。
+			const times = sessionTimes(sm);
+			if (times.created !== undefined) created = fmtDate(times.created);
+			if (times.lastActivity !== undefined) lastActivity = fmtDate(times.lastActivity);
+			// 兜底：会话数据不可得（历史/异常形态）时退回转录文件 stat（旧行为）。
+			if (times.created === undefined || times.lastActivity === undefined) {
+				const file = sm.getSessionFile?.();
+				if (file && fs.existsSync(file)) {
+					const st = fs.statSync(file);
+					if (times.created === undefined) created = fmtDate(st.birthtimeMs);
+					if (times.lastActivity === undefined) lastActivity = fmtDate(st.mtimeMs);
+				}
 			}
 		} catch {
 			/* 会话元数据不可用时字段保持未知，不影响其余行 */
@@ -223,6 +264,14 @@ const statusCommand: BotCommand = {
 		}
 		if (ctx.tasks) {
 			lines.push(`Tasks:       ${ctx.tasks()}`);
+		}
+		if (ctx.orca && ctx.orcaStatus) {
+			const orcaLine = ctx.orcaStatus();
+			if (orcaLine) lines.push(`Orca:        ${orcaLine}`);
+		}
+		if (ctx.coding && ctx.codingStatus) {
+			const codingLine = ctx.codingStatus(ctx.key);
+			if (codingLine) lines.push(`Coding:      ${codingLine}`);
 		}
 		if (ctx.selfRepairStatus) {
 			lines.push(`Self-Repair: ${ctx.selfRepairStatus()}`);
@@ -293,7 +342,11 @@ const codeCommand: BotCommand = {
 		if (!ctx.coding || ctx.isGroup) return codingDenied;
 		const engines = ctx.coding.availableEngines?.() ?? ["pi", "claude", "agy"];
 		const body = text.trim().slice("/code".length).trim();
-		if (!body) return `用法：/code <任务> 或 /code --engine <${engines.join("|")}> <任务>（claude 引擎可加 --spec 进入规格流：需求澄清 → BRD 文档 → 确认 → 设计/编码）\n${CODE_SUB_USAGE}`;
+		if (!body) return [
+			`用法：/code [--bg] <任务>（${channelTag("pi")}）或 /code --engine <${engines.join("|")}> [--spec] [--bg] <任务>（claude 引擎 ${channelTag("claude")} 可加 --spec 进入规格流 ${channelTag("claude", "spec")}；--bg 后台异步执行秒回任务卡）`,
+			CODE_SUB_USAGE,
+			`需要后台异步 / 隔离分支 / 多任务并行？请用 /orca（${channelTag("orca")}，或直接说「用 orca 后台开发」）。`,
+		].join("\n");
 		const sub = CODE_SUBCOMMAND.exec(body);
 		if (sub) {
 			const [, verb, rawArg = ""] = sub;
@@ -311,14 +364,33 @@ const codeCommand: BotCommand = {
 			}
 			// 非 id 形态：落入下方自由任务解析（engine=pi 默认）。
 		}
-		const explicit = /^--engine(?:\s|=|$)/.test(body);
-		// BRD-034：--spec 规格流（需求分析 → BRD 文档 → 确认 → 设计/编码；仅 claude 引擎生效）。
-		const specFlag = /(?:^|\s)--spec(?=\s|$)/i.test(body);
-		const bodyNoSpec = body.replace(/(?:^|\s)--spec(?=\s|$)/i, "").trim();
-		const bodyForParse = bodyNoSpec || body;
-		const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(bodyForParse);
-		const engine = match?.[1]?.toLowerCase() ?? (explicit ? "" : "pi");
-		const task = explicit ? (match?.[2]?.trim() ?? "") : bodyForParse;
+		// BRD-034/040：仅从前缀位置剥离 --spec / --bg（避免误删任务正文中的 --bg 字样）。
+		let specFlag = false;
+		let bgFlag = false;
+		let rest = body;
+		while (true) {
+			const flag = /^--(spec|bg)(?=\s|$)\s*/i.exec(rest);
+			if (!flag) break;
+			if (flag[1]!.toLowerCase() === "spec") specFlag = true;
+			else bgFlag = true;
+			rest = rest.slice(flag[0].length);
+		}
+		const explicit = /^--engine(?:\s|=|$)/.test(rest);
+		let engine = "pi";
+		let task = rest;
+		if (explicit) {
+			const match = /^--engine(?:\s+|=)(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
+			engine = match?.[1]?.toLowerCase() ?? "";
+			let afterEngine = match?.[2]?.trim() ?? "";
+			while (true) {
+				const flag = /^--(spec|bg)(?=\s|$)\s*/i.exec(afterEngine);
+				if (!flag) break;
+				if (flag[1]!.toLowerCase() === "spec") specFlag = true;
+				else bgFlag = true;
+				afterEngine = afterEngine.slice(flag[0].length);
+			}
+			task = afterEngine.trim();
+		}
 		if (!engines.includes(engine)) return `可用引擎为 ${engines.join("、")}。`;
 		if (!task) return "请在引擎名称后写明编码任务。";
 		const spec = specFlag && engine === "claude";
@@ -328,14 +400,47 @@ const codeCommand: BotCommand = {
 		if (spec && !ctx.coding.clarifyAvailable?.()) {
 			return `${ICON.warn} --spec 需要交互确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
 		}
+		if (bgFlag && ctx.coding.runBackground) {
+			try {
+				return await ctx.coding.runBackground(engine, task, { spec });
+			} catch (error) {
+				return `${ICON.warn} ${appendOrcaLockHint(readableError(error), Boolean(ctx.orca?.bridgeEnabled))}`;
+			}
+		}
 		try {
 			// BRD-035：onProgress 贯通（claude 引擎 assistant 文本/工具名 → WeCom 流式气泡 / 终端）。
-			if (engine !== "pi") return await ctx.coding.executeExternal(engine, task, { signal: ctx.signal, spec, onProgress: ctx.onProgress });
+			if (engine !== "pi") {
+				const tag = spec ? channelTag("claude", "spec") : channelTag(engine);
+				const out = await ctx.coding.executeExternal(engine, task, { signal: ctx.signal, spec, onProgress: ctx.onProgress });
+				return out.includes(tag) ? out : `${ICON.agent} ${tag}\n\n${out}`;
+			}
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
 			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal, onProgress: ctx.onProgress }) : "Pi 编码会话未启用。";
-		} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
+		} catch (error) {
+			return `${ICON.warn} ${appendOrcaLockHint(readableError(error), Boolean(ctx.orca?.bridgeEnabled))}`;
+		}
 	},
 };
+const orcaDenied = `${ICON.deny} Orca 编排命令仅在管理员单聊和本机终端中可用。`;
+
+/**
+ * BRD-039 R3：`/orca` 轻量只读命令（宿主直答，不经 LLM）。
+ * 全部 orca skill 变更编排能力仍完整保留（自然语言 + `orca_exec` 审批卡）。
+ */
+const orcaCommand: BotCommand = {
+	matches: (text) => /^\/orca(?:\s|$)/.test(text.trim()),
+	barrier: true,
+	execute: async (ctx, text) => {
+		if (!ctx.orca || ctx.isGroup) return orcaDenied;
+		const body = text.trim().slice("/orca".length).trim();
+		if (!body || /^(?:help|-h|--help)$/i.test(body)) return ctx.orca.help();
+		if (/^status$/i.test(body)) return ctx.orca.status();
+		const tasksMatch = /^tasks(?:\s+([\s\S]*))?$/i.exec(body);
+		if (tasksMatch) return await ctx.orca.tasks(tasksMatch[1] ?? "");
+		return `${ICON.warn} 未知子命令 /orca ${body.split(/\s+/)[0]}\n${ctx.orca.help()}`;
+	},
+};
+
 const reviewCommand: BotCommand = {
 	matches: (text) => /^\/review(?:\s|$)/.test(text.trim()),
 	barrier: true,
@@ -533,7 +638,7 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 					if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有可固化的固定脚本。`;
 					if (outcome.status === "preview") {
 						return [
-							`固定脚本「${name}」\n${formatApprovalCommand(outcome.script!)}`,
+							`固定脚本「${name}」（入口：${outcome.entry?.relative ?? "script"}）\n${formatApprovalCommand(outcome.script!)}`,
 							"授权后，管理员会话可按来源路径和脚本哈希复用此脚本。脚本可能读写文件、启动进程或访问网络。",
 							`确认授权 /skill solidify ${name} ${outcome.scriptHash}`,
 							`替换旧授权 /skill solidify ${name} ${outcome.scriptHash} --refresh`,
@@ -655,7 +760,7 @@ export function commitmentCommand(commitments: CommitmentTracker): BotCommand {
 /** 默认命令注册表。 */
 
 export function defaultCommands(): BotCommand[] {
-	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, reviewCommand, experienceCommand, fetchCommand, docCommand, packCommand];
+	return [greetingCommand, ...modelCommands(), thinkingCommand, statusCommand, newSessionCommand, createMemoryCommand(), workCommand, codeCommand, orcaCommand, reviewCommand, experienceCommand, fetchCommand, docCommand, packCommand];
 }
 
 /* ---------------- 问候直答（不调模型，2026-12-07 用户需求） ---------------- */

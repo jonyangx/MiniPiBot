@@ -1,7 +1,7 @@
 /** 真实 SDK 装配、聊天配置与网关往返验证。模型调用使用测试替身。 */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
@@ -197,6 +197,30 @@ test("e2e: /new opens a fresh persistent session and keeps pi-memory out of the 
 		assert.match(request, /private-memory-marker/);
 		assert.doesNotMatch(request, /old-chat-marker/);
 	} finally { await reopened.session.dispose(); reopened.shutdown?.(); }
+});
+
+test("e2e: /status 在 fresh 会话（尚无转录文件）上给出真实 Created/Last Activity（回归）", async (t) => {
+	// 复现线上根因：serve 装配 continueRecent 后新会话无转录文件（首条消息即 /status 时
+	// 旧实现 Created/Last Activity 恒「未知」）；修复后从会话头/分支消息时间解析。
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-status-fresh-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const key = "bot:u:status-fresh";
+	const meta = { isGroup: false, fromUserid: "user" };
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "none", toolset });
+	t.after(async () => { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); });
+	const transcript = resource.transcriptFile?.();
+	assert.ok(transcript, "fresh 会话也应有（计算出的）转录文件路径");
+	assert.equal(existsSync(transcript), false, `fresh 会话转录文件不应存在: ${transcript}`);
+	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	t.after(() => router.disposeAll());
+	const out = await router.handle(key, "/status", meta);
+	assert.match(out, /Session ID:/);
+	assert.match(out, /Created:\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, `fresh 会话 Created 应为真实时间: ${out}`);
+	assert.match(out, /Last Activity:\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, `fresh 会话 Last Activity 应为真实时间: ${out}`);
+	assert.ok(!/Created:\s+未知/.test(out) && !/Last Activity:\s+未知/.test(out), `两字段不应未知: ${out}`);
 });
 
 test("e2e: 白名单 bash 在真会话工具上生效（放行 echo、拒绝任意命令）", async (t) => {

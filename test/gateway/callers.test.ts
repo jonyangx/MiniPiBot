@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import { test, type TestContext } from "node:test";
-import { callerAllowsProtocol, parseGatewayCallers } from "../../src/gateway/callers.ts";
+import { callerAllowsProtocol, callerEffectiveSkills, parseGatewayCallers } from "../../src/gateway/callers.ts";
 import { matchCaller } from "../../src/gateway/middleware.ts";
 import { createGatewayListener } from "../../src/gateway/server.ts";
 
@@ -117,6 +117,25 @@ test("callerAllowsProtocol：缺省不限协议；子集命中/越权", () => {
 	assert.equal(callerAllowsProtocol({ name: "a", tokenEnv: "T" }, "mcp"), true);
 	assert.equal(callerAllowsProtocol({ name: "a", tokenEnv: "T", protocols: ["mcp"] }, "mcp"), true);
 	assert.equal(callerAllowsProtocol({ name: "a", tokenEnv: "T", protocols: ["mcp"] }, "a2a"), false);
+});
+
+/* ---------------- callerEffectiveSkills（R7.1 投影单源，A2A/MCP 共用） ---------------- */
+
+test("callerEffectiveSkills：缺省继承协议名单；配置取交集不可扩权；名单外名字静默裁掉", () => {
+	const proto = ["weather", "digest", "report"];
+	assert.deepEqual(callerEffectiveSkills(undefined, proto), proto, "匿名/公共 token = 协议全名单");
+	assert.deepEqual(callerEffectiveSkills({ name: "c", tokenEnv: "T" }, proto), proto, "skills 缺省 = 继承不裁剪");
+	assert.deepEqual(
+		callerEffectiveSkills({ name: "c", tokenEnv: "T", skills: ["digest", "ghost"] }, proto),
+		["digest"],
+		"名单外名字被交集裁掉——caller 配置不可能扩权超出协议名单",
+	);
+	assert.deepEqual(
+		callerEffectiveSkills({ name: "c", tokenEnv: "T", skills: ["ghost"] }, proto),
+		[],
+		"全不在协议名单 → 生效名单为空（doctor 负责提示拼写错）",
+	);
+	assert.deepEqual(callerEffectiveSkills({ name: "c", tokenEnv: "T", skills: ["digest"] }, []), [], "协议空名单（=全拒）下 caller 也无可调");
 });
 
 /* ---------------- matchCaller 三态 ---------------- */
