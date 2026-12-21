@@ -171,7 +171,8 @@ export class WeComBotClient {
 	private async runTextFlow(frame: unknown, msg: { msgid: string; chatKey: string; chatid?: string; isGroup: boolean; fromUserid: string; text: string }): Promise<void> {
 		const chatKey = this.fullKey(msg);
 		// 每条消息记录 chatKey：运营者配置 MINIPIBOT_ADMIN_USERIDS 时从这里抄 userid。
-		log.info("[wecom] message", { chatKey, msgid: msg.msgid });
+		// chattype/chatid 留痕：主动推送（sendMessage）单聊寻址=userid 的口径核对依据。
+		log.info("[wecom] message", { chatKey, msgid: msg.msgid, chattype: msg.isGroup ? "group" : "single", chatid: msg.chatid ?? "" });
 		const streamId = this.newReqId("stream");
 		let afterReply: (() => void | Promise<void>) | undefined;
 		let answer: string;
@@ -264,13 +265,14 @@ export class WeComBotClient {
 			.catch((err: unknown) => log.warn("[wecom] progress hint failed:", err));
 	}
 
-	/** 主动推送（定时任务报告）。 */
+	/** 主动推送（定时任务报告）。回执留痕：errcode/errmsg 进日志（errcode≠0 由 SDK reject，此处只见成功帧——帧体仍可能携带投递侧线索）。 */
 	async pushMarkdown(chatid: string, markdown: string): Promise<void> {
 		for (const chunk of chunkUtf8(markdown, STREAM_CHUNK_BYTES)) {
-			await this.transport.sendMessage(chatid, {
+			const receipt = await this.transport.sendMessage(chatid, {
 				msgtype: "markdown",
 				markdown: { content: chunk },
-			});
+			}) as { errcode?: number; errmsg?: string } | undefined;
+			log.info("[wecom] push ack", { chatid, errcode: receipt?.errcode, errmsg: receipt?.errmsg });
 		}
 	}
 

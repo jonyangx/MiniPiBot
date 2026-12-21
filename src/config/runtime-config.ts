@@ -419,6 +419,16 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		chronosTokenEnv: (v) => typeof v === "string" && v.length <= 64,
 		chronosPollIntervalMs: POSITIVE_INT,
 	},
+	// BRD-037：Orca 编排桥（邮箱旁观轮询 → 企微推送）。默认关；句柄/数据根/CLI
+	// 路径均为运营键（userDataPath 是无头 serve 的独立 profile 根，拒 ".." 穿越）。
+	orca: {
+		bridgeEnabled: BOOL,
+		bridgePollMs: INT_IN(15_000, 3_600_000),
+		bridgeTerminalHandle: (v) => typeof v === "string" && v.length > 0 && v.length <= 128,
+		bridgeNotifyChatid: (v) => typeof v === "string" && v.length > 0 && v.length <= 128,
+		bin: (v) => typeof v === "string" && v.length > 0 && v.length <= 256,
+		userDataPath: (v) => typeof v === "string" && v.length > 0 && v.length <= 1024 && !v.includes(".."),
+	},
 };
 
 /** 纯对象级运营段校验（写入前预检 + 启动 fail-closed 复用同一套 OPERATOR_SCHEMA）。 */

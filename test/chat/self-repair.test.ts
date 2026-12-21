@@ -40,7 +40,8 @@ function makeRepo(t: TestContext, name: string): string {
 	const repo = path.join(root, "repo");
 	mkdirSync(repo, { recursive: true });
 	const git = (args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
-	git(["init", "-q", "-b", "main"]);
+	git(["init", "-q"]);
+	try { git(["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {} // 兼容 git < 2.28
 	git(["config", "user.email", "t@example.invalid"]);
 	git(["config", "user.name", "tester"]);
 	writeFileSync(path.join(repo, ".gitignore"), "node_modules\n");

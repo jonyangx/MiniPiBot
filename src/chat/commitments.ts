@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { writeJsonAtomic } from "../config/config-files.ts";
-import { sanitizeId, type AppConfig } from "../config/config.ts";
+import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
 
@@ -172,5 +172,3 @@ export class CommitmentTracker {
 		return "";
 	}
 }
-
-export function commitmentsStorePathForTest(config: AppConfig): string { return storePath(config); }

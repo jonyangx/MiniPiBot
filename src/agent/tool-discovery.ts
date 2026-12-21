@@ -34,20 +34,6 @@ export function wrapWithExecutionGuard(tool: ToolDefinition, guard: DiscoveryGua
 	return wrapped;
 }
 
-/** 搜索入参校验（§4.1：query 1..200 字符、limit 1..8 缺省 8）。 */
-export function normalizeSearchInput(input: { query?: unknown; limit?: unknown }): { query: string; limit: number } | { error: string } {
-	const query = typeof input.query === "string" ? input.query.trim() : "";
-	if (query.length < 1 || query.length > 200) return { error: "query 必须是 1~200 字符" };
-	let limit = 8;
-	if (input.limit !== undefined && input.limit !== null) {
-		if (typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 8) {
-			return { error: "limit 必须是 1~8 的整数" };
-		}
-		limit = input.limit;
-	}
-	return { query, limit };
-}
-
 /** 宿主侧发现选项（SDK 工厂函数由 createBotSession 在 loadSdk 后补齐）。 */
 export interface DiscoveryHostOptions {
 	/** 当前可见工具名（deferred 有权候选）。 */

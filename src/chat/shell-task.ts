@@ -129,6 +129,7 @@ export const MAX_COMMAND_CHARS = 4096;
 export const MAX_STEP_ATTEMPTS = 6;
 export const MAX_CHECK_TEXT_CHARS = 200;
 export const MAX_LABEL_CHARS = 40;
+/** 记录序列化字节上限（BRD-028）：超限拒绝落盘（fail-open——save 不抛、不阻塞执行与结论）。 */
 export const MAX_RECORD_BYTES = 128 * 1024;
 const RETENTION_DAYS = 30;
 
@@ -225,7 +226,7 @@ export function parseSubmission(submission: ShellTaskSubmission): { goal: string
 		for (const [id, count] of [...remaining]) {
 			if (count === 0) { remaining.delete(id); progressed = true; }
 		}
-		for (const [id, count] of remaining) {
+		for (const [id] of remaining) {
 			const step = steps.find((s) => s.id === id)!;
 			remaining.set(id, step.dependsOn.filter((d) => remaining.has(d)).length);
 		}
@@ -369,9 +370,16 @@ export class ShellTaskStore {
 	/** fail-open 持久化：写失败仅记日志（AC5：结果存储不可用不触发重跑、不阻塞结论）。 */
 	save(record: ShellTaskRecord): void {
 		record.updatedAt = this.now();
-		const result = writeJsonDurable(taskFile(this.stateDir, record.id), pruneRecord(record));
-		if (result.kind !== "committed") {
-			log.warn("[shell-task] record write failed:", result.kind === "failed" ? result.reason : result.reason);
+		const bounded = pruneRecord(record);
+		// BRD-028 记录字节上限：超限拒绝落盘（选择拒绝而非截断——记录是审计证据账本，
+		// 静默截断会让复盘把残缺证据当完整；与写失败同 fail-open 路径，不抛不阻塞）。
+		if (Buffer.byteLength(JSON.stringify(bounded), "utf8") > MAX_RECORD_BYTES) {
+			log.warn("[shell-task] record exceeds MAX_RECORD_BYTES, not persisted:", { id: record.id });
+		} else {
+			const result = writeJsonDurable(taskFile(this.stateDir, record.id), bounded);
+			if (result.kind !== "committed") {
+				log.warn("[shell-task] record write failed:", result.kind === "failed" ? result.reason : result.reason);
+			}
 		}
 		// BRD-029：终态首次落盘时回调复盘桥（进程内去重——同终态重放不重复计数）。
 		if (record.outcome && this.onTerminal && this.lastOutcome.get(record.id) !== record.outcome) {

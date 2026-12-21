@@ -37,7 +37,7 @@ import type { AppConfig } from "../../config/config.ts";
 const COMPILED_EXECUTABLE = process.env.MINIPIBOT_COMPILED_EXECUTABLE;
 const COMPILED = Boolean(COMPILED_EXECUTABLE);
 
-function backendOf(config: AppConfig): "systemd" | "daemon" {
+function backendOf(): "systemd" | "daemon" {
 	return resolveBackend((p) => fs.existsSync(p), platformId());
 }
 
@@ -50,7 +50,7 @@ async function serveForever(): Promise<never> {
 
 /** 运行判定：systemd → systemctl is-active minipibot；daemon → pid 文件 + 存活与身份校验。 */
 function serviceRunning(config: AppConfig): { running: boolean; pid?: number; backend: "systemd" | "daemon" } {
-	const backend = backendOf(config);
+	const backend = backendOf();
 	if (backend === "systemd") {
 		const cap = systemctlCapture(["is-active", "--quiet", SERVICE_NAME], platformId());
 		return { running: cap.status === 0, backend };
@@ -235,7 +235,9 @@ async function previewUpdate(config: AppConfig) {
 	const remote = match?.[0];
 	if (!remote || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(remote)) throw new Error(`远端分支不存在：origin/${updateRef}`);
 	const head = (await git(repoDir, ["rev-parse", "HEAD"], env)).trim();
-	const originalObjects = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], env)).trim();
+	// --absolute-git-dir（git 2.13+）代替 2.31 才有的 rev-parse --path-format=absolute。
+	const gitDir = (await git(repoDir, ["rev-parse", "--absolute-git-dir"], env)).trim();
+	const originalObjects = path.join(gitDir, "objects");
 	const objects = fs.mkdtempSync(path.join(os.tmpdir(), "minipibot-update-preview-"));
 	try {
 		const previewEnv = {
@@ -244,7 +246,24 @@ async function previewUpdate(config: AppConfig) {
 			GIT_ALTERNATE_OBJECT_DIRECTORIES: [JSON.stringify(originalObjects), env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(path.delimiter),
 		};
 		// 临时对象库保留真实提交计数，原仓库不写远端引用、FETCH_HEAD 或索引。
-		await git(repoDir, ["fetch", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance", "--refmap=", "origin", remote], previewEnv);
+		// --no-write-fetch-head/--no-auto-maintenance 是 git 2.27+/2.26+ flags；老 git（如 2.20）
+		// 不识别 → 回退：快照/还原 FETCH_HEAD 保同一“不写入”契约（老 git fetch 不触发 auto
+		// maintenance，FETCH_HEAD 是唯一写点）。
+		const fetchArgs = ["--no-tags", "--refmap=", "origin", remote];
+		try {
+			await git(repoDir, ["fetch", "--no-write-fetch-head", "--no-auto-maintenance", ...fetchArgs], previewEnv);
+		} catch (err) {
+			const stderr = String((err as { stderr?: string }).stderr ?? err);
+			if (!/unknown option/i.test(stderr)) throw err;
+			const fetchHead = path.join(gitDir, "FETCH_HEAD");
+			const snapshot = fs.existsSync(fetchHead) ? fs.readFileSync(fetchHead) : null;
+			try {
+				await git(repoDir, ["fetch", ...fetchArgs], previewEnv);
+			} finally {
+				if (snapshot === null) fs.rmSync(fetchHead, { force: true });
+				else fs.writeFileSync(fetchHead, snapshot);
+			}
+		}
 		const unpushed = Number((await git(repoDir, ["rev-list", "--count", `${remote}..HEAD`], previewEnv)).trim());
 		const behind = Number((await git(repoDir, ["rev-list", "--count", `HEAD..${remote}`], previewEnv)).trim());
 		const dirty = Boolean((await git(repoDir, ["status", "--porcelain"], env)).trim());
@@ -344,18 +363,18 @@ export const commands: CliCommand[] = [
 		summary: "启动服务（systemd → systemctl；否则内置守护进程；编译二进制回退前台运行）",
 		run: async (ctx) => {
 			if (COMPILED) { await serveForever(); return EXIT.ok; }
-			return backendOf(ctx.config) === "systemd" ? runSystemctl("start") : daemonStart(ctx.config);
+			return backendOf() === "systemd" ? runSystemctl("start") : daemonStart(ctx.config);
 		},
 	},
 	{ name: "run", summary: "前台运行服务（SIGTERM/SIGINT 优雅退出）", run: async () => { await serveForever(); return EXIT.ok; } },
-	{ name: "stop", summary: "停止服务（控制通道优雅关停优先，SIGTERM 兜底）", run: async (ctx) => backendOf(ctx.config) === "systemd" ? runSystemctl("stop") : daemonStop(ctx.config) },
+	{ name: "stop", summary: "停止服务（控制通道优雅关停优先，SIGTERM 兜底）", run: async (ctx) => backendOf() === "systemd" ? runSystemctl("stop") : daemonStop(ctx.config) },
 	{
 		name: "restart",
 		summary: "重启服务（改配置/代码后必须执行）",
 		run: async (ctx) => {
 			// BRD-013 R2：--detached = 重启器子进程模式（服务 /restart 与 spawnRestart 调用）。
 			if (ctx.args.includes("--detached")) return daemonRestartDetached(ctx.config);
-			return restartService(ctx.config, backendOf(ctx.config));
+			return restartService(ctx.config, backendOf());
 		},
 	},
 	{

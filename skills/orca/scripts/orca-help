@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+''''exec python3 -- "$0" "$@" # '''
+"""orca-help — Orca IDE CLI 命令查询工具（orca skill 的唯一入口）。
+
+数据源:`orca-ide agent-context --json`(权威 schema,含 usage/flags/examples/notes),
+本地快照缓存于 <skill>/cache/schema.json,binary 不在时自动回退到缓存。
+
+用法:
+  orca-help serve                     # 唯一命中 -> 打印完整条目(usage/flags/示例/备注)
+  orca-help serve service             # 多个命中 -> 列候选,加词精确化
+  orca-help linear issue create       # 多词模糊匹配
+  orca-help --list [前缀]             # 列命令(可按前缀过滤)
+  orca-help --search <文本>           # 全文搜索 summary/usage/notes/examples
+  orca-help --groups                  # 95 组按域列出(含条数)
+  orca-help --domain 4                # 列某域全部命令
+  orca-help --aliases                 # 别名对照表
+  orca-help --patterns                # 打印 references/playbook.md 操作模式速览
+  orca-help --dump-md [过滤词|--all]  # 再生成 markdown 参考(整份或子集)
+  orca-help --refresh                 # 强制重新拉取 schema
+  orca-help --info                    # 二进制/版本/缓存状态
+
+环境:ORCA_IDE_BIN 可覆盖二进制路径。
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE_PATH = os.path.join(SKILL_DIR, "cache", "schema.json")
+FALLBACK_BINS = [
+    "/usr/local/bin/orca",
+    "/usr/local/bin/orca-ide",
+    "/Applications/Orca.app/Contents/Resources/bin/orca",
+    "/data/VDB1/soft/orca/opt/Orca/resources/bin/orca-ide",
+]
+
+# 域 -> (名称, 组列表)。open 在文档中原属域1与域8,此处归域1(避免重复计数)。
+DOMAINS = {
+    "1": ("运行时与会话生命周期", ["open", "serve", "status", "pair", "auth", "account", "environment", "host"]),
+    "2": ("Agent 编排", ["orchestration", "agent", "automations", "workspace", "intercept", "claude-teams"]),
+    "3": ("开发资源", ["repo", "worktree", "project", "file", "terminal", "tab", "vm", "emulator", "ports"]),
+    "4": ("外部集成", ["linear", "jira", "slack", "calendar", "drive", "gmail", "google", "contacts", "bot", "cookie", "speech", "set"]),
+    "5": ("桌面控制", ["computer", "mouse", "capture", "clipboard", "dialog", "window", "focus", "screenshot", "full-screenshot", "snapshot", "highlight"]),
+    "6": ("浏览器自动化", ["goto", "reload", "back", "forward", "click", "dblclick", "hover", "scroll", "scrollintoview", "fill", "select", "select-all", "inserttext", "keypress", "drag", "get", "is", "find", "wait", "open-url", "download", "pdf", "network", "geolocation", "browser"]),
+    "7": ("内容与知识", ["docs", "artifacts", "skills", "reference", "search", "console", "eval", "chat"]),
+    "8": ("配置与插件", ["plugin", "mcp", "extension", "storage", "profile", "diagnostics", "check"]),
+    "9": ("其他命令组", ["agent-context", "clear", "exec", "sheets", "terminal-daemon", "type", "uncheck", "upload", "viewport"]),
+}
+GROUP2DOMAIN = {}
+for _num, (_name, _groups) in DOMAINS.items():
+    for _g in _groups:
+        GROUP2DOMAIN[_g] = _num
+
+
+def resolve_bin():
+    # 2026-12 起 CLI 改名 orca（旧 orca-ide 仍受支持）；env 覆盖 ORCA_BIN / ORCA_IDE_BIN 均接受。
+    for env_name in ("ORCA_BIN", "ORCA_IDE_BIN"):
+        env = os.environ.get(env_name)
+        if env and os.access(env, os.X_OK):
+            return env
+    for name in ("orca", "orca-ide"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for b in FALLBACK_BINS:
+        if os.access(b, os.X_OK):
+            return b
+    return None
+
+
+def run_json(args, timeout=30):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or f"exit {p.returncode}")
+    return json.loads(p.stdout)
+
+
+def load_schema(force=False):
+    """返回 (data, 来源描述)。binary 可用且版本变化(或无缓存)时刷新缓存。"""
+    cache = None
+    if os.path.exists(CACHE_PATH):
+        try:
+            with open(CACHE_PATH) as f:
+                cache = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            cache = None
+
+    binary = resolve_bin()
+    if not binary:
+        if cache:
+            print("[orca-help] 提示: 未找到 orca-ide 二进制,使用本地缓存 "
+                  f"(schema 版本 {cache.get('orcaVersion', '?')})", file=sys.stderr)
+            return cache, "缓存(无二进制)"
+        sys.exit("[orca-help] 错误: 未找到 orca-ide 二进制,且无本地缓存。"
+                 "请安装 Orca 或设置 ORCA_IDE_BIN。")
+
+    if not force and cache and cache.get("orcaVersion"):
+        try:
+            ver = subprocess.run([binary, "--version"], capture_output=True,
+                                 text=True, timeout=15).stdout.strip()
+            if ver == cache.get("orcaVersion"):
+                return cache, f"缓存(与 {ver} 一致)"
+        except (subprocess.SubprocessError, OSError):
+            pass  # 版本探测失败则尝试重新拉取
+
+    try:
+        data = run_json([binary, "agent-context", "--json"])
+        if not data.get("commands"):
+            raise RuntimeError("schema 为空")
+        ver = subprocess.run([binary, "--version"], capture_output=True,
+                             text=True, timeout=15).stdout.strip()
+        data["orcaVersion"] = ver
+        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, CACHE_PATH)
+        return data, f"实时拉取({ver})"
+    except Exception as e:
+        if cache:
+            print(f"[orca-help] 警告: 重新拉取失败({e}),回退本地缓存 "
+                  f"(schema 版本 {cache.get('orcaVersion', '?')})", file=sys.stderr)
+            return cache, "缓存(拉取失败)"
+        sys.exit(f"[orca-help] 错误: 拉取 schema 失败({e}),且无本地缓存。")
+
+
+# ---------------- 匹配与渲染 ----------------
+
+# 所有 parsed 命令共有的全局 flags(usage 里不显示,但都可用)
+GLOBAL_FLAGS = {
+    "help": "Show this help message",
+    "json": "Emit machine-readable JSON",
+    "pairing-code": "Run against a remote Orca server using an orca://pair?... code",
+    "environment": "Run against a saved paired Orca server (id or name) or `local`",
+}
+GLOBAL_LINE = ("全局 flags(所有 parsed 命令可用): --help · --json · "
+               "--pairing-code <code> 对远程 Orca 执行 · --environment <selector> 选已保存远程环境或 local")
+
+
+def cmd_key(c):
+    return c["command"]
+
+
+def alias_strings(c):
+    return [" ".join(a) for a in c.get("aliases", [])]
+
+
+def score(query, c):
+    """返回匹配分,越高越准;0 为不匹配。query 已 lower/去多余空格。"""
+    names = [c["command"].lower()] + [a.lower() for a in alias_strings(c)]
+    best = 0
+    for name in names:
+        if name == query:
+            best = max(best, 100)
+        elif name.startswith(query):
+            best = max(best, 80 - (len(name) - len(query)))
+        elif query in name:
+            best = max(best, 60 - (len(name) - len(query)))
+        else:
+            toks = query.split()
+            pos, ok = 0, True
+            for t in toks:  # 词序子序列匹配,如 "ser ser" -> "serve service install"
+                pos = name.find(t, pos)
+                if pos < 0:
+                    ok = False
+                    break
+                pos += len(t)
+            if ok:
+                best = max(best, 40 - (len(name) - len(query)))
+    return best
+
+
+def match_commands(data, query):
+    q = re.sub(r"[\s._-]+", " ", query.lower()).strip()
+    hits = []
+    for c in data["commands"]:
+        s = score(q, c)
+        if s > 0:
+            hits.append((s, c))
+    hits.sort(key=lambda x: (-x[0], cmd_key(x[1])))
+    return [c for _, c in hits]
+
+
+def print_entry(c):
+    print(f"## orca-ide {c['command']}")
+    print()
+    print(c.get("summary") or "")
+    print()
+    if c.get("usage"):
+        print("Usage:")
+        print(f"  {c['usage']}")
+    al = alias_strings(c)
+    if al:
+        print(f"\nAliases: {'; '.join('orca-ide ' + a for a in al)}")
+    flags = [f for f in c.get("flags", []) if f and f not in GLOBAL_FLAGS]
+    if flags:
+        rep = {f for f in c.get("repeatableFlags", []) if f in flags}
+        fl = ", ".join("--" + f + ("*" if f in rep else "") for f in flags)
+        print(f"\nFlags: {fl}" + ("   (* = 可重复)" if rep else ""))
+    if c.get("argumentMode") != "passthrough":
+        print(f"\n{GLOBAL_LINE}")
+    if c.get("positionalArgs"):
+        print(f"\nPositional: {' '.join('<%s>' % p for p in c['positionalArgs'])}")
+    if c.get("argumentMode") == "passthrough":
+        print("\nArgument mode: passthrough — 参数原样透传,不做 flag 解析")
+    if c.get("examples"):
+        print("\nExamples:")
+        for e in c["examples"]:
+            print(f"  {e}")
+    if c.get("notes"):
+        print("\nNotes:")
+        for n in c["notes"]:
+            print(f"  • {n}")
+    print()
+
+
+def print_candidates(hits, query):
+    print(f"{len(hits)} 个候选匹配 “{query}”,请加词精确化(唯一命中时自动展开完整条目):")
+    for c in hits[:40]:
+        dom = GROUP2DOMAIN.get(c["path"][0])
+        tag = f"[域{dom}]" if dom else ""
+        print(f"  orca-help {c['command']:<42} {tag} {c.get('summary', '')[:80]}")
+    if len(hits) > 40:
+        print(f"  …(共 {len(hits)} 个,截断显示)")
+    print()
+
+
+def cmd_count_text(data):
+    return f"{data.get('commandCount', len(data.get('commands', [])))} 条命令 / {len(set(c['path'][0] for c in data['commands']))} 组"
+
+
+# ---------------- 各子命令 ----------------
+
+def show_groups(data):
+    counts = {}
+    for c in data["commands"]:
+        counts[c["path"][0]] = counts.get(c["path"][0], 0) + 1
+    unmapped = sorted(g for g in counts if g not in GROUP2DOMAIN)
+    for num in sorted(DOMAINS, key=int):
+        name, groups = DOMAINS[num]
+        listed = [g for g in groups if g in counts]
+        n = sum(counts[g] for g in listed)
+        print(f"域{num} {name}({n} 条): " + " ".join(
+            f"{g}({counts[g]})" for g in listed if g in counts))
+    if unmapped:
+        print(f"(schema 新增组,未归类: {' '.join(f'{g}({counts[g]})' for g in unmapped)})")
+    print(f"\n共 {cmd_count_text(data)}(schema 版本 {data.get('orcaVersion', '?')})")
+
+
+def show_domain(data, num):
+    if num not in DOMAINS:
+        sys.exit(f"[orca-help] 无域 {num};可用: {', '.join(sorted(DOMAINS, key=int))}")
+    name, groups = DOMAINS[num]
+    hits = [c for c in data["commands"] if c["path"][0] in groups]
+    print(f"# 域{num} {name} — {len(hits)} 条\n")
+    for c in hits:
+        print(f"  orca-help {c['command']:<42} {c.get('summary', '')[:80]}")
+    print()
+
+
+def show_list(data, prefix):
+    q = prefix.lower() if prefix else ""
+    hits = [c for c in data["commands"] if c["command"].lower().startswith(q)]
+    print(f"{len(hits)} 条命令" + (f",前缀 “{prefix}”" if prefix else "") + ":\n")
+    for c in hits:
+        print(f"  orca-ide {c['command']:<42} {c.get('summary', '')[:80]}")
+    print()
+
+
+def show_search(data, text):
+    q = text.lower()
+    hits = []
+    for c in data["commands"]:
+        blob = " ".join([c["command"], " ".join(alias_strings(c)),
+                         c.get("summary", ""), c.get("usage", ""),
+                         " ".join(c.get("notes", [])),
+                         " ".join(c.get("examples", []))]).lower()
+        if q in blob:
+            hits.append(c)
+    print(f"{len(hits)} 条命中 “{text}”:\n")
+    for c in hits[:50]:
+        print(f"  orca-help {c['command']:<42} {c.get('summary', '')[:80]}")
+    if len(hits) > 50:
+        print(f"  …(共 {len(hits)} 个,截断显示)")
+    if hits:
+        print("\n用 `orca-help <命令>` 查看完整 usage/示例/备注。")
+    print()
+
+
+def show_aliases(data):
+    rows = [(c["command"], alias_strings(c)) for c in data["commands"] if c.get("aliases")]
+    print(f"{len(rows)} 条命令有别名:\n")
+    for cmd, al in rows:
+        print(f"  orca-ide {cmd:<44} = {'; '.join('orca-ide ' + a for a in al)}")
+    print()
+
+
+def dump_md(data, filt):
+    def wanted(c):
+        return True if not filt else bool(
+            match_commands({"commands": [c]}, filt))
+
+    total = 0
+    out = [f"# Orca IDE CLI 参考(自动生成;源:orca-ide agent-context --json,"
+           f"版本 {data.get('orcaVersion', '?')},"
+           f"{cmd_count_text(data)})\n",
+           f"\n{GLOBAL_LINE}\n"]
+    for num in sorted(DOMAINS, key=int):
+        name, groups = DOMAINS[num]
+        hits = [c for c in data["commands"]
+                if c["path"][0] in groups and wanted(c)]
+        if not hits:
+            continue
+        out.append(f"\n## {num}. {name}\n")
+        bygroup = {}
+        for c in hits:
+            bygroup.setdefault(c["path"][0], []).append(c)
+        for g in groups:
+            if g not in bygroup:
+                continue
+            cs = bygroup[g]
+            out.append(f"\n### 组 `{g}`({len(cs)} 条)\n")
+            for c in cs:
+                total += 1
+                out.append(f"\n#### `{c['command']}`\n")
+                out.append(f"{c.get('summary', '')}\n")
+                if c.get("usage"):
+                    out.append(f"\n```\n{c['usage']}\n```\n")
+                al = alias_strings(c)
+                if al:
+                    out.append(f"\n别名:`{'` `'.join(al)}`\n")
+                if c.get("positionalArgs"):
+                    out.append(f"\n位置参数:{', '.join(c['positionalArgs'])}\n")
+                if c.get("examples"):
+                    out.append("\n示例:\n```\n" + "\n".join(c["examples"]) + "\n```\n")
+                if c.get("notes"):
+                    out.append("\n> 备注:\n> " + "\n> ".join(c["notes"]) + "\n")
+    unmapped = [c for c in data["commands"] if c["path"][0] not in GROUP2DOMAIN]
+    if unmapped and not filt:
+        out.append("\n## 未归类组(schema 新增,skill 尚未归域)\n")
+        for c in unmapped:
+            total += 1
+            out.append(f"\n#### `{c['command']}`\n\n{c.get('summary','')}\n")
+    sys.stdout.write("".join(out))
+    print(f"\n<!-- 共 {total} 条 -->", file=sys.stderr)
+
+
+def show_info(data, source):
+    binary = resolve_bin() or "(未找到,使用缓存)"
+    print(f"二进制: {binary}")
+    print(f"schema 版本: {data.get('orcaVersion', '?')}"
+          f" (agent-context schema v{data.get('schemaVersion', '?')})")
+    print(f"规模: {cmd_count_text(data)}")
+    print(f"数据来源: {source}")
+    if os.path.exists(CACHE_PATH):
+        st = os.stat(CACHE_PATH)
+        print(f"缓存: {CACHE_PATH} ({st.st_size // 1024} KB,"
+              f" 更新于 {time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))})")
+    else:
+        print(f"缓存: 无")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+
+    flag = args[0]
+    if flag == "--refresh":
+        data, source = load_schema(force=True)
+        print(f"已刷新缓存:{cmd_count_text(data)},schema 版本 {data.get('orcaVersion', '?')}")
+        return
+    if flag == "--info":
+        data, source = load_schema()
+        show_info(data, source)
+        return
+    if flag == "--groups":
+        data, _ = load_schema()
+        show_groups(data)
+        return
+    if flag == "--domain":
+        if len(args) < 2:
+            sys.exit("[orca-help] 用法: orca-help --domain <1-9>")
+        data, _ = load_schema()
+        show_domain(data, args[1])
+        return
+    if flag == "--list":
+        data, _ = load_schema()
+        show_list(data, args[1] if len(args) > 1 else "")
+        return
+    if flag == "--search":
+        if len(args) < 2:
+            sys.exit("[orca-help] 用法: orca-help --search <文本>")
+        data, _ = load_schema()
+        show_search(data, " ".join(args[1:]))
+        return
+    if flag == "--aliases":
+        data, _ = load_schema()
+        show_aliases(data)
+        return
+    if flag == "--patterns":
+        pb = os.path.join(SKILL_DIR, "references", "playbook.md")
+        if os.path.exists(pb):
+            sys.stdout.write(open(pb, encoding="utf-8").read())
+        else:
+            sys.exit(f"[orca-help] 未找到 {pb}")
+        return
+    if flag == "--dump-md":
+        data, _ = load_schema()
+        filt = None
+        if len(args) > 1 and args[1] != "--all":
+            filt = " ".join(args[1:])
+        dump_md(data, filt)
+        return
+
+    # 默认:命令词查询
+    query = " ".join(args)
+    data, _ = load_schema()
+    hits = match_commands(data, query)
+    if not hits:
+        print(f"[orca-help] “{query}” 无命中。试试 --search 或 --groups 定位,或 --list 查看前缀。")
+        sys.exit(1)
+    if len(hits) == 1 or score(re.sub(r"[\s._-]+", " ", query.lower()).strip(), hits[0]) >= 80:
+        print_entry(hits[0])
+        if len(hits) > 1:
+            print(f"(另有 {len(hits) - 1} 个相关命令,如需可: orca-help --list {hits[0]['path'][0]})")
+        return
+    print_candidates(hits, query)
+
+
+if __name__ == "__main__":
+    main()

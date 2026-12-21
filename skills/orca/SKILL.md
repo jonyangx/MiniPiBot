@@ -1,0 +1,128 @@
+---
+name: orca
+description: 操作 Orca IDE 的 CLI 技能(441 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——先用本 skill 的 scripts/orca-help 查询再执行。
+---
+
+# Orca IDE CLI 技能
+
+- 二进制:`orca`(2026-12 起 CLI 由 `orca-ide` 改名;旧名 `orca-ide` 仍受支持,脚本同时解析双名)
+- 通式:`orca <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
+- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 441 条命令 / 95 组,schema v1)
+- **权威来源是 CLI 自身**:`orca <命令> --help` 打印 usage/flags/notes;`orca agent-context --json` 输出全量机器可读 schema。命令参考不维护静态文档(全部收敛进 `scripts/orca-help`);跨命令操作模式见 `references/playbook.md`(或 `orca-help --patterns`)。
+
+## 先查后跑(核心工作流)
+
+1. 不确定命令名 → 运行本 skill 目录下的 `scripts/orca-help <关键词>`
+   (完整路径 `<stateDir>/skills/orca/scripts/orca-help`,本机即 `~/.minipibot/skills/orca/scripts/orca-help`)
+   - 唯一命中自动展开完整条目(usage / flags / 示例 / 备注);多个命中列出候选,加词精确化。
+   - 例:`orca-help serve service`、`orca-help linear issue`、`orca-help worker`。
+2. 只知道大概功能 → `orca-help --search <文本>`(全文搜 summary/notes/examples)或 `orca-help --groups`(95 组按域浏览)。
+3. 已知命令 → 可直接 `orca <命令> --help` 查看原生帮助,或 `orca-help <命令>` 看条目。
+4. 执行前按条目里的 usage/示例/备注构造命令;拿不准 flags 就加 `--help` 试跑(只读命令安全)。
+
+## 全局 flags(所有 parsed 命令可用,usage 里不显示)
+
+- `--json` 输出机器可读 JSON(自动化/脚本场景优先加)
+- `--pairing-code <code>` 对远程 Orca 服务器执行(`orca://pair?...` 配对码)
+- `--environment <selector>` 对已保存的远程环境执行(id/name/WSL 中继/`local`)
+
+## 选择器与句柄(先锁定对象,别赌当前焦点)
+
+- repo 选择器:`id:<id>` · `name:<name>` · `path:<path>`
+- worktree 选择器:`active`/`current` · `id:<repo-id>::<path>` · `identity:<identity>` · `folder:<id>` · `name:<显示名>` · `branch:<分支>` · `issue:<编号>` · `path:<绝对路径>`(orchestration 另有 `new-child`/`new-top-level`,见编排领域要点)
+- 句柄一律**现查现用**:终端句柄先 `terminal list`;浏览器元素 `ref`(`@eN`)只信最近一次 `snapshot`(导航/点击后旧 ref 即失效);repo/worktree id 先 `list`/`current` 现查。多 Agent 并行时焦点随时被抢,每轮动作前确认对象仍有效。
+
+## 能力地图(9 域 → 组名)
+
+| 域 | 组 |
+|---|---|
+| 1 运行时与会话 | open · serve · status · pair · auth · account · environment · host |
+| 2 Agent 编排 | orchestration · agent · automations · workspace · intercept · claude-teams |
+| 3 开发资源 | repo · worktree · project · file · terminal · tab · vm · emulator · ports |
+| 4 外部集成 | linear · jira · slack · calendar · drive · gmail · google · contacts · bot · cookie · speech · set |
+| 5 桌面控制 | computer · mouse · capture · clipboard · dialog · window · focus · screenshot · full-screenshot · snapshot · highlight |
+| 6 浏览器自动化 | goto · reload · back/forward · click · dblclick · hover · scroll · fill · select · inserttext · keypress · drag · get/is/find · wait · open-url · download · pdf · network · geolocation · browser |
+| 7 内容与知识 | docs · artifacts · skills · reference · search · console · eval · chat |
+| 8 配置与插件 | plugin · mcp · extension · storage · profile · diagnostics · check |
+| 9 其他 | agent-context · clear · exec · sheets · terminal-daemon · type · uncheck · upload · viewport |
+
+各域命令清单:`orca-help --domain <1-9>`。
+
+## 常用任务速查(细节一律经 orca-help 展开)
+
+- **启动/健康**:`open` 启动(仅当用户要求,或 `status --json` 显示未运行且等待约 30 秒仍连不上)· `serve` 无头服务 · `status` 健康检查
+- **服务化/配对**:`serve service install/status/uninstall` 后台服务 · `pair` / `pair devices` / `pair revoke`
+- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**直接用 `scripts/orca-tasks`(见「任务查询」节,免拼 CLI 链)
+- **开发资源**:`repo list` · `worktree` · `project` · `file` · `terminal list` · `tab list` · `vm` · `emulator`
+- **终端闭环**:`read → send → wait --for tui-idle → read`(`--cursor` 增量读;`--enter` 补回车;句柄先 `terminal list` 取)
+- **集成**:`linear issue` / `linear list-issues` · `jira issue` · `slack` · `calendar` · `drive` · `gmail` · `bot`
+- **桌面**:`computer`(应用元素点击/拖拽/热键/快照)· `screenshot` · `clipboard` · `dialog`;模拟器坐标是 0..1 归一化(`emulator tap 0.5 0.7`),不是像素
+- **浏览器闭环**:`snapshot → act(如 click --element @eN)→ snapshot`——ref 只信最近一次快照,导航/点击后旧 ref 失效
+- **收尾复核**:`file diff <path> --staged` · `file open-changed --mode both`;看过 diff、任务确认结束后才 `worktree rm --force`(不可逆)
+- **内容**:`docs` · `artifacts` · `skills get <name>`(取与当前版本匹配的 skill 指南)· `search`
+- **插件**:`plugin catalog list/add` · `plugin check` · `mcp` · `storage`
+- **开发任务闭环**(feature 分支→人审→合并推送):见 `references/playbook.md`——worker 隔离分支产出、审核包+`/review` 独立评审、审批卡即合并确认、build/测试守卫后推送并清理。**用 ease skill 开发**:worker 沙箱已装 ease 插件,spec 点名流程即可(quick-develop/三阶段 flow/starter——模板见 playbook「派发时使用 ease skill」节)。
+
+## 通用注意
+
+- 多数命令需要 Orca 在运行:先 `orca status --json` 确认 app/runtime/graph 就绪;未运行时按上文规则决定是否 `open`/`serve`。
+- `claude-teams` 是唯一 passthrough 命令:参数原样透传,无 flag 解析(也没有全局 flags)。
+- 14 条命令有别名(如 `rm`/`remove`、`get`/`show`),`orca-help --aliases` 可查;查询工具已同时按别名匹配。
+- CLI 报"Unknown command"时会带 suggestions,可直接采纳。
+- 长流程拆小循环、每步可自查:先读后写(`status`/`list`/`show`/`read`/`snapshot` 先行,再 `create`/`send`/`click`);并行任务各自绑定独立 worktree。完整模式见 `references/playbook.md`。
+
+## 执行入口（必读）——orca_exec 工具
+
+**执行 orca 命令一律用 `orca_exec` 受管工具**，不要经 bash 拼 orca 命令行。宿主已处理三件事，你不需要也不应该手动做：
+
+1. **数据根**：工具自动注入 `ORCA_USER_DATA_PATH`（无头 serve 独立 profile）——bash 直跑不带此前缀必报 `runtime_unavailable`。
+2. **编排句柄**：orchestration 子命令自动注入 `--from <桥句柄>`（宿主桥保活的专属终端，`orca-bridge.json` 现读现注入）。**永不手填 `term_*` 句柄**——会话历史/摘要里的句柄可能截断或已失效（unknown terminal / selector_not_found 即此因）。要接管历史 run 用 `orchestration run-use --id <run_id>`（--from 自动注入）。
+3. **引号**：参数是字符串数组，`--spec`/`--body`/`--question` 长文本作为**单个数组元素**直接传，无需任何引号转义。
+
+示例：
+- 查状态：`{"args": ["status", "--json"]}`
+- 起 claude worker（变更类——会出审批卡，用户批准后由宿主执行）：`{"args": ["orchestration", "worker-start", "--agent", "claude", "--worktree", "current", "--task-title", "标题", "--spec", "任务正文多行文本…"]}`
+- 读 worker 输出：`{"args": ["orchestration", "worker-read", "--dispatch", "ctx_xxx", "--source", "auto"]}`
+
+只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。worker-start/dispatch 派出后**宿主桥自动分任务跟进**（发现即注册跟踪 → 差分推送进展与 agentWait 卡 → 终态推卡即停止跟进），勿用 --wait 也不必手动轮询进度；用户问历史/跨天任务时用 scripts/orca-tasks（见下节）。bash 路径仅剩三个用途：`orca-help` 脚本查询命令用法与 `orca-tasks` 脚本按日期/状态查任务（见下节）；一次性运维动作（如 serve 启动）。
+
+## 任务查询（按日期/状态）——scripts/orca-tasks
+
+「今天/指定日期的编排任务」查询直接用本 skill 的封装脚本，不拼 CLI 链——CLI 无日期过滤 API（`run-list` 无时间戳、`task-list` 只有 `--status` 且必须绑定 `--run`），脚本负责遍历 run × task 客户端过滤：
+
+```bash
+skills/orca/scripts/orca-tasks --status running                # 今天在途（--date 缺省 today）
+skills/orca/scripts/orca-tasks --status done                   # 今天已完成
+skills/orca/scripts/orca-tasks --status 异常                   # 今天失败/异常
+skills/orca/scripts/orca-tasks --date 2026-12-20 --status all  # 指定日期全部
+skills/orca/scripts/orca-tasks --date all --status running --json   # 跨天在途；--json 供程序消费
+```
+
+- 安装路径同 orca-help：`<stateDir>/skills/orca/scripts/orca-tasks`。二进制解析顺序 `ORCA_BIN`/`ORCA_IDE_BIN` env → PATH 的 `orca`/`orca-ide` → 常见安装位置。
+- 状态别名：`running/进行中`（未进终态）· `done/完成` · `failed/异常` · `cancelled/取消` · `all`；其余值按 status 原文子串匹配（如 `--status dispatched`）。
+- `--full` 追加打印每任务的规格与结果摘要（spec ≤200/result ≤800 字符）；`--run <id>` 只看单个 run；`--limit <n>` 透传 run-list 翻页上限。
+- 日期比较字段是 task 的 `created_at`——实测 created/completed 均为 **UTC**（naive 无标记与 `…Z` 同钟），脚本统一转本地时区做过滤与显示——**更早的任务需 `--date <日期>` 或 `--date all`**，这是客户端过滤的数据边界。
+- legacy 伪 run（`run_legacy_local`）默认跳过，`--include-legacy` 才查。
+- bot 侧（无头 profile）与 CLI 同口径需带环境前缀：`env ORCA_USER_DATA_PATH=<stateDir>/.config/orca <stateDir>/skills/orca/scripts/orca-tasks …`。
+
+## 编排领域要点（与执行入口无关的命令语义）
+
+- **worktree 选型**：调用方不在 Orca 管理的工作区里，`--worktree new-child` 会报 workspace 无法解析——用 `--worktree new-top-level --repo <repo-id|路径>`（repo id 用 `repo list --json` 查）。
+- **查询命令用 flag 不用位置参数**：`run-show --id <id>`（**不是 `--run`**——`--run` 是 task-list/worker-list 的 flag，run-show 用了会报 Unknown flag）、`task-list --run <id>`；写 `orchestration run-show run_xxx` 会报 Unknown command。
+- **长文本必须 flag 传参**：任务目标/正文/答复跟在 `--objective`/`--spec`/`--body`/`--question` 后作为独立元素——作位置参数会报 `Unknown command: orchestration run-create <正文>`（orca_exec 已在出卡前拦截并给指引）。
+- **子命令名以 schema 为准**：臆造名（如 run-remove）会被 orca_exec 拦下并附有效清单。**编排状态清理的现实**：`orchestration reset` 仅三全域档（`--all|--tasks|--messages`），**没有按 run 删除**——空壳 run 只是 run-list 的登记行、无运行时占用，默认不动；切勿为「清理几个空 run」跑 `reset --all/--tasks`（会连 run_legacy_local 等全部记账一起全域重置）。
+- **用法探查免出卡**：任何命令加 `--help` 只打印用法——orca_exec 恒按只读直跑，无需审批。
+- **答复澄清卡**：先 `orca_exec {args:["orchestration","inbox","--json"]}`（或 gate-list）取该 ask 的消息 `id`，再 `reply --id <id> --body <答复>`；用户在对话中直接回复时由此路径代发。
+- **run 归属（多任务勿混挂）**：`worker-start` 缺省挂到协调者**当前绑定的 run**（一个时刻只绑一个）——无关任务会混进同一 run（邮箱/复盘归属混淆）。独立任务先 `run-create --objective <目标>` 建新 run，再 `worker-start … --run <run_id>` 显式指定；`run-use --id <run_id>` 可切换当前绑定（切换即解绑其他）。
+- **禁止 `--wait`**（工具已拒收）：澄清与完成通知由宿主 Orca 桥轮询邮箱推送企微；需要结果时轮询 `run-list`/`worker-read`/`inbox`。
+- **答复澄清/升级**：`orca_exec {"args": ["orchestration", "reply", "--id", "<消息id>", "--body", "<答复>"]}`（--from 自动注入）；升级的 deny 需 `--dispatch`/`--prompt`（在 escalation 消息 payload 里）。
+- **claude worker 的环境前置（沙箱）**：worker 终端 HOME=沙箱，`claude` 读 `~/.minipibot/.claude/settings.json` 的 `env` 段（ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN 等）与 `model` 键；缺失时 worker 启动即失败，escalation 显示 "Unable to connect to Anthropic services"（排障按 `references/sandbox-setup.md` 自检清单）。修复后用 `worker-start --retry-of <dispatchId> --task <taskId>` 重试同一任务。
+- **claude worker 权限模式（已实证）**：Orca 拉起 worker 的真实 argv 为 `claude --dangerously-skip-permissions --plugin-dir <orca-agent-view>`（2026-12-20 /proc cmdline 抓取确认）；叠加 `~/.claude/settings.json` `permissions.defaultMode: "bypassPermissions"` 双保险——写文件任务零 escalation 直接 succeeded。settings 的 `deny` 规则（如 `Bash(rm -rf :*)`）在 bypass 下仍生效。若重建环境丢失 settings 键，CLI flag 仍兜底免提示，但 deny 防线随之消失。
+- **终端 tab 会骗人**：`terminal list` 里 `verdict: exited`/`ptyId: null` 的是 serve 重启恢复的空壳 tab（可列不可写）；宿主桥终端（`orca-bridge.json` 的句柄，桥保活）是唯一可靠常驻终端。环境探测用它 `terminal read`，**不要为探测一次性 `terminal create`**（命令退出终端即消失，读回为空会误判环境异常）。
+- **启动无头运行时**（仅当 status 显示未运行且用户要求）：经 run_shell_script 后台执行 `HOME=<stateDir> ORCA_USER_DATA_PATH=<stateDir>/.config/orca orca serve --project-root <仓库> --supervise`——**HOME 必须是 `~/.minipibot` 沙箱**（worker 终端继承它：claude 读沙箱 `.claude/settings.json`、PATH 由沙箱 `.zshenv` 注入；完整安装与自检清单见 `references/sandbox-setup.md`）。已在运行时重复启动会 exit 3 无害；重启须连 supervisor 一起停（只杀 orcad 会被以旧 HOME 复活）。
+
+## 维护
+
+- `orca-help --patterns`:打印 `references/playbook.md` 操作模式速览。
+- `orca-help --refresh`:Orca 升级后强制重拉 schema(平时自动检测版本变化,并缓存于 `cache/schema.json`,二进制不在时回退缓存)。
+- `orca-help --dump-md --all`:如需静态 markdown 参考(旧版 SKILL.md 的形态),可随时再生成,内容以 CLI schema 为准。

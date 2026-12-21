@@ -874,7 +874,8 @@ test("e2e: BRD-026 code_review 注入 privileged 会话；/review 宿主采集�
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const workspace = new CodingWorkspace(config, "local:u:operator");
 	const root = workspace.root();
-	gitIn(root, ["init", "-b", "main"]);
+	gitIn(root, ["init"]);
+	try { gitIn(root, ["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {} // 兼容 git < 2.28
 	writeFileSync(path.join(root, "app.ts"), "const a = 1;\n");
 	execFileSync("git", ["add", "."], { cwd: root });
 	gitIn(root, ["commit", "-m", "base"]);
@@ -941,7 +942,8 @@ test("e2e: BRD-026 R4 review.afterCoding——默认关不追加；开启后编�
 	const config = fakeConfig(dir);
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const workspace = new CodingWorkspace(config, "local:u:operator");
-	gitIn(workspace.root(), ["init", "-b", "main"]);
+	gitIn(workspace.root(), ["init"]);
+	try { gitIn(workspace.root(), ["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {} // 兼容 git < 2.28
 	writeFileSync(path.join(workspace.root(), "a.ts"), "const a = 1;\n");
 	const reviewTexts: string[] = [];
 	const factory: CodingSessionFactory = async (options) => options.customTools?.some((tool) => tool.name === "write")

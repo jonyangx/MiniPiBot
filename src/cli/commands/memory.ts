@@ -9,7 +9,7 @@ import path from "node:path";
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out } from "../output.ts";
 import { isPidAlive, readPidEntry } from "../../ops/service.ts";
-import { createMemoryAdmin, memoryScopeDir } from "../../chat/memory-admin.ts";
+import { createMemoryAdmin } from "../../chat/memory-admin.ts";
 
 /** memories/ 下全部 scope（sanitizeId 目录名；单聊即 bot+用户私有）。 */
 function scopeDirs(stateDir: string): string[] {
@@ -108,6 +108,3 @@ export const command: CliCommand = {
 	usage: "memory <status | list --scope <chatKey> | search <关键词> [--scope <chatKey>] | clear --scope <chatKey> | reindex>",
 	run: runMemory,
 };
-
-/** 供测试引用：scope 目录推导单点。 */
-export const scopeDirFor = (stateDir: string, chatKey: string): string => memoryScopeDir(stateDir, chatKey);

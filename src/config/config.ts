@@ -138,8 +138,6 @@ export interface AppConfig {
 	codemodeEnabled: boolean;
 	/** BRD-026 R4：编码委派验证成功后自动触发一次当前变更评审；默认关（计费/时延由运营者显式开启）。`review.afterCoding` / env MINIPIBOT_REVIEW_AFTER_CODING。 */
 	reviewAfterCoding: boolean;
-	/** 后台记忆抽取（会派生子代理调用 LLM），默认关闭；memory_* 工具始终可用 */
-	memoryExtraction: boolean;
 	/** BRD-011 R5：后台记忆候选（LLM 提案→用户确认）；默认关。 */
 	memoryCandidates: boolean;
 	/** BRD-011 R4/R7：派生历史检索索引（SQLite，JSONL 为正本）；默认关。 */
@@ -254,8 +252,6 @@ export interface AppConfig {
 	mcpSkills: string[];
 	/** BRD-015 P1：将 prompt 类 skill 的 SKILL.md 正文投影为 MCP Prompts 只读模板（默认关） */
 	mcpExposePrompts: boolean;
-	/** claude_code 工具允许的工作目录白名单；空 = 工具不注入 */
-	claudeWorkdirs: string[];
 	/** claude_code 额外放行给子 claude 的工具（默认 Bash，让子 claude 能执行 shell） */
 	claudeAllowedTools: string[];
 	/** claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；默认 200） */
@@ -308,6 +304,19 @@ export interface AppConfig {
 	/** R06 FR-5：MCP 每 server 在途调用上限（1..8，缺省 4）。 */
 	mcpMaxInFlight: number;
 	wecom: WecomConfig;
+	/** BRD-037：Orca 编排桥（默认关）——邮箱旁观轮询推送企微 + 专属终端句柄维护。 */
+	orca: {
+		bridgeEnabled: boolean;
+		bridgePollMs: number;
+		/** 运营者显式固定的编排终端句柄（设置后不再自动创建）。 */
+		bridgeTerminalHandle?: string;
+		/** 推送目标 chatid/userid（缺省回落 wecom.notifyChatid）。 */
+		bridgeNotifyChatid?: string;
+		/** orca-ide CLI（PATH 名或绝对路径；缺省 orca-ide）。 */
+		bin: string;
+		/** 无头 serve 的 Orca 数据根（ORCA_USER_DATA_PATH；空 = 默认 profile）。 */
+		userDataPath?: string;
+	};
 }
 
 function env(name: string, fallback = ""): string {
@@ -527,6 +536,11 @@ export function loadConfig(): AppConfig {
 		const fromConfig = fromJson(section, key);
 		return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? fromConfig as string[] : fallback;
 	};
+	/** 字符串型分层：env > config.json > undefined（空串视为未配置）。 */
+	const layeredString = (envName: string, section: string, key: string): string | undefined => {
+		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
+		return raw === undefined || raw === "" ? undefined : raw;
+	};
 	/** 角色化模型键分层（env > config.json > 未配置；格式非法 fail-closed 拒启）。 */
 	const layeredRoleKey = (envName: string, section: string, key: string): string | undefined => {
 		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
@@ -578,7 +592,6 @@ export function loadConfig(): AppConfig {
 		codemodeEnabled: layeredBool("MINIPIBOT_CODEMODE", "tools", "codemode", true),
 		// BRD-026 R4：编码验证成功后自动评审当前变更（review.afterCoding / MINIPIBOT_REVIEW_AFTER_CODING，计费面缺省关）。
 		reviewAfterCoding: layeredBool("MINIPIBOT_REVIEW_AFTER_CODING", "review", "afterCoding", false),
-		memoryExtraction: envf("MINIPIBOT_MEMORY_EXTRACTION", "0") === "1",
 		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
 		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
 		memoryRouter: layeredBool("MINIPIBOT_MEMORY_ROUTER", "memory", "router", false),
@@ -754,10 +767,6 @@ export function loadConfig(): AppConfig {
 			layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", []))),
 		// BRD-008：受控 MCP 并发上限（config.json mcp.maxInFlight 分层）。
 		mcpMaxInFlight: layeredIntInRange("MINIPIBOT_MCP_MAX_IN_FLIGHT", "mcp", "maxInFlight", 4, 1, 8),
-		claudeWorkdirs: envf("MINIPIBOT_CLAUDE_WORKDIRS", "")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
 		claudeAllowedTools: envf("MINIPIBOT_CLAUDE_ALLOWED_TOOLS", "Bash")
 			.split(",")
 			.map((s) => s.trim())
@@ -849,6 +858,16 @@ export function loadConfig(): AppConfig {
 				notifyChatid: pick("WECOM_NOTIFY_CHATID"),
 			};
 		})(),
+		// BRD-037：Orca 编排桥（orca.* 需重启；userDataPath/bin 供桥与 skill 的
+		// env 前缀共用单一数据根口径）。
+		orca: {
+			bridgeEnabled: layeredBool("MINIPIBOT_ORCA_BRIDGE", "orca", "bridgeEnabled", false),
+			bridgePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_POLL_MS", "orca", "bridgePollMs", 60_000, 15_000, 3_600_000),
+			bridgeTerminalHandle: layeredString("MINIPIBOT_ORCA_BRIDGE_TERMINAL", "orca", "bridgeTerminalHandle"),
+			bridgeNotifyChatid: layeredString("MINIPIBOT_ORCA_BRIDGE_NOTIFY", "orca", "bridgeNotifyChatid"),
+			bin: layeredString("MINIPIBOT_ORCA_BIN", "orca", "bin") || "orca-ide",
+			userDataPath: layeredString("MINIPIBOT_ORCA_USER_DATA_PATH", "orca", "userDataPath"),
+		},
 	};
 	return config;
 }

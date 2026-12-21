@@ -55,6 +55,9 @@ export const ICON = {
 	identity: "🪪", // 身份 / 元信息
 	list: "🧾", // 清单 / 明细
 	image: "🎨", // 图片编辑 / 换背景
+	// —— BRD-037 Orca 编排桥新增 ——
+	notify: "🔔", // 通用通知（Orca 邮箱事件等）
+	mailbox: "📬", // 邮箱 / 多条消息聚合
 } as const;
 
 export type IconName = keyof typeof ICON;

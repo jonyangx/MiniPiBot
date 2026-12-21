@@ -112,6 +112,13 @@ export function buildEngineEnv(
 	hostEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
 	const env = codingEnv(cwd, { env: hostEnv });
+	// 宿主 node 自定义安装位（如 /data/soft/node/bin）不在编码白名单 PATH 上，而引擎子进程
+	// 常见 `#!/usr/bin/env node` shebang——追加运行中解释器所在目录保证可达（标准安装位
+	// /usr/bin、/usr/local/bin 时为无害重复）。只影响引擎子进程，不动 codingEnv 冻结契约。
+	const nodeDir = path.dirname(process.execPath);
+	if (env.PATH && !env.PATH.split(path.delimiter).includes(nodeDir)) {
+		env.PATH = `${env.PATH}${path.delimiter}${nodeDir}`;
+	}
 	if (engine.homeMode === "inherit") {
 		env.HOME = hostEnv.HOME || os.homedir();
 		for (const key of ["USER", "LOGNAME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) {

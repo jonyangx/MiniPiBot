@@ -19,6 +19,7 @@ import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool, sendA2aMessage } from "../../tools/agent-calls.ts";
+import { createOrcaExecTool } from "../../tools/orca-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
@@ -135,6 +136,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "direct", summary: "连接器（服务目录+主体授权层—— grants 分账）",
 				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
 			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "direct", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
+			// BRD-037 根治层：orca-ide CLI 受管入口（数据根/桥句柄/引号宿主化；--wait 拒收）。
+			{ id: "minipibot/orca_exec", name: "orca_exec", group: "agents", exposure: "direct", summary: "Orca 编排 CLI（自动注入数据根与桥句柄；查询直跑/编排变更 privileged）" },
 		]);
 	} catch {
 		/* 目录注册失败仅影响诊断投影；工具本身照常装配 */
@@ -162,8 +165,8 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 
 /**
  * /models、/model 只看 minipibot 生效模型列表，不暴露 pi 内建目录。
- * 生效 = models.enabled.json（运营者经 setup --set / --add-model 显式启用）∪ 默认模型；
- * enabled 文件缺失/为空时回退整个 models.json 目录（向后兼容手工维护的配置，
+ * 生效 = config.json models.enabled 段（运营者经 setup --set / --add-model 显式启用）∪ 默认模型；
+ * enabled 段缺失/为空时回退整个 models.json 目录（向后兼容手工维护的配置，
  * copy-global 复制的整本目录在运营者显式启用前不进入列表）。
  * models.json 启动时加载一次，改配置需重启。
  */
@@ -389,7 +392,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; authorize?: () => boolean; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; /** BRD-038：orca 变更派发注记（serve 注入桥 noteMutation，开启任务跟踪发现窗口）。 */ orcaMutationNote?: (sub: string) => void; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -405,7 +408,23 @@ export async function createChatResource(
 		// 审批模式：管理员单聊将共享 bash 工具替换为带审批钩子的按会话实例（bash 无共享可变状态，安全）。
 		const approvalGate = opts.approvalGate;
 		const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
+		// BRD-037 根治层：orca_exec 会话级注入——privileged 恒得只读版（变更类 fail-closed）；
+		// 审批模式管理员升级为审批版（变更类提交审批卡，宿主生成完整命令行，批准后由既有
+		// 审批执行链执行、结局回注续跑——不是工具直跑，passthrough 旁路已封死）。
+		if (privileged) tools.push(createOrcaExecTool({ config }));
 		if (privileged && approvalGate && config.approvalMode === "admin") {
+			const roIdx = tools.findIndex((t) => t.name === "orca_exec");
+			const gated = createOrcaExecTool({
+				config,
+				// 变更类经 script 通道执行（bash 脚本文件、真 shell 引号语义）——command 通道的
+				// 审批执行闭包是 launchValidatedCommand（argv 直跑、空格切分不解析引号），
+				// 多词/引号参数会被碎裂（2026-12-20 #282 事故根因）。
+				approval: (commandLine, why) => approvalGate.request(gateMeta, `#!/bin/bash\n${commandLine}\n`, { kind: "script", goal: why }),
+				// BRD-038：任务型派发注记（serve 注入桥 noteMutation；发现窗口开启后自动跟踪）。
+				onMutation: opts.orcaMutationNote,
+			});
+			if (roIdx >= 0) tools[roIdx] = gated;
+			else tools.push(gated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
 			if (index >= 0) tools[index] = createBashTool({

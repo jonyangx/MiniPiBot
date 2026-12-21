@@ -149,8 +149,6 @@ export interface ExecutableResolution {
 	viaCmdExe: boolean;
 }
 
-const WIN_EXE_EXT = ".exe";
-
 function hasDirComponent(name: string): boolean {
 	return name.includes("/") || name.includes("\\");
 }
@@ -750,8 +748,6 @@ export interface ResolvedShell {
 	/** 需追加到执行 PATH 的目录（cmd 恒空——System32 已含；powershell 需 WindowsPowerShell\v1.0）。 */
 	extraPathDirs: string[];
 }
-
-const WIN_PS_DIR_REL = path.win32.join("System32", "WindowsPowerShell", "v1.0");
 
 /**
  * 解析平台 shell（BRD-013 R6）：POSIX 固定 /bin/bash（与迁移前逐字节一致）；

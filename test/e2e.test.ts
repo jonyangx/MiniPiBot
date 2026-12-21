@@ -293,6 +293,8 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 		assert.ok(names.includes("shell_task"), `注入 shellTaskStore 后管理员会话应有 shell_task（BRD-028）: ${names}`);
 		assert.ok(names.includes("run_whitelisted_command"));
 		assert.ok(names.includes("run_adopted_skill"), "审批模式管理员会话应有 run_adopted_skill（采纳即审批，免重批）");
+		// BRD-037 根治层：orca_exec 恒注入 privileged 面（数据根/桥句柄/引号宿主化）。
+		assert.ok(names.includes("orca_exec"), `管理员会话应有 orca_exec（BRD-037 编排 CLI 受管入口）: ${names}`);
 		assert.ok(session.systemPrompt.includes("run_shell_script"), "系统提示应含脚本工具引导");
 		assert.ok(session.systemPrompt.includes("命令输出汇报规范"), "带执行工具会话应含命令输出汇报规范（回复用户只给结论，不贴原始输出）");
 	} finally { admin.detach?.(); await admin.session.dispose(); admin.shutdown?.(); }

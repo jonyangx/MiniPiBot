@@ -21,7 +21,8 @@ export async function initRepo(t: TestContext, name = "repo"): Promise<string> {
 	mkdirSync(dir, { recursive: true });
 	t.after(() => rmSync(path.dirname(dir), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 	const runGit = async (args: string[]) => { await exec("git", args, { cwd: dir }); };
-	await runGit(["init", "-q", "-b", "main"]);
+	await runGit(["init", "-q"]);
+	try { await runGit(["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {} // 兼容 git < 2.28
 	await runGit(["config", "user.email", "t@example.invalid"]);
 	await runGit(["config", "user.name", "tester"]);
 	mkdirSync(path.join(dir, "src"), { recursive: true });

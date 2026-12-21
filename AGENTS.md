@@ -51,7 +51,7 @@ const { session } = await createAgentSession();
 - **图片理解**：管理员单聊 mixed（图+caption）经附件 inbox `onVisionHandoff` → 主会话带图轮整轮切 vision 模型（`setModel persist:false`，失败仅 warn），`finally` 恢复基线；纯图走附件菜单（见「通道·附件图片」）。忙时合并批图片只随批内第一条生效。
 - **图片生成/编辑 = media 工具**：`resolveImagesMediaProvider`（imageGen 键 + models.json baseUrl/apiKey）→ `openai-images` provider；`media.enabled` 是独立计费门（缺省 false）。
 - **故障转移（BRD-020）**：配置 fallback 时注册 `minipibot/failover` 虚拟模型并设为默认——SDK 路由缝：主模型请求失败（retry 理由；aborted 与上下文溢出除外）→ 转 fallback；**黏贴语义**：轮内黏 previous，轮间黏 fallback（路由状态持久化在会话分支），5min 冷却后下一用户轮探测主模型；fallback 自己失败单级链继续黏贴。未配置/目录无此模型/与主模型同键 → 不注册（行为与历史一致）。显式 `/model` 切物理模型即绕过。
-- 可观测：`/status` Model-Roles 行；doctor `model-roles` 体检。
+- 可观测：`/status` Model 行显示 failover 主/回退真实模型名（虚拟模型展示名由注册点 `BotRuntime.failover` 单源给出，无法解析显示 `unknown`）；角色键体检走 doctor `model-roles`。
 
 ### Token 效率层（P1/P2/P3）
 
@@ -104,6 +104,17 @@ const { session } = await createAgentSession();
 - SDK 内置认证/心跳/指数退避重连；debug 日志会打印完整消息帧，注入静音 logger。瞬断只记日志交 SDK 重连；**终态才退出进程**交 systemd Restart：`WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED` / 被新连接踢下线。
 - **新 bot 配对**（`src/config/pairing.ts`）：单聊发「配对」→ 6 位配对码（10min）→ 运营者执行 `minipibot admin pair <code>` 写入 pairings.json；配对后下一条消息自动升级管理员（回收空闲会话重建，免 /new）。
 
+### 通道·Orca 编排桥（BRD-037，`src/ops/orca-bridge.ts`，默认关）
+
+- **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca` SKILL.md）。
+- **旁观口径**：只读 `orchestration inbox --json`（绝不 `check`——消费式会夺走 agent 的邮件）；worker 间邮件（`to: dispatch:*`）不推；首轮基线跳过（存量不推）；Orca 不可达/CLI 缺失静默待恢复。
+- **句柄保活自愈**：每 5 轮 `terminal list` 验活——serve 重启会以新句柄恢复终端（空壳 tab `verdict: exited`）、空闲终端会被回收，句柄消亡即重建并更新状态文件（模型侧现读永得活句柄；运营者固定句柄只告警不重建）。
+- **模型侧执行入口 = `orca_exec` 受管工具**（`tools/orca-cli.ts`）：args 数组直传（长文本免引号）、`from:"@bridge"` 执行时现读活句柄注入 `--from`（仅 schema 声明接受的 orchestration 子命令）——模型永不手填 `term_*` 句柄与 env 前缀（2026-12-20 三次同型事故的根治层）。
+- **专属终端句柄**：`terminal create` 一次落 `<stateDir>/orca-bridge.json`（0600 原子写），模型侧编排命令统一 `--from <该句柄>`；运营者可用 `orca.bridgeTerminalHandle` 固定。
+- **数据根单源**：`orca.userDataPath`（env `MINIPIBOT_ORCA_USER_DATA_PATH`）→ 桥子进程注入 `ORCA_USER_DATA_PATH`（无头 serve 独立 profile）；模型侧经 `env ORCA_USER_DATA_PATH=… orca-ide …` 前缀（bash 工具 argv 直跑，`VAR=x cmd` 语法不可用）。
+- 推送失败不标 seen（下轮重试）；tick 异常绝不外抛；`orca.*` 需重启。
+- **任务分任务跟踪监控（BRD-038，随桥启用，无新配置键）**：orca_exec 派发 `worker-start`/`dispatch` 出卡前注记 → 30min 发现窗口内 tick 经 `worker-list` 注册跟踪（title 经 `task-list` 补）→ 跟踪期差分状态 + 主动探测 `worker-show` 的 `observation.agentWait`（停在人答 prompt 是邮箱永远看不到的盲区，非 null 推高优卡、同一等待期一次、null 复位、absent 不计）→ 终态结算即注销（邮箱 worker_done payload 命中 dispatchId 先结算免重推；差分发现延迟 2 tick 给邮箱让路）→ 跟踪表清空回纯邮箱桥（零开销）；心跳汇总卡 10min（`lastPushAt` 含邮箱通道）、僵尸 6h 每任务一次「长时间无进展」（不自动停）、行消失 3 tick 经 task-list 定性（完成结算/否则丢失卡）；跟踪表 + lastMutationAt 持久化 `orca-bridge.json`（跨重启恢复）；已知边界：隔夜批准的审批卡在窗口外执行则不注册（邮箱通道仍推终态）。
+
 ### 通道·附件与图片（`src/channel/attachments.ts` + `attachment-service.ts`）
 
 - 仅管理员单聊可发文件或 `/attachment <HTTPS 链接>`；先回任务号后台下载（SSRF 校验流式接收，默认上限 100MiB）；每进程 ≤2 下载、8 保留附件、1 全文总结；普通附件 15min 过期、总结 24h；启动恢复已落盘任务。Markdown/TXT/文本层 PDF 分块问答 + 后台全文总结（PDF 用 pdftotext）；无效附件事件回错误提示不静默丢弃。
@@ -133,7 +144,7 @@ const { session } = await createAgentSession();
 - **发现**（`tool-discovery.ts`）：SDK 原厂 tool_search 扩展；deferred 激活请求过滤为当前可见集合；deferred 工具经 ctx.executeTool 到达也实时复查资格。
 - **invoke 收口**（`tool-invocation.ts`）：callId+检查点 → audit:requested → authorize → ApprovalGate(kind=managed) → audit → dispatch 检查点 → 最终复查 → 后端；三处强制审计边界任一失败 → audit_unavailable 且后端执行 0；重启恢复恰结算一个终态。
 - **持久原语**：`writeJsonDurable` 三态；受管审计独立轮转 JSONL（尾校验和、排他锁）；受管结果 = tmp/tool-results 不透明 ID + HMAC（跨主体零路径泄漏）。
-- **宿主工具集**（`src/chat/host-tools.ts` + `tool-assembly.ts` 装配单点）：session_search/skills_list/skill_view/skill_manage/clarify/todo_list/tool_result_read/cronjob_manage + delegate_task/task_panel/message_agent + web_search/web_extract + desktop/media/connectors + browser/browser_vault。
+- **宿主工具集**（`src/chat/host-tools.ts` + `tool-assembly.ts` 装配单点）：session_search/skills_list/skill_view/skill_manage/clarify/todo_list/tool_result_read/cronjob_manage + delegate_task/task_panel/message_agent + web_search/web_extract + desktop/media/connectors + browser/browser_vault + **orca_exec**（BRD-037：Orca CLI 受管入口——数据根/桥句柄自动注入、`--from` 仅 schema 声明接受的 orchestration 子命令注入、`--wait` 拒收、长文本参数免引号直传；**只读白名单直跑，变更类经审批卡由宿主执行（passthrough 旁路已封死），敏感/硬拒先行不可经审批放行**；会话级注入：privileged 只读版 + 审批模式管理员审批版）。
 - **MCP 受控装配**（`mcp-assembly.ts`）：config.json `mcp.servers` 单源；缺省 exposure=deferred；宿主守卫在 hook 层收口授权/审批（armed-retry：首调 block 出卡 → /approve 武装 HMAC 绑定 → 原样重发恰放行一次）/审计/熔断；结构变更 60s sweeper 重建生效。
 - **delegate_task** 有界子任务委派（并行度默认 2，第 3 个排队；独立 inMemory 子会话；/stop 贯通）；**task_panel** 私有任务面板（CAS 状态机）；**workflow**（`cronjob_manage`）：模型侧入口 + 原单聊确认启用 + claimOccurrence 唯一键 + 投递状态机。
 - 可观测：`minipibot doctor --tools`（目录矩阵）/ `--tool-audit <callId>`（审计对账）。
@@ -187,6 +198,7 @@ const { session } = await createAgentSession();
 - **门禁链 + bwrap 沙箱（BRD-004，现行状态）**：门禁链在前（准入：敏感/硬拒扫描 → 只读免审 → 信封/规则 autoAllow → reviewer → 同步等待 → 异步审批卡）+ bwrap 沙箱在后（视图：Linux+bwrap 可用时四层挂载——基础只读系统层→workspace→外部授权 `/ext/<alias>`→敏感遮蔽最后；`MINIPIBOT_SANDBOX=auto|on|off`，macOS 降级 gate-only 并在 /status/doctor 明示）。敏感遮蔽不因授权失效；`request_workspace_mount` 动态授权卡复用三级作用域（once 10min/session 30min/always 持久化 `<stateDir>/sandbox-grants.json`）。
 - **外部引擎 `/code <engine>`**（`tools/external-coding.ts`）：claude 走 BRD-022 Agent SDK；**agy/codex 走官方 ACP SDK**（`tools/acp-client.ts`；config.json `acp.engines` 显式配置 protocol acp|codex-exec，`minipibot setup acp` 配置；未配置时 agy 保持旧 CLI 向后兼容；`MINIPIBOT_CODING_CODEX_BIN` 兜底 codex-exec）；引擎内部命令不经门禁链（既有已知边界，workdir/沙箱挂载表约束）。
 - **claude 引擎交互澄清（BRD-034，`src/chat/clarify.ts` + `src/chat/clarify-cards.ts`）**：交互缝 = SDK 顶层 `mcpServers` in-process server 的 `mcp__minipibot__ask_user` 工具（SDK server 工具免提示经 allowedTools 追加；入参宿主侧 fail-closed 校验；zod 惰性 import 保持懒加载不变量）。澄清服务在 `TaskInteractionStore` 之上加 waiter 层，**不进 ApprovalGate 队列**（审批裸数字 1/2/0 与澄清序号撞车=误批风险；serve-inbound 审批先行、并存时裸数字一律不猜，要求 `/clarify <ID> <序号>` 显式寻址）。ask 四态：answered（同步等待内答复）/ unconfirmed（timeout/cancelled——引擎不得臆测）/ aborted（/stop）/ fallback（等待槽满或单次运行额度用尽——标注假设继续或收尾）；同步等待期间挂起引擎超时计时（deadline 簿记 + suspend/resume，挂起下限 1s）。`/clarify` 直答族（列表/详情/序号/自由答复 `其他：`/cancel）+ 裸数字快捷答复（答最新挂起）；已结算问题可寻址给「此前已答复不重复派发」反馈；无 waiter 答复（pi 路径历史形态）经 `onUnwaitedAnswer` 宿主续投（note+resume）。重启语义：启动时 `expireAbandoned()` 作废全部 `engine:` 前缀挂起问题（waiter 随进程消亡不可复活）。prompt 契约单点 `tools/claude-engine-prompt.ts`（工作约定 + ask_user 纪律 + `--spec` 规格流三节，`---` 分隔任务原文）；`--spec`（需求澄清 → BRD 文档落盘 → BRD 确认卡 → 设计/编码）仅 claude 引擎且澄清通道可用时生效，未确认不进设计/编码。env 三键：`MINIPIBOT_CLARIFY_WAIT_MS`（900000）/`_WAIT_SLOTS`（1）/`_MAX_PER_RUN`（6）——env-only 不进 config.json。doctor `claude-clarify` 体检。
+- **claude 引擎流式汇报与权限确认（BRD-035，`tools/claude-sdk.ts` onEvent + `runClaudeEngineSdk`）**：`runClaudeSdkTask` 新增 `onEvent` 流式缝——子 claude 的 assistant 文本块/工具调用名逐条转发；`/code` 命令经 `CommandContext.onProgress`（router 命令分支注入，WeCom 流式气泡覆写展示）贯通到引擎。**交互权限确认**：交互通道（clarify）在场时引擎 canUseTool 恒启用（不依赖 `MINIPIBOT_CLAUDE_GATE`）并撤 Bash 预授权——白名单/只读自动放行、敏感/硬拒先行拒绝（不可经确认放行）、白名单外 Bash 出确认卡（选项「允许本次/拒绝」+ 命令上下文），同步等待用户裁决（挂起引擎超时计时），确认后继续、拒绝把拒绝理由回给引擎；等待超时/中止/通道不可用一律 deny（fail-closed）。`MINIPIBOT_CLAUDE_GATE=1` 无交互通道时保持既有 fail-closed 语义。
 - **claude_code 工具**（BRD-022，`tools/claude-sdk.ts`）：官方 `@anthropic-ai/claude-agent-sdk` 进程内 query；懒加载（未用零加载）；`settingSources` 显式常量；隔离 HOME 种子凭据；SDK 缺失 fail-open 装配（工具不注入 + doctor 披露），**绝不静默回退 CLI**。门禁缝 `MINIPIBOT_CLAUDE_GATE=1`：撤 Bash 预授权改 canUseTool 接宿主门禁链（reviewer ask 无转人工通道，fail-closed 拒）；默认关。仍绝不随 TOOLS_FOR_ALL_USERS 放开。
 - **编码交付验收**（BRD-023）：首轮检查前、定向修复前后以及采纳成功结果前复核受监控的测试文件快照与检查集。范围变化时暂停交付，管理员审阅后可显式确认当前范围。
 - **编码任务持久化**（BRD-025，`src/chat/coding-task-store.ts`）：非只读编码委派自动建任务记录 `<stateDir>/coding-tasks/<id>.json`（0600 原子写；≤256KiB 上限含裁剪；chatKey 绑定授权——跨主体统一「任务不存在或无权访问」零数据）。记录任务 ID/主体/目标/工作区身份/git 基线/步骤/变更清单（pre·post sha256）/检查点引用/宿主验收状态与回执/剩余工作；修复回合和续跑复用同一任务记录，宿主验收后结算终态，已配置检查失败或受阻时保留续跑；受管写入经 journal 记 pending→written 两态，中断后按 sha 三态推断（=postSha 推断已写 / =preSha 未写 / 其余冲突）。**/code 任务子命令**：`status|diff|checkpoints|resume|cancel|rollback`（id 形态 `ct-*` 分派任务流，非 id 参数回落 `/code` 自由任务文本）；**续跑核账**（`resumeCodingTask`）：权限→工作区身份（realpath）→基线漂移（git HEAD）→在途副作用未知→冲突全拦，逐项给可读原因与下一步，`--confirm` 可放行基线漂移/未知副作用；验证器发生变化时仅管理员宿主入口可用 `--confirm` 确认当前范围，模型工具不能代批；只续跑已确认步骤，无确认边界即阻断。**coding_resume** 模型侧工具 + 编码子会话 `multi_patch`（多文件变更集全目标预校验后顺序写，journal 必须 fail-closed）/`checkpoint_manage`（list/preview/rollback 走持久化视图）；检查点回退保留用户后改内容、新建文件只列出不动、实体过 tmp 清理期明示「仅存变更记录无法回退」。保留期 `codingTasks.retentionDays`（默认 30 天，0=关）+ `maxPerChat`（默认 10）每日随 sweeper 清理。
@@ -213,7 +225,7 @@ const { session } = await createAgentSession();
 
 - CAPABILITY_HINT：无工具会话（群聊/普通单聊）注入能力边界——不得编造实时信息、不得把可执行脚本交给用户、引导配对。
 - SHELL_OUTPUT_REPORT_RULE：skill / CLI / shell 执行结果原样进模型上下文，但**给用户的回复只给关键摘要**——不返回原始 JSON/完整 Markdown 原文，不展示临时结果/中间文件/临时路径（例外：用户明确要原始输出）；审批直答宿主侧同纪律（成功只发简短回执，失败只补关键摘要行，输出经 modelResult 进结局 note；摘要自动剔除 /tmp 等临时路径）；bash/script/skill_view/shell_task 工具 promptGuidelines 同步要求。
-- `/status` 含 Trust 行（信任档位自查）；memory 初始化失败会使该单聊本轮失败（scope 目录惰性创建）。
+- memory 初始化失败会使该单聊本轮失败（scope 目录惰性创建）。
 
 ### 日志与临时目录
 
@@ -298,6 +310,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
 - 跑单个：`node --experimental-strip-types --test test/wecom.test.ts`
+- **服务重启一律 `bin/minipibot restart`**：stop→start 由 CLI 统一编排（控制通道优雅停机、pid 文件、干净环境）。不要直接后台拉 `node bin/minipibot run`——会继承当前 shell/会话的环境变量进 bot 进程，旧实例也未经控制通道停机（2026-12 两次实发：直接 spawn 导致 pid 文件缺失、后续 restart 实例冲突 exit 1；serve 已改为控制通道就绪后自写 pid 文件兜底）。
 - 会话内命令：`/models` `/model <p>/<id>` `/thinking <档位>` `/status` `/stop` `/new`；CLI 模型配置 `minipibot model [list|set|add-provider|add-model|import|remove]`（生效列表 `models.enabled.json`）。
 - 配置文件统一 JSON（channels/jobs/models/hooks）；`.env` 保持 dotenv；`<stateDir>/config.json` 为运营参数 + 状态段单一载体（BRD-006：优先级 env > .env > config.json > 默认；schema fail-closed；运行段写入 `updateRuntimeSection` 不丢运营者键；热键 bash.allowlist/tmp.*/limits.*/reflection.* 60s 重读，approval/models/凭据/session.* 需重启）。
 
@@ -305,7 +318,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 
 | env 变量 | 默认 | 说明 |
 |---|---|---|
-| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/shell-tasks/task-traces（task-performance.json/task-reflection.json）/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair//.pi；启动自动创建；测试守卫拒指真实目录 |
+| `MINIPIBOT_STATE_DIR` | `~/.minipibot` | 状态根目录：skills/commands/logs/memories/tmp/sessions（含 index.json）/coding-tasks/coding-experiences/shell-tasks/task-traces（task-performance.json/task-reflection.json）/config.json/models.json/hooks.json/jobs.json/channels.json/tasks/projects.json/diagnostics/approvals-pending.json/approval-stats.json/self-repair/orca-bridge.json/.pi；启动自动创建；测试守卫拒指真实目录 |
 | `MINIPIBOT_WORKFLOW_TIMEZONE` | `Asia/Shanghai` | 企微定时工作流 IANA 时区 |
 | `MINIPIBOT_WECOM_ENABLED` | `1` | `0`=离线模式（不连企微，仅跑定时任务） |
 | `WECOM_BOT_ID` / `WECOM_BOT_SECRET` | 空 | 企微智能机器人凭据（channels.json 可持久化，真实 env 优先；勿入库） |
@@ -336,7 +349,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_GATEWAY_MAX_CONCURRENCY` / `_RATE_LIMIT` / `_REQUEST_TIMEOUT_MS` | `1` / `60` / `600000` | 共享并发槽（1..4）/每分钟限流/入站单请求超时 |
 | `MINIPIBOT_CODING_CLAUDE_BIN` / `_AGY_BIN` / `_CODEX_BIN` | 空 | claude=SDK 逃生舱（不再必填）；agy/codex=CLI 兜底路径 |
 | `MINIPIBOT_CLAUDE_GATE` | `0` | `1`=claude 两接入点撤 Bash 预授权改 canUseTool 门禁缝（reviewer ask fail-closed 拒） |
-| `MINIPIBOT_CLAUDE_WORKDIRS` / `_ALLOWED_TOOLS` | 空 / `Bash` | claude_code 工作目录白名单 / 额外预授权工具 |
+| `MINIPIBOT_CLAUDE_ALLOWED_TOOLS` | `Bash` | claude 引擎额外放行给子 claude 的预授权工具（BRD-035 R2 起 gate 模式下撤 Bash 预授权） |
 | `MINIPIBOT_CLAUDE_MAX_TURNS` | `200` | claude Agent SDK 最大 agent 轮数（/code claude 与 claude_code 共用；config.json `claude.maxTurns` 同义） |
 | `MINIPIBOT_CLARIFY_WAIT_MS` / `_WAIT_SLOTS` / `_MAX_PER_RUN` | `900000` / `1` / `6` | BRD-034 澄清同步等待预算 / 全进程等待槽 / 单次运行问题额度（env-only 不进 config.json，需重启） |
 | `MINIPIBOT_SESSION_MAX_BYTES` | `2000000` | 会话重开轮转阈值 |
@@ -345,14 +358,14 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_CODING_EXPERIENCE` / `_RETENTION_DAYS` / `_MAX_PER_PROJECT` | `0` / `90` / `64` | BRD-027 编码经验学习开关（config.json `codingExperience.enabled`）/ 保留天数（0=关）/ 每项目×主体上限 |
 | `MINIPIBOT_CODEMODE` | `1` | `0`=关 codemode 编排（config.json `tools.codemode` 同义） |
 | `MINIPIBOT_COMPACTION_RESERVE_TOKENS` | `16384` | compaction 水位（2048..131072；需重启） |
-| `MINIPIBOT_MEMORY_EXTRACTION` / `_CANDIDATES` / `_HISTORY` | `0` | 旧行为映射/记忆候选/历史检索（均默认关） |
+| `MINIPIBOT_MEMORY_CANDIDATES` / `_HISTORY` | `0` | 记忆候选/历史检索（均默认关） |
 | `MINIPIBOT_THINKING_LEVEL` | `medium` | 默认思考档位；`/thinking` 即时切换按 chatKey 记忆 |
 | `MINIPIBOT_TOOL_CALL_LIMIT` / `_TOOL_RESULT_MAX_CHARS` | `20` / `100000` | 单轮同工具熔断阈值 / 溢出落盘阈值 |
 | `MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS` | 空 | reviewer allow 副作用后置校验追加清单（union） |
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔；与 pairings.json 并集） |
 | `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1`=所有单聊注入白名单 bash（不含 a2a/claude_code；群聊不受影响） |
 | `MINIPIBOT_BASH_ALLOWLIST` | `uptime,free -m,df -h,vcgencmd measure_temp` | 白名单命令模式（`*` 通配） |
-| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential` | 敏感目标子串硬拒（union；白名单也不可越） |
+| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential,models.json,models-store.json` | 敏感目标子串硬拒（union；白名单也不可越） |
 | `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename；任何配置不可越） |
 | `MINIPIBOT_APPROVAL_MODE` / `MINIPIBOT_EXEC_REVIEWER` | `admin` / `1` | 审批模式 / LLM 自动审查开关 |
 | `MINIPIBOT_ATTACHMENT_MAX_MIB` / `_MAX_CHARS` | `100` / `200000` | 附件大小 / 兼容解析器字符上限 |
@@ -367,6 +380,9 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_REPO_DIR` / `MINIPIBOT_UPDATE_REF` | cwd / `main` | `/update` 仓库目录 / 远端 ref |
 | `MINIPIBOT_LOG_LEVEL` / `_LOG_MAX_BYTES` / `_LOG_FILES` | `info` / `104857600` / `3` | 日志级别 / 单文件上限 / 保留数 |
 | `MINIPIBOT_TMP_CLEANUP`（`_DAYS`/`_HOUR`/`_MAX_MIB`） | `1`（`3`/`4`/`0`） | tmp 清理开关/天数/时刻/容量护栏（config.json `tmp.*` 热键） |
+| `MINIPIBOT_ORCA_BRIDGE` | `0` | `1`=开启 Orca 编排桥（config.json `orca.bridgeEnabled` 同义；需重启） |
+| `MINIPIBOT_ORCA_BIN` / `MINIPIBOT_ORCA_USER_DATA_PATH` | `orca-ide` / 空 | Orca CLI 路径 / 无头 serve 数据根（config.json `orca.bin`/`orca.userDataPath`；桥注入 ORCA_USER_DATA_PATH，skill 侧 `env` 前缀同口径） |
+| `MINIPIBOT_ORCA_BRIDGE_POLL_MS` | `60000` | Orca 桥轮询间隔（15000..3600000；config.json `orca.bridgePollMs`） |
 
 ## 目录布局
 

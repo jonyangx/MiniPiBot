@@ -448,7 +448,8 @@ test("recoverInterruptedUpdate restores a dead writer's checkout and dependency 
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const { stateDir, repoDir, modules } = updateFixture(root);
 	const git = (args: string[]) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-	git(["init", "-b", "main"]);
+	git(["init"]);
+	try { git(["symbolic-ref", "HEAD", "refs/heads/main"]); } catch {} // 兼容 git < 2.28
 	writeFileSync(path.join(repoDir, ".gitignore"), "node_modules/\n");
 	const tracked = path.join(repoDir, "tracked.txt");
 	const commit = (version: string) => {

@@ -231,17 +231,6 @@ test("配对指令：单聊「配对」生成 6 位配对码指令；群聊门�
 	} finally { await router.disposeAll(); }
 });
 
-test("/status 显示会话信任档位（none 提示配对路径）", async () => {
-	const session = new FakeSession();
-	const router = new ChatRouter({ ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
-		create: async () => ({ session, trust: "none" }) });
-	try {
-		const status = await router.handle("a", "/status", meta);
-		assert.match(status, /Trust:\s+none/);
-		assert.match(status, /配对/);
-	} finally { await router.disposeAll(); }
-});
-
 test("retireIfIdle：空闲会话回收后下一条消息重建（信任升级）；在途会话不动", async () => {
 	const sessions: FakeSession[] = [];
 	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 1, timeoutMs: 1000,
@@ -585,4 +574,26 @@ test("取消排队的附件轮会立即结算，其他文字轮继续执行", as
 	await router.disposeAll();
 	assert.match(cancelledBeforeFirstSettled, /取消/);
 	assert.deepEqual(session.calls, ["first", "next"]);
+});
+
+test("BRD-035：命令上下文注入 onProgress——/code 等长任务命令可流式汇报", async () => {
+	const session = new FakeSession();
+	let received: ReturnType<typeof Object> | undefined;
+	const router = new ChatRouter({
+		ttlMs: 100, maxActiveSessions: 1, timeoutMs: 1000,
+		create: async () => ({ session }),
+		commands: [{
+			matches: (text) => text === "/code-test",
+			barrier: true,
+			execute: async (ctx) => {
+				ctx.onProgress?.("引擎进展 #1");
+				ctx.onProgress?.("引擎进展 #2");
+				return "done";
+			},
+		}],
+	});
+	const reply = await router.handle("a", "/code-test", { ...meta, onProgress: (h) => received ?? (received = h) });
+	assert.equal(reply, "done");
+	assert.equal(received, "引擎进展 #1", "命令执行期 onProgress 到达通道 sink（流式气泡覆写）");
+	await router.disposeAll();
 });

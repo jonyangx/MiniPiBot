@@ -199,7 +199,7 @@ function xmlEscape(s: string): string {
 	return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function launchdPlistPath(config: AppConfig): string {
+function launchdPlistPath(): string {
 	return path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
 }
 
@@ -217,7 +217,7 @@ function currentUid(): number {
 export const launchdBackend: ServiceBackend = {
 	id: "launchd",
 	async install(config) {
-		const plist = launchdPlistPath(config);
+		const plist = launchdPlistPath();
 		try {
 			fs.mkdirSync(path.dirname(plist), { recursive: true });
 			fs.writeFileSync(plist, launchdPlist(config), { mode: 0o644 });
@@ -231,8 +231,8 @@ export const launchdBackend: ServiceBackend = {
 		}
 		return { code: 0, output: `LaunchAgent 已安装并加载：${plist}` };
 	},
-	async uninstall(config) {
-		const plist = launchdPlistPath(config);
+	async uninstall() {
+		const plist = launchdPlistPath();
 		try { bootoutLaunchd(LAUNCHD_LABEL); } catch { /* 未加载视作已卸载 */ }
 		try { fs.rmSync(plist, { force: true }); } catch (err) {
 			return { code: 1, output: `plist 删除失败：${readableError(err)}` };

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
+import { createBotRuntime, createOneShotAsk, isFailoverModel } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { buildChatToolset, configuredModelList, createChatResource, createCodingBashGate, trustFor } from "../chat/assembly.ts";
@@ -12,7 +12,7 @@ import { TaskInteractionStore } from "../chat/task-interaction.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
-import { resolveReviewModel, resolveRoleModel, resolveVisionModel } from "../chat/model-roles.ts";
+import { resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
@@ -22,6 +22,7 @@ import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
+import { startOrcaBridge } from "../ops/orca-bridge.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
@@ -33,7 +34,6 @@ import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
 import { backendStatusLine } from "../../tools/coding-backend.ts";
 import { sandboxStatusLine } from "../../tools/coding-sandbox.ts";
-import { resolveImagesMediaProvider } from "../../tools/media.ts";
 import { surveyBootState, writeBootReady } from "./boot-recovery.ts";
 import { startControlChannel } from "./control-channel.ts";
 import { platformLine } from "./doctor.ts";
@@ -46,7 +46,7 @@ import { buildApprovalStack } from "./serve-approval.ts";
 import { shutdownCodingJobs } from "../../tools/job-process.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
-import { recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript } from "./service.ts";
+import { clearPidFile, readPidEntry, recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript, writePidFile } from "./service.ts";
 import { confirmPendingUpdateBoot, rollbackPendingUpdateBoot } from "./update-recovery.ts";
 
 let activeConfig: AppConfig | undefined;
@@ -348,6 +348,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 	clarify.expireAbandoned();
 
+	// BRD-037：Orca 编排桥——邮箱旁观轮询（澄清/升级/完成通知）推送企微；
+	// 默认关；无推送目标或离线模式不启动。首轮基线跳过，Orca 不可达静默待恢复。
+	const orcaNotifyChatid = config.orca.bridgeNotifyChatid || config.wecom.notifyChatid;
+	const orcaBridge = client && orcaNotifyChatid
+		? startOrcaBridge({
+			config,
+			push: (text) => client.pushMarkdown(orcaNotifyChatid, text),
+		})
+		: null;
+	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但缺少企微通道或推送目标（orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID），桥未启动");
+
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
 	const router: ChatRouter = new ChatRouter({
@@ -361,21 +372,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		//（显式 /model 切到物理模型即绕过转移；runtime.model 即注册产物，未注册不加）。
 		configuredModels: () => {
 			const list = configuredModelList(config);
-			return runtime.model.provider === "minipibot" && runtime.model.id === "failover"
+			return isFailoverModel(runtime.model)
 				? [...list, { provider: "minipibot", id: "failover" }]
 				: list;
 		},
 		resolveVisionModel: () => resolveVisionModel(config, runtime.modelRuntime),
-		roleModels: () => ({
-			vision: config.visionModel,
-			imageGen: config.imageGenModel,
-			fallback: config.fallbackModel,
-			review: config.reviewModel,
-			visionValid: Boolean(resolveVisionModel(config, runtime.modelRuntime)),
-			imageGenReady: Boolean(resolveImagesMediaProvider(config)),
-			fallbackValid: Boolean(config.fallbackModel && resolveRoleModel(runtime.modelRuntime, config.fallbackModel, { label: "fallback" })),
-			reviewValid: Boolean(config.reviewModel && resolveReviewModel(config, runtime.modelRuntime)),
-		}),
+		// /status Model 行：failover 虚拟模型的主/回退展示名（注册点解析；未注册不注入）。
+		statusModels: runtime.failover ? () => runtime.failover : undefined,
 		commands: [
 			...defaultCommands(), pairingCommand(config),
 			skillCommand(skillReflection, config, skillEvolution, approvalGate),
@@ -438,6 +441,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,
+				// BRD-038：orca 变更派发注记 → 桥发现窗口（任务自动跟进，终态即停）。
+				orcaMutationNote: orcaBridge ? (sub) => orcaBridge.noteMutation() : undefined,
 				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
 				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
 				panelPush: client ? (chatKey, text) => {
@@ -505,15 +510,30 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	} catch (err) {
 		log.warn("[minipibot] 控制通道启动失败（stop 将走 SIGTERM 路径）:", (err as Error).message);
 	}
+	// pid 文件自写（BRD-013 R2 同语义）：`run` 被外部直接后台拉起（不经 start/restart 的
+	// daemonize 层）时无人写 pid 文件，后续 stop/restart 误判“未在运行”、新实例与活实例
+	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接 spawn `node bin/minipibot run`）。
+	// 控制通道绑定成功即单例凭据，此处补写自己的条目（与 daemonize 层写入同值幂等）；
+	// 关停最后一刻仅当条目仍是自己的才摘除（见 shutdown 内 removeOwnPidEntry）。
+	if (controlChannel) writePidFile(config, process.pid);
 
 	const shutdown = (signal: string, code = 0): void => {
 		if (stopping) return;
 		stopping = true;
 		resolveChannelReady?.(false);
+		// pid 文件最后一刻才摘除：优雅关停链最长 120s，期间进程还活着——提前摘会让并发的
+		// restart 误判“未在运行”再起一个实例（与在退实例冲突）。仅当条目仍是自己的才动，
+		// 被更新版/新实例覆盖时不误删。
+		const removeOwnPidEntry = (): void => {
+			try {
+				if (readPidEntry(config)?.pid === process.pid) clearPidFile(config);
+			} catch { /* 尽力 */ }
+		};
 		log.info(`[minipibot] ${signal}, shutting down`);
 		scheduler.stop();
 		shutdownCodingJobs(config);
 		clearInterval(sweeper);
+		orcaBridge?.stop();
 		try { controlChannel?.close(); } catch (error) { log.debug(`[minipibot] 控制通道关闭失败（多为已关）：${(error as Error).message}`); }
 		const approvalShutdown = approvalGate?.close();
 		const chatShutdown = router.disposeAll()
@@ -570,6 +590,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			else markCleanShutdown(config, signal);
 			log.info("[minipibot] stopped");
 			log.close();
+			removeOwnPidEntry();
 			process.exit(failure ? 1 : code);
 		});
 		// 防僵尸看门狗：优雅关停链中任一 promise 挂起会让进程带着 stopping=true 存活——
@@ -582,6 +603,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		setTimeout(() => {
 			log.warn("[minipibot] 优雅关停超时（120s），强制退出", { pending: [...pending.keys()] });
 			try { markCleanShutdown(config, signal); } catch { /* 尽力落位 */ }
+			removeOwnPidEntry();
 			log.close();
 			process.exit(0);
 		}, 120_000);

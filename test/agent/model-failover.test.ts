@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -213,17 +213,17 @@ test("registerFailoverModel：fail-open 矩阵（未配置/目录无此模型/�
 	const { primary, fallback } = { primary: p.getModel("primary-model")!, fallback: f.getModel("fallback-model")! };
 
 	// 未配置 fallback 角色键 → undefined，目录无虚拟模型
-	let virtual = registerFailoverModel(fakeConfig(dir), runtime.modelRuntime, primary);
-	assert.equal(virtual, undefined);
+	let registered = registerFailoverModel(fakeConfig(dir), runtime.modelRuntime, primary);
+	assert.equal(registered, undefined);
 	assert.equal(runtime.modelRuntime.getModel("minipibot", "failover"), undefined);
 
 	// 角色键指向目录外模型 → undefined
-	virtual = registerFailoverModel({ ...fakeConfig(dir), fallbackModel: "ghost/missing" }, runtime.modelRuntime, primary);
-	assert.equal(virtual, undefined);
+	registered = registerFailoverModel({ ...fakeConfig(dir), fallbackModel: "ghost/missing" }, runtime.modelRuntime, primary);
+	assert.equal(registered, undefined);
 
 	// 与主模型同键 → undefined（无转移效果）
-	virtual = registerFailoverModel({ ...fakeConfig(dir), fallbackModel: "primary-prov/primary-model" }, runtime.modelRuntime, primary);
-	assert.equal(virtual, undefined);
+	registered = registerFailoverModel({ ...fakeConfig(dir), fallbackModel: "primary-prov/primary-model" }, runtime.modelRuntime, primary);
+	assert.equal(registered, undefined);
 });
 
 test("registerFailoverModel：注册虚拟模型并承接故障转移全链路（轮内 engage + 会话黏贴）", { timeout: 30_000 }, async (t) => {
@@ -245,11 +245,12 @@ test("registerFailoverModel：注册虚拟模型并承接故障转移全链路�
 	const fallbackModel = backup.getModel("fallback-model")!;
 	const config = { ...fakeConfig(dir), fallbackModel: "fallback-prov/fallback-model" };
 
-	const virtual = registerFailoverModel(config, runtime.modelRuntime, primaryModel);
-	assert.ok(virtual, "fallback 合法时返回虚拟模型");
-	assert.equal(virtual.provider, "minipibot");
-	assert.equal(virtual.id, "failover");
+	const registered = registerFailoverModel(config, runtime.modelRuntime, primaryModel);
+	assert.ok(registered, "fallback 合法时返回注册产物");
+	assert.equal(registered.virtual.provider, "minipibot");
+	assert.equal(registered.virtual.id, "failover");
 	assert.ok(runtime.modelRuntime.getModel("minipibot", "failover"), "虚拟模型进目录可查询");
+	const virtual = registered.virtual;
 
 	// 第 1 轮：主模型 503 → SDK 自动重试路由 fallback → 轮完成
 	const session = await createBotSession({ config, modelRuntime: runtime.modelRuntime, model: virtual });
@@ -269,4 +270,26 @@ test("registerFailoverModel：注册虚拟模型并承接故障转移全链路�
 	} finally {
 		await session.dispose();
 	}
+});
+
+test("createBotRuntime：failover 展示名随注册产物给出（/status Model 行数据源）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-failover-display-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(path.join(dir, "models.json"), JSON.stringify({
+		providers: {
+			"primary-prov": { baseUrl: "http://primary.example/v1", api: "openai-completions", apiKey: "k", models: [{ id: "primary-model" }] },
+			"fallback-prov": { baseUrl: "http://fallback.example/v1", api: "openai-completions", apiKey: "k", models: [{ id: "fallback-model" }] },
+		},
+	}));
+	const base = { ...fakeConfig(dir), modelProvider: "primary-prov", modelId: "primary-model" };
+	// 配置 fallback → 默认模型即虚拟模型，展示名 = 主/回退 provider/id（注册点单源）
+	const withFailover = await createBotRuntime({ ...base, fallbackModel: "fallback-prov/fallback-model" }, "test-key-no-network");
+	assert.equal(withFailover.model.provider, "minipibot");
+	assert.equal(withFailover.model.id, "failover");
+	assert.deepEqual(withFailover.failover, { primary: "primary-prov/primary-model", fallback: "fallback-prov/fallback-model" });
+	// 未配置 fallback → 物理主模型直连，无展示名
+	const without = await createBotRuntime(base, "test-key-no-network");
+	assert.equal(without.model.provider, "primary-prov");
+	assert.equal(without.model.id, "primary-model");
+	assert.equal(without.failover, undefined);
 });

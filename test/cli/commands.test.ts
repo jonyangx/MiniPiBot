@@ -122,7 +122,8 @@ test("update --dry-run: 精确计算新提交差异，原仓库的引用和对�
 		return result.stdout.trim();
 	};
 	const commit = (message: string) => git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", message);
-	git(remote, "init", "-b", "main");
+	git(remote, "init");
+	try { git(remote, "symbolic-ref", "HEAD", "refs/heads/main"); } catch {} // 兼容 git < 2.28（无 init -b）
 	commit("baseline");
 	git(stateDir, "clone", "--no-local", remote, repo);
 	git(repo, "fetch", "origin");

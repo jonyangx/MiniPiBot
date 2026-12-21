@@ -50,11 +50,14 @@
 | [032](032-windows-compatibility.md) | Windows 环境兼容补齐（业务代码 + 运维/开发脚本） | 已实现 2026-12-15 | Windows CI 矩阵与真机实测待跑；win32 shell 方言 = cmd.exe 优先 |
 | [034](034-claude-engine-interactive-clarify.md) | `/code claude` 需求分析与交互澄清（BRD 产出 + 卡片式问题 + 同步等待） | 已实现 | R1–R7；交互缝 = SDK in-process MCP `ask_user`；一并补全 clarify 答复入站断链（G3） |
 | [035](035-engineering-discipline-charter.md) | 工程纪律宪法与验证证据契约（借鉴 pstack 第二批） | 已实现 2026-12-18 | R1–R8：子代理宪法/编码纪律注入（worker-charter 单点）、评审 Dropped+三值终态、门禁自改写永不自动放行、反捷径披露、failingBefore 回执；第二梯队 9 条挂靠现有 BRD 修订（§7） |
+| [036](036-reflect-notify.md) | 反思 digest 生成后主动通知运营者 | 草案（P1） | 方案倾向 A（timer 直推，与守护进程解耦）；§6 六问待运营者答复后实施 |
+| [037](037-orca-bridge.md) | Orca 编排集成修复（编排桥推送澄清卡/通知 + headless 调用修复） | 已实现 2026-12-20 | 桥默认关（`orca.bridgeEnabled`）；实测记录见 §4；skill「Headless 调用要点」随附 |
 
 ## 编号与文件约定
 
 - 编号三位数字顺延；同号双文件仅 BRD-008 一例（正文 + 配套签收清单）。
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
-- **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。下一个新 BRD 编号为 **036**。
+- **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **038**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。
