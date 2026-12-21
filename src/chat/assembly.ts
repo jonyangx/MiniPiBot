@@ -32,11 +32,14 @@ import { createRequestWorkspaceMountTool, resolveCodingSandbox } from "../../too
 import type { ApprovalEnvelopes } from "./approval-envelope.ts";
 import type { ApprovalRules } from "./approval-rules.ts";
 import {
-	CODING_BOUNDARY_RULES, CODING_ROUTING_RULES, createCodingResumeTool, createPiCodeAgentTool, renderCodingTaskCheckpoints,
+	appendOrcaLockHint, buildCodingRoutingRules, CODING_BOUNDARY_RULES, createCodingResumeTool, createPiCodeAgentTool, renderCodingTaskCheckpoints,
 	renderCodingTaskDiff, renderCodingTaskStatus, resolveCodingTaskArg, resumeCodingTask, type CodingSessionFactory,
 	type PiCodingAgentDeps,
 } from "./coding-agent.ts";
+import { renderOrcaHelp, renderOrcaStatus, renderOrcaTrackedSection, runOrcaTasksQuery } from "../ops/orca-status.ts";
 import { CodingTaskStore } from "./coding-task-store.ts";
+import { type ActiveCodingTracker } from "./coding-tracker.ts";
+import { channelTag, ICON } from "./ui.ts";
 import { CodingExperienceCoordinator, CodingExperienceStore } from "./coding-experience.ts";
 import { createCodeReviewTool, runCodeReview, withPostCodingReview } from "./code-review.ts";
 import { createFallbackDnsResolver, createFetchUrlTool, readPublicPage } from "../../tools/fetch-url.ts";
@@ -284,7 +287,7 @@ export function createCodingBashGate(
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
 	approvalGate: ApprovalGate | undefined,
 	meta: { chatKey: string; fromUserid: string; isGroup: boolean },
-	smart?: { envelopes?: ApprovalEnvelopes; rules?: ApprovalRules },
+	smart?: { envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; onApprovalWait?: (waiting: boolean, reason?: string) => void },
 ): CodingBashGate | undefined {
 	const adminApproval = approvalGate && config.approvalMode === "admin";
 	return {
@@ -298,8 +301,14 @@ export function createCodingBashGate(
 				let resumeTimeouts: (() => void) | undefined;
 				return approvalGate!.requestAndWait(meta, command, {
 					why, snapshot, signal,
-					suspend: () => { resumeTimeouts = suspendTurnTimeouts(); },
-					resume: () => { resumeTimeouts?.(); },
+					suspend: () => {
+						resumeTimeouts = suspendTurnTimeouts();
+						smart?.onApprovalWait?.(true, why || command.slice(0, 80));
+					},
+					resume: () => {
+						smart?.onApprovalWait?.(false);
+						resumeTimeouts?.();
+					},
 				});
 			}
 			: undefined,
@@ -392,7 +401,7 @@ export function createProposePlanTool(opts: {
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; /** BRD-038：orca 变更派发注记（serve 注入桥 noteMutation，开启任务跟踪发现窗口）。 */ orcaMutationNote?: (sub: string) => void; authorize?: () => boolean; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; /** BRD-038/041：orca 变更派发注记（serve 注入桥 noteMutation，开启发现窗口并记录发起单聊）。 */ orcaMutationNote?: (sub: string, chatKey: string) => void; /** BRD-040 R1/R7：在途编码任务实时注册表与主动推送回调。 */ codingTracker?: ActiveCodingTracker; codingPush?: (chatKey: string, text: string) => Promise<void> | void; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -420,8 +429,8 @@ export async function createChatResource(
 				// 审批执行闭包是 launchValidatedCommand（argv 直跑、空格切分不解析引号），
 				// 多词/引号参数会被碎裂（2026-12-20 #282 事故根因）。
 				approval: (commandLine, why) => approvalGate.request(gateMeta, `#!/bin/bash\n${commandLine}\n`, { kind: "script", goal: why }),
-				// BRD-038：任务型派发注记（serve 注入桥 noteMutation；发现窗口开启后自动跟踪）。
-				onMutation: opts.orcaMutationNote,
+				// BRD-038/041：任务型派发注记（serve 注入桥 noteMutation；开启发现窗口并记录发起单聊）。
+				onMutation: opts.orcaMutationNote ? (sub) => opts.orcaMutationNote?.(sub, opts.key) : undefined,
 			});
 			if (roIdx >= 0) tools[roIdx] = gated;
 			else tools.push(gated);
@@ -498,7 +507,16 @@ export async function createChatResource(
 		// 供 pi_code_agent 子会话与 /code pi 直委派（resource.coding.runPi）共用。
 		// BRD-014：smart 注入信封/规则自动放行与同步等待。
 		const codingBashGate: CodingBashGate | undefined = privileged
-			? createCodingBashGate(config, runtime, approvalGate, gateMeta, { envelopes: opts.envelopes, rules: opts.rules })
+			? createCodingBashGate(config, runtime, approvalGate, gateMeta, {
+				envelopes: opts.envelopes,
+				rules: opts.rules,
+				onApprovalWait: opts.codingTracker ? (waiting, reason) => {
+					for (const active of opts.codingTracker!.listByChat(opts.key)) {
+						if (waiting) opts.codingTracker!.setPhase(active.taskId, "waiting_approval", { waitReason: reason });
+						else if (active.phase === "waiting_approval") opts.codingTracker!.setPhase(active.taskId, "running", { action: "审批已恢复" });
+					}
+				} : undefined,
+			})
 			: undefined;
 		// BRD-013 R5：Windows 原生编码执行面闸门（Tier 3 兜底）——无沙箱兜底默认关闭，
 		// MINIPIBOT_CODING_BACKEND=wsl 或 MINIPIBOT_CODING_NATIVE_CONFIRM=1 显式开放；
@@ -525,6 +543,7 @@ export async function createChatResource(
 			authorize: opts.authorize, coding: () => codingInvocation,
 			...(codingTaskStore ? { taskStore: codingTaskStore } : {}),
 			...(experienceCoordinator ? { experience: experienceCoordinator } : {}),
+			...(opts.codingTracker ? { tracker: opts.codingTracker } : {}),
 		};
 		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
@@ -545,16 +564,39 @@ export async function createChatResource(
 			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
 			// BRD-026 R4：委派验证成功后按 review.afterCoding 自动追加评审（缺省关，与编码串行）。
 			tools.push(createPiCodeAgentTool(async (task, signal) => {
+				const tracker = opts.codingTracker;
+				const controller = new AbortController();
+				const onOuterAbort = () => controller.abort(signal?.reason);
+				if (signal?.aborted) controller.abort(signal.reason);
+				else signal?.addEventListener("abort", onOuterAbort, { once: true });
+				const piRecord = tracker && codingTaskStore && !controller.signal.aborted && opts.authorize?.() !== false && codingEntryGate(config).allowed
+					? await codingTaskStore.create({ chatKey: opts.key, owner: opts.meta.fromUserid, goal: task, workspaceRoot: workspace.root(), engine: "pi", trackMode: "full" })
+					: undefined;
+				const trackedId = tracker ? (piRecord?.id ?? `pi-${Date.now().toString(36)}`) : undefined;
+				if (tracker && trackedId) {
+					tracker.register({
+						taskId: trackedId, chatKey: opts.key, owner: opts.meta.fromUserid, workspaceRoot: workspace.root(),
+						engine: "pi", maxFixAttempts: config.verify.fixAttempts, abort: () => controller.abort(),
+					});
+					tracker.setPhase(trackedId, "running", { action: "pi_code_agent 委派执行" });
+				}
 				try {
-					const result = await runPiCodingDelivery(codingDeps, task, { signal, approvedChecksFor, createSession: opts.codingSessionFactory });
+					const result = await runPiCodingDelivery(codingDeps, task, {
+						signal: controller.signal, record: piRecord, trackedId, approvedChecksFor, createSession: opts.codingSessionFactory,
+					});
+					if (tracker && trackedId && result.status === "ok" && config.reviewAfterCoding) {
+						tracker.setPhase(trackedId, "reviewing", { action: "独立代码评审中" });
+					}
 					const text = await withPostCodingReview(codingDeps, { ...result, status: result.acceptance === "verified" || result.verify?.source === "none" ? result.status : result.acceptance }, {
-						signal, createSession: opts.codingSessionFactory,
+						signal: controller.signal, createSession: opts.codingSessionFactory,
 					});
 					return { ...result, text };
 				} finally {
+					signal?.removeEventListener("abort", onOuterAbort);
+					if (tracker && trackedId) tracker.end(trackedId);
 					opts.envelopes?.end(opts.key);
 				}
-			}));
+			}, { orcaEnabled: config.orca.bridgeEnabled }));
 			// BRD-026 R1：code_review 受管工具（只读子会话；无文件副作用，与 pi_code_agent 同注入面免审批）。
 			tools.push(createCodeReviewTool((target, signal) =>
 				runCodeReview(codingDeps, target, { signal, createSession: opts.codingSessionFactory })));
@@ -801,7 +843,7 @@ export async function createChatResource(
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? CODING_ROUTING_RULES : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
 				...tool,
 				execute: (...args) => {
@@ -837,27 +879,196 @@ export async function createChatResource(
 					read: (filePath, member) => workspace.run(() => readDocumentPath(filePath, { ...docOptions, member })),
 					pack: (source, output) => workspace.run(() => packArchivePath(source, output, docOptions)),
 				} : undefined,
+				// BRD-039 R3：`/orca` 只读宿主命令（privileged 会话注入；未开桥时也可看 status/help 引导开启）。
+				orca: privileged ? {
+					bridgeEnabled: config.orca.bridgeEnabled,
+					help: () => renderOrcaHelp(),
+					status: () => renderOrcaStatus(config),
+					tasks: (arg) => runOrcaTasksQuery(config, arg),
+				} : undefined,
 				// BRD-013 R5：Windows 原生编码面关闭时 coding 资源不建（/code 直答 codingDenied，
 				// 原因由 doctor / /status Platform 行呈现——能力与认知一致）。
 				coding: workspace && codingDeps && codingAllowed ? {
 					workspace,
 					availableEngines: () => ["pi", ...(codingEntryGate(config, true).allowed ? availableExternalEngines(config) : [])],
-					executeExternal: (engine, task, hooks) => workspace.run((root) => {
+					executeExternal: (engine, task, hooks) => workspace.run(async (root) => {
 						if (opts.authorize?.() === false) throw new Error("当前会话已无编码权限。");
 						// BRD-034：交互 sink（服务缺席/无推送通道 → undefined，行为与现状一致）。
 						const interact = opts.clarify?.isAvailable() ? { service: opts.clarify, chatKey: opts.key } : undefined;
-						return runExternalCoding(config, root, engine, task, { signal: hooks?.signal, onProgress: hooks?.onProgress, spec: hooks?.spec, interact });
+						// BRD-040 R5：外部引擎建 lite 运行记录 + R1 登记在途表。
+						const liteRecord = codingTaskStore
+							? await codingTaskStore.create({ chatKey: opts.key, owner: opts.meta.fromUserid, goal: task, workspaceRoot: root, engine, trackMode: "lite" })
+							: undefined;
+						const trackedId = liteRecord?.id ?? `${engine}-${Date.now().toString(36)}`;
+						const tracker = opts.codingTracker;
+						const spec = hooks?.spec === true && engine === "claude";
+						const controller = new AbortController();
+						const onOuterAbort = () => controller.abort(hooks?.signal?.reason);
+						if (hooks?.signal?.aborted) controller.abort(hooks.signal.reason);
+						else hooks?.signal?.addEventListener("abort", onOuterAbort, { once: true });
+						tracker?.register({ taskId: trackedId, chatKey: opts.key, owner: opts.meta.fromUserid, workspaceRoot: root, engine, spec, abort: () => controller.abort() });
+						tracker?.setPhase(trackedId, "running", { action: `${engine} 引擎执行中` });
+						const budgetMin = Math.max(1, Math.round(config.codingTimeoutMs / 60_000));
+						hooks?.onProgress?.(`${ICON.agent} ${spec ? channelTag("claude", "spec") : channelTag(engine)} 已启动 · ${trackedId}（预算 ${budgetMin} 分钟，可发 /code status 查进度或 /stop 中止）`);
+						try {
+							const out = await runExternalCoding(config, root, engine, task, {
+								signal: controller.signal,
+								onProgress: hooks?.onProgress,
+								spec: hooks?.spec,
+								interact,
+								onTrackEvent: tracker ? (evt) => {
+									if (evt.kind === "wait_clarify") tracker.setPhase(trackedId, "waiting_clarify", { waitReason: evt.action });
+									else if (evt.kind === "wait_approval") tracker.setPhase(trackedId, "waiting_approval", { waitReason: evt.action });
+									else if (evt.kind === "resume") tracker.setPhase(trackedId, "running", { action: `${engine} 已恢复执行` });
+									else tracker.recordEvent(trackedId, evt.action, evt.kind);
+								} : undefined,
+							});
+							if (liteRecord && codingTaskStore) codingTaskStore.finish(liteRecord, { status: "completed", lastPhase: "settling" });
+							return out;
+						} catch (error) {
+							if (liteRecord && codingTaskStore) {
+								const aborted = controller.signal.aborted;
+								codingTaskStore.finish(liteRecord, { status: aborted ? "cancelled" : "failed", remaining: readableError(error).slice(0, 300), lastPhase: "settling" });
+							}
+							throw error;
+						} finally {
+							hooks?.signal?.removeEventListener("abort", onOuterAbort);
+							tracker?.end(trackedId);
+						}
 					}),
 					clarifyAvailable: () => Boolean(opts.clarify?.isAvailable()),
 					// /code pi 宿主直委派（不经主会话 LLM）；hooks 透传进度/流式增量。
+					// BRD-040：统一登记 tracker + 绑定 abort + 覆盖 withPostCodingReview 的 reviewing 阶段。
 					runPi: async (task, hooks) => {
-						const result = await runPiCodingDelivery(codingDeps, task, {
-							signal: hooks?.signal, onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, approvedChecksFor, createSession: opts.codingSessionFactory,
-						});
-						return withPostCodingReview(codingDeps, { ...result, status: result.acceptance === "verified" || result.verify?.source === "none" ? result.status : result.acceptance }, {
-							signal: hooks?.signal, createSession: opts.codingSessionFactory,
-						});
+						const tracker = opts.codingTracker;
+						const controller = new AbortController();
+						const onOuterAbort = () => controller.abort(hooks?.signal?.reason);
+						if (hooks?.signal?.aborted) controller.abort(hooks.signal.reason);
+						else hooks?.signal?.addEventListener("abort", onOuterAbort, { once: true });
+						const piRecord = tracker && codingTaskStore && !controller.signal.aborted && opts.authorize?.() !== false && codingEntryGate(config).allowed
+							? await codingTaskStore.create({ chatKey: opts.key, owner: opts.meta.fromUserid, goal: task, workspaceRoot: workspace.root(), engine: "pi", trackMode: "full" })
+							: undefined;
+						const trackedId = tracker ? (piRecord?.id ?? `pi-${Date.now().toString(36)}`) : undefined;
+						if (tracker && trackedId) {
+							tracker.register({
+								taskId: trackedId, chatKey: opts.key, owner: opts.meta.fromUserid, workspaceRoot: workspace.root(),
+								engine: "pi", maxFixAttempts: config.verify.fixAttempts, abort: () => controller.abort(),
+							});
+							tracker.setPhase(trackedId, "running", { action: "委派编码子会话" });
+						}
+						try {
+							const result = await runPiCodingDelivery(codingDeps, task, {
+								signal: controller.signal, record: piRecord, trackedId,
+								onDelta: hooks?.onDelta, onProgress: hooks?.onProgress, approvedChecksFor, createSession: opts.codingSessionFactory,
+							});
+							if (tracker && trackedId && result.status === "ok" && config.reviewAfterCoding) {
+								tracker.setPhase(trackedId, "reviewing", { action: "独立代码评审中" });
+							}
+							return await withPostCodingReview(codingDeps, { ...result, status: result.acceptance === "verified" || result.verify?.source === "none" ? result.status : result.acceptance }, {
+								signal: controller.signal, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory,
+							});
+						} finally {
+							hooks?.signal?.removeEventListener("abort", onOuterAbort);
+							if (tracker && trackedId) tracker.end(trackedId);
+						}
 					},
+					// BRD-040 R7：/code --bg 后台异步模式（秒回任务卡、释放主队列、终态主动推达）。
+					runBackground: opts.codingPush && opts.codingTracker ? async (engine, task, bgOpts) => {
+						if (opts.authorize?.() === false) throw new Error("当前会话已无编码权限。");
+						const gate = codingEntryGate(config, engine !== "pi");
+						if (!gate.allowed) throw new Error(gate.reason);
+						const tracker = opts.codingTracker!;
+						const push = opts.codingPush!;
+						const safePush = async (text: string): Promise<void> => {
+							try { await push(opts.key, text); } catch (err) { log.warn("[coding-bg] push failed:", (err as Error).message); }
+						};
+						const root = workspace.root();
+						const busy = tracker.listByChat(opts.key);
+						if (busy.length) {
+							return appendOrcaLockHint(
+								`工作区已有任务运行，请稍后重试。\n${busy.map((t) => tracker.renderSnapshot(t)).join("\n")}`,
+								config.orca.bridgeEnabled,
+							);
+						}
+						const spec = bgOpts?.spec === true && engine === "claude";
+						const controller = new AbortController();
+						// 同步占位防并发 TOCTOU（在 await codingTaskStore.create 之前占住槽位）。
+						const reserveId = `pending-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+						tracker.register({
+							taskId: reserveId, chatKey: opts.key, owner: opts.meta.fromUserid, workspaceRoot: root, engine, spec,
+							background: true, maxFixAttempts: config.verify.fixAttempts, abort: () => controller.abort(),
+						});
+						let liteRecord;
+						try {
+							liteRecord = codingTaskStore
+								? await codingTaskStore.create({ chatKey: opts.key, owner: opts.meta.fromUserid, goal: task, workspaceRoot: root, engine, trackMode: engine === "pi" ? "full" : "lite" })
+								: undefined;
+						} catch (err) {
+							tracker.end(reserveId);
+							throw err;
+						}
+						const taskId = liteRecord?.id ?? `${engine}-${Date.now().toString(36)}`;
+						tracker.end(reserveId);
+						tracker.register({
+							taskId, chatKey: opts.key, owner: opts.meta.fromUserid, workspaceRoot: root, engine, spec,
+							background: true, maxFixAttempts: config.verify.fixAttempts, abort: () => controller.abort(),
+						});
+						tracker.setPhase(taskId, "running", { action: "后台启动中" });
+						const tag = spec ? channelTag("claude", "spec") : channelTag(engine);
+						const budgetMin = Math.max(1, Math.round(config.codingTimeoutMs / 60_000));
+						const settleIfNotCancelled = (status: "completed" | "failed" | "cancelled", remaining?: string): void => {
+							if (!liteRecord || !codingTaskStore) return;
+							const latest = codingTaskStore.load(liteRecord.id, opts.key);
+							if (latest?.status === "cancelled") return;
+							codingTaskStore.finish(liteRecord, { status, remaining, lastPhase: "settling" });
+						};
+						void (async () => {
+							try {
+								if (controller.signal.aborted || opts.authorize?.() === false) {
+									settleIfNotCancelled("cancelled", "任务启动前已取消或权限变化。");
+									await safePush(`${ICON.stop} ${tag} 后台任务已取消 · ${taskId}`);
+									return;
+								}
+								let output: string;
+								let finalVerdict: "ok" | "failed" | "cancelled" | "timed_out" = "ok";
+								if (engine === "pi") {
+									const res = await runPiCodingDelivery(codingDeps, task, {
+										signal: controller.signal, record: liteRecord, trackedId: taskId,
+										approvedChecksFor, createSession: opts.codingSessionFactory,
+									});
+									finalVerdict = res.status;
+									if (res.status === "ok" && config.reviewAfterCoding) tracker.setPhase(taskId, "reviewing", { action: "独立代码评审中" });
+									output = await withPostCodingReview(codingDeps, { ...res, status: res.acceptance === "verified" || res.verify?.source === "none" ? res.status : res.acceptance }, {
+										signal: controller.signal, createSession: opts.codingSessionFactory,
+									});
+								} else {
+									const interact = opts.clarify?.isAvailable() ? { service: opts.clarify, chatKey: opts.key } : undefined;
+									output = await workspace.run((lockedRoot) => runExternalCoding(config, lockedRoot, engine, task, {
+										signal: controller.signal, spec, interact,
+										onTrackEvent: (evt) => {
+											if (evt.kind === "wait_clarify") tracker.setPhase(taskId, "waiting_clarify", { waitReason: evt.action });
+											else if (evt.kind === "wait_approval") tracker.setPhase(taskId, "waiting_approval", { waitReason: evt.action });
+											else if (evt.kind === "resume") tracker.setPhase(taskId, "running", { action: `${engine} 已恢复执行` });
+											else tracker.recordEvent(taskId, evt.action, evt.kind);
+										},
+									}));
+									settleIfNotCancelled("completed");
+								}
+								const headIcon = finalVerdict === "ok" ? ICON.ok : finalVerdict === "cancelled" ? ICON.stop : ICON.warn;
+								const headText = finalVerdict === "ok" ? "后台任务完成" : finalVerdict === "cancelled" ? "后台任务已取消" : finalVerdict === "timed_out" ? "后台任务超时" : "后台任务失败";
+								await safePush(`${headIcon} ${tag} ${headText} · ${taskId}\n\n${output}`);
+							} catch (error) {
+								const aborted = controller.signal.aborted;
+								settleIfNotCancelled(aborted ? "cancelled" : "failed", readableError(error).slice(0, 300));
+								const msg = appendOrcaLockHint(readableError(error), config.orca.bridgeEnabled);
+								await safePush(`${aborted ? ICON.stop : ICON.error} ${tag} 后台任务${aborted ? "已取消" : "失败"} · ${taskId}\n${msg}`);
+							} finally {
+								opts.envelopes?.end(opts.key);
+								tracker.end(taskId);
+							}
+						})();
+						return `${ICON.agent} ${tag} 后台任务已启动 · ${taskId}（预算 ${budgetMin} 分钟）\n已释放会话队列，可随时发送 /code status 查实时进度，或 /code cancel ${taskId} / /stop 中止；完成后将主动推送结果。`;
+					} : undefined,
 					// BRD-026：/review 宿主直答（与 code_review 工具同一评审管线）。
 					review: (target, hooks) => runCodeReview(codingDeps, target, { signal: hooks?.signal, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory }),
 					// BRD-025：/code 任务子命令单点分派（status/diff/checkpoints/rollback/resume/cancel）。
@@ -910,17 +1121,22 @@ async function dispatchCodingTaskCommand(
 	switch (sub) {
 		case "status": {
 			const record = resolveRecord();
-			if (!record) return "任务不存在或无权访问。";
-			return await workspace.run(async () => renderCodingTaskStatus(record, root));
+			// BRD-039 R4：无参 `/code status` 文末追加 `[orca]` 在途只读区块（有参指定 ct-* 不掺杂）。
+			const orcaSection = !arg.trim() ? renderOrcaTrackedSection(deps.config) : undefined;
+			if (!record) return orcaSection ? `任务不存在或无权访问。\n\n${orcaSection}` : "任务不存在或无权访问。";
+			const rendered = await workspace.run(async () => renderCodingTaskStatus(record, root));
+			return orcaSection ? `${rendered}\n\n${orcaSection}` : rendered;
 		}
 		case "diff": {
 			const record = resolveRecord();
 			if (!record) return "任务不存在或无权访问。";
+			if (record.trackMode === "lite") return `任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无受管文件变更清单；请用 git status / git diff 查看差异。`;
 			return await workspace.run(async () => renderCodingTaskDiff(record, root));
 		}
 		case "checkpoints": {
 			const record = resolveRecord();
 			if (!record) return "任务不存在或无权访问。";
+			if (record.trackMode === "lite") return `任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无检查点快照；请用 git 回退。`;
 			return renderCodingTaskCheckpoints(record, root, deps.config);
 		}
 		case "rollback": {
@@ -930,6 +1146,7 @@ async function dispatchCodingTaskCommand(
 				: store.list(chatKey)[0];
 			const checkpointId = tokens.find((token, index) => index > 0 || !/^ct-/i.test(token));
 			if (!record) return "任务不存在或无权访问。";
+			if (record.trackMode === "lite") return `任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，不支持 /code rollback；请用 git 查看与回退。`;
 			const state = new WorkspaceStateManager({ config: deps.config });
 			const view = {
 				postSha: (checkpoint: string, relPath: string) => record.changes.find((change) => change.checkpointId === checkpoint && change.path === relPath)?.postSha256,
@@ -950,9 +1167,19 @@ async function dispatchCodingTaskCommand(
 			return await resumeCodingTask(deps, arg || undefined, { confirm: flags.confirm, approveValidatorChange: flags.confirm });
 		case "cancel": {
 			const tokens = arg.split(/\s+/).filter(Boolean);
-			const record = tokens.length ? store.load(tokens[0], chatKey) : store.list(chatKey)[0];
+			const targetId = tokens[0];
+			// BRD-040 R7：优先中止匹配中的在途后台任务。
+			if (targetId && deps.tracker?.abort(targetId, chatKey)) {
+				const rec = store.load(targetId, chatKey);
+				if (rec && rec.status !== "completed" && rec.status !== "cancelled") {
+					store.finish(rec, { status: "cancelled", remaining: "操作员手动取消。" });
+				}
+				return `${ICON.stop} 已向在途任务 ${targetId} 发送中止指令。`;
+			}
+			const record = targetId ? store.load(targetId, chatKey) : store.list(chatKey)[0];
 			if (!record) return "任务不存在或无权访问。";
 			if (record.status === "completed" || record.status === "cancelled") return `任务 ${record.id} 已是终态（${record.status}）。`;
+			deps.tracker?.abort(record.id, chatKey);
 			store.finish(record, { status: "cancelled", remaining: "操作员手动取消。" });
 			return `任务 ${record.id}（${record.title}）已取消。`;
 		}

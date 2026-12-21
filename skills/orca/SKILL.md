@@ -5,6 +5,13 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 # Orca IDE CLI 技能
 
+## Orca vs `/code` 快速分流（先选对通道）
+
+- **小改 / 当前工作区直改 / 需检查点回退**：优先本地 `/code <任务>`（`[local:pi]`）或 `pi_code_agent`；想在当前工作区用 Claude 澄清需求出 BRD 用 `/code --engine claude --spec`（`[local:claude:spec]`）。
+- **大需求 / 后台异步 / 隔离分支 / 多任务并行 / 点名 orca**：走本技能 + `orca_exec`（`[orca]`，审批后后台跑，不锁主工作区，宿主桥自动跟进推送）。
+- **只说「用 claude 写/改代码」未指定通道**：不要静默二选一——先按任务特征给出推荐，再附 2 选 1 短问（`1 [local:claude]` vs `2 [orca]`）。
+- 查在途任务可用 `/orca status` 或 `/orca tasks`（无参 `/code status` 也会一并汇总 `[orca]` 在途）。
+
 - 二进制:`orca`(2026-12 起 CLI 由 `orca-ide` 改名;旧名 `orca-ide` 仍受支持,脚本同时解析双名)
 - 通式:`orca <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
 - 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 442 条命令 / 95 组,schema v1.4.316)

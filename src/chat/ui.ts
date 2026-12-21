@@ -142,3 +142,20 @@ export function iconForTool(toolName: string): IconName {
 	if (n.includes("write") || n.includes("edit")) return "write";
 	return "tool";
 }
+
+/**
+ * BRD-039 R2：紧凑英文通道徽章（单源生成，全链路统一区分本地 `/code` 与 Orca 编排）。
+ * - 本地：`[local:pi]` / `[local:claude]` / `[local:claude:spec]` / `[local:agy]` / `[local:codex]`
+ * - Orca：`[orca]` / `[orca:ctx_1234]`
+ */
+export function channelTag(channel: string, detail?: string): string {
+	const clean = (s: string) => s.replace(/[\r\n\]\x00-\x1f]+/g, "").trim();
+	const c = clean(channel).toLowerCase();
+	if (c === "orca" || c.startsWith("orca:")) {
+		const rawId = detail ? clean(detail) : c.startsWith("orca:") ? c.slice("orca:".length) : "";
+		return rawId ? `[orca:${rawId.slice(0, 12)}]` : "[orca]";
+	}
+	const normalized = (c.startsWith("local:") ? c.slice("local:".length) : c) || "local";
+	const d = detail ? clean(detail) : "";
+	return d ? `[local:${normalized}:${d}]` : `[local:${normalized}]`;
+}

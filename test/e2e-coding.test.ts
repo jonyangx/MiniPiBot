@@ -211,7 +211,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 				yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
 			});
 			try {
-				assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "claude result");
+				assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "🤖 [local:claude]\n\nclaude result");
 				{
 					// BRD-034 D3：prompt = 契约节 + 任务原文；交互通道在场 → 注入 ask_user 纪律；未带 --spec 无规格流节。
 					const prompt = prompts[0] ?? "";
@@ -228,7 +228,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 				}
 				{
 					// BRD-034 R6：--spec 规格流——阶段协议 + BRD 文档约定 + 确认卡门禁进入引擎提示。
-					assert.equal(await router.handle(key, "/code --engine claude --spec 整理需求成 BRD 文档并实现", meta), "claude result");
+					assert.equal(await router.handle(key, "/code --engine claude --spec 整理需求成 BRD 文档并实现", meta), "🤖 [local:claude:spec]\n\nclaude result");
 					const specPrompt = prompts[1] ?? "";
 					assert.match(specPrompt, /整理需求成 BRD 文档并实现/, "--spec 任务原文仍在提示中");
 					assert.match(specPrompt, /规格流/, "--spec 注入规格流阶段协议");
@@ -255,7 +255,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 					yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
 				});
 				try {
-					assert.equal(await router2.handle("local:u:noclarify", "/code --engine claude no channel", meta), "claude result");
+					assert.equal(await router2.handle("local:u:noclarify", "/code --engine claude no channel", meta), "🤖 [local:claude]\n\nclaude result");
 					const prompt = readFileSync(path.join(project, "claude2.txt"), "utf8");
 					assert.match(prompt, /no channel/);
 					assert.match(prompt, /工作约定（宿主注入）/);
@@ -266,7 +266,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 				}
 			}
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
-			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "agy result");
+			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "🤖 [local:agy]\n\nagy result");
 		}
 	} finally { await router.disposeAll(); }
 });

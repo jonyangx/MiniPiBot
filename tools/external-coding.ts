@@ -11,6 +11,8 @@ import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
 import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeAskOutcome, type ClaudeStreamEvent, type TimeoutPauseHandle } from "./claude-sdk.ts";
 import { buildClaudeEnginePrompt } from "./claude-engine-prompt.ts";
 import { spillResult } from "../src/infra/spillover.ts";
+import { TurnProgress } from "../src/chat/progress.ts";
+import { channelTag, ICON } from "../src/chat/ui.ts";
 // 纯类型导入（运行时零加载——懒加载不变量不破）；服务实例经 opts.interact 注入。
 import type { ClarifyService } from "../src/chat/clarify.ts";
 
@@ -23,6 +25,8 @@ export interface ExternalCodingRunOptions {
 	spec?: boolean;
 	/** BRD-034：交互澄清（ask_user 卡片 + 同步等待）；缺省不注入（行为与现状一致）。 */
 	interact?: { service: ClarifyService; chatKey: string };
+	/** BRD-040 R4：外部引擎结构化事件通知（供 ActiveCodingTracker 记录 tool/wait/action）。 */
+	onTrackEvent?: (evt: { kind: "tool" | "turn" | "info" | "wait_clarify" | "wait_approval" | "resume"; action?: string }) => void;
 }
 
 /** 列出当前可用的外部编码引擎（内置 claude/agy + config.json acp.engines + MINIPIBOT_CODING_CODEX_BIN）。 */
@@ -76,17 +80,33 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 	let timeoutPause: TimeoutPauseHandle | undefined;
 	// BRD-035：交互确认（canUseTool 审查员）——白名单外 Bash 出确认卡同步等待用户裁决；
 	// 敏感/硬拒在 createClaudeSdkCanUseTool 内先行拒绝，不可经用户确认放行（不变量保持）。
+	// 同步等待计数防重叠 askUser 提前复位 waiting_* 阶段
+	let activeWaitDepth = 0;
+	const enterWait = (kind: "wait_clarify" | "wait_approval", action: string): void => {
+		activeWaitDepth += 1;
+		opts?.onTrackEvent?.({ kind, action });
+	};
+	const exitWait = (): void => {
+		activeWaitDepth = Math.max(0, activeWaitDepth - 1);
+		if (activeWaitDepth === 0) opts?.onTrackEvent?.({ kind: "resume" });
+	};
 	const askUser = interact
-		? async (question: string, choices: string[], context?: string): Promise<ClaudeAskOutcome> =>
-			interact.service.ask(
-				{
-					chatKey: interact.chatKey,
-					runId,
-					signal: opts?.signal,
-					timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
-				},
-				{ question, choices, ...(context ? { context } : {}) },
-			)
+		? async (question: string, choices: string[], context?: string): Promise<ClaudeAskOutcome> => {
+			enterWait("wait_approval", question.slice(0, 80));
+			try {
+				return await interact.service.ask(
+					{
+						chatKey: interact.chatKey,
+						runId,
+						signal: opts?.signal,
+						timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
+					},
+					{ question, choices, ...(context ? { context } : {}) },
+				);
+			} finally {
+				exitWait();
+			}
+		}
 		: undefined;
 	const permissionReviewer = askUser
 		? async (command: string): Promise<{ verdict: "allow" | "deny"; reason: string }> => {
@@ -114,16 +134,21 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn, interact: Boolean(interact), spec, confirm: Boolean(permissionReviewer) });
 	const env = codingEnv(root);
 	env.HOME = home;
-	// BRD-035：流式转发——assistant 文本/工具调用名 → 进度 sink（WeCom 流式气泡覆写展示）。
-	const onEngineEvent = opts?.onProgress
+	// BRD-035/040：节流+计数转发——assistant 文本/工具调用名 → 进度 sink（防高频覆写气泡闪屏）。
+	let claudeTools = 0;
+	const throttled = opts?.onProgress ? new TurnProgress(opts.onProgress, { minIntervalMs: 3_000 }) : undefined;
+	const onEngineEvent = (throttled || opts?.onTrackEvent)
 		? (event: ClaudeStreamEvent): void => {
 			if (event.kind === "tool") {
-				opts.onProgress?.(`⚙️ ${event.name}`);
+				claudeTools += 1;
+				opts?.onTrackEvent?.({ kind: "tool", action: event.name });
+				throttled?.hint(`${ICON.gear} ${channelTag("claude", spec ? "spec" : undefined)} [#${claudeTools}] ${event.name}`);
 				return;
 			}
 			const body = event.text.trim().replace(/\s+\n/g, "\n");
 			if (!body) return;
-			opts.onProgress?.(`🤖 ${body.length > 400 ? `${body.slice(0, 400)}…` : body}`);
+			opts?.onTrackEvent?.({ kind: "turn", action: body.slice(0, 80) });
+			throttled?.hint(`${ICON.agent} ${body.length > 360 ? `${body.slice(0, 360)}…` : body}`);
 		}
 		: undefined;
 	const result = await runClaudeSdkTask({
@@ -146,15 +171,22 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 		pathToClaudeCodeExecutable: config.codingCli?.claude || undefined,
 		label: "engine-claude",
 		interact: interact
-			? { ask: (question) => interact.service.ask(
-				{
-					chatKey: interact.chatKey,
-					runId,
-					signal: opts?.signal,
-					timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
-				},
-				question,
-			) }
+			? { ask: async (question) => {
+				enterWait("wait_clarify", question.question.slice(0, 80));
+				try {
+					return await interact.service.ask(
+						{
+							chatKey: interact.chatKey,
+							runId,
+							signal: opts?.signal,
+							timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
+						},
+						question,
+					);
+				} finally {
+					exitWait();
+				}
+			} }
 			: undefined,
 		timeoutPauseSink: (handle) => { timeoutPause = handle; },
 		onEvent: onEngineEvent,
@@ -189,7 +221,12 @@ async function runConfiguredEngine(
 			prompt: input,
 			timeoutMs: entry.timeoutMs ?? config.codingTimeoutMs,
 			signal: opts?.signal,
-			onProgress: opts?.onProgress,
+			onProgress: opts?.onTrackEvent
+				? (text: string) => {
+					opts.onTrackEvent?.({ kind: "info", action: text.slice(0, 80) });
+					opts.onProgress?.(text);
+				}
+				: opts?.onProgress,
 			gateConfig: {
 				allowlist: config.bashAllowlist,
 				sensitivePatterns: config.sensitivePatterns,
@@ -219,6 +256,9 @@ async function runLegacyCliEngine(
 	const state = fs.realpathSync(config.stateDir);
 	const home = engineHome(state, engine);
 	log.info("[coding] starting explicit external CLI", { engine });
+	// BRD-040 R4：旧 CLI 无流式输出事件，显式播报启动边界（避免假静默黑盒）。
+	opts?.onProgress?.(`${ICON.agent} ${channelTag(engine)} 已启动（该 CLI 无流式事件，执行中由心跳报耗时）`);
+	opts?.onTrackEvent?.({ kind: "info", action: `${engine} CLI 执行中（无流式事件）` });
 	const result = await runExternalEngine({ executable, args, home, root, input, timeoutMs: config.codingTimeoutMs, signal: opts?.signal });
 	if (result.code !== 0) {
 		log.warn("[coding] external CLI failed", { engine, code: result.code });

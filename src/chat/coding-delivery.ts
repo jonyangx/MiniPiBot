@@ -27,6 +27,7 @@ import { renderDeliveryReport, renderVerifyReceiptSummary, type FixLoopReport, t
 import type { CodingTaskRecord } from "./coding-task-store.ts";
 import { correctionsPrompt } from "./correction-learning.ts";
 import { captureReviewBaseline, saveVerificationEvidence } from "./project-verify-evidence.ts";
+import { channelTag, ICON } from "./ui.ts";
 
 /**
  * BRD-023：编码交付编排单点（架构 02 §4.4，GATE2 过审版）。
@@ -226,12 +227,26 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 		const baseline = selection.checks.length ? await snapshot(root).catch(() => undefined) : undefined;
 		const record = opts.record ?? (!opts.readOnly && task.trim() && !opts.signal?.aborted && deps.authorize?.() !== false
 			&& deps.taskStore && deps.chatKey && codingEntryGate(config).allowed
-			? await deps.taskStore.create({ chatKey: deps.chatKey, owner: deps.owner ?? "", goal: task, workspaceRoot: root })
+			? await deps.taskStore.create({ chatKey: deps.chatKey, owner: deps.owner ?? "", goal: task, workspaceRoot: root, engine: "pi", trackMode: "full" })
 			: undefined);
-		if (opts.record && deps.taskStore) deps.taskStore.finish(opts.record, { status: "running" });
+		if (opts.record && opts.record.status !== "running" && deps.taskStore) deps.taskStore.finish(opts.record, { status: "running" });
+		// BRD-040 R1 + R4：登记在途注册表 + 立即输出启动回执（取代 1.2s 沉默期）。
+		const trackedId = opts.trackedId ?? record?.id ?? (deps.tracker && deps.chatKey ? `pi-${Date.now().toString(36)}` : undefined);
+		const ownsTracker = Boolean(trackedId && deps.tracker && deps.chatKey && !opts.trackedId);
+		if (ownsTracker && trackedId && deps.tracker && deps.chatKey) {
+			deps.tracker.register({
+				taskId: trackedId, chatKey: deps.chatKey, owner: deps.owner, workspaceRoot: root,
+				engine: "pi", maxFixAttempts: maxAttempts,
+			});
+			deps.tracker.setPhase(trackedId, "running", { action: "委派编码子会话" });
+		}
+		if (opts.onProgress && trackedId) {
+			const budgetMin = Math.max(1, Math.round((opts.budgetMs ?? opts.timeoutMs ?? config.codingTimeoutMs) / 60_000));
+			opts.onProgress(`${ICON.agent} ${channelTag("pi")} 已启动 · ${trackedId}（预算 ${budgetMin} 分钟，可发 /code status 查进度或 /stop 中止）`);
+		}
 		const turn = async (input: string, options: PiCodingAgentRunOptions) => {
 			try {
-				return await runTurn(lockedDeps, input, { ...options, record });
+				return await runTurn(lockedDeps, input, { ...options, record, trackedId });
 			} catch (error) {
 				if (record) deps.taskStore?.finish(record, {
 					status: "paused", remaining: "委派异常中断，请先核对在途操作与工作区。", unverifiedRuntime: true,
@@ -239,6 +254,7 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 				throw error;
 			}
 		};
+		try {
 		const startedTurn = await turn(task, { ...opts, timeoutMs: Math.max(1, timeout()) });
 		let sessionStatus = startedTurn.status;
 		let modelSummary = startedTurn.text;
@@ -260,6 +276,8 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 		if (!fallback) {
 			const coding = deps.coding?.() ?? createCodingInvocation(config, scope, deps.authorize);
 			const verifyOnce = async () => {
+				if (trackedId && deps.tracker) deps.tracker.setPhase(trackedId, "verifying", { action: `宿主检查（${selection.checks.length} 项）` });
+				if (selection.checks.length) opts.onProgress?.(`${ICON.search} [验证] 运行宿主检查（${selection.checks.length} 项）`);
 				reviewBaseline = selection.checks.length ? await captureReviewBaseline(root) : undefined;
 				return runManagedVerification(config, { ...coding, scope, invocation: opts.invoke ?? coding.invocation }, {
 					workspaceRoot: root,
@@ -307,6 +325,9 @@ ${check.failureOutput?.slice(0, 1500) ?? ""}${check.artifactRef ? `
 [定向修复] 宿主验证发现以下失败：
 ${excerpts}
 严禁修改/删除测试文件、断言与验证配置。`;
+					const repairRound = rounds.length + 1;
+					if (trackedId && deps.tracker) deps.tracker.setPhase(trackedId, "fixing", { fixRound: repairRound, action: `定向修复第 ${repairRound}/${maxAttempts} 轮` });
+					opts.onProgress?.(`${ICON.tool} [修复 ${repairRound}/${maxAttempts}] 针对失败检查定向修复`);
 					const repair = await turn(repairTask, {
 						...opts, timeoutMs: timeout(), onDelta: undefined,
 					});
@@ -355,6 +376,7 @@ ${excerpts}
 		const acceptance = stopReason === "cancelled" ? "cancelled"
 			: stopReason === "approval_denied" && fix?.rounds.at(-1)?.verdict === "blocked" ? "blocked"
 			: fallback?.acceptance ?? (stopReason === "scope_tampered" ? "verification_failed" : verify?.acceptance ?? "unverified");
+		if (trackedId && deps.tracker) deps.tracker.setPhase(trackedId, "settling", { action: "生成交付报告" });
 		const report = renderDeliveryReport({
 			sessionStatus, acceptance, workspaceRoot: root,
 			modelSummary, verify, fix, stopReason, skipReason: fallback?.reason,
@@ -369,5 +391,8 @@ ${excerpts}
 			if (record.status !== "completed") result.text += `\n\n任务 ${record.id} 已记录。可用 /code status ${record.id} 核对，再用 /code resume ${record.id} 继续。`;
 		}
 		return result;
+		} finally {
+			if (ownsTracker && trackedId && deps.tracker) deps.tracker.end(trackedId);
+		}
 	});
 }

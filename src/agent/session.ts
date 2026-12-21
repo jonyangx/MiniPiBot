@@ -646,6 +646,8 @@ export async function runTurn(
 		timeoutMs?: number;
 		onDelta?: (delta: string) => void;
 		onProgress?: ProgressSink;
+		/** BRD-040 R4：进度节流与计数选项（编码轮传 includeCount/minIntervalMs）。 */
+		progressOptions?: { delayMs?: number; minIntervalMs?: number; includeCount?: boolean };
 		/** 工具收束回调（BRD-019 R5：终端状态行以状态族符号收束该工具段）；IM 气泡不消费（D5）。 */
 		onToolEnd?: (toolName: string, isError: boolean) => void;
 		signal?: AbortSignal;
@@ -667,7 +669,11 @@ export async function runTurn(
 	let stopped = false;
 	// 进度播报：等待期告诉用户在做什么（工具调用 / 思考 / 组织回答）。
 	// 首条提示延迟 1.2s：秒回轮次不提示，慢轮次才播报。
-	const progress = new TurnProgress(opts.onProgress, { delayMs: PROGRESS_FIRST_DELAY_MS });
+	const progress = new TurnProgress(opts.onProgress, {
+		delayMs: opts.progressOptions?.delayMs ?? PROGRESS_FIRST_DELAY_MS,
+		minIntervalMs: opts.progressOptions?.minIntervalMs,
+		includeCount: opts.progressOptions?.includeCount,
+	});
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "message_end") {
 			if ((event.message as { role?: string }).role === "assistant") {

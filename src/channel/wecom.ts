@@ -21,6 +21,11 @@ import { ICON } from "../chat/ui.ts";
  */
 
 export const STREAM_CHUNK_BYTES = 20480;
+/** 主动推送 sendMessage markdown 保守上限（实测硬限约 4096B，留安全余量防静默拒发/截断）。 */
+export const PUSH_MARKDOWN_CHUNK_BYTES = 3500;
+/** BRD-040 R3：企微流式气泡硬限 10 分钟；按 8 分钟留 2 分钟安全余量主动切 pushMarkdown 兜底。 */
+export const STREAM_SAFE_WINDOW_MS = 8 * 60_000;
+const STREAM_EXPIRED_RE = /stream message update expired/i;
 const DEDUP_CAP = 512;
 
 export interface IncomingTextMessage {
@@ -174,12 +179,38 @@ export class WeComBotClient {
 		// chattype/chatid 留痕：主动推送（sendMessage）单聊寻址=userid 的口径核对依据。
 		log.info("[wecom] message", { chatKey, msgid: msg.msgid, chattype: msg.isGroup ? "group" : "single", chatid: msg.chatid ?? "" });
 		const streamId = this.newReqId("stream");
+		const streamState = { createdAt: Date.now(), fallback: false, fallbackNoticeSent: false };
+		const canPushFallback = !msg.isGroup && Boolean(msg.fromUserid);
+		const checkExpired = (): boolean => {
+			if (!streamState.fallback && canPushFallback && Date.now() - streamState.createdAt >= STREAM_SAFE_WINDOW_MS) {
+				streamState.fallback = true;
+				log.info("[wecom] stream approaching 10m limit, switching to pushMarkdown fallback", { chatKey, streamId });
+			}
+			return streamState.fallback;
+		};
 		let afterReply: (() => void | Promise<void>) | undefined;
 		let answer: string;
 		try {
 			answer = await this.onMessage!({
 				...msg, chatKey,
-				onProgress: (hint) => this.streamHint(frame, streamId, hint),
+				onProgress: (hint) => {
+					if (checkExpired()) {
+						if (!streamState.fallbackNoticeSent && canPushFallback) {
+							streamState.fallbackNoticeSent = true;
+							void this.pushMarkdown(msg.fromUserid, `${ICON.info} 长任务流式气泡接近企微 10 分钟限制，后续进度与结果改为新消息推送。\n${hint}`)
+								.catch((err: unknown) => log.warn("[wecom] fallback progress push failed:", err));
+							return;
+						}
+						if (canPushFallback && /\[(验证|修复|评审)\]|已启动/.test(hint)) {
+							void this.pushMarkdown(msg.fromUserid, hint)
+								.catch((err: unknown) => log.warn("[wecom] fallback phase push failed:", err));
+						}
+						return;
+					}
+					this.streamHint(frame, streamId, hint, () => {
+						if (canPushFallback) streamState.fallback = true;
+					});
+				},
 				afterReply: (action) => { afterReply = action; },
 			}, frame);
 		} catch (err) {
@@ -187,7 +218,18 @@ export class WeComBotClient {
 			answer = `${ICON.error} 处理消息时出错，请稍后重试。`;
 		}
 		try {
-			await this.replyText(frame, answer, streamId);
+			if (checkExpired()) {
+				log.info("[wecom] stream expired, delivering final answer via pushMarkdown", { chatKey, streamId });
+				await this.pushMarkdown(msg.fromUserid, answer);
+			} else {
+				const sent = await this.replyTextPartial(frame, answer, streamId);
+				if (sent.failedChunk !== undefined && canPushFallback && STREAM_EXPIRED_RE.test(String(sent.error))) {
+					log.info("[wecom] replyStream expired on finish, delivering remaining chunks via pushMarkdown", { chatKey, streamId, fromChunk: sent.failedChunk });
+					await this.pushMarkdown(msg.fromUserid, sent.remainingText!);
+				} else if (sent.error) {
+					throw sent.error;
+				}
+			}
 		} catch (err) {
 			log.error("[wecom] reply failed:", err); // 送达失败不重跑本轮
 		}
@@ -258,16 +300,37 @@ export class WeComBotClient {
 		}
 	}
 
-	/** 进度提示：同一流式气泡内覆写内容（finish=false，答复到达时再收尾）。 */
-	private streamHint(frame: unknown, streamId: string, hint: string): void {
-		void this.transport
-			.replyStream(frame, streamId, hint, false)
-			.catch((err: unknown) => log.warn("[wecom] progress hint failed:", err));
+	/** 供过期降级使用：仅重发尚未送达的分片，避免已成功的 chunk 0 重复投递。 */
+	private async replyTextPartial(frame: unknown, text: string, streamId?: string): Promise<{ failedChunk?: number; remainingText?: string; error?: unknown }> {
+		const chunks = chunkUtf8(text, STREAM_CHUNK_BYTES);
+		for (const [i, chunk] of chunks.entries()) {
+			const id = i === 0 && streamId ? streamId : this.newReqId("stream");
+			try {
+				await this.transport.replyStream(frame, id, chunk, true);
+			} catch (error) {
+				return { failedChunk: i, remainingText: chunks.slice(i).join(""), error };
+			}
+		}
+		return {};
 	}
 
-	/** 主动推送（定时任务报告）。回执留痕：errcode/errmsg 进日志（errcode≠0 由 SDK reject，此处只见成功帧——帧体仍可能携带投递侧线索）。 */
+	/** 进度提示：同一流式气泡内覆写内容（finish=false，答复到达时再收尾）；捕获过期则触发熔断回调。 */
+	private streamHint(frame: unknown, streamId: string, hint: string, onExpired?: () => void): void {
+		void this.transport
+			.replyStream(frame, streamId, hint, false)
+			.catch((err: unknown) => {
+				if (STREAM_EXPIRED_RE.test(String(err))) onExpired?.();
+				log.warn("[wecom] progress hint failed:", err);
+			});
+	}
+
+	/**
+	 * 主动推送（定时任务报告 / `--bg` 结果 / 8min 流降级 / 澄清卡）。
+	 * 注意：replyStream 被动流单帧上限 20480B，但主动 sendMessage markdown 实测上限约 4096B，
+	 * 因此主动推送统一按 PUSH_MARKDOWN_CHUNK_BYTES（3500B）保守切分。
+	 */
 	async pushMarkdown(chatid: string, markdown: string): Promise<void> {
-		for (const chunk of chunkUtf8(markdown, STREAM_CHUNK_BYTES)) {
+		for (const chunk of chunkUtf8(markdown, PUSH_MARKDOWN_CHUNK_BYTES)) {
 			const receipt = await this.transport.sendMessage(chatid, {
 				msgtype: "markdown",
 				markdown: { content: chunk },

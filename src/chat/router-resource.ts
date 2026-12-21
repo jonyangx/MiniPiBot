@@ -36,6 +36,8 @@ export interface CodingAccess {
 	availableEngines?: () => string[];
 	/** BRD-003 R2 方案 A：/code pi 不经主会话 LLM，宿主直接委派 pi_code_agent 子会话。 */
 	runPi?: (task: string, hooks?: CodingPiHooks) => Promise<string>;
+	/** BRD-040 R7：/code --bg 后台异步启动（秒回任务卡，完成后经 pushMarkdown 主动推达）。 */
+	runBackground?: (engine: string, task: string, opts?: { spec?: boolean }) => Promise<string>;
 	/** BRD-026：独立代码评审（/review 直答与 code_review 工具共用；只读子会话 + 宿主采集差异）。 */
 	review?: (target: string, hooks?: CodingPiHooks) => Promise<string>;
 	/** BRD-025 编码任务持久化宿主命令（status/diff/checkpoints/resume/cancel/rollback 单点分派）。 */
@@ -56,6 +58,12 @@ export interface DocsAccess {
 	read: (path: string, member?: string) => Promise<string>;
 	pack: (source: string, output?: string) => Promise<string>;
 }
+export interface OrcaCommandAccess {
+	bridgeEnabled: boolean;
+	help(): string;
+	status(): string;
+	tasks(arg: string): Promise<string>;
+}
 export interface ChatResource {
 	session: TurnSession;
 	/** 会话 key（资源自描述：失败采集等按 key 归属）。 */
@@ -65,6 +73,8 @@ export interface ChatResource {
 	web?: WebAccess;
 	coding?: CodingAccess;
 	docs?: DocsAccess;
+	/** BRD-039 R3：`/orca` 只读宿主命令访问（privileged 会话注入）。 */
+	orca?: OrcaCommandAccess;
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;

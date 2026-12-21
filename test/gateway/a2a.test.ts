@@ -33,8 +33,8 @@ function freePort(): Promise<number> {
 interface Harness {
 	endpoint: string;
 	close(): Promise<void>;
-	send(body: unknown): Promise<{ status: number; json: any }>;
-	get(url: string): Promise<{ status: number; json: any }>;
+	send(body: unknown, headers?: Record<string, string>): Promise<{ status: number; json: any }>;
+	get(url: string, headers?: Record<string, string>): Promise<{ status: number; json: any }>;
 }
 
 async function startServer(over: {

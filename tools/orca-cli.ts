@@ -23,6 +23,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readBridgeTerminalHandle, runOrcaCli } from "../src/ops/orca-bridge.ts";
 import { log } from "../src/infra/logger.ts";
 import { matchesHardDeny, matchesSensitive } from "./bash.ts";
+import { channelTag, ICON } from "../src/chat/ui.ts";
 import type { AppConfig } from "../src/config/config.ts";
 
 const MAX_OUTPUT = 20_000;
@@ -179,6 +180,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 		},
 		promptGuidelines: [
 			"执行 orca-ide 命令一律用本工具，不要经 bash 拼 orca-ide 命令行（env 前缀/句柄/引号都已由宿主处理）。",
+			"适用边界：[orca] 适用于后台异步、隔离 worktree、独立分支、多任务并行；当前工作区小改请优先 pi_code_agent（[local:pi]）。用户只说「用 claude 改代码」未指定通道时，先给推荐项并附 2 选 1 短问（1 [local:claude] vs 2 [orca]），勿静默二选一。",
 			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
 			"查询命令细节用 skill 的 scripts/orca-help 或加 --help；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
 			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送；worker-start/dispatch 派出后宿主桥自动跟进任务进展并推送（终态即停），需要即时状态可用只读 worker-list/task-list 或 skill 的 scripts/orca-tasks。",
@@ -225,18 +227,23 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 				if (!opts.approval) {
 					return result(`ERROR: 变更类命令需审批通道（当前会话无）：${commandLine.slice(0, 200)}\n改用 run_shell_script 提交，或在审批模式的管理员会话中使用本工具。`, true);
 				}
-				// BRD-038：任务型派发注记——出卡前开启桥的发现窗口（await 审批前注记：request 返回
+				// BRD-038/041：任务型派发注记——出卡前开启桥的发现窗口（await 审批前注记：request 返回
 				// 收据无法区分批准/拒绝；30min 窗口覆盖常规批准延迟，隔夜批准为已知边界）。
-				const sub = args[1] ?? "";
-				if (opts.onMutation && (sub === "worker-start" || sub === "dispatch")) opts.onMutation(sub);
-				const why = `orca_exec 变更命令（数据根与编排句柄已由宿主注入）`;
+				const sub = args[0] === "orchestration" ? (args[1] ?? "") : "";
+				const isDispatch = sub === "worker-start" || sub === "dispatch";
+				if (opts.onMutation && isDispatch) opts.onMutation(sub);
+				// BRD-041 R4：派发前桥健康预检——桥未启用或缺推送目标时显式告警（不静默丢澄清）。
+				const bridgeWarn = isDispatch && (!config.orca.bridgeEnabled || !(config.orca.bridgeNotifyChatid || config.wecom.notifyChatid))
+					? `\n${ICON.warn} 提示：企微澄清推送桥未启用或缺少通知目标，任务澄清将不会自动推送 WeCom，需手工查询 inbox。`
+					: "";
+				const why = `${channelTag("orca")} orca_exec 变更命令（数据根与编排句柄已由宿主注入）${bridgeWarn ? ` · ${ICON.warn} 推送桥未就绪` : ""}`;
 				const full = config.orca.userDataPath
 					? `env ORCA_USER_DATA_PATH=${shellQuote(config.orca.userDataPath)} ${commandLine}`
 					: commandLine;
 				try {
 					const receipt = await opts.approval(full, why);
 					log.info("[orca-exec] 审批已提交", { mode: "approval", cmd: full.slice(0, 200), receipt: receipt?.slice(0, 120) ?? "" });
-					return result(`已提交审批（变更命令不直跑，批准后由宿主执行并回注结果）：\n${full.slice(0, 500)}\n${receipt?.slice(0, 200) ?? ""}`);
+					return result(`已提交审批（变更命令不直跑，批准后由宿主执行并回注结果）：\n${full.slice(0, 500)}\n${receipt?.slice(0, 200) ?? ""}${bridgeWarn}`);
 				} catch (err) {
 					log.warn("[orca-exec] 审批提交失败", { cmd: full.slice(0, 200), error: (err as Error).message });
 					return result(`ERROR: 审批提交失败: ${(err as Error).message}`, true);

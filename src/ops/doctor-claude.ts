@@ -7,6 +7,8 @@ import type { AppConfig } from "../config/config.ts";
 import { CLAUDE_AGENT_SDK_PACKAGE } from "../infra/sdk.ts";
 import { platformId } from "../infra/platform.ts";
 import type { DoctorCheck, DoctorContext } from "./doctor-types.ts";
+import { describeDualClaudeEnv } from "./orca-status.ts";
+import { readBridgeState } from "./orca-bridge.ts";
 
 export function claudeSdkDoctorChecks(config: AppConfig, ctx: DoctorContext): DoctorCheck[] {
 	const gateOn = ctx.env.MINIPIBOT_CLAUDE_GATE === "1";
@@ -55,5 +57,18 @@ export function claudeSdkDoctorChecks(config: AppConfig, ctx: DoctorContext): Do
 		id: "claude-clarify", label: "claude 交互澄清", status: "ok",
 		detail: `ask_user 卡片：同步等待 ${waitMinutes} 分钟/题（MINIPIBOT_CLARIFY_WAIT_MS）· 并发槽 ${config.clarifyWaitSlots} · 单轮额度 ${config.clarifyMaxPerRun}；卡片直推需企微单聊推送通道（终端形态内联呈现，离线形态不注入）`,
 	});
+	// BRD-039 R6 + BRD-041 R7：启用 Orca 桥时披露双 Claude 环境差异与桥健康三态（只读检查，不读密钥值）。
+	if (config.orca.bridgeEnabled) {
+		checks.push({
+			id: "dual-claude-env", label: "双 Claude 环境差异", status: "info",
+			detail: describeDualClaudeEnv(config.stateDir, ctx.exists).join("；"),
+		});
+		const diag = readBridgeState(config.stateDir).diag;
+		checks.push({
+			id: "orca-bridge-health", label: "Orca 推送桥健康",
+			status: diag?.health === "quiet" || (diag?.deadLetterCount ?? 0) > 0 ? "warn" : "ok",
+			detail: `状态=${diag?.health ?? "待首轮"} · 最近推送成功=${diag?.lastPushOkAt ?? "无"} · 死信=${diag?.deadLetterCount ?? 0}${diag?.lastPushError ? ` · 最近错误=${diag.lastPushError}` : ""}`,
+		});
+	}
 	return checks;
 }
