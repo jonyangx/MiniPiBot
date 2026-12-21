@@ -94,6 +94,11 @@ async function installModelWorkBudget(runtime: ModelRuntime, sdk: PiSdk): Promis
 export interface BotRuntime {
 	modelRuntime: ModelRuntime;
 	model: BotModel;
+	/**
+	 * BRD-020 故障转移展示名（/status Model 行用）：注册 failover 虚拟模型时给出
+	 * 其包裹的主/回退模型 provider/id。未注册（未配置/解析失败/与主模型同键）为 undefined。
+	 */
+	failover?: { primary: string; fallback: string };
 }
 
 /**
@@ -131,22 +136,38 @@ export async function createBotRuntime(
 	// 模型故障转移（BRD-020）：配置 fallback 角色键时注册 minipibot/failover 虚拟模型并设为默认。
 	// 未配置/解析失败 fail-open：回退主模型直连，行为与历史一致。
 	const failover = registerFailoverModel(config, modelRuntime, model);
-	return { modelRuntime, model: failover ?? model };
+	return {
+		modelRuntime,
+		model: failover?.virtual ?? model,
+		// /status Model 行展示名（注册点单源解析，杜绝再解析漂移）：主模型 = 本函数解析出的默认模型。
+		failover: failover
+			? { primary: `${model.provider}/${model.id}`, fallback: `${failover.fallback.provider}/${failover.fallback.id}` }
+			: undefined,
+	};
 }
 
 /** 故障转移虚拟模型目录键（provider 无物理模型 → 该虚拟模型恒可选）。 */
 const FAILOVER_PROVIDER = "minipibot";
 const FAILOVER_ID = "failover";
 
+/** 会话/运行时模型是否为故障转移虚拟模型（/models 列表追加与 /status Model 行判定共用）。 */
+export function isFailoverModel(model: { provider: string; id: string } | undefined): boolean {
+	return model?.provider === FAILOVER_PROVIDER && model?.id === FAILOVER_ID;
+}
+
 /**
  * 注册主模型 + fallback 模型的故障转移虚拟模型（BRD-020，pi SDK 原生路由缝）。
  * - 路由语义见 src/agent/model-failover.ts（轮内黏贴 previous、失败转 fallback、
  *   会话级黏贴 state、5min 冷却恢复探测）——state 持久化在会话分支，跨 TTL/重启恢复。
  * - 虚拟模型 limits 取主/fallback 两者的最小值（首个响应前 /status 上下文百分比保守）。
- * - 返回虚拟模型 BotModel 作为默认模型；未配置 fallback / 解析失败 / 与主模型同键 →
- *   undefined（回退主模型直连，fail-open）。
+ * - 返回虚拟模型 BotModel（作默认模型）+ fallback BotModel（供 /status 展示名解析）；
+ *   未配置 fallback / 解析失败 / 与主模型同键 → undefined（回退主模型直连，fail-open）。
  */
-export function registerFailoverModel(config: AppConfig, modelRuntime: ModelRuntime, primary: BotModel): BotModel | undefined {
+export function registerFailoverModel(
+	config: AppConfig,
+	modelRuntime: ModelRuntime,
+	primary: BotModel,
+): { virtual: BotModel; fallback: BotModel } | undefined {
 	if (!config.fallbackModel) return undefined;
 	const fallback = resolveRoleModel(modelRuntime, config.fallbackModel, { label: "fallback" });
 	if (!fallback) return undefined;
@@ -182,7 +203,7 @@ export function registerFailoverModel(config: AppConfig, modelRuntime: ModelRunt
 		return undefined;
 	}
 	log.info(`[model-failover] 已注册 ${FAILOVER_PROVIDER}/${FAILOVER_ID}：主模型 ${primary.provider}/${primary.id} → fallback ${fallback.provider}/${fallback.id}`);
-	return virtual;
+	return { virtual, fallback };
 }
 
 /**

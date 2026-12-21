@@ -104,8 +104,8 @@ export interface RouterOptions {
 	approvals?: (key: string) => string | undefined;
 	/** 带图轮视觉模型解析（多模型自适应切换；serve 注入 resolveVisionModel 闭包）。undefined/返回 undefined = 不切换、按当前模型处理。 */
 	resolveVisionModel?: () => BotModel | undefined;
-	/** 角色化模型状态（/status Model-Roles 行；serve 注入）。 */
-	roleModels?: () => { vision?: string; imageGen?: string; fallback?: string; review?: string; visionValid: boolean; imageGenReady: boolean; fallbackValid: boolean; reviewValid: boolean };
+	/** /status Model 行：failover 虚拟模型包裹的主/回退模型展示名（BotRuntime 注册产物；未注册不注入）。 */
+	statusModels?: () => { primary: string; fallback: string } | undefined;
 	/** BRD-011 R4：历史检索（派生索引，运营者开关）；未注入时 /memory search 报未启用。 */
 	memoryHistory?: {
 		search(chatKey: string, keyword: string, range?: { after?: number; before?: number }): Promise<string>;
@@ -533,7 +533,7 @@ export class ChatRouter {
 					sessionUsage: () => this.opts.sessionUsage?.(key),
 					platformStatus: this.opts.platformStatus,
 					appVersion: this.opts.appVersion,
-					roleModels: this.opts.roleModels,
+					statusModels: this.opts.statusModels,
 					sandboxStatus: this.opts.sandboxStatus,
 					platformLine: this.opts.platformLine,
 					backendStatus: this.opts.backendStatus,

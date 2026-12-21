@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
+import { createBotRuntime, createOneShotAsk, isFailoverModel } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
 import { WeComBotClient } from "../channel/wecom.ts";
 import { buildChatToolset, configuredModelList, createChatResource, createCodingBashGate, trustFor } from "../chat/assembly.ts";
@@ -12,7 +12,7 @@ import { TaskInteractionStore } from "../chat/task-interaction.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
-import { resolveReviewModel, resolveRoleModel, resolveVisionModel } from "../chat/model-roles.ts";
+import { resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
@@ -34,7 +34,6 @@ import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
 import { backendStatusLine } from "../../tools/coding-backend.ts";
 import { sandboxStatusLine } from "../../tools/coding-sandbox.ts";
-import { resolveImagesMediaProvider } from "../../tools/media.ts";
 import { surveyBootState, writeBootReady } from "./boot-recovery.ts";
 import { startControlChannel } from "./control-channel.ts";
 import { platformLine } from "./doctor.ts";
@@ -373,21 +372,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		//（显式 /model 切到物理模型即绕过转移；runtime.model 即注册产物，未注册不加）。
 		configuredModels: () => {
 			const list = configuredModelList(config);
-			return runtime.model.provider === "minipibot" && runtime.model.id === "failover"
+			return isFailoverModel(runtime.model)
 				? [...list, { provider: "minipibot", id: "failover" }]
 				: list;
 		},
 		resolveVisionModel: () => resolveVisionModel(config, runtime.modelRuntime),
-		roleModels: () => ({
-			vision: config.visionModel,
-			imageGen: config.imageGenModel,
-			fallback: config.fallbackModel,
-			review: config.reviewModel,
-			visionValid: Boolean(resolveVisionModel(config, runtime.modelRuntime)),
-			imageGenReady: Boolean(resolveImagesMediaProvider(config)),
-			fallbackValid: Boolean(config.fallbackModel && resolveRoleModel(runtime.modelRuntime, config.fallbackModel, { label: "fallback" })),
-			reviewValid: Boolean(config.reviewModel && resolveReviewModel(config, runtime.modelRuntime)),
-		}),
+		// /status Model 行：failover 虚拟模型的主/回退展示名（注册点解析；未注册不注入）。
+		statusModels: runtime.failover ? () => runtime.failover : undefined,
 		commands: [
 			...defaultCommands(), pairingCommand(config),
 			skillCommand(skillReflection, config, skillEvolution, approvalGate),

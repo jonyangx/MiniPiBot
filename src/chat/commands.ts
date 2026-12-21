@@ -2,6 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "../agent/session.ts";
+import { isFailoverModel } from "../agent/session.ts";
 import { ICON } from "./ui.ts";
 import type { CodingAccess, DocsAccess, WebAccess } from "./router.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
@@ -67,7 +68,7 @@ export interface CommandContext {
 	/** per-key 已选思考档位（TTL 重建后 router 据此恢复）。 */
 	getSelectedThinking?(): ThinkingLevelValue | undefined;
 	setSelectedThinking?(level: ThinkingLevelValue): void;
-	/** 会话信任档位（admin/operator/all-users/none；/status 展示，供「为什么我没有工具」自查）。 */
+	/** 会话信任档位（admin/operator/all-users/none；供命令门禁判定「为什么我没有工具」）。 */
 	trust?: string;
 	/** 进程级会话统计（活跃会话数 / 排队消息总数）；注入后 /status 显示对应行。 */
 	stats?: () => { sessions: number; pending: number };
@@ -100,8 +101,11 @@ export interface CommandContext {
 	clearHistory?: () => Promise<string>;
 	/** BRD-008 B（FR-8）：执行后端三元组（可用/生效/降级原因）；注入后 /status 显示 Backend 行。 */
 	backendStatus?: () => Promise<string>;
-	/** 角色化模型状态（多模型自适应切换 + 故障转移）；注入后 /status 显示 Model-Roles 行。 */
-	roleModels?: () => { vision?: string; imageGen?: string; fallback?: string; review?: string; visionValid: boolean; imageGenReady: boolean; fallbackValid: boolean; reviewValid: boolean };
+	/**
+	 * /status Model 行：failover 虚拟模型（BRD-020）包裹的主/回退模型展示名。
+	 * BotRuntime 注册点解析一次注入（未注册故障转移时不注入——直接显示会话物理模型）。
+	 */
+	statusModels?: () => { primary: string; fallback: string } | undefined;
 }
 
 export interface BotCommand {
@@ -145,6 +149,21 @@ export function lifetimeUsage(session: TurnSession): { tokens: number; cost: num
 }
 
 /**
+ * /status Model 行文案（单点，2026-12 整改）：
+ * - 会话模型是 failover 虚拟模型（BRD-020 注册产物）→ 显示其包裹的主模型名，
+ *   宿主注入解析结果时追加 ", fallback <回退模型名>"；
+ * - 物理模型（含 /model 显式切换——显式切换即绕过转移）→ 直接显示该模型；
+ * - 无法解析（虚拟模型但宿主未注入/无会话模型）→ unknown——绝不输出 minipibot/failover 占位字面量。
+ */
+export function formatStatusModelLine(
+	model: BotModel | undefined,
+	failover?: { primary: string; fallback: string },
+): string {
+	if (!isFailoverModel(model)) return model ? `${model.provider}/${model.id}` : "unknown";
+	return failover ? `${failover.primary}, fallback ${failover.fallback}` : "unknown";
+}
+
+/**
  * /status：会话基本信息直答（对齐 pi CLI status 形态）。
  * 只读聚合，不变更任何状态——单聊群聊均可用（群聊显示的是共享会话的信息）。
  */
@@ -174,20 +193,8 @@ const statusCommand: BotCommand = {
 			`${ICON.status} Session ID:  ${sessionId}`,
 			`Created:     ${created}`,
 			`Last Activity: ${lastActivity}`,
-			`Model:       ${model ? `${model.provider}/${model.id}` : "未选择"}`,
+			`Model:       ${formatStatusModelLine(model, ctx.statusModels?.())}`,
 		];
-		// 角色化模型（多模型自适应切换）：图片理解走视觉模型、图片生成走生图模型、故障转移走 fallback。
-		const roles = ctx.roleModels?.();
-		if (roles) {
-			const vision = roles.vision ? `${roles.vision}${roles.visionValid ? "" : "（无效：不在模型目录或未声明 image 输入，回退默认模型）"}` : "未配置（图片走附件流程）";
-			const imageGen = roles.imageGen ? `${roles.imageGen}${roles.imageGenReady ? "" : "（未生效：需 media.enabled=true 且 provider 条目 baseUrl/apiKey 有效）"}` : "未配置";
-			const fallback = roles.fallback ? `${roles.fallback}${roles.fallbackValid ? "" : "（无效：不在模型目录，故障转移未启用）"}` : "未配置";
-			const review = roles.review ? `${roles.review}${roles.reviewValid ? "" : "（无效：不在模型目录，评审回退当前模型）"}` : "未配置";
-			lines.push(`Model-Roles: vision=${vision} · imageGen=${imageGen} · fallback=${fallback} · review=${review}`);
-		}
-		if (ctx.trust) {
-			lines.push(`Trust:       ${ctx.trust === "none" ? "none（仅对话与记忆；发送「配对」可申请管理员）" : ctx.trust}`);
-		}
 		const version = ctx.appVersion?.();
 		if (version) lines.push(`Version:     ${version}`);
 		const usage = session.getContextUsage?.();
@@ -203,8 +210,6 @@ const statusCommand: BotCommand = {
 		if (lifetimeTokens > 0) {
 			lines.push(`Lifetime tokens billed: ${fmtInt(lifetimeTokens)}${lifetimeCost > 0 ? `（约 $${lifetimeCost.toFixed(2)}）` : ""}`);
 		}
-		// 命令直答执行时本 chatKey 的 LLM 轮必然不在途（同会话消息严格串行）。
-		lines.push("Agent Running: No（命令直答，不经 LLM）");
 		const stats = ctx.stats?.();
 		if (stats) lines.push(`会话: ${fmtInt(stats.sessions)} 个活跃 / ${fmtInt(stats.pending)} 条排队`);
 		if (ctx.platformStatus) {
