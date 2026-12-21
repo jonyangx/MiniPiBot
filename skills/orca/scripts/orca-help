@@ -32,7 +32,9 @@ import time
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_PATH = os.path.join(SKILL_DIR, "cache", "schema.json")
 FALLBACK_BINS = [
+    "/usr/local/bin/orca",
     "/usr/local/bin/orca-ide",
+    "/Applications/Orca.app/Contents/Resources/bin/orca",
     "/data/VDB1/soft/orca/opt/Orca/resources/bin/orca-ide",
 ]
 
@@ -55,12 +57,15 @@ for _num, (_name, _groups) in DOMAINS.items():
 
 
 def resolve_bin():
-    env = os.environ.get("ORCA_IDE_BIN")
-    if env and os.access(env, os.X_OK):
-        return env
-    path = shutil.which("orca-ide")
-    if path:
-        return path
+    # 2026-12 起 CLI 改名 orca（旧 orca-ide 仍受支持）；env 覆盖 ORCA_BIN / ORCA_IDE_BIN 均接受。
+    for env_name in ("ORCA_BIN", "ORCA_IDE_BIN"):
+        env = os.environ.get(env_name)
+        if env and os.access(env, os.X_OK):
+            return env
+    for name in ("orca", "orca-ide"):
+        path = shutil.which(name)
+        if path:
+            return path
     for b in FALLBACK_BINS:
         if os.access(b, os.X_OK):
             return b

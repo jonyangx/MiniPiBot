@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""orca-tasks — 按日期/状态查询 Orca 编排任务详情（orca skill 的查询封装）。
+
+背景:orca CLI 的 task-list 只有 --status 服务端过滤、run-list 无任何过滤,
+且两条命令都不暴露日期参数——「查当天/指定日期的任务」必须客户端过滤。
+本脚本封装完整链路:遍历 run-list(跳过 legacy 伪 run)→ 逐 run task-list
+→ 按 created_at 本地日期与状态过滤 → 汇总输出(人或 --json)。
+
+用法:
+  orca-tasks [--date YYYY-MM-DD|today|all] [--status <别名|原值|all>]
+             [--run <run_id>] [--full] [--limit <n>] [--include-legacy] [--json]
+
+日期:--date 缺省 today(本机时区);比较字段为 task 的 created_at(本地 naive
+"YYYY-MM-DD HH:MM:SS" 取前 10 位;ISO "…Z" 先转本地再取日期)。CLI 无日期
+API——更早的任务查不到是数据边界,不是本脚本缺陷。
+状态别名(大小写不敏感):
+  running/active/进行中   → 未进入终态(在途:dispatched/pending/…)
+  done/completed/完成     → completed/succeeded
+  failed/error/异常       → failed/error
+  cancelled/canceled/取消 → cancelled/canceled/denied
+  all/全部                → 不过滤
+  其他值                  → 对 status 字段做子串匹配(如 --status dispatched)
+
+环境:与 orca-ide 同口径——bot 侧无头 profile 需带 ORCA_USER_DATA_PATH 前缀;
+二进制解析同 orca-help(env ORCA_BIN/ORCA_IDE_BIN → PATH orca|orca-ide → 常见路径)。
+exit 0 = 正常(含零匹配);exit 2 = 用法错;exit 1 = CLI 查询失败。
+"""
+import datetime as _dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import re
+
+FALLBACK_BINS = [
+    "/usr/local/bin/orca",
+    "/usr/local/bin/orca-ide",
+    "/Applications/Orca.app/Contents/Resources/bin/orca",
+    "/data/VDB1/soft/orca/opt/Orca/resources/bin/orca-ide",
+]
+LEGACY_RUN_ID = "run_legacy_local"
+TITLE_MAX = 60
+SPEC_MAX = 200
+RESULT_MAX = 800
+
+TERMINAL_DONE = {"completed", "succeeded", "done", "ok"}
+TERMINAL_FAILED = {"failed", "error", "errored"}
+TERMINAL_CANCELLED = {"cancelled", "canceled", "denied", "aborted"}
+TERMINAL_ALL = TERMINAL_DONE | TERMINAL_FAILED | TERMINAL_CANCELLED
+
+STATUS_ALIASES = {
+    "running": "RUNNING", "active": "RUNNING", "in-progress": "RUNNING", "in_progress": "RUNNING", "进行中": "RUNNING",
+    "done": "DONE", "completed": "DONE", "complete": "DONE", "success": "DONE", "succeeded": "DONE", "完成": "DONE",
+    "failed": "FAILED", "error": "FAILED", "errored": "FAILED", "fail": "FAILED", "异常": "FAILED",
+    "cancelled": "CANCELLED", "canceled": "CANCELLED", "取消": "CANCELLED", "denied": "CANCELLED", "aborted": "CANCELLED",
+    "all": "ALL", "全部": "ALL",
+}
+STATUS_LABEL = {"RUNNING": "运行中", "DONE": "已完成", "FAILED": "失败", "CANCELLED": "已取消", "ALL": "全部"}
+
+
+class UsageError(Exception):
+    pass
+
+
+def resolve_bin():
+    for env_name in ("ORCA_BIN", "ORCA_IDE_BIN"):
+        env = os.environ.get(env_name)
+        if env and os.access(env, os.X_OK):
+            return env
+    for name in ("orca", "orca-ide"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for b in FALLBACK_BINS:
+        if os.access(b, os.X_OK):
+            return b
+    return None
+
+
+def run_cli(bin_path, args, timeout=60):
+    """跑一条只读 CLI 查询;返回解析后的 JSON dict,失败抛 RuntimeError(带可读原因)。"""
+    try:
+        proc = subprocess.run([bin_path] + args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"CLI 超时({timeout}s):orca {' '.join(args[:2])}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        err = (proc.stderr or "").strip().splitlines()
+        raise RuntimeError(f"CLI 无输出(exit {proc.returncode}):{err[0][:200] if err else '或'.join(args[:2])}")
+    try:
+        doc = json.loads(out)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"CLI 输出不是 JSON:{out.splitlines()[0][:200]}")
+    if isinstance(doc, dict) and doc.get("ok") is False:
+        err = doc.get("error") or {}
+        raise RuntimeError(f"CLI 错误 {err.get('code')}: {str(err.get('message'))[:300]}")
+    return doc
+
+
+def local_date_of(raw):
+    """task 时间戳 → 本地日期(YYYY-MM-DD);解析失败返回 None。
+
+    两种实测形态:naive 本地 "2026-11-26 02:51:27" 与 UTC ISO "2026-11-26T03:05:59.308Z"。
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T]", text)
+    if not m:
+        return None
+    if text.endswith("Z") or re.search(r"[+-]\d{2}:\d{2}$", text):
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            return _dt.datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+
+
+def status_class(status):
+    s = str(status or "").strip().lower()
+    if s in TERMINAL_DONE:
+        return "DONE"
+    if s in TERMINAL_FAILED:
+        return "FAILED"
+    if s in TERMINAL_CANCELLED:
+        return "CANCELLED"
+    return "RUNNING"
+
+
+def match_status(task_status, want):
+    """want:RUNNING/DONE/FAILED/CANCELLED/ALL 或 raw 子串。"""
+    if want == "ALL":
+        return True
+    s = str(task_status or "").strip().lower()
+    if want in STATUS_LABEL and want != "ALL":
+        return status_class(s) == want
+    return want in s  # raw 子串匹配(大小写按原始值,别名已在外层归一)
+
+
+def parse_args(argv):
+    opts = {"date": "today", "status": "all", "run": None, "full": False,
+            "limit": None, "include_legacy": False, "json": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--date", "--status", "--run", "--limit"):
+            if i + 1 >= len(argv):
+                raise UsageError(f"{a} 需要一个值")
+            opts[{"--date": "date", "--status": "status", "--run": "run", "--limit": "limit"}[a]] = argv[i + 1]
+            i += 2
+        elif a == "--full":
+            opts["full"] = True
+            i += 1
+        elif a == "--include-legacy":
+            opts["include_legacy"] = True
+            i += 1
+        elif a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        else:
+            raise UsageError(f"未知参数:{a}(--help 查看用法)")
+    # 归一
+    if opts["date"] in ("today", "今天", "今日", ""):
+        opts["date"] = _dt.date.today().strftime("%Y-%m-%d")
+    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", opts["date"]):
+        y, m, d = (int(x) for x in opts["date"].split("-"))
+        try:
+            opts["date"] = _dt.date(y, m, d).strftime("%Y-%m-%d")
+        except ValueError as e:
+            raise UsageError(f"--date 日期不合法:{e}")
+    elif opts["date"] != "all":
+        raise UsageError(f"--date 仅接受 YYYY-MM-DD / today / all,得到:{opts['date']}")
+    raw_status = opts["status"].strip().lower()
+    opts["status"] = STATUS_ALIASES.get(raw_status, raw_status or "ALL")
+    if opts["limit"] is not None:
+        if not opts["limit"].isdigit() or int(opts["limit"]) < 1:
+            raise UsageError(f"--limit 须为正整数,得到:{opts['limit']}")
+        opts["limit"] = int(opts["limit"])
+    return opts
+
+
+def truncate(text, n):
+    text = str(text or "").replace("\n", " ").strip()
+    return text[:n] + ("…" if len(text) > n else "")
+
+
+def local_ts(raw):
+    """时间戳 → 本地 "MM-DD HH:MM";解析失败回原文截断。"""
+    if not raw or not isinstance(raw, str):
+        return "?"
+    text = raw.strip()
+    try:
+        if text.endswith("Z"):
+            return _dt.datetime.fromisoformat(text[:-1] + "+00:00").astimezone().strftime("%m-%d %H:%M")
+        if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}", text):
+            return text[5:16]
+        return text[:11]
+    except ValueError:
+        return text[:11]
+
+
+def collect(bin_path, opts):
+    args = ["orchestration", "run-list", "--json"]
+    if opts["limit"]:
+        args += ["--limit", str(opts["limit"])]
+    runs_doc = run_cli(bin_path, args)
+    runs = (runs_doc.get("result") or {}).get("runs") or []
+    out = []
+    for run in runs:
+        rid = run.get("id") or ""
+        if rid == LEGACY_RUN_ID and not opts["include_legacy"]:
+            continue
+        if opts["run"] and rid != opts["run"]:
+            continue
+        # 恒用 --full --brief:无 --full 时 CLI 只回 id/status/title(无 created_at/completed_at),
+        # 日期过滤会整体失效;--brief 把 spec/result 各压到 160 字符(渲染层再按 --full 详略取舍)。
+        task_args = ["orchestration", "task-list", "--run", rid, "--json", "--full", "--brief"]
+        try:
+            doc = run_cli(bin_path, task_args)
+        except RuntimeError as e:
+            print(f"[orca-tasks] 跳过 run {rid}:{e}", file=sys.stderr)
+            continue
+        tasks = (doc.get("result") or {}).get("tasks") or []
+        matched = []
+        for t in tasks:
+            if opts["date"] != "all" and local_date_of(t.get("created_at")) != opts["date"]:
+                continue
+            if not match_status(t.get("status"), opts["status"]):
+                continue
+            matched.append(t)
+        if matched:
+            out.append({"id": rid, "objective": run.get("objective") or "", "tasks": matched})
+    return out
+
+
+def render_human(groups, opts):
+    head = f"日期 {opts['date']}" if opts["date"] != "all" else "日期 不限"
+    want = opts["status"]
+    label = STATUS_LABEL.get(want, f"status~{want}")
+    print(f"Orca 任务查询({head} · 状态 {label}):")
+    if not groups:
+        print("  (无匹配任务——数据源只含 CLI 可见的编排任务)")
+        return
+    total = 0
+    for g in groups:
+        print(f"\n■ {g['id']}  {truncate(g['objective'], 70)}")
+        for t in g["tasks"]:
+            total += 1
+            status = str(t.get("status") or "?")
+            cls = status_class(status)
+            mark = {"DONE": "✓", "FAILED": "✗", "CANCELLED": "⊘", "RUNNING": "▶"}.get(cls, "·")
+            created = local_ts(t.get("created_at"))
+            finished = t.get("completed_at")
+            tail = f"→ 完成 {local_ts(finished)}" if finished else "→ 运行中"
+            print(f"  {mark} [{status:<10}] {created} {tail}")
+            print(f"      {t.get('id')}  {truncate(t.get('task_title'), TITLE_MAX)}")
+            if opts["full"]:
+                if t.get("spec"):
+                    print(f"      规格: {truncate(t.get('spec'), SPEC_MAX)}")
+                if t.get("result"):
+                    print(f"      结果: {truncate(t.get('result'), RESULT_MAX)}")
+    counts = {}
+    for g in groups:
+        for t in g["tasks"]:
+            counts[status_class(t.get("status"))] = counts.get(status_class(t.get("status")), 0) + 1
+    summary = " · ".join(f"{STATUS_LABEL[k]}{counts[k]}" for k in ("RUNNING", "DONE", "FAILED", "CANCELLED") if counts.get(k))
+    print(f"\n共 {total} 个任务({summary or '无'})")
+
+
+def render_json(groups, opts):
+    doc = {
+        "date": opts["date"],
+        "status": opts["status"],
+        "runs": [
+            {
+                "id": g["id"],
+                "objective": g["objective"],
+                "tasks": [
+                    {k: t.get(k) for k in ("id", "status", "created_at", "completed_at", "task_title", "spec", "result")}
+                    for t in g["tasks"]
+                ],
+            }
+            for g in groups
+        ],
+    }
+    print(json.dumps(doc, ensure_ascii=False))
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except UsageError as e:
+        print(f"[orca-tasks] 用法错误:{e}", file=sys.stderr)
+        print("用法:orca-tasks [--date YYYY-MM-DD|today|all] [--status running|done|failed|cancelled|<原值>|all] "
+              "[--run <run_id>] [--full] [--limit <n>] [--include-legacy] [--json]", file=sys.stderr)
+        return 2
+    bin_path = resolve_bin()
+    if not bin_path:
+        print("[orca-tasks] 错误:未找到 orca 二进制。请安装 Orca 或设置 ORCA_BIN。",
+              file=sys.stderr)
+        return 1
+    try:
+        groups = collect(bin_path, opts)
+    except RuntimeError as e:
+        print(f"[orca-tasks] 查询失败:{e}", file=sys.stderr)
+        print("提示:Orca 未运行时先 `orca status --json` 检查(无头环境注意 ORCA_USER_DATA_PATH)。", file=sys.stderr)
+        return 1
+    if opts["json"]:
+        render_json(groups, opts)
+    else:
+        render_human(groups, opts)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
