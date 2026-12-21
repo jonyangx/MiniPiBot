@@ -10,9 +10,10 @@
   orca-tasks [--date YYYY-MM-DD|today|all] [--status <别名|原值|all>]
              [--run <run_id>] [--full] [--limit <n>] [--include-legacy] [--json]
 
-日期:--date 缺省 today(本机时区);比较字段为 task 的 created_at(本地 naive
-"YYYY-MM-DD HH:MM:SS" 取前 10 位;ISO "…Z" 先转本地再取日期)。CLI 无日期
-API——更早的任务查不到是数据边界,不是本脚本缺陷。
+日期:--date 缺省 today(本机时区);比较字段为 task 的 created_at(实测两种
+形态均为 UTC:naive "YYYY-MM-DD HH:MM:SS" 是无标记 UTC 墙钟、与 run 的
+"…Z" 同钟;"…Z"/带 offset 转本地取日)。统一转本地时区后过滤与显示。
+CLI 无日期 API——更早的任务查不到是数据边界,不是本脚本缺陷。
 状态别名(大小写不敏感):
   running/active/进行中   → 未进入终态(在途:dispatched/pending/…)
   done/completed/完成     → completed/succeeded
@@ -101,7 +102,10 @@ def run_cli(bin_path, args, timeout=60):
 def local_date_of(raw):
     """task 时间戳 → 本地日期(YYYY-MM-DD);解析失败返回 None。
 
-    两种实测形态:naive 本地 "2026-11-26 02:51:27" 与 UTC ISO "2026-11-26T03:05:59.308Z"。
+    两种实测形态均为 UTC(2026-12-21 对抗评审 M1 证实):naive "2026-11-26 02:51:27"
+    是无时区标记的 UTC 墙钟(与 run 的 Z 形态逐秒相等),ISO "…Z"/带 offset 同钟。
+    统一补 UTC 后转本地时区取日——naive 按本地误读会把本地 00:00-07:59 创建的
+    任务归入前一本地日(--date today 静默漏任务)。
     """
     if not raw or not isinstance(raw, str):
         return None
@@ -109,13 +113,16 @@ def local_date_of(raw):
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T]", text)
     if not m:
         return None
-    if text.endswith("Z") or re.search(r"[+-]\d{2}:\d{2}$", text):
-        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
-        try:
-            return _dt.datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d")
-        except ValueError:
-            return None
-    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    try:
+        if text.endswith("Z"):
+            iso = text[:-1] + "+00:00"
+        elif re.search(r"[+-]\d{2}:\d{2}$", text):
+            iso = text
+        else:
+            iso = text.replace(" ", "T", 1) + "+00:00"  # naive → UTC(无标记)
+        return _dt.datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        return None
 
 
 def status_class(status):
@@ -190,15 +197,17 @@ def truncate(text, n):
 
 
 def local_ts(raw):
-    """时间戳 → 本地 "MM-DD HH:MM";解析失败回原文截断。"""
+    """时间戳 → 本地 "MM-DD HH:MM"(naive 同 local_date_of 按 UTC 无标记转本地);
+    解析失败回原文截断。created/completed 同钟渲染,时长不再虚增时差。"""
     if not raw or not isinstance(raw, str):
         return "?"
     text = raw.strip()
     try:
         if text.endswith("Z"):
             return _dt.datetime.fromisoformat(text[:-1] + "+00:00").astimezone().strftime("%m-%d %H:%M")
-        if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}", text):
-            return text[5:16]
+        if re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", text):
+            naive_utc = text.replace(" ", "T", 1) + "+00:00"
+            return _dt.datetime.fromisoformat(naive_utc).astimezone().strftime("%m-%d %H:%M")
         return text[:11]
     except ValueError:
         return text[:11]

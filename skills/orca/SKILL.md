@@ -101,14 +101,14 @@ skills/orca/scripts/orca-tasks --date all --status running --json   # 跨天在�
 - 安装路径同 orca-help：`<stateDir>/skills/orca/scripts/orca-tasks`。二进制解析顺序 `ORCA_BIN`/`ORCA_IDE_BIN` env → PATH 的 `orca`/`orca-ide` → 常见安装位置。
 - 状态别名：`running/进行中`（未进终态）· `done/完成` · `failed/异常` · `cancelled/取消` · `all`；其余值按 status 原文子串匹配（如 `--status dispatched`）。
 - `--full` 追加打印每任务的规格与结果摘要（spec ≤200/result ≤800 字符）；`--run <id>` 只看单个 run；`--limit <n>` 透传 run-list 翻页上限。
-- 日期比较字段是 task 的 `created_at`（按本地时区取日；UTC 的 `completed_at` 显示时转本地）——**更早的任务需 `--date <日期>` 或 `--date all`**，这是客户端过滤的数据边界。
+- 日期比较字段是 task 的 `created_at`——实测 created/completed 均为 **UTC**（naive 无标记与 `…Z` 同钟），脚本统一转本地时区做过滤与显示——**更早的任务需 `--date <日期>` 或 `--date all`**，这是客户端过滤的数据边界。
 - legacy 伪 run（`run_legacy_local`）默认跳过，`--include-legacy` 才查。
 - bot 侧（无头 profile）与 CLI 同口径需带环境前缀：`env ORCA_USER_DATA_PATH=<stateDir>/.config/orca <stateDir>/skills/orca/scripts/orca-tasks …`。
 
 ## 编排领域要点（与执行入口无关的命令语义）
 
 - **worktree 选型**：调用方不在 Orca 管理的工作区里，`--worktree new-child` 会报 workspace 无法解析——用 `--worktree new-top-level --repo <repo-id|路径>`（repo id 用 `repo list --json` 查）。
-- **查询命令用 flag 不用位置参数**：`run-show --run <id>`、`task-list --run <id>`；写 `orchestration run-show run_xxx` 会报 Unknown command。
+- **查询命令用 flag 不用位置参数**：`run-show --id <id>`（**不是 `--run`**——`--run` 是 task-list/worker-list 的 flag，run-show 用了会报 Unknown flag）、`task-list --run <id>`；写 `orchestration run-show run_xxx` 会报 Unknown command。
 - **长文本必须 flag 传参**：任务目标/正文/答复跟在 `--objective`/`--spec`/`--body`/`--question` 后作为独立元素——作位置参数会报 `Unknown command: orchestration run-create <正文>`（orca_exec 已在出卡前拦截并给指引）。
 - **子命令名以 schema 为准**：臆造名（如 run-remove）会被 orca_exec 拦下并附有效清单。**编排状态清理的现实**：`orchestration reset` 仅三全域档（`--all|--tasks|--messages`），**没有按 run 删除**——空壳 run 只是 run-list 的登记行、无运行时占用，默认不动；切勿为「清理几个空 run」跑 `reset --all/--tasks`（会连 run_legacy_local 等全部记账一起全域重置）。
 - **用法探查免出卡**：任何命令加 `--help` 只打印用法——orca_exec 恒按只读直跑，无需审批。
