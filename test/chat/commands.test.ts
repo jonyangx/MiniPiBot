@@ -38,6 +38,8 @@ const fakeModel = { provider: "magpie", id: "m1" } as BotModel;
 function statusSession(over: {
 	sessionId?: string;
 	file?: string;
+	headerTimestamp?: string;
+	branch?: Array<{ timestamp: string; message?: { role: string } }>;
 	usage?: { tokens: number | null; contextWindow: number; percent: number | null };
 	messages?: Array<{ role: string; usage?: { totalTokens?: number; cost?: { total?: number } } }>;
 } = {}): TurnSession {
@@ -45,6 +47,10 @@ function statusSession(over: {
 		sessionManager: {
 			getSessionId: () => over.sessionId ?? "20261129_091733_ab12cd34",
 			getSessionFile: () => over.file,
+			getHeader: () => over.headerTimestamp
+				? { type: "session" as const, id: over.sessionId ?? "20261129_091733_ab12cd34", timestamp: over.headerTimestamp, cwd: "/tmp" }
+				: null,
+			getBranch: () => over.branch ?? [],
 		},
 		getContextUsage: () => over.usage,
 		messages: over.messages ?? [],
@@ -191,6 +197,13 @@ test("modelCommands：群聊拒绝（共享会话模型切换影响全群，评�
 	assert.equal(setCalls, 0, "群聊不得切换模型");
 });
 
+/** 与 fmtDate 同一算法（本地时区格式化），供断言按机器时区对齐。 */
+function fmtLocal(ms: number): string {
+	const d = new Date(ms);
+	const p = (n: number): string => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 test("statusCommand：/status 直答会话信息（模型/上下文/累计 tokens/排队/平台）", async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-cmd-status-"));
 	try {
@@ -201,9 +214,17 @@ test("statusCommand：/status 直答会话信息（模型/上下文/累计 token
 		assert.equal(cmd.barrier, true);
 		for (const t of ["/statusx", "/statuses", "status", "普通消息"]) assert.equal(cmd.matches(t), false, t);
 
+		// Created = 会话头时间；Last Activity = 分支最后一条 user/assistant 消息时间（非文件 stat）。
+		const created = Date.parse("2026-11-29T01:17:33.000Z");
+		const lastMsg = Date.parse("2026-11-29T01:18:00.000Z");
 		const ctx = fakeCtx({
 			session: statusSession({
 				file,
+				headerTimestamp: "2026-11-29T01:17:33.000Z",
+				branch: [
+					{ timestamp: "2026-11-29T01:17:33.000Z", message: { role: "user" } },
+					{ timestamp: "2026-11-29T01:18:00.000Z", message: { role: "assistant" } },
+				],
 				usage: { tokens: 121361, contextWindow: 262144, percent: 46.3 },
 				messages: [
 					{ role: "assistant", usage: { totalTokens: 3078720, cost: { total: 1.234 } } },
@@ -216,8 +237,8 @@ test("statusCommand：/status 直答会话信息（模型/上下文/累计 token
 		});
 		const out = await cmd.execute(ctx, "/status");
 		assert.match(out, /Session ID:\s+20261129_091733_ab12cd34/);
-		assert.match(out, /Created:\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
-		assert.match(out, /Last Activity:\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+		assert.ok(out.includes(`Created:     ${fmtLocal(created)}`), `Created 应为会话头时间: ${out}`);
+		assert.ok(out.includes(`Last Activity: ${fmtLocal(lastMsg)}`), `Last Activity 应为最后消息时间: ${out}`);
 		assert.match(out, /Model:\s+magpie\/m1/);
 		assert.match(out, /Context:\s+121,361 \/ 262,144 \(46%\)/);
 		assert.match(out, /Lifetime tokens billed: 3,079,720（约 \$1\.23）/);
@@ -228,11 +249,40 @@ test("statusCommand：/status 直答会话信息（模型/上下文/累计 token
 	}
 });
 
+test("statusCommand：fresh 会话尚无转录文件时 Created/Last Activity 取会话数据（不再未知）", async () => {
+	// 复现线上根因：serve 新会话 continueRecent 后无文件（首条消息即 /status），旧实现两字段恒未知。
+	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
+	const headerTime = Date.parse("2026-12-21T07:30:00.000Z");
+	// 有会话头、无消息（fresh）→ 两字段都回退到会话头时间；有消息 → Last Activity 取最后消息。
+	const fresh = await cmd.execute(fakeCtx({
+		session: statusSession({ headerTimestamp: "2026-12-21T07:30:00.000Z" }),
+	}), "/status");
+	assert.ok(fresh.includes(`Created:     ${fmtLocal(headerTime)}`), `fresh Created 应显示会话头时间: ${fresh}`);
+	assert.ok(fresh.includes(`Last Activity: ${fmtLocal(headerTime)}`), `fresh Last Activity 应回退会话头时间: ${fresh}`);
+	assert.ok(!/Created:\s+未知/.test(fresh), `fresh Created 不应未知: ${fresh}`);
+	assert.ok(!/Last Activity:\s+未知/.test(fresh), `fresh Last Activity 不应未知: ${fresh}`);
+
+	const lastMsg = Date.parse("2026-12-21T07:45:00.000Z");
+	const afterChat = await cmd.execute(fakeCtx({
+		session: statusSession({
+			headerTimestamp: "2026-12-21T07:30:00.000Z",
+			branch: [
+				{ timestamp: "2026-12-21T07:30:00.000Z", message: { role: "user" } },
+				{ timestamp: "2026-12-21T07:40:00.000Z", message: { role: "assistant" } },
+				{ timestamp: "2026-12-21T07:45:00.000Z", message: { role: "user" } },
+			],
+		}),
+	}), "/status");
+	assert.ok(afterChat.includes(`Created:     ${fmtLocal(headerTime)}`), `Created 仍为会话头时间: ${afterChat}`);
+	assert.ok(afterChat.includes(`Last Activity: ${fmtLocal(lastMsg)}`), `Last Activity 为最后消息时间: ${afterChat}`);
+});
+
 test("statusCommand：元数据缺失回退未知，未注入 stats/platform 省略对应行；群聊可用", async () => {
 	const cmd = defaultCommands().find((c) => c.matches("/status"))!;
 	const out = await cmd.execute(fakeCtx({ session: statusSession() }), "/status");
 	assert.match(out, /Session ID:\s+20261129_091733_ab12cd34/, "sessionId 来自 sessionManager");
 	assert.match(out, /Created:\s+未知/);
+	assert.match(out, /Last Activity:\s+未知/);
 	assert.match(out, /Context:\s+未知/);
 	assert.ok(!out.includes("Lifetime tokens billed"), "无用量不显示累计行");
 	assert.ok(!out.includes("Connected Platforms"), "未注入平台状态省略该段");

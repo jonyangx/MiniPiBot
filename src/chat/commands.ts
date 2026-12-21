@@ -134,6 +134,33 @@ function fmtDate(ms: number): string {
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/**
+ * /status Created/Last Activity 的数据源：会话管理器内存态（JSONL 续接/加载后即权威），
+ * 不依赖转录文件存在（fresh 会话尚无文件时旧实现恒「未知」）：
+ * - Created = session header.timestamp——会话创建时间，跨重启/轮转恒有；
+ * - Last Activity = 活动分支最后一条 user/assistant 消息时间；尚无消息回退 header 时间
+ *   （对齐 SDK buildSessionInfo 的 modified 回退链：lastActivity ?? headerTime ?? mtime）。
+ */
+function sessionTimes(sm: {
+	getHeader?: () => { timestamp?: string } | null;
+	getBranch?: () => Array<{ timestamp?: string; message?: { role?: unknown } }>;
+}): { created: number | undefined; lastActivity: number | undefined } {
+	const parse = (v: string | undefined): number | undefined => {
+		if (!v) return undefined;
+		const t = Date.parse(v);
+		return Number.isNaN(t) ? undefined : t;
+	};
+	const created = parse(sm.getHeader?.()?.timestamp);
+	let lastActivity = created;
+	for (const entry of sm.getBranch?.() ?? []) {
+		const role = entry.message?.role;
+		if (role !== "user" && role !== "assistant") continue;
+		const t = parse(entry.timestamp);
+		if (t !== undefined) lastActivity = t; // 分支按根→叶顺序，最后一条即最新
+	}
+	return { created, lastActivity };
+}
+
 interface UsageLike { totalTokens?: number; cost?: { total?: number } }
 
 /** 生命周期累计：assistant 消息 usage 求和（totalTokens / cost.total）。 */
@@ -178,12 +205,19 @@ const statusCommand: BotCommand = {
 		try {
 			const sm = session.sessionManager;
 			sessionId = sm.getSessionId() || sessionId;
-			// JSONL 会话才有文件（定时任务的 inMemory 会话不走命令路径，防御性兜底）
-			const file = sm.getSessionFile?.();
-			if (file && fs.existsSync(file)) {
-				const st = fs.statSync(file);
-				created = fmtDate(st.birthtimeMs);
-				lastActivity = fmtDate(st.mtimeMs);
+			// 会话创建/活动时间取自会话数据（header.timestamp + 分支消息时间），
+			// 不依赖转录文件存在（fresh 会话尚无文件时也能给出真实时间）。
+			const times = sessionTimes(sm);
+			if (times.created !== undefined) created = fmtDate(times.created);
+			if (times.lastActivity !== undefined) lastActivity = fmtDate(times.lastActivity);
+			// 兜底：会话数据不可得（历史/异常形态）时退回转录文件 stat（旧行为）。
+			if (times.created === undefined || times.lastActivity === undefined) {
+				const file = sm.getSessionFile?.();
+				if (file && fs.existsSync(file)) {
+					const st = fs.statSync(file);
+					if (times.created === undefined) created = fmtDate(st.birthtimeMs);
+					if (times.lastActivity === undefined) lastActivity = fmtDate(st.mtimeMs);
+				}
 			}
 		} catch {
 			/* 会话元数据不可用时字段保持未知，不影响其余行 */
