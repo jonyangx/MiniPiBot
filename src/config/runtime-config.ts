@@ -61,7 +61,10 @@ export function readConfigJson(stateDir: string): Record<string, unknown> {
 
 function withConfigLock<T>(stateDir: string, action: () => T): T {
 	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-	const release = acquireDirectoryLock(path.join(stateDir, ".config-json.lock"));
+	// 暂存目录收敛到 tmp/：进程在暂存与 rename 之间被杀时残留物随 tmp-cleanup 回收，不散落 stateDir 根目录。
+	const release = acquireDirectoryLock(path.join(stateDir, ".config-json.lock"), false, {
+		stageDir: path.join(stateDir, "tmp", "lock-stage"),
+	});
 	if (!release) throw new Error("config.json 正在更新，请重试。");
 	try { return action(); } finally { release(); }
 }

@@ -115,7 +115,8 @@ export function localConflicts(declared: Dependencies, staged: Dependencies): st
 
 export async function withRuntimeLock<T>(stateDir: string, action: () => Promise<T>): Promise<T> {
 	const lock = path.join(stateDir, ".pi-runtime.lock");
-	const release = acquireDirectoryLock(lock, true);
+	// 暂存目录收敛到 tmp/（同 fs rename 原子性不变；崩溃残留随 tmp-cleanup 回收，不散落根目录）。
+	const release = acquireDirectoryLock(lock, true, { stageDir: path.join(stateDir, "tmp", "lock-stage") });
 	if (!release) throw new Error(`已有 MiniPiBot 安装或更新在进行（${lock}）`);
 	try {
 		return await action();

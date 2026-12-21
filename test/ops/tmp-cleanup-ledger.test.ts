@@ -32,10 +32,13 @@ const LEDGER = new Set([
 	"self-repair", // src/chat/self-repair/repair.ts worktree 隔离目录（✅ 在途自修 worktree 不可整树删）
 	"reviews", // src/chat/code-review.ts 评审回执落盘（❌ flat 文件，BRD-026）
 	"verify", // src/chat/project-verify-evidence.ts 验证回执（❌ flat 文件，可重新生成）
+	"lock-stage", // acquireDirectoryLock stageDir 收敛点（src/config/runtime-config.ts / src/ops/pi-runtime.ts）——暂存毫秒级存在，崩溃残留靠保留期回收（✅ 结构化：parent mtime 更新与 mkdtemp 之间存在窗口，宁可漏保护不可误删）
+	"root-swept", // src/ops/tmp-cleanup.ts sweepRootScatter 散落产物收敛落点（❌ 批次目录整体可清，收敛产物保留原 mtime 过期即删）
+	"skill-install-", // src/chat/skill-install.ts mkdtemp 前缀——tmp 顶层一次性暂存目录（❌ 安装完成/失败即清，崩溃残留靠保留期回收）
 ]);
 
 /** 总账中 ✅ 结构化容器（活跃子项语义）。 */
-const STRUCTURAL_LEDGER = new Set(["wecom-attachments", "tool-results", "approval-undo", "media", "coding", "scripts", "npm-cache", "checkpoints", "self-repair"]);
+const STRUCTURAL_LEDGER = new Set(["wecom-attachments", "tool-results", "approval-undo", "media", "coding", "scripts", "npm-cache", "checkpoints", "self-repair", "lock-stage"]);
 
 function* walkTs(dir: string): Generator<string> {
 	for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

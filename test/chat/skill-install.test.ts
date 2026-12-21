@@ -188,3 +188,22 @@ test("/skill solidify 以明确授权的哈希绑定脚本，更新内容要求�
 	await rm(path.join(state, "skills", "test-skill", "script.sh"));
 	assert.match(await command.execute(ctx, "/skill solidify test-skill"), /没有可固化/);
 });
+
+test("暂存收敛：暂存目录在 <stateDir>/tmp/skill-install-* 下——成功与失败均不残留（skills/ 无伪目录、tmp/ 无暂存）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	await makeSource(source);
+	assert.match(await installSkill(fakeConfig(state), source), /装好了/);
+	const skills = await readdir(path.join(state, "skills"));
+	assert.deepEqual(skills.sort(), ["test-skill"], "skills/ 只应有真 skill，无 .install-* 暂存残留");
+	assert.equal(fs.existsSync(path.join(state, "tmp")), true);
+	const tmpEntries = await readdir(path.join(state, "tmp"));
+	assert.deepEqual(tmpEntries.filter((n) => n.startsWith("skill-install-")), [], "tmp/ 下不应残留安装暂存目录");
+
+	// 同名冲突失败路径：暂存同样不残留
+	const again = await installSkill(fakeConfig(state), source);
+	assert.match(again, /已存在/);
+	assert.deepEqual((await readdir(path.join(state, "skills"))).sort(), ["test-skill"], "失败后 skills/ 仍无残留");
+	assert.deepEqual((await readdir(path.join(state, "tmp"))).filter((n) => n.startsWith("skill-install-")), []);
+});

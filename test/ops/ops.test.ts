@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, statSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -128,8 +128,7 @@ test("copyOpsScripts: 存在的脚本复制到安装目录并保持 755，缺失
 	assert.equal(existsSync(path.join(install, "boot-guard.sh")), false);
 });
 
-test("copyOpsScripts: 单文件复制失败 best-effort——计入 failed 不抛出", (t) => {
-	const repo = mkdtempSync(path.join(tmpdir(), "mpb-ops-repo-"));
+test("copyOpsScripts: 单文件复制失败 best-effort——计入 failed 不抛出", (t) => {	const repo = mkdtempSync(path.join(tmpdir(), "mpb-ops-repo-"));
 	const install = mkdtempSync(path.join(tmpdir(), "mpb-ops-install-"));
 	t.after(() => { rmSync(repo, { recursive: true, force: true }); rmSync(install, { recursive: true, force: true }); });
 	const scripts = path.join(repo, "scripts");
@@ -602,4 +601,36 @@ test("runUpdate：磁盘写满保留缓解措施和错误码，失败后不重�
 		assert.match(reply, /未重启/);
 		assert.equal(state.restarts, 0);
 	} finally { cleanup(); }
+});
+
+test("copyOpsScripts: stageDir 收敛——暂存建在指定 tmp 目录下，安装目录无 .minipibot-scripts-* 残留", (t) => {
+	const repo = mkdtempSync(path.join(tmpdir(), "mpb-ops-repo-"));
+	const install = mkdtempSync(path.join(tmpdir(), "mpb-ops-install-"));
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-ops-state-"));
+	t.after(() => {
+		rmSync(repo, { recursive: true, force: true });
+		rmSync(install, { recursive: true, force: true });
+		rmSync(stateDir, { recursive: true, force: true });
+	});
+	const scripts = path.join(repo, "scripts");
+	mkdirSync(scripts, { recursive: true });
+	for (const name of ["start.sh", "restart.sh"]) writeFileSync(path.join(scripts, name), "#!/bin/sh\nexit 0\n");
+	const tmpRoot = path.join(stateDir, "tmp");
+	const { copied, failed } = copyOpsScripts(repo, install, ["start.sh", "restart.sh"], tmpRoot);
+	assert.deepEqual(copied.sort(), ["restart.sh", "start.sh"]);
+	assert.deepEqual(failed, []);
+	// 安装目录只有落位脚本，无暂存残留
+	assert.deepEqual(
+		readdirSync(install).filter((n) => n.startsWith(".minipibot-scripts-")).sort(),
+		[],
+		"安装目录不应有暂存残留",
+	);
+	// 暂存目录建在指定 tmp 下且已清理
+	assert.equal(existsSync(tmpRoot), true, "stageDir 应被惰性创建");
+	assert.deepEqual(
+		readdirSync(tmpRoot).filter((n) => n.startsWith(".minipibot-scripts-")),
+		[],
+		"tmp 下暂存目录使用后应清理",
+	);
+	for (const name of ["start.sh", "restart.sh"]) assert.equal(existsSync(path.join(install, name)), true);
 });

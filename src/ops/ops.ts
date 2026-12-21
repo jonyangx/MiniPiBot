@@ -107,12 +107,15 @@ const NPM_TIMEOUT_MS = 600_000;
  * best-effort：单文件失败 warn 跳过（旧脚本与新二进制兼容，不因脚本复制中断更新）；
  * boot-guard.sh 一并分发，start.sh 的自修看门狗检测（相邻目录）才能对脚本部署生效。
  */
-export function copyOpsScripts(repoDir: string, installDir: string, scripts: readonly string[] = opsScriptsForPlatform()): { copied: string[]; failed: string[] } {
+export function copyOpsScripts(repoDir: string, installDir: string, scripts: readonly string[] = opsScriptsForPlatform(), stageDir?: string): { copied: string[]; failed: string[] } {
 	const copied: string[] = [];
 	const failed: string[] = [];
 	const win32 = platformId() === "win32";
 	fs.mkdirSync(installDir, { recursive: true });
-	const stage = fs.mkdtempSync(path.join(installDir, ".minipibot-scripts-"));
+	// 暂存目录收敛：传 stageDir（<stateDir>/tmp）时在 tmp/ 下建，崩溃残留随 tmp-cleanup 回收，
+	// 不再以 .minipibot-scripts-* 散落在安装目录（bin/）；缺省保持旧同级暂存行为（兼容）。
+	if (stageDir) fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+	const stage = fs.mkdtempSync(stageDir ? path.join(stageDir, ".minipibot-scripts-") : path.join(installDir, ".minipibot-scripts-"));
 	try {
 		for (const name of scripts) {
 			const dest = path.join(installDir, name);
@@ -378,7 +381,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 						}
 						const installDir = path.dirname(executable);
 						const scripts = opsScriptsForPlatform().filter((name) => pending.scripts?.[name] !== undefined);
-						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);
+						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts, stateDir ? path.join(stateDir, "tmp") : undefined);
 						if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
 						if (failed.length) steps.push(`${ICON.warn} 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
 					}
