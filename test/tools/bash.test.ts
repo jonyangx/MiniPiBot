@@ -82,6 +82,19 @@ test("matchesSensitive: 大小写不敏感、fail-closed、无点前缀不误报
 	assert.equal(matchesSensitive("cat /x/README.md", patterns), false);
 });
 
+test("matchesSensitive: dotfile 模式不命中标识符内嵌子串（os.environ 误伤回归）", () => {
+	const patterns = [".env", "id_rsa", "credential"];
+	// 2026-12-22 生产实发：middleware-a2a 固化脚本因 os.environ 的 ".env" 子串整份被判
+	// reject-sensitive，免审批通道不可用；修复 = dotfile 命中后不得紧跟字母（API 标识符形态）。
+	assert.equal(matchesSensitive("env_path = os.environ.get(\"A2A_TOKEN_FILE\")", patterns), false);
+	assert.equal(matchesSensitive("python3 -c 'import os; print(os.environ)'", patterns), false);
+	assert.equal(matchesSensitive("env_path = os.environ.get(\"X\")", patterns, "windows"), false);
+	// 文件形态保持 fail-closed（行尾/标点/数字后随均命中）。
+	assert.equal(matchesSensitive("source ~/.env", patterns), true);
+	assert.equal(matchesSensitive("cat .env.local", patterns), true);
+	assert.equal(matchesSensitive("cat /x/.env2", patterns), true);
+});
+
 test("classifyCommand: 敏感目标优先于白名单（cat .env 被拒）", () => {
 	const opts = { allowlist: ["cat *"], sensitivePatterns: [".env"] };
 	assert.equal(classifyCommand("cat /Users/jon/.minipibot/.env", opts), "reject-sensitive");
