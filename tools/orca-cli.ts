@@ -89,7 +89,7 @@ const ORCHESTRATION_SUBS = new Set([
 function validateOrchestrationShape(args: string[]): string | null {
 	const sub = args[1] ?? "";
 	if (!ORCHESTRATION_SUBS.has(sub)) {
-		return `orchestration 没有子命令 "${sub}"（有效：${[...ORCHESTRATION_SUBS].join(" ")}）——清理/重置编排状态用 reset；不确定用法先 orca-help <关键词> 查询。`;
+		return `orchestration 没有子命令 "${sub}"（有效：${[...ORCHESTRATION_SUBS].join(" ")}）——清理/重置编排状态用 reset；不确定用法先加 --help 探查（恒只读直跑）。`;
 	}
 	for (let i = 2; i < args.length; i++) {
 		const tok = args[i]!;
@@ -182,7 +182,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 			"执行 orca-ide 命令一律用本工具，不要经 bash 拼 orca-ide 命令行（env 前缀/句柄/引号都已由宿主处理）。",
 			"适用边界：[orca] 适用于后台异步、隔离 worktree、独立分支、多任务并行；当前工作区小改请优先 pi_code_agent（[local:pi]）。用户只说「用 claude 改代码」未指定通道时，先给推荐项并附 2 选 1 短问（1 [local:claude] vs 2 [orca]），勿静默二选一。",
 			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
-			"查询命令细节用 skill 的 scripts/orca-help 或加 --help；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
+			"查询命令细节加 --help（恒只读直跑）或用 agent-context --json；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
 			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送；worker-start/dispatch 派出后宿主桥自动跟进任务进展并推送（终态即停），需要即时状态可用只读 worker-list/task-list 或 skill 的 scripts/orca-tasks。",
 			"输出仅供你分析：回复用户只给关键摘要与结论（SHELL_OUTPUT_REPORT_RULE 同纪律）。",
 		],
