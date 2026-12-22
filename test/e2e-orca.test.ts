@@ -1,6 +1,7 @@
 /** orca 集成面（BRD-037）装配级 e2e：orca_exec 会话注入、仓库 skill 目录形态、SkillCatalog 发现。真实 SDK 装配，无真实 orca 运行时/网络。 */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ import { ApprovalGate } from "../src/chat/approval.ts";
 import { createBotRuntime } from "../src/agent/session.ts";
 import { SkillCatalog } from "../src/chat/skill-catalog.ts";
 import { SkillVersionStore } from "../src/chat/skill-versions.ts";
+import { resolveSkillScriptEntry } from "../src/chat/skill-reflection.ts";
 import { fakeConfig } from "./helpers.ts";
 
 /** 仓库内 orca skill 目录（git 自 orca-ide 改名后的权威形态）。 */
@@ -135,13 +137,53 @@ test("e2e: 仓库 orca skill 目录形态一致（name=orca、orca-help 可执�
 	assert.ok(existsSync(path.join(repoOrca, "references", "playbook.md")), "references/playbook.md 应存在");
 	// 改名残留：skills 根下无 orca-ide 旧目录；skill 文件内无旧目录路径引用（orca-ide 仅作为 CLI 二进制名合法）。
 	assert.ok(!readdirSync(repoSkillsRoot).includes("orca-ide"), "skills/ 不应残留 orca-ide 旧目录");
-	for (const rel of ["SKILL.md", "references/playbook.md", "scripts/orca-help"]) {
+	for (const rel of ["SKILL.md", "references/playbook.md", "scripts/orca-help", "scripts/cli.py"]) {
 		assert.doesNotMatch(
 			readFileSync(path.join(repoOrca, rel), "utf8"),
 			/skills\/orca-ide/,
 			`${rel} 不应残留旧目录路径引用（skills/orca-ide → skills/orca）`,
 		);
 	}
+});
+
+test("e2e: orca skill 具备固定脚本入口 scripts/cli.py（run_adopted_skill 可达性守卫）", () => {
+	// 2026-12-22 em065 事故锚：此前 orca 无固定入口（resolveSkillScriptEntry → undefined），
+	// /skill solidify「没有可固化的脚本」断头路，模型为查任务进度手写 orca-ide 诊断脚本
+	// 经 run_shell_script 弹审批卡。本守卫钉死：仓库 orca skill 必须解析出 cli.py python
+	// 入口（solidify → run_adopted_skill 免审批链路可达），派发目标 sibling 必须在包内。
+	const entry = resolveSkillScriptEntry(
+		(rel) => existsSync(path.join(repoOrca, rel)),
+		() => readdirSync(path.join(repoOrca, "scripts")),
+	);
+	assert.deepEqual(entry, { relative: "scripts/cli.py", kind: "python" }, "orca 应解析出 scripts/cli.py 固定入口");
+	assert.ok(existsSync(path.join(repoOrca, "scripts", "orca-tasks")), "scripts/orca-tasks 应存在（cli.py tasks 派发目标）");
+	assert.ok(existsSync(path.join(repoOrca, "scripts", "orca-help")), "scripts/orca-help 应存在（cli.py help 派发目标）");
+	// 入口可执行位（run_adopted_skill 以 python3 真实路径直跑；终端直调同款前提）。
+	const cli = statSync(path.join(repoOrca, "scripts", "cli.py"));
+	assert.ok((cli.mode & 0o111) !== 0, "scripts/cli.py 应带可执行位");
+});
+
+const hasPython3 = spawnSync("python3", ["--version"], { encoding: "utf8" }).status === 0;
+
+test("e2e: orca cli.py 派发器——用法/未知子命令退出码与参数透传（不经真实 orca 运行时）", { skip: !hasPython3 && "python3 不可用" }, () => {
+	const cli = path.join(repoOrca, "scripts", "cli.py");
+	const run = (args: string[]) => spawnSync("python3", [cli, ...args], { encoding: "utf8" });
+	// 无参 → 用法 + exit 0。
+	const usage = run([]);
+	assert.equal(usage.status, 0);
+	assert.match(usage.stdout, /orca cli\.py/, "无参应打印派发器用法");
+	// 未知子命令 → exit 2（与 sibling 用法错同口径）。
+	const bogus = run(["bogus"]);
+	assert.equal(bogus.status, 2);
+	assert.match(bogus.stderr, /未知子命令/, "未知子命令应有可读错误");
+	// 参数透传：sibling 参数解析器收到未知 flag → UsageError exit 2（argv 直达证明）。
+	const badFlag = run(["tasks", "--no-such-flag"]);
+	assert.equal(badFlag.status, 2);
+	assert.match(`${badFlag.stdout}\n${badFlag.stderr}`, /未知参数/, "tasks 未知 flag 应由 orca-tasks 报用法错");
+	// 子命令 --help 转发到 sibling USAGE（不触真实二进制）。
+	const tasksHelp = run(["tasks", "--help"]);
+	assert.equal(tasksHelp.status, 0);
+	assert.match(tasksHelp.stdout, /orca-tasks/, "tasks --help 应打印 orca-tasks 用法");
 });
 
 test("e2e: SkillCatalog 从 <stateDir>/skills 发现 orca（skills_list 数据面）", async (t) => {
