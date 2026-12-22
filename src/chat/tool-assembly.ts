@@ -10,6 +10,7 @@ import { sharedToolCatalog, type ToolCatalog, type ToolScope } from "../agent/to
 import { TaskInteractionStore } from "./task-interaction.ts";
 import { SkillCatalog } from "./skill-catalog.ts";
 import { SkillVersionStore } from "./skill-versions.ts";
+import { resolveExecutableSkillScriptEntry } from "./skill-reflection.ts";
 import type { PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { listWorkOrders } from "./workorder-store.ts";
 import { installSkillPackage } from "./skill-install.ts";
@@ -185,7 +186,10 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 			} : undefined,
 		}));
 		deferred.push(createSessionSearchTool({ stateDir: options.config.stateDir, chatKey: options.chatKey }));
-		const [skillsList, skillView] = createSkillViewTools({ catalog: assembled.skillCatalog, scope: skillScope });
+		const [skillsList, skillView] = createSkillViewTools({
+			catalog: assembled.skillCatalog, scope: skillScope,
+			solidified: (name) => resolveExecutableSkillScriptEntry(options.config, name) !== null,
+		});
 		direct.push(skillsList);
 		deferred.push(skillView);
 		direct.push(createSkillManageTool({
