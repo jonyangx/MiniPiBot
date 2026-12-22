@@ -7,6 +7,8 @@ import { test, type TestContext } from "node:test";
 import fs from "node:fs";
 import { MountAuthority } from "../../tools/coding-sandbox.ts";
 import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalOutcomeEvent } from "../../src/chat/approval.ts";
+import { scriptApprovalHash } from "../../src/chat/approval-cards.ts";
+import { ApprovalStats, countScriptApprovals } from "../../src/chat/approval-stats.ts";
 
 const meta = { chatKey: "bot:u:admin", fromUserid: "admin", isGroup: false };
 
@@ -645,6 +647,53 @@ test("恢复时报告已认领但未结算的请求，且已结算回执可再�
 	const restarted = gate(t, { stateDir });
 	assert.deepEqual(restarted.box.restorePersisted().unknown, []);
 	assert.match((await restarted.box.handleText(meta, "/approve " + id)) ?? "", /已被批准并执行完成/);
+});
+
+test("BRD-042 R4：同款脚本批准恰计一次——deny/超时/被替换/落空/执行失败回执均不双计（幂等）", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-r4-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	// ApprovalStats 实例直作 telemetry（serve 同款结构兼容接法；含 R4 recordScriptApproval）。
+	const stats = new ApprovalStats({ stateDir });
+	let now = 0;
+	let ok = true;
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: () => true,
+		execute: async () => "x",
+		executeScript: async () => (ok ? { status: "ok", text: "done", exitCode: 0 } : { status: "failed", text: "r4 失败（退出码 3）", exitCode: 3 }),
+		now: () => now,
+		pendingTtlMs: 60_000,
+		telemetry: stats,
+	});
+	const script = "echo r4-once";
+	const sha = scriptApprovalHash(script);
+	const count = (): number => countScriptApprovals(stateDir, sha);
+	// deny / 被替换（superseded 不执行）/ 超时 都不计数
+	await box.request(meta, script, { kind: "script" });
+	await box.handleText(meta, "/deny");
+	await box.request(meta, `${script}\necho more`, { kind: "script" });
+	await box.request(meta, script, { kind: "script" }); // 同 kind 替换上一条（superseded）
+	await box.handleText(meta, "/deny");
+	await box.request(meta, script, { kind: "script" });
+	now += 61_000; // 出卡后才推过期限——/approve 走超时结算
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /超时/);
+	assert.equal(count(), 0, "deny/被替换/超时路径均不计数");
+	// 批准 → 恰计一次且即时落盘
+	await box.request(meta, script, { kind: "script" });
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /脚本已执行完成/);
+	assert.equal(count(), 1, "批准终态恰计一次");
+	// 落空重复 /approve 不双计（claim 已移出待批队列）
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /没有待批准/);
+	assert.equal(count(), 1);
+	// 执行失败（approved_failed）也计——批准已落地；再次批准同款累加
+	ok = false;
+	await box.request(meta, script, { kind: "script" });
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /r4 失败/);
+	assert.equal(count(), 2, "approved_failed 终态照计（用户批准已落地）");
+	ok = true;
+	await box.request(meta, script, { kind: "script" });
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /脚本已执行完成/);
+	assert.equal(count(), 3, "复批累加（第 2+ 次的判定依据）");
 });
 
 test("脚本试跑展示精确内容，显式 ID 仅批准一次", async (t) => {

@@ -82,6 +82,8 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 		recordDecision: (kind, durationMs) => approvalStats.recordDecision(kind, durationMs),
 		recordCardIssued: () => approvalStats.recordCardIssued(),
 		recordReviewerAgreement: (match) => approvalStats.recordReviewerAgreement(match),
+		// BRD-042 R4：同款脚本复批计数埋点（gate finishExecution → approval-stats.json）。
+		recordScriptApproval: (sha) => approvalStats.recordScriptApproval(sha),
 		recordFamilyDecision: (family, workspaceRoot, approved) => approvalStats.recordFamilyDecision(family, workspaceRoot, approved),
 		familyCounts: (family, workspaceRoot, windowMs) => approvalStats.familyCounts(family, workspaceRoot, windowMs),
 		summary: (days) => approvalStats.summary(days),
