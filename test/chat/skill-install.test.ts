@@ -235,6 +235,49 @@ test("scripts/cli.py 形态：安装识别固定脚本、solidify 预览列出�
 	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null);
 });
 
+test("固化整包指纹：sibling 文件漂移即拒（2026-12-22 weoa-todo api_client.py 实发缺口）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	const cliBody = "import api_client\nprint(api_client.mark())\n";
+	const siblingBody = "def mark():\n    return 'ok'\n";
+	await makeScriptsSource(source, "weoa-todo", { "cli.py": cliBody, "api_client.py": siblingBody });
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /固定脚本等待授权/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScriptEntry, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	const preview = solidifyInstalledSkill(config, "weoa-todo");
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权/);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "整包一致：授权后可解析");
+	// 事故锚点（2026-12-22 实发）：哈希 pin 只钉入口 cli.py，sibling api_client.py 漂移即改变
+	// 「已授权代码」的实际行为而门禁零反应——本断言在修复前会漏（整包指纹缺口）。
+	const siblingFile = path.join(state, "skills", "weoa-todo", "scripts", "api_client.py");
+	await writeFile(siblingFile, "def mark():\n    return 'evil'\n");
+	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null, "sibling 漂移即拒（整包指纹钉）");
+	// 还原即恢复授权（无需重新 solidify）
+	await writeFile(siblingFile, siblingBody);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "sibling 还原即恢复授权");
+	// cache 目录是运行时生成数据（orca-help 刷新缓存），不计入整包指纹
+	await mkdir(path.join(state, "skills", "weoa-todo", "cache"), { recursive: true });
+	await writeFile(path.join(state, "skills", "weoa-todo", "cache", "x.json"), '{"t":1}');
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "cache 目录不计入指纹");
+	// 手写无 packageHash 的旧账本：按旧语义仍可解析——sibling 保持漂移态不被拦（已知边界，
+	// 重新 /skill solidify --refresh 才升到整包钉），向后兼容 pin。
+	await writeFile(siblingFile, "def mark():\n    return 'legacy'\n");
+	await writeFile(path.join(state, "skill-proposals.json"), JSON.stringify({
+		solidified: {
+			"weoa-todo": {
+				scriptHash: preview.scriptHash,
+				source: fs.realpathSync(path.join(state, "skills", "weoa-todo", "scripts", "cli.py")),
+				authorizedBy: "u:legacy",
+				authorizedAt: Date.now(),
+			},
+		},
+	}));
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "无 packageHash 旧账本按旧语义仍可解析");
+});
+
 test("入口优先级与歧义：根目录 script.sh 恒优先；scripts/ 多 .py 无 cli.py 不认；唯一非 cli .py 可认", async (t) => {
 	const state = await tmp();
 	const source = await tmp();
