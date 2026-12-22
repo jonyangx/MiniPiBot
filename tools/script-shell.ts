@@ -324,7 +324,10 @@ async function executePythonSkillScript(
 }
 
 /** 脚本内 skill 入口路径形态：`skills/<name>/scripts/<file>`（name 与 SKILL_NAME_RE 同口径）。 */
-const SKILL_ENTRY_PATH_RE = /skills\/([a-z0-9][a-z0-9-]{0,39})\/scripts\/(\S+)/g;
+// 双形态入口路径：scripts/ 子目录文件（weoa-todo cli.py / middleware-a2a a2a.py / orca-help）与
+// 根目录 script.<ext> 入口（采纳形态）。根形态刻意只认 script.* 文件名——SKILL.md/references 等根文档
+// 引用是「读文档」不是「跑入口」，不得误改道（e2e 采纳夹具即根 script.sh 形态，2026-12-22 补覆盖）。
+const SKILL_ENTRY_PATH_RE = /skills\/([a-z0-9][a-z0-9-]{0,39})\/((?:scripts\/[A-Za-z0-9._-]+|script\.[A-Za-z0-9]+))(?![\w.-])/g;
 
 /**
  * 固化包装识别与改道（2026-12-22 审批卡 #568 实发：模型为已固化技能 weoa-todo 包装

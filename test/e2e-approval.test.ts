@@ -304,6 +304,15 @@ test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→
 		// 3) 未采纳名字 → 引导文案（不执行）
 		const miss = await execute("id", { skillName: "not-adopted" });
 		assert.match(miss.content[0].text, /未找到可执行的已采纳脚本/);
+		// 3b) 固化包装改道（2026-12-22 #568 实发）：run_shell_script 收到已固化入口的纯包装
+		// （env 导出 + 入口调用，无其他实质行）→ 不出卡不执行，直接引导 run_adopted_skill 免审批通道。
+		const shellTool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
+		const shellExecute = shellTool.execute as unknown as
+			(id: string, params: { script: string }) => Promise<{ content: { text: string }[] }>;
+		const wrapperScript = `export DISK_FLAG=1\npython3 ${path.join(dir, "skills", "disk-report", `script.${scriptFileExt()}`)} list\n`;
+		const redirected = await shellExecute("id", { script: wrapperScript });
+		assert.match(redirected.content[0].text, /run_adopted_skill/, "纯包装不出卡，引导免审批通道");
+		assert.doesNotMatch(redirected.content[0].text, /审批卡已直接发送/, "改道在审批请求之前拦截");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 
 	// 4) 篡改脚本（内容漂移）→ 哈希不匹配 → 拒绝执行（防 TOCTOU）
