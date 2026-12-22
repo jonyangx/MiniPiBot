@@ -125,12 +125,21 @@ export async function installSkillPackage(config: AppConfig, skill: SkillPackage
 	log.info("[skill-install] installed", { name, files: files.size });
 	// 固定脚本入口判定与固化/执行链同源（resolveSkillScriptEntry 单点）：
 	// 根目录约定入口（script.<ext>/script.sh）优先，scripts/cli.py（或 scripts/ 下唯一 .py）兜底。
-	const hasScript = resolveSkillScriptEntry(
+	const entry = resolveSkillScriptEntry(
 		(relative) => files.has(relative),
 		() => [...files.keys()]
 			.map((file) => /^scripts\/([^/]+)$/.exec(file)?.[1] ?? "")
 			.filter((base) => base.endsWith(".py")),
-	) !== undefined;
+	);
+	const hasScript = entry !== undefined;
+	// 2026-12-22 orca 实发：SKILL.md 指引模型「运行本 skill 目录下的 scripts/orca-help」——该脚本不在
+	// 固定入口约定内（只认根 script.<ext>/script.sh → scripts/cli.py → scripts/ 唯一 .py），聊天内无
+	// 免审批通道，模型照做即弹审批卡白耗多轮，装时无人提醒。装时即警：SKILL.md 引用了包内存在、但非
+	// 固定入口的 scripts/ 路径 → 报告出警告（引用的路径不在包内则不警，文档笔误不算断头路）。
+	const skillMd = files.get("SKILL.md")?.content.toString("utf8") ?? "";
+	const strayScriptRefs = [...new Set(skillMd.match(/scripts\/[A-Za-z0-9._-]+/g) ?? [])].filter(
+		(ref) => files.has(ref) && ref !== entry?.relative,
+	);
 	return [
 		`${ICON.ok} 装好了，已校验可用。`,
 		`${ICON.location} 位置：skills/${name}/`,
@@ -142,6 +151,10 @@ export async function installSkillPackage(config: AppConfig, skill: SkillPackage
 		`${ICON.gear} 冲突检查：无同名副本。`,
 		`${ICON.retry} 会话生效：新会话自动加载（发 /new 立即生效）。`,
 		...(hasScript ? [`固定脚本等待授权。发送 /skill solidify ${name} 查看脚本与授权指纹。`] : []),
+		...strayScriptRefs.map(
+			(ref) =>
+				`${ICON.warn} SKILL.md 引用 ${ref}——非固定入口：聊天内执行会走审批（终端工具口径），模型请勿在聊天内尝试运行。`,
+		),
 	].join("\n");
 }
 

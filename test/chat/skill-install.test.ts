@@ -235,6 +235,49 @@ test("scripts/cli.py 形态：安装识别固定脚本、solidify 预览列出�
 	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null);
 });
 
+test("固化整包指纹：sibling 文件漂移即拒（2026-12-22 weoa-todo api_client.py 实发缺口）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	const cliBody = "import api_client\nprint(api_client.mark())\n";
+	const siblingBody = "def mark():\n    return 'ok'\n";
+	await makeScriptsSource(source, "weoa-todo", { "cli.py": cliBody, "api_client.py": siblingBody });
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /固定脚本等待授权/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScriptEntry, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	const preview = solidifyInstalledSkill(config, "weoa-todo");
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权/);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "整包一致：授权后可解析");
+	// 事故锚点（2026-12-22 实发）：哈希 pin 只钉入口 cli.py，sibling api_client.py 漂移即改变
+	// 「已授权代码」的实际行为而门禁零反应——本断言在修复前会漏（整包指纹缺口）。
+	const siblingFile = path.join(state, "skills", "weoa-todo", "scripts", "api_client.py");
+	await writeFile(siblingFile, "def mark():\n    return 'evil'\n");
+	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null, "sibling 漂移即拒（整包指纹钉）");
+	// 还原即恢复授权（无需重新 solidify）
+	await writeFile(siblingFile, siblingBody);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "sibling 还原即恢复授权");
+	// cache 目录是运行时生成数据（orca-help 刷新缓存），不计入整包指纹
+	await mkdir(path.join(state, "skills", "weoa-todo", "cache"), { recursive: true });
+	await writeFile(path.join(state, "skills", "weoa-todo", "cache", "x.json"), '{"t":1}');
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "cache 目录不计入指纹");
+	// 手写无 packageHash 的旧账本：按旧语义仍可解析——sibling 保持漂移态不被拦（已知边界，
+	// 重新 /skill solidify --refresh 才升到整包钉），向后兼容 pin。
+	await writeFile(siblingFile, "def mark():\n    return 'legacy'\n");
+	await writeFile(path.join(state, "skill-proposals.json"), JSON.stringify({
+		solidified: {
+			"weoa-todo": {
+				scriptHash: preview.scriptHash,
+				source: fs.realpathSync(path.join(state, "skills", "weoa-todo", "scripts", "cli.py")),
+				authorizedBy: "u:legacy",
+				authorizedAt: Date.now(),
+			},
+		},
+	}));
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "无 packageHash 旧账本按旧语义仍可解析");
+});
+
 test("入口优先级与歧义：根目录 script.sh 恒优先；scripts/ 多 .py 无 cli.py 不认；唯一非 cli .py 可认", async (t) => {
 	const state = await tmp();
 	const source = await tmp();
@@ -271,4 +314,33 @@ test("入口优先级与歧义：根目录 script.sh 恒优先；scripts/ 多 .p
 	const uniquePreview = solidifyInstalledSkill(config3, "unique-py-skill");
 	assert.equal(uniquePreview?.entry?.relative, "scripts/tool.py");
 	assert.equal(uniquePreview?.entry?.kind, "python");
+});
+
+/* ---------------- 安装报告守卫：SKILL.md 引用非固定入口脚本（2026-12-22 orca orca-help 实发） ---------------- */
+
+test("安装报告：SKILL.md 引用非固定入口脚本出警告（2026-12-22 orca orca-help 断头路实发）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	// fixture：入口 scripts/cli.py + 包内存在但非固定入口的 scripts/orca-help；
+	// SKILL.md 照抄事故形态——指引模型运行 scripts/orca-help 查询。
+	await makeScriptsSource(source, "orca-help-trap", { "cli.py": "print('entry')\n", "orca-help": "echo help\n" });
+	await writeFile(
+		path.join(source, "orca-help-trap", "SKILL.md"),
+		"---\nname: orca-help-trap\ndescription: 引用非入口脚本\n---\n\n# orca-help-trap\n\n查询命令请运行本 skill 目录下的 scripts/orca-help。\n",
+	);
+	const report = await installSkill(fakeConfig(state), source);
+	assert.match(report, /固定脚本等待授权/, "固定入口 scripts/cli.py 仍提示等待授权");
+	assert.match(report, /SKILL\.md 引用 scripts\/orca-help——非固定入口：聊天内执行会走审批/);
+	// 对照：SKILL.md 只引用固定入口 → 报告零噪声，不出该警告行
+	const state2 = await tmp();
+	const source2 = await tmp();
+	t.after(async () => { await rm(state2, { recursive: true, force: true }); await rm(source2, { recursive: true, force: true }); });
+	await makeScriptsSource(source2, "clean-skill", { "cli.py": "print('entry')\n" });
+	await writeFile(
+		path.join(source2, "clean-skill", "SKILL.md"),
+		"---\nname: clean-skill\ndescription: 只引用入口\n---\n\n# clean-skill\n\n运行 scripts/cli.py 完成任务。\n",
+	);
+	const clean = await installSkill(fakeConfig(state2), source2);
+	assert.doesNotMatch(clean, /非固定入口/);
 });

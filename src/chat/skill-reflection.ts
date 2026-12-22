@@ -150,9 +150,11 @@ export function hasAdoptedScriptPin(config: AppConfig, name: string): boolean {
 	return Boolean(findScriptPin(config, name));
 }
 
-/* ---------------- 已安装 skill 固化（solidify）：脚本哈希 pin = 免审批执行的信任依据 ---------------- */
+/* ---------------- 已安装 skill 固化（solidify）：脚本哈希 + 整包指纹 pin = 免审批执行的信任依据 ---------------- */
 
-interface SolidifiedSkill { scriptHash: string; authorizedBy: string; authorizedAt: number; source: string }
+/** 固化记录（skill-proposals.json solidified.<name>）。packageHash 可选：整包指纹钉
+ * （2026-12-22 weoa-todo 实发缺口后新增）——旧账本无此键 → 仅入口哈希旧语义，行为不变。 */
+interface SolidifiedSkill { scriptHash: string; authorizedBy: string; authorizedAt: number; source: string; packageHash?: string }
 
 function solidifiedPathOf(config: AppConfig): string {
 	return path.join(config.stateDir, "skill-proposals.json");
@@ -177,6 +179,60 @@ function findScriptPin(config: AppConfig, name: string): string | undefined {
 		}
 	}
 	return undefined;
+}
+
+/** 整包指纹边界（fail-open）：超限即放弃整包钉，回落「仅入口哈希」旧语义——不因此拒绝正常固化。 */
+const PACKAGE_MAX_FILES = 512;
+const PACKAGE_MAX_FILE_BYTES = 512 * 1024;
+const PACKAGE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+
+/**
+ * skill 整包指纹：递归收集 dir 下全部常规文件（相对路径 POSIX 分隔符，symlink 不跟随），
+ * 按相对路径排序后依次喂 sha256（`相对路径 \0 文件字节 \0`）——solidify 账本的
+ * packageHash 由此而来，执行端（resolveExecutableSkillScriptEntry）复查整包漂移。
+ * 跳过名为 `cache` 的目录：运行时生成数据（如 orca-help 刷新缓存）不应触发整包漂移拒绝。
+ * 边界 fail-open（与 readSolidified 的容错风格一致）：文件数 >512、单文件 >512KiB、
+ * 总量 >4MiB 或任何读取异常 → 返回 undefined，调用方回落「仅入口哈希」旧语义。
+ */
+export function skillPackageFingerprint(dir: string): string | undefined {
+	try {
+		const relatives: string[] = [];
+		const walk = (rel: string): void => {
+			for (const item of fs.readdirSync(rel ? path.join(dir, rel) : dir, { withFileTypes: true })) {
+				const child = rel ? `${rel}/${item.name}` : item.name;
+				if (item.isDirectory()) {
+					if (item.name !== "cache") walk(child);
+				} else if (item.isFile()) {
+					relatives.push(child);
+				}
+			}
+		};
+		walk("");
+		if (relatives.length > PACKAGE_MAX_FILES) return undefined;
+		relatives.sort();
+		const hash = createHash("sha256");
+		let total = 0;
+		for (const rel of relatives) {
+			const fd = safeOpenNoFollow(path.join(dir, rel), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+			try {
+				const stat = fs.fstatSync(fd);
+				if (!stat.isFile() || stat.size > PACKAGE_MAX_FILE_BYTES) return undefined;
+				total += stat.size;
+				if (total > PACKAGE_MAX_TOTAL_BYTES) return undefined;
+				const bytes = Buffer.alloc(stat.size);
+				if (fs.readSync(fd, bytes, 0, stat.size, 0) !== stat.size) return undefined;
+				hash.update(rel);
+				hash.update("\0");
+				hash.update(bytes);
+				hash.update("\0");
+			} finally {
+				fs.closeSync(fd);
+			}
+		}
+		return hash.digest("hex");
+	} catch {
+		return undefined;
+	}
 }
 
 /* ---------------- 固定脚本入口解析（单点：安装报告 hasScript / installedScript / 执行端共用） ---------------- */
@@ -307,9 +363,12 @@ export function solidifyInstalledSkill(
 	if (opts.expectedHash !== scriptHash) return { name, status: "drift", scriptHash };
 	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
 	if (prior?.authorizedBy && !opts.refresh) return { name, status: "drift", scriptHash };
-	writeJsonAtomic(solidifiedPathOf(config), {
-		solidified: { ...entries, [name]: { scriptHash, source, authorizedBy: opts.authorizedBy, authorizedAt: Date.now() } },
-	});
+	// 整包指纹钉：授权时同步固化整包指纹（undefined 时省略键 → 仅入口哈希旧语义）；
+	// already/drift 判定仍只比对 scriptHash/source，语义不变。
+	const packageHash = skillPackageFingerprint(path.join(config.stateDir, "skills", name));
+	const record: SolidifiedSkill = { scriptHash, source, authorizedBy: opts.authorizedBy, authorizedAt: Date.now() };
+	if (packageHash) record.packageHash = packageHash;
+	writeJsonAtomic(solidifiedPathOf(config), { solidified: { ...entries, [name]: record } });
 	return { name, status: "solidified", scriptHash };
 }
 
@@ -374,9 +433,13 @@ export function resolveExecutableSkillScriptEntry(config: AppConfig, name: strin
 			return legacy ? { script: legacy.script, source: legacy.source, entry: legacy.entry, skillRoot } : null;
 		}
 		const current = installedScript(config, name);
-		return current?.source === authorization.source && current?.scriptHash === authorization.scriptHash
-			? { script: current.script, source: current.source, entry: current.entry, skillRoot }
-			: null;
+		if (!current || current.source !== authorization.source || current.scriptHash !== authorization.scriptHash) return null;
+		// 整包指纹钉（2026-12-22 weoa-todo 实发缺口）：哈希 pin 只钉入口文件，sibling import
+		// （如 scripts/api_client.py）漂移即改变「已授权代码」的实际行为——账本带 packageHash 时
+		// 复查整包指纹，漂移即拒（引导重新 /skill solidify --refresh）；旧账本无 packageHash
+		// → 仅入口哈希旧语义，行为逐字节不变。
+		if (authorization.packageHash && skillPackageFingerprint(skillRoot) !== authorization.packageHash) return null;
+		return { script: current.script, source: current.source, entry: current.entry, skillRoot };
 	} catch {
 		return null;
 	}
@@ -385,6 +448,19 @@ export function resolveExecutableSkillScriptEntry(config: AppConfig, name: strin
 /** 聊天固定脚本文本解析（既有字符串契约：Gateway/CLI/测试沿用）。 */
 export function resolveExecutableSkillScript(config: AppConfig, name: string): string | null {
 	return resolveExecutableSkillScriptEntry(config, name)?.script ?? null;
+}
+
+/**
+ * 已安装且有固定脚本入口、但未必已固化（#568 改道判定：installed 档提示 /skill solidify）。
+ * 判定单点复用 installedScript（不复制入口优先级逻辑）；skills 根缺失等 IO 异常按
+ * 「未安装」处理——本函数只服务改道提示层，fail-open 不抛出。
+ */
+export function hasInstalledScriptEntry(config: AppConfig, name: string): boolean {
+	try {
+		return installedScript(config, name) !== undefined;
+	} catch {
+		return false;
+	}
 }
 
 /** 名称相似（避免改名变体重提同一类 skill）：相同、token 子集包含，或共享 ≥2 个词。 */

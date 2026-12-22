@@ -76,14 +76,50 @@ export function matchesAllowlist(command: string, patterns: string[], platform: 
  * 子串而非凭据文件（2026-12-22 实发：middleware-a2a 固化脚本整份被拒执行）；文件形态
  * （.env / .env.local / .env.example）与行尾命中保持不变。其余模式维持全子串命中。 */
 function sensitiveHit(cmd: string, pat: string): boolean {
-	if (!pat.startsWith(".")) return cmd.includes(pat);
+	return sensitiveHitIndex(cmd, pat) >= 0;
+}
+
+/** sensitiveHit 的定位形态（B2 判据披露复用同一语义，勿在别处复制边界规则）：首个命中位置，未命中 -1。 */
+function sensitiveHitIndex(cmd: string, pat: string): number {
+	if (!pat.startsWith(".")) return cmd.indexOf(pat);
 	for (let from = 0; ; ) {
 		const at = cmd.indexOf(pat, from);
-		if (at < 0) return false;
+		if (at < 0) return -1;
 		const after = cmd[at + pat.length];
-		if (after === undefined || !/[a-z]/.test(after)) return true;
+		if (after === undefined || !/[a-z]/.test(after)) return at;
 		from = at + 1;
 	}
+}
+
+/**
+ * B2（2026-12-22 运行编号 6ceab423 实发）：敏感命中的判据披露——首个命中 pattern 及其 1 基行号。
+ * 此前拒绝文案只报「DENIED: 脚本命中敏感目标」，不说哪个 pattern、哪一行，排查需人工重放
+ * classifyScript。判定语义与 matchesSensitive 完全同源（同 lowercase、同 dotfile 字母边界、
+ * windows 同分隔符归一双查）：本函数返回非 undefined ⟺ matchesSensitive 为 true。
+ * 「首个」= 命中位置最早（并列取清单靠前者）；行号按命中位置前的换行数计数（CRLF 的 \r 同行不影响）。
+ */
+export function describeSensitiveHit(
+	command: string,
+	patterns: string[],
+	platform: ClassifierPlatform = "posix",
+): { pattern: string; line: number } | undefined {
+	const cmd = command.toLowerCase();
+	// windows：`/` 与 `\` 等效双查（与 matchesSensitive 同口径）；归一只换分隔符，换行布局不变，行号同源。
+	const normalized = platform === "windows" ? cmd.replace(/\//g, "\\") : cmd;
+	let bestPattern: string | undefined;
+	let bestAt = -1;
+	for (const p of patterns) {
+		const pat = p.toLowerCase();
+		if (pat === "") continue;
+		let at = sensitiveHitIndex(cmd, pat);
+		if (at < 0 && platform === "windows") at = sensitiveHitIndex(normalized, pat.replace(/\//g, "\\"));
+		if (at >= 0 && (bestAt < 0 || at < bestAt)) {
+			bestAt = at;
+			bestPattern = p;
+		}
+	}
+	if (bestPattern === undefined || bestAt < 0) return undefined;
+	return { pattern: bestPattern, line: cmd.slice(0, bestAt).split("\n").length };
 }
 
 /** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"；
@@ -107,7 +143,8 @@ export function matchesSensitive(command: string, patterns: string[], platform: 
  * `*` 仅作后缀通配（mkfs* → mkfs.ext4）。全词探测同时覆盖 busybox/toybox
  * 多调用二进制（busybox mkfs.ext4 → mkfs.ext4 本身就是 argv 词）。
  */
-export function matchesHardDeny(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
+/** 硬拒候选集（argv 全词 + basename）单点构造——matchesHardDeny 与 describeHardDenyHit 共用，勿复制。 */
+function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<string> {
 	const candidates = new Set<string>();
 	for (const w of command.trim().split(/\s+/)) {
 		const word = w.toLowerCase();
@@ -116,6 +153,11 @@ export function matchesHardDeny(command: string, patterns: string[], platform: C
 		const base = platform === "windows" ? win32Basename(word) : word.split("/").pop();
 		if (base) candidates.add(base);
 	}
+	return candidates;
+}
+
+export function matchesHardDeny(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
+	const candidates = hardDenyCandidates(command, platform);
 	if (candidates.size === 0) return false;
 	return patterns.some((p) => {
 		const pat = p.trim().toLowerCase();
@@ -124,6 +166,22 @@ export function matchesHardDeny(command: string, patterns: string[], platform: C
 			? [...candidates].some((c) => c.startsWith(pat.slice(0, -1)))
 			: candidates.has(pat);
 	});
+}
+
+/**
+ * B2（2026-12-22 运行编号 6ceab423 实发）：硬拒命中的判据披露——首个命中 pattern 命中的
+ * argv 全词/basename。候选集构造与 matchesHardDeny 完全同源：返回非 undefined ⟺ matchesHardDeny 为 true。
+ */
+export function describeHardDenyHit(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): { word: string } | undefined {
+	const candidates = hardDenyCandidates(command, platform);
+	for (const p of patterns) {
+		const pat = p.trim().toLowerCase();
+		if (!pat) continue;
+		for (const c of candidates) {
+			if (pat.endsWith("*") ? c.startsWith(pat.slice(0, -1)) : c === pat) return { word: c };
+		}
+	}
+	return undefined;
 }
 
 /** 相对路径穿越：任一 token 的路径段含 ".."（a..b 不算）。白名单内也不放行。

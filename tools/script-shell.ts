@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifierPlatform, matchesHardDeny, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
+import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, matchesHardDeny, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
 import { scriptTouchesGateCarrier } from "./risk.ts";
 import { log } from "../src/infra/logger.ts";
 import { checkShellReady, decodeConsoleOutput, hostShellEnv, mergeEnv, normalizeScriptNewlines, safeOpenNoFollow, scriptFileContent, scriptFileExt, spawnSpec, shellScriptSpec } from "../src/infra/platform.ts";
@@ -94,6 +94,24 @@ export type ShellScriptResult = {
 
 export type ScriptRepair = (script: string, failure: ShellScriptResult, goal?: string) => Promise<{ diagnosis: string; script?: string }>;
 
+/**
+ * B2（2026-12-22 运行编号 6ceab423 实发）：拒绝文案披露命中判据——此前只报
+ * 「DENIED: 脚本命中敏感目标」，不说哪个 pattern、哪一行，排查需人工重放 classifyScript；
+ * 现给出首个命中 pattern+1 基行号 / argv 全词。有判据换文案，无判据维持原文案（理论不达，
+ * describe* 与 matches* 同一判定语义）；前缀 DENIED/FORBIDDEN 不变（既有测试与模型认知钉死）。
+ */
+function rejectHardDenyText(command: string, opts: { hardDeny?: string[] }, subject: string): string {
+	const hit = describeHardDenyHit(command, opts.hardDeny ?? [], classifierPlatform());
+	const base = `FORBIDDEN: ${subject}命中硬拒绝清单（系统级破坏命令）`;
+	return hit ? `${base}：\`${hit.word}\`。任何配置都不能放行。` : `${base}，任何配置都不能放行。`;
+}
+
+function rejectSensitiveText(command: string, opts: { sensitivePatterns?: string[] }, subject: string): string {
+	const hit = describeSensitiveHit(command, opts.sensitivePatterns ?? [], classifierPlatform());
+	const base = `DENIED: ${subject}命中敏感目标（密钥/凭据文件）`;
+	return hit ? `${base}：pattern \`${hit.pattern}\` 第 ${hit.line} 行。拒绝执行。` : `${base}，拒绝执行。`;
+}
+
 /** 用无工具模型依据原脚本与执行回执给出诊断和可审核的修订稿。 */
 export function createScriptRepair(
 	ask: (prompt: string) => Promise<string>,
@@ -135,8 +153,8 @@ export async function executeShellScript(opts: ShellScriptOptions, script: strin
 	const timeoutMs = opts.timeoutMs ?? 120_000;
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
 	const verdict = classifyScript(script, opts);
-	if (verdict === "reject-harddeny") return { status: "rejected", text: "FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" };
-	if (verdict === "reject-sensitive") return { status: "rejected", text: "DENIED: 脚本命中敏感目标（密钥/凭据文件），拒绝执行。" };
+	if (verdict === "reject-harddeny") return { status: "rejected", text: rejectHardDenyText(script, opts, "脚本") };
+	if (verdict === "reject-sensitive") return { status: "rejected", text: rejectSensitiveText(script, opts, "脚本") };
 	if (verdict === "reject") return { status: "rejected", text: `REJECTED: 脚本为空或超过长度上限（${MAX_SCRIPT_CHARS} 字符）。` };
 	const dir = path.join(opts.tmpDir, "scripts");
 	// BRD-013 R6：脚本文件按平台 shell 方言选扩展名（win32 cmd = .cmd / PowerShell 兜底 = .ps1；POSIX .sh）。
@@ -240,15 +258,17 @@ async function executePythonSkillScript(
 	const maxOutputChars = opts.maxOutputChars ?? 20_000;
 	// 敏感/硬拒扫描与 shell 路径同口径（采纳/固化不免除此二层，命中即拒不可放行）。
 	const verdict = classifyScript(target.script, opts);
-	if (verdict === "reject-harddeny") return { status: "rejected", text: "FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" };
-	if (verdict === "reject-sensitive") return { status: "rejected", text: "DENIED: 脚本命中敏感目标（密钥/凭据文件），拒绝执行。" };
+	if (verdict === "reject-harddeny") return { status: "rejected", text: rejectHardDenyText(target.script, opts, "脚本") };
+	if (verdict === "reject-sensitive") return { status: "rejected", text: rejectSensitiveText(target.script, opts, "脚本") };
 	if (verdict === "reject") return { status: "rejected", text: `REJECTED: 脚本为空或超过长度上限（${MAX_SCRIPT_CHARS} 字符）。` };
 	// 参数内容层与脚本同口径先行（2026-12-21 实发：#568/#571 审批卡根因——CLI 型固化入口
 	// 带参无免审批通道，模型被迫改走 run_shell_script；现 args argv 直传，敏感/硬拒同样不可越）。
 	if (argv.length) {
-		const argVerdict = classifyScript(argv.join("\n"), opts);
-		if (argVerdict === "reject-harddeny") return { status: "rejected", text: "FORBIDDEN: 固定脚本参数命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" };
-		if (argVerdict === "reject-sensitive") return { status: "rejected", text: "DENIED: 固定脚本参数命中敏感目标（密钥/凭据文件），拒绝执行。" };
+		const argText = argv.join("\n");
+		const argVerdict = classifyScript(argText, opts);
+		// 行号 = 参数序位（1 基，join("\n") 每参数一行）——判据披露与脚本路径同口径。
+		if (argVerdict === "reject-harddeny") return { status: "rejected", text: rejectHardDenyText(argText, opts, "固定脚本参数") };
+		if (argVerdict === "reject-sensitive") return { status: "rejected", text: rejectSensitiveText(argText, opts, "固定脚本参数") };
 	}
 	// 执行前内容复查：真实文件字节与解析层验证内容一致才执行（哈希 pin 仍以真实脚本文件为准）。
 	let fd: number;
@@ -303,14 +323,88 @@ async function executePythonSkillScript(
 	}
 }
 
+/** 脚本内 skill 入口路径形态：`skills/<name>/scripts/<file>`（name 与 SKILL_NAME_RE 同口径）。 */
+// 双形态入口路径：scripts/ 子目录文件（weoa-todo cli.py / middleware-a2a a2a.py / orca-help）与
+// 根目录 script.<ext> 入口（采纳形态）。根形态刻意只认 script.* 文件名——SKILL.md/references 等根文档
+// 引用是「读文档」不是「跑入口」，不得误改道（e2e 采纳夹具即根 script.sh 形态，2026-12-22 补覆盖）。
+const SKILL_ENTRY_PATH_RE = /skills\/([a-z0-9][a-z0-9-]{0,39})\/((?:scripts\/[A-Za-z0-9._-]+|script\.[A-Za-z0-9]+))(?![\w.-])/g;
+
+/**
+ * 固化包装识别与改道（2026-12-22 审批卡 #568 实发：模型为已固化技能 weoa-todo 包装
+ * `export AAS_CLI_PASSPHRASE=… && python3 …/skills/weoa-todo/scripts/cli.py list` 经
+ * run_shell_script 提交弹卡——该操作本可经 run_adopted_skill(weoa-todo, args:["list"])
+ * 免审批直达）。纯函数，判定入口由 assembly 注入：
+ * - solidified + 纯包装（空行/注释/env 导出/入口调用行之外无任何实质行）→ redirect：
+ *   给出可直接照抄的 run_adopted_skill 调用（从首个调用行提取 argv，跳过 python 解释器 token），
+ *   不出卡、不执行；
+ * - solidified + 复合脚本 → hint：入口部分可免审批，其余步骤单独提交减少审批面；
+ * - installed（有入口未固化）→ hint：引导 /skill solidify 审阅确认指纹；
+ * - 无候选 / 全部 resolve 为 null → null（行为与历史一致）。
+ * 候选取脚本中**首个可解析**技能（出现顺序）；resolve 为 null 的候选跳过不降级。
+ */
+export function solidifiedWrapperHint(
+	script: string,
+	resolve: (name: string) => "solidified" | "installed" | null,
+): { kind: "redirect" | "hint"; text: string } | null {
+	const candidates: Array<{ name: string; match: string; state: "solidified" | "installed" }> = [];
+	for (const m of script.matchAll(SKILL_ENTRY_PATH_RE)) {
+		const name = m[1] ?? "";
+		if (candidates.some((c) => c.name === name)) continue;
+		const state = resolve(name);
+		if (state !== null) candidates.push({ name, match: m[0] ?? "", state });
+	}
+	const first = candidates[0];
+	if (!first) return null;
+	const lines = normalizeScriptNewlines(script).split("\n");
+	// 纯度判定：空行 / 注释行（^\s*#）/ env 导出行 / 含入口路径的调用行 = 非实质行；其余非空行任一存在即复合。
+	// 路径行判定先于 env 行：`VAR=x python3 <入口> list` 单行包装（#568 && 连写形态）也能提取 argv；
+	// 注释行恒先排除——注释里引用入口路径不算调用行。
+	const commentLine = /^\s*#/;
+	const envLine = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=/;
+	const callLines: string[] = [];
+	let composite = false;
+	for (const line of lines) {
+		if (!line.trim() || commentLine.test(line)) continue;
+		if (line.includes(first.match)) {
+			callLines.push(line);
+			continue;
+		}
+		if (envLine.test(line)) continue;
+		composite = true;
+	}
+	// 首个调用行提取 argv：路径 token 之后的 token 即 args（解释器/前置 env 赋值 token 天然排除在外）。
+	const callTokens = (callLines[0] ?? "").trim().split(/\s+/).filter(Boolean);
+	const pathAt = callTokens.findIndex((tok) => tok.includes(first.match));
+	const args = pathAt >= 0 ? callTokens.slice(pathAt + 1) : [];
+	if (first.state === "solidified") {
+		if (!composite && callLines.length > 0) {
+			return {
+				kind: "redirect",
+				text: `该脚本是已固化技能 ${first.name} 入口的包装，无需审批——请改用工具 run_adopted_skill，参数：skillName="${first.name}", args=${JSON.stringify(args)}。服务 env 已含所需变量（缺失键请运营者写入 <stateDir>/.env）。请勿再用 run_shell_script 提交同款包装。`,
+			};
+		}
+		return {
+			kind: "hint",
+			text: `此脚本包含已固化技能 ${first.name} 的入口调用——该部分可经 run_adopted_skill(skillName="${first.name}", args=${JSON.stringify(args)}) 免审批执行，其余步骤单独提交可减少审批面。`,
+		};
+	}
+	return {
+		kind: "hint",
+		text: `此脚本调用了已安装技能 ${first.name} 的脚本——/skill solidify ${first.name} 审阅确认指纹后，同类操作可经 run_adopted_skill 免审批执行。`,
+	};
+}
+
 /**
  * run_shell_script 工具：模型提交完整脚本（win32 按 cmd/PowerShell 方言编写）→
  * onNeedsApproval（审批卡或已放行 null）→ 放行后 runShellScript 创建文件执行。
  * promptGuidelines 引导模型优先用本工具，而不是把脚本源码贴进回复。
  */
 export function createScriptShellTool(opts: ShellScriptOptions & {
-	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）。 */
-	onNeedsApproval: (script: string, goal?: string) => Promise<string | null>;
+	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）。
+	 * why = 落卡「标记原因」通道（hint 文案经此进审批卡，见 approval-cards scriptApprovalCard）。 */
+	onNeedsApproval: (script: string, goal?: string, why?: string) => Promise<string | null>;
+	/** #568 改道（A2/H）：redirect = 固化纯包装免审批直达引导（不出卡不执行）；hint = 复合/未固化提示。 */
+	wrapperHint?: (script: string) => { kind: "redirect" | "hint"; text: string } | null;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -346,16 +440,19 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 			if (!script) return textResult(`REJECTED: 脚本为空。请提供完整的 ${shellName} 脚本。`);
 			const verdict = classifyScript(script, opts);
 			if (verdict === "reject-harddeny") {
-				return textResult("FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。");
+				return textResult(rejectHardDenyText(script, opts, "脚本"));
 			}
 			if (verdict === "reject-sensitive") {
-				return textResult("DENIED: 脚本命中敏感目标（密钥/凭据文件），拒绝执行。");
+				return textResult(rejectSensitiveText(script, opts, "脚本"));
 			}
 			if (verdict === "reject") {
 				return textResult(`REJECTED: 脚本超过长度上限（${MAX_SCRIPT_CHARS} 字符）。请精简脚本或拆分任务。`);
 			}
+			// #568 改道在敏感/硬拒/长度判定之后、审批之前——敏感/硬拒仍不可经改道绕过。
+			const hint = opts.wrapperHint?.(script);
+			if (hint?.kind === "redirect") return textResult(hint.text);
 			// 审批：返回审批卡文本（本轮不执行，等用户 /approve）；null = 已放行直接执行。
-			const card = await opts.onNeedsApproval(script, goal);
+			const card = await opts.onNeedsApproval(script, goal, hint?.kind === "hint" ? hint.text : undefined);
 			if (card !== null) return textResult(card);
 			return textResult(await runShellScript(opts, script));
 		},
