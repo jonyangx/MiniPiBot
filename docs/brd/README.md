@@ -56,7 +56,7 @@
 | [039](039-code-vs-orca-routing.md) | `/code` 与 Orca 编排编码任务区分与路由优化 | 已实现 2026-12-21 | P0+P1（R1–R6）全量落地：英文紧凑徽章 `[local:*]`/`[orca]`、三分流规则（claude 推荐+2选1）、`/orca` 只读命令（保留全部 orca skill）、无参 `/code status` 聚合、锁忙分流与双 Claude 差异自检 |
 | [040](040-code-task-tracking.md) | `/code` 编码任务执行进度跟踪与监控优化 | 已实现 2026-12-21 | P0+P1（R1–R8）全量落地：`ActiveCodingTracker`、只读旁路防队列自锁、企微 8min 流防过期切 `pushMarkdown`、节流+计数+三阶段打点、外部引擎 `lite` 记录、按需 Watcher 与 `--bg` 后台模式 |
 | [041](041-orca-clarification-delivery.md) | Orca 澄清卡内容完整化与企微可靠送达（根因修复） | 已实现 2026-12-21 | P0+P1（R1–R7）全量落地：payload 全量提取、码点安全 3500B 分片、毒丸隔离与续传去重、任务级 `originChatKey` 隔离、基线提醒、按需 `gate-list`/`request-show`/`worker-read` 补拉、三态诊断与 `router.note` 回注 |
-| [042](042-approval-pipeline-friction.md) | 授权-执行管线第一性优化（审批摩擦治理与固化通道完整性） | P0 基线已实现（1.1.0） | 整包指纹钉/判据披露/包装改道/断头路守卫随 1.1.0 落地；R1 env 声明契约、R2 固化自有凭据面精确化待拍板（§5 D1–D3）；R3 三账本统一建议独立立项 |
+| [042](042-approval-pipeline-friction.md) | 授权-执行管线第一性优化（审批摩擦治理与固化通道完整性） | 已实现（1.1.0 P0 基线 + 1.1.1 R1/R2/R4/R5/R6） | 整包指纹钉/判据披露/包装改道/断头路守卫（1.1.0）；env 声明契约/固化正文敏感精确化/复批升格建议/devDeps 保留开关/摩擦信号回流（1.1.1，D1/D2 拍板按推荐取向）；R3 三账本统一留独立立项 |
 
 ## 编号与文件约定
 
