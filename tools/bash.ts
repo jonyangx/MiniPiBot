@@ -72,16 +72,31 @@ export function matchesAllowlist(command: string, patterns: string[], platform: 
 	return patterns.some((p) => globMatch(p.trim().replace(/\s+/g, " "), cmd));
 }
 
-/** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"。 */
+/** dotfile 模式（"." 开头）命中后不得紧跟字母——os.environ 的 ".env" 是 Python API
+ * 子串而非凭据文件（2026-12-22 实发：middleware-a2a 固化脚本整份被拒执行）；文件形态
+ * （.env / .env.local / .env.example）与行尾命中保持不变。其余模式维持全子串命中。 */
+function sensitiveHit(cmd: string, pat: string): boolean {
+	if (!pat.startsWith(".")) return cmd.includes(pat);
+	for (let from = 0; ; ) {
+		const at = cmd.indexOf(pat, from);
+		if (at < 0) return false;
+		const after = cmd[at + pat.length];
+		if (after === undefined || !/[a-z]/.test(after)) return true;
+		from = at + 1;
+	}
+}
+
+/** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"；
+ * dotfile 模式不命中嵌在标识符里的 API 子串（os.environ），见 sensitiveHit。 */
 export function matchesSensitive(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
 	const cmd = command.toLowerCase();
-	if (platform !== "windows") return patterns.some((p) => p !== "" && cmd.includes(p.toLowerCase()));
+	if (platform !== "windows") return patterns.some((p) => p !== "" && sensitiveHit(cmd, p.toLowerCase()));
 	// windows：`/` 与 `\` 等效——原串 ∪ 分隔符归一串双查，模式同步归一
 	const normalized = cmd.replace(/\//g, "\\");
 	return patterns.some((p) => {
 		const pat = p.toLowerCase();
 		if (pat === "") return false;
-		return cmd.includes(pat) || normalized.includes(pat.replace(/\//g, "\\"));
+		return sensitiveHit(cmd, pat) || sensitiveHit(normalized, pat.replace(/\//g, "\\"));
 	});
 }
 

@@ -34,6 +34,11 @@ test("classifyScript: 空/超长/硬拒/敏感各自拒绝；正常放行", () =
 	assert.equal(classifyScript("echo hi", {}), "run");
 });
 
+test("classifyScript: python os.environ 不再误伤（2026-12-22 middleware-a2a 固化脚本实发）", () => {
+	assert.equal(classifyScript("import os\nprint(os.environ.get('A2A_BASE'))\n", { sensitivePatterns: [".env"] }), "run");
+	assert.equal(classifyScript("print(open('.env').read())\n", { sensitivePatterns: [".env"] }), "reject-sensitive");
+});
+
 test("runShellScript: 创建脚本执行、输出回执、临时文件清理", async (t) => {
 	const dir = tmp();
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -366,7 +371,6 @@ test("run_adopted_skill: python 入口参数敏感/硬拒与脚本同口径先�
 	const { skillRoot, cliPath, script } = makePythonSkill(dir, "import sys\nprint('ran:' + ' '.join(sys.argv[1:]))\n");
 	const tool = createRunAdoptedSkillTool({
 		...shellOpts(dir),
-		// 注：不用 ".env" pattern——makePythonSkill 基模板含 os.environ（子串 ".env"），脚本层会先于参数层命中。
 		sensitivePatterns: ["auth.json"],
 		hardDeny: ["dd"],
 		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),

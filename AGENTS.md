@@ -367,7 +367,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔；与 pairings.json 并集） |
 | `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1`=所有单聊注入白名单 bash（不含 a2a/claude_code；群聊不受影响） |
 | `MINIPIBOT_BASH_ALLOWLIST` | `uptime,free -m,df -h,vcgencmd measure_temp` | 白名单命令模式（`*` 通配） |
-| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential,models.json,models-store.json` | 敏感目标子串硬拒（union；白名单也不可越） |
+| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential,models.json,models-store.json` | 敏感目标子串硬拒（union；白名单也不可越；`.` 开头模式命中后不随字母——`os.environ` 类 API 子串不误伤，`.env`/`.env.local` 文件形态照拒） |
 | `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename；任何配置不可越） |
 | `MINIPIBOT_APPROVAL_MODE` / `MINIPIBOT_EXEC_REVIEWER` | `admin` / `1` | 审批模式 / LLM 自动审查开关 |
 | `MINIPIBOT_ATTACHMENT_MAX_MIB` / `_MAX_CHARS` | `100` / `200000` | 附件大小 / 兼容解析器字符上限 |

@@ -120,7 +120,7 @@ export function createSessionSearchTool(deps: { stateDir: string; chatKey: strin
 }
 
 /** skills_list / skill_view（FR-5/AC-5）：本地技能来源发现与预览。 */
-export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: SkillCatalogScope; deferredView?: boolean }): ToolDefinition[] {
+export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: SkillCatalogScope; deferredView?: boolean; solidified?: (name: string) => boolean }): ToolDefinition[] {
 	const listTool: ToolDefinition = {
 		name: "skills_list",
 		label: "List skills",
@@ -140,8 +140,15 @@ export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: Skill
 			});
 			if (!page.ok) return { content: [{ type: "text" as const, text: "列举失败。" }], details: undefined };
 			const entries = page.entries ?? [];
+			// 授权状态如实呈现（2026-12-22 实发：middleware-a2a 已固化却显示「未有获准版本」，
+			// 模型据此误判免审批通道不可用而绕路）：版本库启用 > 固化免审批 > 均无。
 			const body = entries.length
-				? entries.map((entry) => `- ${entry.name}（来源 ${entry.sourceId}${entry.activeVersion ? ` · 版本 ${entry.activeVersion.slice(0, 8)}` : " · 未有获准版本"}${entry.fingerprint ? ` · 指纹 ${entry.fingerprint.slice(0, 8)}` : ""}）`).join("\n")
+				? entries.map((entry) => {
+					const auth = entry.activeVersion ? ` · 版本 ${entry.activeVersion.slice(0, 8)}`
+						: deps.solidified?.(entry.name) ? " · 已固化（免审批执行）"
+							: " · 未有获准版本";
+					return `- ${entry.name}（来源 ${entry.sourceId}${auth}${entry.fingerprint ? ` · 指纹 ${entry.fingerprint.slice(0, 8)}` : ""}）`;
+				}).join("\n")
 				: "没有可见技能。";
 			const next = page.nextCursor ? `\n（下一页 cursor=${page.nextCursor}）` : "";
 			return { content: [{ type: "text" as const, text: `${body}${next}` }], details: undefined };
