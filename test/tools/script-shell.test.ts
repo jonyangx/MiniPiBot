@@ -527,3 +527,151 @@ test("run_shell_script 接 wrapperHint：复合 hint 经 why 通道进审批请�
 	assert.match(seen[0]!.why ?? "", /免审批执行/, "提示文本经 why 落卡「标记原因」");
 	assert.equal(seen[0]!.goal, "备份并查询待办", "goal 保持模型原意，不拼提示文本");
 });
+
+/* ---------------- BRD-042 R1/R2：固化 env 声明校验 + 固化正文敏感扫描精确化 ----------------
+ * R2 动机锚点（运行编号 6ceab423）：middleware-a2a 固化脚本整份被为「任意 shell 命令」设计的
+ * 敏感 pattern 重审正文（`os.environ` 子串 `.env` 误伤类）——运营者全文审阅并哈希+整包指纹
+ * 钉死的内容不应重审自有凭据面引用。R1 动机锚点（审批卡 #568）：weoa-todo 需要
+ * AAS_CLI_PASSPHRASE，env 需求无声明通道。 */
+
+test("run_adopted_skill R2：solidified 正文含敏感 pattern 不再 DENIED；legacy/字符串契约同内容仍拒", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// shell 入口形态：正文引用 .env（dotfile 形态命中敏感 pattern）→ solidified 免重审、正常执行
+	const solidified = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => ({ script: "echo reads .env for creds", entry: { relative: "script.sh", kind: "shell" }, authorization: "solidified" }),
+	});
+	const out = await callSkill(solidified, { skillName: "mw-a2a" });
+	assert.match(out, /已执行完成/);
+	assert.match(out, /reads \.env for creds/);
+	assert.doesNotMatch(out, /DENIED/, "6ceab423 形态：已审正文不再被敏感 pattern 重审");
+	// 同一内容经 legacy 采纳记录 → 仍 DENIED（精确化只豁免 solidified）
+	const legacy = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => ({ script: "echo reads .env for creds", entry: { relative: "script.sh", kind: "shell" }, authorization: "legacy" }),
+	});
+	assert.match(await callSkill(legacy, { skillName: "mw-a2a" }), /DENIED: 脚本命中敏感目标/);
+	// 旧字符串契约（无 authorization 字段）→ 全扫不变
+	const stringRecord = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => "echo reads .env for creds",
+	});
+	assert.match(await callSkill(stringRecord, { skillName: "mw-a2a" }), /DENIED: 脚本命中敏感目标/);
+});
+
+test("run_adopted_skill R2：solidified 正文硬拒词仍拒（精确化只豁免敏感，不豁免硬拒）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		hardDeny: ["mkfs*"],
+		resolveScript: () => ({ script: "echo runs mkfs.ext4 check", entry: { relative: "script.sh", kind: "shell" }, authorization: "solidified" }),
+	});
+	assert.match(await callSkill(tool, { skillName: "x" }), /FORBIDDEN: 脚本命中硬拒绝清单/);
+});
+
+test("run_adopted_skill R2：python 入口 solidified 正文敏感豁免；args 层敏感恒扫；legacy 同款仍拒", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// 6ceab423 原发形态：固化脚本按设计引用自己的凭据面（正文 .env 形态）
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "print('config: .env (operator managed)')\n");
+	const solidified = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot, authorization: "solidified" }),
+	});
+	const out = await callSkill(solidified, { skillName: "mw-a2a" });
+	assert.match(out, /已执行完成/);
+	assert.match(out, /config: \.env/);
+	assert.doesNotMatch(out, /DENIED/);
+	// args 层敏感恒扫（solidified 不豁免参数注入面）
+	assert.match(
+		await callSkill(solidified, { skillName: "mw-a2a", args: ["--config", ".env"] }),
+		/DENIED: 固定脚本参数命中敏感目标/,
+	);
+	// legacy 同款正文 → 仍拒
+	const legacy = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot, authorization: "legacy" }),
+	});
+	assert.match(await callSkill(legacy, { skillName: "mw-a2a" }), /DENIED: 脚本命中敏感目标/);
+});
+
+test("run_adopted_skill R1：声明 env 键缺失即拒（列全部缺失键 + .env 指引）；键齐备正常执行（继承语义不变）", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "import os\nprint('passphrase=' + os.environ.get('MPB_TEST_ENV_A', 'missing'))\n");
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => ({
+			script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot,
+			authorization: "solidified", envKeys: ["MPB_TEST_ENV_A", "MPB_TEST_ENV_B"],
+		}),
+	});
+	// 双键全缺 → DENIED 列出全部缺失键 + 运营者补齐指引（spawn 前 fail-closed，不执行）
+	const denied = await callSkill(tool, { skillName: "weoa-env" });
+	assert.match(denied, /DENIED: 固化技能声明所需 env 键 MPB_TEST_ENV_A、MPB_TEST_ENV_B 未配置——运营者将值写入 <stateDir>\/\.env 后重启服务生效；或 \/skill solidify --refresh 重新登记。/);
+	assert.doesNotMatch(denied, /passphrase=/, "缺键不执行");
+	// 单键补齐 → 只列缺失键
+	process.env.MPB_TEST_ENV_A = "a";
+	t.after(() => { delete process.env.MPB_TEST_ENV_A; });
+	assert.match(await callSkill(tool, { skillName: "weoa-env" }), /DENIED: 固化技能声明所需 env 键 MPB_TEST_ENV_B 未配置/);
+	// 全部补齐 → 正常执行，env 值经进程环境透传可见（继承语义不变）
+	process.env.MPB_TEST_ENV_B = "b";
+	t.after(() => { delete process.env.MPB_TEST_ENV_B; });
+	const ok = await callSkill(tool, { skillName: "weoa-env" });
+	assert.match(ok, /已执行完成/);
+	assert.match(ok, /passphrase=a/);
+});
+
+test("R6 埋点契约：sensitive-rejected/harddeny-rejected/wrapper-redirected 结构化告警（reflect-digest 采集字符串固定）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const mock = t.mock.method(console, "warn");
+	// 脚本层敏感/硬拒（run_shell_script 工具路径）
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env"],
+		hardDeny: ["dd"],
+		onNeedsApproval: async () => null,
+	});
+	await call(tool, { script: "echo a\ncat ~/.env\n" });
+	await call(tool, { script: "dd if=/dev/zero of=x" });
+	// args 层敏感（python 入口）——args 扫描先于 spawn，无需 python3 在场
+	{
+		const { skillRoot, cliPath, script } = makePythonSkill(dir, "import sys\nprint('ran:' + ' '.join(sys.argv[1:]))\n");
+		const skillTool = createRunAdoptedSkillTool({
+			...shellOpts(dir),
+			sensitivePatterns: [".env"],
+			resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),
+		});
+		await callSkill(skillTool, { skillName: "s", args: ["--path", ".env"] });
+	}
+	// 纯包装改道（redirect 返回前）
+	const wrapperTool = createScriptShellTool({
+		...shellOpts(dir),
+		wrapperHint: (s) => solidifiedWrapperHint(s, (name) => (name === "weoa-todo" ? "solidified" as const : null)),
+		onNeedsApproval: async () => "APPROVAL_CARD",
+	});
+	await call(wrapperTool, { script: "export AAS_CLI_PASSPHRASE=x\npython3 /root/.minipibot/skills/weoa-todo/scripts/cli.py list\n" });
+	const lines = mock.mock.calls.map((c) => String(c.arguments[0] ?? ""));
+	const pick = (tag: string) => lines.filter((l) => l.includes(tag));
+	const sensitiveScript = pick("[script] sensitive-rejected").find((l) => l.includes('"layer":"script"'));
+	assert.ok(sensitiveScript, "脚本层 sensitive-rejected 已记录");
+	assert.match(sensitiveScript!, /"pattern":"\.env"/);
+	assert.match(sensitiveScript!, /"line":2/, "行号随命中行（判据披露同源）");
+	const sensitiveArgs = pick("[script] sensitive-rejected").find((l) => l.includes('"layer":"args"'));
+	assert.ok(sensitiveArgs, "args 层 sensitive-rejected 已记录");
+	const harddeny = pick("[script] harddeny-rejected").find((l) => l.includes('"layer":"script"'));
+	assert.ok(harddeny, "harddeny-rejected 已记录");
+	assert.match(harddeny!, /"word":"dd"/);
+	const redirected = pick("[script] wrapper-redirected").find((l) => l.includes('"skill":"weoa-todo"'));
+	assert.ok(redirected, "wrapper-redirected 已记录（含技能名）");
+});

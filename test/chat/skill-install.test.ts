@@ -278,6 +278,67 @@ test("固化整包指纹：sibling 文件漂移即拒（2026-12-22 weoa-todo api
 	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "无 packageHash 旧账本按旧语义仍可解析");
 });
 
+/* ---------------- BRD-042 R1：固化 env 声明契约（2026-12-22 审批卡 #568——weoa-todo 的 env 需求无声明通道） ---------------- */
+
+test("solidify env 声明：预览披露声明键与配置状态；授权入账；resolve 记录携带 envKeys 与授权来源；无声明键零新增文案", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	// 声明键的配置状态按 process.env 披露——测试内显式控制两态（一缺一配）。
+	process.env.WEOA_TOKEN = "configured";
+	t.after(() => { delete process.env.WEOA_TOKEN; });
+	await mkdir(path.join(source, "env-skill"), { recursive: true });
+	await writeFile(path.join(source, "env-skill", "SKILL.md"),
+		"---\nname: env-skill\ndescription: 声明 env 的 skill\nrequires-env: [AAS_CLI_PASSPHRASE, WEOA_TOKEN]\n---\n\n# env-skill\n\n访问需要 AAS_CLI_PASSPHRASE。\n");
+	await writeFile(path.join(source, "env-skill", "script.sh"), "echo env-skill-ok\n");
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /装好了/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScriptEntry, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	// 1) 预览：声明键 + 每键配置状态；缺失键给 .env 补齐指引
+	const previewReply = await command.execute(ctx, "/skill solidify env-skill");
+	assert.match(previewReply, /声明所需 env：/);
+	assert.match(previewReply, /AAS_CLI_PASSPHRASE（未配置——运营者将值写入 <stateDir>\/\.env 后重启生效）/);
+	assert.match(previewReply, /WEOA_TOKEN（已配置）/);
+	const preview = solidifyInstalledSkill(config, "env-skill");
+	assert.deepEqual(preview.envKeys, ["AAS_CLI_PASSPHRASE", "WEOA_TOKEN"]);
+	// 2) 授权：env 声明随固化入账（skill-proposals.json）
+	assert.match(await command.execute(ctx, `/skill solidify env-skill ${preview.scriptHash}`), /已授权/);
+	const ledger = JSON.parse(await readFile(path.join(state, "skill-proposals.json"), "utf8")) as { solidified: Record<string, { envKeys?: string[] }> };
+	assert.deepEqual(ledger.solidified["env-skill"]?.envKeys, ["AAS_CLI_PASSPHRASE", "WEOA_TOKEN"], "env 声明键入固化账本");
+	// 3) 执行端记录：authorization=solidified + envKeys 从账本读出
+	const record = resolveExecutableSkillScriptEntry(config, "env-skill");
+	assert.equal(record?.authorization, "solidified");
+	assert.deepEqual(record?.envKeys, ["AAS_CLI_PASSPHRASE", "WEOA_TOKEN"]);
+	// 4) legacy 采纳记录回落分支：authorization=legacy、无 envKeys（env 声明只在固化契约里）
+	const state2 = await tmp();
+	const source2 = await tmp();
+	t.after(async () => { await rm(state2, { recursive: true, force: true }); await rm(source2, { recursive: true, force: true }); });
+	await mkdir(path.join(source2, "env-legacy-skill"), { recursive: true });
+	await writeFile(path.join(source2, "env-legacy-skill", "SKILL.md"),
+		"---\nname: env-legacy-skill\ndescription: 同款声明\nrequires-env: [AAS_CLI_PASSPHRASE]\n---\n\n# env-legacy-skill\n\n正文。\n");
+	await writeFile(path.join(source2, "env-legacy-skill", "script.sh"), "echo env-legacy-ok\n");
+	const config2 = fakeConfig(state2);
+	assert.match(await installSkill(config2, source2), /装好了/);
+	const legacyPreview = solidifyInstalledSkill(config2, "env-legacy-skill");
+	// 4b) 未声明 env 的 skill（SKILL_MD 标准形态）预览零新增文案（回归：旧行为不变）
+	await mkdir(path.join(source2, "plain-skill"), { recursive: true });
+	await writeFile(path.join(source2, "plain-skill", "SKILL.md"), SKILL_MD("plain-skill"));
+	await writeFile(path.join(source2, "plain-skill", "script.sh"), "echo plain-ok\n");
+	// source2 根下已有 env-legacy-skill 子目录——定位歧义，直接传 skill 目录安装。
+	assert.match(await installSkill(config2, path.join(source2, "plain-skill")), /装好了/);
+	assert.doesNotMatch(await skillCommand({ listSkills: () => [] } as never, config2).execute(ctx, "/skill solidify plain-skill"), /声明所需 env/);
+	// 5) legacy 采纳：同款 SKILL.md 声明不入 legacy 记录（env 声明只随固化入账）
+	await writeFile(path.join(state2, "config.json"), JSON.stringify({
+		reflection: { state: { "u:legacy": { adopted: [{ name: "env-legacy-skill", scriptHash: legacyPreview.scriptHash }] } } },
+	}));
+	const legacyRecord = resolveExecutableSkillScriptEntry(config2, "env-legacy-skill");
+	assert.equal(legacyRecord?.authorization, "legacy");
+	assert.equal(legacyRecord?.envKeys, undefined, "legacy 采纳记录不带 envKeys（执行端零新增校验）");
+	assert.equal(legacyRecord?.script, "echo env-legacy-ok\n");
+});
+
 test("入口优先级与歧义：根目录 script.sh 恒优先；scripts/ 多 .py 无 cli.py 不认；唯一非 cli .py 可认", async (t) => {
 	const state = await tmp();
 	const source = await tmp();
