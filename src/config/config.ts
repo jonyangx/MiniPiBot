@@ -205,6 +205,12 @@ export interface AppConfig {
 	repoDir: string;
 	/** /update 拉取的远端 ref（origin/<updateRef>） */
 	updateRef: string;
+	/**
+	 * BRD-042 R5：/update 保留 devDependencies（本机兼做开发机时 npm ci 不带 --omit=dev，
+	 * tsc 不被清掉）。config.json update.preserveDevDependencies / env MINIPIBOT_UPDATE_PRESERVE_DEV；
+	 * 与 selfRepair.enabled 的并集在 sourceUpdateDeps 单点合成。需重启。
+	 */
+	updatePreserveDevDependencies: boolean;
 	/** 命令审批模式：admin = 管理员单聊白名单外命令转三级审批；off = 维持纯白名单拒绝 */
 	approvalMode: "off" | "admin";
 	/** 审批待批 TTL（毫秒）：企微对话节奏下 60s 过紧（60s sweeper 清除后 /approve 落入「没有待批准」），默认 5 分钟 */
@@ -681,6 +687,9 @@ export function loadConfig(): AppConfig {
 			defaultHardDeny(platformId()).join(",")),
 		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", resolveDefaultRepoDir(process.cwd()))),
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
+		// BRD-042 R5：/update dev 依赖保留形态开关（env > .env > config.json > 默认 false；
+		// 仅读本键——与 selfRepair.enabled 的并集在 sourceUpdateDeps 单点合成）。
+		updatePreserveDevDependencies: layeredBool("MINIPIBOT_UPDATE_PRESERVE_DEV", "update", "preserveDevDependencies", false),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
 			.split(",")
 			.map((s) => s.trim())

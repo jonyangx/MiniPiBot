@@ -468,6 +468,29 @@ test("approval.resume：schema 类型错误 fail-closed；loadConfig 三层（�
 	});
 });
 
+test("update.preserveDevDependencies（BRD-042 R5）：schema 布尔类型 fail-closed；loadConfig 三层（默认 false / config.json true / env=1）", (t) => {
+	const dir = tmp(t);
+	// 合法：布尔开关（true/false 均通过）。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ update: { preserveDevDependencies: true } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ update: { preserveDevDependencies: false } }));
+	assert.deepEqual(validateConfigJson(dir), []);
+	// 非法：非布尔类型报错（fail-closed：config.json 带坏键启动被拒）。
+	fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ update: { preserveDevDependencies: "yes" } }));
+	assert.match(validateConfigJson(dir).join(""), /update\.preserveDevDependencies/);
+	// 分层：缺省 false / config.json true / env=1 true（显式 env 永远赢）。
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	withEnv(t, { MINIPIBOT_STATE_DIR: dir, MINIPIBOT_UPDATE_PRESERVE_DEV: undefined, MINIPIBOT_SELF_REPAIR: undefined }, () => {
+		fs.writeFileSync(path.join(dir, "config.json"), "{}");
+		assert.equal(loadConfig().updatePreserveDevDependencies, false, "无配置默认 false（部署口径 --omit=dev）");
+		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ update: { preserveDevDependencies: true } }));
+		assert.equal(loadConfig().updatePreserveDevDependencies, true, "config.json 层生效");
+		withEnv(t, { MINIPIBOT_STATE_DIR: dir, MINIPIBOT_UPDATE_PRESERVE_DEV: "1" }, () => {
+			assert.equal(loadConfig().updatePreserveDevDependencies, true, "env=1 同效");
+		});
+	});
+});
+
 test("validateConfigJson：BRD-008 C 批新段（browser/desktop/mcp 扩展键/connectors/remote/media/platform/schedule）fail-closed", (t) => {
 	const dir = tmp(t);
 	// 合法：全部新段恰达边界值。

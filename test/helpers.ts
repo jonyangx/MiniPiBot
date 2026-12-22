@@ -40,7 +40,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		selfRepair: { enabled: false, timeoutMs: 1_200_000, bootTimeoutS: 30, reviewTtlMs: 900_000, dailyQuota: 3, cooldownDays: 7, maxPerFingerprint: 2, verifyTimeoutS: 60, strictProtectedDeny: false, selfApplyMode: "patch-only" },
 		verify: { checks: [], fixAttempts: 2, checkTimeoutMs: 300_000 },
 		logMaxBytes: 100 * 1024 * 1024, logFiles: 3, tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
-		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main",
+		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main", updatePreserveDevDependencies: false,
 		a2aAgents: [],
 	a2aServerPort: 0,
 	a2aServerBind: "127.0.0.1",
