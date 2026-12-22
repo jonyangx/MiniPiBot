@@ -289,6 +289,34 @@ export interface SolidifyOutcome {
 	entry?: SkillScriptEntry;
 }
 
+/** 固化执行通道（免审批）段落的幂等锚点：SKILL.md 含此标记即视为已写入，不再重复追加。 */
+const SOLIDIFY_EXEC_CHANNEL_MARKER = "<!-- minipibot-solidify:adopted-exec-channel -->";
+
+/**
+ * 固化执行通道（免审批）说明段落（/skill solidify 授权时自动追加到 SKILL.md）：
+ * 固定脚本经宿主工具 run_adopted_skill 免审批直达（子命令与参数放 args 数组逐项直传），
+ * 明确禁止 run_shell_script 包装执行——包装会重新触发审批卡。
+ */
+function solidifyExecChannelSection(name: string, entry: string): string {
+	return [
+		"",
+		"## 执行通道（免审批）",
+		"",
+		`本 skill 已固化（\`/skill solidify\`），固定脚本入口 \`${entry}\`。请用宿主工具 \`run_adopted_skill\` 执行该固定脚本，子命令与参数放 \`args\` 数组逐项直传（如 \`{"skillName":"${name}","args":["子命令","--参数","值"]}\`）。**不要**用 \`run_shell_script\` 包装执行——固化入口带参即可免审批直达，包装会重新触发审批卡。`,
+		"",
+		SOLIDIFY_EXEC_CHANNEL_MARKER,
+	].join("\n");
+}
+
+/** 幂等地把执行通道说明追加到已固化 skill 的 SKILL.md（已有锚点则跳过，不重复插入）。 */
+function ensureSolidifyExecChannel(config: AppConfig, name: string, entry: SkillScriptEntry): void {
+	const file = path.join(config.stateDir, "skills", name, "SKILL.md");
+	const text = fs.readFileSync(file, "utf8");
+	if (text.includes(SOLIDIFY_EXEC_CHANNEL_MARKER)) return;
+	const sep = text.endsWith("\n") ? "" : "\n";
+	fs.writeFileSync(file, text + sep + solidifyExecChannelSection(name, entry.relative) + "\n");
+}
+
 export function solidifyInstalledSkill(
 	config: AppConfig,
 	rawName: string,
@@ -305,11 +333,18 @@ export function solidifyInstalledSkill(
 	const prior = entries[name];
 	if (!opts?.expectedHash || !opts.authorizedBy) return { name, status: "preview", script, scriptHash, entry };
 	if (opts.expectedHash !== scriptHash) return { name, status: "drift", scriptHash };
-	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
+	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) {
+		// 已授权且内容一致（重复固化/旧固化记录重确认）：补写执行通道说明（幂等），已写过则跳过。
+		ensureSolidifyExecChannel(config, name, entry);
+		return { name, status: "already", scriptHash };
+	}
 	if (prior?.authorizedBy && !opts.refresh) return { name, status: "drift", scriptHash };
 	writeJsonAtomic(solidifiedPathOf(config), {
 		solidified: { ...entries, [name]: { scriptHash, source, authorizedBy: opts.authorizedBy, authorizedAt: Date.now() } },
 	});
+	// 固化授权后：SKILL.md 自动追加「执行通道（免审批）」段落——固定脚本经 run_adopted_skill
+	// 免审批直达，明确禁止 run_shell_script 包装（固化入口带参即可免审批，包装会重新触发审批）。
+	ensureSolidifyExecChannel(config, name, entry);
 	return { name, status: "solidified", scriptHash };
 }
 
