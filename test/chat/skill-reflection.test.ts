@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { fakeConfig } from "../helpers.ts";
-import { extractSkillScript, lastTurnTrace, readAdoptedScript, SkillReflection, type SkillProposal, type TurnTrace } from "../../src/chat/skill-reflection.ts";
+import { extractSkillScript, lastTurnTrace, parseSkillEnvKeys, readAdoptedScript, SkillReflection, type SkillProposal, type TurnTrace } from "../../src/chat/skill-reflection.ts";
 import { updateRuntimeSection } from "../../src/config/runtime-config.ts";
 import { platformId, scriptFileExt } from "../../src/infra/platform.ts";
 import { skillCommand } from "../../src/chat/commands.ts";
@@ -264,6 +264,30 @@ test("extractSkillScript: CRLF 草稿归一为 LF（采纳哈希随之稳定）"
 	assert.equal(extractSkillScript("```bash\r\necho hi\r\n```"), "echo hi");
 	assert.equal(extractSkillScript("```bash\r\nline1\r\nline2\r\n```"), "line1\nline2");
 	assert.equal(extractSkillScript("```sh\r\nuptime\r\n```"), "uptime");
+});
+
+/* ---------------- BRD-042 R1：固化 env 声明契约（SKILL.md frontmatter requires-env） ---------------- */
+
+test("parseSkillEnvKeys：两种形态/非法键忽略/至多 8 键/无 frontmatter 空（宽松不抛）", () => {
+	// 裸逗号形态与流序列形态等价
+	const fm = (line: string) => `---\nname: s\ndescription: d\n${line}\n---\n\n# 正文\n`;
+	assert.deepEqual(parseSkillEnvKeys(fm("requires-env: AAS_CLI_PASSPHRASE")), ["AAS_CLI_PASSPHRASE"]);
+	assert.deepEqual(parseSkillEnvKeys(fm("requires-env: AAS_CLI_PASSPHRASE,WEOA_TOKEN")), ["AAS_CLI_PASSPHRASE", "WEOA_TOKEN"]);
+	assert.deepEqual(parseSkillEnvKeys(fm("requires-env: [AAS_CLI_PASSPHRASE, WEOA_TOKEN]")), ["AAS_CLI_PASSPHRASE", "WEOA_TOKEN"]);
+	assert.deepEqual(parseSkillEnvKeys(fm("requires-env: [AAS_CLI_PASSPHRASE]")), ["AAS_CLI_PASSPHRASE"]);
+	// 非法键忽略（小写/数字开头/连字符/空段），不抛
+	assert.deepEqual(parseSkillEnvKeys(fm("requires-env: GOOD_KEY,bad-key,2BAD,GOOD_KEY2,,_OK")), ["GOOD_KEY", "GOOD_KEY2", "_OK"]);
+	// 至多 8 个有效键（去重 + 截断）
+	assert.deepEqual(
+		parseSkillEnvKeys(fm(`requires-env: ${["K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K1"].join(",")}`)),
+		["K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"],
+	);
+	// 无 frontmatter / 无该行 / 正文里的 requires-env（frontmatter 之外）不解析
+	assert.deepEqual(parseSkillEnvKeys("# 无 frontmatter\nrequires-env: X\n"), []);
+	assert.deepEqual(parseSkillEnvKeys("---\nname: s\n---\nrequires-env: X\n"), []);
+	assert.deepEqual(parseSkillEnvKeys("---\nname: s\nrequires-env2: X\n---\n"), []);
+	// 未闭合 frontmatter → 空数组（宽松）
+	assert.deepEqual(parseSkillEnvKeys("---\nrequires-env: X\n"), []);
 });
 
 test("adopt CRLF 草稿：提取归一 LF 落盘，pin=归一哈希，readAdoptedScript 命中", async (t) => {
