@@ -1,6 +1,8 @@
 import type { CommandTerminal } from "../../tools/coding-exec.ts";
+import { createHash } from "node:crypto";
 import type { InvocationReceipt } from "../agent/invocation-types.ts";
 import type { WorkspaceTaskPlan } from "./approval-envelope.ts";
+import { countScriptApprovals } from "./approval-stats.ts";
 import { spillResult } from "../infra/spillover.ts";
 import { MAX_SCRIPT_CHARS, type ScriptRepair, type ShellScriptResult } from "../../tools/script-shell.ts";
 import type { ExecutionSnapshot } from "../../tools/coding-backend.ts";
@@ -43,6 +45,8 @@ export interface ApprovalTelemetry {
 	recordReviewerAgreement(match: boolean): void;
 	recordFamilyDecision(family: string, workspaceRoot: string, approved: boolean): void;
 	familyCounts(family: string, workspaceRoot: string, windowMs: number): { approvals: number; denies: number };
+	/** BRD-042 R4：kind=script 批准终态埋点（sha = scriptApprovalHash(pending.command)）；每 pending 恰一次。 */
+	recordScriptApproval?(sha: string): void;
 	/** 返回审批统计摘要文案（供 /approvals stats 直接展示）。 */
 	summary?: (days?: number) => string;
 }
@@ -180,6 +184,13 @@ const NUMERIC_HINT = "\n\n快捷回复：1 = 批准本次 · 2 = 本会话放行
 /** 脚本保持换行/缩进（shell 语义），仅去首尾空白并截断到工具同款上限。 */
 export function normalizeScript(script: string): string {
 	return script.trim().slice(0, MAX_SCRIPT_CHARS);
+}
+
+/** BRD-042 R4：脚本审批内容身份（sha256，规范化与 pending 存储同源——normalizeScript）。
+ *  批准埋点（gate finishExecution）与卡尾查询（scriptApprovalUpgradeHint）共用，
+ *  防两侧规范化漂移导致计数与建议对不上同一份脚本。 */
+export function scriptApprovalHash(script: string): string {
+	return createHash("sha256").update(normalizeScript(script), "utf8").digest("hex");
 }
 
 /** 相对时间（落空文案用）：刚刚/N 分钟前/N 小时前/N 天前。 */
@@ -377,6 +388,15 @@ export function managedApprovalCard(action: string, why?: string, ttlMs = DEFAUL
 		+ `${NUM["0"]} ${OPT.deny} 取消：/deny ${approvalId ?? "<审批 ID>"}\n\n`
 		+ `${approvalIdLine(approvalId)}\n`
 		+ `${ICON.timer} ${Math.round(ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
+}
+
+/** BRD-042 R4 卡尾升格建议：同款脚本（同哈希）此前已批准 ≥1 次（即本次为第 2+ 次同款）→
+ *  追加到 why（1.1.0 hint 通道）后的建议文案；计数 0 → undefined（零新增文案，回归安全）。
+ *  N 卡禁止态的统计版信号（检测器版 = 1.1.0 solidifiedWrapperHint）。 */
+export function scriptApprovalUpgradeHint(stateDir: string, script: string): string | undefined {
+	const count = countScriptApprovals(stateDir, scriptApprovalHash(script));
+	if (count < 1) return undefined;
+	return `同款脚本此前已批准 ${count} 次——若是技能包装可 /skill solidify 后经 run_adopted_skill 免审批；命令族可 propose_plan 一族一票。`;
 }
 
 export function scriptApprovalCard(script: string, isRepair = false, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, sandboxNote?: string): string {

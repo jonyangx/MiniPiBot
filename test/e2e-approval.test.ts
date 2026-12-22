@@ -1,7 +1,9 @@
 /** 审批、技能采纳与宿主续跑的装配级验证。 */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { promisify } from "node:util";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
@@ -9,11 +11,13 @@ import path from "node:path";
 import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalOutcomeEvent } from "../src/chat/approval.ts";
+import { scriptApprovalHash } from "../src/chat/approval-cards.ts";
+import { ApprovalStats, countScriptApprovals } from "../src/chat/approval-stats.ts";
 import { createBotRuntime, type TurnSession } from "../src/agent/session.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
-import { readAdoptedScript, SkillReflection } from "../src/chat/skill-reflection.ts";
+import { readAdoptedScript, resolveExecutableSkillScriptEntry, SkillReflection, solidifyInstalledSkill } from "../src/chat/skill-reflection.ts";
 import { platformId, scriptFileExt } from "../src/infra/platform.ts";
 import { fakeConfig } from "./helpers.ts";
 import { WeComBotClient } from "../src/channel/wecom.ts";
@@ -123,6 +127,49 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 		assert.ok(executed?.result?.includes("approval-flow-ok"), "脚本输出经 modelResult 进结局 note（续跑轮模型总结的数据源）");
 		assert.equal(readFileSync(outputFile, "utf8"), isWin ? "approval-flow-ok\r\n" : "approval-flow-ok\n");
 		assert.equal(repairPrompts.length, 1);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: BRD-042 R4 同款脚本复批统计——首次批准后同款卡尾升格建议（solidify / propose_plan）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-approval-r4-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	// serve 同款遥测接法：ApprovalStats 实例直作 telemetry（结构兼容，含 R4 recordScriptApproval 埋点）。
+	const stats = new ApprovalStats({ stateDir: dir });
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		executeScript: async () => ({ status: "ok", text: "r4-done", exitCode: 0 }),
+		telemetry: stats,
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { script: string; goal?: string }) => Promise<{ content: { text: string }[] }>;
+		const script = "echo r4-sample";
+		// 首次：计数 0 → 零新增文案（回归安全；标记原因保持缺省「任意执行面」形态）
+		const first = await execute("id", { script, goal: "样例" });
+		assert.match(first.content[0].text, /想执行以下脚本，需要你的确认/);
+		assert.doesNotMatch(first.content[0].text, /同款脚本此前已批准/);
+		assert.match(first.content[0].text, /任意执行面/, "计数 0 时缺省标记原因不变");
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /脚本已执行完成/);
+		// 埋点闭环：gate 终态结算 → telemetry → approval-stats.json（记录即落盘）
+		const sha = scriptApprovalHash(script);
+		assert.equal(countScriptApprovals(dir, sha), 1, "批准终态恰计一次且已持久化");
+		// 第二次同款（scope once 不留授权）：卡尾出现升格建议，含可执行命令
+		const second = await execute("id", { script, goal: "样例" });
+		assert.match(second.content[0].text, /同款脚本此前已批准 1 次/);
+		assert.match(second.content[0].text, /\/skill solidify 后经 run_adopted_skill 免审批/);
+		assert.match(second.content[0].text, /propose_plan 一族一票/);
+		assert.equal(countScriptApprovals(dir, sha), 1, "仅出卡不计数（批准落地才计）");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
@@ -328,6 +375,99 @@ test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→
 		assert.match(result.content[0].text, /未找到可执行的已采纳脚本.*内容已被修改/);
 		assert.doesNotMatch(result.content[0].text, /tampered/, "漂移脚本不执行");
 	} finally { drifted.detach?.(); await drifted.session.dispose(); drifted.shutdown?.(); }
+});
+
+/**
+ * BRD-042 R1/R2 装配级（真实 resolveScript 缝：resolveExecutableSkillScriptEntry → 工具执行）：
+ * - R2（运行编号 6ceab423 实发）：运营者全文审阅并哈希钉死的固化脚本，正文含敏感 pattern
+ *   形态（.env 引用）→ 不再被重审（正常执行）；同一内容经 legacy 采纳记录 → 仍 DENIED。
+ * - R1（审批卡 #568 实发）：SKILL.md requires-env 声明键随固化入账——预览披露配置状态、
+ *   执行缺键 DENIED（含键名与 <stateDir>/.env 指引）、补齐后正常执行。
+ */
+test("e2e: BRD-042 R1/R2——固化 env 声明契约与固化正文敏感扫描精确化（solidify → run_adopted_skill）", async (t) => {
+	const execFileP = promisify(execFile);
+	const pythonAvailable = await execFileP("python3", ["--version"]).then(() => true, () => false);
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-brd042-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	// 6ceab423 形态：敏感 pattern 含 .env——固化正文按设计引用自己的凭据面。
+	config.sensitivePatterns = [".env"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key, isGroup: false, trust: "admin" } as never;
+
+	// 1) R2 shell 入口：solidified 正文含 .env 引用 → 正常执行（legacy 对照见下）
+	const shellSkill = path.join(dir, "skills", "mw-shell");
+	mkdirSync(shellSkill, { recursive: true });
+	writeFileSync(path.join(shellSkill, "SKILL.md"), "---\nname: mw-shell\ndescription: 读自己的凭据面\n---\n\n# mw-shell\n\n查询用。\n");
+	writeFileSync(path.join(shellSkill, "script.sh"), "echo shell reads .env creds\n");
+	const shellPreview = solidifyInstalledSkill(config, "mw-shell");
+	assert.match(await command.execute(ctx, `/skill solidify mw-shell ${shellPreview.scriptHash}`), /已授权/);
+	assert.equal(resolveExecutableSkillScriptEntry(config, "mw-shell")?.authorization, "solidified");
+
+	// 2) legacy 采纳记录：同款正文（.env 引用）→ 仍 DENIED（精确化只豁免 solidified）
+	const legacySkill = path.join(dir, "skills", "mw-legacy");
+	mkdirSync(legacySkill, { recursive: true });
+	writeFileSync(path.join(legacySkill, "SKILL.md"), "---\nname: mw-legacy\ndescription: d\n---\n\n# mw-legacy\n\n正文。\n");
+	writeFileSync(path.join(legacySkill, "script.sh"), "echo legacy reads .env creds\n");
+	const legacyHash = solidifyInstalledSkill(config, "mw-legacy").scriptHash!;
+	const configJsonPath = path.join(dir, "config.json");
+	const base = existsSync(configJsonPath) ? JSON.parse(readFileSync(configJsonPath, "utf8")) as Record<string, unknown> : {};
+	base.reflection = { state: { [key]: { adopted: [{ name: "mw-legacy", scriptHash: legacyHash }] } } };
+	writeFileSync(configJsonPath, JSON.stringify(base));
+	assert.equal(resolveExecutableSkillScriptEntry(config, "mw-legacy")?.authorization, "legacy");
+
+	// 3) R1 python 入口：requires-env 声明 + 正文 .env 引用（缺键先被 env 层拒，敏感层已豁免）
+	if (pythonAvailable) {
+		const pySkill = path.join(dir, "skills", "mw-py");
+		mkdirSync(path.join(pySkill, "scripts"), { recursive: true });
+		writeFileSync(path.join(pySkill, "SKILL.md"),
+			"---\nname: mw-py\ndescription: 声明 env 的固化技能\nrequires-env: [MPB_E2E_A2A_TOKEN]\n---\n\n# mw-py\n\n访问用。\n");
+		writeFileSync(path.join(pySkill, "scripts", "cli.py"),
+			"import os\nprint('token=' + os.environ.get('MPB_E2E_A2A_TOKEN', 'missing'))\nprint('config: .env (operator managed)')\n");
+		// 预览披露声明键与配置状态（缺键给 .env 指引）
+		const previewReply = await command.execute(ctx, "/skill solidify mw-py");
+		assert.match(previewReply, /声明所需 env：/);
+		assert.match(previewReply, /MPB_E2E_A2A_TOKEN（未配置——运营者将值写入 <stateDir>\/\.env 后重启生效）/);
+		const pyPreview = solidifyInstalledSkill(config, "mw-py");
+		assert.match(await command.execute(ctx, `/skill solidify mw-py ${pyPreview.scriptHash}`), /已授权/);
+	}
+
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_adopted_skill")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { skillName: string }) => Promise<{ content: { text: string }[] }>;
+		// R2：solidified 正文 .env 引用 → 正常执行，不再 DENIED
+		const shellResult = await execute("id", { skillName: "mw-shell" });
+		assert.match(shellResult.content[0].text, /已执行完成/);
+		assert.match(shellResult.content[0].text, /shell reads \.env creds/);
+		assert.doesNotMatch(shellResult.content[0].text, /DENIED/);
+		// R2 对照：legacy 同款正文 → 仍 DENIED（敏感扫描对非 solidified 全扫不变）
+		const legacyResult = await execute("id", { skillName: "mw-legacy" });
+		assert.match(legacyResult.content[0].text, /DENIED: 脚本命中敏感目标/);
+		if (pythonAvailable) {
+			// R1：声明键缺失 → DENIED 含键名与 .env 指引（敏感层已豁免——否则先返回敏感文案）
+			const denied = await execute("id", { skillName: "mw-py" });
+			assert.match(denied.content[0].text, /DENIED: 固化技能声明所需 env 键 MPB_E2E_A2A_TOKEN 未配置/);
+			assert.match(denied.content[0].text, /<stateDir>\/\.env/);
+			assert.doesNotMatch(denied.content[0].text, /敏感目标/);
+			assert.doesNotMatch(denied.content[0].text, /token=/, "缺键不执行");
+			// R1 补齐 + R2 python 路径：正文 .env 引用 + 键齐备 → 正常执行（env 值透传可见）
+			process.env.MPB_E2E_A2A_TOKEN = "e2e-token";
+			t.after(() => { delete process.env.MPB_E2E_A2A_TOKEN; });
+			const ok = await execute("id", { skillName: "mw-py" });
+			assert.match(ok.content[0].text, /已执行完成/);
+			assert.match(ok.content[0].text, /token=e2e-token/);
+			assert.match(ok.content[0].text, /config: \.env/);
+		}
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
 /**

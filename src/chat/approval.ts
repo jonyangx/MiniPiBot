@@ -26,6 +26,7 @@ import {
 	relativeTime,
 	renderManagedQuery,
 	renderPendingCard,
+	scriptApprovalHash,
 	shouldResumeOnApproval,
 	summaryCard,
 	type ApprovalGateOptions,
@@ -750,6 +751,11 @@ export class ApprovalGate {
 			this.store.recordExecution(pending, kind, { exitCode, terminal });
 			this.persistPendings();
 		}
+		// BRD-042 R4 同款脚本复批计数：finishExecution 是已批准 pending 的唯一终态结算点——
+		// decideSingle 认领后 run() 的 try/catch 两路互斥恰走一次、addAlways 失败路径提前 return
+		// 不再入 run；claim 已把 pending 移出待批队列，重复 /approve 只落空。deny/超时/被替换走
+		// settleWithoutRun 不经此处；重启恢复的已认领请求经 ApprovalStore 记 unknown 也不经此处。
+		if (pending.kind === "script") this.options.telemetry?.recordScriptApproval?.(scriptApprovalHash(pending.command));
 		this.emit(pending.chatKey, kind, pending, result, execution);
 	}
 

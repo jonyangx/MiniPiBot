@@ -599,6 +599,19 @@ export function pairingCommand(config: AppConfig): BotCommand {
 }
 
 /**
+ * BRD-042 R1：solidify 预览的 env 声明行——披露声明键与每键当前服务 env 配置状态（process.env
+ * 查询）；缺失键给「运营者将值写入 <stateDir>/.env 后重启生效」指引；无声明键返回空串（零新增文案）。
+ */
+function solidifyEnvPreviewLine(envKeys?: string[]): string {
+	if (!envKeys?.length) return "";
+	const parts = envKeys.map((key) =>
+		process.env[key] !== undefined
+			? `${key}（已配置）`
+			: `${key}（未配置——运营者将值写入 <stateDir>/.env 后重启生效）`);
+	return `声明所需 env：${parts.join("、")}`;
+}
+
+/**
  * /skill：skill 反思提案的处理（adopt/skip/never/list/install）+ skill 演化子命令（skill-evolution）。
  * 提案由 SkillReflection 主动推送给用户；adopt 批准草稿并启动后台构建；
  * 注入 evolution 时其子命令优先处理（返回 null 才回落 reflection 流程）。
@@ -637,8 +650,11 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 					if (outcome.status === "missing") return `${ICON.warn} 未找到 skill「${name}」的 SKILL.md。`;
 					if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有可固化的固定脚本。`;
 					if (outcome.status === "preview") {
+						// BRD-042 R1：声明键 + 每键配置状态随预览披露（无声明键 → 零新增文案）。
+						const envLine = solidifyEnvPreviewLine(outcome.envKeys);
 						return [
 							`固定脚本「${name}」（入口：${outcome.entry?.relative ?? "script"}）\n${formatApprovalCommand(outcome.script!)}`,
+							...(envLine ? [envLine] : []),
 							"授权后，管理员会话可按来源路径和脚本哈希复用此脚本。脚本可能读写文件、启动进程或访问网络。",
 							`确认授权 /skill solidify ${name} ${outcome.scriptHash}`,
 							`替换旧授权 /skill solidify ${name} ${outcome.scriptHash} --refresh`,

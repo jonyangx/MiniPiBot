@@ -5,11 +5,13 @@
  *  - 无素材不追加：日志/账本/git/记忆全无内容时文件保持干净
  *  - 容错路径：状态目录不存在/不可写/落在文件下 → 告警 + 退 0，不失败
  *  - 多日期追加：不同日期各一节，顺序追加
+ *  - 摩擦信号（BRD-042 R6）：三种契约行聚合计数入当日节 / 无契约行零噪声 / 同日重跑幂等 /
+ *    当日节先建摩擦后发时查重补入节尾 / 查重按节作用域（非末节不回插，他节 bullet 不误判）
  *  - 扫描守卫：脚本文本不得再出现 docs/brd/_digest 写路径（回归防线）
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -210,6 +212,158 @@ test("多日期追加：不同日期各一节、顺序追加、互不干扰", { 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+/**
+ * BRD-042 R6 摩擦信号 fixture：三种契约行 + 两类噪声行（INFO 级同 tag / 窗口外日期）+ 无关告警。
+ * 契约行 = src/infra/logger.ts 实际落盘形态："<ISO UTC> [WARN] [script] <tag> <JSON>"（对象 JSON.stringify，tag 与 { 间一空格）。
+ * 时间戳取 10:00–11:30 UTC：在 ±10h..+12h 时区偏移下均落在 $DATE 本地日窗口内（窗口按运行机时区换算 UTC 边界）。
+ */
+function frictionLogLines(day: string): string[] {
+  return [
+    `${day}T10:00:00.000Z [WARN] [script] sensitive-rejected {"layer":"script","pattern":".env","line":12}`,
+    `${day}T10:05:00.000Z [INFO] [script] sensitive-rejected {"layer":"args","pattern":".env","line":3}`,
+    `2026-12-19T10:00:00.000Z [WARN] [script] sensitive-rejected {"layer":"script","pattern":"shadow","line":1}`,
+    `${day}T10:10:00.000Z [WARN] [script] sensitive-rejected {"layer":"args","pattern":"shadow","line":40}`,
+    `${day}T10:15:00.000Z [WARN] [script] harddeny-rejected {"layer":"script","word":"dd"}`,
+    `${day}T11:20:00.000Z [WARN] [script] wrapper-redirected {"skill":"weoa-todo"}`,
+    `${day}T11:25:00.000Z [WARN] unrelated message`,
+  ];
+}
+
+const FRICTION_BULLET =
+  "- 摩擦信号：敏感拒绝 2 次（首个命中 pattern `.env`）/ 硬拒 1 次（词 `dd`）/ 包装改道 1 次（skill `weoa-todo`）——按判据自修或升格固化，勿逐条复卡。";
+
+test("摩擦信号采集：三种契约行聚合计数入当日节，噪声行不计，仅摩擦亦可成节", { ...skipUnless(canBash, "需要 bash") }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-"));
+  try {
+    makeState(dir, { logLines: frictionLogLines(DAY1) });
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo);
+    makeRepo(repo); // 干净仓库：无 git 素材，当日素材仅摩擦 bullet
+    const r = runScript(dir, repo, [DAY1]);
+    assert.equal(r.code, 0, `stderr: ${r.stderr}`);
+    assert.match(r.stdout, /已追加/);
+
+    const out = path.join(dir, "lessons.md");
+    assert.ok(existsSync(out), "仅摩擦素材也应创建 lessons.md");
+    const body = readFileSync(out, "utf8");
+    assert.ok(body.includes(`## ${DAY1}`), "应含当日小节标题");
+    assert.ok(body.includes(FRICTION_BULLET), `应含逐字模板 bullet（含首个 pattern/word/skill 采样），实际：\n${body}`);
+    assert.equal((body.match(/摩擦信号/g) ?? []).length, 1, "摩擦 bullet 恰一条");
+    assert.ok(!body.includes("日志错误/告警聚合"), "契约行不含错误关键词，不得混入其他素材条目");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("摩擦信号零噪声：日志无契约行时不产出摩擦 bullet", { ...skipUnless(canBash, "需要 bash") }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-"));
+  try {
+    makeState(dir, { logLines: ["2026-12-21T10:01:00.000Z [error] boom"] });
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo);
+    makeRepo(repo, { dirty: true });
+    const r = runScript(dir, repo, [DAY1]);
+    assert.equal(r.code, 0);
+    assert.match(r.stdout, /已追加/);
+    const body = readFileSync(path.join(dir, "lessons.md"), "utf8");
+    assert.ok(body.includes("日志错误/告警聚合"), "其他素材正常采集");
+    assert.ok(!body.includes("摩擦信号"), "三种事件皆零时不得出现摩擦 bullet");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("摩擦信号同日重跑幂等：不重复追加，文件逐字节一致", { ...skipUnless(canBash, "需要 bash") }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-"));
+  try {
+    makeState(dir, { logLines: ["2026-12-21T10:01:00.000Z [error] boom", ...frictionLogLines(DAY1)] });
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo);
+    makeRepo(repo, { dirty: true });
+
+    const r1 = runScript(dir, repo, [DAY1]);
+    assert.equal(r1.code, 0);
+    const first = readFileSync(path.join(dir, "lessons.md"), "utf8");
+    assert.equal((first.match(/摩擦信号/g) ?? []).length, 1, "首次恰一条 bullet");
+
+    const r2 = runScript(dir, repo, [DAY1]);
+    assert.equal(r2.code, 0);
+    assert.match(r2.stdout, /摩擦信号已记录，幂等跳过/);
+    const second = readFileSync(path.join(dir, "lessons.md"), "utf8");
+    assert.equal(second, first, "重跑后文件应逐字节一致");
+    assert.equal((second.match(/^## /gm) ?? []).length, 1, "重跑后仍只有一个小节");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("摩擦信号补入：当日节先建、摩擦后发 → 追加前查重补入节尾（不新增小节）", { ...skipUnless(canBash, "需要 bash") }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-"));
+  try {
+    const logPath = path.join(dir, "logs/minipibot.log");
+    makeState(dir, { logLines: ["2026-12-21T10:01:00.000Z [error] boom"] });
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo);
+    makeRepo(repo, { dirty: true });
+
+    // 首跑：仅错误素材，节内无摩擦 bullet
+    const r1 = runScript(dir, repo, [DAY1]);
+    assert.equal(r1.code, 0);
+    assert.ok(!readFileSync(path.join(dir, "lessons.md"), "utf8").includes("摩擦信号"));
+
+    // 当日稍后发生摩擦（埋点落日志），同日重跑 → 查重后补入当日节尾
+    appendFileSync(logPath, frictionLogLines(DAY1).join("\n") + "\n");
+    const r2 = runScript(dir, repo, [DAY1]);
+    assert.equal(r2.code, 0, `stderr: ${r2.stderr}`);
+    assert.match(r2.stdout, /摩擦信号已补入/);
+    const body = readFileSync(path.join(dir, "lessons.md"), "utf8");
+    assert.equal((body.match(/^## /gm) ?? []).length, 1, "补入不得新增小节");
+    assert.equal((body.match(/摩擦信号/g) ?? []).length, 1, "补入后恰一条 bullet");
+    assert.ok(body.trimEnd().endsWith(FRICTION_BULLET), "bullet 应位于当日节末尾");
+
+    // 第三跑：查重命中，不再补入
+    const r3 = runScript(dir, repo, [DAY1]);
+    assert.equal(r3.code, 0);
+    assert.match(r3.stdout, /摩擦信号已记录，幂等跳过/);
+    assert.equal(readFileSync(path.join(dir, "lessons.md"), "utf8"), body, "查重命中后文件不变");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("摩擦信号查重按节作用域：他节 bullet 不误判已记录，非末节当日不回插", { ...skipUnless(canBash, "需要 bash") }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-"));
+  try {
+    const logPath = path.join(dir, "logs/minipibot.log");
+    makeState(dir, {
+      logLines: [
+        "2026-12-21T10:01:00.000Z [error] boom-day1",
+        "2026-12-20T10:01:00.000Z [error] boom-day2",
+        ...frictionLogLines(DAY2),
+      ],
+    });
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo);
+    makeRepo(repo);
+
+    runScript(dir, repo, [DAY1]); // DAY1 节：仅错误素材（日志中尚无 DAY1 契约行）
+    runScript(dir, repo, [DAY2]); // DAY2 节：含 DAY2 摩擦 bullet（文件末节）
+    const body = readFileSync(path.join(dir, "lessons.md"), "utf8");
+    assert.equal((body.match(/^## /gm) ?? []).length, 2, "两日期各一节");
+    assert.equal((body.match(/摩擦信号/g) ?? []).length, 1, "仅 DAY2 节含 bullet");
+
+    // DAY1 当日发生摩擦，重跑 DAY1：DAY1 节内无 bullet（DAY2 节的 bullet 不得误判），
+    // 但 DAY1 节已非文件末节 → 不回插（当日记录已闭合）
+    appendFileSync(logPath, frictionLogLines(DAY1).join("\n") + "\n");
+    const r3 = runScript(dir, repo, [DAY1]);
+    assert.equal(r3.code, 0);
+    assert.match(r3.stdout, /非文件末节/);
+    assert.equal(readFileSync(path.join(dir, "lessons.md"), "utf8"), body, "非末节当日文件保持不变");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("扫描守卫：采集脚本不再写 docs/brd/_digest（改道后零残留）", { ...skipUnless(canBash, "需要 bash") }, () => {

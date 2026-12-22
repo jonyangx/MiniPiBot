@@ -153,8 +153,10 @@ export function hasAdoptedScriptPin(config: AppConfig, name: string): boolean {
 /* ---------------- 已安装 skill 固化（solidify）：脚本哈希 + 整包指纹 pin = 免审批执行的信任依据 ---------------- */
 
 /** 固化记录（skill-proposals.json solidified.<name>）。packageHash 可选：整包指纹钉
- * （2026-12-22 weoa-todo 实发缺口后新增）——旧账本无此键 → 仅入口哈希旧语义，行为不变。 */
-interface SolidifiedSkill { scriptHash: string; authorizedBy: string; authorizedAt: number; source: string; packageHash?: string }
+ * （2026-12-22 weoa-todo 实发缺口后新增）——旧账本无此键 → 仅入口哈希旧语义，行为不变。
+ * envKeys 可选（BRD-042 R1）：固化时从 SKILL.md frontmatter（requires-env）登记的所需 env 键
+ * ——旧账本无此键 → 执行端无 env 声明校验，行为不变。 */
+interface SolidifiedSkill { scriptHash: string; authorizedBy: string; authorizedAt: number; source: string; packageHash?: string; envKeys?: string[] }
 
 function solidifiedPathOf(config: AppConfig): string {
 	return path.join(config.stateDir, "skill-proposals.json");
@@ -343,6 +345,8 @@ export interface SolidifyOutcome {
 	script?: string;
 	/** 解析出的固定脚本入口（预览卡展示入口路径，python 入口执行语义见 resolveExecutableSkillScriptEntry）。 */
 	entry?: SkillScriptEntry;
+	/** BRD-042 R1：预览一并披露的 env 声明键（SKILL.md requires-env；无声明省略键）。 */
+	envKeys?: string[];
 }
 
 export function solidifyInstalledSkill(
@@ -357,9 +361,14 @@ export function solidifyInstalledSkill(
 	const current = installedScript(config, name);
 	if (!current) return { name, status: "no-script" };
 	const { script, scriptHash, source, entry } = current;
+	// BRD-042 R1（动机锚点：2026-12-22 审批卡 #568——weoa-todo 需要 AAS_CLI_PASSPHRASE，env 需求
+	// 当时无声明通道）：env 声明随固化入账——预览披露 + 执行前校验（见 executePythonSkillScript）。
+	const envKeys = readSkillEnvKeys(config, name);
 	const entries = readSolidified(config);
 	const prior = entries[name];
-	if (!opts?.expectedHash || !opts.authorizedBy) return { name, status: "preview", script, scriptHash, entry };
+	if (!opts?.expectedHash || !opts.authorizedBy) {
+		return { name, status: "preview", script, scriptHash, entry, ...(envKeys.length ? { envKeys } : {}) };
+	}
 	if (opts.expectedHash !== scriptHash) return { name, status: "drift", scriptHash };
 	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
 	if (prior?.authorizedBy && !opts.refresh) return { name, status: "drift", scriptHash };
@@ -368,8 +377,20 @@ export function solidifyInstalledSkill(
 	const packageHash = skillPackageFingerprint(path.join(config.stateDir, "skills", name));
 	const record: SolidifiedSkill = { scriptHash, source, authorizedBy: opts.authorizedBy, authorizedAt: Date.now() };
 	if (packageHash) record.packageHash = packageHash;
+	// envKeys 同口径：无声明省略键（旧账本读取侧 undefined → 执行端零新增校验）。
+	if (envKeys.length) record.envKeys = envKeys;
 	writeJsonAtomic(solidifiedPathOf(config), { solidified: { ...entries, [name]: record } });
 	return { name, status: "solidified", scriptHash };
+}
+
+/** BRD-042 R1：读 SKILL.md frontmatter 声明的 env 键（requires-env）。读取/解析失败按
+ * 未声明处理（宽松 fail-open——声明是引导层，不因此阻断固化本身）。 */
+function readSkillEnvKeys(config: AppConfig, name: string): string[] {
+	try {
+		return parseSkillEnvKeys(fs.readFileSync(path.join(config.stateDir, "skills", name, "SKILL.md"), "utf8"));
+	} catch {
+		return [];
+	}
 }
 
 /** 解析 SKILL.md frontmatter 的 name/description（宽松：仅取 yaml 头两个标量字段）。 */
@@ -385,6 +406,38 @@ export function parseSkillFrontmatter(text: string): { name?: string; descriptio
 		if (m[1] === "description" && !out.description) out.description = m[2].trim();
 	}
 	return out;
+}
+
+/** 固化 env 声明键上限（BRD-042 R1）：声明面有界——有效键去重后至多 8 个，超出丢弃。 */
+const MAX_SKILL_ENV_KEYS = 8;
+
+/**
+ * BRD-042 R1（动机锚点：2026-12-22 审批卡 #568——weoa-todo 需要 AAS_CLI_PASSPHRASE，env 需求
+ * 当时无声明通道，模型被迫为任意执行面包装 `export …`）：从 SKILL.md frontmatter 头部解析
+ * `requires-env:` 行声明的 env 键，把 env 需求变成固化契约的一部分（预览披露 + 入账 + 执行前校验）。
+ * 与 parseSkillFrontmatter（只取 name/description 两个标量字段）独立实现，不改动既有解析。
+ * 宽松解析不抛：容忍 `KEY1,KEY2` 与 `[KEY1, KEY2]` 两种形态；每键校验
+ * /^[A-Z_][A-Z0-9_]*$/，非法键忽略；无 frontmatter / 无该行 → 空数组。
+ */
+export function parseSkillEnvKeys(text: string): string[] {
+	if (!text.startsWith("---")) return [];
+	const end = text.indexOf("\n---", 3);
+	if (end < 0) return [];
+	const keys: string[] = [];
+	for (const line of text.slice(3, end).split("\n")) {
+		const m = /^requires-env:\s*(.*)$/.exec(line.trim());
+		if (!m) continue;
+		const raw = (m[1] ?? "").trim();
+		// [KEY1, KEY2] 流序列形态剥方括号；KEY1,KEY2 裸形态原样——两种都按逗号切分。
+		const body = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+		for (const key of body.split(",")) {
+			const k = key.trim();
+			if (!k || !/^[A-Z_][A-Z0-9_]*$/.test(k)) continue;
+			if (keys.length >= MAX_SKILL_ENV_KEYS || keys.includes(k)) continue;
+			keys.push(k);
+		}
+	}
+	return keys;
 }
 
 export interface InstalledSkillInfo { name: string; description: string }
@@ -415,6 +468,12 @@ export interface ExecutableSkillScript {
 	entry: SkillScriptEntry;
 	/** skill 根目录绝对路径（python 入口 cwd 约定：对齐运营者在 skill 根手动执行）。 */
 	skillRoot: string;
+	/** 授权来源（BRD-042 R2）：solidified = solidify 账本（运营者全文审阅 + 哈希/整包指纹钉）；
+	 * legacy = 历史采纳记录回落。执行端据此精确化正文敏感扫描（见 tools/script-shell.ts）。 */
+	authorization: "solidified" | "legacy";
+	/** BRD-042 R1：固化时登记的 env 声明键（SKILL.md requires-env；无声明省略键）——
+	 * python 入口 spawn 前逐键校验（见 executePythonSkillScript）。 */
+	envKeys?: string[];
 }
 
 /**
@@ -430,7 +489,8 @@ export function resolveExecutableSkillScriptEntry(config: AppConfig, name: strin
 		const authorization = readSolidified(config)[name];
 		if (!authorization?.authorizedBy || !Number.isFinite(authorization.authorizedAt)) {
 			const legacy = readAdoptedScriptRecord(config, name);
-			return legacy ? { script: legacy.script, source: legacy.source, entry: legacy.entry, skillRoot } : null;
+			// BRD-042 R2：授权来源随记录下发——legacy 走完整敏感扫描（精确化只豁免 solidified）。
+			return legacy ? { script: legacy.script, source: legacy.source, entry: legacy.entry, skillRoot, authorization: "legacy" } : null;
 		}
 		const current = installedScript(config, name);
 		if (!current || current.source !== authorization.source || current.scriptHash !== authorization.scriptHash) return null;
@@ -439,7 +499,16 @@ export function resolveExecutableSkillScriptEntry(config: AppConfig, name: strin
 		// 复查整包指纹，漂移即拒（引导重新 /skill solidify --refresh）；旧账本无 packageHash
 		// → 仅入口哈希旧语义，行为逐字节不变。
 		if (authorization.packageHash && skillPackageFingerprint(skillRoot) !== authorization.packageHash) return null;
-		return { script: current.script, source: current.source, entry: current.entry, skillRoot };
+		// envKeys 读取侧轻校验（账本宿主单写，此处只防手改/损坏形态进执行面）。
+		const envKeys = (authorization.envKeys ?? []).filter((k) => typeof k === "string" && /^[A-Z_][A-Z0-9_]*$/.test(k));
+		return {
+			script: current.script,
+			source: current.source,
+			entry: current.entry,
+			skillRoot,
+			authorization: "solidified",
+			...(envKeys.length ? { envKeys } : {}),
+		};
 	} catch {
 		return null;
 	}
