@@ -9,7 +9,7 @@ import { managedApprovalReply } from "./approval-cards.ts";
 import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
-import { adoptedSkillsPrompt, resolveExecutableSkillScriptEntry, type SkillReflection } from "./skill-reflection.ts";
+import { adoptedSkillsPrompt, hasInstalledScriptEntry, resolveExecutableSkillScriptEntry, type SkillReflection } from "./skill-reflection.ts";
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
@@ -22,7 +22,7 @@ import { createA2ATool, sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createOrcaExecTool } from "../../tools/orca-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
-import { createRunAdoptedSkillTool, createScriptShellTool } from "../../tools/script-shell.ts";
+import { createRunAdoptedSkillTool, createScriptShellTool, solidifiedWrapperHint } from "../../tools/script-shell.ts";
 import { createShellTaskTool, ShellTaskRunner, type ShellTaskStore } from "./shell-task.ts";
 import { type CodingBashGate, formatRollbackOutcome, type PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { WorkspaceStateManager } from "../../tools/workspace-state.ts";
@@ -458,10 +458,15 @@ export async function createChatResource(
 				timeoutMs: config.turnTimeoutMs,
 				sensitivePatterns: config.sensitivePatterns,
 				hardDeny: config.shellHardDeny,
-				onNeedsApproval: (script, goal) => approvalGate.request(
+				// #568 改道（2026-12-22）：固化纯包装 → 直接引导 run_adopted_skill 免审批；
+				// 复合/未固化 → hint 经 why 落卡「标记原因」（scriptApprovalCard 渲染，goal 不受污染）。
+				wrapperHint: (script) => solidifiedWrapperHint(script, (name) =>
+					resolveExecutableSkillScriptEntry(config, name) ? "solidified"
+						: hasInstalledScriptEntry(config, name) ? "installed" : null),
+				onNeedsApproval: (script, goal, why) => approvalGate.request(
 					gateMeta,
 					script,
-					{ kind: "script", goal },
+					{ kind: "script", goal, why },
 				),
 			}));
 			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。

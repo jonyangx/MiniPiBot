@@ -450,6 +450,19 @@ export function resolveExecutableSkillScript(config: AppConfig, name: string): s
 	return resolveExecutableSkillScriptEntry(config, name)?.script ?? null;
 }
 
+/**
+ * 已安装且有固定脚本入口、但未必已固化（#568 改道判定：installed 档提示 /skill solidify）。
+ * 判定单点复用 installedScript（不复制入口优先级逻辑）；skills 根缺失等 IO 异常按
+ * 「未安装」处理——本函数只服务改道提示层，fail-open 不抛出。
+ */
+export function hasInstalledScriptEntry(config: AppConfig, name: string): boolean {
+	try {
+		return installedScript(config, name) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
 /** 名称相似（避免改名变体重提同一类 skill）：相同、token 子集包含，或共享 ≥2 个词。 */
 function skillNamesSimilar(a: string, b: string): boolean {
 	const ta = a.toLowerCase().split("-").filter(Boolean);
