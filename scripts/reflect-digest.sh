@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # reflect-digest.sh — BRD 闭环第 1 步：只读采集 + 反思素材追加
 # 用法: scripts/reflect-digest.sh [YYYY-MM-DD]
-# 只读采集（日志错误/进化账本/git 状态/记忆变更），不调用 LLM、不写仓库；
+# 只读采集（日志错误/进化账本/git 状态/记忆变更/管线摩擦信号），不调用 LLM、不写仓库；
 # 当天对 MiniPiBot 有用的素材按天分节追加到 <stateDir>/lessons.md：
 #   - 每节 "## YYYY-MM-DD" + 素材条目，每天最多一节（同一天重跑幂等，不重复追加）
 #   - 无有用素材则不追加（文件保持干净）；文件不存在则创建
@@ -112,15 +112,94 @@ if [ -n "$MEM" ] || [ -n "$PROPOSALS" ]; then
   } >> "$MATERIAL"
 fi
 
-# 无素材 → 不追加，保持文件干净
-if [ ! -s "$MATERIAL" ]; then
+# 5. 管线摩擦信号（BRD-042 R6）：敏感拒绝/硬拒/包装改道事件回流当日分节
+#    埋点契约（tools/script-shell.ts log.warn）：
+#      [script] sensitive-rejected {"layer":"script"|"args","pattern":...,"line":N}
+#      [script] harddeny-rejected  {"layer":"script"|"args","word":...}
+#      [script] wrapper-redirected {"skill":...}
+#    行格式（src/infra/logger.ts）= "<ISO UTC> [WARN] <tag> <JSON>"（对象经 JSON.stringify，tag 与 { 间恰一空格）。
+#    窗口 = $DATE 的本地日 [00:00, 24:00)：logger 时间戳为 UTC，取本地日两端转 UTC 后对行首字段做字典序比较；
+#    GNU date 不可用（如 macOS BSD date）时退回 UTC 日期前缀匹配（归日偏差 ≤ 时区偏移，采集 fail-open 不丢节）。
+#    只扫当前日志文件：轮转到 .1..N 的旧窗口不回扫（隔日素材已在各自当日节归档）。
+#    三类皆零 → 不产出 bullet（零噪声）；当日节已存在时 bullet 走「追加前查重」独立补入（见下方幂等分支）。
+FRICTION_BULLET=""
+if [ -r "$LOG" ] && [ -s "$LOG" ]; then
+  WIN_S="" WIN_E=""
+  E0="$(date -d "${DATE} 00:00:00" +%s 2>/dev/null || true)"
+  if [ -n "$E0" ]; then
+    WIN_S="$(date -u -d "@${E0}" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)"
+    WIN_E="$(date -u -d "@$((E0 + 86400))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)"
+  fi
+  if [ -n "$WIN_S" ] && [ -n "$WIN_E" ]; then
+    FR="$(awk -v s="$WIN_S" -v e="$WIN_E" '$1 >= s && $1 < e' "$LOG" 2>/dev/null \
+      | grep -E '\[WARN\] \[script\] (sensitive-rejected|harddeny-rejected|wrapper-redirected) \{' || true)"
+  else
+    FR="$(grep -E "^${DATE}T.*\[WARN\] \[script\] (sensitive-rejected|harddeny-rejected|wrapper-redirected) \{" "$LOG" 2>/dev/null || true)"
+  fi
+  if [ -n "$FR" ]; then
+    SN="$(printf '%s\n' "$FR" | grep -c 'sensitive-rejected' || true)"
+    HN="$(printf '%s\n' "$FR" | grep -c 'harddeny-rejected' || true)"
+    RN="$(printf '%s\n' "$FR" | grep -c 'wrapper-redirected' || true)"
+    SEG=""
+    if [ "$SN" -gt 0 ] 2>/dev/null; then
+      SP="$(printf '%s\n' "$FR" | grep 'sensitive-rejected' | head -n1 | sed -n 's/.*"pattern":"\([^"]*\)".*/\1/p')"
+      if [ -n "$SP" ]; then SEG="敏感拒绝 ${SN} 次（首个命中 pattern \`${SP}\`）"; else SEG="敏感拒绝 ${SN} 次"; fi
+    fi
+    if [ "$HN" -gt 0 ] 2>/dev/null; then
+      HW="$(printf '%s\n' "$FR" | grep 'harddeny-rejected' | head -n1 | sed -n 's/.*"word":"\([^"]*\)".*/\1/p')"
+      SEG="${SEG:+${SEG}/ }硬拒 ${HN} 次$( [ -n "$HW" ] && printf '（词 `%s`）' "$HW" )"
+    fi
+    if [ "$RN" -gt 0 ] 2>/dev/null; then
+      RS="$(printf '%s\n' "$FR" | grep 'wrapper-redirected' | head -n1 | sed -n 's/.*"skill":"\([^"]*\)".*/\1/p')"
+      SEG="${SEG:+${SEG}/ }包装改道 ${RN} 次$( [ -n "$RS" ] && printf '（skill `%s`）' "$RS" )"
+    fi
+    [ -n "$SEG" ] && FRICTION_BULLET="- 摩擦信号：${SEG}——按判据自修或升格固化，勿逐条复卡。"
+  fi
+fi
+
+# 无素材 → 不追加，保持文件干净（摩擦 bullet 也算素材：仅摩擦亦可成节）
+SECTION_EXISTS=0
+if [ -f "$OUT" ] && grep -qE "^## ${DATE}([[:space:]]|$)" "$OUT" 2>/dev/null; then
+  SECTION_EXISTS=1
+fi
+
+# 当日节尚未存在：摩擦 bullet 并入主素材，随节首次落盘
+if [ -n "$FRICTION_BULLET" ] && [ "$SECTION_EXISTS" -eq 0 ]; then
+  printf '%s\n\n' "$FRICTION_BULLET" >> "$MATERIAL"
+fi
+
+if [ ! -s "$MATERIAL" ] && [ -z "$FRICTION_BULLET" ]; then
   echo "lessons: $DATE 无对 MiniPiBot 有用的素材，不追加"
   exit 0
 fi
 
-# 幂等：同一天已有小节则跳过（每天最多一个小节）
-if [ -f "$OUT" ] && grep -qE "^## ${DATE}([[:space:]]|$)" "$OUT" 2>/dev/null; then
-  echo "lessons: $DATE 已记录，幂等跳过"
+# 幂等：同一天已有小节则主素材跳过（每天最多一个小节）；
+# 摩擦 bullet 例外走「追加前查重」：当日节存在 ≠ 摩擦已记录（节先建、摩擦后发时补入节尾，不重复）。
+if [ "$SECTION_EXISTS" -eq 1 ]; then
+  if [ -n "$FRICTION_BULLET" ]; then
+    # 当日节正文（从 ^## $DATE 行到下一 ^## 行或文件尾），摩擦 bullet 查重只在本节内
+    SEC_BODY="$(sed -n "/^## ${DATE}\$/,/^## /p" "$OUT" 2>/dev/null | sed -e '1d' -e '/^## /,$d')"
+    if printf '%s\n' "$SEC_BODY" | grep -q '^- 摩擦信号：'; then
+      echo "lessons: $DATE 摩擦信号已记录，幂等跳过"
+    else
+      LASTHDR="$(grep -E '^## ' "$OUT" 2>/dev/null | tail -n1 || true)"
+      if printf '%s\n' "$LASTHDR" | grep -qE "^## ${DATE}([[:space:]]|$)"; then
+        if [ -n "$(tail -n1 "$OUT" 2>/dev/null)" ]; then
+          printf '\n' >> "$OUT" 2>/dev/null || true
+        fi
+        if printf '%s\n\n' "$FRICTION_BULLET" >> "$OUT" 2>/dev/null; then
+          echo "lessons: $DATE 摩擦信号已补入 -> $OUT"
+        else
+          echo "warn: lessons.md 摩擦信号追加失败: $OUT" >&2
+        fi
+      else
+        echo "lessons: $DATE 当日节非文件末节，摩擦信号跳过补入（当日记录已闭合）"
+      fi
+    fi
+  fi
+  if [ -s "$MATERIAL" ]; then
+    echo "lessons: $DATE 已记录，幂等跳过"
+  fi
   exit 0
 fi
 
