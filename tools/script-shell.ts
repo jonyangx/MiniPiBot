@@ -197,6 +197,24 @@ function textResult(text: string) {
 	return { content: [{ type: "text" as const, text }], details: undefined };
 }
 
+/** 固定入口参数透传上限（python 入口 argv 直传；单参长度对齐 bash.ts 4096 纪律）。 */
+const MAX_SKILL_ARGS = 16;
+const MAX_SKILL_ARG_CHARS = 4096;
+
+/** 参数透传形状校验（内容层敏感/硬拒扫描在 executePythonSkillScript 内与脚本同口径先行）。 */
+function validateSkillArgShape(args: unknown): { ok: true; argv: string[] } | { ok: false; text: string } {
+	if (args === undefined || args === null) return { ok: true, argv: [] };
+	if (!Array.isArray(args) || args.some((item) => typeof item !== "string")) {
+		return { ok: false, text: "REJECTED: args 必须是字符串数组——逐项作为固定脚本入口的 argv 直传，不经任何 shell 解释。" };
+	}
+	if (args.length > MAX_SKILL_ARGS) return { ok: false, text: `REJECTED: 固定脚本参数最多 ${MAX_SKILL_ARGS} 个。` };
+	for (const item of args) {
+		if (item.length > MAX_SKILL_ARG_CHARS) return { ok: false, text: `REJECTED: 单个参数超过 ${MAX_SKILL_ARG_CHARS} 字符上限。` };
+		if (item.includes("\0")) return { ok: false, text: "REJECTED: 参数包含 NUL 字符。" };
+	}
+	return { ok: true, argv: args };
+}
+
 /**
  * python 固定脚本入口执行（scripts/cli.py 形态 skill 的固定脚本，2026-12）。
  *
@@ -215,6 +233,7 @@ async function executePythonSkillScript(
 	opts: ShellScriptOptions,
 	target: ResolvedSkillScript & { source: string },
 	signal?: AbortSignal,
+	argv: readonly string[] = [],
 ): Promise<ShellScriptResult> {
 	if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: "脚本执行已中止。" };
 	const timeoutMs = opts.timeoutMs ?? 120_000;
@@ -224,6 +243,13 @@ async function executePythonSkillScript(
 	if (verdict === "reject-harddeny") return { status: "rejected", text: "FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" };
 	if (verdict === "reject-sensitive") return { status: "rejected", text: "DENIED: 脚本命中敏感目标（密钥/凭据文件），拒绝执行。" };
 	if (verdict === "reject") return { status: "rejected", text: `REJECTED: 脚本为空或超过长度上限（${MAX_SCRIPT_CHARS} 字符）。` };
+	// 参数内容层与脚本同口径先行（2026-12-21 实发：#568/#571 审批卡根因——CLI 型固化入口
+	// 带参无免审批通道，模型被迫改走 run_shell_script；现 args argv 直传，敏感/硬拒同样不可越）。
+	if (argv.length) {
+		const argVerdict = classifyScript(argv.join("\n"), opts);
+		if (argVerdict === "reject-harddeny") return { status: "rejected", text: "FORBIDDEN: 固定脚本参数命中硬拒绝清单（系统级破坏命令），任何配置都不能放行。" };
+		if (argVerdict === "reject-sensitive") return { status: "rejected", text: "DENIED: 固定脚本参数命中敏感目标（密钥/凭据文件），拒绝执行。" };
+	}
 	// 执行前内容复查：真实文件字节与解析层验证内容一致才执行（哈希 pin 仍以真实脚本文件为准）。
 	let fd: number;
 	try {
@@ -243,8 +269,8 @@ async function executePythonSkillScript(
 		fs.closeSync(fd);
 	}
 	try {
-		const spec = spawnSpec("python3", [target.source]);
-		log.info("[script] executing adopted python entry", { entry: target.entry?.relative, timeoutMs });
+		const spec = spawnSpec("python3", [target.source, ...argv]);
+		log.info("[script] executing adopted python entry", { entry: target.entry?.relative, args: argv.length, timeoutMs });
 		const { stdout, stderr } = await execFileP(spec.program, spec.args, {
 			cwd: target.skillRoot ?? opts.cwd,
 			env: mergeEnv(process.env, { LANG: process.env.LANG ?? "C.UTF-8" }),
@@ -361,6 +387,9 @@ export interface ResolvedSkillScript {
  *   返回对象带 python 入口 = 按真实文件 `python3` 执行（scripts/cli.py 形态，sibling import 依赖）；
  * - 执行复用全部护栏：敏感/硬拒扫描（命中即拒——采纳也不免除此二层）、门禁载体拒免审批、
  *   超时 SIGKILL、输出截断、临时文件即用即删（shell 路径）；
+ * - 参数透传（2026-12-21 #568/#571 审批卡实发修复）：CLI 型 python 入口支持 args 数组
+ *   argv 直传（≤16 个、单参 ≤4096、敏感/硬拒对参数同口径先行）；shell 方言内容
+ *   （固化 shell 入口/版本化围栏脚本）带参即拒——内容经平台 shell 执行，参数拼接即注入面。
  * - 注入范围与 run_shell_script 相同（管理员单聊 + 审批模式）；群聊/普通用户不注入。
  */
 export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & {
@@ -374,6 +403,7 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 		type: "object",
 		properties: {
 			skillName: { type: "string", description: "The name of an adopted skill (see /skill). Its fixed script runs without re-approval because the user reviewed and adopted it." },
+			args: { type: "array", items: { type: "string" }, description: "Optional CLI arguments passed verbatim to the skill's fixed script entry (python entries only; direct argv, no shell interpretation). E.g. [\"list\"] runs `python3 cli.py list`." },
 		},
 		required: ["skillName"],
 		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
@@ -384,6 +414,7 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 		description: "Execute a fixed script authorized through skill adoption, version activation, or explicit script approval. The stored script is hash-checked and still subject to sensitive-target and hard-deny checks.",
 		promptGuidelines: [
 			"用户已授权的 skill 固定脚本用 run_adopted_skill 执行（复查哈希）；脚本执行权限以宿主返回为准。",
+			"CLI 型固定脚本（python 入口）用 args 数组把子命令/参数原样传给入口（如 args: [\"list\"]），免审批直达；不要为此改走 run_shell_script。shell 方言固定脚本不支持带参。",
 			"固定脚本执行异常时，读取已审核的流程，结合错误输出定位原因；需要修改时用 run_shell_script 提交修订版重新审批，并验证重跑结果。保留已采纳脚本及其哈希。",
 			"已安装 Skill 的固定脚本需管理员通过 /skill solidify 审阅并确认指纹后使用；提示型 Skill 按其 SKILL.md 流程处理。",
 			"skill 脚本输出仅供你分析：回复用户只给关键摘要，不要返回原始 JSON/Markdown 原文，也不要展示临时结果或中间文件。",
@@ -393,6 +424,9 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
 			const name = String((params as { skillName?: unknown }).skillName ?? "").trim();
 			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
+			const argShape = validateSkillArgShape((params as { args?: unknown }).args);
+			if (!argShape.ok) return textResult(argShape.text);
+			const argv = argShape.argv;
 			const resolved = await opts.resolveVersion?.(name);
 			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
 			// 版本化脚本恒为 shell 方言内容（反思围栏提取）；对象形态仅来自 resolveScript（固化/采纳解析）。
@@ -417,8 +451,15 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 			const pythonTarget = record && typeof record !== "string" && record.entry?.kind === "python" && record.source
 				? record as ResolvedSkillScript & { source: string }
 				: undefined;
+			// shell 方言内容（固化 shell 入口/版本化围栏脚本）不接受参数透传：内容写 tmp 经平台
+			// shell 执行，参数拼接即注入面——fail-closed 拒并给出路径；仅 python 入口 argv 直传。
+			if (argv.length && !pythonTarget) {
+				return textResult(
+					"REJECTED: 该 skill 的固定脚本是 shell 方言内容，不支持参数透传（拼接注入面拒绝）。CLI 型 skill 请迁移为 scripts/ python 入口形态；确需带参 shell 命令用 run_shell_script 走显式审批。",
+				);
+			}
 			const result = pythonTarget
-				? await executePythonSkillScript(opts, pythonTarget, signal)
+				? await executePythonSkillScript(opts, pythonTarget, signal, argv)
 				: await executeShellScript(opts, script, signal);
 			return textResult((await opts.onOutcome?.(name, script, result, started, resolved?.version) ?? result).text);
 		},

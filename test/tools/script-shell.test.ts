@@ -204,7 +204,7 @@ test("run_adopted_skill: 写门禁载体拒执行（BRD-035 R4 免审批不覆�
 
 /** skill 工具调用 helper（run_adopted_skill 参数是 skillName）。 */
 type SkillLoose = { content: Array<{ type: string; text: string }> };
-function callSkill(tool: ToolDefinition, params: { skillName: string }): Promise<string> {
+function callSkill(tool: ToolDefinition, params: { skillName: string; args?: unknown }): Promise<string> {
 	return (tool.execute as unknown as (id: string, p: unknown) => Promise<SkillLoose>)("id", params)
 		.then((r) => r.content[0]?.text ?? "");
 }
@@ -315,4 +315,69 @@ test("run_adopted_skill: python 入口敏感/硬拒扫描同口径（采纳不�
 		resolveScript: () => ({ script: hardDenyScript, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cli2), skillRoot: root2 }),
 	});
 	assert.match(await callSkill(hardDeny, { skillName: "weoa-like" }), /FORBIDDEN/);
+});
+
+/* ---------------- 固定入口参数透传（2026-12-21 实发：#568/#571 审批卡——CLI 型固化 skill 带参无免审批通道） ---------------- */
+
+test("run_adopted_skill: python 入口 args argv 直传（不经 shell 解释、无审批环节）", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	// 回显 argv 并含 shell 元字符——经 argv 直传应原样打印而非被解释执行。
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "import sys\nprint('argv=' + ' '.join(sys.argv[1:]))\n");
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),
+	});
+	const out = await callSkill(tool, { skillName: "weoa-like", args: ["list", "--json", "a|b;`echo injected`"] });
+	assert.match(out, /已执行完成/);
+	assert.match(out, /argv=list --json a\|b;`echo injected`/, "argv 原样到达脚本，元字符未被 shell 解释");
+});
+
+test("run_adopted_skill: shell 方言固定脚本带参即拒（拼接注入面 fail-closed，无参语义不变）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveScript: () => "echo shell-fixed",
+	});
+	assert.match(
+		await callSkill(tool, { skillName: "sh-skill", args: ["list"] }),
+		/REJECTED: .*不支持参数透传/,
+	);
+	assert.match(await callSkill(tool, { skillName: "sh-skill" }), /shell-fixed/, "无参执行既有语义不变");
+});
+
+test("run_adopted_skill: args 形状/条数/长度/NUL 校验 fail-closed", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({ ...shellOpts(dir), resolveScript: () => null });
+	assert.match(await callSkill(tool, { skillName: "x", args: "list" }), /REJECTED: args 必须是字符串数组/);
+	assert.match(await callSkill(tool, { skillName: "x", args: [1] }), /REJECTED: args 必须是字符串数组/);
+	assert.match(await callSkill(tool, { skillName: "x", args: Array<string>(17).fill("a") }), /最多 16 个/);
+	assert.match(await callSkill(tool, { skillName: "x", args: ["x".repeat(4097)] }), /4096 字符上限/);
+	assert.match(await callSkill(tool, { skillName: "x", args: ["a\0b"] }), /NUL/);
+});
+
+test("run_adopted_skill: python 入口参数敏感/硬拒与脚本同口径先行", async (t) => {
+	if (!pythonAvailable) return t.skip("python3 不可用，跳过 python 入口执行用例");
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { skillRoot, cliPath, script } = makePythonSkill(dir, "import sys\nprint('ran:' + ' '.join(sys.argv[1:]))\n");
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		// 注：不用 ".env" pattern——makePythonSkill 基模板含 os.environ（子串 ".env"），脚本层会先于参数层命中。
+		sensitivePatterns: ["auth.json"],
+		hardDeny: ["dd"],
+		resolveScript: () => ({ script, entry: { relative: "scripts/cli.py", kind: "python" }, source: realpathSync(cliPath), skillRoot }),
+	});
+	assert.match(
+		await callSkill(tool, { skillName: "s", args: ["--path", "/home/jonyang/.minipibot/auth.json"] }),
+		/DENIED: 固定脚本参数命中敏感目标/,
+	);
+	assert.match(
+		await callSkill(tool, { skillName: "s", args: ["dd", "if=/dev/zero"] }),
+		/FORBIDDEN: 固定脚本参数命中硬拒绝清单/,
+	);
+	assert.match(await callSkill(tool, { skillName: "s", args: ["list"] }), /ran:list/, "正常参数仍放行执行");
 });
