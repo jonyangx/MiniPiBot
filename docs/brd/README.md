@@ -56,6 +56,7 @@
 | [039](039-code-vs-orca-routing.md) | `/code` 与 Orca 编排编码任务区分与路由优化 | 已实现 2026-12-21 | P0+P1（R1–R6）全量落地：英文紧凑徽章 `[local:*]`/`[orca]`、三分流规则（claude 推荐+2选1）、`/orca` 只读命令（保留全部 orca skill）、无参 `/code status` 聚合、锁忙分流与双 Claude 差异自检 |
 | [040](040-code-task-tracking.md) | `/code` 编码任务执行进度跟踪与监控优化 | 已实现 2026-12-21 | P0+P1（R1–R8）全量落地：`ActiveCodingTracker`、只读旁路防队列自锁、企微 8min 流防过期切 `pushMarkdown`、节流+计数+三阶段打点、外部引擎 `lite` 记录、按需 Watcher 与 `--bg` 后台模式 |
 | [041](041-orca-clarification-delivery.md) | Orca 澄清卡内容完整化与企微可靠送达（根因修复） | 已实现 2026-12-21 | P0+P1（R1–R7）全量落地：payload 全量提取、码点安全 3500B 分片、毒丸隔离与续传去重、任务级 `originChatKey` 隔离、基线提醒、按需 `gate-list`/`request-show`/`worker-read` 补拉、三态诊断与 `router.note` 回注 |
+| [042](042-approval-pipeline-friction.md) | 授权-执行管线第一性优化（审批摩擦治理与固化通道完整性） | P0 基线已实现（1.1.0） | 整包指纹钉/判据披露/包装改道/断头路守卫随 1.1.0 落地；R1 env 声明契约、R2 固化自有凭据面精确化待拍板（§5 D1–D3）；R3 三账本统一建议独立立项 |
 
 ## 编号与文件约定
 
@@ -63,5 +64,5 @@
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
 - **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
-- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **042**。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **043**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。
