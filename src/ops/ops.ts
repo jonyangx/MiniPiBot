@@ -85,7 +85,10 @@ export function readAppVersion(repoDir: string): string {
 export function sourceUpdateDeps(config: AppConfig, compiledExecutable?: string): Pick<OpsDeps, "repoDir" | "updateRef" | "stateDir" | "compiledExecutable" | "preserveDevDependencies"> {
 	return {
 		repoDir: config.repoDir, updateRef: config.updateRef, stateDir: config.stateDir, compiledExecutable,
-		preserveDevDependencies: config.selfRepair.enabled,
+		// BRD-042 R5：dev 依赖保留 = selfRepair 既有口径 ∪ update.preserveDevDependencies /
+		// MINIPIBOT_UPDATE_PRESERVE_DEV——本机兼做开发机时 /update 的 npm ci 不再以
+		// --omit=dev 清掉 devDependencies（tsc 消失，2026-12-22 两次实发）。
+		preserveDevDependencies: config.selfRepair.enabled || config.updatePreserveDevDependencies,
 	};
 }
 

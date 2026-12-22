@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { copyOpsScripts, parseSystemCommand, readAppVersion, runRestart, runUpdate, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
+import { copyOpsScripts, parseSystemCommand, readAppVersion, runRestart, runUpdate, sourceUpdateDeps, systemCommandReply, type OpsDeps } from "../../src/ops/ops.ts";
+import { loadConfig } from "../../src/config/config.ts";
 import {
 	beginPendingUpdateBoot, confirmPendingUpdateBoot, fileStamp, newUpdateTransaction, readPendingUpdateBoot,
 	recoverInterruptedUpdate, updateBinStage, updateRepoStage, writeUpdateTransaction,
@@ -238,6 +239,64 @@ test("runUpdate: 完整流程 fetch → reset → npm ci → 重启", async () =
 	} finally {
 		cleanup();
 	}
+});
+
+test("runUpdate BRD-042 R5：dev 依赖形态开关——config.json 键/env 开启 → npm ci --include=dev；缺省 --omit=dev 不变", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-ops-devdeps-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const repoDir = path.join(root, "repo");
+	mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+	// loadConfig 读真实 env（含 MINIPIBOT_STATE_DIR）——快照/还原；场景态显式指向临时目录，绝不触真实 ~/.minipibot。
+	const envKeys = ["MINIPIBOT_STATE_DIR", "MINIPIBOT_UPDATE_PRESERVE_DEV", "MINIPIBOT_SELF_REPAIR"];
+	const saved: Record<string, string | undefined> = {};
+	for (const k of envKeys) saved[k] = process.env[k];
+	t.after(() => {
+		for (const k of envKeys) {
+			if (saved[k] === undefined) delete process.env[k];
+			else process.env[k] = saved[k]!;
+		}
+	});
+	let seq = 0;
+	/** 场景执行：真实 loadConfig → sourceUpdateDeps（并集单点）→ runUpdate，返回 npm ci argv。 */
+	const npmArgsFor = async (configDoc: Record<string, unknown> | undefined, env: Record<string, string>): Promise<{ preserve: boolean | undefined; args: string[] }> => {
+		const stateDir = path.join(root, `state-${++seq}`);
+		mkdirSync(stateDir, { recursive: true });
+		if (configDoc) writeFileSync(path.join(stateDir, "config.json"), JSON.stringify(configDoc));
+		delete process.env.MINIPIBOT_UPDATE_PRESERVE_DEV;
+		delete process.env.MINIPIBOT_SELF_REPAIR;
+		process.env.MINIPIBOT_STATE_DIR = stateDir;
+		for (const [k, v] of Object.entries(env)) process.env[k] = v;
+		const deps = sourceUpdateDeps({ ...loadConfig(), repoDir }, undefined);
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		const reply = await runUpdate({
+			...deps,
+			run: fakeRun({ head: "aaa", remote: "bbb", calls }),
+			installRuntime: async () => "Pi 1.6.1",
+			restart: () => {},
+		});
+		assert.match(reply, /更新完成/);
+		const npm = calls.find((c) => c.cmd === "npm");
+		assert.ok(npm, "npm ci 已执行");
+		return { preserve: deps.preserveDevDependencies, args: npm.args };
+	};
+	// 缺省：部署口径 --omit=dev 不变（无 config.json 键、无 env）
+	const byDefault = await npmArgsFor(undefined, {});
+	assert.equal(byDefault.preserve, false);
+	assert.ok(byDefault.args.includes("--omit=dev"), "缺省 npm ci --omit=dev");
+	assert.ok(!byDefault.args.includes("--include=dev"));
+	// config.json 新键开启 → --include=dev（含 schema 放行：带新键的 config.json 不拒启）
+	const viaConfig = await npmArgsFor({ update: { preserveDevDependencies: true } }, {});
+	assert.equal(viaConfig.preserve, true);
+	assert.ok(viaConfig.args.includes("--include=dev"), "新键开启 npm ci --include=dev");
+	assert.ok(!viaConfig.args.includes("--omit=dev"));
+	// env=1 同效（config.json 无该键）
+	const viaEnv = await npmArgsFor(undefined, { MINIPIBOT_UPDATE_PRESERVE_DEV: "1" });
+	assert.equal(viaEnv.preserve, true);
+	assert.ok(viaEnv.args.includes("--include=dev"), "env=1 同效 npm ci --include=dev");
+	// 既有行为回归钉：selfRepair.enabled 单独开启仍保留 dev（并集语义不回退）
+	const viaSelfRepair = await npmArgsFor({ selfRepair: { enabled: true } }, {});
+	assert.equal(viaSelfRepair.preserve, true);
+	assert.ok(viaSelfRepair.args.includes("--include=dev"), "selfRepair 启用仍保留 dev（既有口径）");
 });
 
 test("runUpdate: npm ci 失败则报错不重启", async () => {
