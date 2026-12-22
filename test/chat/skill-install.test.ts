@@ -272,3 +272,32 @@ test("入口优先级与歧义：根目录 script.sh 恒优先；scripts/ 多 .p
 	assert.equal(uniquePreview?.entry?.relative, "scripts/tool.py");
 	assert.equal(uniquePreview?.entry?.kind, "python");
 });
+
+/* ---------------- 安装报告守卫：SKILL.md 引用非固定入口脚本（2026-12-22 orca orca-help 实发） ---------------- */
+
+test("安装报告：SKILL.md 引用非固定入口脚本出警告（2026-12-22 orca orca-help 断头路实发）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	// fixture：入口 scripts/cli.py + 包内存在但非固定入口的 scripts/orca-help；
+	// SKILL.md 照抄事故形态——指引模型运行 scripts/orca-help 查询。
+	await makeScriptsSource(source, "orca-help-trap", { "cli.py": "print('entry')\n", "orca-help": "echo help\n" });
+	await writeFile(
+		path.join(source, "orca-help-trap", "SKILL.md"),
+		"---\nname: orca-help-trap\ndescription: 引用非入口脚本\n---\n\n# orca-help-trap\n\n查询命令请运行本 skill 目录下的 scripts/orca-help。\n",
+	);
+	const report = await installSkill(fakeConfig(state), source);
+	assert.match(report, /固定脚本等待授权/, "固定入口 scripts/cli.py 仍提示等待授权");
+	assert.match(report, /SKILL\.md 引用 scripts\/orca-help——非固定入口：聊天内执行会走审批/);
+	// 对照：SKILL.md 只引用固定入口 → 报告零噪声，不出该警告行
+	const state2 = await tmp();
+	const source2 = await tmp();
+	t.after(async () => { await rm(state2, { recursive: true, force: true }); await rm(source2, { recursive: true, force: true }); });
+	await makeScriptsSource(source2, "clean-skill", { "cli.py": "print('entry')\n" });
+	await writeFile(
+		path.join(source2, "clean-skill", "SKILL.md"),
+		"---\nname: clean-skill\ndescription: 只引用入口\n---\n\n# clean-skill\n\n运行 scripts/cli.py 完成任务。\n",
+	);
+	const clean = await installSkill(fakeConfig(state2), source2);
+	assert.doesNotMatch(clean, /非固定入口/);
+});
