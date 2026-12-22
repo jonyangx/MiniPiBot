@@ -251,7 +251,13 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					m.text,
 					{ userid: m.fromUserid, isGroup: false },
 					admins,
-					{ ...opsDeps, restart: () => { restartQueued = true; restartRequested = true; } },
+					{
+						...opsDeps,
+						restart: () => { restartQueued = true; restartRequested = true; },
+						// 2026-12-22 实发：/update 全程静默 2 分钟（首帧 2 分钟后才发，企微侧
+						// 静默丢弃，用户误判未生效而重发）——步骤进度接入流式气泡，首帧秒回。
+						onStep: (stepName) => m.onProgress?.(`${ICON.retry} 更新进行中：${stepName}…`),
+					},
 				);
 				if (sysReply !== null) {
 					emitHook({ event: "command", text: m.text, chatKey: m.chatKey, isGroup: false });
