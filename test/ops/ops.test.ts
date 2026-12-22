@@ -372,6 +372,13 @@ function updateFixture(root: string) {
 				const output = args[1]!.slice("--outfile=".length);
 				writeFileSync(output, "candidate");
 				builds++;
+			} else if (args[1] === "pi") {
+				// 运行时安装经新产物子进程（自投递缺口收口）：经 node 执行产物 pi update
+				assert.equal(args[2], "update");
+				assert.equal(args[3], "--manifest");
+				assert.match(String(args[4]), /deploy[\\/]pi-runtime\.json$/);
+				assert.equal(args[5], "--in-update");
+				assert.match(String(args[0]), /minipibot(\.mjs)?$/);
 			} else {
 				// 冒烟：经 node 执行产物 help（产物是 node shebang JS，node 忽略 shebang）
 				assert.equal(args[1], "help");
@@ -470,10 +477,14 @@ test("runUpdate rolls back binaries, scripts, modules and runtime if restart dis
 	writeFileSync(path.join(installDir, "start.sh"), "old start");
 	writeFileSync(path.join(repoDir, "scripts", "start.sh"), "new start");
 	writeFileSync(path.join(repoDir, "scripts", "restart.sh"), "new restart");
-	deps.installRuntime = async (_dir, opts) => {
-		await opts?.beforeActivate?.();
-		switchRuntime(releaseTwo);
-		return "runtime ok";
+	// 运行时安装走新产物子进程（fake 即子进程）：指针切换在子进程内完成
+	const baseRun = deps.run!;
+	deps.run = async (cmd, args, timeout, cwd) => {
+		if (cmd === process.execPath && args[1] === "pi") {
+			switchRuntime(releaseTwo);
+			return { stdout: "runtime ok", stderr: "" };
+		}
+		return baseRun(cmd, args, timeout, cwd);
 	};
 	deps.verifyRestart = true;
 	deps.restart = async () => { throw new Error("failed dispatch"); };

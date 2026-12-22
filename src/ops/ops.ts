@@ -382,29 +382,45 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		if (stateDir && tx) {
 			step = "Pi 运行时与扩展";
 			const pending = tx;
-			steps.push(await (deps.installRuntime ?? installRuntime)(stateDir, {
-				update: true,
-				manifest: path.join(deps.repoDir, "deploy/pi-runtime.json"),
-				beforeActivate: async () => {
-					pending.runtimeMayHaveChanged = true;
-					pending.executableBackedUp = Boolean(executable && candidate);
-					writeUpdateTransaction(stateDir, pending);
-					if (executable && candidate) {
-						atomicReplace(candidate, executable);
-						// win32：.exe → .mjs 内容替换令既有计划任务 Command 失效，按新 XML 幂等重注册。
-						if (platformId() === "win32" && stateDir) {
-							const { refreshWindowsTask } = await import("./service-install.ts");
-							const refreshed = await refreshWindowsTask({ stateDir });
-							if (refreshed.code !== 0) steps.push(`${ICON.warn} 计划任务重注册失败：${refreshed.output}`);
-						}
-						const installDir = path.dirname(executable);
-						const scripts = opsScriptsForPlatform().filter((name) => pending.scripts?.[name] !== undefined);
-						const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);
-						if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
-						if (failed.length) steps.push(`${ICON.warn} 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
-					}
-				},
-			}));
+			if (candidate) {
+				// 自投递缺口收口（2026-12-22 实发：E404 修复已上 main，旧进程仍以内存态旧代码
+				// 执行运行时安装而失败——/update 的每一步必须用目标版本代码，修复自身才能随
+				// 本次 /update 生效）。新二进制在场：经新 dist 子进程安装（runMutation 登记
+				// worker，本进程死亡可被恢复逻辑收割）；--in-update 免锁免 pending 门——
+				// 运行时锁由本进程持有，pending 事务也是本进程所有。
+				pending.runtimeMayHaveChanged = true;
+				writeUpdateTransaction(stateDir, pending);
+				const installed = await runMutation(
+					process.execPath,
+					[candidate, "pi", "update", "--manifest", path.join(deps.repoDir, "deploy/pi-runtime.json"), "--in-update"],
+					NPM_TIMEOUT_MS + 120_000, deps.repoDir,
+				);
+				steps.push(installed.stdout.trim() || "Pi 运行时与扩展已安装");
+			} else {
+				// 无新二进制（同 HEAD 修复安装 / 部署位未解析）：进程内安装，行为不变。
+				steps.push(await (deps.installRuntime ?? installRuntime)(stateDir, {
+					update: true,
+					manifest: path.join(deps.repoDir, "deploy/pi-runtime.json"),
+				}));
+			}
+			// 二进制替换与运维脚本分发统一在运行时安装成功后执行（原 beforeActivate 主体）；
+			// 指针切换先行于替换的失败窗口由事务回滚覆盖（runtimeBefore / executableBefore）。
+			pending.executableBackedUp = Boolean(executable && candidate);
+			writeUpdateTransaction(stateDir, pending);
+			if (executable && candidate) {
+				atomicReplace(candidate, executable);
+				// win32：.exe → .mjs 内容替换令既有计划任务 Command 失效，按新 XML 幂等重注册。
+				if (platformId() === "win32" && stateDir) {
+					const { refreshWindowsTask } = await import("./service-install.ts");
+					const refreshed = await refreshWindowsTask({ stateDir });
+					if (refreshed.code !== 0) steps.push(`${ICON.warn} 计划任务重注册失败：${refreshed.output}`);
+				}
+				const installDir = path.dirname(executable);
+				const scripts = opsScriptsForPlatform().filter((name) => pending.scripts?.[name] !== undefined);
+				const { copied, failed } = copyOpsScripts(deps.repoDir, installDir, scripts);
+				if (copied.length) steps.push(`运维脚本已更新至 ${installDir}（${copied.join("、")}）`);
+				if (failed.length) steps.push(`${ICON.warn} 运维脚本复制失败：${failed.join("、")}（沿用旧版本，不影响本次更新）`);
+			}
 			pending.appStamp = appInstallStamp(deps.repoDir, executable);
 			pending.devDependencies = Boolean(deps.preserveDevDependencies);
 			log.info("[ops] update installed", { ref: deps.updateRef, revision: remote, steps: steps.join(" | ") });
