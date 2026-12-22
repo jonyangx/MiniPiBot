@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { classifyCommand, canonicalCommandParts, commandScopeMatches, createBashTool, globMatch, matchesAllowlist, matchesHardDeny, matchesReadOnly, matchesSensitive } from "../../tools/bash.ts";
+import { classifyCommand, canonicalCommandParts, commandScopeMatches, createBashTool, describeHardDenyHit, describeSensitiveHit, globMatch, matchesAllowlist, matchesHardDeny, matchesReadOnly, matchesSensitive } from "../../tools/bash.ts";
 import { defaultSensitive } from "../../tools/guard-defaults.ts";
 
 test("matchesAllowlist prefix and wildcard patterns", () => {
@@ -408,4 +408,50 @@ test("bash tool：只读命令不经 reviewer/审批直接执行（R5 验收）"
 
 test("host shell environment inspection requires explicit authorization", () => {
 	assert.equal(matchesReadOnly("printenv"), false);
+});
+
+/* ---------------- B2（2026-12-22 运行编号 6ceab423 实发）：拒绝判据披露 ----------------
+ * 事故：固化脚本被拒只报「DENIED: 脚本命中敏感目标」，不说哪个 pattern、哪一行，
+ * 排查需人工重放 classifyScript。describe*Hit = matches* 的定位形态，判定语义必须零漂移。 */
+
+test("describeSensitiveHit: 首个命中 pattern 与 1 基行号（多行脚本按最早命中位置）", () => {
+	// 两个 pattern 都命中时披露最早出现者（排查从上往下看）。
+	const script = "echo step1\ncat /srv/app/.env\nrm -rf x\nprint(open('credential'))\n";
+	const hit = describeSensitiveHit(script, ["credential", ".env"]);
+	assert.deepEqual(hit, { pattern: ".env", line: 2 }, "披露最早命中（.env 第 2 行），非清单顺序首个");
+	assert.deepEqual(describeSensitiveHit(script, [".env"]), { pattern: ".env", line: 2 });
+	assert.equal(describeSensitiveHit(script, ["id_rsa"]), undefined, "未命中返回 undefined");
+});
+
+test("describeSensitiveHit: dotfile 字母边界行号正确（os.environ 不命中、.env2 命中）", () => {
+	const patterns = [".env"];
+	// os.environ 的 ".env" 是 API 标识符子串——不命中（边界规则与 matchesSensitive 同源）。
+	assert.equal(describeSensitiveHit("x = os.environ.get('TOKEN')\n", patterns), undefined);
+	// 命中行号指向真实文件形态行，os.environ 行不干扰行号。
+	const script = "x = os.environ.get('X')\ncat /srv/.env2\necho done\n";
+	assert.deepEqual(describeSensitiveHit(script, patterns), { pattern: ".env", line: 2 });
+	// windows 分隔符归一双查同源：反斜杠路径同样披露。
+	assert.deepEqual(describeSensitiveHit("dir C:\\app\\.env", patterns, "windows"), { pattern: ".env", line: 1 });
+});
+
+test("describeHardDenyHit: 首个命中 argv 全词/basename（含 glob 后缀）", () => {
+	assert.deepEqual(describeHardDenyHit("nice dd if=/dev/zero of=x", ["dd"]), { word: "dd" });
+	assert.deepEqual(describeHardDenyHit("/sbin/mkfs.ext4 /dev/sda", ["mkfs*"]), { word: "mkfs.ext4" });
+	assert.deepEqual(describeHardDenyHit("shutdown -h now", ["reboot"]), undefined);
+	// argv 词撞 deny 词条同样披露（fail-closed 语义与 matchesHardDeny 一致）
+	assert.deepEqual(describeHardDenyHit("echo shutdown", ["shutdown"]), { word: "shutdown" });
+});
+
+test("describe*Hit 与 matches* 同一判定语义（有判据 ⟺ 有命中，零漂移守卫）", () => {
+	const sensitive = [".env", "id_rsa", "credential"];
+	const hardDeny = ["mkfs*", "dd", "shutdown"];
+	const samples = [
+		"echo ok", "cat /srv/.env", "x = os.environ.get('A')", "nice dd if=x of=y",
+		"/sbin/mkfs.ext4 /dev/sda", "sudo shutdown -h now", "print(open('.env.local'))",
+		"env_path = os.environ.get(\"X\")", "cat a..b.txt", "busybox mkfs.ext4 /dev/mmcblk0",
+	];
+	for (const s of samples) {
+		assert.equal(describeSensitiveHit(s, sensitive) !== undefined, matchesSensitive(s, sensitive), s);
+		assert.equal(describeHardDenyHit(s, hardDeny) !== undefined, matchesHardDeny(s, hardDeny), s);
+	}
 });

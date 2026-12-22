@@ -6,12 +6,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript } from "../../tools/script-shell.ts";
+import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript, solidifiedWrapperHint } from "../../tools/script-shell.ts";
 import { platformId } from "../../src/infra/platform.ts";
 
 /** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
 type LooseResult = { content: Array<{ type: string; text: string }> };
-const call = (tool: ToolDefinition, params: { script: string }): Promise<LooseResult> =>
+const call = (tool: ToolDefinition, params: { script: string; goal?: string }): Promise<LooseResult> =>
 	(tool.execute as unknown as (id: string, p: unknown) => Promise<LooseResult>)("id", params);
 const text = (r: LooseResult): string => r.content[0]?.text ?? "";
 
@@ -384,4 +384,146 @@ test("run_adopted_skill: python 入口参数敏感/硬拒与脚本同口径先�
 		/FORBIDDEN: 固定脚本参数命中硬拒绝清单/,
 	);
 	assert.match(await callSkill(tool, { skillName: "s", args: ["list"] }), /ran:list/, "正常参数仍放行执行");
+});
+
+/* ---------------- 拒绝判据披露与固化包装改道（2026-12-22 6ceab423 / #568 实发） ----------------
+ * B2 事故（6ceab423）：固化脚本被拒只报「DENIED: 脚本命中敏感目标」，不说哪个 pattern、哪一行。
+ * A2/H 事故（#568）：模型为已固化技能 weoa-todo 包装 export+python3 提交弹卡，本可经
+ * run_adopted_skill(weoa-todo, args:["list"]) 免审批直达。 */
+
+test("run_shell_script 拒绝文案披露 pattern 反引号与行号（多行脚本行号正确）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	let asked = 0;
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		sensitivePatterns: [".env", "credential"],
+		hardDeny: ["dd", "mkfs*"],
+		onNeedsApproval: async () => { asked++; return null; },
+	});
+	const out = text(await call(tool, { script: "echo step1\ncat /srv/app/.env\necho done" }));
+	assert.match(out, /DENIED: 脚本命中敏感目标（密钥\/凭据文件）：pattern `\.env` 第 2 行。拒绝执行。/);
+	// 行号随命中行变化（多行脚本）
+	const out2 = text(await call(tool, { script: "echo a\necho b\nprint(open('credential'))" }));
+	assert.match(out2, /DENIED: 脚本命中敏感目标（密钥\/凭据文件）：pattern `credential` 第 3 行。拒绝执行。/);
+	assert.equal(asked, 0, "敏感命中不出审批卡");
+});
+
+test("FORBIDDEN 拒绝文案披露命中词（全词与 glob 后缀）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		hardDeny: ["dd", "mkfs*"],
+		onNeedsApproval: async () => null,
+	});
+	const out = text(await call(tool, { script: "echo prep\nnice dd if=/dev/zero of=x" }));
+	assert.match(out, /FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令）：`dd`。任何配置都不能放行。/);
+	const out2 = text(await call(tool, { script: "mkfs.ext4 /dev/sda" }));
+	assert.match(out2, /FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令）：`mkfs\.ext4`。任何配置都不能放行。/);
+});
+
+test("runShellScript 执行前再拒同样披露判据（executeShellScript 路径，纵深防御）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const guarded = { ...shellOpts(dir), sensitivePatterns: [".env"], hardDeny: ["dd"] };
+	assert.match(
+		await runShellScript(guarded, "echo a\ncat ~/.env\n"),
+		/DENIED: 脚本命中敏感目标（密钥\/凭据文件）：pattern `\.env` 第 2 行。拒绝执行。/,
+	);
+	assert.match(
+		await runShellScript(guarded, "dd if=/dev/zero of=x"),
+		/FORBIDDEN: 脚本命中硬拒绝清单（系统级破坏命令）：`dd`。任何配置都不能放行。/,
+	);
+});
+
+test("run_adopted_skill 固定脚本参数拒绝披露 pattern 与参数行号（args 分支；行号=参数序位）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		sensitivePatterns: ["auth.json"],
+		resolveScript: () => ({ script: "print('x')", entry: { relative: "scripts/cli.py", kind: "python" }, source: "/nonexistent/cli.py", skillRoot: dir }),
+	});
+	const out = await callSkill(tool, { skillName: "s", args: ["--a", "/home/u/.minipibot/auth.json"] });
+	assert.match(out, /DENIED: 固定脚本参数命中敏感目标（密钥\/凭据文件）：pattern `auth\.json` 第 2 行。拒绝执行。/);
+});
+
+test("solidifiedWrapperHint: 纯包装（env 导出行 + python3 路径行）→ redirect 且含提取好的 args JSON", () => {
+	const wrapper = [
+		"# 查询 weoa-todo 待办",
+		"export AAS_CLI_PASSPHRASE=dummy",
+		"python3 /home/jonyang/.minipibot/skills/weoa-todo/scripts/cli.py list",
+	].join("\n");
+	const resolve = (name: string) => (name === "weoa-todo" ? "solidified" as const : null);
+	const hint = solidifiedWrapperHint(wrapper, resolve);
+	assert.equal(hint?.kind, "redirect");
+	assert.match(hint!.text, /已固化技能 weoa-todo/);
+	assert.match(hint!.text, /skillName="weoa-todo", args=\["list"\]/, "可直接照抄的工具调用（argv 提取跳过 python3 解释器 token）");
+	assert.match(hint!.text, /<stateDir>\/\.env/);
+	// #568 的 && 单行连写形态：env 前缀行内嵌同样按调用行提取（跳过 export/解释器 token）。
+	const inline = solidifiedWrapperHint("export AAS_CLI_PASSPHRASE=x && python3 /root/.minipibot/skills/weoa-todo/scripts/cli.py list", resolve);
+	assert.equal(inline?.kind, "redirect");
+	assert.match(inline!.text, /args=\["list"\]/);
+});
+
+test("solidifiedWrapperHint: 复合（多一行 cp）/ installed / 无关脚本 三态分流", () => {
+	const resolveSolidified = (name: string) => (name === "weoa-todo" ? "solidified" as const : null);
+	// 复合：入口调用之外还有实质行（cp）→ hint，仍给免审批改道建议
+	const composite = solidifiedWrapperHint(
+		"cp /srv/a.db /srv/b.db\npython3 /x/skills/weoa-todo/scripts/cli.py list\n",
+		resolveSolidified,
+	);
+	assert.equal(composite?.kind, "hint");
+	assert.match(composite!.text, /包含已固化技能 weoa-todo 的入口调用/);
+	assert.match(composite!.text, /run_adopted_skill\(skillName="weoa-todo", args=\["list"\]\)/);
+	assert.match(composite!.text, /其余步骤单独提交可减少审批面/);
+	// installed（有入口未固化）→ hint 引导 /skill solidify
+	const installed = solidifiedWrapperHint(
+		"python3 /x/skills/weoa-todo/scripts/cli.py list\n",
+		(name: string) => (name === "weoa-todo" ? "installed" as const : null),
+	);
+	assert.equal(installed?.kind, "hint");
+	assert.match(installed!.text, /已安装技能 weoa-todo/);
+	assert.match(installed!.text, /\/skill solidify weoa-todo/);
+	// 无关脚本 / 提及的技能全部不可解析 → null（行为与历史一致）
+	assert.equal(solidifiedWrapperHint("echo hi\nls /srv", resolveSolidified), null);
+	assert.equal(solidifiedWrapperHint("cat /x/skills/unknown-skill/scripts/cli.py\n", () => null), null);
+});
+
+test("run_shell_script 接 wrapperHint：纯包装 redirect 不触发审批，直接返回引导文案（#568）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	let asked = 0;
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		wrapperHint: (s) => solidifiedWrapperHint(s, () => "solidified"),
+		onNeedsApproval: async () => { asked++; return "APPROVAL_CARD"; },
+	});
+	const out = text(await call(tool, {
+		script: "export AAS_CLI_PASSPHRASE=dummy\npython3 /root/.minipibot/skills/weoa-todo/scripts/cli.py list\n",
+	}));
+	assert.match(out, /请改用工具 run_adopted_skill/);
+	assert.match(out, /skillName="weoa-todo", args=\["list"\]/);
+	assert.equal(asked, 0, "redirect 不出卡（断言审批回调未触发）");
+	assertScriptsEmpty(dir);
+});
+
+test("run_shell_script 接 wrapperHint：复合 hint 经 why 通道进审批请求（goal 不受污染）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const seen: Array<{ goal?: string; why?: string }> = [];
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		wrapperHint: (s) => solidifiedWrapperHint(s, () => "solidified"),
+		onNeedsApproval: async (_script, goal, why) => { seen.push({ goal, why }); return "APPROVAL_CARD"; },
+	});
+	const out = text(await call(tool, {
+		script: "cp /srv/a.db /srv/b.db\npython3 /x/skills/weoa-todo/scripts/cli.py list\n",
+		goal: "备份并查询待办",
+	}));
+	assert.match(out, /APPROVAL_CARD/);
+	assert.equal(seen.length, 1);
+	assert.match(seen[0]!.why ?? "", /免审批执行/, "提示文本经 why 落卡「标记原因」");
+	assert.equal(seen[0]!.goal, "备份并查询待办", "goal 保持模型原意，不拼提示文本");
 });
