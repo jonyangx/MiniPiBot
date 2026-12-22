@@ -1,6 +1,6 @@
 ---
 name: orca
-description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——聊天内经 orca_exec 只读探查（--help / agent-context）；终端可顺用本 skill 的 scripts/orca-help 查询。
+description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——聊天内经 orca_exec 只读探查（--help / agent-context）、任务进度经固化入口 run_adopted_skill（scripts/cli.py）查询；终端可顺用本 skill 的 scripts/orca-help 查询。
 ---
 
 # Orca IDE CLI 技能
@@ -19,7 +19,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 ## 先查后跑(核心工作流)
 
-**通道分工**：聊天内的查询与执行一律走 `orca_exec`——只读命令直接执行不出卡（`--help` 探查恒只读；`orca agent-context --json` 全量 schema；`status` 与各组 `list·show·read·inbox` 白名单直跑）。`scripts/orca-help` 是终端手动查询工具——聊天内没有免审批通道（经 run_shell_script 会弹审批卡），不要在聊天里尝试运行它。
+**通道分工**：聊天内的查询与执行一律走 `orca_exec`——只读命令直接执行不出卡（`--help` 探查恒只读；`orca agent-context --json` 全量 schema；`status` 与各组 `list·show·read·inbox` 白名单直跑）。任务进度（按日期/状态）查询走固化入口：`run_adopted_skill {"skillName":"orca","args":["tasks",…]}`（`/skill solidify orca` 采纳后免审批，见「任务查询」节）。**直跑** `scripts/` 下脚本（orca-help/orca-tasks）在聊天内没有免审批通道——经 run_shell_script 会弹审批卡，不要在聊天里尝试；它们是终端工具，聊天内经 cli.py 派发。
 
 1. 不确定命令名 → 聊天内用 `orca_exec` 探查：组级 `orca <组> --help` 列出该组子命令，再 `orca <组> <子命令> --help` 看完整 usage/flags/示例（恒只读直跑）。
 2. 只知道大概功能 → 按本文档域名与 `references/playbook.md` 的操作模式定位组再组级 `--help` 浏览;也可 `orca agent-context --json` 拿机器可读全量 schema 自行筛选。
@@ -58,7 +58,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 - **启动/健康**:`open` 启动(仅当用户要求,或 `status --json` 显示未运行且等待约 30 秒仍连不上)· `serve` 无头服务 · `status` 健康检查
 - **服务化/配对**:`serve service install/status/uninstall` 后台服务 · `pair` / `pair devices` / `pair revoke`
-- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**直接用 `scripts/orca-tasks`(见「任务查询」节,免拼 CLI 链)
+- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**聊天内固化后走 `run_adopted_skill`(args `tasks …`,见「任务查询」节)或宿主命令 `/orca tasks`,终端用 `scripts/orca-tasks`(免拼 CLI 链)
 - **开发资源**:`repo list` · `worktree` · `project` · `file` · `terminal list` · `tab list` · `vm` · `emulator`
 - **终端闭环**:`read → send → wait --for tui-idle → read`(`--cursor` 增量读;`--enter` 补回车;句柄先 `terminal list` 取)
 - **集成**:`linear issue` / `linear list-issues` · `jira issue` · `slack` · `calendar` · `drive` · `gmail` · `bot`
@@ -90,11 +90,13 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 - 起 claude worker（变更类——会出审批卡，用户批准后由宿主执行）：`{"args": ["orchestration", "worker-start", "--agent", "claude", "--worktree", "current", "--task-title", "标题", "--spec", "任务正文多行文本…"]}`
 - 读 worker 输出：`{"args": ["orchestration", "worker-read", "--dispatch", "ctx_xxx", "--source", "auto"]}`
 
-只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。worker-start/dispatch 派出后**宿主桥自动分任务跟进**（发现即注册跟踪 → 差分推送进展与 agentWait 卡 → 终态推卡即停止跟进），勿用 --wait 也不必手动轮询进度；用户问历史/跨天任务时用 scripts/orca-tasks（见下节）。bash 路径仅剩三个用途：`orca-help` 脚本查询命令用法与 `orca-tasks` 脚本按日期/状态查任务（见下节）；一次性运维动作（如 serve 启动）。
+只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。worker-start/dispatch 派出后**宿主桥自动分任务跟进**（发现即注册跟踪 → 差分推送进展与 agentWait 卡 → 终态推卡即停止跟进），勿用 --wait 也不必手动轮询进度；用户问历史/跨天任务时用固化入口 `run_adopted_skill`（args `tasks …`，见下节）。脚本面只剩两类合法用途：①固化后经 `run_adopted_skill` 跑本 skill 固定入口 `scripts/cli.py`（tasks/help 只读查询，免审批）；②一次性运维动作（如 serve 启动）。查询不要写成 run_shell_script 脚本——`orca_exec`（命令）与 `run_adopted_skill`（任务查询）已覆盖，手写 orca-ide 诊断脚本只会弹审批卡。
 
-## 任务查询（按日期/状态）——scripts/orca-tasks
+## 任务查询（按日期/状态）——scripts/cli.py（固化入口）/ scripts/orca-tasks（终端）
 
-「今天/指定日期的编排任务」查询直接用本 skill 的封装脚本，不拼 CLI 链——CLI 无日期过滤 API（`run-list` 仅 `--limit/--cursor`，带 `--full` 才有 created/updated 时间戳但行内 `status` 恒 null；`task-list` 有 `--status/--ready` 且必须绑定 `--run`），日期过滤只能在客户端做：脚本遍历 run × task 逐个过滤——run 级预滤经实证不可行（run 行无 status；updated_at 不随任务活动推进，样本 run updated 02:51Z 而其任务活动到 03:15Z），任务级过滤不可省：
+**聊天内（优先，免审批）**：固化（`/skill solidify orca`）后 `run_adopted_skill {"skillName":"orca","args":["tasks","--status","running"]}`——即固定入口 `scripts/cli.py tasks …`（只读派发 orca-tasks，自动补 ORCA_USER_DATA_PATH 默认数据根；参数与终端完全同款，见下方清单）。不经过模型时用宿主命令 `/orca tasks [running|done|failed|all] [--date …] [--run …] [--full]`（宿主直答零 LLM）。**不要为任务查询手写 run_shell_script 脚本**——固化入口存在时，包装脚本也会被宿主改道回 run_adopted_skill。
+
+「今天/指定日期的编排任务」查询用封装脚本，不拼 CLI 链——CLI 无日期过滤 API（`run-list` 仅 `--limit/--cursor`，带 `--full` 才有 created/updated 时间戳但行内 `status` 恒 null；`task-list` 有 `--status/--ready` 且必须绑定 `--run`），日期过滤只能在客户端做：脚本遍历 run × task 逐个过滤——run 级预滤经实证不可行（run 行无 status；updated_at 不随任务活动推进，样本 run updated 02:51Z 而其任务活动到 03:15Z），任务级过滤不可省：
 
 ```bash
 skills/orca/scripts/orca-tasks --status running                # 今天在途（--date 缺省 today）
@@ -109,7 +111,7 @@ skills/orca/scripts/orca-tasks --date all --status running --json   # 跨天在�
 - `--full` 追加打印每任务的规格与结果摘要（spec ≤200/result ≤800 字符）；`--run <id>` 只看单个 run；`--limit <n>` 透传 run-list 翻页上限。
 - 日期比较字段是 task 的 `created_at`——实测 created/completed 均为 **UTC**（naive 无标记与 `…Z` 同钟），脚本统一转本地时区做过滤与显示——**更早的任务需 `--date <日期>` 或 `--date all`**，这是客户端过滤的数据边界。
 - legacy 伪 run（`run_legacy_local`）默认跳过，`--include-legacy` 才查。
-- bot 侧（无头 profile）与 CLI 同口径需带环境前缀：`env ORCA_USER_DATA_PATH=<stateDir>/.config/orca <stateDir>/skills/orca/scripts/orca-tasks …`。
+- bot 侧（无头 profile）与 CLI 同口径需带环境前缀：`env ORCA_USER_DATA_PATH=<stateDir>/.config/orca <stateDir>/skills/orca/scripts/orca-tasks …`；经固化入口 cli.py（run_adopted_skill）执行则无需手动前缀——派发器自动补默认数据根（显式设置的 env 优先）。
 
 ## 编排领域要点（与执行入口无关的命令语义）
 
