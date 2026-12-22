@@ -1,6 +1,6 @@
 ---
 name: orca
-description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——先用本 skill 的 scripts/orca-help 查询再执行。
+description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——聊天内经 orca_exec 只读探查（--help / agent-context）；终端可顺用本 skill 的 scripts/orca-help 查询。
 ---
 
 # Orca IDE CLI 技能
@@ -19,13 +19,12 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 ## 先查后跑(核心工作流)
 
-1. 不确定命令名 → 运行本 skill 目录下的 `scripts/orca-help <关键词>`
-   (完整路径 `<stateDir>/skills/orca/scripts/orca-help`,本机即 `~/.minipibot/skills/orca/scripts/orca-help`)
-   - 唯一命中自动展开完整条目(usage / flags / 示例 / 备注);多个命中列出候选,加词精确化。
-   - 例:`orca-help serve service`、`orca-help linear issue`、`orca-help worker`。
-2. 只知道大概功能 → `orca-help --search <文本>`(全文搜 summary/notes/examples)或 `orca-help --groups`(95 组按域浏览)。
-3. 已知命令 → 可直接 `orca <命令> --help` 查看原生帮助,或 `orca-help <命令>` 看条目。
-4. 执行前按条目里的 usage/示例/备注构造命令;拿不准 flags 就加 `--help` 试跑(只读命令安全)。
+**通道分工**：聊天内的查询与执行一律走 `orca_exec`——只读命令直接执行不出卡（`--help` 探查恒只读；`orca agent-context --json` 全量 schema；`status` 与各组 `list·show·read·inbox` 白名单直跑）。`scripts/orca-help` 是终端手动查询工具——聊天内没有免审批通道（经 run_shell_script 会弹审批卡），不要在聊天里尝试运行它。
+
+1. 不确定命令名 → 聊天内用 `orca_exec` 探查：组级 `orca <组> --help` 列出该组子命令，再 `orca <组> <子命令> --help` 看完整 usage/flags/示例（恒只读直跑）。
+2. 只知道大概功能 → 按本文档域名与 `references/playbook.md` 的操作模式定位组再组级 `--help` 浏览;也可 `orca agent-context --json` 拿机器可读全量 schema 自行筛选。
+3. 终端环境下可顺手用 `scripts/orca-help <关键词>` / `--search <文本>` / `--groups` 快查（仅供人在终端使用）。
+4. 执行前按 usage/示例/备注构造命令;拿不准 flags 就加 `--help` 试跑(只读命令安全)。
 
 ## 全局 flags(所有 parsed 命令可用,usage 里不显示)
 
