@@ -11,8 +11,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { ApprovalEnvelopes, type TaskPlan } from "../../src/chat/approval-envelope.ts";
 import { ApprovalGate } from "../../src/chat/approval.ts";
+import { scriptApprovalHash, scriptApprovalUpgradeHint } from "../../src/chat/approval-cards.ts";
 import { ApprovalRules } from "../../src/chat/approval-rules.ts";
-import { ApprovalStats, familyKey } from "../../src/chat/approval-stats.ts";
+import { ApprovalStats, countScriptApprovals, familyKey } from "../../src/chat/approval-stats.ts";
 import { ApprovalUndoStore, listWorkspaceFilesUnder } from "../../src/chat/approval-undo.ts";
 import { assessRisk, parseCommandSegments } from "../../tools/risk.ts";
 import { writeJsonAtomic } from "../../src/config/config-files.ts";
@@ -227,6 +228,54 @@ test("统计：出卡限流、盲批检测、族统计窗口、summary 聚合（
 	stats.close();
 	const reopened = new ApprovalStats({ stateDir: state, now: () => now });
 	assert.match(reopened.summary(7), /批准 1 \/ 拒绝 1/, "重启后统计仍在");
+	rmSync(state, { recursive: true, force: true });
+});
+
+/* ---------------- BRD-042 R4：同款脚本复批计数（卡尾升格建议数据源） ---------------- */
+
+test("R4 统计：recordScriptApproval 计数累加、记录即落盘（独立查询无 flush 窗口）、持久化 round-trip、上限淘汰", () => {
+	const state = tmp("stats-script");
+	const stats = new ApprovalStats({ stateDir: state, now: () => 1_770_000_000_000 });
+	const sha = scriptApprovalHash("echo r4\n");
+	// 未知哈希 / 文件缺失 → 0（fail-open）
+	assert.equal(stats.scriptApprovalCount(sha), 0);
+	assert.equal(countScriptApprovals(state, sha), 0);
+	stats.recordScriptApproval(sha);
+	stats.recordScriptApproval(sha);
+	assert.equal(stats.scriptApprovalCount(sha), 2);
+	assert.equal(countScriptApprovals(state, sha), 2, "记录即落盘：文件级独立查询立即可见（装配层无实例句柄）");
+	// 非法哈希形态不计（防脏键写入）
+	stats.recordScriptApproval("not-a-sha");
+	assert.equal(countScriptApprovals(state, "not-a-sha"), 0);
+	// round-trip：重开实例计数仍在
+	stats.close();
+	const reopened = new ApprovalStats({ stateDir: state });
+	assert.equal(reopened.scriptApprovalCount(sha), 2);
+	assert.equal(countScriptApprovals(state, sha), 2);
+	// 上限淘汰（插入序，64 条）：记录 65 个新哈希后最旧的被逐、最新保留
+	for (let i = 0; i < 65; i++) reopened.recordScriptApproval(scriptApprovalHash(`echo ${i}`));
+	assert.equal(countScriptApprovals(state, sha), 0, "超上限最旧哈希被淘汰");
+	assert.equal(countScriptApprovals(state, scriptApprovalHash("echo 64")), 1, "最新哈希保留");
+	// 损坏文件（非法 JSON）→ 独立查询回 0 不抛错
+	writeFileSync(path.join(state, "approval-stats.json"), "{broken");
+	assert.equal(countScriptApprovals(state, scriptApprovalHash("echo 64")), 0);
+	rmSync(state, { recursive: true, force: true });
+});
+
+test("R4 卡尾建议：计数 ≥1（第 2+ 次同款）→ 升格文案含可执行命令；0 → undefined 零新增；哈希与 gate 存储同源规范化", () => {
+	const state = tmp("stats-script-hint");
+	const script = "python3 /srv/skills/weoa-todo/scripts/cli.py list";
+	assert.equal(scriptApprovalUpgradeHint(state, script), undefined, "计数 0 → 零新增文案（回归安全）");
+	const stats = new ApprovalStats({ stateDir: state });
+	stats.recordScriptApproval(scriptApprovalHash(script));
+	const hint = scriptApprovalUpgradeHint(state, script);
+	assert.match(hint ?? "", /同款脚本此前已批准 1 次/);
+	assert.match(hint ?? "", /\/skill solidify 后经 run_adopted_skill 免审批/);
+	assert.match(hint ?? "", /propose_plan 一族一票/);
+	stats.recordScriptApproval(scriptApprovalHash(script));
+	assert.match(scriptApprovalUpgradeHint(state, script) ?? "", /已批准 2 次/, "计数随复批累加");
+	// 哈希单源：pending 存储侧 normalizeScript（trim+截断）与查询侧一致——空白脚本与已存储形态同哈希
+	assert.equal(scriptApprovalHash(`\n  ${script}  \n`), scriptApprovalHash(script), "两侧规范化漂移会让计数对不上同一份脚本");
 	rmSync(state, { recursive: true, force: true });
 });
 

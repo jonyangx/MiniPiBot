@@ -9,6 +9,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnApproval, type ApprovalOutcomeEvent } from "../src/chat/approval.ts";
+import { scriptApprovalHash } from "../src/chat/approval-cards.ts";
+import { ApprovalStats, countScriptApprovals } from "../src/chat/approval-stats.ts";
 import { createBotRuntime, type TurnSession } from "../src/agent/session.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { ChatRouter } from "../src/chat/router.ts";
@@ -123,6 +125,49 @@ test("e2e: run_shell_script 审批流全链路：脚本失败 → 定位并提�
 		assert.ok(executed?.result?.includes("approval-flow-ok"), "脚本输出经 modelResult 进结局 note（续跑轮模型总结的数据源）");
 		assert.equal(readFileSync(outputFile, "utf8"), isWin ? "approval-flow-ok\r\n" : "approval-flow-ok\n");
 		assert.equal(repairPrompts.length, 1);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
+test("e2e: BRD-042 R4 同款脚本复批统计——首次批准后同款卡尾升格建议（solidify / propose_plan）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-approval-r4-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin";
+	// serve 同款遥测接法：ApprovalStats 实例直作 telemetry（结构兼容，含 R4 recordScriptApproval 埋点）。
+	const stats = new ApprovalStats({ stateDir: dir });
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (command) => `ran:${command}`,
+		executeScript: async () => ({ status: "ok", text: "r4-done", exitCode: 0 }),
+		telemetry: stats,
+	});
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate });
+	try {
+		const session = resource.session as AgentSession;
+		const tool = session.agent.state.tools.find((tool) => tool.name === "run_shell_script")!;
+		const execute = tool.execute as unknown as
+			(id: string, params: { script: string; goal?: string }) => Promise<{ content: { text: string }[] }>;
+		const script = "echo r4-sample";
+		// 首次：计数 0 → 零新增文案（回归安全；标记原因保持缺省「任意执行面」形态）
+		const first = await execute("id", { script, goal: "样例" });
+		assert.match(first.content[0].text, /想执行以下脚本，需要你的确认/);
+		assert.doesNotMatch(first.content[0].text, /同款脚本此前已批准/);
+		assert.match(first.content[0].text, /任意执行面/, "计数 0 时缺省标记原因不变");
+		assert.match((await gate.handleText({ ...meta, chatKey: key }, "/approve")) ?? "", /脚本已执行完成/);
+		// 埋点闭环：gate 终态结算 → telemetry → approval-stats.json（记录即落盘）
+		const sha = scriptApprovalHash(script);
+		assert.equal(countScriptApprovals(dir, sha), 1, "批准终态恰计一次且已持久化");
+		// 第二次同款（scope once 不留授权）：卡尾出现升格建议，含可执行命令
+		const second = await execute("id", { script, goal: "样例" });
+		assert.match(second.content[0].text, /同款脚本此前已批准 1 次/);
+		assert.match(second.content[0].text, /\/skill solidify 后经 run_adopted_skill 免审批/);
+		assert.match(second.content[0].text, /propose_plan 一族一票/);
+		assert.equal(countScriptApprovals(dir, sha), 1, "仅出卡不计数（批准落地才计）");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 

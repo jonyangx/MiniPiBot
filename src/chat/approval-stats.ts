@@ -11,7 +11,9 @@ import { ICON } from "./ui.ts";
  * - 盲批检测：连续 5 次推卡后 3 秒内批准，或 1 分钟内批准 ≥10 张 → 提示审批节奏过快
  *   （每 6 小时最多提示一次）；建议改用计划级批准（R4）或规则（R7）；
  * - 出卡限流：同一 chatKey 每分钟出卡上限（默认 6）——超限后 gate 改发汇总卡（R3）；
- * - R7 依赖：规范化命令族的批准/拒绝时间戳（按 family+workspace 聚合，供规则建议）。
+ * - R7 依赖：规范化命令族的批准/拒绝时间戳（按 family+workspace 聚合，供规则建议）；
+ * - BRD-042 R4：同款脚本（sha256）复批计数——kind=script 批准终态恰计一次，记录即落盘；
+ *   装配层卡尾升格建议（solidify / propose_plan）经 countScriptApprovals 文件级查询。
  */
 
 export interface ApprovalDayRecord {
@@ -47,6 +49,8 @@ interface StatsDoc {
 	days: Record<string, ApprovalDayRecord>;
 	families: Record<string, FamilyRecord>;
 	ruleUsage?: Record<string, ApprovalRuleUsage>;
+	/** BRD-042 R4：脚本内容 sha256 → 历史批准次数（同款复批统计，卡尾升格建议数据源）。 */
+	scriptApprovals?: Record<string, number>;
 }
 
 export interface ApprovalStatsOptions {
@@ -70,6 +74,8 @@ const BLIND_WARN_COOLDOWN_MS = 6 * 60 * 60_000;
 const MAX_DECISION_SAMPLES = 100;
 const MAX_FAMILIES = 200;
 const MAX_FAMILY_TIMESTAMPS = 20;
+const MAX_SCRIPT_APPROVAL_HASHES = 64;
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 /** 命令族键（R7）：程序 + 子命令 + flag 集（不含位置参数——`npm run <script>` 同族）。 */
 export function familyKey(exec: string, subcommand: string | undefined, flags: string[]): string {
@@ -118,7 +124,11 @@ export class ApprovalStats {
 		const ruleUsage = Object.fromEntries(Object.entries(raw.ruleUsage ?? {}).filter(([, v]) =>
 			v && typeof v === "object" && Number.isSafeInteger(v.hits) && Number.isFinite(v.lastHit),
 		).slice(-64));
-		this.doc = { version: 1, days, families, ruleUsage };
+		const rawScriptApprovals = raw.scriptApprovals;
+		const scriptApprovals = Object.fromEntries(Object.entries(
+			rawScriptApprovals && typeof rawScriptApprovals === "object" && !Array.isArray(rawScriptApprovals) ? rawScriptApprovals : {},
+		).filter(([, v]) => typeof v === "number" && Number.isSafeInteger(v) && v > 0).slice(-MAX_SCRIPT_APPROVAL_HASHES));
+		this.doc = { version: 1, days, families, ruleUsage, scriptApprovals };
 	}
 
 	private flush(): void {
@@ -228,6 +238,31 @@ export class ApprovalStats {
 		return true;
 	}
 
+	/* ---------------- BRD-042 R4：同款脚本复批计数（卡尾升格建议数据源） ---------------- */
+
+	/** 记一次 kind=script 批准终态（sha = scriptApprovalHash(pending.command)，approval-cards 单源）。
+	 *  埋点 = ApprovalGate.finishExecution（已批准 pending 的唯一结算点）——每 pending 恰一次；
+	 *  记录即持久化：查询侧 countScriptApprovals 直读文件（装配层无实例句柄），两侧无 flush 窗口错配。 */
+	recordScriptApproval(sha: string): void {
+		if (!SHA256_RE.test(sha)) return;
+		this.load();
+		const counts = this.doc.scriptApprovals ??= {};
+		const next = (counts[sha] ?? 0) + 1;
+		// 刷新插入序 recency（超限淘汰用）——与 recordRuleHit 同款 delete+defineProperty 手法。
+		delete counts[sha];
+		Object.defineProperty(counts, sha, { value: next, configurable: true, enumerable: true, writable: true });
+		const keys = Object.keys(counts);
+		for (const oldest of keys.slice(0, Math.max(0, keys.length - MAX_SCRIPT_APPROVAL_HASHES))) delete counts[oldest];
+		this.persist();
+	}
+
+	/** 进程内查询（sha 的历史批准次数；0 = 未知/未批准）。 */
+	scriptApprovalCount(sha: string): number {
+		this.load();
+		const value = this.doc.scriptApprovals?.[sha];
+		return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+	}
+
 	/* ---------------- R7 命令族统计（规则建议的数据源） ---------------- */
 
 	recordFamilyDecision(family: string, workspaceRoot: string, approved: boolean): void {
@@ -301,3 +336,15 @@ export class ApprovalStats {
 }
 
 function lastOf(arr: number[]): number { return arr.length ? arr[arr.length - 1]! : 0; }
+
+/** BRD-042 R4：文件级查询同款脚本（sha256）历史批准次数——装配层卡尾建议用（无 ApprovalStats
+ *  实例句柄的接缝）。记录侧 recordScriptApproval 即时落盘，故无 flush 窗口错配；
+ *  文件缺失/损坏/字段非法/哈希形态不对 → 0（fail-open：提示层不阻塞审批流）。 */
+export function countScriptApprovals(stateDir: string, sha: string): number {
+	if (!SHA256_RE.test(sha)) return 0;
+	const raw = readConfigObjectSafe(path.join(stateDir, "approval-stats.json"));
+	const counts = raw.scriptApprovals;
+	if (!counts || typeof counts !== "object" || Array.isArray(counts)) return 0;
+	const value = (counts as Record<string, unknown>)[sha];
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}

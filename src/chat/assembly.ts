@@ -5,7 +5,7 @@ import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-age
 import { createBotSession, createOneShotAsk, openChatSessionManager, persistNewChatSession, runTurn, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
-import { managedApprovalReply } from "./approval-cards.ts";
+import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
 import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
@@ -463,10 +463,12 @@ export async function createChatResource(
 				wrapperHint: (script) => solidifiedWrapperHint(script, (name) =>
 					resolveExecutableSkillScriptEntry(config, name) ? "solidified"
 						: hasInstalledScriptEntry(config, name) ? "installed" : null),
+				// BRD-042 R4：同款脚本（同哈希）此前已批准 ≥1 次（本次为第 2+ 次）→ why 追加卡尾
+				// 升格建议（solidify / propose_plan）；计数 0 → 零新增文案（回归安全，缺省标记原因不变）。
 				onNeedsApproval: (script, goal, why) => approvalGate.request(
 					gateMeta,
 					script,
-					{ kind: "script", goal, why },
+					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
 				),
 			}));
 			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。
