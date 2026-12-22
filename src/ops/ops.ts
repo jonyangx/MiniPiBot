@@ -57,6 +57,9 @@ export interface OpsDeps {
 	preserveDevDependencies?: boolean;
 	/** 安装私有运行时的测试注入点。 */
 	installRuntime?: typeof installRuntime;
+	/** 步骤进度播报（进入每个更新步骤时触发，供通道流式气泡实时覆写——2026-12-22 实发：
+	 * /update 全程静默 2 分钟，用户误判未生效而重发。回调异常绝不影响更新主流程。 */
+	onStep?: (step: string) => void;
 	/** 预构建产物拉取（BRD-013 R7.4）的测试注入点；缺省读 MINIPIBOT_UPDATE_ARTIFACT_URL 走真实现。 */
 	fetchPrebuilt?: typeof fetchPrebuiltArtifact;
 	/** 外部命令执行（测试可注入 fake）；固定 argv，不经 shell。 */
@@ -263,6 +266,12 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 	};
 	const steps: string[] = [];
 	let step = "环境检查";
+	// 进入每个步骤即播报（首帧秒回，杜绝长步骤静默）；回调抛错不影响更新主流程。
+	const setStep = (next: string): void => {
+		step = next;
+		try { deps.onStep?.(next); }
+		catch (error) { log.warn("[ops] update step notify failed", error); }
+	};
 	let restoreHead: string | undefined;
 	const stateDir = deps.stateDir;
 	let tx: UpdateTransaction | undefined;
@@ -282,19 +291,19 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		if (!fs.existsSync(path.join(deps.repoDir, ".git"))) {
 			return `${ICON.error} ${deps.repoDir} 不是 git 仓库，/update 不可用（可用 MINIPIBOT_REPO_DIR 指定仓库目录）。`;
 		}
-		step = "git status";
+		setStep("git status");
 		const dirty = await checkTree();
 		if (dirty) return dirty;
 		const branch = `refs/heads/${deps.updateRef}`;
 		const target = `refs/remotes/origin/${deps.updateRef}`;
-		step = "更新分支检查";
+		setStep("更新分支检查");
 		await git(["check-ref-format", branch]);
-		step = "git fetch";
+		setStep("git fetch");
 		await git(["fetch", "--no-tags", "origin", `+${branch}:${target}`]);
 		steps.push(`git fetch origin ${deps.updateRef} ${STATE.done}`);
 		// BRD-012 D2：本地自修提交（autofix/* 合入的本地发布分支提交）默认不 push——
 		// 远端版本会替换本地分支尖端；检测到未推送提交时给出提示。
-		step = "版本比对";
+		setStep("版本比对");
 		const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
 		const remote = (await git(["rev-parse", "--verify", `${target}^{commit}`])).stdout.trim();
 		const unpushed = Number((await git(["rev-list", "--count", `${remote}..${head}`])).stdout.trim() || "0");
@@ -314,14 +323,14 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			previous.devDependencies === Boolean(deps.preserveDevDependencies);
 		const installApp = checkoutChanged || (!!stateDir && !installed);
 
-		step = "更新前工作树检查";
+		setStep("更新前工作树检查");
 		const currentHead = (await git(["rev-parse", "HEAD"])).stdout.trim();
 		if (currentHead !== head) return `${ICON.error} 更新期间 HEAD 已变化，请确认版本后重试。`;
 		const changed = await checkTree();
 		if (changed) return changed;
 		if (stateDir) tx = newUpdateTransaction(stateDir, deps.repoDir, head, remote, executable);
 		if (checkoutChanged) {
-			step = "git reset";
+			setStep("git reset");
 			restoreHead = head;
 			if (tx && stateDir) {
 				tx.resetStarted = true;
@@ -331,7 +340,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			steps.push(`应用更新至 ${remote.slice(0, 7)}`);
 		}
 		if (installApp) {
-			step = "npm ci";
+			setStep("npm ci");
 			if (tx && stateDir) {
 				const modules = path.join(tx.repoDir, "node_modules");
 				const backup = updateRepoStage(tx);
@@ -347,7 +356,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 		}
 		let candidate: string | undefined;
 		if (tx && executable && installApp) {
-			step = "构建 MiniPiBot 二进制";
+			setStep("构建 MiniPiBot 二进制");
 			const dir = updateBinStage(tx);
 			fs.mkdirSync(dir, { mode: 0o700 });
 			candidate = path.join(dir, platformId() === "win32" ? "minipibot.mjs" : "minipibot");
@@ -380,7 +389,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			steps.push(`${ICON.warn} 未定位到已部署二进制（MINIPIBOT_COMPILED_EXECUTABLE 与部署记录均无），本次未构建/替换二进制；二进制部署请先设 MINIPIBOT_COMPILED_EXECUTABLE 或先启动服务生成部署记录`);
 		}
 		if (stateDir && tx) {
-			step = "Pi 运行时与扩展";
+			setStep("Pi 运行时与扩展");
 			const pending = tx;
 			if (candidate) {
 				// 自投递缺口收口（2026-12-22 实发：E404 修复已上 main，旧进程仍以内存态旧代码
@@ -430,7 +439,7 @@ async function doRunUpdate(deps: OpsDeps): Promise<string | { steps: string[]; a
 			}
 			finishUpdateTransaction(stateDir, pending, "committed");
 		} else if (deps.refreshRuntime) {
-			step = "Pi 运行时与扩展";
+			setStep("Pi 运行时与扩展");
 			steps.push(await deps.refreshRuntime());
 		}
 	} catch (err) {

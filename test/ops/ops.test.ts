@@ -398,6 +398,23 @@ function updateFixture(root: string) {
 	return { deps, stateDir, repoDir, installDir, executable, modules, counters: () => ({ installs, builds }) };
 }
 
+test("runUpdate onStep 步骤播报：进入每个步骤即触发，长步骤不再全程静默（2026-12-22 实发：/update 2 分钟零反馈被误判未生效）", async (t) => {
+	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-steps-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const { deps, executable } = updateFixture(root);
+	const seen: string[] = [];
+	deps.onStep = (s) => seen.push(s);
+	assert.match(await runUpdate(deps), /更新完成|等待服务启动验证/);
+	assert.equal(readFileSync(executable, "utf8"), "candidate");
+	// 装配级断言：重步骤必须被播报（首帧由 serve-inbound 经 onProgress 秒回，此处钉 ops 侧信号源）
+	assert.ok(seen.includes("git fetch"), seen.join(" → "));
+	assert.ok(seen.includes("npm ci"), seen.join(" → "));
+	assert.ok(seen.includes("构建 MiniPiBot 二进制"), seen.join(" → "));
+	assert.ok(seen.includes("Pi 运行时与扩展"), seen.join(" → "));
+	// 首个播报必须在 git fetch（网络最重步骤）之前——保证秒回
+	assert.equal(seen[0], "git status");
+});
+
 test("runUpdate R7.4：预构建产物命中跳过本地编译；fallback 回退编译（两种来源都过冒烟）", async (t) => {
 	const root = mkdtempSync(path.join(tmpdir(), "mpb-update-pre-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));

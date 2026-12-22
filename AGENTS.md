@@ -177,7 +177,7 @@ const { session } = await createAgentSession();
 - **敏感目标与硬拒先行且不可经审批放行**；SENSITIVE/HARD_DENY 均 union 语义（env 只增不减）。
 - 注入分档（`assembly.ts` trustFor/chatToolsFor 单点）：admin/终端操作员 = 白名单 bash + a2a + claude_code（审批模式另注入 `run_shell_script`）；TOOLS_FOR_ALL_USERS 普通单聊 = 仅白名单 bash；**群聊恒无工具**（不受任何开关影响）；定时任务 = 白名单 bash。
 - 内置只读免审（`matchesReadOnly` 三层清单：简单只读/子命令白名单/token 守卫）——读文件不付 reviewer/审批；有副作用的命令刻意不收录。
-- 高危运维只以**宿主固定 slash 命令**提供（`src/ops/ops.ts`，内容不经模型生成）：`/update`（git 守卫 + 更新互斥 + 下载/编译/落位/运行时刷新/按部署形态重启，失败回滚；**运行时刷新经新构建二进制子进程执行**——`<candidate> pi update --manifest … --in-update`，杜绝修复 installRuntime 自身时被旧进程内存态代码拖累的「修复无法自我投递」缺口，2026-12-22 E404 两次实发；无新二进制时回退进程内安装）与 `/clear`（清空所有会话+审批 pending）与 `/restart`（先 ack，**触发时懒解析部署形态**：systemd 优雅退出 / 脚本托管执行 restart.sh / 其余 Node 重启器）；仅单聊管理员，宿主直答不经 LLM。
+- 高危运维只以**宿主固定 slash 命令**提供（`src/ops/ops.ts`，内容不经模型生成）：`/update`（git 守卫 + 更新互斥 + 下载/编译/落位/运行时刷新/按部署形态重启，失败回滚；**运行时刷新经新构建二进制子进程执行**——`<candidate> pi update --manifest … --in-update`，杜绝修复 installRuntime 自身时被旧进程内存态代码拖累的「修复无法自我投递」缺口，2026-12-22 E404 两次实发；无新二进制时回退进程内安装；**步骤进度经 OpsDeps.onStep 播报到流式气泡**（serve-inbound 接 onProgress，首帧秒回）——2026-12-22 实发：全程静默 2 分钟被误判未生效而重发）与 `/clear`（清空所有会话+审批 pending）与 `/restart`（先 ack，**触发时懒解析部署形态**：systemd 优雅退出 / 脚本托管执行 restart.sh / 其余 Node 重启器）；仅单聊管理员，宿主直答不经 LLM。
 
 **命令审批（BRD-001 + BRD-014 Smart Approve）**
 
