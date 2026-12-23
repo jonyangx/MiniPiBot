@@ -6,6 +6,7 @@ import { log } from "../infra/logger.ts";
 
 /**
  * BRD-014 R4 / D4：意图级 / 计划级批准——任务信封（task envelope）。
+ * BRD-043 R6：orca 派发计划信封（OrcaTaskEnvelope）——同一安全不变量的 orca 族扩展。
  *
  * 计划卡批准后在信封有效期（默认 30 分钟或任务结束取先到）内，命中
  * 「命令族 + 路径范围 + 工作区」的命令自动放行；信封外仍逐条审批。
@@ -25,6 +26,8 @@ export interface TaskPlan {
 	expectedCommands: string[];
 	verificationCommands?: string[];
 	paths: string[];
+	/** BRD-043 R6：信封目标（bash 命令族信封缺省 / orca 派发族信封）。executePlan 按此分支注册。 */
+	envelopeKind?: "bash" | "orca";
 }
 
 export interface WorkspaceTaskPlan extends TaskPlan {
@@ -46,6 +49,10 @@ export interface TaskEnvelope {
 	hits: number;
 }
 
+/** 可入 orca 信封的族（D6：worker-start/reply/gate-resolve 入选；deny/computer/send/reset 恒排除）。 */
+const ORCA_ENVELOPE_FAMILIES = new Set(["worker-start", "reply", "gate-resolve"]);
+/** orca 信封 TTL 上限对齐 bash 信封（30min）；长任务靠重新提交计划覆盖（D6 默认不做在途自动续期）。 */
+
 export interface ApprovalEnvelopesOptions {
 	now?: () => number;
 	/** 信封有效期 ms（默认 30 分钟）。 */
@@ -61,6 +68,8 @@ export class ApprovalEnvelopes {
 	private readonly now: () => number;
 	private readonly ttlMs: number;
 	private readonly envelopes = new Map<string, TaskEnvelope>();
+	/** BRD-043 R6：chatKey → orca 派发信封（与 bash 信封并存——同一 chatKey 两类信封独立生效）。 */
+	private readonly orcaEnvelopes = new Map<string, OrcaTaskEnvelope>();
 
 	constructor(opts: ApprovalEnvelopesOptions = {}) {
 		this.now = opts.now ?? Date.now;
@@ -158,6 +167,57 @@ export class ApprovalEnvelopes {
 		return envelope;
 	}
 
+	/* ---------------- BRD-043 R6：orca 派发计划信封 ---------------- */
+
+	/** orca 派发信封（命中族 = orchestration 子命令；无路径/工作区约束——orca 命令不经 bash 工作区语义）。 */
+	registerOrca(chatKey: string, plan: { goal: string; families: string[] }): OrcaTaskEnvelope | undefined {
+		const families = [...new Set(plan.families.filter((f) => ORCA_ENVELOPE_FAMILIES.has(f)))].slice(0, MAX_FAMILIES);
+		if (!families.length) return undefined;
+		const envelope: OrcaTaskEnvelope = {
+			id: `orcaenv-${this.now().toString(36)}`,
+			chatKey,
+			goal: plan.goal.slice(0, 200),
+			families,
+			createdAt: this.now(),
+			expires: this.now() + this.ttlMs,
+			hits: 0,
+		};
+		this.orcaEnvelopes.set(chatKey, envelope);
+		log.info("[approval-envelope] orca registered", { chatKey, goal: envelope.goal, families: envelope.families });
+		return envelope;
+	}
+
+	/**
+	 * orca 信封命中（orca_exec 变更路径提交审批前查）：
+	 * - 活信封存在且未过期；子命令在族内；
+	 * - 高危族（terminal send/computer/file write/deny/reset/worker-stop/worker-abandon）恒不命中
+	 *   （不在 ORCA_ENVELOPE_FAMILIES 内即天然不命中——双重结构保证）；
+	 * - 每次 hits++ + 审计（envelopeHits 同口径）。
+	 */
+	allowsOrca(chatKey: string, subcommand: string): OrcaTaskEnvelope | undefined {
+		const envelope = this.orcaEnvelopes.get(chatKey);
+		if (!envelope || envelope.expires <= this.now()) return undefined;
+		if (!ORCA_ENVELOPE_FAMILIES.has(subcommand)) return undefined;
+		if (!envelope.families.includes(subcommand)) return undefined;
+		envelope.hits++;
+		log.info("[approval-envelope] orca auto-allow", { chatKey, subcommand, hits: envelope.hits });
+		return envelope;
+	}
+
+	/** orca 活信封（/status 展示与 e2e 断言用）。 */
+	activeOrca(chatKey: string): OrcaTaskEnvelope | undefined {
+		const envelope = this.orcaEnvelopes.get(chatKey);
+		if (!envelope || envelope.expires <= this.now()) return undefined;
+		return envelope;
+	}
+
+	/** /stop 同时作废 orca 信封（void(chatKey) 联动调用）。 */
+	voidOrca(chatKey: string): boolean {
+		const had = this.orcaEnvelopes.delete(chatKey);
+		if (had) log.info("[approval-envelope] orca voided", { chatKey });
+		return had;
+	}
+
 	/** 活信封（/status 展示）。 */
 	active(chatKey: string): TaskEnvelope | undefined {
 		const envelope = this.envelopes.get(chatKey);
@@ -168,22 +228,43 @@ export class ApprovalEnvelopes {
 	/** 任务结束（委派完成/失败）即失效。 */
 	end(chatKey: string): void { this.envelopes.delete(chatKey); }
 
-	/** /stop 或 /deny plan：立即作废。 */
+	/** /stop 或 /deny plan：立即作废（BRD-043 R6 起同时作废 orca 信封）。 */
 	void(chatKey: string): boolean {
 		const had = this.envelopes.delete(chatKey);
 		if (had) log.info("[approval-envelope] voided", { chatKey });
+		this.voidOrca(chatKey);
 		return had;
 	}
 
-	voidAll(): void { this.envelopes.clear(); }
+	voidAll(): void { this.envelopes.clear(); this.orcaEnvelopes.clear(); }
 
 	/** /status 行。 */
 	describe(chatKey: string): string | undefined {
+		const parts: string[] = [];
 		const envelope = this.active(chatKey);
-		if (!envelope) return undefined;
-		const remaining = Math.max(0, Math.round((envelope.expires - this.now()) / 1000));
-		return `任务信封「${envelope.goal}」生效中（族：${envelope.families.join("、")}；命中 ${envelope.hits} 次；${remaining} 秒后失效）`;
+		if (envelope) {
+			const remaining = Math.max(0, Math.round((envelope.expires - this.now()) / 1000));
+			parts.push(`任务信封「${envelope.goal}」生效中（族：${envelope.families.join("、")}；命中 ${envelope.hits} 次；${remaining} 秒后失效）`);
+		}
+		const orca = this.activeOrca(chatKey);
+		if (orca) {
+			const remaining = Math.max(0, Math.round((orca.expires - this.now()) / 1000));
+			parts.push(`Orca 派发信封「${orca.goal}」生效中（族：${orca.families.join("、")}；命中 ${orca.hits} 次；${remaining} 秒后失效）`);
+		}
+		return parts.length ? parts.join("\n") : undefined;
 	}
+}
+
+/** BRD-043 R6：orca 派发计划信封（族 = orchestration 子命令白名单；TTL 对齐 bash 信封 30min）。 */
+export interface OrcaTaskEnvelope {
+	id: string;
+	chatKey: string;
+	goal: string;
+	/** orchestration 子命令白名单（仅 worker-start/reply/gate-resolve 可入）。 */
+	families: string[];
+	createdAt: number;
+	expires: number;
+	hits: number;
 }
 
 /** 路径形态 token（信封路径约束用）：含 / \ 或 .. / ~ 且非纯 flag。 */

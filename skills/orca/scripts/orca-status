@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+''''exec python3 -- "$0" "$@" # '''
+# 上一行是 sh/python 双语守护（同 orca-tasks/orca-help）：sh/bash 直调本文件时 exec
+# 重跑 python3——没有它 bash 会把下方 docstring 当命令执行并以用法错退出码收场
+# （2026-12-21 对抗评审 M5）。注意它是模块首个语句——__doc__ 恒为该行而非下方用法
+# 文本，因此 -h 输出走显式 USAGE 常量，不能 print(__doc__)。
+USAGE = """orca-status — Orca 全景一键只读查询（BRD-044 B1，orca skill 固化入口 status 子命令）。
+
+一条命令输出任务全景（免审批、零变更命令调用）：
+  ① runs 概要（run-list）
+  ② 当日 + 在途 tasks（复用 orca-tasks 链路：遍历 run × task-list 客户端过滤——
+     在途任务跨日期恒收录，终态任务只收当日创建）
+  ③ workers 全景（worker-list --full；头部判定行「活跃 worker：N 个」= 非终态行数，
+     agentWait 等待态算在途活跃）
+  ④ 桥状态（读 <stateDir>/orca-bridge.json：句柄/健康/跟踪在途/待答澄清指针；
+     文件缺失降级明示，不阻塞 ①②③）
+
+用法:
+  orca-status [--limit <n>] [--full] [--json] [--include-legacy]
+  --limit <n>      run-list 翻页上限（缺省 20）
+  --full           tasks 追加规格与结果摘要（与 orca-tasks --full 同款）
+  --json           输出机器可读 JSON（程序消费）
+  --include-legacy 包含 run_legacy_local 伪 run（缺省跳过）
+
+环境:与 orca-tasks 同口径——bot 侧无头 profile 需带 ORCA_USER_DATA_PATH 前缀；
+二进制解析同 orca-help（env ORCA_BIN/ORCA_IDE_BIN → PATH orca|orca-ide → 常见路径）。
+exit 0 = 正常（含桥状态文件缺失降级）；exit 2 = 用法错；exit 1 = CLI 查询失败。
+"""
+import datetime as _dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import re
+
+FALLBACK_BINS = [
+    "/usr/local/bin/orca",
+    "/usr/local/bin/orca-ide",
+    "/Applications/Orca.app/Contents/Resources/bin/orca",
+]
+LEGACY_RUN_ID = "run_legacy_local"
+TITLE_MAX = 60
+SPEC_MAX = 200
+RESULT_MAX = 800
+MAX_TASKS_LINES = 40
+MAX_WORKERS_LINES = 40
+
+TERMINAL_DONE = {"completed", "succeeded", "done", "ok"}
+TERMINAL_FAILED = {"failed", "error", "errored"}
+TERMINAL_CANCELLED = {"cancelled", "canceled", "denied", "aborted"}
+TERMINAL_ALL = TERMINAL_DONE | TERMINAL_FAILED | TERMINAL_CANCELLED
+
+STATUS_LABEL = {"RUNNING": "运行中", "DONE": "已完成", "FAILED": "失败", "CANCELLED": "已取消"}
+
+
+class UsageError(Exception):
+    pass
+
+
+def resolve_bin():
+    for env_name in ("ORCA_BIN", "ORCA_IDE_BIN"):
+        env = os.environ.get(env_name)
+        if env and os.access(env, os.X_OK):
+            return env
+    for name in ("orca", "orca-ide"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for b in FALLBACK_BINS:
+        if os.access(b, os.X_OK):
+            return b
+    return None
+
+
+def run_cli(bin_path, args, timeout=30):
+    """跑一条只读 CLI 查询;返回解析后的 JSON dict,失败抛 RuntimeError(带可读原因)。"""
+    try:
+        proc = subprocess.run([bin_path] + args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"CLI 超时({timeout}s):orca {' '.join(args[:2])}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        err = (proc.stderr or "").strip().splitlines()
+        raise RuntimeError(f"CLI 无输出(exit {proc.returncode}):{err[0][:200] if err else '或'.join(args[:2])}")
+    try:
+        doc = json.loads(out)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"CLI 输出不是 JSON:{out.splitlines()[0][:200]}")
+    if isinstance(doc, dict) and doc.get("ok") is False:
+        err = doc.get("error") or {}
+        raise RuntimeError(f"CLI 错误 {err.get('code')}: {str(err.get('message'))[:300]}")
+    return doc
+
+
+def local_date_of(raw):
+    """task 时间戳 → 本地日期(YYYY-MM-DD);解析失败返回 None（naive 为 UTC 无标记，同 orca-tasks）。"""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T]", text)
+    if not m:
+        return None
+    try:
+        if text.endswith("Z"):
+            iso = text[:-1] + "+00:00"
+        elif re.search(r"[+-]\d{2}:\d{2}$", text):
+            iso = text
+        else:
+            iso = text.replace(" ", "T", 1) + "+00:00"
+        return _dt.datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def status_class(status):
+    s = str(status or "").strip().lower()
+    if s in TERMINAL_DONE:
+        return "DONE"
+    if s in TERMINAL_FAILED:
+        return "FAILED"
+    if s in TERMINAL_CANCELLED:
+        return "CANCELLED"
+    return "RUNNING"
+
+
+def local_ts(raw):
+    """时间戳 → 本地 "MM-DD HH:MM"（naive 同 orca-tasks 按 UTC 无标记转本地）。"""
+    if not raw or not isinstance(raw, str):
+        return "?"
+    text = raw.strip()
+    try:
+        if text.endswith("Z"):
+            return _dt.datetime.fromisoformat(text[:-1] + "+00:00").astimezone().strftime("%m-%d %H:%M")
+        if re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", text):
+            naive_utc = text.replace(" ", "T", 1) + "+00:00"
+            return _dt.datetime.fromisoformat(naive_utc).astimezone().strftime("%m-%d %H:%M")
+        return text[:11]
+    except ValueError:
+        return text[:11]
+
+
+def truncate(text, n):
+    text = str(text or "").replace("\n", " ").strip()
+    return text[:n] + ("…" if len(text) > n else "")
+
+
+def read_bridge_state():
+    """读 <stateDir>/orca-bridge.json（句柄/健康/跟踪在途/待答澄清指针）；缺失/损坏降级明示。"""
+    state_dir = os.environ.get("MINIPIBOT_STATE_DIR") or os.path.expanduser("~/.minipibot")
+    path = os.path.join(state_dir, "orca-bridge.json")
+    if not os.path.isfile(path):
+        return {"missing": True, "stateDir": state_dir}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return {"missing": True, "stateDir": state_dir, "unreadable": True}
+    return {
+        "missing": False,
+        "terminalHandle": doc.get("terminalHandle") or None,
+        "health": (doc.get("diag") or {}).get("health") or None,
+        "quietReason": (doc.get("diag") or {}).get("quietReason") or None,
+        "trackedCount": len(doc.get("tracked") or []),
+        "pendingAsks": len(doc.get("pendingAsks") or []),
+        "handleLostAt": doc.get("handleLostAt") or None,
+        "handleRebuiltAt": doc.get("handleRebuiltAt") or None,
+        "stateDir": state_dir,
+    }
+
+
+def parse_args(argv):
+    opts = {"limit": 20, "full": False, "json": False, "include_legacy": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--limit":
+            if i + 1 >= len(argv):
+                raise UsageError("--limit 需要一个值")
+            val = argv[i + 1]
+            if not val.isdigit() or int(val) < 1 or int(val) > 1000:
+                raise UsageError(f"--limit 须为 1..1000 的正整数,得到:{val}")
+            opts["limit"] = int(val)
+            i += 2
+        elif a == "--full":
+            opts["full"] = True
+            i += 1
+        elif a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a == "--include-legacy":
+            opts["include_legacy"] = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(USAGE.strip())
+            sys.exit(0)
+        else:
+            raise UsageError(f"未知参数:{a}(--help 查看用法)")
+    return opts
+
+
+def collect(bin_path, opts):
+    """全景数据：runs + 当日/在途 tasks + workers（全部只读调用）。"""
+    runs_doc = run_cli(bin_path, ["orchestration", "run-list", "--json", "--limit", str(opts["limit"])])
+    runs = (runs_doc.get("result") or {}).get("runs") or []
+    today = _dt.date.today().strftime("%Y-%m-%d")
+    run_summaries = []
+    tasks_out = []  # [{run, id, status, created_at, completed_at, task_title, spec, result}]
+    for run in runs:
+        rid = run.get("id") or ""
+        if rid == LEGACY_RUN_ID and not opts["include_legacy"]:
+            continue
+        task_args = ["orchestration", "task-list", "--run", rid, "--json", "--full", "--brief"]
+        try:
+            doc = run_cli(bin_path, task_args)
+        except RuntimeError as e:
+            print(f"[orca-status] 跳过 run {rid}:{e}", file=sys.stderr)
+            continue
+        tasks = (doc.get("result") or {}).get("tasks") or []
+        matched = []
+        for t in tasks:
+            cls = status_class(t.get("status"))
+            created = local_date_of(t.get("created_at"))
+            if cls == "RUNNING" or created == today:
+                matched.append(t)
+        run_summaries.append({"id": rid, "objective": run.get("objective") or "", "matched": len(matched), "tasks": matched})
+        for t in matched:
+            tasks_out.append({
+                "run": rid,
+                "id": t.get("id") or "",
+                "status": t.get("status") or "?",
+                "created_at": t.get("created_at"),
+                "completed_at": t.get("completed_at"),
+                "task_title": t.get("task_title") or "",
+                "spec": t.get("spec") or "",
+                "result": t.get("result") or "",
+            })
+    workers_doc = run_cli(bin_path, ["orchestration", "worker-list", "--json", "--full", "--limit", "100"])
+    workers = (workers_doc.get("result") or {}).get("workers") or []
+    worker_out = []
+    for w in workers:
+        st = str(w.get("workerState") or w.get("dispatchStatus") or "?")
+        worker_out.append({
+            "dispatchId": w.get("dispatchId") or "",
+            "runId": w.get("runId") or "",
+            "taskId": w.get("taskId") or "",
+            "state": st,
+            "active": status_class(st) == "RUNNING",
+        })
+    return {"runs": run_summaries, "tasks": tasks_out, "workers": worker_out, "today": today}
+
+
+def render_human(data, bridge, opts):
+    active_workers = [w for w in data["workers"] if w["active"]]
+    lines = [f"Orca 全景（数据截至 {_dt.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')} 本地）"]
+    lines.append(f"● 活跃 worker：{len(active_workers)} 个（在途非终态{';含 agentWait 等待态' if active_workers else ''}）")
+    if bridge["missing"]:
+        lines.append(f"桥状态：状态文件缺失（{bridge['stateDir']}/orca-bridge.json——桥未启用或尚未落盘），桥状态不可用")
+    else:
+        health = bridge["health"] or "待首轮轮询"
+        if bridge.get("quietReason") == "cli-missing":
+            health = "CLI 缺失（静默）"
+        elif bridge.get("quietReason") == "runtime-unavailable":
+            health = "运行时不可达（静默）"
+        handle = bridge["terminalHandle"]
+        if handle is None and bridge.get("handleLostAt") and not bridge.get("handleRebuiltAt"):
+            handle = "自愈中（重建窗口内）"
+        elif handle is None:
+            handle = "未初始化"
+        lines.append(f"桥状态：句柄 {handle} · 健康 {health} · 跟踪在途 {bridge.get('trackedCount', 0)} · 待答澄清 {bridge.get('pendingAsks', 0)}")
+
+    lines.append("")
+    lines.append(f"runs（{len(data['runs'])} 个）:")
+    for g in data["runs"]:
+        lines.append(f"■ {g['id']}  {truncate(g['objective'], 70)}（当日/在途任务 {g['matched']} 个）")
+
+    if data["tasks"]:
+        lines.append("")
+        lines.append(f"tasks（当日 + 在途，共 {len(data['tasks'])} 个）:")
+        for t in data["tasks"][:MAX_TASKS_LINES]:
+            cls = status_class(t["status"])
+            mark = {"DONE": "✓", "FAILED": "✗", "CANCELLED": "⊘", "RUNNING": "▶"}.get(cls, "·")
+            created = local_ts(t.get("created_at"))
+            finished = t.get("completed_at")
+            tail = f"→ 完成 {local_ts(finished)}" if finished else "→ 运行中"
+            lines.append(f"  {mark} [{t['status']:<10}] {created} {tail}")
+            lines.append(f"      {t['id']}  {truncate(t['task_title'], TITLE_MAX)}（{t['run']}）")
+            if opts["full"]:
+                if t.get("spec"):
+                    lines.append(f"      规格: {truncate(t['spec'], SPEC_MAX)}")
+                if t.get("result"):
+                    lines.append(f"      结果: {truncate(t['result'], RESULT_MAX)}")
+        if len(data["tasks"]) > MAX_TASKS_LINES:
+            lines.append(f"  …（共 {len(data['tasks'])} 个任务，仅显示前 {MAX_TASKS_LINES} 行——用 --json 取全量）")
+    else:
+        lines.append("")
+        lines.append("tasks：无当日创建或仍在途的任务")
+
+    if data["workers"]:
+        lines.append("")
+        lines.append(f"workers（共 {len(data['workers'])}，在途 {len(active_workers)}）:")
+        for w in data["workers"][:MAX_WORKERS_LINES]:
+            mark = "▶" if w["active"] else "✓"
+            lines.append(f"  {mark} {w['dispatchId']}  [{w['state']}]（{w['runId']} · task {w['taskId']}）")
+        if len(data["workers"]) > MAX_WORKERS_LINES:
+            lines.append(f"  …（共 {len(data['workers'])} 行，仅显示前 {MAX_WORKERS_LINES} 行——用 --json 取全量）")
+    return "\n".join(lines)
+
+
+def render_json(data, bridge):
+    doc = {
+        "asOf": _dt.datetime.now().astimezone().isoformat(),
+        "bridge": {k: bridge.get(k) for k in ("missing", "terminalHandle", "health", "quietReason", "trackedCount", "pendingAsks", "stateDir")},
+        "activeWorkers": len([w for w in data["workers"] if w["active"]]),
+        "runs": [{"id": g["id"], "objective": g["objective"], "todayOrInflightTasks": g["matched"]} for g in data["runs"]],
+        "tasks": [{k: t.get(k) for k in ("run", "id", "status", "created_at", "completed_at", "task_title", "spec", "result")} for t in data["tasks"]],
+        "workers": [{k: w.get(k) for k in ("dispatchId", "runId", "taskId", "state", "active")} for w in data["workers"]],
+    }
+    print(json.dumps(doc, ensure_ascii=False))
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except UsageError as e:
+        print(f"[orca-status] 用法错误:{e}", file=sys.stderr)
+        print("用法:orca-status [--limit <n>] [--full] [--json] [--include-legacy]", file=sys.stderr)
+        return 2
+    bin_path = resolve_bin()
+    if not bin_path:
+        print("[orca-status] 错误:未找到 orca 二进制。请安装 Orca 或设置 ORCA_BIN。", file=sys.stderr)
+        return 1
+    bridge = read_bridge_state()
+    try:
+        data = collect(bin_path, opts)
+    except RuntimeError as e:
+        print(f"[orca-status] 查询失败:{e}", file=sys.stderr)
+        print("提示:Orca 未运行时先 `orca status --json` 检查(无头环境注意 ORCA_USER_DATA_PATH)。", file=sys.stderr)
+        return 1
+    if opts["json"]:
+        render_json(data, bridge)
+    else:
+        print(render_human(data, bridge, opts))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

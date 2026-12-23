@@ -354,6 +354,12 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// 优先推回发起任务的管理员单聊 originChatKey，缺省回落 orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID；
 	// 澄清/升级/agentWait 推送成功后经 router.note 回注主会话上下文（免用户催促重新拉取）。
 	let routerRef: ChatRouter | undefined;
+	// BRD-043 R4：orca 派发预评估（一次性无工具 LLM；config.orca.preflight 热键 getter 现读——
+	// 未启用时零调用零会话创建）。
+	const { createOrcaPreflight } = await import("../chat/orca-preflight.ts");
+	const orcaPreflight = createOrcaPreflight(createOneShotAsk(config, runtime, { workload: "background" }));
+	const orcaPreflightAsk = (spec: string, agent: string | undefined) =>
+		config.orcaPreflight ? orcaPreflight(spec, agent) : Promise.resolve(undefined);
 	const orcaNotifyChatid = config.orca.bridgeNotifyChatid || config.wecom.notifyChatid;
 	// BRD-041：即使未配置全局默认 notifyChatid，只要启用桥且有企微通道就启动（支持按任务 originChatKey 回推发起单聊）。
 	const orcaBridge = client
@@ -365,6 +371,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				return client.pushMarkdown(dest, text);
 			},
 			onCardPushed: ({ chatKey, summary }) => { routerRef?.note(chatKey, summary); },
+			// BRD-043 R8③：终态结算回注发起会话（compact 摘要里的「进行中」叙述被显式最新事实覆盖）。
+			onSettled: ({ chatKey, dispatchId, verdict, title }) => {
+				routerRef?.note(chatKey, `[orca] 任务${verdict === "ok" ? "完成" : "失败"}（dispatchId ${dispatchId.slice(0, 20)}）${title ? `「${title.slice(0, 40)}」` : ""}——此为最新终态事实，此前叙述如有「进行中」旧口径以本条为准。`);
+			},
 		})
 		: null;
 	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但企微通道不可用，桥未启动");
@@ -469,6 +479,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				rules: approvalRules,
 				// BRD-038/041：orca 变更派发注记 → 桥发现窗口 + 记录发起单聊 + 短期加频核查。
 				orcaMutationNote: orcaBridge ? (_sub, chatKey) => orcaBridge.noteMutation(chatKey) : undefined,
+				// BRD-043 R4：orca 派发预评估（config.orca.preflight 热键 getter 现读——未启用零调用）。
+				orcaPreflightAsk,
+				// BRD-043 R7①：orca 读时对账（/orca status、tasks 与 /code status 区块渲染前触发桥 readSync）。
+				orcaReadSync: orcaBridge ? () => orcaBridge.readSync() : undefined,
 				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
 				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
 				panelPush: client ? (chatKey, text) => {

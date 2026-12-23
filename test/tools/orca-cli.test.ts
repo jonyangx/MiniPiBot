@@ -114,6 +114,7 @@ test("变更类命令：无审批通道 fail-closed；有审批通道提交宿�
 		const denied = await callBare({ args: ["orchestration", "worker-start", "--spec", spec] });
 		assert.ok(denied.isError, "变更类无审批通道应拒绝");
 		assert.match(denied.content[0]!.text, /需审批通道/);
+		// BRD-043 R3：无 --agent 时预校验直接跳过（不触发 agent list 只读探测）。
 		assert.equal(runnerCalls.length, 0, "变更类绝不直跑底层 runner");
 		// 有审批通道：提交宿主生成的完整命令行（env 前缀 + --from 注入 + shlex 引号）。
 		const gated = createOrcaExecTool({
@@ -129,7 +130,9 @@ test("变更类命令：无审批通道 fail-closed；有审批通道提交宿�
 		assert.match(approvals[0]!, /--from term_bridge_live/);
 		assert.match(approvals[0]!, /'\\''带引号'\\''/, "shlex 内嵌单引号 POSIX 转义（'\\'' 形态）");
 		assert.ok(approvals[0]!.includes("任务正文") && approvals[0]!.includes("$变量"), "长文本成分原样保留（$ 不展开——单引号包裹）");
-		assert.equal(runnerCalls.length, 0, "审批路径不触发工具内执行（执行由审批链承担）");
+		// BRD-043 R3：--agent 预校验触发一次只读 agent list 探测（探测失败 fail-open 不阻塞审批）；
+		// 审批路径不执行**目标命令本身**（执行由审批链承担）。
+		assert.ok(runnerCalls.every((c) => !(c[0] === "orchestration" && c[1] === "worker-start")), "审批路径不执行目标命令本身");
 		assert.match(submitted.content[0]!.text, /已出卡 #123/);
 		} finally {
 			await rm(dir, { recursive: true, force: true });

@@ -18,7 +18,7 @@ import { createOneShotAsk, suspendTurnTimeouts, type BotModel } from "../agent/s
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
-import { hasInstalledScriptEntry, resolveExecutableSkillScriptEntry } from "./skill-reflection.ts";
+import { hasInstalledScriptEntry, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
@@ -67,6 +67,8 @@ export interface PrivilegedAssemblyOpts {
 	authorize?: () => boolean;
 	/** BRD-038/041：orca 变更派发注记（serve 注入桥 noteMutation）。 */
 	orcaMutationNote?: (sub: string, chatKey: string) => void;
+	/** BRD-043 R4：orca 派发预评估（一次性无工具 LLM；未注入 = 不预评估，行为与现状一致）。 */
+	orcaPreflightAsk?: (spec: string, agent: string | undefined) => Promise<import("./orca-preflight.ts").OrcaPreflightVerdict | undefined>;
 	evolution?: SkillEvolution;
 	shellTaskStore?: ShellTaskStore;
 	envelopes?: ApprovalEnvelopes;
@@ -143,6 +145,63 @@ export function createCodingBashGate(
 			}
 			: undefined,
 	};
+}
+
+/**
+ * BRD-043 R6：propose_orca_plan 工具——模型在多次 orca 派发前提出计划（目标 + 派发序列），
+ * 一张计划卡批准后注册 orca 信封（worker-start/reply/gate-resolve 族窗口内免逐条出卡）。
+ * 校验（fail-closed）：可入族清单固定（worker-start/reply/gate-resolve），高危族
+ * （deny/computer/send/terminal send/worker-stop 等）在 ORCA_ENVELOPE_FAMILIES 结构性排除。
+ */
+export function createProposeOrcaPlanTool(opts: {
+	registerApproval: (plan: { goal: string; families: string[]; steps: string[] }) => Promise<string | null>;
+}): ToolDefinition {
+	const ALLOWED = ["worker-start", "reply", "gate-resolve"];
+	const parameters = {
+		type: "object",
+		properties: {
+			goal: { type: "string", description: "The plan goal, in one or two sentences." },
+			steps: { type: "array", items: { type: "string" }, description: "Ordered dispatch steps (max 10), e.g. 'worker-start claude ×3 then reply answers'." },
+			expectedCommands: { type: "array", items: { type: "string" }, description: `Orchestration subcommands expected (allowed families: ${ALLOWED.join(" / ")}). High-risk subcommands (deny/computer/send/terminal send) are never envelope-approved.` },
+		},
+		required: ["goal", "steps", "expectedCommands"],
+		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
+	} as never;
+	const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
+	return {
+		name: "propose_orca_plan",
+		label: "Propose an orca dispatch plan for approval",
+		description: `Propose a multi-dispatch orca plan (goal, steps, expected orchestration subcommand families) for one-approval coverage. On approval, matching orca_exec mutation commands (worker-start/reply/gate-resolve) run without per-command approval cards; other subcommands still require per-command approval. Use before plans that will dispatch several workers or exchange several replies.`,
+		promptGuidelines: [
+			"预计要多次 orca 派发（如跑 N 个 worker + 汇总答复）时，先调用 propose_orca_plan 提出计划：goal 一句话、steps 有序步骤、expectedCommands 列 orchestration 子命令族（worker-start/reply/gate-resolve）。",
+			"计划获批后窗口内（默认 30 分钟）命中族的 orca_exec 变更命令自动放行；deny/computer/terminal send 等高危族与信封外命令仍逐条出卡。/stop 立即作废信封。",
+		],
+		parameters,
+		async execute(_toolCallId: string, params: unknown) {
+			const p = (params && typeof params === "object" ? params : {}) as { goal?: unknown; steps?: unknown; expectedCommands?: unknown };
+			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
+			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
+			const expected = Array.isArray(p.expectedCommands) ? p.expectedCommands.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10) : [];
+			if (!goal || !expected.length) {
+				return textResult("REJECTED: 计划需要 goal（目标）与 expectedCommands（预计 orchestration 子命令族）。",
+				);
+			}
+			const families = [...new Set(expected.map((c) => c.trim().toLowerCase()).filter((c) => ALLOWED.includes(c)))];
+			const rejected = expected.filter((c) => !ALLOWED.includes(c.trim().toLowerCase()));
+			if (!families.length) {
+				return textResult(`REJECTED: 计划无可入信封的族（可入：${ALLOWED.join("、")}）——高危族（deny/computer/terminal send 等）永不自动放行，届时它们仍会逐条请求审批。`,
+				);
+			}
+			try {
+				const receipt = await opts.registerApproval({ goal, steps, families });
+				if (receipt === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
+				return textResult(`Orca 派发计划卡已发送给用户等待批准。批准后窗口内命中族（${families.join("、")}）的变更命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的派发。${rejected.length ? `\n注意：${rejected.join("、")} 不在可入族清单内——届时逐条请求审批。` : ""}`);
+			} catch (error) {
+				return textResult(`计划提交失败：${readableError(error).slice(0, 160)}`);
+			}
+		},
+		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
+	} satisfies ToolDefinition;
 }
 
 /**
@@ -238,6 +297,14 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				approval: (commandLine, why) => approvalGate.request(gateMeta, `#!/bin/bash\n${commandLine}\n`, { kind: "script", goal: why }),
 				// BRD-038/041：任务型派发注记（serve 注入桥 noteMutation；开启发现窗口并记录发起单聊）。
 				onMutation: opts.orcaMutationNote ? (sub) => opts.orcaMutationNote?.(sub, opts.key) : undefined,
+				// BRD-043 R4：worker-start 派发前轻量可行性预评估（config.orca.preflight 热键 getter 现读；
+				// 装配闭包经 orcaPreflightAsk 注入一次性无工具 LLM，未注入 = 不预评估——行为与现状一致）。
+				preflight: opts.orcaPreflightAsk,
+				// BRD-043 R6：orca 派发信封命中查询（approve-orca-plan 批准后注册；命中族直接执行并审计）。
+				envelopeHit: opts.envelopes ? (sub) => {
+					const hit = opts.envelopes!.allowsOrca(opts.key, sub);
+					return hit ? { goal: hit.goal, hits: hit.hits } : undefined;
+				} : undefined,
 			});
 			if (roIdx >= 0) tools[roIdx] = gated;
 			else tools.push(gated);
@@ -270,6 +337,9 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				wrapperHint: (script) => solidifiedWrapperHint(script, (name) =>
 					resolveExecutableSkillScriptEntry(config, name) ? "solidified"
 						: hasInstalledScriptEntry(config, name) ? "installed" : null),
+				// BRD-043 R5：只读脚本确定性自动放行（config.approvalReadonlyAuto 热键 getter 现读；
+				// 缺省关——开关关闭时行为与现状逐字节一致）。
+				readonlyAuto: () => config.approvalReadonlyAuto,
 				// BRD-042 R4：同款脚本（同哈希）此前已批准 ≥1 次（本次为第 2+ 次）→ why 追加卡尾
 				// 升格建议（solidify / propose_plan）；计数 0 → 零新增文案（回归安全，缺省标记原因不变）。
 				onNeedsApproval: (script, goal, why) => approvalGate.request(
@@ -290,6 +360,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				// 记录形态解析（含入口信息）：python 固定脚本入口（scripts/cli.py）按真实文件执行；
 				// shell 入口行为不变（字符串/对象形态同走 executeShellScript）。
 				resolveScript: (name) => resolveExecutableSkillScriptEntry(config, name),
+				// 解析失败的原因分类（失败文案用——整包指纹漂移时引导 --refresh 恢复）。
+				diagnose: (name) => skillAuthorizationIssue(config, name),
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
@@ -425,6 +497,28 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					workspaceRoot: () => workspace.root(),
 					requestApproval: (plan) => approvalGate.request(gateMeta, plan.goal, { kind: "plan", plan }),
 				}));
+				// BRD-043 R6：orca 派发计划信封入口（worker-start/reply/gate-resolve 族一张卡覆盖计划内派发）。
+				if (opts.envelopes) {
+					tools.push(createProposeOrcaPlanTool({
+						registerApproval: async (plan) => {
+							// 计划卡（kind "plan" + plan 携带 envelopeKind:"orca"——批准走 executePlan，
+							// serve-approval 按 envelopeKind 分支注册 registerOrca）。
+							const receipt = await approvalGate.request(gateMeta, plan.goal, {
+								kind: "plan",
+								goal: "orca 派发计划信封（BRD-043 R6）",
+								plan: {
+									goal: plan.goal,
+									steps: plan.steps,
+									expectedCommands: plan.families,
+									paths: [],
+									workspaceRoot: workspace.root(),
+									envelopeKind: "orca",
+								},
+							});
+							return receipt;
+						},
+					}));
+				}
 			}
 		}
 		// BRD-008 B（R07）：有界委派 + 私有任务面板（管理员单聊/终端操作员；冻结矩阵——

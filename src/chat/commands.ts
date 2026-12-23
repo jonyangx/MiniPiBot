@@ -171,7 +171,7 @@ const codeCommand: BotCommand = {
 const orcaDenied = `${ICON.deny} Orca 编排命令仅在管理员单聊和本机终端中可用。`;
 
 /**
- * BRD-039 R3：`/orca` 轻量只读命令（宿主直答，不经 LLM）。
+ * BRD-039 R3 + BRD-043 R2：`/orca` 只读命令 + cleanup 复合宏（宿主直答，不经 LLM）。
  * 全部 orca skill 变更编排能力仍完整保留（自然语言 + `orca_exec` 审批卡）。
  */
 const orcaCommand: BotCommand = {
@@ -181,9 +181,22 @@ const orcaCommand: BotCommand = {
 		if (!ctx.orca || ctx.isGroup) return orcaDenied;
 		const body = text.trim().slice("/orca".length).trim();
 		if (!body || /^(?:help|-h|--help)$/i.test(body)) return ctx.orca.help();
-		if (/^status$/i.test(body)) return ctx.orca.status();
+		if (/^status$/i.test(body)) {
+			// BRD-043 R7①：读时对账——渲染前触发桥轮询（5s 去抖），消灭「假在途 ≤1 拍」窗口。
+			await ctx.orca.readSync?.();
+			return ctx.orca.status();
+		}
 		const tasksMatch = /^tasks(?:\s+([\s\S]*))?$/i.exec(body);
-		if (tasksMatch) return await ctx.orca.tasks(tasksMatch[1] ?? "");
+		if (tasksMatch) {
+			await ctx.orca.readSync?.();
+			return await ctx.orca.tasks(tasksMatch[1] ?? "");
+		}
+		// BRD-043 R2：僵死 worker 一键清理（变更宏经一张审批卡；仅管理员单聊会话注入 cleanup 入口）。
+		const cleanupMatch = /^cleanup\s+(\S+)$/i.exec(body);
+		if (cleanupMatch) {
+			if (!ctx.orca.cleanup) return `${ICON.warn} 当前会话未接入清理宏（需审批模式的管理员会话）。`;
+			return await ctx.orca.cleanup(cleanupMatch[1]!);
+		}
 		return `${ICON.warn} 未知子命令 /orca ${body.split(/\s+/)[0]}\n${ctx.orca.help()}`;
 	},
 };

@@ -594,6 +594,44 @@ export function requiresIndividualForPending(kind: string, normalized: string): 
 	return false;
 }
 
+/* ---------------- BRD-043 R5：声明式只读脚本确定性判定 ---------------- */
+
+/**
+ * 只读段判定（与 tools/bash.ts matchesReadOnly 同源同口径的段级形态——risk.ts 不能反向
+ * import bash.ts（bash.ts 依赖 shell-launcher/risk 形成环），故此处经注入的段只读判定器
+ * 实现：调用方传 matchesReadOnly 单点，本模块只做「每段命中 + 无写结构」的组合判定。
+ *
+ * 判定（fail-closed 保守）：
+ * - parseCommandSegments 分段（脚本正文按行拆段——与 scriptTouchesGateCarrier 同口径）；
+ * - 每段：exec 在只读清单（segmentIsReadOnly 谓词注入）且无写重定向（非 < 与 /dev/null）、
+ *   无副作用结构（hasStructuredSideEffect = false）、无子 shell（hasSubshell）；
+ * - 任何一段不满足 → false（维持现状完整审批链）。
+ * - 敏感/硬拒先行由调用方（classifyScript 层）保证，本判定不重复。
+ */
+export function isReadonlyScript(
+	script: string,
+	segmentIsReadOnly: (command: string) => boolean,
+	extraSideEffectPatterns: string[] = [],
+): boolean {
+	const lines = normalizeScriptNewlines(script).split("\n");
+	for (const line of lines) {
+		const text = line.trim();
+		if (!text || text.startsWith("#")) continue; // 空行/注释行跳过
+		const segments = parseCommandSegments(text);
+		if (!segments.length) return false; // 解析不出段（如纯 shell 控制流）→ 保守不放行
+		for (const seg of segments) {
+			if (!seg.exec || seg.hasSubshell) return false;
+			// 写重定向（> >> 2> &> 目标非 /dev/null）→ 不放行。
+			if (seg.redirects.some((r) => r.op !== "<" && r.target.toLowerCase() !== "/dev/null")) return false;
+			// 副作用结构（tee/sed -i/find -delete/写程序/包/服务/git 变更/子 shell 高危词）→ 不放行。
+			if (hasStructuredSideEffect([seg], extraSideEffectPatterns)) return false;
+			// 命令族在只读清单（与 matchesReadOnly 同源——调用方注入单点谓词）。
+			if (!segmentIsReadOnly(seg.raw)) return false;
+		}
+	}
+	return true;
+}
+
 /** 风险等级 → 卡片图标与文案（R6.1）。 */
 export function riskBadge(risk: { risk: RiskLevel; reversible: boolean }): string {
 	const icon = risk.risk === "high" ? RISK.high : risk.risk === "medium" ? RISK.medium : RISK.low;

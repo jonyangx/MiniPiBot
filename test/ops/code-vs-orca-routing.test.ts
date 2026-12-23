@@ -227,3 +227,41 @@ test("BRD-039 R3: parseOrcaTasksArgs 严格白名单校验与 runOrcaTasksQuery 
 		await rm(stateDir, { recursive: true, force: true });
 	}
 });
+
+
+test("BRD-043 R8②: orca_exec promptGuidelines 含「状态先查」纪律原文（提示层规则钉死）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-brd043-stq-"));
+	try {
+		const tool = createOrcaExecTool({ config: fakeConfig(stateDir) });
+		const guidelines = tool.promptGuidelines ?? [];
+		assert.ok(
+			guidelines.some((g) => g.includes("【状态先查纪律】") && g.includes("禁止凭会话记忆") && g.includes("worker-list")),
+			`promptGuidelines 应含「状态先查」纪律原文: ${JSON.stringify(guidelines)}`,
+		);
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-043 R7①: /orca status 与 tasks 渲染前等待 readSync（读时对账接线）", async () => {
+	const cmds = defaultCommands();
+	const orcaCmd = cmds.find((c) => c.matches("/orca status"))!;
+	const syncOrder: string[] = [];
+	const orcaAccess = {
+		bridgeEnabled: true,
+		help: () => renderOrcaHelp(),
+		status: () => { syncOrder.push("render-status"); return "ok-status"; },
+		tasks: async (arg: string) => { syncOrder.push(`render-tasks:${arg}`); return `tasks:${arg}`; },
+		readSync: async () => { syncOrder.push("readSync"); },
+	};
+	await orcaCmd.execute(fakeCmdCtx({ orca: orcaAccess }), "/orca status");
+	assert.deepEqual(syncOrder, ["readSync", "render-status"], "status 渲染前先 readSync");
+	syncOrder.length = 0;
+	await orcaCmd.execute(fakeCmdCtx({ orca: orcaAccess }), "/orca tasks running");
+	assert.deepEqual(syncOrder, ["readSync", "render-tasks:running"], "tasks 渲染前先 readSync");
+	// 未注入 readSync：直接渲染（现状兼容）。
+	syncOrder.length = 0;
+	const bare = { ...orcaAccess, readSync: undefined };
+	await orcaCmd.execute(fakeCmdCtx({ orca: bare }), "/orca status");
+	assert.deepEqual(syncOrder, ["render-status"], "未注入 readSync 时直接渲染");
+});

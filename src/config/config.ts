@@ -223,6 +223,20 @@ export interface AppConfig {
 	approvalCardRatePerMin?: number;
 	/** BRD-009 R5：审批结局事件驱动续跑总开关（默认开；0 = 全部结局退回纯被动 note） */
 	approvalResume: boolean;
+	/**
+	 * BRD-043 R5：只读脚本确定性自动放行开关（缺省关——D5 推荐保守默认）。
+	 * 开启后 run_shell_script 提交的脚本先过确定性只读判定（每段命令族在只读清单 + 无写
+	 * 重定向/副作用结构/门禁载体写）→ 0 卡执行并审计 readonly-autoallow；任何一段不满足
+	 * 维持完整审批链。env MINIPIBOT_APPROVAL_READONLY_AUTO（热键：60s 重读）。
+	 */
+	approvalReadonlyAuto: boolean;
+	/**
+	 * BRD-043 R4：orca worker 派发前轻量可行性预评估开关（缺省关——保守默认，长任务价值
+	 * 由运营者拍板开启）。开启后 orca_exec 提交 worker-start 出卡前先用一次性无工具 LLM
+	 * 判定可行/不可行/建议拆分，不可行直接把结论回给用户（0 卡 0 worker）；评估失败
+	 * fail-open 走现状派发。env MINIPIBOT_ORCA_PREFLIGHT（热键：60s 重读）。
+	 */
+	orcaPreflight: boolean;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
@@ -320,6 +334,8 @@ export interface AppConfig {
 		bridgeNotifyChatid?: string;
 		/** orca-ide CLI（PATH 名或绝对路径；缺省 orca-ide）。 */
 		bin: string;
+		/** BRD-043 R7②：跟踪表非空时的短档轮询间隔（缺省 15000ms，钳位 5000..60000；需重启）。 */
+		bridgeActivePollMs: number;
 		/** 无头 serve 的 Orca 数据根（ORCA_USER_DATA_PATH；空 = 默认 profile）。 */
 		userDataPath?: string;
 	};
@@ -734,6 +750,10 @@ export function loadConfig(): AppConfig {
 		approvalCardRatePerMin: layeredInt("MINIPIBOT_APPROVAL_CARD_RATE", "approval", "cardRatePerMin", 6),
 		// BRD-009 R5：审批事件续跑总开关（默认开；热加载键 approval.resume——60s sweeper 重读，关唤醒不需重启）。
 		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
+		// BRD-043 R5：只读脚本确定性自动放行（缺省关；热键——审批工具装配经会话级 getter 现读）。
+		approvalReadonlyAuto: layeredBool("MINIPIBOT_APPROVAL_READONLY_AUTO", "approval", "readonlyAuto", false),
+		// BRD-043 R4：orca 派发预评估（缺省关；热键——orca_exec 装配经会话级 getter 现读）。
+		orcaPreflight: layeredBool("MINIPIBOT_ORCA_PREFLIGHT", "orca", "preflight", false),
 		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
 			defaultAllowlist(platformId())), // BRD-013 R3：Linux 四条原文不变；darwin/windows 平台默认
 		a2aAgents: (() => {
@@ -901,6 +921,8 @@ export function loadConfig(): AppConfig {
 			bridgeTerminalHandle: layeredString("MINIPIBOT_ORCA_BRIDGE_TERMINAL", "orca", "bridgeTerminalHandle"),
 			bridgeNotifyChatid: layeredString("MINIPIBOT_ORCA_BRIDGE_NOTIFY", "orca", "bridgeNotifyChatid"),
 			bin: layeredString("MINIPIBOT_ORCA_BIN", "orca", "bin") || "orca-ide",
+			// BRD-043 R7②：在途短档轮询（跟踪表非空时生效，清空回落 bridgePollMs；需重启）。
+			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS", "orca", "bridgeActivePollMs", 15_000, 5_000, 60_000),
 			userDataPath: layeredString("MINIPIBOT_ORCA_USER_DATA_PATH", "orca", "userDataPath"),
 		},
 	};

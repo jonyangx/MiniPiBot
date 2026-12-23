@@ -4,8 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, matchesHardDeny, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
-import { scriptTouchesGateCarrier } from "./risk.ts";
+import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, matchesHardDeny, matchesReadOnly, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
+import { isReadonlyScript, scriptTouchesGateCarrier } from "./risk.ts";
+import type { SkillAuthorizationIssue } from "../src/chat/skill-script-trust.ts";
 import { log } from "../src/infra/logger.ts";
 import { checkShellReady, decodeConsoleOutput, hostShellEnv, mergeEnv, normalizeScriptNewlines, safeOpenNoFollow, scriptFileContent, scriptFileExt, spawnSpec, shellScriptSpec } from "../src/infra/platform.ts";
 
@@ -467,6 +468,9 @@ export function solidifiedWrapperHint(
  * run_shell_script 工具：模型提交完整脚本（win32 按 cmd/PowerShell 方言编写）→
  * onNeedsApproval（审批卡或已放行 null）→ 放行后 runShellScript 创建文件执行。
  * promptGuidelines 引导模型优先用本工具，而不是把脚本源码贴进回复。
+ * BRD-043 R5：readonlyAuto 开关（缺省关）开启时，声明式只读脚本（每段命令族在只读清单 +
+ * 无写重定向/副作用结构/子 shell/门禁载体写）确定性自动放行——0 卡执行并审计 readonly-autoallow；
+ * 任何一段不满足维持完整审批链。敏感/硬拒先行不变（判定在 classifyScript 之后接入）。
  */
 export function createScriptShellTool(opts: ShellScriptOptions & {
 	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）。
@@ -474,6 +478,8 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 	onNeedsApproval: (script: string, goal?: string, why?: string) => Promise<string | null>;
 	/** #568 改道（A2/H）：redirect = 固化纯包装免审批直达引导（不出卡不执行，携带技能名）；hint = 复合/未固化提示。 */
 	wrapperHint?: (script: string) => SolidifiedWrapperHint | null;
+	/** BRD-043 R5：只读脚本确定性自动放行开关 getter（缺省恒 false——行为与现状逐字节一致）。 */
+	readonlyAuto?: () => boolean;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -526,6 +532,12 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 				log.warn("[script] wrapper-redirected", { skill: hint.skill });
 				return textResult(hint.text);
 			}
+			// BRD-043 R5：声明式只读脚本确定性自动放行（敏感/硬拒已先拒；只读判定 fail-closed——
+			// 任一段不满足即跳过本层维持完整审批链）。审计 readonly-autoallow（判据 = 确定性只读）。
+			if (opts.readonlyAuto?.() && isReadonlyScript(script, (command) => matchesReadOnly(command))) {
+				log.warn("[script] readonly-autoallow", { lines: normalizeScriptNewlines(script).split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).length });
+				return textResult(await runShellScript(opts, script));
+			}
 			// 审批：返回审批卡文本（本轮不执行，等用户 /approve）；null = 已放行直接执行。
 			const card = await opts.onNeedsApproval(script, goal, hint?.kind === "hint" ? hint.text : undefined);
 			if (card !== null) return textResult(card);
@@ -575,6 +587,9 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
 	resolveScript: (name: string) => string | ResolvedSkillScript | null;
 	resolveVersion?: (name: string) => Promise<{ script: string | null; version?: T } | undefined>;
+	/** 解析失败的原因分类（仅失败文案；缺省回落通用文案）。2026-12-23 orca 实发锚点：
+	 * 整包指纹漂移解析失效但文案笼统，模型/运营者不知「--refresh 可恢复」→ 回落审批路径。 */
+	diagnose?: (name: string) => SkillAuthorizationIssue;
 	onOutcome?: (name: string, script: string, result: ShellScriptResult, started: number, version?: T) => Promise<ShellScriptResult>;
 }): ToolDefinition {
 	const parameters = {
@@ -614,6 +629,26 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 				: typeof record === "string" ? record
 					: record?.script;
 			if (script == null) {
+				// 失败文案按原因分类（诊断 fail-open：未知/异常回落通用文案）。
+				const issue = opts.diagnose?.(name);
+				if (issue === "package-drift") {
+					return textResult(
+						`REJECTED: 已授权脚本「${name}」整包指纹漂移——sibling 代码（import/shell-out 目标）被修改，已授权代码包与实际不符。恢复原文件即恢复授权；若变更是有意的，重新授权：/skill solidify ${name} <SHA-256> --refresh（文档类 SKILL.md/references 更新不触发此拒绝）。`,
+					);
+				}
+				if (issue === "entry-drift") {
+					return textResult(
+						`REJECTED: 已授权脚本「${name}」入口与授权哈希不符（内容被修改或入口移动），拒绝执行。恢复原内容即恢复授权；或 /skill solidify ${name} 重新预览并确认新哈希。`,
+					);
+				}
+				if (issue === "archived") {
+					return textResult(`REJECTED: skill「${name}」已归档，固定脚本不可执行。`);
+				}
+				if (issue === "not-solidified" || issue === "no-entry") {
+					return textResult(
+						`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本）。请用 /skill list 查看；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
+					);
+				}
 				return textResult(
 					`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本 / 内容已被修改）。请用 /skill list 查看，或让反思重新生成；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
 				);

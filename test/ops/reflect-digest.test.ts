@@ -373,3 +373,77 @@ test("扫描守卫：采集脚本不再写 docs/brd/_digest（改道后零残留
 	assert.ok(script.includes("lessons.md"), "脚本应以 <stateDir>/lessons.md 为目标");
 	assert.ok(script.includes('${MINIPIBOT_STATE_DIR:-$HOME/.minipibot}'), "stateDir 必须走运行时配置解析，不得硬编码");
 });
+
+/* ---------------- BRD-043 R9：当日会话活动摘要素材源 ---------------- */
+
+function writeSessionIndex(stateDir: string, dirName: string, over: Partial<{ turns: number; tokens: number; lastActiveAt: number }> = {}): void {
+	const sessionsDir = path.join(stateDir, "sessions", dirName);
+	mkdirSync(sessionsDir, { recursive: true });
+	// lastActiveAt 缺省 = 今天（本地时区当天）。
+	writeFileSync(path.join(sessionsDir, "index.json"), JSON.stringify({
+		version: 1, turns: over.turns ?? 5, tokens: over.tokens ?? 1200, costUsd: 0.01,
+		lastActiveAt: over.lastActiveAt ?? Date.now(),
+	}));
+}
+
+test("BRD-043 R9: 当日活跃会话产出会话摘要 bullet（脱敏 key + 轮数 + tokens）", { ...skipUnless(canBash, "需要 bash") }, () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-r9-"));
+	try {
+		makeState(dir, { logLines: [] });
+		writeSessionIndex(dir, "bot-u-alice-a1b2c3d4e5", { turns: 12, tokens: 45000 });
+		const repo = path.join(dir, "repo");
+		mkdirSync(repo);
+		makeRepo(repo);
+		const r = runScript(dir, repo, []);
+		assert.equal(r.code, 0, `stderr: ${r.stderr}`);
+		const body = readFileSync(path.join(dir, "lessons.md"), "utf8");
+		assert.match(body, /- 当日活跃会话 1 个/, "会话摘要 bullet 出现");
+		assert.match(body, /bot-u-alice-a1b2c3d4e5 · 12 轮 · 45\.0k tokens/, "行含脱敏 key + 轮数 + tokens");
+		assert.doesNotMatch(body, /userid|:u:/, "chatKey/userid 原文不入 lessons");
+		// 幂等：同日重跑不重复。
+		const before = readFileSync(path.join(dir, "lessons.md"), "utf8");
+		runScript(dir, repo, []);
+		assert.equal(readFileSync(path.join(dir, "lessons.md"), "utf8"), before, "同日重跑幂等（会话 bullet 随节跳过）");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-043 R9: 无当日活跃会话零噪声（不产出空节）", { ...skipUnless(canBash, "需要 bash") }, () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-r9-"));
+	try {
+		makeState(dir, { logLines: [] });
+		// 会话存在但 lastActiveAt = 昨天。
+		writeSessionIndex(dir, "bot-u-old-0000000000", { lastActiveAt: Date.now() - 26 * 3_600_000 });
+		const repo = path.join(dir, "repo");
+		mkdirSync(repo);
+		makeRepo(repo);
+		const r = runScript(dir, repo, []);
+		assert.equal(r.code, 0);
+		assert.match(r.stdout, /无对 MiniPiBot 有用的素材/);
+		assert.ok(!existsSync(path.join(dir, "lessons.md")), "无素材不建文件");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-043 R9: 会话活跃度有界（>8 会话汇总计数仅列前 8）", { ...skipUnless(canBash, "需要 bash") }, () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-reflect-r9-"));
+	try {
+		makeState(dir, { logLines: [] });
+		for (let i = 0; i < 10; i++) writeSessionIndex(dir, `bot-u-s${i}-aaaaaaaa`, { turns: i + 1, tokens: 500 });
+		const repo = path.join(dir, "repo");
+		mkdirSync(repo);
+		makeRepo(repo);
+		const r = runScript(dir, repo, []);
+		assert.equal(r.code, 0);
+		const body = readFileSync(path.join(dir, "lessons.md"), "utf8");
+		assert.match(body, /当日活跃会话 10 个/, "计数含全部");
+		assert.match(body, /共 10 个活跃会话，仅列前 8/, "超限汇总");
+		// 行数有界：会话行（- bot-u- 开头）≤8。
+		const sessionLines = body.split("\n").filter((l) => /^  - bot-u-/.test(l));
+		assert.equal(sessionLines.length, 8, "每会话一行、上限 8 行");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

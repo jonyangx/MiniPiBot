@@ -57,6 +57,8 @@
 | [040](040-code-task-tracking.md) | `/code` 编码任务执行进度跟踪与监控优化 | 已实现 2026-12-21 | P0+P1（R1–R8）全量落地：`ActiveCodingTracker`、只读旁路防队列自锁、企微 8min 流防过期切 `pushMarkdown`、节流+计数+三阶段打点、外部引擎 `lite` 记录、按需 Watcher 与 `--bg` 后台模式 |
 | [041](041-orca-clarification-delivery.md) | Orca 澄清卡内容完整化与企微可靠送达（根因修复） | 已实现 2026-12-21 | P0+P1（R1–R7）全量落地：payload 全量提取、码点安全 3500B 分片、毒丸隔离与续传去重、任务级 `originChatKey` 隔离、基线提醒、按需 `gate-list`/`request-show`/`worker-read` 补拉、三态诊断与 `router.note` 回注 |
 | [042](042-approval-pipeline-friction.md) | 授权-执行管线第一性优化（审批摩擦治理与固化通道完整性） | 已实现（1.1.0 P0 基线 + 1.1.1 R1/R2/R4/R5/R6） | 整包指纹钉/判据披露/包装改道/断头路守卫（1.1.0）；env 声明契约/固化正文敏感精确化/复批升格建议/devDeps 保留开关/摩擦信号回流（1.1.1，D1/D2 拍板按推荐取向）；R3 三账本统一留独立立项 |
+| [043](043-orca-battle-retrospective.md) | Orca 实战复盘改进（韧性自愈 / 派发效率 / 审批体验 / 状态一致性 / 反思闭环） | 已实现 2026-12-24 | R1–R9 全量：CLI 多路径回退+doctor orca 组、/orca cleanup 复合宏、--agent 预校验、轻量预评估（缺省关）、只读脚本自动放行（缺省关）、orca 派发信封、读时对账+自适应加频+时效标注、状态先查纪律+终态回注、digest 会话素材源；D0–D9 按推荐/保守默认 |
+| [044](044-orca-session-roundtrip-reduction.md) | Orca 日常会话链路压缩（只读免审扩容 / 全景状态 / 派发预检 / 有界等待 / 任务规格模板） | 已实现 2026-12-24 | A1–A3、B1–B4、C1–C2 全量：只读白名单扩容（worktree/repo/project/tab 首批）、桥句柄三态+预计 N 秒指引、回执溢出落盘接线、cli.py status 全景子命令（orca-status sibling）、出卡前命令存在性预检、worker-start 重复派发检测、有界等待模板（≤96s+心跳）、派发 spec 约定（网络预检/CRLF 判别）；D0–D9 按推荐/保守默认 |
 
 ## 编号与文件约定
 

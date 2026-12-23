@@ -41,6 +41,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		verify: { checks: [], fixAttempts: 2, checkTimeoutMs: 300_000 },
 		logMaxBytes: 100 * 1024 * 1024, logFiles: 3, tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
 		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main", updatePreserveDevDependencies: false,
+	approvalReadonlyAuto: false, orcaPreflight: false,
 		a2aAgents: [],
 	a2aServerPort: 0,
 	a2aServerBind: "127.0.0.1",
@@ -58,7 +59,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 	panelMaxActiveTasks: 100, panelRetentionDays: 30, panelDueActions: true,
 	maxParallelSubtasks: 2, mcpMaxInFlight: 4,
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
-		orca: { bridgeEnabled: false, bridgePollMs: 60_000, bin: "orca-ide" },
+		orca: { bridgeEnabled: false, bridgePollMs: 60_000, bridgeActivePollMs: 15_000, bin: "orca-ide", },
 	};
 }
 

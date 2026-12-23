@@ -158,6 +158,51 @@ if [ -r "$LOG" ] && [ -s "$LOG" ]; then
 fi
 
 # 无素材 → 不追加，保持文件干净（摩擦 bullet 也算素材：仅摩擦亦可成节）
+# 6. 当日会话活动摘要（BRD-043 R9）：sessions/*/index.json 扫描当日活跃会话——
+#    素材形态 = 会话 key 脱敏（sanitizeId 后的目录名，含 botId 前缀但 userid 已哈希化）+ 轮数 + 当日活跃度。
+#    契约不变：零 LLM、只读、幂等（同日重跑主素材跳过——小节已存在分支）、无活动零噪声、恒退 0。
+#    摘要深度 = 仅活动计数（D9 保守默认——尾部轮结论抽取未启用，避免把未沉淀碎念当经验）。
+SESSION_BULLET=""
+if [ -d "$STATE/sessions" ]; then
+  # 当日活跃判定：index.json lastActiveAt 按本地日匹配 $DATE（无 index.json 的会话不计——正本解析超出 shell 职责）。
+  SESSION_SUMMARY="$(node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const stateDir = process.argv[1];
+    const date = process.argv[2];
+    const sessionsDir = path.join(stateDir, "sessions");
+    let entries = [];
+    try { entries = fs.readdirSync(sessionsDir, { withFileTypes: true }); } catch { process.exit(0); }
+    const rows = [];
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      let doc;
+      try { doc = JSON.parse(fs.readFileSync(path.join(sessionsDir, e.name, "index.json"), "utf8")); } catch { continue; }
+      if (!doc || typeof doc !== "object" || typeof doc.lastActiveAt !== "number" || typeof doc.turns !== "number") continue;
+      // 本地日匹配（lastActiveAt 为 epoch ms）。
+      const d = new Date(doc.lastActiveAt);
+      const p = (n) => String(n).padStart(2, "0");
+      const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+      if (day !== date) continue;
+      // 会话 key 脱敏形态：目录名 = sanitizeId(chatKey)（含哈希段，userid 不出现原文）。
+      rows.push({ key: e.name, turns: doc.turns, tokens: typeof doc.tokens === "number" ? doc.tokens : 0 });
+    }
+    if (!rows.length) process.exit(0);
+    // 有界：每会话一行、上限 8 行（超限汇总计数）。
+    const capped = rows.slice(0, 8).map((r) => `  - ${r.key} · ${r.turns} 轮 · ${(r.tokens / 1000).toFixed(1)}k tokens`);
+    const more = rows.length > 8 ? `  …（共 ${rows.length} 个活跃会话，仅列前 8）` : "";
+    console.log(`- 当日活跃会话 ${rows.length} 个（含轮数与 token 消耗——会话经验沉淀线索；key 为脱敏目录名）：\n${capped.join("\n")}${more}`);
+  ' "$STATE" "$DATE" 2>/dev/null || true)"
+  if [ -n "$SESSION_SUMMARY" ]; then
+    SESSION_BULLET="$SESSION_SUMMARY"
+  fi
+fi
+
+# 会话摘要 bullet 并入主素材（随节首次落盘；节已存在时幂等跳过——与主素材同语义）。
+if [ -n "$SESSION_BULLET" ]; then
+  printf '%s\n\n' "$SESSION_BULLET" >> "$MATERIAL"
+fi
+
 SECTION_EXISTS=0
 if [ -f "$OUT" ] && grep -qE "^## ${DATE}([[:space:]]|$)" "$OUT" 2>/dev/null; then
   SECTION_EXISTS=1

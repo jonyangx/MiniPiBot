@@ -29,6 +29,8 @@ import {
 	type PiCodingAgentDeps,
 } from "./coding-agent.ts";
 import { renderOrcaHelp, renderOrcaStatus, renderOrcaTrackedSection, runOrcaTasksQuery } from "../ops/orca-status.ts";
+// BRD-043 R2：僵死 worker 复合清理宏（/orca cleanup 入口 + 批准后步骤执行）。
+import { runOrcaCleanup, runOrcaCleanupSteps } from "../../tools/orca-cli.ts";
 import { CodingTaskStore } from "./coding-task-store.ts";
 import { type ActiveCodingTracker } from "./coding-tracker.ts";
 import { channelTag, ICON } from "./ui.ts";
@@ -265,7 +267,7 @@ function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: 
 export async function createChatResource(
 	config: AppConfig,
 	runtime: { modelRuntime: ModelRuntime; model: BotModel },
-	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; /** BRD-038/041：orca 变更派发注记（serve 注入桥 noteMutation，开启发现窗口并记录发起单聊）。 */ orcaMutationNote?: (sub: string, chatKey: string) => void; /** BRD-040 R1/R7：在途编码任务实时注册表与主动推送回调。 */ codingTracker?: ActiveCodingTracker; codingPush?: (chatKey: string, text: string) => Promise<void> | void; authorize?: () => boolean; },
+	opts: { key: string; meta: ChatMeta; trust: ChatTrust; toolset: ChatToolset; fresh?: boolean; workspace?: CodingWorkspace; approvalGate?: ApprovalGate; skillReflection?: SkillReflection; evolution?: SkillEvolution; correctionLearning?: CorrectionLearning; commitments?: CommitmentTracker; /** e2e 注入：子编码会话工厂（默认真 createBotSession）；仅替换会话承载，工具集仍是真装配产物。 */ codingSessionFactory?: CodingSessionFactory; /** BRD-014 R4/R7：任务信封与放行规则（serve 注入；编码命令信封内免审）。 */ envelopes?: ApprovalEnvelopes; rules?: ApprovalRules; /** BRD-008 §4.7：模型侧定时工作流管理器（serve 装配注入；缺省不注入 cronjob_manage）。 */ workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> }; /** BRD-008 B（R07）：面板推送（创建/到期/评审按所有权推送原单聊；serve 接线 client.pushMarkdown）。 */ panelPush?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-027：经验候选就绪推送（serve 接线 notifyChat；缺省仅记日志）。 */ experienceNotify?: (chatKey: string, text: string) => Promise<void> | void; /** BRD-028：Shell 任务记录存储（serve 注入全局实例；缺省不注入 shell_task 工具）。 */ shellTaskStore?: ShellTaskStore; /** 媒体投递通道（serve 注入 WSClient uploadMedia/sendMediaMessage + chatKey→目标映射；终端形态缺省 = 产物报本地路径）。 */ mediaTransport?: import("../../tools/batch-tools.ts").BatchToolDeps["mediaTransport"]; /** 投递前撤权复查（serve 注入 trustFor 复查）。 */ deliveryGuard?: () => boolean; /** 宿主受控图片附件解析（serve 注入 inbox.resolveImage；供 media edit_image 引用原图）。 */ resolveAttachmentImage?: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"]; /** BRD-017 R3：会话轮转回调（宿主会话索引记血缘；serve 注入 SessionIndexStore.recordLineage）。 */ onSessionRotate?: (chatKey: string) => void; /** BRD-034：引擎交互澄清服务（serve/chat 装配注入；缺省 /code claude 不注入 ask_user）。 */ clarify?: ClarifyService; /** BRD-038/041：orca 变更派发注记（serve 注入桥 noteMutation，开启发现窗口并记录发起单聊）。 */ orcaMutationNote?: (sub: string, chatKey: string) => void; /** BRD-043 R4：orca 派发预评估（serve 注入一次性无工具 LLM；缺省不预评估）。 */ orcaPreflightAsk?: (spec: string, agent: string | undefined) => Promise<import("./orca-preflight.ts").OrcaPreflightVerdict | undefined>; /** BRD-043 R7①：orca 读时对账（serve 注入桥 readSync；/orca status、tasks 与 /code status 聚合区块渲染前触发）。 */ orcaReadSync?: () => Promise<void>; /** BRD-040 R1/R7：在途编码任务实时注册表与主动推送回调。 */ codingTracker?: ActiveCodingTracker; codingPush?: (chatKey: string, text: string) => Promise<void> | void; authorize?: () => boolean; },
 ): Promise<ChatResource> {
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
@@ -339,11 +341,38 @@ export async function createChatResource(
 					pack: (source, output) => workspace.run(() => packArchivePath(source, output, docOptions)),
 				} : undefined,
 				// BRD-039 R3：`/orca` 只读宿主命令（privileged 会话注入；未开桥时也可看 status/help 引导开启）。
+				// BRD-043 R2：审批模式管理员追加 cleanup 复合宏入口（managed 卡一张覆盖全部序列；
+				// 批准后 executeManaged 闭包内宿主按序执行——与受管工具同一审批语义）。
 				orca: privileged ? {
 					bridgeEnabled: config.orca.bridgeEnabled,
 					help: () => renderOrcaHelp(),
 					status: () => renderOrcaStatus(config),
 					tasks: (arg) => runOrcaTasksQuery(config, arg),
+					// BRD-043 R7①：读时对账（serve 注入桥 readSync；/orca status、tasks 渲染前触发去抖轮询）。
+					readSync: opts.orcaReadSync ? () => opts.orcaReadSync!() : undefined,
+					...(approvalGate && config.approvalMode === "admin" && opts.key.includes(":u:") ? {
+						cleanup: (dispatchId: string) => runOrcaCleanup({
+							config,
+							approval: async (cardText, why) => {
+								// managed 卡：approvalId 由 gate 生成（UUID），批准需显式 /approve <ID>（裸 /approve 不结算——与受管工具同口径）。
+								const receipt = await approvalGate.request(
+									{ chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: false },
+									cardText,
+									{
+										kind: "managed", why,
+										allowedScopes: ["once"],
+										// 批准后宏序列由宿主在 executeManaged 内按序执行（审计留痕在 runOrcaCleanupSteps 逐条记录）。
+										executeManaged: async () => {
+											const out = await runOrcaCleanupSteps({ config }, dispatchId);
+											return { reply: out, modelResult: out };
+										},
+										denyManaged: () => { log.info("[orca-cleanup] 宏卡被拒绝", { dispatchId }); },
+									},
+								);
+								return receipt ?? null;
+							},
+						}, dispatchId),
+					} : {}),
 				} : undefined,
 				// BRD-013 R5：Windows 原生编码面关闭时 coding 资源不建（/code 直答 codingDenied，
 				// 原因由 doctor / /status Platform 行呈现——能力与认知一致）。
@@ -532,7 +561,7 @@ export async function createChatResource(
 					review: (target, hooks) => runCodeReview(codingDeps, target, { signal: hooks?.signal, onProgress: hooks?.onProgress, createSession: opts.codingSessionFactory }),
 					// BRD-025：/code 任务子命令单点分派（status/diff/checkpoints/rollback/resume/cancel）。
 					// 授权：store.load 按 chatKey 绑定（跨主体零数据）；对账读走 workspace 锁（与在途委派串行）。
-					taskCommand: codingTaskStore ? (sub, arg, flags) => dispatchCodingTaskCommand(codingTaskStore, codingDeps, sub, arg, flags ?? {}) : undefined,
+					taskCommand: codingTaskStore ? (sub, arg, flags) => dispatchCodingTaskCommand(codingTaskStore, codingDeps, sub, arg, flags ?? {}, opts.orcaReadSync) : undefined,
 					// BRD-027：/experience 宿主直答（候选确认 + 已接受维护；项目根 = 当前工作区，主体 = chatKey）。
 					experience: experienceCoordinator && experienceStore ? {
 						overview: (chatKey) => experienceCoordinator.renderOverview(chatKey, workspace.root(), experienceStore),
@@ -569,6 +598,8 @@ async function dispatchCodingTaskCommand(
 	sub: string,
 	arg: string,
 	flags: { confirm?: boolean; yes?: boolean },
+	/** BRD-043 R7①：/code status 聚合区块渲染前的 orca 读时对账（缺省无操作）。 */
+	orcaReadSync?: () => Promise<void>,
 ): Promise<string> {
 	const chatKey = deps.chatKey ?? "";
 	const workspace = deps.workspace;
@@ -580,6 +611,8 @@ async function dispatchCodingTaskCommand(
 	switch (sub) {
 		case "status": {
 			const record = resolveRecord();
+			// BRD-043 R7①：无参 `/code status` 的 orca 聚合区块渲染前先读时对账（去抖触发桥轮询）。
+			if (!arg.trim() && orcaReadSync) { try { await orcaReadSync(); } catch { /* 对账失败按快照渲染 */ } }
 			// BRD-039 R4：无参 `/code status` 文末追加 `[orca]` 在途只读区块（有参指定 ct-* 不掺杂）。
 			const orcaSection = !arg.trim() ? renderOrcaTrackedSection(deps.config) : undefined;
 			if (!record) return orcaSection ? `任务不存在或无权访问。\n\n${orcaSection}` : "任务不存在或无权访问。";
