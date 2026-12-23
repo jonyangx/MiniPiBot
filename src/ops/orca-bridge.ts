@@ -4,9 +4,8 @@
  * 通道一（BRD-037 邮箱事件）：把 Orca orchestration 邮箱（澄清 ask / 权限升级
  * escalation / 卡住 status / worker 完成 worker_done）推送到企微。
  *
- * 通道二（BRD-038 任务跟踪，分任务跟进、终态即停）：orca_exec 派出任务注记 →
- * 30min 发现窗口内 worker-list 注册跟踪 → 跟踪期差分状态 + 主动探测 agentWait
- * （邮箱永远看不到的盲区）→ 终态推送即注销；无跟踪任务零开销。根因与设计见
+ * 通道二（BRD-038 任务跟踪，分任务跟进、终态即停）：实现已切至 ./orca-tracker.ts
+ * （runTrackerTick 窄接口注入；跟踪卡渲染与邮箱终态结算同址），根因与设计见
  * docs/brd/038-orca-task-watch.md。
  *
  * 设计约束：
@@ -31,6 +30,13 @@ import { spawnSpec, restrictToOwner } from "../infra/platform.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { channelTag, ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
+// BRD-038 跟踪差分实现已切至 orca-tracker.ts（依赖单向：orca-bridge → orca-tracker）。
+import { clip, DISCOVERY_WINDOW_MS, pickStr, runTrackerTick, settleByMail } from "./orca-tracker.ts";
+import type { OrcaBridgeDiag, OrcaBridgeState, OrcaCliRunner, OrcaPendingAsk, OrcaPendingSettle, OrcaTrackedTask } from "./orca-tracker.ts";
+
+// 被搬出的公开符号在此转口 re-export（消费方 import 路径零改动）。
+export type { OrcaBridgeDiag, OrcaCliRunner, OrcaPendingAsk, OrcaTrackedTask } from "./orca-tracker.ts";
+export { renderAgentWaitCard, renderHeartbeatCard, renderLostCard, renderSettleCard, renderZombieCard } from "./orca-tracker.ts";
 
 const STATE_FILE = "orca-bridge.json";
 const SEEN_CAP = 256;
@@ -48,85 +54,6 @@ const BURST_POLL_DELAYS_MS = [10_000, 30_000] as const;
 /** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。 */
 const LIVENESS_EVERY_N_TICKS = 5;
 
-/** ===== BRD-038 任务跟踪通道（分任务跟进、终态即停） ===== */
-/** 发现窗口：orca_exec 变更派发（mutation）后在此窗口内做 worker-list 发现扫描。 */
-const DISCOVERY_WINDOW_MS = 30 * 60_000;
-/** 心跳汇总卡：跟踪表有在途且超过此时长无任何 orca 推送时推一张。 */
-const HEARTBEAT_MS = 10 * 60_000;
-/** 僵尸兜底：在途注册超过此时长推一次「长时间无进展」卡（不自动停）。 */
-const ZOMBIE_MS = 6 * 3_600_000;
-/** 跟踪行连续 N tick 从 worker-list 消失 → task-list 核查后注销。 */
-const MISSING_TICKS_LIMIT = 3;
-/** 差分发现终态后延迟 N tick 结算，给邮箱 worker_done 全卡让路。 */
-const PENDING_SETTLE_TICKS = 2;
-/** agentWait 探测预算：每 tick 最多探测 N 个在途（按注册时刻取最老）。 */
-const MAX_AGENTWAIT_PROBES = 4;
-/** taskId→title 内存缓存上限（title 经 task-list 补，省调用）。 */
-const TITLE_CACHE_CAP = 256;
-/** worker/task 终态值（观察值 + 宽松别名；未知值按在途续跟——fail-open 不误结算）。 */
-const TERMINAL_OK = new Set(["succeeded", "completed", "done", "ok"]);
-const TERMINAL_FAIL = new Set(["failed", "error", "errored", "abandoned", "stopped", "denied", "cancelled", "canceled"]);
-
-/** 跟踪表行（持久化；时间均 ISO——Orca 侧无时间戳，耗时由桥自记，BRD-038 RC6）。 */
-export interface OrcaTrackedTask {
-	dispatchId: string;
-	taskId?: string;
-	runId?: string;
-	title?: string;
-	/** ISO 注册时刻（发现时刻 ≈ 派出时刻，差 ≤ 发现窗口）。 */
-	registeredAt: string;
-	/** ISO 最近一次见到在途/状态变化时刻（心跳/丢失判定基准）。 */
-	lastEventAt: string;
-	/** 僵尸卡已推（每任务一次）。 */
-	longStallNotified?: boolean;
-	/** agentWait 卡已推（同一等待期一次；探测到 null 复位）。 */
-	waitedNotified?: boolean;
-	/** 连续从 worker-list 消失的 tick 数。 */
-	missingTicks?: number;
-	/** BRD-041 R4 增强：任务级发起单聊 chatKey（隔离多用户，防全局 originChatKey 交叉泄漏）。 */
-	originChatKey?: string;
-}
-
-/** BRD-041 R5：已推送的待答澄清指针（有界持久化）。 */
-export interface OrcaPendingAsk {
-	msgId: string;
-	type: string;
-	title: string;
-	summary: string;
-	pushedAt: string;
-}
-
-/** BRD-041 R7：桥健康与推送诊断快照（不含正文敏感内容）。 */
-export interface OrcaBridgeDiag {
-	health?: "running" | "quiet";
-	lastPollOkAt?: string;
-	lastPushOkAt?: string;
-	lastPushErrorAt?: string;
-	lastPushError?: string;
-	deadLetterCount?: number;
-}
-
-/** 桥状态（0600 原子写；仅句柄/已见消息 id/跟踪表/待答澄清指针/诊断，无敏感内容）。 */
-interface OrcaBridgeState {
-	terminalHandle?: string;
-	/** 已推送过的消息 id（有界 FIFO；首轮基线也记入）。 */
-	seen: string[];
-	/** 是否已完成首轮基线（未基线前不逐条风暴推送）。 */
-	baselined: boolean;
-	/** BRD-038 跟踪表（分任务跟进，终态注销）。 */
-	tracked?: OrcaTrackedTask[];
-	/** ISO 最近一次 orca_exec 变更派发注记时刻（发现窗口基准）。 */
-	lastMutationAt?: string;
-	/** BRD-041 R4：最近一次派发窗口内的发起单聊 chatKey（发现新 dispatch 时复制到任务行，窗口过期即清）。 */
-	originChatKey?: string;
-	/** BRD-041 R4 增强：近期派发发起单聊队列（防止 B 派发覆盖 A 尚未发现的 dispatch）。 */
-	pendingOrigins?: Array<{ chatKey: string; at: string }>;
-	/** BRD-041 R5：已推送待答澄清指针列表（最多 PENDING_ASKS_CAP 条）。 */
-	pendingAsks?: OrcaPendingAsk[];
-	/** BRD-041 R7：诊断快照。 */
-	diag?: OrcaBridgeDiag;
-}
-
 /** inbox --json 的消息行（字段按 schema v1.4.316 实测形态归一解析）。 */
 export interface OrcaMailRow {
 	id: string;
@@ -143,8 +70,6 @@ export interface OrcaMailRow {
 	body?: string;
 	payload?: Record<string, unknown> | string;
 }
-
-export type OrcaCliRunner = (args: string[]) => Promise<{ ok: boolean; json?: Record<string, unknown>; error?: string }>;
 
 export interface OrcaBridgeHandle {
 	stop(): void;
@@ -281,25 +206,6 @@ function extractMessages(json: Record<string, unknown> | undefined): OrcaMailRow
 	return rows.filter((r): r is OrcaMailRow => !!r && typeof r === "object" && typeof (r as OrcaMailRow).id === "string");
 }
 
-/** ===== BRD-038 跟踪通道助手 ===== */
-
-/** worker-list --json 的行（实测形状：dispatchId/taskId/runId/workerState/dispatchStatus/terminalState，无时间戳）。 */
-interface OrcaWorkerRow {
-	dispatchId?: string;
-	taskId?: string;
-	runId?: string;
-	workerState?: string;
-	dispatchStatus?: string;
-	terminalState?: string;
-}
-
-function extractWorkers(json: Record<string, unknown> | undefined): OrcaWorkerRow[] {
-	const result = json?.result;
-	const rows = result && typeof result === "object" ? (result as { workers?: unknown }).workers : undefined;
-	if (!Array.isArray(rows)) return [];
-	return rows.filter((r): r is OrcaWorkerRow => !!r && typeof r === "object" && typeof (r as OrcaWorkerRow).dispatchId === "string");
-}
-
 /** BRD-041 R1：统一解析 payload（兼容对象与 JSON 字符串两形态，供渲染/replyHint/dispatchId 共用）。 */
 export function parseMailPayload(raw: unknown): Record<string, unknown> | undefined {
 	if (!raw) return undefined;
@@ -331,30 +237,6 @@ function isTerminalMail(row: OrcaMailRow): boolean {
 	const type = (row.type ?? "").toLowerCase();
 	return type.includes("done") || type.includes("complete") || type.includes("finish")
 		|| type.includes("fail") || type.includes("stop") || type.includes("error");
-}
-
-/** 行终态分类：ok / fail / null（在途或未知——未知按在途续跟，fail-open 不误结算）。 */
-function classifyWorkerRow(row: OrcaWorkerRow): "ok" | "fail" | null {
-	for (const v of [row.workerState, row.dispatchStatus]) {
-		const s = (v ?? "").toLowerCase();
-		if (!s) continue;
-		if (TERMINAL_OK.has(s)) return "ok";
-		if (TERMINAL_FAIL.has(s)) return "fail";
-	}
-	return null;
-}
-
-/** task-list --json（--full --brief）的行：id/status/task_title（orca-tasks 同款教训：不带 --full 只回 3 字段）。 */
-function extractTasks(json: Record<string, unknown> | undefined): Array<{ id?: string; status?: string; task_title?: string }> {
-	const result = json?.result;
-	const rows = result && typeof result === "object" ? (result as { tasks?: unknown }).tasks : undefined;
-	if (!Array.isArray(rows)) return [];
-	return rows.filter((r): r is { id?: string; status?: string; task_title?: string } => !!r && typeof r === "object");
-}
-
-function clip(text: string, max: number): string {
-	const t = text.trim();
-	return t.length > max ? `${t.slice(0, max)}…` : t;
 }
 
 /** 接收方归一（常规 to / --full to_handle）——worker 间邮件过滤与渲染共用。 */
@@ -397,16 +279,6 @@ function replyHint(row: OrcaMailRow): string {
 		return `处理：回复本消息说明意图，bot 会以「orchestration reply --id ${id}」转达`;
 	}
 	return "";
-}
-
-/** 从 payload 抽取首个非空字符串值。 */
-function pickStr(obj: Record<string, unknown> | undefined, keys: readonly string[]): string | undefined {
-	if (!obj) return undefined;
-	for (const k of keys) {
-		const v = obj[k];
-		if (typeof v === "string" && v.trim()) return v.trim();
-	}
-	return undefined;
 }
 
 /** BRD-041 R1：格式化 payload.options / payload.choices（兼容字符串与 {label/title/description}）。 */
@@ -568,59 +440,6 @@ function isFormatOrSizeError(msg: string): boolean {
 	return /markdown|bad format|invalid format|unsupported format|content format/i.test(msg);
 }
 
-/** ===== BRD-038 跟踪卡渲染（WeCom markdown 纪律同上：无反引号/空行，redact 脱敏） ===== */
-
-function taskLabel(task: OrcaTrackedTask): string {
-	return clip(redactText(task.title ?? task.dispatchId.slice(0, 16)), 60);
-}
-
-function elapsedMin(task: OrcaTrackedTask, now: number): number {
-	const t = Date.parse(task.registeredAt);
-	return Number.isFinite(t) ? Math.max(1, Math.round((now - t) / 60_000)) : 0;
-}
-
-/** agentWait 探测卡：worker 停在只有人能答的 prompt 上（邮箱盲区，BRD-038 RC3 / BRD-041 R6 增强）。 */
-export function renderAgentWaitCard(task: OrcaTrackedTask, evidence: unknown, workerTail?: string): string {
-	const ev = evidence == null ? "" : clip(redactText(typeof evidence === "string" ? evidence : JSON.stringify(evidence)), 300);
-	const lines = [`${ICON.question} **${channelTag("orca", task.dispatchId)} 等待人工输入** · ${taskLabel(task)}`,
-		`已运行 ${elapsedMin(task, Date.now())} 分钟${ev ? ` · 证据：${ev}` : ""}`];
-	if (workerTail?.trim()) {
-		lines.push(`现场尾部：${clip(redactText(workerTail.trim().replace(/\s+\n/g, "\n")), 800)}`);
-	}
-	lines.push("处理：检查澄清/升级通知并答复；或让 bot 执行 worker-read 查看现场");
-	return lines.join("\n");
-}
-
-/** 心跳汇总卡：静默期有界可见（在途合并一张；跟踪清空自然停止）。 */
-export function renderHeartbeatCard(tasks: OrcaTrackedTask[], now: number): string {
-	const lines = [`${ICON.notify} **${channelTag("orca")} 任务进行中** · 在途 ${tasks.length}`];
-	for (const t of tasks) lines.push(`${channelTag("orca", t.dispatchId)} ${taskLabel(t)} · 已运行 ${elapsedMin(t, now)} 分钟`);
-	return lines.join("\n");
-}
-
-/** 僵尸兜底卡：每任务一次（不自动停，给用户处置指引）。 */
-export function renderZombieCard(task: OrcaTrackedTask, now: number): string {
-	return [`${ICON.warn} **${channelTag("orca", task.dispatchId)} 任务长时间无进展** · ${taskLabel(task)}`,
-		`已运行 ${Math.round(elapsedMin(task, now) / 60)} 小时 · 排障：worker-read；终止：worker-stop --dispatch ${task.dispatchId}（需审批）`].join("\n");
-}
-
-/** 终态结算卡（差分兜底简卡；邮箱 worker_done 全卡优先，先到先推）。 */
-export function renderSettleCard(task: OrcaTrackedTask, verdict: "ok" | "fail", rawState: string, now: number): string {
-	if (verdict === "ok") {
-		return [`${ICON.ok} **${channelTag("orca", task.dispatchId)} 任务完成** · ${taskLabel(task)}`,
-			`耗时 ${elapsedMin(task, now)} 分钟 · 任务已结束，停止跟进`].join("\n");
-	}
-	return [`${ICON.error} **${channelTag("orca", task.dispatchId)} 任务失败** · ${taskLabel(task)}`,
-		`Orca 状态: ${clip(redactText(rawState || "unknown"), 40)}`,
-		`排障：让 bot 执行 worker-read --dispatch ${task.dispatchId} 查看现场`].join("\n");
-}
-
-/** 跟踪丢失卡：行消失且 task-list 无法定性（诚实退出，不虚报终态）。 */
-export function renderLostCard(task: OrcaTrackedTask): string {
-	return [`${ICON.warn} **${channelTag("orca", task.dispatchId)} 任务跟踪丢失** · ${taskLabel(task)}`,
-		"Orca 侧已无此 worker 记录且任务非完成态，停止跟进；可用 /orca tasks 手工核查"].join("\n");
-}
-
 /** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。 */
 function isQuietError(error: string): boolean {
 	return error.includes("runtime_unavailable") || error.includes("未找到 orca CLI") || error.includes("no_active_sender_terminal") || error.includes("connect ECONNREFUSED") || error.includes("ENOENT");
@@ -655,7 +474,7 @@ export function startOrcaBridge(opts: {
 	// BRD-041 R4：派发后短期加频核查定时器。
 	const burstTimers = new Set<ReturnType<typeof setTimeout>>();
 	/** 差分发现的终态等待队列（内存态；等邮箱 worker_done 全卡让路，PENDING_SETTLE_TICKS 后兜底简卡）。 */
-	const pending = new Map<string, { task: OrcaTrackedTask; verdict: "ok" | "fail"; rawState: string; ticks: number }>();
+	const pending = new Map<string, OrcaPendingSettle>();
 	/** taskId→title 缓存（task-list 补全，省调用；有界 FIFO）。 */
 	const titleCache = new Map<string, string>();
 	const ensureDiag = (): OrcaBridgeDiag => state.diag ?? (state.diag = {});
@@ -751,19 +570,6 @@ export function startOrcaBridge(opts: {
 		if (hydratedCache.size >= 128) hydratedCache.delete(hydratedCache.keys().next().value!);
 		hydratedCache.set(row.id, res);
 		return res;
-	};
-	/** BRD-041 R6：agentWait 命中时一次性读取 worker-read 尾部（schema v1.4.316：支持 --limit/--full，fail-open，≤800 字符脱敏）。 */
-	const fetchWorkerTail = async (dispatchId: string): Promise<string | undefined> => {
-		try {
-			const r = await run(["orchestration", "worker-read", "--dispatch", dispatchId, "--source", "auto", "--limit", "50", "--json", "--full"]);
-			if (!r.ok || !r.json) return undefined;
-			const result = r.json.result as Record<string, unknown> | undefined;
-			const text = pickStr(result, ["output", "content", "text", "transcript", "tail"]) ?? "";
-			if (!text) return undefined;
-			return text.slice(-800);
-		} catch {
-			return undefined;
-		}
 	};
 
 	const markSeen = (ids: string[]): void => {
@@ -900,7 +706,7 @@ export function startOrcaBridge(opts: {
 						hydratedCache.delete(row.id);
 						markSeen([row.id]);
 						failCounts.delete(row.id);
-						if (d && isTerminalMail(effRow)) settleByMail(d);
+						if (d && isTerminalMail(effRow)) settleByMail(state, pending, d);
 						// BRD-041 R5：先写 seen 再调 onCardPushed（避免回调异常导致漏标 seen）。
 						let askEvt: OrcaPendingAsk | undefined;
 						if (isActionMail(effRow)) {
@@ -969,177 +775,9 @@ export function startOrcaBridge(opts: {
 		}
 	};
 
-	/** 邮箱终态结算：worker_done payload 命中 pending 等待队列、跟踪表或待答 wait 指针即注销（防差分重推与陈旧指针）。 */
-	const settleByMail = (dispatchId: string): void => {
-		pending.delete(dispatchId); // 差分等待中的简卡被邮箱全卡取代
-		if (state.pendingAsks?.length) {
-			state.pendingAsks = state.pendingAsks.filter((a) => a.msgId !== `wait:${dispatchId}`);
-		}
-		const before = state.tracked?.length ?? 0;
-		if (!before) return;
-		state.tracked = state.tracked?.filter((t) => t.dispatchId !== dispatchId);
-		if ((state.tracked?.length ?? 0) !== before) {
-			log.info("[orca-bridge] 邮箱终态结算跟踪任务（差分免重推）", { dispatchId: dispatchId.slice(0, 24) });
-		}
-	};
-
-	/** BRD-038 跟踪通道：窗口发现注册 → 差分（终态 pending / agentWait 探测 / 僵尸）→ pending 结算 → 心跳。 */
+	// BRD-038 跟踪通道实现已切至 orca-tracker.ts：runTrackerTick 窄接口注入（状态/队列/推送回调仍由本闭包持有）。
 	const watchTick = async (): Promise<void> => {
-		const now = Date.now();
-		const tracked = state.tracked ?? (state.tracked = []);
-		const windowOpen = state.lastMutationAt ? now - Date.parse(state.lastMutationAt) < DISCOVERY_WINDOW_MS : false;
-		// 发现窗口关闭后清理临时 originChatKey 与 pendingOrigins，杜绝陈旧全局目标劫持。
-		if (!windowOpen && (state.originChatKey || state.pendingOrigins?.length)) {
-			state.originChatKey = undefined;
-			state.pendingOrigins = [];
-			writeState(stateDir, state);
-		}
-		// 零开销出口：无跟踪任务且无发现窗口（「任务结束后停止」的落地形态）。
-		if (!tracked.length && !windowOpen) return;
-
-		const res = await run(["orchestration", "worker-list", "--json", "--full", "--limit", "100"]);
-		if (!res.ok) return; // Orca 不可达：整 tick 静默（跟踪不清零不误结算，与邮箱 quiet 同口径）
-		const rows = extractWorkers(res.json);
-		const byDispatch = new Map(rows.filter((r) => !!r.dispatchId).map((r) => [r.dispatchId as string, r]));
-		let dirty = false;
-
-		// ① 发现窗口注册：只注册在途行（终态行不跟踪；按 FIFO 认领 pendingOrigins 防 B 覆盖 A）。
-		if (windowOpen) {
-			for (const row of rows) {
-				const id = row.dispatchId;
-				if (!id || tracked.some((t) => t.dispatchId === id) || pending.has(id) || classifyWorkerRow(row)) continue;
-				const claimedOrigin = state.pendingOrigins?.shift()?.chatKey ?? state.originChatKey;
-				tracked.push({
-					dispatchId: id, taskId: row.taskId, runId: row.runId,
-					title: row.taskId ? titleCache.get(row.taskId) : undefined,
-					registeredAt: new Date().toISOString(), lastEventAt: new Date().toISOString(),
-					...(claimedOrigin ? { originChatKey: claimedOrigin } : {}),
-				});
-				log.info("[orca-bridge] 跟踪新派发任务", { dispatchId: id.slice(0, 24), taskId: row.taskId?.slice(0, 24) });
-				dirty = true;
-			}
-			// title 补全：无 title 的跟踪行经 task-list 取（每 tick ≤2 run；任务行恒带 --full，否则只回 3 字段）。
-			const needTitle = tracked.filter((t) => !t.title && t.taskId);
-			const runIds = [...new Set(needTitle.map((t) => t.runId).filter((x): x is string => !!x))].slice(0, 2);
-			for (const runId of runIds) {
-				const tr = await run(["orchestration", "task-list", "--run", runId, "--json", "--full", "--brief"]);
-				if (!tr.ok) continue;
-				for (const t of extractTasks(tr.json)) {
-					if (typeof t.id === "string" && typeof t.task_title === "string" && t.task_title) {
-						if (titleCache.size >= TITLE_CACHE_CAP) {
-							const first = titleCache.keys().next().value;
-							if (first !== undefined) titleCache.delete(first);
-						}
-						titleCache.set(t.id, t.task_title);
-					}
-				}
-			}
-			for (const t of needTitle) {
-				const title = t.taskId ? titleCache.get(t.taskId) : undefined;
-				if (title) { t.title = title; dirty = true; }
-			}
-		}
-
-		// ② 差分：终态 → pending 队列（延迟让路邮箱）；在途 → agentWait/僵尸路径。
-		const candidates: OrcaTrackedTask[] = [];
-		for (const task of [...tracked]) {
-			if (pending.has(task.dispatchId)) continue;
-			const row = byDispatch.get(task.dispatchId);
-			if (!row) {
-				task.missingTicks = (task.missingTicks ?? 0) + 1;
-				dirty = true;
-				if (task.missingTicks >= MISSING_TICKS_LIMIT) {
-					// 行消失定性结算：task-list 证实终态 → 结算卡；否则「跟踪丢失」卡注销（不虚报）。
-					let proven: "ok" | "fail" | null = null;
-					let raw = "";
-					if (task.runId && task.taskId) {
-						const tr = await run(["orchestration", "task-list", "--run", task.runId, "--json", "--full", "--brief"]);
-						if (tr.ok) {
-							const t = extractTasks(tr.json).find((x) => x.id === task.taskId);
-							const s = (t?.status ?? "").toLowerCase();
-							if (TERMINAL_OK.has(s)) { proven = "ok"; raw = t?.status ?? ""; }
-							else if (TERMINAL_FAIL.has(s)) { proven = "fail"; raw = t?.status ?? ""; }
-						}
-					}
-					if (proven) await pushCard(renderSettleCard(task, proven, raw, now), task.dispatchId);
-					else await pushCard(renderLostCard(task), task.dispatchId);
-					const idx = tracked.findIndex((t) => t.dispatchId === task.dispatchId);
-					if (idx >= 0) tracked.splice(idx, 1);
-					log.info("[orca-bridge] 跟踪行消失注销", { dispatchId: task.dispatchId.slice(0, 24), proven: proven ?? "lost" });
-				}
-				continue;
-			}
-			if (task.missingTicks) { task.missingTicks = 0; dirty = true; }
-			task.lastEventAt = new Date().toISOString();
-			const verdict = classifyWorkerRow(row);
-			if (verdict) {
-				pending.set(task.dispatchId, { task, verdict, rawState: row.workerState ?? row.dispatchStatus ?? "", ticks: 0 });
-				log.info("[orca-bridge] 跟踪任务到终态（pending 邮箱让路）", { dispatchId: task.dispatchId.slice(0, 24), verdict });
-				continue;
-			}
-			candidates.push(task);
-			if (!task.longStallNotified && now - Date.parse(task.registeredAt) > ZOMBIE_MS) {
-				try {
-					await pushCard(renderZombieCard(task, now), task.dispatchId);
-					task.longStallNotified = true;
-					dirty = true;
-				} catch (err) {
-					log.warn("[orca-bridge] 僵尸卡推送失败（下轮重试）:", (err as Error).message);
-				}
-			}
-		}
-
-		// ③ agentWait 主动探测：在途按注册时刻取最老 N 个；absent（undefined）不动 flag（schema：absent ≠ 没在等）。
-		const probes = candidates.sort((a, b) => Date.parse(a.registeredAt) - Date.parse(b.registeredAt)).slice(0, MAX_AGENTWAIT_PROBES);
-		for (const task of probes) {
-			const r = await run(["orchestration", "worker-show", "--dispatch", task.dispatchId, "--json"]);
-			if (!r.ok) continue;
-			const obs = (r.json?.result as { observation?: unknown } | undefined)?.observation;
-			const wait = obs && typeof obs === "object" ? (obs as { agentWait?: unknown }).agentWait : undefined;
-			if (wait === undefined) continue;
-			if (wait) {
-				if (!task.waitedNotified) {
-					try {
-						const tail = await fetchWorkerTail(task.dispatchId);
-						const card = renderAgentWaitCard(task, wait, tail);
-						await pushCard(card, task.dispatchId);
-						task.waitedNotified = true;
-						dirty = true;
-						recordPendingAsk({
-							msgId: `wait:${task.dispatchId}`,
-							type: "agentWait",
-							title: taskLabel(task),
-							summary: `[orca] worker 等待人工输入（${task.dispatchId} · ${taskLabel(task)}）${tail ? `；现场尾部：${clip(redactText(tail).replace(/\s+/g, " "), 240)}` : ""}；必要时用 orca_exec 执行 worker-read --dispatch ${task.dispatchId} 查看现场并答复。`,
-							pushedAt: new Date().toISOString(),
-						}, "agentWait", task.dispatchId);
-					} catch (err) {
-						log.warn("[orca-bridge] agentWait 卡推送失败（下轮重试）:", (err as Error).message);
-					}
-				}
-			} else if (task.waitedNotified) {
-				task.waitedNotified = false; // 等待解除复位（再次等待可再推）
-				dirty = true;
-			}
-		}
-
-		// ④ pending 结算：邮箱未到才推简卡（先到先推，后到不重推）。
-		for (const [id, p] of [...pending]) {
-			p.ticks += 1;
-			if (p.ticks < PENDING_SETTLE_TICKS) continue;
-			await pushCard(renderSettleCard(p.task, p.verdict, p.rawState, now), id);
-			const idx = tracked.findIndex((t) => t.dispatchId === id);
-			if (idx >= 0) tracked.splice(idx, 1);
-			pending.delete(id);
-			log.info("[orca-bridge] 跟踪任务结算注销", { dispatchId: id.slice(0, 24), verdict: p.verdict });
-			dirty = true;
-		}
-
-		// ⑤ 心跳：静默期有界可见（lastPushAt 含邮箱通道；lastPushAt=0 使注册后首张卡立即确认「进行中」）。
-		const inflight = tracked.filter((t) => !pending.has(t.dispatchId));
-		if (inflight.length && now - lastPushAt > HEARTBEAT_MS) {
-			await pushCard(renderHeartbeatCard(inflight, now));
-		}
-		if (dirty) writeState(stateDir, state);
+		await runTrackerTick({ stateDir, state, run, writeState, pushCard, recordPendingAsk, getLastPushAt: () => lastPushAt, pending, titleCache });
 	};
 
 	const timer = setInterval(() => { void tick(); }, pollMs);
