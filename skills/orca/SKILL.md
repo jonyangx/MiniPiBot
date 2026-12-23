@@ -14,7 +14,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 - 二进制:`orca`(2026-12 起 CLI 由 `orca-ide` 改名;旧名 `orca-ide` 仍受支持,脚本同时解析双名)
 - 通式:`orca <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
-- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 442 条命令 / 95 组,schema v1.4.316)
+- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 454 条命令 / 97 组,schema v1.4.319)
 - **权威来源是 CLI 自身**:`orca <命令> --help` 打印 usage/flags/notes;`orca agent-context --json` 输出全量机器可读 schema。命令参考不维护静态文档(全部收敛进 `scripts/orca-help`);跨命令操作模式见 `references/playbook.md`(或 `orca-help --patterns`)。
 
 ## 先查后跑(核心工作流)
@@ -58,7 +58,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 - **启动/健康**:`open` 启动(仅当用户要求,或 `status --json` 显示未运行且等待约 30 秒仍连不上)· `serve` 无头服务 · `status` 健康检查
 - **服务化/配对**:`serve service install/status/uninstall` 后台服务 · `pair` / `pair devices` / `pair revoke`
-- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**聊天内固化后走 `run_adopted_skill`(args `tasks …`,见「任务查询」节)或宿主命令 `/orca tasks`,终端用 `scripts/orca-tasks`(免拼 CLI 链)
+- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**聊天内固化后走 `run_adopted_skill`(args `tasks …`,见「任务查询」节)或宿主命令 `/orca tasks`,终端用 `scripts/orca-tasks`(免拼 CLI 链);**指定模型/思考档位**用 `--model`/`--effort`(见「模型与档位」节)
 - **开发资源**:`repo list` · `worktree` · `project` · `file` · `terminal list` · `tab list` · `vm` · `emulator`
 - **终端闭环**:`read → send → wait --for tui-idle → read`(`--cursor` 增量读;`--enter` 补回车;句柄先 `terminal list` 取)
 - **集成**:`linear issue` / `linear list-issues` · `jira issue` · `slack` · `calendar` · `drive` · `gmail` · `bot`
@@ -112,6 +112,49 @@ skills/orca/scripts/orca-tasks --date all --status running --json   # 跨天在�
 - 日期比较字段是 task 的 `created_at`——实测 created/completed 均为 **UTC**（naive 无标记与 `…Z` 同钟），脚本统一转本地时区做过滤与显示——**更早的任务需 `--date <日期>` 或 `--date all`**，这是客户端过滤的数据边界。
 - legacy 伪 run（`run_legacy_local`）默认跳过，`--include-legacy` 才查。
 - bot 侧（无头 profile）与 CLI 同口径需带环境前缀：`env ORCA_USER_DATA_PATH=<stateDir>/.config/orca <stateDir>/skills/orca/scripts/orca-tasks …`；经固化入口 cli.py（run_adopted_skill）执行则无需手动前缀——派发器自动补默认数据根（显式设置的 env 优先）。
+
+## 模型与档位（--model / --effort，本次启动生效）
+
+`agent launch` 与 `orchestration worker-start` 都支持 `--model <id>` + `--effort <level>`，**只对本次启动生效**（不改该 agent 的默认设置）。三条硬口径：
+
+- **`--effort` 必须与 `--model` 一起传**（单独传 `--effort` 无效）。
+- **先查后传**：档位按模型定（`gemini-4-neon` 支持到 `xhigh`，`gemini-4-carbon` 最高只列 `high`），勿凭记忆猜。查询可用模型与档位（只读直跑）：
+
+```bash
+for agent in claude codex antigravity; do
+  echo "[$agent]"
+  orca agent models --agent "$agent" --worktree current --json |
+    jq -r '.result.models[] | [.id, ([.efforts[].value] | join(", "))] | @tsv'
+done
+```
+
+第一列传 `--model`，第二列选一个值传 `--effort`（`resolvedModel`/`label` 字段可对照别名实际指向）。
+
+- agent ID 三选一：`claude`（原生 CLI `claude`）· `codex`（原生 `codex`）· `antigravity`（原生 CLI **`agy`**）。模型别名（opus/sonnet/haiku…）按本机 agent 配置解析——要确定实际指向，用清单第一列的具体 id。
+
+示例（终端形态；聊天内经 `orca_exec` 时把 flags 拆成 args 数组元素，如 `"--model", "glm-5.3", "--effort", "high"`）：
+
+```bash
+# Claude Code
+orca agent launch --worktree current --agent claude \
+  --model glm-5.3 --effort high --prompt '审查当前分支的改动'
+
+# Codex
+orca agent launch --worktree current --agent codex \
+  --model gpt-6.3-astra --effort xhigh --prompt '审查当前分支的改动'
+
+# Antigravity（原生 CLI agy）
+orca agent launch --worktree current --agent antigravity \
+  --model gemini-4-neon --effort xhigh --prompt '审查当前分支的改动'
+
+# 编排跟踪任务同一组参数；任务正文用 --spec（worker-start 派出后宿主桥自动分任务跟进）
+orca orchestration worker-start --worktree current --agent codex \
+  --model gpt-6.3-astra --effort xhigh --spec '审查当前分支的改动' --json
+```
+
+- `--surface chat|terminal` 可选：强制**本次**走 Orca Chat 或原生 CLI（缺省按用户的 Chat | CLI 设置；`--surface terminal` 恒跑 agent CLI；`--surface chat` 在启动前可判定不可用时会拒绝，无法预判时可能回退 terminal，回执 `outcome.kind`/`receipt.detail` 说明实际走向）。
+- 定时自动化 `automations create` 同样接受模型/档位（bot 场景 `--agent <agent> --model <id> --effort <level>`，须配 `--runs-in new`；通用形态 `--extra-agent-args="--model <id> --effort <level>"`——仅接受 model/effort 等少量安全项），作用于**每次**定时运行的 agent 启动。
+- `worker-start` 是变更类照旧走审批卡——模型/档位参数不改变审批语义与跟进流程。
 
 ## 编排领域要点（与执行入口无关的命令语义）
 
