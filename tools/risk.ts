@@ -580,6 +580,20 @@ export function requiresIndividualApproval(risk: RiskAssessment): boolean {
 	return isDeletionClass(risk) || isNetworkExfilClass(risk) || isGateLooseningClass(risk);
 }
 
+/**
+ * BRD-035 R4：审批通道统一「强制逐次审批」谓词（command / script 两通道同一口径）。
+ * 2026-12 对抗审查 P0-1：此前 requiresIndividualApproval 只在 kind === "command" 处生效，
+ * script 通道写门禁载体（config.json 等）可经 /approve always 一次入账本终身免审——同一
+ * 契约两种命运。现单点收口：command 走段级判定（删除/外发/门禁载体），script 走正文
+ * 门禁载体扫描（scriptTouchesGateCarrier）；其余 kind（task/repair/plan/managed/mount）
+ * 本就不参与 scope 放行，恒 false 保持原行为。
+ */
+export function requiresIndividualForPending(kind: string, normalized: string): boolean {
+	if (kind === "script") return scriptTouchesGateCarrier(normalized);
+	if (kind === "command") return requiresIndividualApproval(assessRisk(parseCommandSegments(normalized)));
+	return false;
+}
+
 /** 风险等级 → 卡片图标与文案（R6.1）。 */
 export function riskBadge(risk: { risk: RiskLevel; reversible: boolean }): string {
 	const icon = risk.risk === "high" ? RISK.high : risk.risk === "medium" ? RISK.medium : RISK.low;

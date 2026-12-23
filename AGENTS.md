@@ -188,7 +188,7 @@ const { session } = await createAgentSession();
   - R3 多请求编号队列（`/approve <n>|all`、数字快捷回复 1/2/0）；R4 计划信封（`propose_plan` → 批准注册命令族+路径前缀，链式命令全段校验，TTL 30min）；
   - R5 结构化副作用判定（`tools/risk.ts` 分段解析——tee/重定向/sed -i 精确判定）；R6 风险分级+影响预览+`/undo`（删除/覆盖写执行前快照，10min 窗口撤销）；
   - R7 规则学习（同族 7 天 3 批准 0 拒绝 → 建议卡 → `/approve rule` 确认；规则存 config.json）；R8 韧性（到期提醒/`/approve later` 延期/pending 持久化重启恢复；传统审批在派发前持久认领，认领未结算的请求重启后报结果待核对）；R9 统计+出卡限流+盲批检测（`/approvals stats`）；**BRD-042 R4 复批升格建议**：同款脚本（sha256，与 pending 规范化同源）第 2+ 次批准起卡尾经 `why` 通道提示升格（技能包装 → `/skill solidify`、命令族 → `propose_plan`；计数即时持久化于 approval-stats `scriptApprovals` 段，≤64 条插入序淘汰，deny/超时/替换不计）。
-  - **门禁自改写永不自动放行（BRD-035 R4）**：写门禁载体（`config.json`/`pairings.json`/`approvals-pending.json`/`sandbox-grants.json`/`channels.json`/`models.enabled.json`/`projects.json`/`skill-proposals.json`/`skill-versions.json`——唯一名 basename 命中即判、通用名需 `.minipibot`/`$MINIPIBOT_STATE_DIR` 路径线索；只看写目标，读不受影响）→ `requiresIndividualApproval` 强制人工卡，信封/规则/reviewer/scope 放行全排除（单点 `tools/risk.ts`）；免审批脚本（`run_adopted_skill`）经 `scriptTouchesGateCarrier` 拒并引导显式卡；宿主固定 slash 命令不经门禁链，不受影响。
+  - **门禁自改写永不自动放行（BRD-035 R4）**：写门禁载体（`config.json`/`pairings.json`/`approvals-pending.json`/`sandbox-grants.json`/`channels.json`/`models.enabled.json`/`projects.json`/`skill-proposals.json`/`skill-versions.json`——唯一名 basename 命中即判、通用名需 `.minipibot`/`$MINIPIBOT_STATE_DIR` 路径线索；只看写目标，读不受影响）→ `requiresIndividualApproval` 强制人工卡，信封/规则/reviewer/scope 放行全排除（单点 `tools/risk.ts`）；**command / script 两审批通道同口径**（2026-12 对抗审查 P0-1 修复：`requiresIndividualForPending` 单点谓词，approval request 与 `/approve` 两端共用——写门禁载体的脚本拒绝 always/session 放行，杜绝「一次批准终身免审」）；免审批脚本（`run_adopted_skill`）经 `scriptTouchesGateCarrier` 拒并引导显式卡；宿主固定 slash 命令不经门禁链，不受影响。
   - 配置键：`approval.pendingMax/waitLimit/cardRatePerMin`（schema POSITIVE_INT，需重启）。
 
 **编码委派与执行**
@@ -367,8 +367,8 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_ADMIN_USERIDS` | 空 | 管理员 userid（逗号分隔；与 pairings.json 并集） |
 | `MINIPIBOT_TOOLS_FOR_ALL_USERS` | `0` | `1`=所有单聊注入白名单 bash（不含 a2a/claude_code；群聊不受影响） |
 | `MINIPIBOT_BASH_ALLOWLIST` | `uptime,free -m,df -h,vcgencmd measure_temp` | 白名单命令模式（`*` 通配） |
-| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential,models.json,models-store.json` | 敏感目标子串硬拒（union；白名单也不可越；`.` 开头模式命中后不随字母——`os.environ` 类 API 子串不误伤，`.env`/`.env.local` 文件形态照拒） |
-| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename；任何配置不可越） |
+| `MINIPIBOT_SENSITIVE_PATTERNS` | `.env,.pem,id_rsa,.ssh,auth.json,shadow,channels.json,credential,models.json,models-store.json` | 敏感目标子串硬拒（union：默认 ∪ config.json `bash.sensitivePatterns` ∪ env，只增不减；config.json 路径需重启——2026-12 对抗审查 P0-3 修复前该键 schema 声明可写但 loader 从不读取；白名单也不可越；`.` 开头模式命中后不随字母——`os.environ` 类 API 子串不误伤，`.env`/`.env.local` 文件形态照拒） |
+| `MINIPIBOT_SHELL_HARD_DENY` | `mkfs*,dd,shutdown,reboot,halt,poweroff,fdisk,sfdisk,parted,blkdiscard` | 硬拒清单（argv 全词+basename；union：默认 ∪ config.json `bash.hardDeny` ∪ env，config.json 路径需重启——与 sensitivePatterns 同为 P0-3 修复面；任何配置不可越） |
 | `MINIPIBOT_APPROVAL_MODE` / `MINIPIBOT_EXEC_REVIEWER` | `admin` / `1` | 审批模式 / LLM 自动审查开关 |
 | `MINIPIBOT_ATTACHMENT_MAX_MIB` / `_MAX_CHARS` | `100` / `200000` | 附件大小 / 兼容解析器字符上限 |
 | `MINIPIBOT_CORRECTION_LEARNING` / `_CORRECTION_TURNS` | `1` / `5` | 纠错学习开关 / 提取周期 |

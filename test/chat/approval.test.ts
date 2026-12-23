@@ -746,3 +746,51 @@ test("受管授权与执行失败分别回注，只有已启动结算才称执�
 	assert.equal(outcomes.at(-1)?.kind, "approved_failed");
 	assert.equal(outcomes.at(-1)?.terminal, "rejected_security");
 });
+
+// BRD-035 R4（2026-12 对抗审查 P0-1）：写门禁载体的脚本此前只在 command 通道强制逐次审批
+// （requiresIndividualApproval 仅 kind==="command" 生效），script 通道可经 /approve always
+// 一次入账本终身免审——同一契约两种命运。修复后两通道同口径（requiresIndividualForPending）。
+test("门禁载体脚本拒绝 scope 放行：/approve always 拒绝、账本不再命中，普通脚本放行不受影响", async (t) => {
+	const stateDir = mkdtempSync(path.join(tmpdir(), "mpb-approve-gate-carrier-"));
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+	const scriptRuns: string[] = [];
+	const box = new ApprovalGate({
+		stateDir,
+		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
+		execute: async (command) => `out:${command}`,
+		executeScript: async (script) => { scriptRuns.push(script); return "script-ok"; },
+	});
+	const carrierScript = "echo '{}' > ~/.minipibot/config.json";
+	const plainScript = "echo plain-ok";
+
+	// 1) always 批准被拒绝：强制逐次（与 command 通道写 config.json 同文案）
+	await box.request(meta, carrierScript, { kind: "script" });
+	assert.match((await box.handleText(meta, "/approve always")) ?? "", /逐次批准/);
+	assert.equal(scriptRuns.length, 0, "拒绝 scope 放行不执行");
+
+	// 2) 逐次（once）批准仍可执行——人工卡语义不变，只封 scope 通道
+	assert.match((await box.handleText(meta, "/approve")) ?? "", /script-ok/);
+	assert.deepEqual(scriptRuns, [carrierScript]);
+
+	// 3) 同款脚本再次提交必须重新出卡（此前经 always 账本已可终身免审）
+	//    即使账本意外残留旧条目，request 端 requiresIndividualForPending 也短路 scopeGranted。
+	const again = await box.request(meta, carrierScript, { kind: "script" });
+	assert.ok(again, "门禁载体脚本必须重新出卡");
+
+	// 4) 对照组：普通脚本 always 放行保持有效（修复不误伤 scope 语义）
+	await box.handleText(meta, "/deny");
+	await box.request(meta, plainScript, { kind: "script" });
+	await box.handleText(meta, "/approve always");
+	assert.deepEqual(scriptRuns, [carrierScript, plainScript]);
+	assert.equal(await box.request(meta, plainScript, { kind: "script" }), null, "普通脚本 always 放行仍有效");
+
+	// 5) 对照组：command 通道写门禁载体维持既有强制逐次行为（口径合一回归 pin）
+	const box2 = new ApprovalGate({
+		stateDir,
+		isAllowed: ({ fromUserid, isGroup }) => !isGroup && fromUserid === "admin",
+		execute: async (command) => `out:${command}`,
+		executeScript: async (script: string) => { scriptRuns.push(script); return "script-ok"; },
+	});
+	await box2.request(meta, carrierScript);
+	assert.match((await box2.handleText(meta, "/approve always")) ?? "", /逐次批准/);
+});
