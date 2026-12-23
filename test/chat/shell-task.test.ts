@@ -496,3 +496,31 @@ test("BRD-028 MAX_RECORD_BYTES：超限记录拒绝落盘（fail-open 不抛）�
 	store.save({ ...big, id: store.newId(), outcome: "exec_failed" });
 	assert.equal(fired, 1, "超限不落盘但终态回调照常触发一次");
 });
+
+// 2026-12 对抗审查 P0-4：审批 denied 在步骤执行器内结算终态（「任务未继续」）后返回 "failed"，
+// dispatch 循环此前无 record.outcome 守卫——会继续真实执行后续独立步骤（写副作用），与已结算
+// 终态直接矛盾。修复：终态一旦写入，dispatch 立即停止派发。
+test("终态结算后停止派发：s1 审批拒绝后，独立 s2 不再真实执行", (t) => {
+	const state = fixture(t);
+	const { launch, calls } = fakeLaunch();
+	const gate: ShellTaskGate = {
+		requestAndWaitCommand: async () => ({ status: "denied" }),
+		requestScriptTrial: async () => "card",
+	};
+	const { runner, store } = makeRunner(state, { launch, gate });
+	return (async () => {
+		await runner.run("local:u:a", {
+			goal: "审批拒绝后不继续",
+			kind: "mutation",
+			steps: [
+				{ id: "s1", command: "appctl restart" }, // 非白名单 → 审批路径 → denied
+				{ id: "s2", command: "demo-cmd probe" }, // 白名单直跑、无依赖
+			],
+		});
+		const record = store.list("local:u:a")[0]!;
+		assert.equal(record.outcome, "not_executed");
+		assert.match(record.outcomeNote ?? "", /任务未继续/);
+		assert.equal(record.steps.find((s) => s.id === "s2")!.status, "pending", "s2 保持未派发");
+		assert.equal(calls.some((c) => c.command === "demo-cmd probe"), false, "s2 不产生真实执行");
+	})();
+});

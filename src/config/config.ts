@@ -453,7 +453,7 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 		.filter(Boolean)
 		.map((entry) => {
 			const eq = entry.indexOf("=");
-			if (eq <= 0) throw new Error(`MINIPIBOT_A2A_AGENTS 条目格式错误（应为 name=url[@token]）: ${entry}`);
+			if (eq <= 0) throw new Error(`MINIPIBOT_A2A_AGENTS 条目格式错误（应为 name=url[@token]）: ${redactA2aEntry(entry)}`);
 			const name = entry.slice(0, eq).trim();
 			let target = entry.slice(eq + 1).trim();
 			let token: string | undefined;
@@ -465,10 +465,20 @@ function parseA2aAgents(raw: string): Array<{ name: string; baseUrl: string; tok
 				target = target.slice(0, at);
 			}
 			if (!name || !/^https?:\/\//.test(target)) {
-				throw new Error(`MINIPIBOT_A2A_AGENTS 条目 url 必须为 http(s): ${entry}`);
+				throw new Error(`MINIPIBOT_A2A_AGENTS 条目 url 必须为 http(s): ${redactA2aEntry(entry)}`);
 			}
 			return { name, baseUrl: target.replace(/\/$/, ""), token };
 		});
+}
+
+/**
+ * 2026-12 对抗审查 P0-2：A2A 条目错误消息此前回显完整原文——条目含 @token 时明文凭据
+ * 落启动失败日志（456 行 throw 在 token 剥离之前，原文必然含 token）。现截断首个 `@`
+ * （url 与 token 分隔符；无 @ 则原样——该形态本就无 token），name/url 段保留可排查。
+ */
+function redactA2aEntry(entry: string): string {
+	const at = entry.indexOf("@");
+	return at >= 0 ? `${entry.slice(0, at)}@***` : entry;
 }
 
 export function configuredStateDir(): string {
@@ -542,6 +552,15 @@ export function loadConfig(): AppConfig {
 		const fromConfig = fromJson(section, key);
 		return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? fromConfig as string[] : fallback;
 	};
+	/**
+	 * config.json 字符串数组键读取（DENY 类 union 源之一；2026-12 对抗审查 P0-3）。
+	 * schema（OPERATOR_SCHEMA STR_ARRAY）已 fail-closed 校验类型；loader 侧再过滤一次字符串
+	 * 兜底，空/非数组回落空数组（不影响 union 默认值）。
+	 */
+	const jsonStringList = (section: string, key: string): string[] => {
+		const v = fromJson(section, key);
+		return Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : [];
+	};
 	/** 字符串型分层：env > config.json > undefined（空串视为未配置）。 */
 	const layeredString = (envName: string, section: string, key: string): string | undefined => {
 		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
@@ -612,8 +631,11 @@ export function loadConfig(): AppConfig {
 		// BRD-029：Shell 任务复盘（证据驱动建议分流；reflection.taskReflection / MINIPIBOT_TASK_REFLECTION，默认关）。
 		taskReflection: layeredBool("MINIPIBOT_TASK_REFLECTION", "reflection", "taskReflection", false),
 		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
-		// BRD-006 R2：副作用模式 union（默认 ∪ env，只增不减；同 DENY 类语义）。
-		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS", ""),
+		// BRD-006 R2：副作用模式 union（默认 ∪ config.json ∪ env，只增不减；同 DENY 类语义）。
+		// 2026-12 对抗审查对账守卫发现：approval.sideEffects 曾 schema 声明可写但 loader 只读
+		// env——同 P0-3 型裂缝，现并入 config.json 路径（jsonStringList）。
+		execReviewerSideEffects: unionEnvList(envf, "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS",
+			jsonStringList("approval", "sideEffects").join(",")),
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
 		correctionLearning: envf("MINIPIBOT_CORRECTION_LEARNING", "1") === "1",
@@ -676,15 +698,19 @@ export function loadConfig(): AppConfig {
 		// BRD-006 R4：溢出落盘阈值（对齐 Hermes 100K；env 可调；config.json limits.toolResultMaxChars 分层）。
 		toolResultMaxChars: layeredInt("MINIPIBOT_TOOL_RESULT_MAX_CHARS", "limits", "toolResultMaxChars", 100_000),
 		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
-		// DENY 类配置 union 语义（默认 ∪ env，env 只增不减）：运营者以「追加」意图配置
-		// 不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
+		// DENY 类配置 union 语义（默认 ∪ config.json ∪ env，env/config 只增不减）：运营者以「追加」
+		// 意图配置不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
 		// replace——白名单本就是运营者自定义集。
 		// BRD-013 R3：默认值 = 通用 ∪ 平台专属（tools/guard-defaults.ts 单点）；DENY 类仍走
 		// unionEnvList（默认 ∪ env，env 只增不减，空值回落平台默认）。Linux 默认与改造前逐字节一致。
+		// 2026-12 对抗审查 P0-3：bash.sensitivePatterns / bash.hardDeny 此前 schema 声明可写
+		// （runtime-config.ts OPERATOR_SCHEMA）但 loader 从不读取——运营者安全收紧静默无效且无
+		// 提示。现并入分层：默认 ∪ config.json（bash 段）∪ env。注意：DENY 类不进 60s 热加载
+		// （与 approval/models 同类，改后需重启；消费侧 scriptGuards/bash 工具为启动装配快照）。
 		sensitivePatterns: unionEnvList(envf, "MINIPIBOT_SENSITIVE_PATTERNS",
-			defaultSensitive(platformId()).join(",")),
+			[...defaultSensitive(platformId()), ...jsonStringList("bash", "sensitivePatterns")].join(",")),
 		shellHardDeny: unionEnvList(envf, "MINIPIBOT_SHELL_HARD_DENY",
-			defaultHardDeny(platformId()).join(",")),
+			[...defaultHardDeny(platformId()), ...jsonStringList("bash", "hardDeny")].join(",")),
 		repoDir: path.resolve(envf("MINIPIBOT_REPO_DIR", resolveDefaultRepoDir(process.cwd()))),
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		// BRD-042 R5：/update dev 依赖保留形态开关（env > .env > config.json > 默认 false；

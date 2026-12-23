@@ -297,7 +297,13 @@ interface SectionSpec { [key: string]: (v: unknown) => boolean }
  * 运营段 schema（config.json 中可被运营者手写的段/键）。
  * 未知键**不报错**（前向兼容；doctor 提示），已知键类型错误一律抛错（fail-closed）。
  */
-const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
+/**
+ * 运营段 schema（config.json 中可被运营者手写的段/键）。
+ * 未知键**不报错**（前向兼容；doctor 提示），已知键类型错误一律抛错（fail-closed）。
+ * 导出供 test/config/schema-loader-reconcile.test.ts 对账（2026-12 对抗审查 P0-3 守卫：
+ * schema 声明的键必须有读取方——该类裂缝曾致 bash.sensitivePatterns/hardDeny 安全收紧静默无效）。
+ */
+export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT, retentionDays: INT_IN(0, 3650), compactionReserveTokens: INT_IN(2048, 131072) },
@@ -320,7 +326,7 @@ const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	update: { preserveDevDependencies: BOOL },
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
-	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY },
+	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY, review: ROLE_KEY },
 	memory: { router: BOOL, routerModel: ROLE_KEY },
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },

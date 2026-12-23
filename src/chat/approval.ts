@@ -3,7 +3,7 @@ import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { sameExecutionSnapshot, snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
-import { assessRisk, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
+import { assessRisk, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
 import { log } from "../infra/logger.ts";
 import { ICON, RISK } from "./ui.ts";
 import {
@@ -236,7 +236,7 @@ export class ApprovalGate {
 		}
 		if (kind === "mount") {
 			if (this.options.mountGranted?.(normalized, meta.chatKey, opts?.mountWorkspaceRoot, opts?.mode)) return null;
-		} else if ((kind !== "command" || !requiresIndividualApproval(assessRisk(parseCommandSegments(normalized))))
+		} else if (!requiresIndividualForPending(kind, normalized)
 			&& this.store.scopeGranted(meta.chatKey, kind, normalized, opts?.snapshot)) return null;
 
 		await this.sweep();
@@ -503,7 +503,9 @@ export class ApprovalGate {
 			this.settleExpired(pending);
 			return `${ICON.warn} 批准已超时（#${pending.seq}），命令未执行。请重新发起命令后再批准。`;
 		}
-		if (scope !== "once" && pending.kind === "command" && requiresIndividualApproval(assessRisk(parseCommandSegments(pending.command)))) {
+		// BRD-035 R4：强制逐次审批对 command / script 同口径（requiresIndividualForPending 单点）——
+		// 写门禁载体的脚本拒绝 always/session 放行，杜绝「一次批准终身免审」的门禁自改写通道。
+		if (scope !== "once" && requiresIndividualForPending(pending.kind, pending.command)) {
 			return `${ICON.warn} 此操作需逐次批准，请回复 /approve ${pending.seq}。`;
 		}
 		if ((pending.kind === "task" || pending.kind === "plan") && scope !== "once") {

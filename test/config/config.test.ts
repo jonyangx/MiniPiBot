@@ -162,3 +162,116 @@ test("P1/P3 token 效率键：codemode 开关与 compaction 触发水位分层�
 	delete process.env.MINIPIBOT_COMPACTION_RESERVE_TOKENS;
 	assert.equal(loadConfig().compactionReserveTokens, 16384, "等于 SDK 缺省值合法（settings 层省略下发）");
 });
+
+// 2026-12 对抗审查 P0-3：bash.sensitivePatterns / bash.hardDeny 此前 schema 声明可写
+// （OPERATOR_SCHEMA）但 loader 从不读取（只 union env∪默认）——运营者安全收紧静默无效
+// 且无任何提示（键在 schema「已知」，连 doctor 未知键提示都不会给）。修复：分层并入
+// 默认 ∪ config.json ∪ env（DENY 类 union 语义，只增不减）。
+test("bash 段 DENY 类分层生效：默认 ∪ config.json ∪ env；schema fail-closed 不变", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-config-deny-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const knobs = ["MINIPIBOT_STATE_DIR", "MINIPIBOT_SENSITIVE_PATTERNS", "MINIPIBOT_SHELL_HARD_DENY"];
+	const saved = Object.fromEntries(knobs.map((k) => [k, process.env[k]]));
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+	for (const knob of knobs) delete process.env[knob];
+	process.env.MINIPIBOT_STATE_DIR = dir;
+
+	// 1) 基线：平台默认仍在
+	const baseline = loadConfig();
+	assert.ok(baseline.sensitivePatterns.includes(".pem"));
+	assert.ok(baseline.shellHardDeny.includes("dd"));
+
+	// 2) config.json 追加 → union 生效（修复前被静默忽略）
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({
+		bash: { sensitivePatterns: [".git-credentials"], hardDeny: ["wipefs"] },
+	}));
+	const withConfig = loadConfig();
+	assert.ok(withConfig.sensitivePatterns.includes(".pem"), "默认保留（union 只增不减）");
+	assert.ok(withConfig.sensitivePatterns.includes(".git-credentials"), "config.json 追加生效");
+	assert.ok(withConfig.shellHardDeny.includes("dd"), "默认保留");
+	assert.ok(withConfig.shellHardDeny.includes("wipefs"), "config.json 追加生效");
+
+	// 3) env 再追加 → 默认 ∪ config.json ∪ env
+	process.env.MINIPIBOT_SENSITIVE_PATTERNS = ".extra-secret";
+	const withEnv = loadConfig();
+	assert.ok(withEnv.sensitivePatterns.includes(".pem"));
+	assert.ok(withEnv.sensitivePatterns.includes(".git-credentials"));
+	assert.ok(withEnv.sensitivePatterns.includes(".extra-secret"));
+	delete process.env.MINIPIBOT_SENSITIVE_PATTERNS;
+
+	// 4) schema fail-closed 不变：类型错误仍拒启
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({ bash: { sensitivePatterns: ["ok", 123] } }));
+	assert.throws(() => loadConfig(), /bash\.sensitivePatterns/);
+});
+
+// 2026-12 对抗审查 P0-2：MINIPIBOT_A2A_AGENTS 坏条目的 throw 消息此前回显完整原文——
+// 条目含 @token 时明文凭据随启动失败日志落盘（格式错分支的 throw 在 token 剥离之前，
+// 原文必然含 token）。修复：错误消息截断首个 @（@***），name/url 段保留可排查。
+test("A2A agents 错误消息不回显明文 token（两个坏条目分支均脱敏）", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-config-a2a-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const knobs = ["MINIPIBOT_STATE_DIR", "MINIPIBOT_A2A_AGENTS"];
+	const saved = Object.fromEntries(knobs.map((k) => [k, process.env[k]]));
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+	for (const knob of knobs) delete process.env[knob];
+	process.env.MINIPIBOT_STATE_DIR = dir;
+
+	// 分支 1：无 "=" 的格式错条目（throw 在 token 剥离之前）
+	process.env.MINIPIBOT_A2A_AGENTS = "broken-entry@sk-live-secret123";
+	let err: Error | undefined;
+	try { loadConfig(); } catch (e) { err = e as Error; }
+	assert.ok(err, "坏条目应拒启");
+	assert.ok(!err.message.includes("sk-live-secret123"), "格式错分支不泄漏 token 原文");
+	assert.match(err.message, /broken-entry@\*\*\*/, "name 段保留可排查");
+
+	// 分支 2：url 非 http(s)（token 已剥离但原文仍含 token）
+	process.env.MINIPIBOT_A2A_AGENTS = "svc=ftp://host@sk-live-secret456";
+	err = undefined;
+	try { loadConfig(); } catch (e) { err = e as Error; }
+	assert.ok(err, "非法 url 应拒启");
+	assert.ok(!err.message.includes("sk-live-secret456"), "url 非法分支不泄漏 token 原文");
+	assert.match(err.message, /svc=ftp:\/\/host@\*\*\*/, "name+url 段保留可排查");
+
+	// 正常条目不受影响：合法条目照常解析出 token
+	process.env.MINIPIBOT_A2A_AGENTS = "coder=http://10.0.0.5:41241@sk-ok";
+	const config = loadConfig();
+	assert.deepEqual(config.a2aAgents, [{ name: "coder", baseUrl: "http://10.0.0.5:41241", token: "sk-ok" }]);
+});
+
+// 2026-12 对抗审查对账守卫发现（P0-3 同型）：approval.sideEffects 曾 schema 声明可写
+// （STR_ARRAY）但 loader 只读 env——config.json 路径静默无效。修复：union env ∪ config.json。
+test("approval.sideEffects 分层生效：env ∪ config.json（DENY 类 union 只增不减）", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-config-sidefx-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const knobs = ["MINIPIBOT_STATE_DIR", "MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS"];
+	const saved = Object.fromEntries(knobs.map((k) => [k, process.env[k]]));
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+	for (const knob of knobs) delete process.env[knob];
+	process.env.MINIPIBOT_STATE_DIR = dir;
+
+	fsWrite(path.join(dir, "config.json"), JSON.stringify({
+		approval: { sideEffects: ["tee /etc/", "install -m"] },
+	}));
+	const withConfig = loadConfig();
+	assert.ok(withConfig.execReviewerSideEffects.includes("tee /etc/"), "config.json 追加生效");
+
+	process.env.MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS = "curl -X POST";
+	const withEnv = loadConfig();
+	assert.ok(withEnv.execReviewerSideEffects.includes("tee /etc/"));
+	assert.ok(withEnv.execReviewerSideEffects.includes("curl -X POST"), "env 与 config.json 并存 union");
+});
