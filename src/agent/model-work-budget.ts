@@ -50,7 +50,9 @@ export class ModelWorkBudget {
 		while (this.active < this.limit) {
 			const index = this.waiting.findIndex(({ workload }) => this.canStart(workload));
 			if (index === -1) return;
-			const [waiter] = this.waiting.splice(index, 1);
+			const waiter = this.waiting.splice(index, 1)[0];
+			// 防御守卫：index !== -1 已保证 splice 必切出一个元素，此处不可达；提前返回不触碰 active/backgroundActive 计数。
+			if (waiter === undefined) return;
 			waiter.signal?.removeEventListener("abort", waiter.onAbort);
 			this.active++;
 			if (waiter.workload === "background") this.backgroundActive++;

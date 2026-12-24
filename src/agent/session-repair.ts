@@ -30,9 +30,10 @@ function sanitizeSessionTranscript(dir: string): void {
 			const lines = raw.split("\n");
 			let mutated = false;
 			for (let i = 0; i < lines.length; i++) {
-				if (!lines[i] || !lines[i].includes('"type":"text"')) continue;
+				const line = lines[i];
+				if (!line || !line.includes('"type":"text"')) continue;
 				let entry: Record<string, unknown>;
-				try { entry = JSON.parse(lines[i] as string) as Record<string, unknown>; } catch { continue; }
+				try { entry = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
 				const message = entry.message as Record<string, unknown> | undefined;
 				const content = message?.content;
 				if (!Array.isArray(content)) continue;
