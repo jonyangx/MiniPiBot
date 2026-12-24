@@ -117,6 +117,15 @@ function filesEqual(a, b) {
 	}
 }
 
+/** F6（BRD-047）路径白名单判定：候选须等于锚点或位于锚点之内（resolve 归一化，`..` 逃逸形态必出锚点前缀）。 */
+function isWithin(anchor, candidate) {
+	const a = path.resolve(anchor);
+	const c = path.resolve(candidate);
+	if (c === a) return true;
+	const rel = path.relative(a, c);
+	return rel !== "" && !rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel);
+}
+
 function runAndLog(cmd, args, opts = {}) {
 	const res = spawnSync(cmd, args, {
 		encoding: "utf8",
@@ -156,9 +165,36 @@ async function main() {
 		|| active.nodeModulesBaseline !== undefined
 		|| active.binaryPath !== undefined,
 	);
-	const repoDir = (typeof active.repoDir === "string" && active.repoDir)
-		|| process.env.MINIPIBOT_REPO_DIR
-		|| path.resolve(scriptDir, "..");
+	// F6（BRD-047）：字段驱动的 repoDir 须等于或位于信任锚点（MINIPIBOT_REPO_DIR，缺省
+	// 安装根 scriptDir/..，与缺省回退链同源）之内——污染即告警并拒绝执行回滚，事务保留
+	// 走 exit 1 兜底（systemd Restart=always / 人工处置）。
+	const activeRepoRaw = typeof active.repoDir === "string" ? active.repoDir : "";
+	const trustedAnchor = process.env.MINIPIBOT_REPO_DIR || path.resolve(scriptDir, "..");
+	let repoDir;
+	if (activeRepoRaw) {
+		if (!isWithin(trustedAnchor, activeRepoRaw)) {
+			logLine(`F6 whitelist violation: repoDir=${activeRepoRaw} not within anchor=${trustedAnchor}; refusing rollback (transaction retained)`);
+			process.exit(1);
+		}
+		repoDir = activeRepoRaw;
+	} else {
+		repoDir = process.env.MINIPIBOT_REPO_DIR || path.resolve(scriptDir, "..");
+	}
+	// F6（BRD-047）：备份路径白名单——backupNodeModules 唯一合法落点为
+	// <repoDir>/.git/minipibot-repair-backups（写端 self-repair-install.ts stashNodeModules），
+	// backupBinary 唯一合法落点为 <stateDir>/self-repair/backups（写端 installBinary 的
+	// selfRepairPath(stateDir, "backups", ...)）。任一非空且越界 → 告警 + 拒绝执行回滚
+	//（拦截点在 rm -rf / mv / cp 全部危险动作之前），与 boot-guard.sh 同口径。
+	const nmAnchor = path.join(repoDir, ".git", "minipibot-repair-backups");
+	const binBackupAnchor = path.join(stateDir, "self-repair", "backups");
+	if (backupNm && !isWithin(nmAnchor, backupNm)) {
+		logLine(`F6 whitelist violation: backupNodeModules=${backupNm} not within ${nmAnchor}; refusing rollback (transaction retained)`);
+		process.exit(1);
+	}
+	if (backupBinary && !isWithin(binBackupAnchor, backupBinary)) {
+		logLine(`F6 whitelist violation: backupBinary=${backupBinary} not within ${binBackupAnchor}; refusing rollback (transaction retained)`);
+		process.exit(1);
+	}
 
 	let timeoutMs = (Number(process.env.MINIPIBOT_REPAIR_BOOT_TIMEOUT_S || 30) || 30) * 1000;
 	if (typeof active.verifyDeadline === "number" && Number.isFinite(active.verifyDeadline)) {
