@@ -60,6 +60,9 @@
 | [043](043-orca-battle-retrospective.md) | Orca 实战复盘改进（韧性自愈 / 派发效率 / 审批体验 / 状态一致性 / 反思闭环） | 已实现 2026-12-24 | R1–R9 全量：CLI 多路径回退+doctor orca 组、/orca cleanup 复合宏、--agent 预校验、轻量预评估（缺省关）、只读脚本自动放行（缺省关）、orca 派发信封、读时对账+自适应加频+时效标注、状态先查纪律+终态回注、digest 会话素材源；D0–D9 按推荐/保守默认 |
 | [044](044-orca-session-roundtrip-reduction.md) | Orca 日常会话链路压缩（只读免审扩容 / 全景状态 / 派发预检 / 有界等待 / 任务规格模板） | 已实现 2026-12-24 | A1–A3、B1–B4、C1–C2 全量：只读白名单扩容（worktree/repo/project/tab 首批）、桥句柄三态+预计 N 秒指引、回执溢出落盘接线、cli.py status 全景子命令（orca-status sibling）、出卡前命令存在性预检、worker-start 重复派发检测、有界等待模板（≤96s+心跳）、派发 spec 约定（网络预检/CRLF 判别）；D0–D9 按推荐/保守默认 |
 | [045](045-reversible-delete-trash.md) | 删除类操作可逆化（宿主 trash 机制与删除降级） | 草案（可排期） | R1–R7：trash 原语 + 保留期/容量护栏 + 有界边界（仅声明安全根内）+ 卡面可恢复标注与 `/undo` 双窗统一 + `/trash` 恢复入口（模型不可直达）+ 默认关配置；D1–D3 已拍板（只立方向1/有界/默认关）；方向 2（worker 声明式删除清单）留待 P0 验证后另立项 |
+| [046](046-p0-code-review-fixes.md) | code-review P0 修复批（六条缺陷级发现收敛） | 已实现（2026-12-24，merge 329faef） | F37 审批族键完整位置序列 / F38 fallback 审批结局对账 / F22 先输出再退出 / F1 脚本模板兜底+set -eu+sed 转义 / F12 fetch 30s 超时 / F15 强杀前 PID 身份守卫；行为恒收紧、审批安全边界零放宽；TDD 六条回归全绿 |
+| [047](047-p1-robustness-fixes.md) | code-review P1 修复批（健壮性/性能×18 + 安全收紧×5） | 草案（待实施） | tools/ 安全收紧组（F23/F24/F25/F26/F27）+ src/ 健壮性组（F39/F40/F41/F42/F13/F14/F16）+ scripts/ 守卫组（F2/F3/F4/F5/F6）+ 性能组（F28/F29）；安全收紧五条正反两路测试；行为恒收紧不扩权 |
+| [048](048-p2-structure-batch.md) | code-review P2 结构批（可读性/结构×19 + lint 基建） | 立项（待排期，047 之后） | 行为微修层 14 条 + 结构重构层（F17 serveMain 拆分/F10 信号转发抽共用）+ 基建层（F7/F8/F9 脚本微修 + eslint flat config + noUncheckedIndexedAccess + F11 systemd 评估）；重构行为等价、基建决策项实施前单独裁定 |
 
 ## 编号与文件约定
 
