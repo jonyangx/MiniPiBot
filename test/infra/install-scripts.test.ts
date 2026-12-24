@@ -150,3 +150,49 @@ test("F3：Node 23.9.4（major > 22）→ 判定就绪，脚本跑通", {
 	assert.equal(res.status, 0, `23.9.4 应判定就绪。stderr: ${res.stderr}`);
 	assert.ok(res.stdout.includes("Node 已就绪: v23.9.4"), `应输出就绪行，stdout: ${res.stdout}`);
 });
+
+/**
+ * F4：三平台统一「更新既有仓库前查脏树，脏即拒绝」——以 install-pi.sh:85-89 为口径基准
+ * （`git status --porcelain` 非空 → 「工作树有未提交改动，停止安装。」exit 1）。
+ * 缺陷（审查报告 §3.1 F4）：install-macos.sh:48-50 与 install-windows.ps1:77-84 更新既有
+ * 仓库时直接 fetch + reset --hard，部署目录的本地改动（现场排障补丁、误提交到工作区的
+ * 配置）被静默丢弃；Pi 版有检查，三平台行为不一致。语义一致口径：脏树即拒绝更新并提示，
+ * 不自动 stash。
+ */
+test("F4：macOS 更新既有仓库遇脏树 → 拒绝安装并先于 fetch/reset 检查（不再静默 reset --hard 丢改动）", {
+	...skipUnless(canRun, "需要 bash >= 4 实跑 install-macos.sh（Apple /bin/bash 3.2 对多字节邻接解析有缺陷）"),
+}, (t) => {
+	const { run, gitLog } = makeInstallEnv(t, { nodeVersion: "22.19.0", dirtyTree: true });
+	const res = run();
+	assert.equal(res.status, 1, `脏树应拒绝安装（缺陷形态：直接 reset --hard 静默丢改动）。stdout: ${res.stdout}`);
+	assert.match(res.stderr, /工作树有未提交改动/, `报错应对齐 install-pi.sh 口径，stderr: ${res.stderr}`);
+	const log = gitLog();
+	assert.ok(
+		!/\bfetch\b|\breset\b/.test(log),
+		`脏树拒绝应先于 fetch/reset 执行（git 调用记录不应含更新动作），实际：${log}`,
+	);
+});
+
+test("F4：macOS 干净树 → 更新照常跑通 fetch+reset（放行面不扩大）", {
+	...skipUnless(canRun, "需要 bash >= 4 实跑 install-macos.sh（Apple /bin/bash 3.2 对多字节邻接解析有缺陷）"),
+}, (t) => {
+	const { run, gitLog } = makeInstallEnv(t, { nodeVersion: "22.19.0" });
+	const res = run();
+	assert.equal(res.status, 0, `干净树应照常安装更新。stderr: ${res.stderr}`);
+	const log = gitLog();
+	assert.ok(/\bfetch\b/.test(log) && /reset --hard/.test(log), `干净树应执行 fetch+reset，git 记录：${log}`);
+});
+
+test("F4：install-windows.ps1 更新分支含 status --porcelain 脏树拒绝（源码契约，对齐 Pi 版口径）", () => {
+	const ps1 = readFileSync(path.join(PROJECT_ROOT, "scripts", "install-windows.ps1"), "utf8");
+	const porcelainIdx = ps1.indexOf("status --porcelain");
+	assert.ok(porcelainIdx >= 0, "更新既有仓库分支必须先跑 git status --porcelain 查脏树");
+	assert.match(ps1, /工作树有未提交改动/, "脏树拒绝提示须与 install-pi.sh 口径一致");
+	// 检查必须先于实际 reset 动作（Invoke-Native 的 reset 参数表，区别于日志文案中的字样）。
+	const resetInvokeIdx = ps1.search(/"reset",\s*"--hard"/);
+	assert.ok(resetInvokeIdx >= 0, "reset 动作调用存在");
+	assert.ok(
+		porcelainIdx < resetInvokeIdx,
+		`脏树检查（index ${porcelainIdx}）必须先于 reset --hard 调用（index ${resetInvokeIdx}）`,
+	);
+});
