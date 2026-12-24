@@ -9,12 +9,26 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { GatewayCaller } from "./callers.ts";
 
-/** Bearer 头恒定时间校验：双摘要后比较（长度恒为 32 字节，无长度泄漏）。 */
+/** 解析 Bearer 凭证（RFC 7235：auth-scheme 不区分大小写，scheme 后至少一个 SP）。
+ * 无法按 Bearer 形态解析（非 Bearer scheme / 缺凭证 / 凭证以空白起头）返回 undefined。 */
+export function parseBearerCredential(header: string | undefined): string | undefined {
+	if (!header) return undefined;
+	const match = /^bearer\s+(\S.*)$/i.exec(header);
+	return match?.[1];
+}
+
+/** 字符串恒定时间比较：双摘要后比较（长度恒为 32 字节，无长度与内容时序泄漏）。 */
+function timingSafeStringEqual(a: string, b: string): boolean {
+	const ha = createHash("sha256").update(a).digest();
+	const hb = createHash("sha256").update(b).digest();
+	return timingSafeEqual(ha, hb);
+}
+
+/** Bearer 头恒定时间校验：scheme 大小写不敏感解析（RFC 7235，F32）+ 凭证双摘要等长比较。 */
 export function timingSafeBearerMatch(header: string | undefined, token: string): boolean {
-	const expected = `Bearer ${token}`;
-	const a = createHash("sha256").update(header ?? "").digest();
-	const b = createHash("sha256").update(expected).digest();
-	return timingSafeEqual(a, b);
+	const credential = parseBearerCredential(header);
+	if (credential === undefined) return false;
+	return timingSafeStringEqual(credential, token);
 }
 
 /**

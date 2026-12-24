@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync as fsWrite } from "node:fs";
+import fs from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, writeFileSync as fsWrite } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { loadConfig } from "../../src/config/config.ts";
+import { ensureGlobalHome, loadConfig } from "../../src/config/config.ts";
 import { MAX_LOG_BYTES } from "../../src/infra/logger.ts";
 
 const KNOBS = [
@@ -274,4 +275,22 @@ test("approval.sideEffects 分层生效：env ∪ config.json（DENY 类 union �
 	const withEnv = loadConfig();
 	assert.ok(withEnv.execReviewerSideEffects.includes("tee /etc/"));
 	assert.ok(withEnv.execReviewerSideEffects.includes("curl -X POST"), "env 与 config.json 并存 union");
+});
+
+test("F21（BRD-048）：.env 模板首写走 wx 独占创建——并发首写者不被 TOCTOU 截断为模板", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-config-f21-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const dotenvPath = path.join(dir, ".env");
+	const concurrent = "ANTHROPIC_API_KEY=sk-concurrent-first-writer\n";
+	const realWrite = writeFileSync.bind(fs);
+	// 注入并发首写者：在真实写 .env 到盘前抢先落盘（existsSync 预检已放行之后、写盘到达之前的竞争窗口）。
+	t.mock.method(fs, "writeFileSync", (p: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions | BufferEncoding) => {
+		if (String(p) === dotenvPath && !fs.existsSync(dotenvPath)) {
+			realWrite(dotenvPath, concurrent, { mode: 0o600 });
+		}
+		return realWrite(p, data, options);
+	});
+	ensureGlobalHome(dir);
+	// 业务断言：后到者的模板写入不得截断先写者的真实凭据（wx EEXIST → 跳过）。
+	assert.equal(fs.readFileSync(dotenvPath, "utf8"), concurrent);
 });

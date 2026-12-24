@@ -542,6 +542,32 @@ test("BRD-028 MAX_RECORD_BYTES：超限记录拒绝落盘（fail-open 不抛）�
 	assert.equal(fired, 1, "超限不落盘但终态回调照常触发一次");
 });
 
+// F45（BRD-048）：lastOutcome 内存终态去重账本此前只增不减——prune() 只删磁盘文件
+// 不回收内存键，长期运行按任务 id 无界增长。
+test("F45：prune() 同步回收 lastOutcome 终态去重键——保留期清除后内存账本不滞留", (t) => {
+	const state = fixture(t);
+	let nowMs = Date.now();
+	const store = new ShellTaskStore(state, () => nowMs);
+	let fired = 0;
+	store.onTerminal = () => { fired++; };
+	const record: ShellTaskRecord = {
+		schema: 1, id: store.newId(), chatKey: "local:u:a", goal: "回收验证", kind: "mutation",
+		createdAt: nowMs, updatedAt: nowMs,
+		steps: [{ id: "s1", kind: "command", content: "df -h", dependsOn: [], status: "done", attempts: [{ at: 1, launched: true, exitCode: 0, terminal: "executed" }] }],
+		outcome: "verified",
+	};
+	store.save(record);
+	assert.equal(fired, 1, "终态首次落盘触发复盘回调");
+	store.save(record);
+	assert.equal(fired, 1, "同终态重放只计一次（BRD-029 R2 既有语义不回归）");
+	// 保留期（30 天）过后 prune：记录文件被清，内存去重键须同步回收
+	// （文件名经 sanitizeId 变换不可逆查，回收须读记录取 id）。
+	nowMs = Date.now() + 31 * 86_400_000;
+	assert.equal(store.prune(), 1, "保留期外记录文件被清理");
+	store.save(record);
+	assert.equal(fired, 2, "prune 后 lastOutcome 键已回收：重新落盘同终态不再被陈旧键吞掉（缺陷形态：键滞留吞回调）");
+});
+
 // 2026-12 对抗审查 P0-4：审批 denied 在步骤执行器内结算终态（「任务未继续」）后返回 "failed"，
 // dispatch 循环此前无 record.outcome 守卫——会继续真实执行后续独立步骤（写副作用），与已结算
 // 终态直接矛盾。修复：终态一旦写入，dispatch 立即停止派发。

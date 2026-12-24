@@ -276,6 +276,15 @@ function transaction<T>(db: DatabaseSync, run: () => T): T {
 	}
 }
 
+/**
+ * FTS5 短语字面量构造（F43 测试缝：lookup 的 MATCH 表达式经此组装）。
+ * scope 与 term 走同一口径，FTS 层自身对含引号值鲁棒，不依赖
+ * 「sanitizeId 输出无引号」这一跨模块字符集不变量。
+ */
+export function ftsPhrase(value: string): string {
+	return `"${value.replaceAll('"', '""')}"`;
+}
+
 function excerpt(text: string, keyword: string): string {
 	const index = text.toLowerCase().indexOf(keyword);
 	const before = Array.from(text.slice(0, Math.max(0, index))).length;
@@ -622,7 +631,7 @@ export class MemoryHistory {
 				WHERE history_fts MATCH ? AND m.scope = ? AND m.ts BETWEEN ? AND ?
 				ORDER BY m.ts DESC, m.id DESC
 				LIMIT 65`,
-			).iterate(`scope:"${scope}" AND text:"${term.replaceAll('"', '""')}"`, scope, bounds.lo, bounds.hi)
+			).iterate(`scope:${ftsPhrase(scope)} AND text:${ftsPhrase(term)}`, scope, bounds.lo, bounds.hi)
 			: db.prepare(
 				`SELECT m.name, m.start, m.end, m.digest, m.text, s.identity, s.session
 				FROM messages m

@@ -12,6 +12,7 @@ import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../f
 import { Out, renderRows } from "../output.ts";
 import { ICON } from "../../chat/ui.ts";
 import type { AppConfig } from "../../config/config.ts";
+import { writeJsonAtomic } from "../../config/config-files.ts";
 import {
 	addJob,
 	addProvider,
@@ -364,7 +365,9 @@ export function readWorkspaces(stateDir: string): Record<string, string> {
 
 function writeWorkspaces(stateDir: string, workspaces: Record<string, string>): void {
 	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-	fs.writeFileSync(path.join(stateDir, "workspaces.json"), `${JSON.stringify({ workspaces }, null, "	")}\n`, { mode: 0o600 });
+	// F35（BRD-048）：改走项目原子写单点（tmp + rename，0600）——裸 writeFileSync 直写
+	// 在写盘中断时留下截断 JSON 并破坏既有登记（其余状态文件均为原子写，此处是例外）。
+	writeJsonAtomic(path.join(stateDir, "workspaces.json"), { workspaces });
 }
 
 /** 全量安全校验后登记工作区（与 CodingWorkspace 同口径：绝对路径/realpath/不覆盖 HOME 与 stateDir/不嵌套/保留名）。 */

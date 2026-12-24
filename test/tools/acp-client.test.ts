@@ -413,3 +413,23 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
 	const routed = await runExternalCoding(config, ws, "codex", "via-router");
 	assert.equal(routed, "codex-ok:true:via-router");
 });
+
+test("F36（BRD-048）：fs/read_text_file 超限文件 fstat 先行拒绝——不整读大文件", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-acp-f36-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const stateDir = path.join(dir, "state");
+	const workspace = path.join(dir, "ws");
+	mkdirSync(stateDir, { recursive: true });
+	mkdirSync(workspace, { recursive: true });
+	const script = writeFakeAcpAgent(dir);
+	const bigFile = path.join(workspace, "big.txt");
+	writeFileSync(bigFile, Buffer.alloc(10 * 1024 * 1024 + 1, 0x61)); // 超上限 1 字节
+	const oversize = await runAcpTask({
+		engineName: "agy",
+		engine: { protocol: "acp", command: process.execPath, args: [script, "fs"], autoApprove: true },
+		stateDir, cwd: workspace, prompt: `read|${bigFile}|`, timeoutMs: 15_000,
+	});
+	// 业务断言：超限文件以「上限错误」呈现（fs-err 透传），不整读返回内容——fstat 峰值内存护栏。
+	assert.match(oversize.text, /fs-err:.*上限/, "超限文件必须报上限错误而非整读返回");
+	assert.ok(!oversize.text.includes("aaaa"), "超限文件内容不得出现在结果中");
+});

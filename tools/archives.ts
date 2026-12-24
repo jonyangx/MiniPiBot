@@ -188,6 +188,9 @@ export async function extractZip(
 		const lower = entry.name.toLowerCase();
 		if (sensitive.some((pat) => pat !== "" && lower.includes(pat.toLowerCase()))) { skipped.push(entry.name); continue; }
 		await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+		// F31（BRD-048）：method 校验提前到 open/建写流之前——不支持的压缩方法在创建任何
+		// 资源（fd、目标文件）前失败，不再泄漏 fd 或残留 0 字节目标文件。
+		if (entry.method !== 0 && entry.method !== 8) throw new Error(`不支持的 zip 压缩方法：${entry.method}`);
 		const fd = await fsp.open(file, "r");
 		try {
 			const local = Buffer.alloc(30);
@@ -201,8 +204,7 @@ export async function extractZip(
 			const counter = limitCounter(memberLimit, `成员 ${entry.name} 解压后`);
 			const dest = fs.createWriteStream(target, { mode: 0o600 });
 			if (entry.method === 8) await pipeline(source, createInflateRaw(), counter, dest);
-			else if (entry.method === 0) await pipeline(source, counter, dest);
-			else throw new Error(`不支持的 zip 压缩方法：${entry.method}`);
+			else await pipeline(source, counter, dest);
 			files++;
 			bytes += (await fsp.stat(target)).size;
 			if (bytes > limits.maxTotalUncompressed) {

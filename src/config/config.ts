@@ -388,13 +388,18 @@ export function ensureGlobalHome(stateDir: string): void {
 		/* 收紧失败不致命（doctor permissions 项呈现） */
 	}
 	const dotenv = path.join(stateDir, ".env");
-	if (!fs.existsSync(dotenv)) {
+	// F21（BRD-048）：wx 独占创建消除 existsSync 预检 + w flag 的 TOCTOU 覆盖窗口
+	// （并发首启动时后写者不再截断先写者的 .env）；EEXIST = 已有真实内容，跳过。
+	// 与 control-channel ctrl-token 同款独占创建口径。
+	try {
 		fs.writeFileSync(dotenv, [
 			"# MiniPiBot 全局配置（密钥/凭据等；不提交 git，权限建议 600）",
 			"# 例: ANTHROPIC_API_KEY=sk-...",
 			"# 例: WECOM_BOT_ID=...",
 			"",
-		].join("\n"), { mode: 0o600 });
+		].join("\n"), { mode: 0o600, flag: "wx" });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 	}
 	try { restrictToOwner(dotenv); } catch { /* 密钥文件 ACL 收紧失败：doctor permissions 项呈现 */ }
 	try { restrictToOwner(path.join(stateDir, "tmp"), { dir: true }); } catch { /* 收紧失败不致命 */ }
