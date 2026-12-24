@@ -1,8 +1,7 @@
 import path from "node:path";
-import { createBotRuntime, createOneShotAsk, isFailoverModel } from "../agent/session.ts";
+import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
-import { buildChatToolset, configuredModelList, createChatResource, createCodingBashGate, trustFor } from "../chat/assembly.ts";
-import { correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
+import { buildChatToolset, createCodingBashGate } from "../chat/assembly.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { ClarifyService } from "../chat/clarify.ts";
@@ -11,18 +10,16 @@ import { TaskInteractionStore } from "../chat/task-interaction.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
-import { resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
-import { ChatRouter } from "../chat/router.ts";
+import type { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
-import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
+import { SelfReflection } from "../chat/self-repair/reflection.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
-import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
+import { ShellTaskReflection } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
-import { orcaStatusLine } from "../ops/orca-status.ts";
 import { ActiveCodingTracker, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
@@ -33,12 +30,8 @@ import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { LruMap } from "../infra/lru-map.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
-import { CodingWorkspace } from "../infra/workspaces.ts";
-import { backendStatusLine } from "../../tools/coding-backend.ts";
-import { sandboxStatusLine } from "../../tools/coding-sandbox.ts";
 import { surveyBootState, writeBootReady } from "./boot-recovery.ts";
 import { startControlChannel } from "./control-channel.ts";
-import { platformLine } from "./doctor.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
 import { readAppVersion, sourceUpdateDeps, type OpsDeps } from "./ops.ts";
 import { withRuntimeLock } from "./pi-runtime.ts";
@@ -46,6 +39,7 @@ import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts"
 import { GovernanceStore, IssueStore, readTransaction } from "./self-repair-store.ts";
 import { buildApprovalStack } from "./serve-approval.ts";
 import { buildWeComChannel } from "./serve-channel.ts";
+import { buildChatRouter } from "./serve-router.ts";
 import { shutdownCodingJobs } from "../../tools/job-process.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
@@ -360,117 +354,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
-	const router: ChatRouter = new ChatRouter({
-		ttlMs: config.sessionIdleTtlMs,
-		maxActiveSessions: config.maxActiveSessions,
-		queueMax: config.queueMax,
-		timeoutMs: config.turnTimeoutMs,
-		codingTimeoutMs: config.codingTimeoutMs,
-		modelRuntime: runtime.modelRuntime,
-		// 故障转移虚拟模型（BRD-020）：注册后进 /models 列表、/model 可切回
-		//（显式 /model 切到物理模型即绕过转移；runtime.model 即注册产物，未注册不加）。
-		configuredModels: () => {
-			const list = configuredModelList(config);
-			return isFailoverModel(runtime.model)
-				? [...list, { provider: "minipibot", id: "failover" }]
-				: list;
-		},
-		resolveVisionModel: () => resolveVisionModel(config, runtime.modelRuntime),
-		// /status Model 行：failover 虚拟模型的主/回退展示名（注册点解析；未注册不注入）。
-		statusModels: runtime.failover ? () => runtime.failover : undefined,
-		commands: [
-			...defaultCommands(), pairingCommand(config),
-			skillCommand(skillReflection, config, skillEvolution, approvalGate),
-			correctionCommand(corrections), evolutionCommand(config, taskReflectionExtras(taskReflection)),
-			...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : []),
-		],
-		sessionMaxBytes: config.sessionMaxBytes,
-		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
-		appVersion: () => appVersion,
-		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
-		onStop: (chatKey) => { approvalEnvelopes?.void(chatKey); },
-		onTurnResult: (chatKey, input, reason, errorMessage) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason, errorMessage); },
-		onTurnUsage: (chatKey, usage, model) => sessionIndex.recordUsage(chatKey, usage, model),
-		sessionUsage: (chatKey) => sessionIndex.peek(chatKey),
-		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
-		pendingNotice: (key) => approvalGate?.describePending(key),
-		platformLine: () => platformLine(config),
-		sandboxStatus: () => sandboxStatusLine(config),
-		backendStatus: () => backendStatusLine(config),
-		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
-		orcaStatus: () => orcaStatusLine(config),
-		codingStatus: (chatKey) => codingTracker.statusLine(chatKey),
-		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
-		gatewayStatus: () => gatewayHandle?.statusLine() ?? "未启用",
-		approvals: (key) => {
-			if (!approvalGate && !approvalEnvelopes && !approvalRules) return undefined;
-			const parts: string[] = [];
-			const pending = approvalGate?.pendingCount(key) ?? 0;
-			if (pending) parts.push(`${pending} 项待批（/approve <编号> 或 /approve all）`);
-			const envelope = approvalEnvelopes?.describe(key);
-			if (envelope) parts.push(envelope);
-			const ruleCount = approvalRules?.list().length ?? 0;
-			if (ruleCount) parts.push(`放行规则 ${ruleCount} 条（/approvals rules）`);
-			return parts.length ? parts.join(" · ") : undefined;
-		},
-		memoryHistory: memoryHistory ? {
-			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
-			status: () => memoryHistory.status(),
-			clear: (key) => memoryHistory.clear(key),
-			clearAll: () => memoryHistory.clearAll(),
-		} : undefined,
-		invalidateHistory: memoryHistory ? (key) => memoryHistory.clear(key) : undefined,
-		memoryCandidates: memoryCandidates.enabled() ? {
-			list: (key) => memoryCandidates.list(key),
-			accept: (key, id, edited) => memoryCandidates.accept(key, id, edited),
-			reject: (key, id) => memoryCandidates.reject(key, id),
-			invalidateChat: (key) => memoryCandidates.invalidateChat(key),
-		} : undefined,
-		create: (key, meta) => {
-			const trust = trustFor(meta, config);
-			lastTrust.set(key, trust);
-			const workspace = new CodingWorkspace(config, key);
-			registerWorkspace(key, workspace);
-			return createChatResource(config, runtime, {
-				key, meta, trust, toolset, workspace, approvalGate, skillReflection,
-				evolution: skillEvolution,
-				shellTaskStore,
-				// BRD-034：引擎交互澄清（ask_user 卡片 + 同步等待；无推送通道时服务自报不可用）。
-				clarify,
-				// BRD-040 R1/R7：在途编码任务实时注册表 + 后台主动推送回调。
-				codingTracker,
-				codingPush,
-				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
-				correctionLearning: corrections,
-				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
-				envelopes: approvalEnvelopes,
-				rules: approvalRules,
-				// BRD-038/041：orca 变更派发注记 → 桥发现窗口 + 记录发起单聊 + 短期加频核查。
-				orcaMutationNote: orcaBridge ? (_sub, chatKey) => orcaBridge.noteMutation(chatKey) : undefined,
-				// BRD-043 R4：orca 派发预评估（config.orca.preflight 热键 getter 现读——未启用零调用）。
-				orcaPreflightAsk,
-				// BRD-043 R7①：orca 读时对账（/orca status、tasks 与 /code status 区块渲染前触发桥 readSync）。
-				orcaReadSync: orcaBridge ? () => orcaBridge.readSync() : undefined,
-				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
-				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
-				panelPush: client ? (chatKey, text) => {
-					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
-					return undefined;
-				} : undefined,
-				// BRD-027：经验候选就绪推送（与记忆候选同款通道形态）。
-				experienceNotify: client ? (chatKey, text) => {
-					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
-					return undefined;
-				} : undefined,
-				mediaTransport: client ? {
-					uploadMedia: (buffer, mediaType, filename) => client.uploadMedia(buffer, mediaType, filename),
-					sendMedia: (chatid, mediaType, mediaId) => client.sendMediaMessage(chatid, mediaType, mediaId),
-					resolveTarget: (chatKey) => client.resolveDeliveryTarget(chatKey),
-				} : undefined,
-				deliveryGuard: () => trustFor({ isGroup: false, fromUserid: meta.fromUserid }, config) === "admin",
-				resolveAttachmentImage: (chatKey, id) => inbox?.resolveImage(chatKey, id),
-			});
-		},
+	// F17（BRD-048）：主路由装配拆至 serve-router.ts（依赖显式传参）；gateway/inbox
+	// 在 router 装配时尚不存在，以 getter 回调期现读（原闭包读 let 同语义）。
+	const router = buildChatRouter({
+		config, runtime, appVersion, client, emitHook,
+		approvalGate, approvalEnvelopes, approvalRules, registerWorkspace,
+		workOrders, selfRepair,
+		corrections, skillReflection, skillEvolution, taskReflection, shellTaskStore,
+		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
+		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager,
+		gatewayStatusLine: () => gatewayHandle?.statusLine() ?? "未启用",
+		resolveAttachmentImage: (chatKey, id) => inbox?.resolveImage(chatKey, id),
 	});
 	routerRef = router;
 
