@@ -188,13 +188,11 @@ export interface AppConfig {
 	logFiles: number;
 	/** 临时目录定时清理：每天到达 hour（本地时区）后执行一次，删除 mtime 早于 olderThanDays 的条目 */
 	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
-	// ====== 增量修改开始（001-trash-mechanism / BR-019 配置门 fail-closed）======
 	// [新增] 删除暂存配置段 delete.trash（TrashConfig 类型单点 src/infra/trash.ts）：
 	//   缺省 enabled=false 全零键产出（BR-005 off = 现状逐字节一致）；全四键需重启生效
 	//   （BR-019：门禁面键不进 reloadHotConfig 热键）。schema 校验见 runtime-config.ts
 	//   OPERATOR_SCHEMA.delete；深化装载见 loadConfig 内 delete 段（env > config > 默认）。
 	// 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
-	// ====== 增量修改结束 ======
 	delete: { trash: TrashConfig };
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
@@ -695,7 +693,6 @@ export function loadConfig(): AppConfig {
 			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
 			maxTotalMiB: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_MAX_MIB", "tmp", "maxTotalMiB", 0, 0, 1048576),
 		},
-		// ====== 增量修改开始（001-trash-mechanism / BR-019 配置门 fail-closed）======
 		// [新增] delete.trash 深化装载（env > config.json > 默认；env 键 MINIPIBOT_TRASH_*）。
 		// config 级非法值已被 schema 拒（OPERATOR_SCHEMA.delete + validateConfigObject 特化块，
 		// 错误带 delete.trash.<key> 路径）；此处对 env 值同口径校验（env 不经 schema）。
@@ -738,7 +735,6 @@ export function loadConfig(): AppConfig {
 				},
 			};
 		})(),
-		// ====== 增量修改结束 ======
 		verify: {
 			fixAttempts: layeredIntInRange("MINIPIBOT_VERIFY_FIX_ATTEMPTS", "verify", "fixAttempts", 2, 0, 5),
 			checkTimeoutMs: layeredIntInRange("MINIPIBOT_VERIFY_CHECK_TIMEOUT_MS", "verify", "checkTimeoutMs", 300_000, 5000, 600_000),

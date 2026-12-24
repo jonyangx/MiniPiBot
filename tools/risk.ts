@@ -540,11 +540,9 @@ export async function impactPreview(command: string, cwd: string, deps: ImpactDe
 			const sample = affected.slice(0, IMPACT_SAMPLE).join("、");
 			const more = affected.length > IMPACT_SAMPLE ? `（共 ${total} 项，仅显示前 ${IMPACT_SAMPLE}）` : `（共 ${total} 项）`;
 			const base = `将影响：${sample}${more}`;
-			// ====== 增量修改开始（001-trash-mechanism / T012 / TC-0013 标注一致性）======
 			// [修改] 删除/移动分支尾部拼接 trash 可恢复性标注（trashImpactAnnotation 单点）：
 			// 与执行拦截共用 parseLiteralDeletionTargets + captureVerdict 同源判定——
 			// 绝不出现「标了可恢复却物理删」反例（TC-0013）；off（未注入 trashVerdict）不追加（BR-005）。
-			// ====== 增量修改结束 ======
 			const tail = trashImpactAnnotation(command, cwd, deps);
 			return tail ? `${base} ${tail}` : base;
 		}
@@ -616,7 +614,6 @@ export function isDeletionClass(risk: RiskAssessment): boolean {
  */
 // ====== 增量开发注释结束 ======
 
-// ====== 增量修改开始（001-trash-mechanism / API-001 captureVerdict 实现）======
 
 /** 平台敏感/硬拒清单单源（guard-defaults.ts；与 bash.ts 分类器同源不同面——路径目标形态）。 */
 import { defaultHardDeny, defaultSensitive, type GuardPlatform } from "./guard-defaults.ts";
@@ -763,7 +760,6 @@ export function captureVerdict(absPath: string, opts: { roots: string[]; enabled
 /** 入桶裁决类型（与 src/infra/trash.ts 同名类型一致；risk.ts 不 import trash.ts——依赖方向 trash/上层 → risk 单向）。 */
 export type CaptureVerdict = "recoverable" | "outside-root" | "protected" | "disabled";
 
-// ====== 增量修改开始（001-trash-mechanism / T010/T012 字面删除解析与标注单点）======
 
 /** 拦截白名单：纯移除程序（shred/truncate 是内容破坏非移除、mv/cp 不属删除类——detail §3.3 不拦截）。 */
 const TRASH_DELETION_PROGRAMS = new Set(["rm", "rmdir", "unlink"]);
@@ -822,7 +818,6 @@ export function trashImpactAnnotation(command: string, cwd: string, deps: Impact
 	return TRASH_UNRECOVERABLE_NOTE;
 }
 
-// ====== 增量修改结束 ======
 
 /** 网络外发类判定（同上）。 */
 export function isNetworkExfilClass(risk: RiskAssessment): boolean {

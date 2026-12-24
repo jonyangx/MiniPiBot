@@ -340,12 +340,10 @@ export function approvalCard(command: string, why?: string, ttlMs = DEFAULT_PEND
 	const display = formatApprovalCommand(command);
 	const reason = why ?? "白名单未命中（命令审批模式已开启）";
 	const header = supersededNote ? `${supersededNote}\n\n` : "";
-	// ====== 增量修改开始（001-trash-mechanism / UC-003 卡面标注）======
 	// [修改·已验证零改动] riskLine 透传渲染：trash 标注文本已由 assessPendingRisk 经
 	// trashImpactAnnotation（captureVerdict 单点）拼入 impact 字符串，此处随既有
 	// 「影响预览」行透传，不做二次判定（BR-007 标注与执行同源；TC-0014 卡面结构回归
 	// 钉死「标注是唯一差异」）。off 态 impact 无标注 → 卡面逐字节现状（BR-005）。
-	// ====== 增量修改结束 ======
 	const riskLine = risk && risk.risk !== "low" ? `\n${riskBadge(risk)}${impact ? `\n${ICON.note} 影响预览：${impact}` : ""}\n` : "";
 	return `${header}${ICON.warn} MiniPiBot 想执行以下命令，需要你的确认：\n\n${ICON.shell}\n${display}\n${riskLine}\n${ICON.warn} 标记原因：${reason}\n`
 		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`

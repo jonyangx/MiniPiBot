@@ -1,4 +1,3 @@
-// ====== 增量修改开始（001-trash-mechanism / T019 / CLI-001..003）======
 
 /**
  * CLI trash 命令（UC-007/008/009）：终端侧 trash 管理——list（清单）/ restore（恢复）/
@@ -129,4 +128,3 @@ export const command: CliCommand = {
 	run: runTrash,
 };
 
-// ====== 增量修改结束 ======

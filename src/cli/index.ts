@@ -26,12 +26,10 @@ const LOADERS = {
 	chat: (): Promise<LoadedModule> => import("./commands/chat.ts"),
 	"ops-state": (): Promise<LoadedModule> => import("./commands/ops-state.ts"),
 	tmp: (): Promise<LoadedModule> => import("./commands/tmp.ts"),
-	// ====== 增量修改开始（001-trash-mechanism / T019 / CLI-001..003 trash 命令注册）======
 	// [修改] LOADERS 增加 trash 加载器（./commands/trash.ts，懒加载不变量同款——轻命令
 	// 零重模块加载）；COMMANDS 表 tmp 域之后注册 trash。purge 默认演练，--yes 才实删
 	// （BR-018）；restore 仅消费 trash.ts 模块（BR-016/017 由模块侧零覆盖语义保证）。
 	// 用例文档：docs/domains/002-reversible-deletion/usecases/003-restore-observability/usecase.md
-	// ====== 增量修改结束 ======
 	trash: (): Promise<LoadedModule> => import("./commands/trash.ts"),
 	evolution: (): Promise<LoadedModule> => import("./commands/evolution.ts"),
 	doctor: (): Promise<LoadedModule> => import("./commands/doctor.ts"),

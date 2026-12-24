@@ -35,7 +35,6 @@ export function parseSystemCommand(text: string): SystemCommandName | null {
 	return null;
 }
 
-// ====== 增量修改开始（001-trash-mechanism / T018 / CMD-001..003 /trash 宿主直答单点）======
 
 /** /trash 子命令形态（无参/help=摘要、list [N]、restore <entryId>；聊天内无 purge——UC-009 仅 CLI）。 */
 export type TrashCommand =
@@ -125,7 +124,6 @@ export function renderTrashSummaryReply(entries: Array<{ bytes: number }>, cfg: 
 		+ `用法：/trash list [N]（列表）· /trash restore <ID>（恢复至原路径）。清除请用终端 minipibot trash purge。`;
 }
 
-// ====== 增量修改结束 ======
 
 export interface OpsDeps {
 	/** /update 的 git 仓库目录 */

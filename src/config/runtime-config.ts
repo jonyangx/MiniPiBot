@@ -325,12 +325,10 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	verify: { fixAttempts: INT_IN(0, 5), checkTimeoutMs: INT_IN(5000, 600000), checks: Array.isArray },
 	// BRD-042 R5：/update dev 依赖保留开关（缺省 false = 部署口径 --omit=dev 不变；与 selfRepair.enabled 并集生效）。
 	update: { preserveDevDependencies: BOOL },
-	// ====== 增量修改开始（001-trash-mechanism / BR-019 配置门 fail-closed）======
 	// [新增] delete.trash 门禁面配置段：trash 对象级形状在此校验；四键逐键类型/边界/
 	// 未知键拒由 validateConfigObject 的 delete 特化块给出带路径错误（delete.trash.<key>），
 	// loadConfig 深化读取（env > config > 默认）。全四键需重启生效（不进 HOT_ENV）。
 	delete: { trash: (v) => v !== null && typeof v === "object" && !Array.isArray(v) },
-	// ====== 增量修改结束 ======
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
 	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY, review: ROLE_KEY },
@@ -501,7 +499,6 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 				}
 			}
 		}
-		// ====== 增量修改开始（001-trash-mechanism / BR-019 配置门 fail-closed）======
 		// [新增] delete.trash 四键逐键校验（错误信息带 delete.trash.<key> 路径——启动即拒）。
 		// 门禁载体段：trash 段内未知键**拒**（与通用「未知键不报错」前向兼容语义不同——
 		// 本段影响审批执行语义，多余键 fail-closed，BR-019；BR-005 off 缺省零键产出）。
@@ -539,7 +536,6 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 				}
 			}
 		}
-		// ====== 增量修改结束 ======
 	}
 	return errors;
 }

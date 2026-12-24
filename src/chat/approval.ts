@@ -54,7 +54,6 @@ interface ApprovalRequest {
 	allowedScopes?: Array<"once" | "session" | "always">;
 }
 
-// ====== 增量修改开始（001-trash-mechanism / T012 / UC-003 标注装配）======
 
 /**
  * [新增] 装配 trash 上下文 → impactPreview 标注 deps（ImpactDeps.trashVerdict 注入点）。
@@ -71,7 +70,6 @@ function trashPreviewDeps(trash: TrashCtx | undefined): { verdict: (absPath: str
 	};
 }
 
-// ====== 增量修改结束 ======
 
 /**
  * Hermes 式三级命令审批（管理员单聊，BRD-001 重构）+ BRD-014 Smart Approve：
@@ -226,7 +224,6 @@ export class ApprovalGate {
 		const segments = parseCommandSegments(command);
 		const risk = assessRisk(segments);
 		if (risk.risk === "low") return { risk: { risk: risk.risk, reversible: risk.reversible }, impact: undefined };
-		// ====== 增量修改开始（001-trash-mechanism / T012 / UC-003 删除审批卡可恢复性标注）======
 		// [修改] impact 尾部拼接 trash 标注（tools/risk.ts trashImpactAnnotation 单点，经
 		// ImpactDeps.trashVerdict 注入保持 impactPreview 纯函数）。仅删除/移动分支生效；
 		// off（未注入 trash 上下文）不追加任何标注（BR-005/BR-007/EX-008）。标注与执行拦截
@@ -234,7 +231,6 @@ export class ApprovalGate {
 		// 解析失败/异常 fail-closed 标「不可恢复」（宁可错报不可恢复，不可错报可恢复）。
 		// 应用规则：BR-007（卡面标注与执行结局同源判定）；BR-008（不改分类与放行链）。
 		// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
-		// ====== 增量修改结束 ======
 		const trashDeps = trashPreviewDeps(this.options.trash);
 		const impact = !snapshot || snapshot.backend === "local"
 			? await impactPreview(command, snapshot?.cwd ?? this.options.stateDir, trashDeps ? { trashVerdict: trashDeps.verdict, trashRetentionDays: trashDeps.retentionDays } : undefined) : undefined;

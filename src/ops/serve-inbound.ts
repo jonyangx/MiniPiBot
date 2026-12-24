@@ -221,14 +221,12 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			}
 
 			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
-			// ====== 增量修改开始（001-trash-mechanism / T018 / UC-007/008 /trash 宿主直答）======
 			// [修改] /trash 宿主直答分派（模型不可直达——R5 安全红线）：仅单聊管理员
 			// （/clear 同款 admins 判定 = env ∪ pairings.json）；summary/list/restore 三式，
 			// 聊天内无 purge（UC-009 仅 CLI，BR-018）。解析与渲染经 ops.ts 单点
 			// （parseTrashCommand/renderTrash*），注册表消费与 CLI 同源（listEntries/restoreEntry）。
 			// 关闭态恒等回执「未启用」（BR-005）；恢复冲突零覆盖并逐项明细（BR-017）。
 			// 用例文档：docs/domains/002-reversible-deletion/usecases/003-restore-observability/usecase.md
-			// ====== 增量修改结束 ======
 			{
 				const trashCommand = parseTrashCommand(m.text);
 				if (trashCommand) {

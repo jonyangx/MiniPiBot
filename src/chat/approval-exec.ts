@@ -60,7 +60,6 @@ export function snapshotForUndo(options: ApprovalGateOptions, pending: PendingCo
 	}
 }
 
-// ====== 增量修改开始（001-trash-mechanism / T010/T011 批准后入桶拦截）======
 
 /**
  * [新增] 命令启动前的 trash capture-or-fail 拦截（UC-001；BR-011 fail-closed）。
@@ -107,7 +106,6 @@ function trashCaptureIntercept(options: ApprovalGateOptions, pending: PendingCom
 	}
 }
 
-// ====== 增量修改结束 ======
 
 /** R7：编码命令批准/拒绝后记录族统计并检查建议阈值（拒多段/子 shell/非 /dev/null 重定向/高风险/删除/网络）。 */
 export function maybeSuggestRule(options: ApprovalGateOptions, chatKey: string, pending: PendingCommand, approved: boolean): string | undefined {
@@ -171,7 +169,6 @@ export async function executePending(
 				raw = { exitCode: 1, terminal: "tool_error", reply: `${ICON.warn} 审批已通过，但执行上下文已失效，未执行：${snapshotErr}。请让 bot 重新发起该命令（将在当前工作区重新请求审批）。` };
 			} else {
 				undoId = snapshotForUndo(options, pending);
-				// ====== 增量修改开始（001-trash-mechanism / UC-001 界内删除经批准后可恢复执行）======
 				// [修改] 命令启动前接入 trash capture-or-fail（BR-011 fail-closed；undo 快照后、启动前——
 				// BR-009 双窗中 undo 窗口优先，trash 窗口为持久后备）。全字面 recoverable →
 				// snapshotAsTrashEntry 入桶并跳过物理执行；off / 复杂形态 / 非全 recoverable →
@@ -179,7 +176,6 @@ export async function executePending(
 				// 「删除失败…目标保留原状」tool_error 回执，绝不退化物理删除（BR-011）。
 				// 失败路径经下方 finally：删除未发生 → undo complete 判定无变化 → 自动 discard（无 undo 提示）。
 				// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
-				// ====== 增量修改结束 ======
 				const trashReply = trashCaptureIntercept(options, pending, pending.snapshot.cwd);
 				try {
 					raw = trashReply ?? await options.executeCoding(command, pending.snapshot, pending.waiter?.signal, pending.chatKey);
@@ -189,11 +185,9 @@ export async function executePending(
 				}
 			}
 		} else {
-			// ====== 增量修改开始（001-trash-mechanism / T011 / UC-001）======
 			// [修改] options.execute 路径同口径 capture-or-fail（无快照上下文）：cwd 取
 			// resolveWorkspaceRoot(chatKey) ?? stateDir 作为界内性判定基准，口径与上方
 			// executeCoding 分支一致（BR-001 界内边界；BR-011 失败即删除失败；BR-002 保护先行）。
-			// ====== 增量修改结束 ======
 			const trashReply = trashCaptureIntercept(options, pending, options.resolveWorkspaceRoot?.(pending.chatKey) ?? options.stateDir);
 			raw = trashReply ?? await options.execute(command);
 		}

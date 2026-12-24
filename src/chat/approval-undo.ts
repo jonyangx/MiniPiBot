@@ -92,14 +92,13 @@ export function listWorkspaceFilesUnder(root: string, relDir: string, cap = 200)
 	return results;
 }
 
-// ====== 增量修改（001-trash-mechanism / UC-008 恢复入口 × BR-009 undo 双窗，T024）======
+// UC-008 恢复入口 × BR-009 undo 双窗（001-trash-mechanism / T024）：
 // undo 窗口过期/清退后的持久后备：discard()（TTL sweep / enforceLimits / clear / undo TTL
 // 分支 / complete 无变化收敛）统一经 handoffToTrash——「existed=true 且已删」的备份移交
 // trash 持久条目（origin=undo）。注册表 API 面（snapshot/complete/undo/discard）不变。
 // 用例文档：docs/domains/002-reversible-deletion/usecases/003-restore-observability/usecase.md
 // 应用规则：BR-009（10min 内存窗 + 保留期持久窗并存）；BR-016/017（移交后恢复仍限运营者
 // 且零覆盖）；BR-005（trash off 不注入 = 行为逐字节不变）。
-// ====== 增量修改结束 ======
 export class ApprovalUndoStore {
 	private readonly now: () => number;
 	private readonly ttlMs: number;
