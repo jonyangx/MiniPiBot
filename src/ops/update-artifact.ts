@@ -42,8 +42,13 @@ export type PrebuiltArtifactResult = { candidate: string } | { fallback: string 
 const HASH_FILE = "minipibot.sha256";
 const REV_FILE = "REV";
 
-/** 默认下载：全局 fetch 流式读为 Buffer（res.ok 即 2xx）；带超时（F12）+ 上限（F13）。 */
-const defaultFetch: PrebuiltFetch = async (url, timeoutMs = PREBUILT_FETCH_TIMEOUT_MS, maxBytes = PREBUILT_MAX_BYTES) => {
+/** 默认下载：全局 fetch 流式读为 Buffer（res.ok 即 2xx）；带超时（F12）+ 上限（F13）。
+ * 显式三元签名（超集于 PrebuiltFetch）——maxBytes 经 fetchPrebuiltArtifact 闭包传入。 */
+const defaultFetch = async (
+	url: string,
+	timeoutMs: number = PREBUILT_FETCH_TIMEOUT_MS,
+	maxBytes: number = PREBUILT_MAX_BYTES,
+): Promise<{ ok: boolean; body: Buffer }> => {
 	const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
 	// F13 双保底①：content-length 预检——声明的长度超限直接拒绝，不启动整包读取。
 	const declared = Number(res.headers.get("content-length") ?? "");

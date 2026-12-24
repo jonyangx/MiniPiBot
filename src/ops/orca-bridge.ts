@@ -203,8 +203,8 @@ export function runOrcaCli(opts: { bin: string; userDataPath?: string; timeoutMs
 		});
 		// F14（BRD-047）：stdout/stderr 截断捕获（复用 cappedCapture 原语）——Buffer 累积
 		// 超限即丢弃后续；收尾按截断字节数补显式标记（logger 同款形态），JSON 损坏可诊断。
-		let out = Buffer.alloc(0);
-		let errOut = Buffer.alloc(0);
+		let out: Buffer = Buffer.alloc(0);
+		let errOut: Buffer = Buffer.alloc(0);
 		const stdoutState = { received: 0 };
 		const stderrState = { received: 0 };
 		let spawnError: Error | undefined;
