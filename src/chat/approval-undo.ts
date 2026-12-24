@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { atomicReplace } from "../infra/platform.ts";
 import path from "node:path";
 import { log } from "../infra/logger.ts";
+import { snapshotAsTrashEntry, type TrashCtx } from "../infra/trash.ts";
 import { ICON } from "./ui.ts";
 
 /**
@@ -46,6 +47,8 @@ export interface UndoEntry {
 
 export interface ApprovalUndoOptions {
 	stateDir: string;
+	/** BR-009 双窗（001-trash-mechanism T024）：注入后 undo 结算把已删文件备份移交 trash 持久条目；off/不注入 = 现状逐字节一致。 */
+	trash?: TrashCtx;
 	now?: () => number;
 	ttlMs?: number;
 	maxFilesPerEntry?: number;
@@ -89,6 +92,13 @@ export function listWorkspaceFilesUnder(root: string, relDir: string, cap = 200)
 	return results;
 }
 
+// UC-008 恢复入口 × BR-009 undo 双窗（001-trash-mechanism / T024）：
+// undo 窗口过期/清退后的持久后备：discard()（TTL sweep / enforceLimits / clear / undo TTL
+// 分支 / complete 无变化收敛）统一经 handoffToTrash——「existed=true 且已删」的备份移交
+// trash 持久条目（origin=undo）。注册表 API 面（snapshot/complete/undo/discard）不变。
+// 用例文档：docs/domains/002-reversible-deletion/usecases/003-restore-observability/usecase.md
+// 应用规则：BR-009（10min 内存窗 + 保留期持久窗并存）；BR-016/017（移交后恢复仍限运营者
+// 且零覆盖）；BR-005（trash off 不注入 = 行为逐字节不变）。
 export class ApprovalUndoStore {
 	private readonly now: () => number;
 	private readonly ttlMs: number;
@@ -97,10 +107,12 @@ export class ApprovalUndoStore {
 	private readonly maxTotalBytes: number;
 	private readonly maxEntries: number;
 	private readonly stateDir: string;
+	private readonly trash: TrashCtx | undefined;
 	private readonly entries = new Map<string, UndoEntry>();
 
 	constructor(opts: ApprovalUndoOptions) {
 		this.stateDir = opts.stateDir;
+		this.trash = opts.trash;
 		this.now = opts.now ?? Date.now;
 		this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
 		this.maxFilesPerEntry = opts.maxFilesPerEntry ?? DEFAULT_MAX_FILES_PER_ENTRY;
@@ -284,7 +296,45 @@ export class ApprovalUndoStore {
 		const entry = this.entries.get(id);
 		this.entries.delete(id);
 		if (!entry) return;
+		this.handoffToTrash(entry, id);
 		try { fs.rmSync(path.join(this.undoDir(), id), { recursive: true, force: true }); } catch { /* 忽略 */ }
+	}
+
+	/**
+	 * BR-009 双窗移交（T024）：undo 结算时把「existed=true 且已删」（原位不在，含被
+	 * symlink 顶替的形态——lstat 判定不跟随）的备份移交 trash 持久条目。
+	 * 回植→入桶两步：备份先按原路径回植（临存），再由 snapshotAsTrashEntry 原语
+	 * rename 接管——manifest 元数据（originalPath/mode/relInside 围栏）单源复用，
+	 * 恢复链路（/trash restore · 零覆盖 · 运营者限定）与常规捕获完全同权。
+	 * 失败静默保留现状语义（回植残留清理；undo 目录由 tmp 清理按 3 天过期兜底），
+	 * 绝不因 trash 故障影响既有 undo 行为（BR-005：off 不注入 = 本方法首行即返回）。
+	 */
+	private handoffToTrash(entry: UndoEntry, id: string): void {
+		const trash = this.trash;
+		if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0)) return;
+		if (entry.inFlight) return; // 在途条目不接管（命令尚未结算，撤销语义未定）
+		const staging: string[] = [];
+		try {
+			for (const file of entry.files) {
+				if (!file.existed || !file.backup || file.directory) continue;
+				const safe = resolveSafeWorkspacePath(entry.workspaceRoot, file.rel);
+				if (!safe) continue;
+				if (fs.lstatSync(safe.abs, { throwIfNoEntry: false })) continue; // 原位仍在（未删除）→ 非移交对象
+				fs.mkdirSync(path.dirname(safe.abs), { recursive: true, mode: 0o700 });
+				fs.copyFileSync(path.join(this.undoDir(), id, file.backup), safe.abs);
+				if (file.mode !== undefined) fs.chmodSync(safe.abs, file.mode);
+				staging.push(safe.abs);
+			}
+			if (!staging.length) return;
+			snapshotAsTrashEntry(staging, { subject: entry.chatKey, origin: "undo", workspaceRoot: entry.workspaceRoot }, trash);
+			log.info(`[approval-undo] undo 载荷移交 trash：${id} · ${staging.length} 文件（BR-009 持久窗）`);
+		} catch (err) {
+			log.warn(`[approval-undo] trash 移交失败（保留现状：undo 目录随 tmp 清理过期）: ${id} · ${(err as Error).message}`);
+			// 回植残留清理（snapshotAsTrashEntry 自身失败已回滚其 move-back，此处兜底清零）
+			for (const p of staging) {
+				try { fs.rmSync(p, { force: true }); } catch { /* 静默 */ }
+			}
+		}
 	}
 
 	private enforceLimits(): void {

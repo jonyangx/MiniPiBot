@@ -26,7 +26,7 @@ Pi 的第一故障源是断电坏 SD 卡，`<stateDir>/tmp` 是全系统**写入
 |---|---|---|
 | 调度器 | `createTempCleaner(config)`（tmp-cleanup.ts:87） | 挂 serve 60s sweeper（`serve-background.ts` startSweeper）；每天到达 `tmp.hour`（本地时区）后执行一次，当日去重（lastRunDate 内存态）；`tmp.enabled=false` 短路 |
 | 判定与删除 | `cleanTempDir(tmpDir, cutoff)` | 递归清理 mtime 早于 cutoff 的条目；老目录整树删（树内年轻文件一并删——目录已停用）；年轻目录递归清老孩子、清空后移除（tmpDir 根除外） |
-| 结构化容器保护 | `STRUCTURAL_ROOTS`（tmp-cleanup.ts） | `coding` / `wecom-attachments` / `tool-results` / `media` / `approval-undo` / `scripts` / `npm-cache` / `checkpoints` / `self-repair` 九个顶层目录：即使自身 mtime 较旧也**永不整树删除**，只递归清理内部过期子项，容器自身永不移除（preserveSelf）；npm-cache / checkpoints 为 F3 守卫发现补登 |
+| 结构化容器保护 | `STRUCTURAL_ROOTS`（tmp-cleanup.ts） | `coding` / `wecom-attachments` / `tool-results` / `media` / `approval-undo` / `scripts` / `npm-cache` / `checkpoints` / `self-repair` / `trash` 十个顶层目录：即使自身 mtime 较旧也**永不整树删除**，只递归清理内部过期子项，容器自身永不移除（preserveSelf）；npm-cache / checkpoints 为 F3 守卫发现补登，trash 为 001-trash-mechanism 准入补登（BR-014） |
 | symlink 安全 | `cleanEntry` lstat 判定 | symlink 按自身 mtime 判过期，`rm` 只 unlink 链接本身；不计释放字节（lstat.size 是目标路径长度） |
 | 幂等性 | lastRun 仅内存 | 进程重启后同日可能重跑一次——删除是幂等的，无副作用 |
 | 启动保障 | doctor（doctor.ts:61） | `tmpDir` 在 wantedDirs 内，启动体检确保存在 |
@@ -47,6 +47,7 @@ Pi 的第一故障源是断电坏 SD 卡，`<stateDir>/tmp` 是全系统**写入
 | `tmp/checkpoints/<sanitizeId(workspaceRoot)>/<seq>/` | `tools/workspace-state.ts` 工作区检查点 | 自管 20 文件 / 64 MiB 配额淘汰 | tmp-cleanup 兜底 | ✅（**F3 发现补登**：根目录只在新增工作区时更新 mtime，内层检查点随编码会话持续写入——整树删会误删活跃工作区的新鲜检查点） |
 | `tmp/jobs/<jobId>.out` | `tools/job-process.ts` job 运行输出 | close 时发布为授权产物；运行中 mtime 恒新鲜 | tmp-cleanup 兜底 | ❌（每次运行新建顶层文件——父目录 mtime 恒随使用更新，无陈旧根风险） |
 | `tmp/self-repair/<repairId>/` | `src/chat/self-repair/repair.ts` | worktree 隔离目录（完成后/取消/超时主动清理） | tmp-cleanup 兜底 | ✅（在途自修 worktree 不可整树删） |
+| `tmp/trash/<entryId>/` | `src/infra/trash.ts` 删除暂存容器（001-trash-mechanism，BR-014） | 条目过期由 trash 保留期清扫（UC-004，每日随 tmp-cleanup 时刻串行驱动）+ 容量护栏驱逐；manifest/payload 共存亡 | tmp-cleanup 兜底（容器根 preserveSelf） | ✅（trash 条目与 tmp-cleanup 的 mtime 语义正交——条目生命周期由 capturedAt 权威，整树误删会砸中未到期可恢复条目） |
 | `tmp/reviews/<时间戳>.md` | `src/chat/code-review.ts` 评审回执 | 无自过期（落盘供后续任务引用） | tmp-cleanup（默认 3 天） | ❌（flat 文件无活跃子项语义，可整树删） |
 | `tmp/verify/<主体与工作区摘要>.json` | `src/chat/project-verify-evidence.ts` 宿主验证回执 | 每主体与工作区保留最近一份，读取时核对 Git 基线与变更摘要 | tmp-cleanup（默认 3 天） | ❌（可重新验证） |
 | 根下散文件/临时子目录 | 各工具临时输出 | 无自过期 | tmp-cleanup（老条目整树删；年轻目录递归清老孩子 + 清空移除） | —（根自身永不删） |

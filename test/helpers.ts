@@ -40,6 +40,8 @@ export function fakeConfig(stateDir: string): AppConfig {
 		selfRepair: { enabled: false, timeoutMs: 1_200_000, bootTimeoutS: 30, reviewTtlMs: 900_000, dailyQuota: 3, cooldownDays: 7, maxPerFingerprint: 2, verifyTimeoutS: 60, strictProtectedDeny: false, selfApplyMode: "patch-only" },
 		verify: { checks: [], fixAttempts: 2, checkTimeoutMs: 300_000 },
 		logMaxBytes: 100 * 1024 * 1024, logFiles: 3, tmpCleanup: { enabled: true, olderThanDays: 3, hour: 4, maxTotalMiB: 0 },
+		// 001-trash-mechanism：缺省 off（BR-005 off = 现状逐字节一致；测试显式开启时覆写本段）
+		delete: { trash: { enabled: false, retentionDays: 7, maxTotalMiB: 0, roots: [] } },
 		sensitivePatterns: [], shellHardDeny: [], repoDir: stateDir, updateRef: "main", updatePreserveDevDependencies: false,
 	approvalReadonlyAuto: false, orcaPreflight: false,
 		a2aAgents: [],

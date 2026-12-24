@@ -12,6 +12,7 @@ import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import type { ChatRouter } from "../chat/router.ts";
+import { formatTrashStatus } from "../chat/commands-report.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
 import { SelfReflection } from "../chat/self-repair/reflection.ts";
 import { ICON, icon } from "../chat/ui.ts";
@@ -30,6 +31,7 @@ import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { LruMap } from "../infra/lru-map.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
+import { trashStats } from "../infra/trash.ts";
 import { surveyBootState, writeBootReady } from "./boot-recovery.ts";
 import { startControlChannel } from "./control-channel.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
@@ -364,6 +366,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
 		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager,
 		gatewayStatusLine: () => gatewayHandle?.statusLine() ?? "未启用",
+		// UC-010（001-trash-mechanism）：/status Trash 行——trashStats 聚合（API-009）+
+		// formatTrashStatus 单源文案；serve 恒注入，关闭态恒显示（BR-020）。
+		// 失败降级明示（trash 故障不影响 /status 其余行）。
+		trashStatus: async () => {
+			try {
+				return formatTrashStatus(await trashStats({ stateDir: config.stateDir, config: config.delete.trash }));
+			} catch (err) {
+				log.warn("[serve] trashStats failed:", (err as Error).message);
+				return "状态不可用（trashStats 查询失败，详见日志）";
+			}
+		},
 		resolveAttachmentImage: (chatKey, id) => inbox?.resolveImage(chatKey, id),
 	});
 	routerRef = router;

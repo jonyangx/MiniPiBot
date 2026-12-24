@@ -10,6 +10,7 @@ import { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
 import { ApprovalRules } from "../chat/approval-rules.ts";
 import { ApprovalStats } from "../chat/approval-stats.ts";
 import { ApprovalUndoStore } from "../chat/approval-undo.ts";
+import type { TrashCtx } from "../infra/trash.ts";
 import { createCodingBashGate, trustFor } from "../chat/assembly.ts";
 import { logEvolution } from "../chat/evolution.ts";
 import type { ChatRouter } from "../chat/router.ts";
@@ -97,7 +98,16 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 		})
 		: undefined;
 	const approvalEnvelopes = adminApproval ? new ApprovalEnvelopes() : undefined;
-	const approvalUndo = adminApproval ? new ApprovalUndoStore({ stateDir: config.stateDir }) : undefined;
+	// UC-001/UC-003（001-trash-mechanism）：TrashCtx 装配单点——与 approvalUndo 同缝构造：
+	// 开启（enabled 且 retentionDays>0，BR-012）时注入 ApprovalGate（卡面可恢复标注 + 捕获拦截）
+	// 与 ApprovalUndoStore（BR-009 双窗移交）；关闭传 undefined，装配面零膨胀
+	// （执行链判 undefined 直接跳过入桶）。BR-005：off = 现状逐字节一致。
+	// BR-019：此处读 loadConfig 产物，进程生命周期内不变（配置需重启生效）。
+	// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
+	const trashCtx: TrashCtx | undefined = config.delete.trash.enabled && config.delete.trash.retentionDays > 0
+		? { stateDir: config.stateDir, config: config.delete.trash }
+		: undefined;
+	const approvalUndo = adminApproval ? new ApprovalUndoStore({ stateDir: config.stateDir, trash: trashCtx }) : undefined;
 
 	const workspaceRegistry = new Map<string, CodingWorkspace>();
 	const registerWorkspace = (key: string, workspace: CodingWorkspace): void => {
@@ -167,6 +177,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			telemetry: approvalTelemetry,
 			rules: approvalRules,
 			undo: approvalUndo,
+			trash: trashCtx,
 			pendingMax: config.approvalPendingMax,
 			waitLimit: config.approvalWaitLimit,
 			executePlan: async (plan) => {

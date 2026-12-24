@@ -325,6 +325,10 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	verify: { fixAttempts: INT_IN(0, 5), checkTimeoutMs: INT_IN(5000, 600000), checks: Array.isArray },
 	// BRD-042 R5：/update dev 依赖保留开关（缺省 false = 部署口径 --omit=dev 不变；与 selfRepair.enabled 并集生效）。
 	update: { preserveDevDependencies: BOOL },
+	// [新增] delete.trash 门禁面配置段：trash 对象级形状在此校验；四键逐键类型/边界/
+	// 未知键拒由 validateConfigObject 的 delete 特化块给出带路径错误（delete.trash.<key>），
+	// loadConfig 深化读取（env > config > 默认）。全四键需重启生效（不进 HOT_ENV）。
+	delete: { trash: (v) => v !== null && typeof v === "object" && !Array.isArray(v) },
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
 	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY, review: ROLE_KEY },
@@ -490,6 +494,43 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 					for (const k of Object.keys(entry as Record<string, unknown>)) {
 						if (/token|secret|apikey|api_key/i.test(k)) {
 							errors.push(`acp.engines.${name}.${k} 拒绝明文凭据：请通过 envAllow 引用环境变量`);
+						}
+					}
+				}
+			}
+		}
+		// [新增] delete.trash 四键逐键校验（错误信息带 delete.trash.<key> 路径——启动即拒）。
+		// 门禁载体段：trash 段内未知键**拒**（与通用「未知键不报错」前向兼容语义不同——
+		// 本段影响审批执行语义，多余键 fail-closed，BR-019；BR-005 off 缺省零键产出）。
+		if (section === "delete") {
+			const trash = (value as Record<string, unknown>).trash;
+			if (trash !== undefined) {
+				if (!trash || typeof trash !== "object" || Array.isArray(trash)) {
+					errors.push("delete.trash 必须是对象");
+				} else {
+					const rec = trash as Record<string, unknown>;
+					for (const k of Object.keys(rec)) {
+						if (k !== "enabled" && k !== "retentionDays" && k !== "maxTotalMiB" && k !== "roots") {
+							errors.push(`delete.trash.${k} 未知键（门禁段 fail-closed：仅允许 enabled/retentionDays/maxTotalMiB/roots）`);
+						}
+					}
+					if (rec.enabled !== undefined && typeof rec.enabled !== "boolean") {
+						errors.push(`delete.trash.enabled 类型非法：必须布尔（boolean）`);
+					}
+					if (rec.retentionDays !== undefined && !INT_IN(0, 365)(rec.retentionDays)) {
+						errors.push(`delete.trash.retentionDays 类型非法：必须整数 [0, 365]（0 = 不启用 trash 语义）`);
+					}
+					if (rec.maxTotalMiB !== undefined && !INT_IN(0, 1048576)(rec.maxTotalMiB)) {
+						errors.push(`delete.trash.maxTotalMiB 类型非法：必须整数 [0, 1048576]（0 = 关闭容量护栏）`);
+					}
+					if (rec.roots !== undefined) {
+						const rootsArr = Array.isArray(rec.roots) && rec.roots.every((s) => typeof s === "string") ? (rec.roots as string[]) : null;
+						if (!rootsArr) {
+							errors.push(`delete.trash.roots 类型非法：必须是字符串数组`);
+						} else if (rootsArr.length > 16) {
+							errors.push(`delete.trash.roots 类型非法：最多 16 项追加根`);
+						} else if (!rootsArr.every((p) => path.isAbsolute(p) && p.length <= 4096)) {
+							errors.push(`delete.trash.roots 类型非法：每项必须是绝对路径且 ≤4096 字符`);
 						}
 					}
 				}

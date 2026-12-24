@@ -104,6 +104,8 @@ export interface RouterOptions {
 	selfRepairStatus?: () => string;
 	/** BRD-015：Gateway 行文案（各协议监听地址与暴露数）；未注入/未启用则该行省略。 */
 	gatewayStatus?: () => string;
+	/** UC-010（001-trash-mechanism）：/status Trash 行（trashStats 聚合）；未注入则该行省略（终端旧装配兼容）。 */
+	trashStatus?: () => Promise<string>;
 	/** BRD-014：审批形态行（待批/任务信封/放行规则摘要——Smart Approve 可见性）。 */
 	approvals?: (key: string) => string | undefined;
 	/** 带图轮视觉模型解析（多模型自适应切换；serve 注入 resolveVisionModel 闭包）。undefined/返回 undefined = 不切换、按当前模型处理。 */
@@ -547,6 +549,7 @@ export class ChatRouter {
 					codingStatus: resource.coding ? this.opts.codingStatus : undefined,
 					selfRepairStatus: this.opts.selfRepairStatus,
 					gatewayStatus: this.opts.gatewayStatus,
+					trashStatus: this.opts.trashStatus,
 					approvals: (k) => this.opts.approvals?.(k),
 					memoryAdmin: () => resource.memoryAdmin?.(),
 					memoryRouterStatus: resource.memoryRouterStatus,
