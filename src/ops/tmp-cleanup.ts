@@ -46,7 +46,15 @@ async function subtreeBytes(dir: string): Promise<number> {
  *   时更新——整树删可能砸中正在进行的 /update（npm ci 读写缓存被 ENOENT 打断）。
  * - self-repair：自修 git worktree 隔离目录；在途自修工作树不可因根 mtime 陈旧被整树误删。
  */
-export const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts", "checkpoints", "npm-cache", "self-repair"]);
+// ====== 增量修改开始（001-trash-mechanism / UC-006 trash 结构化容器注册）======
+// [新增] "trash" 键（与 approval-undo 同构的自保护容器——trash 自身状态不可因根
+//   mtime 陈旧被整树误删）。仅追加集合键（union 只增不减）；trash 内部条目过期由
+//   trash 自身的保留期清扫删除（UC-004），不依赖本清单的 mtime 语义。
+// 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
+// 应用规则：BR-014（结构化容器注册准入）；BR-015（ledger 守卫
+//   test/ops/tmp-cleanup-ledger.test.ts 总账已同步补登 trash 条目）。
+// ====== 增量修改结束 ======
+export const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts", "checkpoints", "npm-cache", "self-repair", "trash"]);
 
 async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, removeEmpty: boolean, preserveSelf = false, dryRun = false): Promise<void> {
 	const info = await lstat(target).catch(() => undefined);
@@ -255,6 +263,15 @@ export function createTempCleaner(config: AppConfig): TempCleaner {
 			try {
 				const cutoff = now - tmpCleanup.olderThanDays * 24 * 60 * 60 * 1000;
 				const stats = await cleanTempDir(tmpDir, cutoff);
+				// ====== 增量修改开始（001-trash-mechanism / UC-004 保留期清扫）======
+				// [修改] TODO: tmp 清理后串行驱动 trash 保留期清扫——
+				//   await sweepExpired(trashCtx, now)（src/infra/trash.ts API-007；同进程串行，
+				//   先 tmp 后 trash）。trash 关闭或 retentionDays=0 时 no-op。
+				// 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
+				// 应用规则：BR-012（retentionDays 默认 7，0 = 关闭清扫——A2 设计期确认落法）；
+				//   BR-013（清扫后总量仍超限 → trash 容量护栏按最旧优先驱逐，UC-005）。
+				//   sweep 失败仅 log.warn，不外抛（tmp 清理已有同款容错口径）。
+				// ====== 增量修改结束 ======
 				// F1 容量护栏：age 清理后总量仍超限时按 mtime 升序驱逐最老条目（默认关闭）。
 				const maxBytes = tmpCleanup.maxTotalMiB * 1048576;
 				const cap = maxBytes > 0 ? await enforceCapacity(tmpDir, maxBytes) : { removed: 0, bytes: 0, overBytes: 0 };

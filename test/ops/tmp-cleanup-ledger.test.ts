@@ -32,10 +32,11 @@ const LEDGER = new Set([
 	"self-repair", // src/chat/self-repair/repair.ts worktree 隔离目录（✅ 在途自修 worktree 不可整树删）
 	"reviews", // src/chat/code-review.ts 评审回执落盘（❌ flat 文件，BRD-026）
 	"verify", // src/chat/project-verify-evidence.ts 验证回执（❌ flat 文件，可重新生成）
+	"trash", // src/infra/trash.ts 删除暂存容器（✅ 001-trash-mechanism BR-014：条目过期由 trash 保留期清扫，不依赖 mtime 语义）
 ]);
 
 /** 总账中 ✅ 结构化容器（活跃子项语义）。 */
-const STRUCTURAL_LEDGER = new Set(["wecom-attachments", "tool-results", "approval-undo", "media", "coding", "scripts", "npm-cache", "checkpoints", "self-repair"]);
+const STRUCTURAL_LEDGER = new Set(["wecom-attachments", "tool-results", "approval-undo", "media", "coding", "scripts", "npm-cache", "checkpoints", "self-repair", "trash"]);
 
 function* walkTs(dir: string): Generator<string> {
 	for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
