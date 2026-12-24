@@ -62,7 +62,7 @@
 | [045](045-reversible-delete-trash.md) | 删除类操作可逆化（宿主 trash 机制与删除降级） | 草案（可排期） | R1–R7：trash 原语 + 保留期/容量护栏 + 有界边界（仅声明安全根内）+ 卡面可恢复标注与 `/undo` 双窗统一 + `/trash` 恢复入口（模型不可直达）+ 默认关配置；D1–D3 已拍板（只立方向1/有界/默认关）；方向 2（worker 声明式删除清单）留待 P0 验证后另立项 |
 | [046](046-p0-code-review-fixes.md) | code-review P0 修复批（六条缺陷级发现收敛） | 已实现（2026-12-24，merge 329faef） | F37 审批族键完整位置序列 / F38 fallback 审批结局对账 / F22 先输出再退出 / F1 脚本模板兜底+set -eu+sed 转义 / F12 fetch 30s 超时 / F15 强杀前 PID 身份守卫；行为恒收紧、审批安全边界零放宽；TDD 六条回归全绿 |
 | [047](047-p1-robustness-fixes.md) | code-review P1 修复批（健壮性/性能×18 + 安全收紧×5） | 已实现（2026-12-24，merge dc88b5a） | 四组代理 TDD 42 commits 全成对：tools/ 安全收紧（F23 shlex/F24 收口/F25 fail-open 删除/F26 锚点/F27 tar 限额）+ src/ 健壮性（F39 前缀校验/F40 补发/F41 降级/F42 告警/F13 100MiB/F14 cappedCapture）+ scripts/ 守卫（F2 宽松提取/F3 22.19/F4 脏树/F5 shim 守卫/F6 白名单按写端定谳）+ 性能（F28 环形缓冲/F29 扫描缓存）+ 范围外 bash 3.2 多字节崩溃全类修复×4 文件；1840 tests/0 fail 编排者独立复跑 |
-| [048](048-p2-structure-batch.md) | code-review P2 结构批（可读性/结构×19 + lint 基建） | 第一批已实现（2026-12-24，merge f170778；第二批待派发） | 第一批 27 commits：行为微修 11（F43 FTS5 转义〔含勘误：原判缺陷实测不成立〕/F44 armed 清扫/F45 prune 回收/F32 恒时比较/F21 wx/F35 原子写/F20 EPERM 统一/F31 zip 校验提前/F30 写盘重读/F33 异步读/F36 10MiB 流式）+ 结构重构 2（F19 LRU 256/F17 serveMain 拆分行为等价）；第二批 F34/F18/F10/F7/F8/F9 + eslint flat config + noUncheckedIndexedAccess + F11 评估待基于 047 后基线派发 |
+| [048](048-p2-structure-batch.md) | code-review P2 结构批（可读性/结构×19 + lint 基建） | 已实现（2026-12-24，第一批 merge f170778 + 第二批 feature/048-s2） | 第一批 27 commits（行为微修 11 + 结构重构 2，详见第一批行记忆）；第二批 17 commits：F34 结构化 jobId/F18 旧 interval 清理/F7 聚合脱敏/F8 restart 归位/F9 stale 锁清理/F10 forward-signals.mjs 单一逻辑源 + eslint 10 窄基线引入（.ts 暂不在面，tsgo 兼容解除条件入 config）+ noUncheckedIndexedAccess 普查 530/92 决策不开渐进序列入库 + F11 systemd 评估保持现状待裁定；1871 tests/0 fail 归并态编排者复跑 |
 
 ## 编号与文件约定
 
