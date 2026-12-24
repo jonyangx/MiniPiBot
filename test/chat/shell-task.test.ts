@@ -385,7 +385,7 @@ test("F38（BRD-046）：fallback 审批后真实执行的结局对账——exec
 		// 场景 2：approved_failed（exit 1）→ 步骤 failed、终态 exec_failed。
 		const { runner: r2, store: s2 } = makeRunner(state, { gate: fallbackGate });
 		await r2.run("local:u:a", { goal: "g2", kind: "mutation", steps: [{ id: "s1", command: "appctl boom" }] });
-		const id2 = s2.list("local:u:a")[1]!.id;
+		const id2 = s2.list("local:u:a")[0]!.id; // list 最新在前
 		settleAwaitingShellTasks(s2, { chatKey: "local:u:a", kind: "approved_failed", command: "appctl boom", exitCode: 1, terminal: "tool_error" });
 		const settled2 = s2.get(id2, "local:u:a")!;
 		assert.equal(settled2.steps[0]!.status, "failed", "approved_failed → 步骤 failed");
@@ -395,7 +395,7 @@ test("F38（BRD-046）：fallback 审批后真实执行的结局对账——exec
 		// 场景 3：approved_only（批准但执行未发起）→ 收敛失败态，不声称 done。
 		const { runner: r3, store: s3 } = makeRunner(state, { gate: fallbackGate });
 		await r3.run("local:u:a", { goal: "g3", kind: "mutation", steps: [{ id: "s1", command: "appctl deferred" }] });
-		const id3 = s3.list("local:u:a")[2]!.id;
+		const id3 = s3.list("local:u:a")[0]!.id; // list 最新在前
 		settleAwaitingShellTasks(s3, { chatKey: "local:u:a", kind: "approved_only", command: "appctl deferred" });
 		const settled3 = s3.get(id3, "local:u:a")!;
 		assert.equal(settled3.steps[0]!.status, "failed", "approved_only 不声称 done");
