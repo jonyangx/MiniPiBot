@@ -254,9 +254,12 @@ export async function installExternal(deps: InstallDeps, tx: RepairTransaction, 
 				if (!cmd) continue;
 				const argv = splitCommand(cmd);
 				if (!argv.length) throw new Error(`${label} 配置为空。`);
+				const bin = argv[0];
+				// 防御守卫：argv.length 已判非空，bin 不可能 undefined；undefined 分支复用上方既有「配置为空」错误路径。
+				if (bin === undefined) throw new Error(`${label} 配置为空。`);
 				next.externalMayHaveChanged = true;
 				writeTransaction(config.stateDir, next);
-				await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, tx.repoDir);
+				await run(bin, argv.slice(1), NPM_TIMEOUT_MS, tx.repoDir);
 			}
 		} catch (error) {
 			return rollbackInstall(deps, next, error);
@@ -332,7 +335,10 @@ async function rollbackTransaction(deps: InstallDeps, target: RepairTransaction,
 			if (command) {
 				const argv = splitCommand(command);
 				if (!argv.length) throw new Error("外部项目回滚命令为空。");
-				await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, target.repoDir);
+				const bin = argv[0];
+				// 防御守卫：argv.length 已判非空，bin 不可能 undefined；undefined 分支复用上方既有「回滚命令为空」错误路径。
+				if (bin === undefined) throw new Error("外部项目回滚命令为空。");
+				await run(bin, argv.slice(1), NPM_TIMEOUT_MS, target.repoDir);
 			} else if (target.externalMayHaveChanged) throw new Error("外部部署已开始，缺少能恢复外部状态的回滚命令。");
 		}
 		fs.rmSync(selfRepairPath(stateDir, "boot-ready.json"), { force: true });

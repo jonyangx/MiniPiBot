@@ -141,9 +141,10 @@ export async function unpushedCount(run: HostRun, repoDir: string, target: strin
 
 export async function listAutofixBranches(run: HostRun, repoDir: string): Promise<Array<{ branch: string; commitDate: number }>> {
 	const out = await git(run, ["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)", "refs/heads/autofix/"], repoDir);
-	return out.split("\n").filter((l) => l.trim()).map((l) => {
+	// 分支名与提交时间由 for-each-ref %09 分隔恒成对出现，二者不可能 undefined；undefined 行按既有空集语义跳过（原式会产出 branch: undefined 的脏行）。
+	return out.split("\n").filter((l) => l.trim()).flatMap((l) => {
 		const [branch, date] = l.split("\t");
-		return { branch, commitDate: Number(date || 0) };
+		return branch === undefined ? [] : [{ branch, commitDate: Number(date || 0) }];
 	});
 }
 

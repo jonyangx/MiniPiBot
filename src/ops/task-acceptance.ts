@@ -70,12 +70,15 @@ export function validateResultChecks(value: unknown): ResultCheck[] {
 
 function heading(line: string): { level: number; title: string } | undefined {
 	const match = /^(#{1,6})[\t ]+(.+?)\s*$/.exec(line.trim());
-	if (match) return { level: match[1].length, title: match[2].replace(/\s+#+$/, "") };
+	// 两个捕获组均必参与（# 个数与标题正文），非空匹配时恒有定义；undefined 回落与无标题路径一致（return undefined）。
+	if (match && match[1] !== undefined && match[2] !== undefined) return { level: match[1].length, title: match[2].replace(/\s+#+$/, "") };
+	return undefined;
 }
 
 function sectionBody(lines: string[], start: number, level: number, limit = lines.length): string[] {
 	let end = start + 1;
-	while (end < limit && (heading(lines[end])?.level ?? Infinity) > level) end++;
+	// 不变量：end < limit ≤ lines.length，lines[end] 不可能 undefined；?? "" 仅 satisfy noUncheckedIndexedAccess（heading("") 同样回落 Infinity）。
+	while (end < limit && (heading(lines[end] ?? "")?.level ?? Infinity) > level) end++;
 	return lines.slice(start + 1, end);
 }
 
@@ -85,8 +88,9 @@ function fields(lines: string[]): Map<string, string[]> {
 	for (const line of lines) {
 		const match = /^([^:：]+)[:：](.*)$/.exec(line.trim().replace(/^[-+*]\s+/, ""));
 		if (!match) continue;
-		const label = match[1].trim().replace(bold, "").trim().toLowerCase();
-		const value = match[2].trim().replace(bold, "").trim();
+		// 两个捕获组均必参与（冒号前标签与冒号后正文），非空匹配时恒有定义；?? "" 回落值 falsy，走下方既有 if (!value) continue 路径。
+		const label = (match[1] ?? "").trim().replace(bold, "").trim().toLowerCase();
+		const value = (match[2] ?? "").trim().replace(bold, "").trim();
 		if (!value) continue;
 		const existing = values.get(label);
 		if (existing) existing.push(value);

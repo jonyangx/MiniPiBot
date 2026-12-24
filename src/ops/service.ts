@@ -140,7 +140,10 @@ export function identitySafeToForceKill(config: AppConfig, pid: number): boolean
 export function runSystemctl(action: string, opts: { quiet?: boolean } = {}): number {
 	const base = ["systemctl", action, SERVICE_NAME];
 	const stdio: ["inherit", "ignore", "inherit"] | "inherit" = opts.quiet ? ["inherit", "ignore", "inherit"] : "inherit";
-	let res = spawnSync(base[0], base.slice(1), { stdio });
+	const bin = base[0];
+	// 防御守卫：base 以字面量 "systemctl" 开头，bin 不可能 undefined；undefined 分支与命令失败路径一致（返回非零退出码）。
+	if (bin === undefined) return 1;
+	let res = spawnSync(bin, base.slice(1), { stdio });
 	if ((res.status ?? 1) !== 0 && typeof process.getuid === "function" && process.getuid() !== 0) {
 		res = spawnSync("sudo", base, { stdio });
 	}
