@@ -101,6 +101,36 @@ test("submit 经 invokeSubmit：审计映射补记 submitCallId（OP-4）与审�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * F34（BRD-048 行为微修）：submit 经 invokeSubmit 时从成功文案正则反解
+ * jobId（`/作业 (\S+) 已在后台启动/` 对 receipt.summary）——文案是展示面，
+ * 审批管道（redactText/超限截断/措辞调整）一改即静默「作业注册失败」。
+ * 修复契约：execute 结构化返回 `{ jobId }`，消费方读结构化字段；文案仅作展示。
+ */
+test("F34：审批管道改写成功文案后 jobId 仍可取回（不再正则反解 summary）", async () => {
+	const { registry, dir, scopeRef } = makeRegistry();
+	const result = await registry.submit({
+		command: "sleep 1",
+		scope: SCOPE_A,
+		workspaceRoot: dir,
+		invokeSubmit: async ({ execute }) => {
+			// 审批管道形态：summary 由管道改写（不含原文案措辞），模拟文案漂移。
+			const out = await execute();
+			return { callId: "call-f34", status: "succeeded", summary: `后台命令已受理（回执 ${out.text.length} 字）` };
+		},
+	});
+	assert.ok(result.ok, `文案改写不得致作业注册失败：${!result.ok && "reason" in result ? result.reason : ""}`);
+	if (!result.ok) {
+		rmSync(dir, { recursive: true, force: true });
+		return;
+	}
+	assert.match(result.jobId, /^job_/);
+	// OP-4 审计映射仍补记（list 可见 submit=call-f34 前缀）。
+	assert.match(registry.list(scopeRef(SCOPE_A)), /submit=call-f34/);
+	registry.stop(result.jobId, scopeRef(SCOPE_A));
+	rmSync(dir, { recursive: true, force: true });
+});
+
 test("归属绑定：他主体/不存在 ID 统一安全回执（0 数据）；list 无跨主体枚举", async () => {
 	const { registry, dir, scopeRef } = makeRegistry();
 	const started = await registry.submit({ command: LONG_RUNNING, scope: SCOPE_A, workspaceRoot: dir });

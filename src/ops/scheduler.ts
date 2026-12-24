@@ -56,6 +56,12 @@ export class Scheduler {
 
 	start(jobs: JobDef[]): void {
 		for (const job of jobs) {
+			// F18（BRD-048）：同名 job 重复 start（jobs.json 重名或 start() 二次调用）时
+			// Map.set 只覆盖引用不清旧 interval——泄漏的旧 timer 持续空拍触发且 stop()
+			// 清不到（已不在表内）；set 前先清同名旧 timer。按名清而非整表 stop()：
+			// 子集重启不得误伤不在新列表里的既有任务。
+			const existing = this.timers.get(job.name);
+			if (existing) clearInterval(existing);
 			this.timers.set(job.name, setInterval(() => void this.tick(job), job.intervalMs));
 		}
 	}

@@ -12,6 +12,7 @@
   "license": "MIT",
   "scripts": {
     "build": "tsc --noEmit",
+    "lint": "eslint .",
     "test": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test test/",
     "test:e2e": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test \"test/e2e*.test.ts\"",
     "test:mutation": "node scripts/test-mutation.mjs",
@@ -33,7 +34,9 @@
   "devDependencies": {
     "@amaster.ai/pi-memory": "0.1.47",
     "@earendil-works/pi-coding-agent": "1.10.0",
+    "@eslint/js": "^10.0.1",
     "@types/node": "^24",
+    "eslint": "^10.17.0",
     "typescript": "^7.1.2"
   },
   "allowScripts": {

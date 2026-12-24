@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | MiniPiBot |
-| 状态 | **第一批已实现（2026-12-24，行为微修层 11 + 结构重构层 2；第二批 scripts/基建层待 047 后派发，见 §3.3）** |
+| 状态 | **已实现（2026-12-24，第一批 merge f170778 + 第二批 feature/048-s2；§3 实施记录；F11 与 noUncheckedIndexedAccess 渐进序列留待 Human 裁定项见 §3.4）** |
 | 日期 | 2026-12-24 |
 | 来源 | VTO 平台 code-review 任务 `tsk_82c9dee9ec72` 交付报告 `docs/reviews/2026-12-code-review-findings.md` §4 P2 表（20 条：可读性/结构 19 + lint 基建 1） |
 | 需求一句话 | 择机收敛审查报告 §4 P2 二十条：单函数拆分、正则反解改结构化返回、原子写、EPERM 口径统一、内存 Map 有界化、FTS5 转义、日志脱敏、lint 基建引入——重构类行为等价，修复类微收敛。 |
@@ -95,8 +95,34 @@
 - 三代理各自触碰面子集全绿（chat 83/83；misc 316 pass/0 fail；serve 16/16）+ 各自 tsc exit 0
 - 三分支归并（df2e269 / 575e541）零冲突；合并后统一全量复跑见 merge commit 指令出处记录
 
-### 3.3 第二批（待派发，依赖 BRD-047 已合并的文件基线）
+### 3.3 第二批（2026-12-24，三代理并行 TDD，worktree 隔离；17 commits 全 RED/fix 成对 + 评估报告两份）
 
-- 行为微修：F34（tools/job-process.ts——047-F28 同文件）、F18（src/ops/scheduler.ts——047-F16 同文件）
-- 结构重构：F10（scripts/dev.mjs vs bin/minipibot.js——047-F5 同文件）
-- 基建层：F7（reflect-digest.sh 脱敏）、F8（start.sh restart 打印——047-F2 同文件）、F9（boot-guard.mjs stale 锁——047-F6 同文件）、eslint flat config 窄基线引入、noUncheckedIndexedAccess 渐进开启（暴露面 >50 文件则分模块）、F11 systemd ReadWritePaths 只评估不改形态
+**行为微修组（feature/s2-behavior，4 commits）**
+
+| # | RED | fix |
+|---|---|---|
+| F34 | `fd7f5f7` | `9fe0965` execute 结构化返回 jobId，消费方弃正则反解（两处正则全删非兜底保留；闭包捕获仅 execute 成功分支置值，管道误报仍 fail-closed；invokeSubmit 受管管道契约不扩——扩面需改 tool-invocation.ts 超微修扰动） |
+| F18 | `1ac25ac` | `3bc2986` start 同名覆盖前按名 clearInterval（非入口 stop()——防误杀不在新列表的既有 timer；RED 揭示泄漏旧 timer 不在 timers 表内会钉住事件循环，测试带句柄捕获兜底） |
+
+**scripts 组（feature/s2-scripts，9 commits）**
+
+| # | RED | fix |
+|---|---|---|
+| F7 | `f2ea79b` | `00f65ad` 错误聚合管道 sed -E 打码层（数字归一化之前），四家族与 src/chat/memory-history.ts SECRET 正则对齐、占位符同 `〔已屏蔽〕`；键名保留保聚合可读性（与 src 侧整段替换差异注释声明） |
+| F8 | `401978e` | `bccc0cf` + `c163ae3` restart 成功信息归位 start()（label 参数化，重启行紧随 pid=$! 输出，消除共享 $pid 陈旧引用与双 pid 行；**缺陷定性勘误**：陈旧/空 pid 在可达路径实测不会发生——现有正确性寄生于偶然，RED 锁结构契约，pid 准确性两条作回归锁） |
+| F9 | `c55cc4e` | `1ef02e8` launcher 锁 stale 三分支清理（超龄 600s 兜底 / 阈值内死 pid 即清 / 其余保留交既有等待循环；阈值依据 = start.sh 最长合法持锁 ~130s+3s <3min 的最坏 3×；首轮实现 keep 条件误要求 pid>0 会误清新鲜空锁——TDD 放行面测试自拦） |
+| F10 | `b4a9c57` | `f3f168d` 信号转发/退出码映射收敛 `scripts/forward-signals.mjs` 单一逻辑源（shim 循环/映射逐字迁移；**dev 对齐 128+n 全表是有意行为修正**——SIGHUP 143→129/SIGBREAK→149，shim re-raise vs dev 普通退出的残留差异在模块头注释声明为有意；ES2015 语法纪律保 F5 parse floor） |
+
+**基建组（feature/s2-infra，4 commits）**
+
+| 项 | commit | 内容 |
+|---|---|---|
+| eslint flat config 窄基线 | `3b3cbaa` + `409d054` | eslint@10.17.0 + @eslint/js@10.0.1（10 代 recommended 64 条全正确性向、无风格规则恰合约束）；lint 面 bin/*.js + scripts/*.mjs；首跑 4 error <30 走零容忍修复（2 条 Node18+ globals 登记、1 条 dev-deps.mjs 死初始化落码修复、1 条 boot-guard.mjs 禁触碰名单 override 降档 warn）；**生态边界**：typescript-eslint 8.77 与 typescript 7.1.2（原生 tsgo）不兼容，230 个 .ts 暂不在 lint 面，解除条件写入 config 头注；归并时 F10 新文件 `catch (err)` 未用变量交叉暴露——以 config 口径修（caughtErrors: "none" 服务仓内吞错惯例 + ES2015 纪律禁 optional binding），不改 048c 代码 |
+| noUncheckedIndexedAccess 普查 | `a9c3c9d` | 临时开启全量 tsc：**530 error / 92 文件**（>50 阈值）→ 按约束不开开关，tsconfig 还原复验 exit 0；六批次渐进序列入库 `docs/reviews/2026-12-noUncheckedIndexedAccess-survey.md`（开启门槛锚点 = src+tools 生产面 47 文件/154 条清零） |
+| F11 systemd 评估 | `3c60f02` | 只评估不改形态（BRD 硬边界）：常驻运行态对安装树**零写入**，可写面完全为 /update 与 self-repair 两链路存在；报告原建议（窄化 dist/.git/node_modules）会打断两链路；三选方案（A 保持现状/B 二进制态+dist/ 写面/C 拆运维单元）落 `docs/reviews/2026-12-systemd-rwpaths-assessment.md`，建议本批保持现状待 Human 裁定 |
+
+### 3.4 第二批验证组（编排者）与待裁定项
+
+- 三代理各自触碰面子集全绿（behavior 16/16；scripts 66/66；infra lint exit 0 + windows-scripts 4/4）+ 各自 tsc exit 0
+- 三分支归并（f61b808 / 4c884dc / 0f292f5）零冲突；归并态统一全量：**1871 tests / 1863 pass / 0 fail / 8 skipped** + tsc exit 0 + `npm run lint` exit 0（0 error/1 warn 白名单既有）；首轮全量 4 失败（R5-MCP/adversarial/routing/extensions）单跑全绿且复跑未复现——并发负载 flaky（与主仓存量 agent-calls/memory-candidates 同族），非本批引入
+- **待 Human 裁定**：①F11 是否收口「保持现状」或推进方案 B（须与二进制部署同批）；②noUncheckedIndexedAccess 六批次渐进序列是否立项排期；③typescript-eslint 解除 .ts 纳管的条件成熟后补 lint 面

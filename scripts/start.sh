@@ -51,6 +51,13 @@ read_running_pid() {
 }
 
 start() {
+    # F8（BRD-048）：restart 成功信息由 start() 自身输出。旧形态 restart 分支
+    # `stop && start && printf '…（PID %s）' "$pid"` 依赖 POSIX sh 函数全局变量耦合——
+    # stop 先把 $pid 写成旧值，打印值取决于 start() 是否走到 pid=$!，成功行 pid 与
+    # 新拉起进程之间没有绑定保证。现在重启分支只做 stop && start restart，成功行
+    # 在下方紧随 pid=$! 输出，pid 恒为新拉起进程真实值；「已在运行」提前 return
+    # 形态（并发启动竞态）打印 pid_file 校验通过的存活进程 pid，同样真实。
+    label=${1:-}
     if read_running_pid; then
         printf 'MiniPiBot 已在运行（PID %s）。\n' "$pid"
         return
@@ -91,7 +98,11 @@ start() {
         MINIPIBOT_LAUNCH_MODE=launcher MINIPIBOT_COMPILED_EXECUTABLE="$bin" \
             nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
     fi
-    printf 'MiniPiBot 已在后台启动（PID %s），日志写入 %s。\n' "$pid" "$log_file"
+    if [ -n "$label" ]; then
+        printf '✅ MiniPiBot 重启成功（PID %s），日志写入 %s。\n' "$pid" "$log_file"
+    else
+        printf 'MiniPiBot 已在后台启动（PID %s），日志写入 %s。\n' "$pid" "$log_file"
+    fi
 }
 
 stop() {
@@ -121,7 +132,9 @@ case "${1:-start}" in
     start) start ;;
     stop) stop ;;
     restart)
-        stop && start && printf '✅ MiniPiBot 重启成功（PID %s）。\n' "$pid"
+        # F8（BRD-048）：成功信息由 start() 输出（见 start() 内 label 注释）——本分支
+        # 不再引用共享变量 pid、不再独立打印 pid 行（陈旧/空打印的结构性来源）。
+        stop && start restart
         ;;
     *) printf '用法：%s [start|stop|restart]\n' "$0" >&2; exit 2 ;;
 esac
