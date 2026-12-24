@@ -145,6 +145,18 @@ test("tar 列表与解压；危险成员名拒绝", async (t) => {
 	await assert.rejects(extractTar(evil, path.join(dir, "tar-evil")), /不安全路径/);
 });
 
+test("F27 RED：tar 单成员超 maxMemberUncompressed 限额在解压前拒绝（与 zip 口径对齐）", async (t) => {
+	const dir = fixture(t);
+	// 成员 600KB > smallLimits.maxMemberUncompressed(512KB)，总量 < maxTotalUncompressed(1MB)
+	// ——只应被单成员限额拦截（旧实现只查总量，单成员无限额直落盘）。
+	const tar = makeTar([{ name: "big.bin", data: Buffer.alloc(600 * 1024) }]);
+	const tarPath = path.join(dir, "member-cap.tar");
+	await fsp.writeFile(tarPath, tar);
+	const out = path.join(dir, "tar-out");
+	await assert.rejects(extractTar(tarPath, out, smallLimits), /单成员|上限/, "单成员超限应拒绝");
+	assert.ok(!fs.existsSync(path.join(out, "big.bin")), "超限成员不得已落盘（解压前校验）");
+});
+
 test("敏感成员名按子串跳过并上报", async (t) => {
 	const dir = fixture(t);
 	const zip = path.join(dir, "sensitive.zip");
