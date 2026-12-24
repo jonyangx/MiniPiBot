@@ -359,6 +359,51 @@ test("R2：硬拒/敏感命中 → 未执行 + 明示禁止换工具拆段重试
 	})();
 });
 
+test("F38（BRD-046）：fallback 审批后真实执行的结局对账——executed/approved_* 收敛终态", (t) => {
+	const state = fixture(t);
+	return (async () => {
+		const fallbackGate: ShellTaskGate = {
+			requestAndWaitCommand: async () => ({ status: "fallback", receipt: "card" }),
+			requestScriptTrial: async () => "card",
+		};
+		// 场景 1：executed（exit 0）→ 步骤 done、任务收敛终态（非永久 awaiting_approval）。
+		const { runner, store } = makeRunner(state, { gate: fallbackGate });
+		await runner.run("local:u:a", { goal: "g", kind: "mutation", steps: [{ id: "s1", command: "appctl pending" }] });
+		const recordId = store.list("local:u:a")[0]!.id;
+		assert.equal(store.get(recordId, "local:u:a")!.outcome, undefined, "fallback → 挂起无终态");
+		settleAwaitingShellTasks(store, { chatKey: "local:u:a", kind: "executed", command: "appctl pending", exitCode: 0, terminal: "executed" });
+		const settled = store.get(recordId, "local:u:a")!;
+		assert.equal(settled.steps[0]!.status, "done", "executed(exit 0) → 步骤 done");
+		assert.ok(settled.outcome, "任务应收敛终态（执行事实不丢失）");
+		assert.equal(settled.outcome, "executed_unverified", "无声明检查 → executed_unverified（R3 不推测成功）");
+		const attempt = settled.steps[0]!.attempts.at(-1)!;
+		assert.equal(attempt.approvalDecision, "approved", "结局尝试记 approved");
+		assert.equal(attempt.launched, true, "真实执行 launched=true");
+		assert.equal(attempt.exitCode, 0);
+		assert.equal(attempt.terminal, "executed");
+
+		// 场景 2：approved_failed（exit 1）→ 步骤 failed、终态 exec_failed。
+		const { runner: r2, store: s2 } = makeRunner(state, { gate: fallbackGate });
+		await r2.run("local:u:a", { goal: "g2", kind: "mutation", steps: [{ id: "s1", command: "appctl boom" }] });
+		const id2 = s2.list("local:u:a")[1]!.id;
+		settleAwaitingShellTasks(s2, { chatKey: "local:u:a", kind: "approved_failed", command: "appctl boom", exitCode: 1, terminal: "tool_error" });
+		const settled2 = s2.get(id2, "local:u:a")!;
+		assert.equal(settled2.steps[0]!.status, "failed", "approved_failed → 步骤 failed");
+		assert.equal(settled2.outcome, "exec_failed", "终态 exec_failed");
+		assert.match(settled2.steps[0]!.skipReason!, /已获批准，执行未成功/);
+
+		// 场景 3：approved_only（批准但执行未发起）→ 收敛失败态，不声称 done。
+		const { runner: r3, store: s3 } = makeRunner(state, { gate: fallbackGate });
+		await r3.run("local:u:a", { goal: "g3", kind: "mutation", steps: [{ id: "s1", command: "appctl deferred" }] });
+		const id3 = s3.list("local:u:a")[2]!.id;
+		settleAwaitingShellTasks(s3, { chatKey: "local:u:a", kind: "approved_only", command: "appctl deferred" });
+		const settled3 = s3.get(id3, "local:u:a")!;
+		assert.equal(settled3.steps[0]!.status, "failed", "approved_only 不声称 done");
+		assert.ok(settled3.outcome, "任务收敛终态");
+		assert.equal(settled3.steps[0]!.attempts.at(-1)!.launched, false, "未真实执行 launched=false");
+	})();
+});
+
 test("AC4：跨主体任务 ID 零数据；审批 deny 对账只结算同会话等待步", (t) => {
 	const state = fixture(t);
 	return (async () => {
