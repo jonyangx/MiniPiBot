@@ -102,7 +102,12 @@ export async function installSkillPackage(config: AppConfig, skill: SkillPackage
 	const skillsRoot = path.join(config.stateDir, "skills");
 	const target = path.join(skillsRoot, skill.name);
 	await fsp.mkdir(skillsRoot, { recursive: true, mode: 0o700 });
-	const staged = await fsp.mkdtemp(path.join(skillsRoot, ".install-"));
+	// 暂存目录收敛到 <stateDir>/tmp/skill-install-XXXX（与 skills/ 同文件系统，rename 原子性不变）。
+	// 进程在暂存与 rename 之间被杀时残留物留在 tmp/ 下随 tmp-cleanup 过期回收，
+	// 不再以 .install-* 伪 skill 目录的形式散落在 skills/ 根（会被技能扫描误认）。
+	const stageBase = path.join(config.stateDir, "tmp", "skill-install-");
+	await fsp.mkdir(path.dirname(stageBase), { recursive: true, mode: 0o700 });
+	const staged = await fsp.mkdtemp(stageBase);
 	try {
 		for (const [name, { content }] of skill.files) {
 			const file = path.join(staged, name);

@@ -1,6 +1,7 @@
-import { lstat, readdir, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, rename, rm, rmdir } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
 import { enforceTrashCapacity, sweepExpired } from "../infra/trash.ts";
@@ -46,6 +47,8 @@ async function subtreeBytes(dir: string): Promise<number> {
  * - npm-cache（F3 发现补登）：/update 运行期间 npm 持续写缓存，而根 mtime 只在首次创建
  *   时更新——整树删可能砸中正在进行的 /update（npm ci 读写缓存被 ENOENT 打断）。
  * - self-repair：自修 git worktree 隔离目录；在途自修工作树不可因根 mtime 陈旧被整树误删。
+ * - lock-stage（2026-12 散落收敛补登）：acquireDirectoryLock 暂存父目录——暂存子目录毫秒级存在，
+ *   但父目录 mtime 更新与 mkdtemp 之间存在窄窗口，整树删可能砸中在途获锁；宁可漏保护不可误删。
  */
 // [新增] "trash" 键（与 approval-undo 同构的自保护容器——trash 自身状态不可因根
 //   mtime 陈旧被整树误删）。仅追加集合键（union 只增不减）；trash 内部条目过期由
@@ -53,7 +56,7 @@ async function subtreeBytes(dir: string): Promise<number> {
 // 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
 // 应用规则：BR-014（结构化容器注册准入）；BR-015（ledger 守卫
 //   test/ops/tmp-cleanup-ledger.test.ts 总账已同步补登 trash 条目）。
-export const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts", "checkpoints", "npm-cache", "self-repair", "trash"]);
+export const STRUCTURAL_ROOTS = new Set(["coding", "wecom-attachments", "tool-results", "media", "approval-undo", "scripts", "checkpoints", "npm-cache", "self-repair", "trash", "lock-stage"]);
 
 async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, removeEmpty: boolean, preserveSelf = false, dryRun = false): Promise<void> {
 	const info = await lstat(target).catch(() => undefined);
@@ -306,4 +309,98 @@ export function createTempCleaner(config: AppConfig): TempCleaner {
 			}
 		},
 	};
+}
+
+/* ---------------- stateDir 根目录散落临时产物收敛（存量 + 崩溃残留一次性清扫） ---------------- */
+
+/**
+ * 背景：历史版本把 mkdtemp 暂存建在目标同级（目录锁/运维脚本/skill 安装暂存），
+ * 原子写暂存与目标同目录——进程被 SIGKILL/断电（Pi 第一故障源）打斷时残留物
+ * 散落在 stateDir 根目录与 skills/、bin/ 下。代码已收敛到 tmp/（见各调用点），
+ * 本节提供存量与崩溃残留的收敛清扫：
+ * - 只认「已知散落模式」且 mtime 早于保留期的条目（缺省 24h，在途操作绝不受影响）；
+ * - 动作是**移动**到 `<tmpDir>/root-swept/<批次>/`（不删除原内容，可人工检查；
+ *   之后随 tmp-cleanup 按常规保留期过期回收）——绝不触碰任何状态/配置/凭据文件；
+ * - 默认 dry-run 只报清单；绝不递归进入子目录、绝不跟随 symlink。
+ */
+
+export interface ScatterEntry {
+	/** 绝对路径 */
+	path: string;
+	/** 位置（stateDir 根 / skills / bin） */
+	location: string;
+	/** 散落类别（可读） */
+	kind: string;
+	mtimeMs: number;
+}
+
+export interface ScatterSweepResult {
+	scanned: ScatterEntry[];
+	moved: number;
+	failed: number;
+	sweepDir?: string;
+}
+
+/** 已知散落模式：仅匹配「暂存产物」命名，任何状态/配置/凭据文件名都不可能命中。 */
+const SCATTER_RULES: ReadonlyArray<{ dir: string; match: (name: string) => boolean; kind: string }> = [
+	// 原子写残留：writeJsonAtomic / writeJsonDurable / writeTextAtomic / boot-recovery / recovery
+	// 暂存名形如 `config.json.<uuid>.tmp` / `.config.json.<uuid>.tmp`——任何状态文件本身不以 .tmp 结尾。
+	{ dir: ".", match: (n) => n.toLowerCase().endsWith(".tmp"), kind: "原子写暂存残留" },
+	// 目录锁暂存残留：acquireDirectoryLock 旧式 `${lock}-XXXX`（.config-json.lock-* / .pi-runtime.lock-*）。
+	// 在持锁目录名恒为 `.config-json.lock` / `.pi-runtime.lock`（无 -XXXX 后缀），不会命中。
+	{ dir: ".", match: (n) => /^\.[-\w.]+\.lock-[a-zA-Z0-9]+$/.test(n), kind: "目录锁暂存残留" },
+	// skill 安装暂存残留：旧式 skills/.install-XXXX（伪 skill 目录，会被技能扫描误认）。
+	{ dir: "skills", match: (n) => /^\.install-[a-zA-Z0-9]+$/.test(n), kind: "skill 安装暂存残留" },
+	// 运维脚本/更新二进制暂存残留：旧式 bin/.minipibot-scripts-XXXX、bin/.minipibot-update-bin-<txid>。
+	{ dir: "bin", match: (n) => /^\.minipibot-(scripts|update-bin)-[a-zA-Z0-9-]+$/.test(n), kind: "更新暂存残留" },
+];
+
+function scanScatterDir(root: string, dir: string, cutoffMs: number, out: ScatterEntry[]): void {
+	const base = path.join(root, dir);
+	let names: string[];
+	try { names = fs.readdirSync(base, { encoding: "utf8" }); }
+	catch { return; /* 目录缺失/不可读 → 该位置无散落 */ }
+	for (const name of names) {
+		const target = path.join(base, name);
+		const rule = SCATTER_RULES.find((r) => r.dir === dir && r.match(name));
+		if (!rule) continue;
+		const info = fs.lstatSync(target, { throwIfNoEntry: false });
+		if (!info || info.mtimeMs >= cutoffMs) continue; // 年轻条目 = 可能在途，绝不触碰
+		out.push({ path: target, location: dir === "." ? "stateDir 根" : dir, kind: rule.kind, mtimeMs: info.mtimeMs });
+	}
+}
+
+/** 扫描 stateDir 根/skills/bin 下已知散落模式（只读不动盘；young 条目不报）。 */
+export function collectRootScatter(stateDir: string, opts?: { olderThanMs?: number }): ScatterEntry[] {
+	const cutoffMs = Date.now() - (opts?.olderThanMs ?? 24 * 60 * 60 * 1000);
+	const out: ScatterEntry[] = [];
+	for (const dir of new Set(SCATTER_RULES.map((r) => r.dir))) {
+		scanScatterDir(stateDir, dir, cutoffMs, out);
+	}
+	return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** 把扫描到的散落条目移动到 <tmpDir>/root-swept/<批次>/；单条失败跳过不阻断。 */
+export async function sweepRootScatter(stateDir: string, tmpDir: string, opts?: { olderThanMs?: number; dryRun?: boolean }): Promise<ScatterSweepResult> {
+	const scanned = collectRootScatter(stateDir, opts);
+	const dryRun = opts?.dryRun !== false;
+	if (dryRun || !scanned.length) return { scanned, moved: 0, failed: 0 };
+	const sweepDir = path.join(tmpDir, "root-swept", `${Date.now()}-${randomUUID().slice(0, 8)}`);
+	await mkdir(sweepDir, { recursive: true, mode: 0o700 });
+	let moved = 0;
+	let failed = 0;
+	for (const entry of scanned) {
+		let dest = path.join(sweepDir, path.basename(entry.path));
+		try {
+			await rename(entry.path, dest);
+			moved++;
+		} catch {
+			// 同名碰撞（极罕见）或跨设备：换名重试一次，仍失败则保留原处（fail-open 不破坏现场）。
+			dest = path.join(sweepDir, `${randomUUID().slice(0, 8)}-${path.basename(entry.path)}`);
+			try { await rename(entry.path, dest); moved++; }
+			catch { failed++; }
+		}
+	}
+	if (moved) log.info("[tmp-cleanup] root scatter swept", { moved, failed, sweepDir });
+	return { scanned, moved, failed, sweepDir };
 }
