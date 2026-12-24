@@ -15,7 +15,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -194,5 +194,36 @@ test("F4：install-windows.ps1 更新分支含 status --porcelain 脏树拒绝�
 	assert.ok(
 		porcelainIdx < resetInvokeIdx,
 		`脏树检查（index ${porcelainIdx}）必须先于 reset --hard 调用（index ${resetInvokeIdx}）`,
+	);
+});
+
+/**
+ * 组4 追加（BRD-047 范围外发现）：bash 3.2 多字节邻接变量名崩溃守卫（源码形态断言）。
+ *
+ * Apple 自带 /bin/bash 3.2.57 在 `set -u` 下把「$NAME 紧邻多字节字符」（如
+ * `$DIR（fetch…`——标识符后直接跟全角括号）解析为含多字节字节的变量名 →
+ * 「unbound variable」直接崩溃（本机 3.2.57 实测复现：`line 69: DIR\ufffd: unbound
+ * variable` exit 1；bash ≥4 正常）——库存 macOS 无 Homebrew bash 时更新路径必死。
+ * 真实 bash 3.2 在多数开发/CI 机器不可得（probeBash 已为 F3/F4 规避它），故以源码
+ * 形态断言锁死：任何 scripts/*.sh 可执行行（非注释）不得出现 `$NAME` 紧邻非 ASCII
+ * 字符——须 `${NAME}` 括起（brace 使变量名止于 `}`）或改 ASCII 边界。PowerShell（.ps1）
+ * 变量名解析按 Unicode 字母类终结于标点，无此缺陷，不在扫描范围。
+ */
+test("bash 3.2 守卫：scripts/*.sh 可执行行零「$VAR 紧邻多字节字符」形态（$DIR（ 崩溃类）", () => {
+	const scriptsDir = path.join(PROJECT_ROOT, "scripts");
+	const offenders: string[] = [];
+	for (const name of readdirSync(scriptsDir).sort()) {
+		if (!name.endsWith(".sh")) continue;
+		const lines = readFileSync(path.join(scriptsDir, name), "utf8").split("\n");
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i]!;
+			if (/^\s*#/.test(line)) continue; // 注释无展开，零风险
+			if (/\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/.test(line)) offenders.push(`scripts/${name}:${i + 1}`);
+		}
+	}
+	assert.deepEqual(
+		offenders,
+		[],
+		`存在 bash 3.2 下解析为含多字节字节变量名的形态（set -u 即 unbound variable 崩溃），须改 \${VAR} 括起或 ASCII 边界：\n${offenders.join("\n")}`,
 	);
 });
