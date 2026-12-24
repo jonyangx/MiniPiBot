@@ -117,6 +117,46 @@ function filesEqual(a, b) {
 	}
 }
 
+/**
+ * F9（BRD-048）：launcher 锁 stale 清理——start.sh 崩溃（kill -9）残留的锁目录会让
+ * 重拉段 start.sh `mkdir` 失败 exit 1，自动重拉永久失败。判据（与 start.sh 锁形态
+ * 对齐：EXIT trap 未跑的空锁目录是常见崩溃残留；start.sh 仅在 spawn 稳定窗口内向
+ * 锁内短暂写 "<pid> <identity>" pid 文件）：
+ *   - 超龄兜底：锁目录 mtime 超过阈值 → 一律视为残留清理（覆盖孤儿活 pid / pid 复用
+ *     等一切形态）。阈值依据：start.sh 最长合法持锁 ≈ stop 退出等待 130s + 启动稳定
+ *     窗口 3s + 余量 < 3min，10min ≈ 最坏合法持锁的 3×（健康慢操作永不误判），
+ *     与 verifyDeadline clamp 上界 300s 同量级；
+ *   - 存活检测优先（阈值内短路）：锁内 pid 已死 → 残留即清；pid 存活且未超龄 →
+ *     活操作持有不清理（含 mkdir 后尚未写 pid 的持锁窗口）。
+ * 返回是否清理过；清理记录 boot-guard.log。
+ */
+function cleanStaleLauncherLock(lockDir, staleMs) {
+	let stat;
+	try {
+		stat = fs.statSync(lockDir);
+	} catch {
+		return false;
+	}
+	const pid = readPidFile(path.join(lockDir, "pid"));
+	const ageMs = Date.now() - stat.mtimeMs;
+	// 超龄兜底一切形态；阈值内仅死 pid 残留即清——新鲜空锁（活操作 mkdir 后尚未写
+	// pid 的持锁窗口）与存活 pid 持有都保留，交下方 5s 等待循环 / start.sh 自行拒绝。
+	if (ageMs >= staleMs) {
+		// 超龄 → 清理
+	} else if (pid > 0 && !pidAlive(pid)) {
+		// 阈值内但持锁者已死 → 残留即清（存活检测优先）
+	} else {
+		return false;
+	}
+	try {
+		fs.rmSync(lockDir, { recursive: true, force: true });
+	} catch {
+		return false;
+	}
+	logLine(`stale launcher lock removed (age=${Math.round(ageMs / 1000)}s, pid=${pid || "none"}, threshold=${Math.round(staleMs / 1000)}s)`);
+	return true;
+}
+
 /** F6（BRD-047）路径白名单判定：候选须等于锚点或位于锚点之内（resolve 归一化，`..` 逃逸形态必出锚点前缀）。 */
 function isWithin(anchor, candidate) {
 	const a = path.resolve(anchor);
@@ -370,6 +410,9 @@ async function main() {
 	if (!process.env.INVOCATION_ID && process.env.MINIPIBOT_BOOT_GUARD_NO_RELAUNCH !== "1") {
 		logLine(`relaunching previous version (mode=${launchMode || "auto"})`);
 		const lockDir = path.join(stateDir, ".launcher.lock");
+		// F9（BRD-048）：重拉前先做陈旧锁清理（判据与阈值依据见 cleanStaleLauncherLock 注释），
+		// 下方 5s 等待循环语义不变——活锁（活操作持有）照旧等待到期后交 start.sh 自行拒绝。
+		cleanStaleLauncherLock(lockDir, 600_000);
 		const startPs1 = path.join(scriptDir, "start.ps1");
 		const startSh = path.join(scriptDir, "start.sh");
 		if (launchMode === "launcher" && win32 && fs.existsSync(startPs1)) {
