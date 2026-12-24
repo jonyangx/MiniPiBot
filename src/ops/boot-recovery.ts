@@ -72,7 +72,10 @@ export function surveyBootState(config: AppConfig, pidAlive: (pid: number) => bo
 	}
 }
 
-function defaultPidAlive(pid: number): boolean {
+/** kill(pid, 0)：存活 true；EPERM（无权限但进程在）也算存活——与 service.isPidAlive /
+ * workspaces.processAlive 口径一致（F20：跨用户场景误判进行中实例已死会重复拉起）。 */
+export function defaultPidAlive(pid: number): boolean {
 	if (pid === process.pid) return true;
-	try { process.kill(pid, 0); return true; } catch { return false; }
+	try { process.kill(pid, 0); return true; }
+	catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }
 }
