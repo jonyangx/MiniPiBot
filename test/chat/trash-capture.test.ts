@@ -173,9 +173,15 @@ test("trashDelete：EXDEV 校验失败 → 不删源端 + 条目回滚（无半�
 	t.after(f.restore);
 	const src = path.join(f.ws, "verify.bin");
 	writeFileSync(src, "payload-content");
-	// Act + Assert：哈希注入恒错 → copy 后校验失败 → 抛错、源端在、条目回滚
+	// 夹具缺陷修正注：恒值哈希注入无法表达「载荷 vs 源端不一致」——按调用序返回不同摘要
+	//（实现先算载荷哈希、后算源端哈希），第 1 次返回 A、第 2 次返回 B → 校验必败。
+	let hashCalls = 0;
+	// Act + Assert：copy 后校验失败 → 抛错、源端在、条目回滚
 	assert.throws(
-		() => trashDelete(src, { subject: "chat:u1", origin: "approval" }, f.ctx, { rename: exdevRename, sha256File: () => "deadbeef".repeat(8) }),
+		() => trashDelete(src, { subject: "chat:u1", origin: "approval" }, f.ctx, {
+			rename: exdevRename,
+			sha256File: () => (hashCalls++ === 0 ? "a".repeat(64) : "b".repeat(64)),
+		}),
 		(e: unknown) => e instanceof CaptureError,
 		"校验失败应抛 CaptureError",
 	);

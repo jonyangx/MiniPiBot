@@ -41,7 +41,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { log } from "./logger.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
 
@@ -218,19 +218,285 @@ function listValidEntries(ctx: TrashCtx): ValidEntry[] {
 }
 
 // —— API-002：单目标入桶（rename 为主；EXDEV → content-snapshot 受限快照）——
-export function trashDelete(_targetAbsPath: string, _meta: { subject: string; origin: "approval" | "undo" }, _ctx: TrashCtx): { entryId: string; bytes: number } {
-	// TODO: 步骤1 - mkdir trash 根（0700，BR-014 注册键见 tmp-cleanup.ts）；
-	// 步骤2 - lstat 不跟随捕本体（BR-006）；rename 同卷零拷贝，EXDEV 走受限快照
-	//（20MB/200 文件上限，超限抛 CaptureError，BR-010）；
-	// 步骤3 - 先内容后 manifest.json 原子写 0600；
-	// 步骤4 - 抛错即失败，绝不回退物理删除（调用方按 A1 收口，BR-011）。
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+
+/** EXDEV 受限快照预算（BR-010；沿 approval-undo DEFAULT_* 先例）。 */
+const EXDEV_MAX_BYTES = 20 * 1024 * 1024;
+const EXDEV_MAX_FILES = 200;
+
+/**
+ * 入桶失败错误（trash.ts 内部类型；抛出 = 删除失败——调用方按 A1 fail-closed 收口，
+ * 绝不回退物理删除，BR-011）。
+ */
+export class CaptureError extends Error {
+	/** 机器可读失败码：oversize（超受限快照预算）/ verify-failed / capture-failed 等。 */
+	code: string;
+	constructor(message: string, code = "capture-failed") {
+		super(message);
+		this.name = "CaptureError";
+		this.code = code;
+	}
+}
+
+/** trashDelete / snapshotAsTrashEntry 注入缝（TC-D002-0002「rename EXDEV 注入模拟」+ 时钟注入 D2）。 */
+export interface TrashCaptureOptions {
+	/** 注入时钟（capturedAt 权威；缺省 Date.now） */
+	now?: () => number;
+	/** 注入 rename（测试以 EXDEV code 模拟跨设备；缺省 fs.renameSync） */
+	rename?: (from: string, to: string) => void;
+	/** 注入文件哈希（校验失败模拟；缺省 sha256 流式读盘） */
+	sha256File?: (p: string) => string;
+}
+
+function sha256FileSync(p: string): string {
+	const hash = createHash("sha256");
+	const fd = fs.openSync(p, "r");
+	try {
+		const buf = Buffer.alloc(64 * 1024);
+		for (;;) {
+			const n = fs.readSync(fd, buf, 0, buf.length, null);
+			if (n <= 0) break;
+			hash.update(buf.subarray(0, n));
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+	return hash.digest("hex");
+}
+
+/** 回滚账目：payload 载荷 → 原位的处置方式（move-back = rename 已搬目标搬回；discard = 源端仍在，仅弃副本）。 */
+interface MovedTarget {
+	payloadPath: string;
+	originalPath: string;
+	kind: "move-back" | "discard";
+}
+
+/** 尽力回滚：已搬目标逆序搬回/弃置（失败仅诊断，绝不静默成功），随后整条移除条目目录。 */
+function rollbackEntryDir(entryDir: string, moved: MovedTarget[]): void {
+	for (const m of [...moved].reverse()) {
+		try {
+			if (m.kind === "move-back") fs.renameSync(m.payloadPath, m.originalPath);
+			else fs.rmSync(m.payloadPath, { force: true });
+		} catch (err) {
+			log.warn(`[trash] 回滚失败（目标可能残留在 payload）: ${m.originalPath} · ${(err as Error).message}`);
+		}
+	}
+	try { fs.rmSync(entryDir, { recursive: true, force: true }); } catch (err) {
+		log.warn(`[trash] 条目目录回滚失败: ${entryDir} · ${(err as Error).message}`);
+	}
+}
+
+/** 单目标入桶到指定条目（trashDelete 与 snapshotAsTrashEntry 共用原语）。 */
+function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, opts: TrashCaptureOptions | undefined): { target: TrashTarget; moved: MovedTarget } {
+	const rename = opts?.rename ?? ((a: string, b: string) => fs.renameSync(a, b));
+	const hashFile = opts?.sha256File ?? sha256FileSync;
+	const st = fs.lstatSync(targetAbsPath, { throwIfNoEntry: false });
+	if (!st) throw new CaptureError(`目标不存在（无可捕获本体）: ${targetAbsPath}`, "capture-failed");
+	const base = path.basename(targetAbsPath);
+	// BR-006：lstat 不跟随捕本体
+	if (st.isSymbolicLink()) {
+		const linkTarget = fs.readlinkSync(targetAbsPath);
+		const payloadPath = path.join(entryDir, "payload", `${base}.link`);
+		fs.writeFileSync(payloadPath, linkTarget, { mode: 0o600 });
+		fs.unlinkSync(targetAbsPath);
+		return {
+			target: { originalPath: targetAbsPath, kind: "symlink", size: st.size, mode: st.mode & 0o777, relInside: `${base}.link`, sha256: hashFile(payloadPath) },
+			moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 本体（文本）已在 payload；源端链接已 unlink——失败须搬回文本
+		};
+	}
+	const payloadPath = path.join(entryDir, "payload", base);
+	try {
+		rename(targetAbsPath, payloadPath);
+		// 目录条目 size = 树内文件字节合计（rename 后原位已空，须在搬移前测量）
+		const size = st.isDirectory() ? measureTreeSync(payloadPath).bytes : st.size;
+		return {
+			target: {
+				originalPath: targetAbsPath,
+				kind: st.isDirectory() ? "directory" : "file",
+				size,
+				mode: st.mode & 0o777,
+				relInside: base,
+			},
+			moved: { payloadPath, originalPath: targetAbsPath, kind: "move-back" },
+		};
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+	}
+	// EXDEV：受限快照（BR-010）——预算先行，超限 oversize（源端未动）
+	if (st.isDirectory()) {
+		const { files, bytes } = measureTreeSync(targetAbsPath);
+		if (files > EXDEV_MAX_FILES || bytes > EXDEV_MAX_BYTES) {
+			throw new CaptureError(`oversize: 快照超预算（files=${files}/${EXDEV_MAX_FILES}, bytes=${bytes}/${EXDEV_MAX_BYTES}）: ${targetAbsPath}`, "oversize");
+		}
+		copyTreeSync(targetAbsPath, payloadPath);
+		const first = firstFileSync(targetAbsPath);
+		const sha = first ? hashFile(first) : undefined;
+		fs.rmSync(targetAbsPath, { recursive: true, force: true });
+		return {
+			target: { originalPath: targetAbsPath, kind: "content-snapshot", size: bytes, mode: st.mode & 0o777, relInside: base, sha256: sha },
+			moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 源端已删——失败按 move-back 语义由 caller 处理（见下）
+		};
+	}
+	if (st.size > EXDEV_MAX_BYTES) {
+		throw new CaptureError(`oversize: 快照超预算（bytes=${st.size}/${EXDEV_MAX_BYTES}）: ${targetAbsPath}`, "oversize");
+	}
+	fs.copyFileSync(targetAbsPath, payloadPath);
+	const digest = hashFile(payloadPath);
+	if (digest !== hashFile(targetAbsPath)) {
+		throw new CaptureError(`快照校验失败（不执行源端移除）: ${targetAbsPath}`, "verify-failed");
+	}
+	fs.unlinkSync(targetAbsPath);
+	return {
+		target: { originalPath: targetAbsPath, kind: "content-snapshot", size: st.size, mode: st.mode & 0o777, relInside: base, sha256: digest },
+		moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 源端已 unlink——失败须 copy 回源端
+	};
+}
+
+/** 目录树测量（文件数/字节合计；EXDEV 预算前置，超限先拒后拷）。 */
+function measureTreeSync(root: string): { files: number; bytes: number } {
+	let files = 0;
+	let bytes = 0;
+	const walk = (dir: string): void => {
+		for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+			const p = path.join(dir, e.name);
+			if (e.isSymbolicLink()) continue; // 树内 symlink 不复制不计（BR-006 同口径）
+			if (e.isDirectory()) walk(p);
+			else { files++; bytes += fs.statSync(p).size; }
+		}
+	};
+	walk(root);
+	return { files, bytes };
+}
+
+function firstFileSync(root: string): string | undefined {
+	const walk = (dir: string): string | undefined => {
+		for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+			const p = path.join(dir, e.name);
+			if (e.isSymbolicLink()) continue;
+			if (e.isDirectory()) {
+				const hit = walk(p);
+				if (hit) return hit;
+			} else return p;
+		}
+		return undefined;
+	};
+	return walk(root);
+}
+
+/** 目录树复制（EXDEV 回退；已过预算，逐文件落盘 0600）。 */
+function copyTreeSync(src: string, dest: string): void {
+	fs.mkdirSync(dest, { recursive: true, mode: 0o700 });
+	for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+		const from = path.join(src, e.name);
+		const to = path.join(dest, e.name);
+		if (e.isSymbolicLink()) continue;
+		if (e.isDirectory()) copyTreeSync(from, to);
+		else fs.copyFileSync(from, to);
+	}
+}
+
+export function trashDelete(targetAbsPath: string, meta: { subject: string; origin: "approval" | "undo"; workspaceRoot?: string }, ctx: TrashCtx, opts?: TrashCaptureOptions): { entryId: string; bytes: number } {
+	const nowMs = opts?.now?.() ?? Date.now();
+	const entryId = genEntryId(nowMs);
+	const entryDir = path.join(trashRootDir(ctx.stateDir), entryId);
+	let moved: MovedTarget | undefined;
+	try {
+		// 惰性创建容器根（off 态零写盘的前置；mkdir 0700，detail §2.2）
+		fs.mkdirSync(path.join(entryDir, "payload"), { recursive: true, mode: 0o700 });
+		const { target, moved: m } = captureTargetIntoEntry(targetAbsPath, entryDir, opts);
+		moved = m;
+		// EXDEV 目录快照：源端树已删——失败时载荷树搬回原位（move-back 语义修正）
+		const effective: MovedTarget = target.kind === "content-snapshot" && fs.statSync(targetAbsPath, { throwIfNoEntry: false }) === undefined
+			? { ...m, kind: "move-back" }
+			: m;
+		moved = effective;
+		const manifest: TrashManifest = {
+			version: 1,
+			entryId,
+			capturedAt: nowMs,
+			subject: meta.subject,
+			origin: meta.origin,
+			retentionDays: ctx.config.retentionDays,
+			targets: [{ ...target, workspaceRoot: meta.workspaceRoot ?? path.dirname(targetAbsPath) }],
+			bytes: target.size,
+		};
+		const result = writeJsonDurable(path.join(entryDir, "manifest.json"), manifest);
+		if (result.kind === "failed") throw new CaptureError(`manifest 写入失败: ${result.reason}`, "manifest-failed");
+		if (result.kind === "uncertain") throw new CaptureError(`manifest 提交不可证实: ${result.reason}`, "manifest-uncertain");
+		log.info(`[trash] capture ok: ${entryId} · ${target.size}B · ${meta.subject}`);
+		return { entryId, bytes: target.size };
+	} catch (err) {
+		rollbackEntryDir(entryDir, moved ? [moved] : []);
+		if (err instanceof CaptureError) throw err;
+		throw new CaptureError(`入桶失败: ${(err as Error).message}`, "capture-failed");
+	}
 }
 
 // —— API-003：undo 快照批量入桶（BR-009 双窗的持久窗侧）——
-export function snapshotAsTrashEntry(_paths: string[], _meta: { subject: string; origin: "approval" | "undo" }, _ctx: TrashCtx): string {
-	// TODO: 多目标 targets[]；任一失败 → 已成功条目逆序搬回（rollbackCaptured，BR-011）。
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+export function snapshotAsTrashEntry(paths: string[], meta: { subject: string; origin: "approval" | "undo"; workspaceRoot?: string }, ctx: TrashCtx, opts?: TrashCaptureOptions): string {
+	const nowMs = opts?.now?.() ?? Date.now();
+	const entryId = genEntryId(nowMs);
+	const entryDir = path.join(trashRootDir(ctx.stateDir), entryId);
+	const moved: MovedTarget[] = [];
+	const targets: TrashTarget[] = [];
+	try {
+		fs.mkdirSync(path.join(entryDir, "payload"), { recursive: true, mode: 0o700 });
+		let bytes = 0;
+		for (const p of paths) {
+			const { target, moved: m } = captureTargetIntoEntry(p, entryDir, opts);
+			const realRoot = meta.workspaceRoot ? safeRealRoot(meta.workspaceRoot) : undefined;
+			let relInside = target.relInside;
+			if (realRoot) {
+				const rel = path.relative(realRoot, path.resolve(p));
+				if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) relInside = rel;
+			}
+			targets.push({ ...target, relInside, workspaceRoot: meta.workspaceRoot });
+			moved.push(m);
+			bytes += target.size;
+		}
+		const manifest: TrashManifest = {
+			version: 1,
+			entryId,
+			capturedAt: nowMs,
+			subject: meta.subject,
+			origin: meta.origin,
+			retentionDays: ctx.config.retentionDays,
+			targets,
+			bytes,
+		};
+		const result = writeJsonDurable(path.join(entryDir, "manifest.json"), manifest);
+		if (result.kind === "failed") throw new CaptureError(`manifest 写入失败: ${result.reason}`, "manifest-failed");
+		if (result.kind === "uncertain") throw new CaptureError(`manifest 提交不可证实: ${result.reason}`, "manifest-uncertain");
+		log.info(`[trash] snapshot ok: ${entryId} · ${targets.length} targets · ${bytes}B · ${meta.subject}`);
+		return entryId;
+	} catch (err) {
+		// BR-011 A1：已成功条目逆序搬回（move-back 语义；copy 语义载荷弃置——源端本就未动或须搬回）
+		for (const m of [...moved].reverse()) {
+			if (m.kind === "discard") {
+				// 源端已被 unlink 的快照载荷按 move-back 处理（源端不在 = 载荷搬回原位）
+				const srcGone = fs.statSync(m.originalPath, { throwIfNoEntry: false }) === undefined;
+				try {
+					if (srcGone && fs.statSync(m.payloadPath, { throwIfNoEntry: false })?.isDirectory()) fs.renameSync(m.payloadPath, m.originalPath);
+					else if (srcGone) fs.renameSync(m.payloadPath, m.originalPath);
+					else fs.rmSync(m.payloadPath, { force: true });
+				} catch (rollErr) {
+					log.warn(`[trash] 快照回滚失败: ${m.originalPath} · ${(rollErr as Error).message}`);
+				}
+			} else {
+				try { fs.renameSync(m.payloadPath, m.originalPath); } catch (rollErr) {
+					log.warn(`[trash] 快照回滚失败: ${m.originalPath} · ${(rollErr as Error).message}`);
+				}
+			}
+		}
+		try { fs.rmSync(entryDir, { recursive: true, force: true }); } catch (err) {
+			log.warn(`[trash] 条目目录回滚失败: ${entryDir} · ${(err as Error).message}`);
+		}
+		if (err instanceof CaptureError) throw err;
+		throw new CaptureError(`快照入桶失败: ${(err as Error).message}`, "capture-failed");
+	}
+}
+
+function safeRealRoot(root: string): string | undefined {
+	try { return fs.realpathSync(root); } catch { return undefined; }
 }
 
 // —— API-004：列表（capturedAt 降序，limit 缺省 20；损坏条目跳过计诊断）——
