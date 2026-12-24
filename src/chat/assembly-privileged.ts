@@ -81,6 +81,8 @@ export interface PrivilegedAssemblyOpts {
 	deliveryGuard?: () => boolean;
 	resolveAttachmentImage?: BatchToolDeps["resolveAttachmentImage"];
 	workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> };
+	/** BRD-049 R2：编码终态离线推送事件（serve 接线 TaskNotify；缺省不注入零推送）。 */
+	codingNotify?: (evt: import("./coding-agent.ts").CodingTaskNotifyEvent) => void;
 }
 
 /** assemblePrivilegedTools 的窄依赖接口：调用点在 createChatResource 原注入块位置。 */
@@ -432,6 +434,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			...(codingTaskStore ? { taskStore: codingTaskStore } : {}),
 			...(experienceCoordinator ? { experience: experienceCoordinator } : {}),
 			...(opts.codingTracker ? { tracker: opts.codingTracker } : {}),
+			// BRD-049 R2：编码终态离线推送（serve 注入 TaskNotify 桥；缺省不注入零推送）。
+			...(opts.codingNotify ? { notify: opts.codingNotify } : {}),
 		};
 		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入

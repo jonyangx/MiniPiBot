@@ -107,6 +107,26 @@ describe("runPiCodingDelivery", () => {
 		assert.equal(verifyCalls, 0);
 	});
 
+	it("BRD-049 R3：委派在途期心跳播报「编码进行中」、完成即停（onProgress 通道不进 transcript）", async () => {
+		const hints: string[] = [];
+		const slowTurn = (async (_deps: unknown, task: string) => {
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			return { status: "ok", text: `完成 ${task}` };
+		}) as never;
+		const verify = fakeVerify([report("verified", [checkEvidence("pass", { exitCode: 0 })])]);
+		const result = await runPiCodingDelivery(makeDeps(), "实现 X", opts({
+			runTurn: slowTurn, runVerify: verify.runVerify,
+			onProgress: (h) => hints.push(h), heartbeatIntervalMs: 30,
+		} as DeliveryOptions));
+		assert.equal(result.acceptance, "verified");
+		const beats = hints.filter((h) => h.includes("编码进行中"));
+		assert.ok(beats.length >= 1, `在途期应播报心跳（实际 ${hints.length} 条）: ${JSON.stringify(hints)}`);
+		assert.ok(beats[0]!.includes("/tasks"), "心跳含续查指引");
+		const afterDone = hints.length;
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		assert.equal(hints.length, afterDone, "完成即停——不再播报");
+	});
+
 	it("RQ-10：sessionStatus=failed → unverified（会话失败原因），无验证执行", async () => {
 		const result = await runPiCodingDelivery(makeDeps(), "t", opts({ runTurn: fakeTurn([{ status: "failed", text: "编码任务未返回有效结果" }]).runTurn, runVerify: (async () => { throw new Error("不应执行"); }) as never }));
 		assert.equal(result.acceptance, "unverified");

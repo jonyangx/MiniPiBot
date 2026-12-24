@@ -448,6 +448,14 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		preflight: BOOL,
 		userDataPath: (v) => typeof v === "string" && v.length > 0 && v.length <= 1024 && !v.includes(".."),
 	},
+	// BRD-049：统一任务生命周期监控与反馈（task.* 需重启——门禁面语义，不进热键）。
+	// R2 推送默认关（fail-closed opt-in）；heartbeat/stall 为 R3/R4 节奏键（钳位与 loadConfig 同口径）。
+	task: {
+		notifyEnabled: BOOL,
+		notifyChatid: (v) => typeof v === "string" && v.length > 0 && v.length <= 128,
+		heartbeatMinutes: INT_IN(1, 60),
+		stallMinutes: INT_IN(1, 1440),
+	},
 };
 
 /** 纯对象级运营段校验（写入前预检 + 启动 fail-closed 复用同一套 OPERATOR_SCHEMA）。 */

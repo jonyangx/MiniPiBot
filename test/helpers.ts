@@ -62,6 +62,8 @@ export function fakeConfig(stateDir: string): AppConfig {
 	maxParallelSubtasks: 2, mcpMaxInFlight: 4,
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
 		orca: { bridgeEnabled: false, bridgePollMs: 60_000, bridgeActivePollMs: 15_000, bin: "orca-ide", },
+		// BRD-049：任务生命周期监控（R2 推送默认关——off 与现状逐字节一致；R3/R4 节奏缺省 2/10 分钟）。
+		task: { notifyEnabled: false, notifyChatid: "", heartbeatMinutes: 2, stallMinutes: 10 },
 	};
 }
 

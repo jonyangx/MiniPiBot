@@ -346,6 +346,17 @@ export interface AppConfig {
 		/** 无头 serve 的 Orca 数据根（ORCA_USER_DATA_PATH；空 = 默认 profile）。 */
 		userDataPath?: string;
 	};
+	/** BRD-049：统一任务生命周期监控与反馈（R2 终态离线推送 / R3 委派心跳 / R4 卡住检测）。 */
+	task: {
+		/** R2 终态离线推送总开关（缺省 false——fail-closed opt-in；off = 现状逐字节一致）。 */
+		notifyEnabled: boolean;
+		/** R2 推送目标（缺省回落 wecom.notifyChatid / WECOM_NOTIFY_CHATID，仿 orca.bridgeNotifyChatid 先例）。 */
+		notifyChatid?: string;
+		/** R3 pi 编码委派进度心跳间隔（分钟，缺省 2，钳位 1..60）。 */
+		heartbeatMinutes: number;
+		/** R4 本机长任务无进展检测阈值（分钟，缺省 10，钳位 1..1440）。 */
+		stallMinutes: number;
+	};
 }
 
 function env(name: string, fallback = ""): string {
@@ -978,6 +989,14 @@ export function loadConfig(): AppConfig {
 			// BRD-043 R7②：在途短档轮询（跟踪表非空时生效，清空回落 bridgePollMs；需重启）。
 			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS", "orca", "bridgeActivePollMs", 15_000, 5_000, 60_000),
 			userDataPath: layeredString("MINIPIBOT_ORCA_USER_DATA_PATH", "orca", "userDataPath"),
+		},
+		// BRD-049：统一任务生命周期监控与反馈（task.* 需重启——门禁面语义，不进热键）。
+		// R2 推送默认关（fail-closed opt-in）；heartbeat/stall 为 R3/R4 节奏键。
+		task: {
+			notifyEnabled: layeredBool("MINIPIBOT_TASK_NOTIFY_ENABLED", "task", "notifyEnabled", false),
+			notifyChatid: layeredString("MINIPIBOT_TASK_NOTIFY_CHATID", "task", "notifyChatid"),
+			heartbeatMinutes: layeredIntInRange("MINIPIBOT_TASK_HEARTBEAT_MINUTES", "task", "heartbeatMinutes", 2, 1, 60),
+			stallMinutes: layeredIntInRange("MINIPIBOT_TASK_STALL_MINUTES", "task", "stallMinutes", 10, 1, 1440),
 		},
 	};
 	return config;

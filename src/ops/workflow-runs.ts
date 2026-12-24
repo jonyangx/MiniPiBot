@@ -83,6 +83,11 @@ export interface WorkflowRunStoreOptions {
 	now?: () => number;
 	instance?: string;
 	/** 目录 fsync 注入（测试用）。 */
+	/**
+	 * BRD-049 R2：运行终态回调（仅「非终态 → 终态」的首次结算触发；迟到结算/重放
+	 * 被终态唯一 CAS 拒绝不触发——复用「同终态重放只计一次」模式）。宿主挂离线推送。
+	 */
+	onTerminal?: (run: WorkflowRun) => void;
 }
 
 const EXECUTION_TERMINAL: ReadonlySet<ExecutionState> = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
@@ -98,6 +103,19 @@ export class WorkflowRunStore {
 		this.lockFile = `${options.file}.lock`;
 		this.instance = options.instance ?? `${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
 		this.now = options.now ?? Date.now;
+		this.onTerminal = options.onTerminal;
+	}
+
+	private readonly onTerminal?: (run: WorkflowRun) => void;
+
+	/** 终态回调触发（异常不外抛；宿主推送失败不影响结算）。 */
+	private fireTerminal(run: WorkflowRun): void {
+		if (!this.onTerminal) return;
+		try {
+			this.onTerminal({ ...run });
+		} catch (err) {
+			log.warn("[workflow-runs] terminal callback failed:", (err as Error).message);
+		}
 	}
 
 	/** 读文档：schemaVersion 2 权威；旧格式（仅 jobs[]）原样保留进新结构（不执行新项）。 */
@@ -200,13 +218,15 @@ export class WorkflowRunStore {
 
 	/** 执行状态推进：running 标记 / 取消等非投递结算；终态唯一（迟到事件不覆盖）。 */
 	setExecution(runId: string, execution: ExecutionState, extra?: { summary?: string; failureFacts?: WorkflowRun["failureFacts"]; retryable?: boolean; retryReason?: string; finish?: boolean }): { committed: boolean; busy?: boolean } {
-		type ExecValue = { committed: boolean };
+		type ExecValue = { committed: boolean; settled?: WorkflowRun };
 		const outcome = this.mutate<ExecValue>((doc): { doc: WorkflowStoreDoc; value: ExecValue } => {
 			const run = this.findRun(doc, runId);
 			if (!run) return { doc, value: { committed: false } };
 			if (EXECUTION_TERMINAL.has(run.execution) && EXECUTION_TERMINAL.has(execution)) {
 				return { doc, value: { committed: false } }; // 迟到事件不能改变已结算终态
 			}
+			// BRD-049 R2：仅「非终态 → 终态」的首次结算触发回调（终态唯一 CAS 拒绝重放）。
+			const transitioning = !EXECUTION_TERMINAL.has(run.execution) && EXECUTION_TERMINAL.has(execution);
 			run.execution = execution;
 			run.stateVersion += 1;
 			if (extra?.summary !== undefined) run.summary = extra.summary;
@@ -214,9 +234,10 @@ export class WorkflowRunStore {
 			if (extra?.retryable !== undefined) run.retryable = extra.retryable;
 			if (extra?.retryReason !== undefined) run.retryReason = extra.retryReason;
 			if (extra?.finish || EXECUTION_TERMINAL.has(execution)) run.finishedAt = run.finishedAt ?? this.now();
-			return { doc, value: { committed: true } };
+			return { doc, value: { committed: true, settled: transitioning ? { ...run } : undefined } };
 		});
 		if (outcome.busy) return { committed: false, busy: true };
+		if (outcome.write?.kind === "committed" && outcome.value?.settled) this.fireTerminal(outcome.value.settled);
 		return { committed: outcome.write?.kind === "committed" };
 	}
 
@@ -234,10 +255,13 @@ export class WorkflowRunStore {
 		retryable?: boolean;
 		retryReason?: string;
 	}): { committed: boolean; busy?: boolean } {
-		const outcome = this.mutate((doc) => {
+		type SettleValue = { committed: boolean; settled?: WorkflowRun };
+		const outcome = this.mutate<SettleValue>((doc) => {
 			const run = this.findRun(doc, input.runId);
 			if (!run) return { doc, value: { committed: false } };
 			if (EXECUTION_TERMINAL.has(run.execution)) return { doc, value: { committed: false } };
+			// BRD-049 R2：仅「非终态 → 终态」的首次结算触发回调（终态唯一 CAS 拒绝重放）。
+			const transitioning = EXECUTION_TERMINAL.has(input.execution);
 			run.execution = input.execution;
 			run.finishedAt = this.now();
 			run.stateVersion += 1;
@@ -254,10 +278,11 @@ export class WorkflowRunStore {
 					targetRef: input.targetRef,
 					authorizationRef: input.authorizationRef,
 				};
-			return { doc, value: { committed: true } };
+			return { doc, value: { committed: true, settled: transitioning ? { ...run } : undefined } };
 		});
 		if (outcome.busy) return { committed: false, busy: true };
 		// 终态唯一：迟到结算被 mutator 拒绝（value.committed=false）时不视为已提交。
+		if (outcome.write?.kind === "committed" && outcome.value?.settled) this.fireTerminal(outcome.value.settled);
 		return { committed: outcome.write?.kind === "committed" && outcome.value?.committed === true };
 	}
 
