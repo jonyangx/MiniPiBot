@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { canonicalCommandParts } from "../../tools/bash.ts";
+import { canonicalCommandParts, type CommandParts } from "../../tools/bash.ts";
 import { assessRisk, parseCommandSegments, requiresIndividualApproval, type RiskAssessment } from "../../tools/risk.ts";
 import { log } from "../infra/logger.ts";
 
@@ -38,7 +38,9 @@ export interface TaskEnvelope {
 	id: string;
 	chatKey: string;
 	goal: string;
-	/** 命令族白名单：canonical「exec + 子命令」串（flag 忽略——计划预期命令常带不同 flag）。 */
+	/** 命令族白名单：canonical「exec + 完整位置序列」串（flag 忽略——计划预期命令常带不同 flag；
+	 * F37 BRD-046：候选命令的位置序列须以声明序列为前缀才命中——批准 `npm run build`
+	 * 不再放行 `npm run <任意脚本>`，展示粒度与放行粒度一致）。 */
 	families: string[];
 	/** 路径前缀白名单（realpath 归一，绝对路径）。 */
 	pathPrefixes: string[];
@@ -77,8 +79,9 @@ export class ApprovalEnvelopes {
 	}
 
 	/**
-	 * 计划卡批准后注册信封。expectedCommands 由宿主解析为命令族（exec + 子命令），
-	 * paths realpath 归一为前缀；解析不出任何族 → 返回 undefined（信封不注册，逐条审批）。
+	 * 计划卡批准后注册信封。expectedCommands 由宿主解析为命令族（exec + 完整位置序列，
+	 * F37 BRD-046——族键粒度与审批卡展示的命令粒度一致），paths realpath 归一为前缀；
+	 * 解析不出任何族 → 返回 undefined（信封不注册，逐条审批）。
 	 */
 	register(chatKey: string, plan: TaskPlan, workspaceRoot: string): TaskEnvelope | undefined {
 		const families = new Set<string>();
@@ -86,8 +89,8 @@ export class ApprovalEnvelopes {
 			if (requiresIndividualApproval(assessRisk(parseCommandSegments(expected)))) return undefined;
 			const parts = canonicalCommandParts(expected);
 			if (!parts.exec) continue;
-			// 子命令取第一位置参数（npm run / git commit）；无子命令只有 exec
-			families.add([parts.exec, parts.positional[0] ?? ""].filter(Boolean).join(" "));
+			// F37：完整位置序列入族（npm run build → 「npm run build」）——候选须以声明序列为前缀。
+			families.add([parts.exec, ...parts.positional].filter(Boolean).join(" "));
 		}
 		if (!families.size) return undefined;
 		const prefixes: string[] = [];
@@ -140,8 +143,9 @@ export class ApprovalEnvelopes {
 		for (const seg of segments) {
 			if (!seg.exec || seg.hasSubshell) return undefined;
 			if (seg.tokens.length > MAX_PATH_TOKENS) return undefined;
-			const family = [seg.exec, seg.subcommand ?? ""].filter(Boolean).join(" ");
-			if (!envelope.families.includes(family)) return undefined;
+			// F37：候选段按同一规范化（canonicalCommandParts）取完整位置序列，命中 = 存在声明族
+			// 使候选序列以声明序列为前缀（flag 不参与；声明族无位置参数时候选也不得携带——收紧不扩权）。
+			if (!familyMatches(envelope.families, canonicalCommandParts(seg.raw))) return undefined;
 			// 写重定向目标同样受路径前缀约束（/dev/null 放行）。
 			for (const r of seg.redirects) {
 				if (r.op === "<") continue;
@@ -265,6 +269,23 @@ export interface OrcaTaskEnvelope {
 	createdAt: number;
 	expires: number;
 	hits: number;
+}
+
+/**
+ * F37（BRD-046）族命中判定：同 exec 且候选位置序列以声明位置序列为**前缀**——
+ * `npm run build` 声明族只命中以「npm run build」开头的候选（后续位置参数与 flag 差异
+ * 不阻断：脚本参数追加/纯信息 flag 是计划语境的常态）；声明族无位置参数（如 `ls`）时
+ * 候选也不得携带位置参数（方向恒收紧，不扩权）。
+ */
+function familyMatches(families: string[], candidate: CommandParts): boolean {
+	const candSeq = [candidate.exec, ...candidate.positional].filter(Boolean);
+	return families.some((family) => {
+		const [exec = "", ...declared] = family.split(" ");
+		if (candidate.exec !== exec) return false;
+		if (declared.length === 0) return candSeq.length === 1;
+		if (candSeq.length - 1 < declared.length) return false;
+		return declared.every((token, i) => candSeq[i + 1] === token);
+	});
 }
 
 /** 路径形态 token（信封路径约束用）：含 / \ 或 .. / ~ 且非纯 flag。 */

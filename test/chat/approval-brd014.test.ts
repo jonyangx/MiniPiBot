@@ -37,7 +37,7 @@ test("信封：族/路径前缀注册、命中放行、过期与 /stop 作废（
 	};
 	const envelope = envelopes.register("bot:u:a", plan, ws);
 	assert.ok(envelope, "解析出命令族应注册信封");
-	assert.ok(envelope.families.includes("npm run"), "族 = exec + 子命令（run）");
+	assert.ok(envelope.families.includes("npm run build"), "族 = exec + 完整位置序列（F37 BRD-046 收紧后）");
 	assert.ok(envelope.families.includes("npm test"));
 	assert.ok(envelope.families.some((f) => f.startsWith("ls")), "ls src/ → ls 族");
 	// 命中：同族 + cwd 相等 + 路径 token 落在前缀内
