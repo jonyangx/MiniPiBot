@@ -15,6 +15,7 @@ import { MemoryHistory } from "../chat/memory-history.ts";
 import { resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
 import { ChatRouter } from "../chat/router.ts";
+import { formatTrashStatus } from "../chat/commands-report.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
 import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
 import { ICON, icon } from "../chat/ui.ts";
@@ -33,6 +34,7 @@ import type { GatewayHandle } from "../gateway/index.ts";
 import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
+import { trashStats } from "../infra/trash.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
 import { backendStatusLine } from "../../tools/coding-backend.ts";
 import { sandboxStatusLine } from "../../tools/coding-sandbox.ts";
@@ -434,6 +436,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		codingStatus: (chatKey) => codingTracker.statusLine(chatKey),
 		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
 		gatewayStatus: () => gatewayHandle?.statusLine() ?? "未启用",
+		// UC-010（001-trash-mechanism）：/status Trash 行——trashStats 聚合（API-009）+
+		// formatTrashStatus 单源文案；serve 恒注入，关闭态恒显示（BR-020）。
+		// 失败降级明示（trash 故障不影响 /status 其余行）。
+		trashStatus: async () => {
+			try {
+				return formatTrashStatus(await trashStats({ stateDir: config.stateDir, config: config.delete.trash }));
+			} catch (err) {
+				log.warn("[serve] trashStats failed:", (err as Error).message);
+				return "状态不可用（trashStats 查询失败，详见日志）";
+			}
+		},
 		approvals: (key) => {
 			if (!approvalGate && !approvalEnvelopes && !approvalRules) return undefined;
 			const parts: string[] = [];

@@ -735,14 +735,99 @@ export async function enforceTrashCapacity(ctx: TrashCtx, maxBytes: number, opts
 }
 
 // —— API-009：聚合状态（/status 与 doctor 披露消费；只读；BR-020）——
-export async function trashStats(_ctx: TrashCtx): Promise<TrashStats> {
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+export async function trashStats(ctx: TrashCtx): Promise<TrashStats> {
+	const enabled = ctx.config.enabled && ctx.config.retentionDays > 0; // BR-012：retentionDays=0 语义关闭
+	const entries = await listEntries(ctx, { limit: 100_000 });
+	const lastRestoreAt = readTrashState(ctx.stateDir).lastRestoreAt;
+	return {
+		enabled,
+		retentionDays: ctx.config.retentionDays,
+		entryCount: entries.length,
+		totalBytes: entries.reduce((sum, e) => sum + e.bytes, 0),
+		// 无恢复记录时省略键（undefined 键不过 deepStrictEqual——调用方 `!== undefined` 判定不受影响）
+		...(lastRestoreAt !== undefined ? { lastRestoreAt } : {}),
+	};
 }
 
 // —— API-010：doctor 体检组（可写性/EXDEV 预检/护栏状态；off 明示未启用；BR-010/020）——
-export async function trashDoctorChecks(_config: unknown, _ctx?: unknown): Promise<Array<{ id: string; label: string; status: string; detail: string }>> {
-	// TODO: EXDEV 预检 = 试写探针跨 trash 根与 tmpDir 比对设备号；off → info 单行披露。
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+
+/** doctor 探针注入（测试用；缺省真实 fs.statSync().dev）。 */
+export interface TrashDoctorProbe {
+	devOf?: (p: string) => number | undefined;
+}
+
+type TrashDoctorCheck = {
+	id: string;
+	label: string;
+	status: "ok" | "warn" | "error" | "info";
+	detail: string;
+	suggestion?: string;
+};
+
+export async function trashDoctorChecks(config: TrashCtx, ctx?: TrashDoctorProbe): Promise<TrashDoctorCheck[]> {
+	if (!config.config.enabled || !(config.config.retentionDays > 0)) {
+		// BR-020：off 明示（合法稳态不误报；info 零打扰，orcaDoctorChecks 先例）
+		return [{
+			id: "trash", label: "Trash", status: "info",
+			detail: "删除暂存未启用（delete.trash.enabled=false 或 retentionDays=0；删除为不可逆现状语义，合法稳态）",
+		}];
+	}
+	const checks: TrashDoctorCheck[] = [];
+	const root = trashRootDir(config.stateDir);
+	// trash-dir 可写性（probe mkdir+rm；探测目录即建即清，不留持久痕迹）
+	const probeDir = path.join(root, ".doctor-probe");
+	try {
+		fs.mkdirSync(probeDir, { recursive: true, mode: 0o700 });
+		fs.rmSync(probeDir, { recursive: true, force: true });
+		checks.push({ id: "trash-dir", label: "Trash", status: "ok", detail: `trash 根可写（probe 通过：${root}）` });
+	} catch (err) {
+		checks.push({
+			id: "trash-dir", label: "Trash", status: "error",
+			detail: `trash 根不可写：${(err as Error).message}`,
+			suggestion: "检查 <stateDir>/tmp 的挂载与权限（不可写时 trash 捕获失败——删除按 fail-closed 保留原状，不会退化为物理删除）",
+		});
+	}
+	// trash-exdev 同卷性预检（BR-010）：stateDir 与 tmp 跨卷时捕获自动走复制回退
+	const devOf = ctx?.devOf ?? ((p: string): number | undefined => {
+		try { return fs.statSync(p).dev; } catch { return undefined; }
+	});
+	const devState = devOf(config.stateDir);
+	const devTmp = devOf(path.join(config.stateDir, "tmp"));
+	if (devState === undefined || devTmp === undefined) {
+		checks.push({
+			id: "trash-exdev", label: "Trash", status: "warn",
+			detail: "同卷性探测失败（stat 不可得）——捕获按复制回退语义兜底",
+			suggestion: "检查 <stateDir>/tmp 存在性",
+		});
+	} else if (devState === devTmp) {
+		checks.push({ id: "trash-exdev", label: "Trash", status: "ok", detail: `同卷（rename 直达；dev ${devState}）——EXDEV 预检通过（BR-010）` });
+	} else {
+		log.warn(`[trash] EXDEV 预检：stateDir 与 tmp 跨卷（dev ${devState} vs ${devTmp}）——捕获走复制回退`);
+		checks.push({
+			id: "trash-exdev", label: "Trash", status: "warn",
+			detail: `跨卷（EXDEV；stateDir dev ${devState} ≠ tmp dev ${devTmp}）——捕获自动走复制回退（单条目预算降级 20MB/200 文件，可用性不受影响）`,
+			suggestion: "如需同卷直移，将状态目录与 tmp 置于同一文件系统",
+		});
+	}
+	// trash-capacity：保留期/护栏参数展示（BR-019）+ 占用与余量（BR-013 护栏状态）
+	const maxBytes = config.config.maxTotalMiB > 0 ? config.config.maxTotalMiB * 1024 * 1024 : 0;
+	const entries = await listEntries(config, { limit: 100_000 });
+	const used = entries.reduce((sum, e) => sum + e.bytes, 0);
+	const mib = (bytes: number): string => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+	if (!(maxBytes > 0)) {
+		checks.push({
+			id: "trash-capacity", label: "Trash", status: "ok",
+			detail: `保留 ${config.config.retentionDays} 天 · 容量护栏未设上限（当前 ${entries.length} 条 / 占用 ${mib(used)}）`,
+		});
+	} else {
+		const over = used > maxBytes;
+		checks.push({
+			id: "trash-capacity", label: "Trash", status: over ? "warn" : "ok",
+			detail: `保留 ${config.config.retentionDays} 天 · 容量护栏 ${config.config.maxTotalMiB} MiB（当前占用 ${mib(used)}，余量 ${mib(Math.max(0, maxBytes - used))}）`,
+			...(over ? { suggestion: "护栏已超限：随 tmp 清理按 capturedAt 升序自动驱逐至限额内（BR-013）" } : {}),
+		});
+	}
+	return checks;
 }
 
 // ====== 增量开发注释结束 ======

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel, TurnSession } from "../agent/session.ts";
 import { isFailoverModel } from "../agent/session.ts";
+import type { TrashStats } from "../infra/trash.ts";
 import { ICON } from "./ui.ts";
 import type { CodingAccess, DocsAccess, OrcaCommandAccess, WebAccess } from "./router-resource.ts";
 import type { ThinkingLevelValue } from "../config/config.ts";
@@ -75,6 +76,8 @@ export interface CommandContext {
 	selfRepairStatus?: () => string;
 	/** BRD-015：Gateway 行（各协议监听地址与暴露数）；未注入则该行省略。 */
 	gatewayStatus?: () => string;
+	/** UC-010（001-trash-mechanism）：/status Trash 行（trashStats 聚合；serve 恒注入——关闭态恒显示，BR-020）。 */
+	trashStatus?: () => Promise<string>;
 	/** BRD-014：审批形态行（待批数量/任务信封/放行规则摘要）；未注入或全空时不显示。 */
 	approvals?: (key: string) => string | undefined;
 	/** BRD-011：本会话私有记忆的管理入口（单聊/终端才有；群聊与 trust=none 不注入）。 */
@@ -110,6 +113,25 @@ function fmtDate(ms: number): string {
 	const d = new Date(ms);
 	const p = (n: number): string => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** Trash 行「最近恢复」短格式（MM-DD HH:mm；detail §8 口径）。 */
+function fmtMonthDay(ms: number): string {
+	const d = new Date(ms);
+	const p = (n: number): string => String(n).padStart(2, "0");
+	return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/**
+ * /status Trash 行文案单源（UC-010；BR-020 关闭态恒显示，不做条件隐藏）：
+ * 开启态「启用（保留 N 天 · 当前 X 条 / Y MiB[ · 最近恢复 MM-DD HH:mm]）」；
+ * 关闭态「未启用（删除为不可逆现状语义）」。
+ */
+export function formatTrashStatus(stats: TrashStats): string {
+	if (!stats.enabled) return "未启用（删除为不可逆现状语义）";
+	const mib = `${(stats.totalBytes / (1024 * 1024)).toFixed(1)} MiB`;
+	const restore = stats.lastRestoreAt !== undefined ? ` · 最近恢复 ${fmtMonthDay(stats.lastRestoreAt)}` : "";
+	return `启用（保留 ${stats.retentionDays} 天 · 当前 ${stats.entryCount} 条 / ${mib}${restore}）`;
 }
 
 /**
@@ -250,6 +272,10 @@ export const statusCommand: BotCommand = {
 		// BRD-015：Gateway 对外服务网关（各协议监听地址与暴露数；未启用显示未启用）。
 		if (ctx.gatewayStatus) {
 			lines.push(`Gateway:     ${ctx.gatewayStatus()}`);
+		}
+		// UC-010：Trash 可恢复披露（trashStats API-009 聚合，serve 恒注入；关闭态恒显示——BR-020）。
+		if (ctx.trashStatus) {
+			lines.push(`Trash:      ${await ctx.trashStatus()}`);
 		}
 		// BRD-014 R4/R7/R9：审批形态（待批/信封/规则——Smart Approve 可见性）。
 		if (ctx.approvals) {
