@@ -282,7 +282,7 @@ function transaction<T>(db: DatabaseSync, run: () => T): T {
  * 「sanitizeId 输出无引号」这一跨模块字符集不变量。
  */
 export function ftsPhrase(value: string): string {
-	return `"${value}"`;
+	return `"${value.replaceAll('"', '""')}"`;
 }
 
 function excerpt(text: string, keyword: string): string {
@@ -631,7 +631,7 @@ export class MemoryHistory {
 				WHERE history_fts MATCH ? AND m.scope = ? AND m.ts BETWEEN ? AND ?
 				ORDER BY m.ts DESC, m.id DESC
 				LIMIT 65`,
-			).iterate(`scope:${ftsPhrase(scope)} AND text:"${term.replaceAll('"', '""')}"`, scope, bounds.lo, bounds.hi)
+			).iterate(`scope:${ftsPhrase(scope)} AND text:${ftsPhrase(term)}`, scope, bounds.lo, bounds.hi)
 			: db.prepare(
 				`SELECT m.name, m.start, m.end, m.digest, m.text, s.identity, s.session
 				FROM messages m
