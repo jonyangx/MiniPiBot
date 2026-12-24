@@ -35,6 +35,8 @@ import { clip, DISCOVERY_WINDOW_MS, pickStr, runTrackerTick, settleByMail } from
 import type { OrcaBridgeDiag, OrcaBridgeState, OrcaCliRunner, OrcaPendingAsk, OrcaPendingSettle, OrcaTrackedTask } from "./orca-tracker.ts";
 // BRD-043 R1：CLI 多路径探测回退（单点 resolveOrcaBin）。
 import { resolveOrcaBin } from "./orca-cli-resolve.ts";
+// F14（BRD-047）：输出截断复用 coding-exec runProcess 的 capture 原语（单点，不另造）。
+import { cappedCapture } from "../../tools/coding-exec.ts";
 
 // 被搬出的公开符号在此转口 re-export（消费方 import 路径零改动）。
 export type { OrcaBridgeDiag, OrcaCliRunner, OrcaPendingAsk, OrcaTrackedTask } from "./orca-tracker.ts";
@@ -43,6 +45,13 @@ export { renderAgentWaitCard, renderHeartbeatCard, renderLostCard, renderSettleC
 const STATE_FILE = "orca-bridge.json";
 const SEEN_CAP = 256;
 const CLI_TIMEOUT_MS = 30_000;
+/**
+ * F14（BRD-047）：CLI stdout/stderr 捕获上限。口径取 256KiB——与 orca-status（同一 CLI
+ * 族的 execSync maxBuffer）一致；截断逻辑复用 coding-exec runProcess 的 capture 原语
+ * （cappedCapture 单点）。超限丢弃后续输出并带显式标记——CLI 刷屏不再无界累积耗尽
+ * Pi 内存；超限 JSON 的解析失败错误信息可诊断（此前无界累积静默吃内存）。
+ */
+export const CLI_OUTPUT_CAPTURE_LIMIT = 256 * 1024;
 const BODY_EXCERPT_CHARS = 600;
 /** BRD-041 R2：主动推送 WeCom markdown 保守字节上限（实际硬限 ~4096B，留余量并按行分片不丢选项）。 */
 export const ORCA_CARD_MAX_BYTES = 3_500;
@@ -192,21 +201,32 @@ export function runOrcaCli(opts: { bin: string; userDataPath?: string; timeoutMs
 			signal: AbortSignal.timeout(opts.timeoutMs ?? CLI_TIMEOUT_MS),
 			killSignal: "SIGKILL",
 		});
-		let out = "";
-		let errOut = "";
+		// F14（BRD-047）：stdout/stderr 截断捕获（复用 cappedCapture 原语）——Buffer 累积
+		// 超限即丢弃后续；收尾按截断字节数补显式标记（logger 同款形态），JSON 损坏可诊断。
+		let out = Buffer.alloc(0);
+		let errOut = Buffer.alloc(0);
+		const stdoutState = { received: 0 };
+		const stderrState = { received: 0 };
 		let spawnError: Error | undefined;
 		child.on("error", (e) => { spawnError = e; });
-		child.stdout?.on("data", (d: Buffer) => { out += d.toString("utf8"); });
-		child.stderr?.on("data", (d: Buffer) => { errOut += d.toString("utf8"); });
+		child.stdout?.on("data", (d: Buffer) => { stdoutState.received += d.length; out = cappedCapture(out, d, CLI_OUTPUT_CAPTURE_LIMIT); });
+		child.stderr?.on("data", (d: Buffer) => { stderrState.received += d.length; errOut = cappedCapture(errOut, d, CLI_OUTPUT_CAPTURE_LIMIT); });
 		child.once("close", (code) => {
 			if (spawnError) {
 				const errno = (spawnError as NodeJS.ErrnoException).code;
-				resolve({ ok: false, exitCode: null, stdout: out, stderr: errOut, error: errno === "ENOENT" ? `未找到 orca CLI（${effectiveBin}）` : spawnError.message });
+				resolve({ ok: false, exitCode: null, stdout: decodeCaptured(out, stdoutState), stderr: decodeCaptured(errOut, stderrState), error: errno === "ENOENT" ? `未找到 orca CLI（${effectiveBin}）` : spawnError.message });
 				return;
 			}
-			resolve({ ok: code === 0, exitCode: code, stdout: out, stderr: errOut });
+			resolve({ ok: code === 0, exitCode: code, stdout: decodeCaptured(out, stdoutState), stderr: decodeCaptured(errOut, stderrState) });
 		});
 	});
+}
+
+/** F14（BRD-047）：截断捕获的 Buffer 解码；有丢弃字节时补显式标记（logger 同款形态）。 */
+function decodeCaptured(buf: Buffer, state: { received: number }): string {
+	const text = buf.toString("utf8");
+	const dropped = state.received - buf.length;
+	return dropped > 0 ? `${text}\n…[truncated ${dropped} bytes]` : text;
 }
 
 /** 组装桥轮询用 runner：runOrcaCli 的 JSON 语义封装。 */
