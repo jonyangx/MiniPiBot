@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { snapshotInvalidReason } from "../../tools/coding-backend.ts";
-import { assessRisk, parseCommandSegments, requiresIndividualApproval } from "../../tools/risk.ts";
+import { assessRisk, captureVerdict, parseCommandSegments, parseLiteralDeletionTargets, requiresIndividualApproval } from "../../tools/risk.ts";
 import { familyKey } from "./approval-stats.ts";
+import { snapshotAsTrashEntry, type TrashCtx } from "../infra/trash.ts";
 import { log } from "../infra/logger.ts";
 import { ICON } from "./ui.ts";
 import {
@@ -58,6 +59,55 @@ export function snapshotForUndo(options: ApprovalGateOptions, pending: PendingCo
 		return undefined;
 	}
 }
+
+// ====== 增量修改开始（001-trash-mechanism / T010/T011 批准后入桶拦截）======
+
+/**
+ * [新增] 命令启动前的 trash capture-or-fail 拦截（UC-001；BR-011 fail-closed）。
+ * 返回 undefined = 跳过入桶（off / 非本地后端 / 非字面删除形态 / 非全 recoverable）——
+ * 调用方走现状物理路径（逐字节一致，BR-005/BR-007）。
+ * 返回 ExecutedReply = 已拦截：captured（「删除已完成（可恢复）」）或 failure（「删除失败…目标保留原状」，
+ * tool_error——物理删除绝不发生，BR-011）。
+ * 判定与卡面标注同源（tools/risk.ts parseLiteralDeletionTargets + captureVerdict 单点；
+ * 执行时重算，不信任卡面陈旧结论）。BR-009 双窗：调用方 undo 快照先行，本拦截在其后入桶；
+ * captured 回执由调用方既有 undo 提示逻辑照旧追加 /undo 提示。
+ */
+function trashCaptureIntercept(options: ApprovalGateOptions, pending: PendingCommand, cwd: string): ExecutedReply | undefined {
+	const trash: TrashCtx | undefined = options.trash;
+	if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0) || !(trash.config.roots?.length)) return undefined;
+	if (pending.kind !== "command") return undefined;
+	if (pending.snapshot && pending.snapshot.backend !== "local") return undefined;
+	const targets = parseLiteralDeletionTargets(pending.command, cwd);
+	if (!targets?.length) return undefined;
+	let verdicts: string[];
+	try {
+		verdicts = targets.map((t) => captureVerdict(t, { roots: trash.config.roots!, enabled: true, retentionDays: trash.config.retentionDays, stateDir: trash.stateDir }));
+	} catch (err) {
+		log.warn("[trash] verdict recompute failed, skip capture:", (err as Error).message);
+		return undefined;
+	}
+	if (!verdicts.every((v) => v === "recoverable")) return undefined;
+	try {
+		const entryId = snapshotAsTrashEntry(targets, { subject: pending.chatKey, origin: "approval", workspaceRoot: pending.snapshot?.workspaceRoot }, trash);
+		const days = trash.config.retentionDays;
+		return {
+			reply: `${ICON.ok} 删除已完成（可恢复）：trash 保留 ${days} 天（ID ${entryId}）。`,
+			modelResult: `已将 ${targets.length} 个目标移入 trash（entryId=${entryId}，保留 ${days} 天）；删除已生效，物理删除命令未运行。`,
+			exitCode: 0,
+		};
+	} catch (err) {
+		const reason = (err as Error).message || String(err);
+		log.warn("[trash] approval capture failed, abort deletion (BR-011):", reason);
+		return {
+			reply: `${ICON.warn} 删除失败：trash 暂存写入未成功，目标保留原状（${reason}）。`,
+			modelResult: `trash capture-or-fail 中止（BR-011）：物理删除未执行，目标保留原状。原因：${reason}`,
+			exitCode: 1,
+			terminal: "tool_error",
+		};
+	}
+}
+
+// ====== 增量修改结束 ======
 
 /** R7：编码命令批准/拒绝后记录族统计并检查建议阈值（拒多段/子 shell/非 /dev/null 重定向/高风险/删除/网络）。 */
 export function maybeSuggestRule(options: ApprovalGateOptions, chatKey: string, pending: PendingCommand, approved: boolean): string | undefined {
@@ -121,15 +171,31 @@ export async function executePending(
 				raw = { exitCode: 1, terminal: "tool_error", reply: `${ICON.warn} 审批已通过，但执行上下文已失效，未执行：${snapshotErr}。请让 bot 重新发起该命令（将在当前工作区重新请求审批）。` };
 			} else {
 				undoId = snapshotForUndo(options, pending);
+				// ====== 增量修改开始（001-trash-mechanism / UC-001 界内删除经批准后可恢复执行）======
+				// [修改] 命令启动前接入 trash capture-or-fail（BR-011 fail-closed；undo 快照后、启动前——
+				// BR-009 双窗中 undo 窗口优先，trash 窗口为持久后备）。全字面 recoverable →
+				// snapshotAsTrashEntry 入桶并跳过物理执行；off / 复杂形态 / 非全 recoverable →
+				// undefined 走现状物理路径（逐字节一致，BR-005/BR-007）。capture 失败返回
+				// 「删除失败…目标保留原状」tool_error 回执，绝不退化物理删除（BR-011）。
+				// 失败路径经下方 finally：删除未发生 → undo complete 判定无变化 → 自动 discard（无 undo 提示）。
+				// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
+				// ====== 增量修改结束 ======
+				const trashReply = trashCaptureIntercept(options, pending, pending.snapshot.cwd);
 				try {
-					raw = await options.executeCoding(command, pending.snapshot, pending.waiter?.signal, pending.chatKey);
+					raw = trashReply ?? await options.executeCoding(command, pending.snapshot, pending.waiter?.signal, pending.chatKey);
 				} finally {
 					// A command can change files before returning an error or being interrupted.
 					if (undoId && !options.undo?.complete(undoId)) undoId = undefined;
 				}
 			}
 		} else {
-			raw = await options.execute(command);
+			// ====== 增量修改开始（001-trash-mechanism / T011 / UC-001）======
+			// [修改] options.execute 路径同口径 capture-or-fail（无快照上下文）：cwd 取
+			// resolveWorkspaceRoot(chatKey) ?? stateDir 作为界内性判定基准，口径与上方
+			// executeCoding 分支一致（BR-001 界内边界；BR-011 失败即删除失败；BR-002 保护先行）。
+			// ====== 增量修改结束 ======
+			const trashReply = trashCaptureIntercept(options, pending, options.resolveWorkspaceRoot?.(pending.chatKey) ?? options.stateDir);
+			raw = trashReply ?? await options.execute(command);
 		}
 		const executedReply = typeof raw === "string" ? { reply: raw } : raw;
 		reply = executedReply.reply;

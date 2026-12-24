@@ -434,6 +434,10 @@ export interface ImpactDeps {
 	expand?: (pattern: string, cwd: string) => string[];
 	/** 只读辅助命令（git rev-list 等；默认 execFile，测试可注入）。 */
 	run?: (argv: string[], cwd: string) => Promise<string>;
+	/** 001-trash-mechanism（T012/UC-003）：trash 判定注入（卡面标注；缺省 = off 不追加任何标注——BR-005/BR-007）。 */
+	trashVerdict?: (absPath: string) => CaptureVerdict;
+	/** trash 保留天数（♻ 文案「保留 N 天」用；与 trashVerdict 成对注入）。 */
+	trashRetentionDays?: number;
 }
 
 const IMPACT_SAMPLE = 10;
@@ -535,7 +539,14 @@ export async function impactPreview(command: string, cwd: string, deps: ImpactDe
 			const total = affected.length >= IMPACT_MAX_ENTRIES ? `${IMPACT_MAX_ENTRIES}+` : String(affected.length);
 			const sample = affected.slice(0, IMPACT_SAMPLE).join("、");
 			const more = affected.length > IMPACT_SAMPLE ? `（共 ${total} 项，仅显示前 ${IMPACT_SAMPLE}）` : `（共 ${total} 项）`;
-			return `将影响：${sample}${more}`;
+			const base = `将影响：${sample}${more}`;
+			// ====== 增量修改开始（001-trash-mechanism / T012 / TC-0013 标注一致性）======
+			// [修改] 删除/移动分支尾部拼接 trash 可恢复性标注（trashImpactAnnotation 单点）：
+			// 与执行拦截共用 parseLiteralDeletionTargets + captureVerdict 同源判定——
+			// 绝不出现「标了可恢复却物理删」反例（TC-0013）；off（未注入 trashVerdict）不追加（BR-005）。
+			// ====== 增量修改结束 ======
+			const tail = trashImpactAnnotation(command, cwd, deps);
+			return tail ? `${base} ${tail}` : base;
 		}
 		// git push：待推送提交数（只读查询；无 upstream 等失败静默降级）
 		if (seg.exec === "git" && seg.subcommand === "push") {
@@ -751,6 +762,65 @@ export function captureVerdict(absPath: string, opts: { roots: string[]; enabled
 
 /** 入桶裁决类型（与 src/infra/trash.ts 同名类型一致；risk.ts 不 import trash.ts——依赖方向 trash/上层 → risk 单向）。 */
 export type CaptureVerdict = "recoverable" | "outside-root" | "protected" | "disabled";
+
+// ====== 增量修改开始（001-trash-mechanism / T010/T012 字面删除解析与标注单点）======
+
+/** 拦截白名单：纯移除程序（shred/truncate 是内容破坏非移除、mv/cp 不属删除类——detail §3.3 不拦截）。 */
+const TRASH_DELETION_PROGRAMS = new Set(["rm", "rmdir", "unlink"]);
+
+/**
+ * [新增] 字面删除形态解析（纯函数，零 fs）——snapshotForUndo（approval-exec.ts:20-38）同款保守解析：
+ * 单程序白名单 rm/rmdir/unlink + 短 flag 集 + `--` 透传；含引号/替换/管道/逻辑连接符/glob 一律
+ * undefined（调用方 fail-closed 走现状物理路径）。卡面标注（trashImpactAnnotation）与执行拦截
+ * （approval-exec trashCaptureIntercept）共用本单点——TC-0013「绝不标了可恢复却物理删」的一致性基石。
+ * 返回绝对路径（相对 cwd 归一；不做符号链接归结——逃逸识破由 captureVerdict 负责）。
+ */
+export function parseLiteralDeletionTargets(command: string, cwd: string): string[] | undefined {
+	const trimmed = command.trim();
+	if (!trimmed || !/^[\w.\/ -]+$/.test(trimmed)) return undefined;
+	const [program, ...args] = trimmed.split(/ +/);
+	if (!program || !TRASH_DELETION_PROGRAMS.has(program)) return undefined;
+	const flags = program === "rm" ? /^[rfviR]+$/ : program === "rmdir" ? /^[p]+$/ : /(?!)/; // unlink 无 flag：任何 flag 即拒
+	const targets: string[] = [];
+	let readFlags = true;
+	for (const arg of args) {
+		if (readFlags && arg === "--") { readFlags = false; continue; }
+		if (readFlags && arg.startsWith("-")) {
+			if (!flags.test(arg.slice(1))) return undefined;
+		} else {
+			targets.push(path.resolve(cwd, arg));
+		}
+	}
+	return targets.length ? targets : undefined;
+}
+
+/** 不可恢复标注文案（detail §3.4 口径：界外/解析失败/内容破坏统一最保守表述）。 */
+const TRASH_UNRECOVERABLE_NOTE = "⚠ 含不可恢复成分（物理删除）";
+
+/**
+ * [新增] 卡面可恢复性标注（UC-003；BR-007；TC-0013 标注-执行一致性）：
+ * deps.trashVerdict 未注入 = off → 返回 undefined（不追加任何标注，BR-005/BR-007/EX-008）。
+ * 注入后按最保守汇总：protected 先行 → 全 recoverable → ♻ 保留 N 天；否则 ⚠ 不可恢复。
+ * 判定异常 fail-closed 标不可恢复（宁可错报不可恢复，不可错报可恢复）。
+ */
+export function trashImpactAnnotation(command: string, cwd: string, deps: ImpactDeps = {}): string | undefined {
+	if (!deps.trashVerdict) return undefined;
+	const targets = parseLiteralDeletionTargets(command, cwd);
+	if (!targets) return TRASH_UNRECOVERABLE_NOTE;
+	let verdicts: CaptureVerdict[];
+	try {
+		verdicts = targets.map((t) => deps.trashVerdict!(t));
+	} catch (err) {
+		log.warn("[risk] trash annotation verdict failed:", (err as Error).message);
+		return TRASH_UNRECOVERABLE_NOTE;
+	}
+	if (verdicts.some((v) => v === "protected")) return "⚠ 受保护目标（照常拒绝，不可恢复）";
+	if (verdicts.every((v) => v === "recoverable")) {
+		const days = deps.trashRetentionDays;
+		return days && days > 0 ? `♻ 可恢复：trash 保留 ${days} 天` : TRASH_UNRECOVERABLE_NOTE;
+	}
+	return TRASH_UNRECOVERABLE_NOTE;
+}
 
 // ====== 增量修改结束 ======
 

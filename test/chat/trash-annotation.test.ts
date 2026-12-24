@@ -65,7 +65,7 @@ function makeGate(stateDir: string, over: GateOverrides = {}): ApprovalGate {
 		executeCoding: over.executeCoding,
 		undo: over.undo,
 		resolveWorkspaceRoot: over.resolveWorkspaceRoot,
-		...over.trash,
+		trash: over.trash,
 	} as ApprovalGateOptions;
 	return new ApprovalGate(options);
 }
@@ -259,7 +259,12 @@ test("T010 off 恒等：未配置 trash 时物理路径逐字节现状（BR-005/
 	const coding: string[] = [];
 	const gate = makeGate(stateDir, {
 		undo: new ApprovalUndoStore({ stateDir }),
-		executeCoding: async (c) => { coding.push(c); return `ran:${c}`; },
+		// 物理执行器仿真：真实删除目标（off 态现状 = 物理删除发生）
+		executeCoding: async (c) => {
+			coding.push(c);
+			fs.rmSync(path.join(ws, "a.txt"), { force: true, recursive: true });
+			return `ran:${c}`;
+		},
 	});
 	await gate.request(meta, "rm a.txt", { snapshot: { workspaceRoot: ws, cwd: ws, backend: "local", timeoutMs: 1000 } });
 	const reply = await gate.handleText(meta, "/approve");
@@ -369,9 +374,12 @@ test("T014 卡面结构回归：标注是唯一差异，其余逐字节一致（
 	assert.ok(cardOff?.includes("标记原因") && cardOff?.includes("/approve"), "off 态卡面基线");
 	assert.ok(!cardOff?.includes("可恢复"), "off 态卡面无任何可恢复字样（EX-008）");
 	assert.ok(cardOn?.includes("♻ 可恢复：trash 保留 7 天"), "on 态卡面含标注");
+	// 审批 ID 为随机 UUID——归一后再比较（标注是唯一实质差异）
+	const uuid = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g;
+	const normalize = (card: string | null): string => (card ?? "").replace(uuid, "UUID");
 	assert.equal(
-		cardOn?.replace(" ♻ 可恢复：trash 保留 7 天", ""),
-		cardOff,
+		normalize(cardOn).replace(" ♻ 可恢复：trash 保留 7 天", ""),
+		normalize(cardOff),
 		"除标注追加外卡面逐字节一致（riskLine 仅透传，T013）",
 	);
 });
