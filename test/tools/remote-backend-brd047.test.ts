@@ -60,3 +60,54 @@ test("F23 RED：authorizedDir 携带 shell 元字符不得注入额外命令", a
 	await loginShellParse(wrapped);
 	assert.ok(!fs.existsSync(bomb), "目录名中的元字符不得逃逸为额外命令（旧实现注入成功创建 bomb）");
 });
+
+/* ---------------- F24：transport 路径收口与转义 ---------------- */
+
+/** 捕获远端命令串的桩 runner（恒成功，供断言检查产生的远端命令形态）。 */
+function capturingBackend(config: RemoteConfig): { transport: ReturnType<ReturnType<typeof createSshRemoteBackend>["transport"]>; calls: string[] } {
+	const calls: string[] = [];
+	const backend = createSshRemoteBackend({
+		config,
+		runner: async (argv) => {
+			calls.push(argv.at(-1) ?? "");
+			return { code: 0, stdout: "content", stderr: "" };
+		},
+	});
+	return { transport: backend.transport(), calls };
+}
+
+test("F24 RED：transport 越界路径拒绝（绝对路径与 .. 穿越收口到授权目录）", async () => {
+	const { transport, calls } = capturingBackend(baseConfig("/srv/ws"));
+	await assert.rejects(transport.readFile("/etc/passwd"), /越出授权目录/, "绝对路径越界读拒绝");
+	await assert.rejects(transport.writeFile("/etc/evil.txt", Buffer.from("x")), /越出授权目录/, "绝对路径越界写拒绝");
+	await assert.rejects(transport.list("/etc"), /越出授权目录/, "绝对路径越界列举拒绝");
+	await assert.rejects(transport.stat("/etc/passwd"), /越出授权目录/, "绝对路径越界 stat 拒绝");
+	await assert.rejects(transport.readFile("../../etc/passwd"), /越出授权目录/, ".. 穿越拒绝");
+	await assert.rejects(transport.readFile("a/../../evil"), /越出授权目录/, "相对段穿越拒绝");
+	assert.equal(calls.length, 0, "越界路径绝不产生远端调用");
+});
+
+test("F24 正反两路：授权目录内相对/绝对路径不误拒（放行面不扩大）", async () => {
+	const { transport, calls } = capturingBackend(baseConfig("/srv/ws"));
+	await transport.readFile("rel.txt"); // 相对路径 → 解析到授权目录
+	await transport.readFile("/srv/ws/sub/a.txt"); // 授权目录内绝对路径 → 允许
+	await transport.writeFile("/srv/ws/new.txt", Buffer.from("x"));
+	await transport.list(""); // 空路径 → 授权目录本身
+	await transport.stat("rel.txt");
+	assert.ok(calls.some((c) => c.includes("/srv/ws/rel.txt")), "相对路径解析到授权目录");
+	assert.ok(calls.some((c) => c.startsWith("cat ") && c.includes("/srv/ws/sub/a.txt")), "授权目录内绝对路径不误拒");
+	assert.ok(calls.some((c) => c.startsWith("tee ") && c.includes("/srv/ws/new.txt")), "写入路径解析到授权目录");
+	assert.ok(calls.some((c) => c.startsWith("find ") && c.includes("/srv/ws")), "空路径按授权目录本身展开");
+});
+
+test("F24 RED：路径含 shell 元字符经 shlex 转义（双引号上下文注入面收口）", async () => {
+	const { transport, calls } = capturingBackend(baseConfig("/srv/ws"));
+	await transport.writeFile('dir"/etc/boom.txt', Buffer.from("x"));
+	await transport.readFile("a$b.txt");
+	const tee = calls.find((c) => c.startsWith("tee ")) ?? "";
+	const cat = calls.find((c) => c.startsWith("cat ")) ?? "";
+	assert.ok(tee.startsWith("tee '"), `tee 目标须单引号包裹（旧实现双引号可被 " 逃逸）：${tee}`);
+	assert.ok(tee.includes(`'/srv/ws/dir"/etc/boom.txt'`), "双引号元字符原样封在单引号内");
+	assert.ok(cat.startsWith("cat '"), `cat 目标须单引号包裹：${cat}`);
+	assert.ok(cat.includes(`'/srv/ws/a$b.txt'`), "$ 不展开（单引号封死）");
+});
