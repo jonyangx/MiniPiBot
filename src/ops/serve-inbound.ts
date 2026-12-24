@@ -29,6 +29,7 @@ import type { HookPayload } from "./hooks.ts";
 import { parseSystemCommand, parseTrashCommand, renderTrashListReply, renderTrashRestoreReply, renderTrashSummaryReply, systemCommandReply, type OpsDeps } from "./ops.ts";
 import { listEntries, restoreEntry } from "../infra/trash.ts";
 import type { WorkflowScheduler } from "./workflow-scheduler.ts";
+import { parseTasksCommand, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
 
 export interface InboundDeps {
 	config: AppConfig;
@@ -41,6 +42,8 @@ export interface InboundDeps {
 	clarify?: ClarifyService;
 	/** BRD-040 R2：实时在途 `/code` 任务表（运行期只读旁路 + /stop 中止后台任务）。 */
 	codingTracker?: ActiveCodingTracker;
+	/** BRD-049 R1：/tasks 宿主直答的五域只读聚合数据源。 */
+	tasksStatus?: TasksStatusDeps;
 	workflows?: WorkflowScheduler;
 	workOrders?: TaskWorkOrders;
 	selfRepair?: SelfRepairManager;
@@ -70,7 +73,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 }> {
 	const {
 		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify, codingTracker,
-		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
+		tasksStatus, workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
 	} = deps;
 
@@ -252,6 +255,23 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 						log.warn("[ops] /trash restore failed:", error);
 						return `${ICON.error} 恢复失败：${readableError(error).slice(0, 200)}`;
 					}
+				}
+			}
+			// BRD-049 R1：/tasks 宿主直答（不经模型；仅单聊管理员——与 /trash 同款 admins
+			// 判定 = env ∪ pairings.json）。五域只读聚合：本机编码 / shell_task / orca /
+			// workflow / 定时任务；`/tasks <域>` 下钻单域详情。渲染单点在 tasks-status.ts
+			// （parseTasksCommand / renderTasksOverview / renderTasksDomain）——服务忙时
+			// 同样直答（在途任务正是要看的东西）。
+			{
+				const tasksCommand = parseTasksCommand(m.text);
+				if (tasksCommand) {
+					if (m.isGroup) return `${ICON.warn} /tasks 仅单聊管理员可用。`;
+					const tasksAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					if (!tasksAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看在途任务总览。`;
+					if (!tasksStatus) return `${ICON.warn} 当前服务形态未接入任务聚合（/tasks 不可用）。`;
+					if (tasksCommand.kind === "help") return `${ICON.info} ${TASKS_USAGE}`;
+					if (tasksCommand.kind === "domain") return renderTasksDomain(tasksStatus, tasksCommand.domain);
+					return renderTasksOverview(tasksStatus);
 				}
 			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。

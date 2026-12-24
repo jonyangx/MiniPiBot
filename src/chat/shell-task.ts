@@ -155,6 +155,25 @@ export class ShellTaskStore {
 		return records;
 	}
 
+	/**
+	 * BRD-049 R1：全部在途任务（无终态 outcome）——/tasks 管理员聚合用（跨主体，
+	 * 仅单聊管理员宿主命令消费；模型侧无此入口）。只读现读，不新增状态存储。
+	 */
+	listInFlight(): ShellTaskRecord[] {
+		const dir = path.join(this.stateDir, "shell-tasks");
+		let entries: string[];
+		try { entries = fs.readdirSync(dir); } catch { return []; }
+		const records: ShellTaskRecord[] = [];
+		for (const entry of entries.sort().reverse()) {
+			if (!entry.endsWith(".json")) continue;
+			try {
+				const parsed: unknown = JSON.parse(fs.readFileSync(path.join(dir, entry), "utf8"));
+				if (isRecord(parsed) && parsed.outcome === undefined) records.push(parsed);
+			} catch { /* 损坏记录跳过 */ }
+		}
+		return records;
+	}
+
 	/** fail-open 持久化：写失败仅记日志（AC5：结果存储不可用不触发重跑、不阻塞结论）。 */
 	save(record: ShellTaskRecord): void {
 		record.updatedAt = this.now();

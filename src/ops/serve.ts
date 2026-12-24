@@ -21,7 +21,7 @@ import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
-import { ActiveCodingTracker, startCodingWatcher } from "../chat/coding-tracker.ts";
+import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
@@ -45,6 +45,11 @@ import { buildChatRouter } from "./serve-router.ts";
 import { buildShutdown } from "./serve-shutdown.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
+import { TaskNotify, terminalBadge } from "./task-notify.ts";
+import type { TasksStatusDeps } from "./tasks-status.ts";
+import { CodingTaskStore } from "../chat/coding-task-store.ts";
+import { codingJobs } from "../../tools/job-process.ts";
+import { OUTCOME_LABELS } from "../chat/shell-task.ts";
 import { recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript, writePidFile } from "./service.ts";
 import { confirmPendingUpdateBoot, rollbackPendingUpdateBoot } from "./update-recovery.ts";
 
@@ -285,7 +290,27 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		notify: notifyChat,
 	});
 
-	const bg = buildBackgroundServices({ config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution: skillEvolution });
+	// BRD-049 R2：任务终态离线推送双通道（task.notifyEnabled 缺省 false——off 与现状
+	// 逐字节一致零推送）。各域终态单写点挂同一服务：会话回注恒有之外追加可选推送，
+	// 去重键 + 各域终态唯一 CAS 双保险（同终态只推一次）；推送失败不阻塞结算。
+	const taskNotify = new TaskNotify({
+		config,
+		push: client ? (chatid, text) => client.pushMarkdown(chatid, text) : undefined,
+	});
+	const bg = buildBackgroundServices({
+		config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution: skillEvolution,
+		// BRD-049 R2：workflow 运行终态 → 离线推送（WorkflowRunStore 终态唯一 CAS 恰一次）。
+		onRunTerminal: (run) => {
+			void taskNotify.notify({
+				domain: "workflow",
+				key: `workflow:${run.id}:${run.execution}`,
+				badge: terminalBadge("workflow", run.execution === "succeeded"),
+				label: `任务 ${run.jobId}`,
+				keyline: `${run.execution} · 运行 ${run.phase} · 用时 ${formatCodingElapsed((run.finishedAt ?? Date.now()) - run.startedAt)}`,
+				originChatKey: `${run.botId}:u:${run.owner}`,
+			});
+		},
+	});
 	const { workflowManager, scheduler, workflows, jobsInFlight } = bg;
 
 	// BRD-034：引擎交互澄清服务（ask_user 卡片 + 同步等待 + 答复路由）。
@@ -364,7 +389,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		workOrders, selfRepair,
 		corrections, skillReflection, skillEvolution, taskReflection, shellTaskStore,
 		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
-		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager,
+		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager,
 		gatewayStatusLine: () => gatewayHandle?.statusLine() ?? "未启用",
 		// UC-010（001-trash-mechanism）：/status Trash 行——trashStats 聚合（API-009）+
 		// formatTrashStatus 单源文案；serve 恒注入，关闭态恒显示（BR-020）。
@@ -383,9 +408,46 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	approval.restoreOnBoot();
 	// BRD-029：Shell 任务终态 → 证据桥（重放同一终态只计一次；store 内进程内去重）。
-	approval.shellTaskStore.onTerminal = (record) => taskReflection.recordShellTask(record);
+	// BRD-049 R2：同一终态单写点追加离线推送（shell 域——终态徽章 + 目标 + 关键数值 + 续查指引）。
+	approval.shellTaskStore.onTerminal = (record) => {
+		taskReflection.recordShellTask(record);
+		if (record.outcome) {
+			void taskNotify.notify({
+				domain: "shell",
+				key: `shell:${record.id}:${record.outcome}`,
+				badge: terminalBadge("shell", record.outcome === "verified"),
+				label: record.goal.slice(0, 60),
+				keyline: `${OUTCOME_LABELS[record.outcome]} · 任务 ${record.id}`,
+				originChatKey: record.chatKey,
+			});
+		}
+	};
+	// BRD-049 R2：后台作业终态 → 离线推送（settle 先落定者胜恰一次；job 域）。
+	// 纪律：推送内容绝不含命令原文/脚本/输出——label 只给作业 ID，脱敏命令摘要仅进日志。
+	codingJobs(config).onTerminal = (settled) => {
+		log.info("[task-notify] job terminal", { jobId: settled.jobId, status: settled.status, cmd: settled.commandDisplay });
+		void taskNotify.notify({
+			domain: "job",
+			key: `job:${settled.jobId}`,
+			badge: terminalBadge("job", settled.status === "succeeded"),
+			label: `作业 ${settled.jobId}`,
+			keyline: `终态 ${settled.status} · exit ${settled.exitCode ?? "?"} · 用时 ${formatCodingElapsed(settled.endedAt - settled.startedAt)}`,
+			originChatKey: settled.chatKey,
+		});
+	};
 	notifyRecoveredApprovals = approval.notifyRecovered;
 	gatewayHandle = await bg.startGateway();
+
+	// BRD-049 R1：/tasks 统一在途任务视图——五域数据源窄接口（既有单点现读，
+	// 只读聚合不新增状态存储；跨主体仅限单聊管理员宿主命令消费）。
+	const tasksStatus: TasksStatusDeps = {
+		config,
+		coding: codingTracker,
+		codingRecords: new CodingTaskStore({ config }),
+		shell: shellTaskStore,
+		workflow: workflowManager,
+		jobs: scheduler,
+	};
 
 	const inbound = await startInboundChannel({
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
@@ -396,6 +458,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		clarify,
 		// BRD-040 R2：只读监控旁路（`/code status` 与 `/status` 不等待队列）。
 		codingTracker,
+		// BRD-049 R1：/tasks 宿主直答数据源（五域只读聚合）。
+		tasksStatus,
 		restart, opsInFlight,
 		isStopping: () => stopping,
 		isCandidateBoot: () => candidateStateDir !== undefined,

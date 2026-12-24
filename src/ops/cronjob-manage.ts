@@ -4,6 +4,7 @@ import { nextWorkflowRun, parseScheduleRequest, type WorkflowContext } from "./w
 import { validateResultChecks, type ResultCheck } from "./task-acceptance.ts";
 import { ICON } from "../chat/ui.ts";
 import { WorkflowRunStore, type WorkflowRun } from "./workflow-runs.ts";
+import type { WorkflowTaskOverview } from "./tasks-status.ts";
 import { log } from "../infra/logger.ts";
 
 /**
@@ -118,6 +119,8 @@ export interface WorkflowManagerDeps {
 	pinSkill?: (chatKey: string, pin: { name: string; version: string }, workflowId: string) => Promise<void>;
 	unpinSkill?: (chatKey: string, pin: { name: string; version: string }, workflowId: string) => Promise<void>;
 	instance?: string;
+	/** BRD-049 R2：运行终态回调（透传 WorkflowRunStore.onTerminal；宿主挂离线推送）。 */
+	onRunTerminal?: (run: WorkflowRun) => void;
 }
 
 function digestOfParts(parts: unknown[]): string {
@@ -143,12 +146,33 @@ export class WorkflowManager {
 	constructor(deps: WorkflowManagerDeps) {
 		this.deps = deps;
 		this.now = deps.now ?? Date.now;
-		this.runs = new WorkflowRunStore({ file: deps.stateDir ? `${deps.stateDir}/scheduled-workflows.json` : "scheduled-workflows.json", now: this.now, instance: deps.instance });
+		this.runs = new WorkflowRunStore({ file: deps.stateDir ? `${deps.stateDir}/scheduled-workflows.json` : "scheduled-workflows.json", now: this.now, instance: deps.instance, onTerminal: deps.onRunTerminal });
 	}
 
 	/** 运行存储（宿主恢复/投递钩子共用同一实例与文件）。 */
 	get runStore(): WorkflowRunStore {
 		return this.runs;
+	}
+
+	/**
+	 * BRD-049 R1：/tasks workflow 域只读概览（现读 runStore，不新增状态存储）。
+	 * 范围：本 botId 的 active 任务与在途运行（claimed/running）。
+	 */
+	overview(): WorkflowTaskOverview {
+		const doc = this.runs.load();
+		const mine = (doc.managedJobs ?? []).map((raw) => raw as unknown as ManagedWorkflow)
+			.filter((w) => w.botId === this.deps.botId);
+		const active = mine.filter((w) => w.status === "active");
+		const inflightRuns = this.runs.listRuns()
+			.filter((run) => run.botId === this.deps.botId && (run.execution === "claimed" || run.execution === "running"))
+			.map((run) => ({ jobId: run.jobId, runId: run.id, execution: run.execution, startedAt: run.startedAt }));
+		return {
+			activeCount: active.length,
+			inflightRuns,
+			nextRuns: active
+				.map((w) => ({ jobId: w.id, nextAt: w.nextAt }))
+				.sort((a, b) => a.nextAt - b.nextAt),
+		};
 	}
 
 	private validateScope(scope: WorkflowManageScope, input: WorkflowManageInput): string | undefined {

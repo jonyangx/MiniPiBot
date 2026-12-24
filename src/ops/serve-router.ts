@@ -66,6 +66,8 @@ export interface ChatRouterDeps {
 	/** BRD-040：在途编码注册表与主动推送回调。 */
 	codingTracker: ActiveCodingTracker;
 	codingPush?: (chatKey: string, text: string) => Promise<void>;
+	/** BRD-049 R2：编码终态离线推送（serve 注入 TaskNotify；缺省不注入零推送）。 */
+	taskNotify?: import("./task-notify.ts").TaskNotify;
 	/** BRD-038/041/043：orca 桥与派发预评估。 */
 	orcaBridge: OrcaBridgeHandle | null;
 	orcaPreflightAsk: (spec: string, agent: string | undefined) => Promise<OrcaPreflightVerdict | undefined>;
@@ -84,7 +86,7 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		config, runtime, appVersion, client, emitHook, approvalGate, approvalEnvelopes, approvalRules,
 		registerWorkspace, workOrders, selfRepair, corrections, skillReflection, skillEvolution, taskReflection,
 		shellTaskStore, memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
-		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, trashStatus, resolveAttachmentImage,
+		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, trashStatus, resolveAttachmentImage,
 	} = deps;
 	return new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
@@ -168,6 +170,8 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 				// BRD-040 R1/R7：在途编码任务实时注册表 + 后台主动推送回调。
 				codingTracker,
 				codingPush,
+				// BRD-049 R2：编码终态离线推送（会话回注之外的可选通道；缺省不注入零推送）。
+				codingNotify: taskNotify ? (evt) => void taskNotify.notify({ domain: "coding", ...evt }) : undefined,
 				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
 				correctionLearning: corrections,
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",

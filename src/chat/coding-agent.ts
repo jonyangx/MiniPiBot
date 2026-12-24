@@ -101,6 +101,17 @@ export interface PiCodingAgentDeps {
 	experience?: { observeTask(ctx: { chatKey: string; projectRoot: string; taskSource: string; goal: string; verification: string; changedFiles?: string[]; correctionRules?: string[] }): void };
 	/** BRD-040 R1：实时在途编码任务注册表（undefined = 不登记，测试/离线零开销）。 */
 	tracker?: import("./coding-tracker.ts").ActiveCodingTracker;
+	/** BRD-049 R2：编码终态离线推送事件（宿主注入；终态单写点触发恰一次，fail-open）。 */
+	notify?: (evt: CodingTaskNotifyEvent) => void;
+}
+
+/** BRD-049 R2：编码终态离线推送事件（label/keyline 已脱敏摘要；key 同终态只推一次）。 */
+export interface CodingTaskNotifyEvent {
+	key: string;
+	badge: string;
+	label: string;
+	keyline: string;
+	originChatKey?: string;
 }
 
 /* ---------------- 方案一：skill 流程正文宿主注入（严格按 ease skill 走流程） ---------------- */

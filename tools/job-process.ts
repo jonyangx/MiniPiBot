@@ -45,12 +45,34 @@ export interface JobRecord {
 	exitCode: number | null;
 	startedAt: number;
 	endedAt?: number;
+	/** BRD-049 R4：最近一次输出/状态活动时刻（卡住检测基准；每 chunk 推进）。 */
+	lastActivityAt: number;
 	/** OP-4：submit 调用的 callId（审计映射：doctor --tool-audit <submitCallId> 可对账）。 */
 	submitCallId?: string;
 	droppedBytes: number;
 	truncated: boolean;
 	artifactId?: string;
 	stdinOpen: boolean;
+}
+
+/** BRD-049 R2：作业终态信息（settle 时回调；chatKey 供推送目标解析，commandDisplay 已脱敏）。 */
+export interface JobSettledInfo {
+	jobId: string;
+	status: JobStatus;
+	exitCode: number | null;
+	startedAt: number;
+	endedAt: number;
+	chatKey: string;
+	commandDisplay: string;
+}
+
+/** BRD-049 R4：卡住检测行（无输出/无状态变化 ≥N 分钟的 running 作业）。 */
+export interface StalledJob {
+	jobId: string;
+	chatKey: string;
+	commandDisplay: string;
+	startedAt: number;
+	lastActivityAt: number;
 }
 
 export interface JobProcessOptions {
@@ -117,6 +139,8 @@ export function sweepCodingJobs(config: AppConfig): void {
 export class JobRegistry {
 	private closing = false;
 	private readonly options: JobProcessOptions;
+	/** BRD-049 R2：终态回调（settle 先落定者胜触发恰一次；宿主挂离线推送）。 */
+	onTerminal?: (settled: JobSettledInfo) => void;
 	/** spawnJob 的 record 字面量需与此内部类型一致（child/outFd/drain/timer 以 undefined 起始后赋值）。 */
 	private readonly jobs = new Map<string, JobRecord & {
 		child?: ChildProcess;
@@ -292,6 +316,7 @@ export class JobRegistry {
 			status: "running" as JobStatus,
 			exitCode: null as number | null,
 			startedAt: this.now(),
+			lastActivityAt: this.now(),
 			droppedBytes: 0,
 			truncated: false,
 			stdinOpen: true,
@@ -362,6 +387,8 @@ export class JobRegistry {
 				check.onData?.(chunk);
 				return;
 			}
+			// BRD-049 R4：输出即活动——每 chunk 推进卡住检测基准（「无输出/无状态变化」判定）。
+			record.lastActivityAt = this.now();
 			// 环形缓冲：保留最近 ringBufferBytes，丢弃计数可查。
 			// F28（BRD-047）：预分配固定容量 + 写入偏移轮转，append 只搬运新 chunk 本身——
 			// 旧实现每 chunk Buffer.concat([ring, chunk]) 全量拷贝，高频小 chunk 输出
@@ -432,13 +459,28 @@ export class JobRegistry {
 	}
 
 	/** 唯一终态 CAS：finalSettled 先落定者胜；释放进程句柄与输出 fd（槽数归 0）。 */
-	private settle(record: { finalSettled: boolean; status: JobStatus } & JobRecord & { child?: ChildProcess; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout; tempFile?: string; failureReason?: string }, status: JobStatus, exitCode: number | null): void {
+	private settle(record: { finalSettled: boolean; status: JobStatus } & JobRecord & { child?: ChildProcess; chatKey: string; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout; tempFile?: string; failureReason?: string }, status: JobStatus, exitCode: number | null): void {
 		if (record.finalSettled) return;
 		record.finalSettled = true;
 		record.status = status;
 		record.exitCode = exitCode;
 		record.endedAt = this.now();
+		record.lastActivityAt = record.endedAt;
 		record.stdinOpen = false;
+		// BRD-049 R2：终态回调（先落定者胜 CAS 保证恰一次——同终态重放不重复触发）。
+		try {
+			this.onTerminal?.({
+				jobId: record.jobId,
+				status,
+				exitCode,
+				startedAt: record.startedAt,
+				endedAt: record.endedAt,
+				chatKey: record.chatKey,
+				commandDisplay: record.commandDisplay,
+			});
+		} catch (err) {
+			log.warn("[jobs] terminal callback failed:", (err as Error).message);
+		}
 		if (record.timer) clearTimeout(record.timer);
 		if (record.drain) clearTimeout(record.drain);
 		record.child = undefined;
@@ -454,11 +496,43 @@ export class JobRegistry {
 	}
 
 	/** 归属校验：ownerScope 不相等 → 统一安全回执（0 数据）。 */
-	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ringBuf: Buffer; ringLen: number; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; commandDisplay: string; tempFile?: string; failureReason?: string } } | { error: string } {
+	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ringBuf: Buffer; ringLen: number; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; chatKey: string; commandDisplay: string; tempFile?: string; failureReason?: string } } | { error: string } {
 		this.sweepExpired();
 		const record = this.jobs.get(jobId);
 		if (!record || record.ownerScope !== ownerScope) return { error: UNAUTHORIZED_JOB_REPLY };
 		return { record };
+	}
+
+	/** BRD-049 R4：作业是否仍在 running（提醒标记回收用；不存在的作业返回 false）。 */
+	isRunning(jobId: string): boolean {
+		const record = this.jobs.get(jobId);
+		return Boolean(record && record.status === "running" && !record.finalSettled);
+	}
+
+	/** BRD-049 R4：作业最近活动时刻（提醒标记复位判定；不存在的作业返回 0）。 */
+	lastActivityAtOf(jobId: string): number {
+		return this.jobs.get(jobId)?.lastActivityAt ?? 0;
+	}
+
+	/**
+	 * BRD-049 R4：卡住检测——running 作业「无输出/无状态变化 ≥quietMs」列出（不自动终止；
+	 * 宿主 sweeper 据此推提醒卡，同任务一次、恢复活动即复位）。只读现读，零副作用。
+	 */
+	stalledJobs(quietMs: number, now: number = this.now()): StalledJob[] {
+		const out: StalledJob[] = [];
+		for (const record of this.jobs.values()) {
+			if (record.status !== "running" || record.finalSettled) continue;
+			if (now - record.lastActivityAt >= quietMs) {
+				out.push({
+					jobId: record.jobId,
+					chatKey: record.chatKey,
+					commandDisplay: record.commandDisplay,
+					startedAt: record.startedAt,
+					lastActivityAt: record.lastActivityAt,
+				});
+			}
+		}
+		return out;
 	}
 
 	status(jobId: string, ownerScope: string): string {
