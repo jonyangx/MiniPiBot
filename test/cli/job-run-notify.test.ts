@@ -17,10 +17,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { drainCliOutput, exitAfterJobNotify } from "../../src/cli/commands/config.ts";
 
-const CONFIG_TS = path.resolve(fileURLToPath(import.meta.dirname), "../../src/cli/commands/config.ts");
+const CONFIG_TS = path.resolve(import.meta.dirname, "../../src/cli/commands/config.ts");
 
 /** 源码切片：从函数声明到下一顶层标记（runJobNow → 钩子分节；runJobRun → commands 表）。 */
 function sourceSlice(startMarker: string, endMarker: string): string {
