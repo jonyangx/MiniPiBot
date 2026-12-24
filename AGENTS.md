@@ -18,7 +18,7 @@ MiniPiBot：基于 **pi coding agent SDK** 的、面向**树莓派**长期运行
 
 ## Pi Agent 基础
 
-依赖 `@earendil-works/pi-coding-agent`（开发依赖与私有运行时清单均锁定 1.10.0）。集成方式：完整 SDK headless 进程内嵌：
+依赖 `@earendil-works/pi-coding-agent`（开发依赖与私有运行时清单均锁定 1.11.0）。集成方式：完整 SDK headless 进程内嵌：
 
 ```typescript
 import { createAgentSession } from "@earendil-works/pi-coding-agent";
@@ -292,7 +292,7 @@ const { session } = await createAgentSession();
 
 | 能力 | 方案 | 说明 |
 |---|---|---|
-| 跨会话 memory | `@amaster.ai/pi-memory@0.1.47`（Mode 2 宿主控制） | 不换 pi-memory@0.4.2：extension 单例无 per-scope、qmd 依赖外部二进制、hook 注入与最小装配冲突 |
+| 跨会话 memory | `@amaster.ai/pi-memory@0.1.47`（Mode 2 宿主控制） | 不换 pi-memory@0.4.2：extension 单例无 per-scope、qmd 依赖外部二进制、hook 注入与最小装配冲突；**0.1.48 暂缓**：其新传递依赖 @amaster.ai/pi-shared@0.1.48 内网镜像未同步（2026-12-24 实发 E404），镜像同步后随 pi 升版窗口一起升 |
 | compaction | SDK 内建 | `createSessionSettings` 单源；短会话靠 dispose，compaction 仅兜底 |
 | Session 管理 | SDK 内建 + 宿主路由 | 聊天 continueRecent JSONL + TTL dispose；定时任务 inMemory 即用即弃 |
 | 权限 | 自研白名单 | pi-permission-system 评估后未引入（headless 下 ask 降级全拒、allow/deny 等价但更重） |
