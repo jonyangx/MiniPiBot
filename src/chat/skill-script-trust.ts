@@ -295,8 +295,12 @@ export function parseSkillFrontmatter(text: string): { name?: string; descriptio
 	for (const line of text.slice(3, end).split("\n")) {
 		const m = /^([\w-]+):\s*(.*)$/.exec(line.trim());
 		if (!m) continue;
-		if (m[1] === "name" && !out.name) out.name = m[2].trim();
-		if (m[1] === "description" && !out.description) out.description = m[2].trim();
+		// 捕获组 (key)(value) 非可选：匹配成功必为 string；undefined 为不可达防御分支（跳过该行）。
+		const key = m[1];
+		const value = m[2];
+		if (key === undefined || value === undefined) continue;
+		if (key === "name" && !out.name) out.name = value.trim();
+		if (key === "description" && !out.description) out.description = value.trim();
 	}
 	return out;
 }

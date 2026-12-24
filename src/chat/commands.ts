@@ -96,7 +96,8 @@ const codeCommand: BotCommand = {
 		].join("\n");
 		const sub = CODE_SUBCOMMAND.exec(body);
 		if (sub) {
-			const [, verb, rawArg = ""] = sub;
+			// 捕获组 (verb) 非可选且外层 if (sub) 已判匹配成功 ⇒ 必为 string；= "" 仅为类型面收窄（不可达分支）。
+			const [, verb = "", rawArg = ""] = sub;
 			const arg = rawArg.replace(/--(?:confirm|yes)\b/gi, "").trim();
 			const flags = { confirm: /--confirm\b/i.test(rawArg), yes: /--yes\b/i.test(rawArg) };
 			if (!ctx.coding.taskCommand) return `${ICON.warn} 任务持久化入口未启用（编码面被关闭）。`;
@@ -253,7 +254,8 @@ const fetchCommand: BotCommand = {
 		const page = PAGE_REQUEST.exec(input)?.groups;
 		const args = input.replace(FETCH_COMMAND, "").trim();
 		const option = /^--summary(?:\s+|$)/;
-		const summarize = page ? Boolean(page.summary || /^(总结|摘要|概括)$/.test(page.verb)) : option.test(args);
+		// 命名组 (?<verb>) 非可选：匹配成功必为 string；?? "" 仅为类型面收窄（不可达分支，test("") 同样 false）。
+		const summarize = page ? Boolean(page.summary || /^(总结|摘要|概括)$/.test(page.verb ?? "")) : option.test(args);
 		const url = page?.url ?? args.replace(option, "").trim();
 		if (!/^https?:\/\/\S+$/i.test(url)) return "用法：/fetch <URL> 或 /fetch --summary <URL>";
 		try {
@@ -596,7 +598,8 @@ export function modelCommands(): BotCommand[] {
 				}
 				const match = /^\/model\s+([^/\s]+)\/(\S+)$/.exec(input);
 				if (!match) return `${ICON.info} 用法：/models 或 /model <provider>/<model-id>`;
-				const [, provider, modelId] = match;
+				// 捕获组 (provider)(modelId) 非可选：匹配成功必为 string；= "" 仅为类型面收窄（不可达分支，空串同样查无模型走既有文案）。
+				const [, provider = "", modelId = ""] = match;
 				// 只允许切换 minipibot 自己配置的模型；目录里其他模型一律拒绝。
 				const configured = ctx.configuredModels?.();
 				if (configured && !configured.some((m) => m.provider === provider && m.id === modelId)) {

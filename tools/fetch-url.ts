@@ -43,6 +43,9 @@ export function createFallbackDnsResolver(servers: string[]): HostResolver | und
 export function isPublicIp(ip: string): boolean {
 	if (isIP(ip) === 4) {
 		const [a, b, c] = ip.split(".").map(Number);
+		// 不变量：isIP(v) === 4 保证点分十进制恰四段，前三段必存在；缺段为不可达防御分支，
+		// 与旧 undefined 参与比较恒 false 的语义一致（均判非公网）。
+		if (a === undefined || b === undefined || c === undefined) return false;
 		return a > 0 && a < 224 && a !== 10 && a !== 127
 			&& !(a === 100 && b >= 64 && b <= 127)
 			&& !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b <= 31)
@@ -52,6 +55,9 @@ export function isPublicIp(ip: string): boolean {
 	}
 	if (isIP(ip) !== 6 || ip.includes("%")) return false;
 	const [a, b] = new URL(`http://[${ip}]/`).hostname.slice(1, -1).split(":").map((part) => parseInt(part || "0", 16));
+	// 不变量：isIP(v) === 6 保证冒分十六进制段齐备（"::" 亦拆出空段），首两段必存在；
+	// 缺段为不可达防御分支（与旧 undefined 比较 false 的判非公网结果一致）。
+	if (a === undefined || b === undefined) return false;
 	// Only global IPv6 unicast. Exclude special-purpose and transition prefixes.
 	return a >= 0x2000 && a <= 0x3fff && a !== 0x2002 && a !== 0x3fff
 		&& !(a === 0x2001 && (b < 0x200 || b === 0xdb8));
@@ -86,7 +92,10 @@ async function resolveTarget(raw: string, resolver: HostResolver, signal: AbortS
 	}
 	if (!addresses.length) throw new Error("无法解析网页主机。");
 	if (addresses.some(({ address }) => !isPublicIp(address))) throw new Error("不允许访问内网或保留地址。");
-	return { url, address: addresses.find(({ address }) => isIP(address) === 4)?.address ?? addresses[0].address };
+	const first = addresses[0];
+	// 不变量：上方 !addresses.length 已抛错 ⇒ 至少一个解析地址；缺首元素为不可达防御分支，走同款错误。
+	if (!first) throw new Error("无法解析网页主机。");
+	return { url, address: addresses.find(({ address }) => isIP(address) === 4)?.address ?? first.address };
 }
 
 export async function validateUrlTarget(raw: string, resolver = defaultResolver): Promise<URL> {
@@ -224,7 +233,9 @@ interface RetrievedPage { url: URL; title: string; text: string }
 
 async function retrievePage(raw: string, opts: FetchUrlOptions, signal: AbortSignal): Promise<RetrievedPage> {
 	return await withPublicResponse(raw, opts, signal, async (response, url) => {
-		const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
+		// split( sep, 1 ) 按 spec 恒返回非空数组（无分隔符时含原串），[0] 必为 string；
+		// 链入既有 ?? "" 兜底仅为类型面收窄，运行时语义不变。
+		const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
 		if (!type.startsWith("text/") && !["application/json", "application/xhtml+xml", "application/rss+xml", "application/atom+xml", "application/xml"].includes(type) && !type.endsWith("+json")) {
 			throw new Error("链接返回的内容类型暂不支持。请提供网页、文本、新闻订阅源或 JSON 链接。");
 		}

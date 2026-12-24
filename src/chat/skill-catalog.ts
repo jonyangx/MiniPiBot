@@ -273,7 +273,8 @@ export class SkillCatalog {
 		const offset = input.cursor ?? 0;
 		const buf = Buffer.from(body, "utf8");
 		let end = Math.min(offset + SKILL_PAGE_BYTES, buf.length);
-		while (end > offset && end < buf.length && (buf[end] & 0xc0) === 0x80) end--;
+		// 不变量：end < buf.length ⇒ 字节必在界内；?? 0 仅为类型面兜底（不可达，0 不满足 UTF-8 续字节判定，同旧 undefined 位运算语义）。
+		while (end > offset && end < buf.length && ((buf[end] ?? 0) & 0xc0) === 0x80) end--;
 		const content = buf.subarray(offset, end).toString("utf8");
 		return {
 			ok: true,
