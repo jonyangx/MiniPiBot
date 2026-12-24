@@ -1,6 +1,6 @@
 ---
 name: orca
-description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。命令细节不记在本文档——聊天内经 orca_exec 只读探查（--help / agent-context）、任务进度经固化入口 run_adopted_skill（scripts/cli.py）查询；终端可顺用本 skill 的 scripts/orca-help 查询。
+description: 操作 Orca IDE 的 CLI 技能(454 条命令、97 组)。当用户需要启动/管理 Orca 运行时、编排 agent 会话、管理终端/工作树/仓库/项目、集成 Linear/Jira/Slack/Google、桌面控制、浏览器自动化、管理插件与 skills 时使用。编排高频命令参数速查内置于本文档（先查表再动手）；其余命令细节经 orca_exec 只读探查（--help / agent-context）、任务进度经固化入口 run_adopted_skill（scripts/cli.py）查询；终端可顺用本 skill 的 scripts/orca-help 查询。
 ---
 
 # Orca IDE CLI 技能
@@ -14,18 +14,40 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 - 二进制:`orca`(2026-12 起 CLI 由 `orca-ide` 改名;旧名 `orca-ide` 仍受支持,脚本同时解析双名)
 - 通式:`orca <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
-- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 454 条命令 / 97 组,schema v1.4.319)
+- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 454 条命令 / 97 组,schema v1.4.320)
 - **权威来源是 CLI 自身**:`orca <命令> --help` 打印 usage/flags/notes;`orca agent-context --json` 输出全量机器可读 schema。命令参考不维护静态文档(全部收敛进 `scripts/orca-help`);跨命令操作模式见 `references/playbook.md`(或 `orca-help --patterns`)。
 
 ## 先查后跑(核心工作流)
 
 **通道分工**：聊天内的查询与执行一律走 `orca_exec`——只读命令直接执行不出卡（`--help` 探查恒只读；`orca agent-context --json` 全量 schema；`status` 与各组 `list·show·read·inbox` 白名单直跑）。任务进度（按日期/状态）查询走固化入口：`run_adopted_skill {"skillName":"orca","args":["tasks",…]}`（`/skill solidify orca` 采纳后免审批，见「任务查询」节）。**直跑** `scripts/` 下脚本（orca-help/orca-tasks）在聊天内没有免审批通道——经 run_shell_script 会弹审批卡，不要在聊天里尝试；它们是终端工具，聊天内经 cli.py 派发。
 
-1. 不确定命令名 → 聊天内用 `orca_exec` 探查：组级 `orca <组> --help` 列出该组子命令，再 `orca <组> <子命令> --help` 看完整 usage/flags/示例（恒只读直跑）。
+1. **编排命令先查下方「编排高频命令参数速查」表**——表内命令按表构造，禁止 `--help` 摸参与猜 flag（2026-12-24 实发：摸参+猜 flag 浪费多轮且出废卡）。表外命令才用 `orca_exec` 探查：组级 `orca <组> --help` 列出该组子命令，再 `orca <组> <子命令> --help` 看完整 usage/flags/示例（恒只读直跑）。
 2. 只知道大概功能 → 按本文档域名与 `references/playbook.md` 的操作模式定位组再组级 `--help` 浏览;也可 `orca agent-context --json` 拿机器可读全量 schema 自行筛选。
 3. 终端环境下可顺手用 `scripts/orca-help <关键词>` / `--search <文本>` / `--groups` 快查（仅供人在终端使用）。
-4. 执行前按 usage/示例/备注构造命令;拿不准 flags 就加 `--help` 试跑(只读命令安全)。
+4. 执行前按速查表/usage/示例/备注构造命令;**速查表未收录且无 usage 记载的 flags 才加 `--help` 核实**(只读命令安全)——不要凭记忆或会话历史猜 flag 名。
 5. **提交审批卡前必先核实命令与 flag**（BRD-044 B2 纪律，宿主已做子命令级拦截，flag 级靠本条兜底）：任何变更命令出卡前，先用 `orca <组> --help`（恒只读直跑）或 `cli.py help --search <关键词>` 确认组+子命令与 flag 真实存在——臆造名/过期 flag 会废掉一张卡和一轮等待。
+
+## 编排高频命令参数速查（先查此表——表内命令禁止再 --help 摸参或猜 flag）
+
+2026-12-24 会话实发复盘：worker-read 用位置参数形态失败重试、worker-start 三轮迭代补 flag、连发 4 次 `--help` 探查——根因是参数细节不在文档里只能靠猜。下表为编排高频命令的**完整正确形态**（逐条与 schema v1.4.320 `agent-context` 核对；**表内命令直接照此构造**，表外命令才回到「先查后跑」的 --help 探查）：
+
+| 命令 | 正确形态（粗体 = 易错点） |
+|---|---|
+| worker-start | `--agent <id> --worktree new-top-level --repo <选择器> --task-title <文本> --spec <文本>`；**`--spec` / `--task` / `--spec-file` 三选一必填**；独立任务先 run-create 再 `--run <run_id>` 显式挂载；重试用 `--retry-of <dispatchId> --task <taskId>`；`--model`+`--effort` 必须成对（见「模型与档位」） |
+| worker-read | `--dispatch <ctxId> [--source auto\|transcript\|terminal] [--cursor <c>] [--limit <n>]`——**没有位置参数形态**，`worker-read ctx_xxx` 直接报错 |
+| worker-show | `--dispatch <ctxId> [--json]` |
+| worker-list | `[--run <id>] [--limit <1-100>] [--terminal-state <状态>] [--cursor <c>]` |
+| run-create | `--objective <文本>`（唯一必填；长文本走 flag，作位置参数会报 Unknown command） |
+| run-show | `--id <run_id>`——**不是 `--run`**（`--run` 是 task-list/worker-list 的 flag） |
+| run-use | `--id <run_id>`（切换当前绑定，切换即解绑其他） |
+| task-create | `--spec <文本> [--task-title <t>] [--run <id>] [--deps <json数组>] [--parent <taskId>]` |
+| task-list | `[--run <id>] [--status <s>] [--ready] [--brief]`——**无日期过滤**（按日查询走固化入口 `cli.py tasks`） |
+| reply | `--id <消息id> --body <文本>`（或 `--body-file <path>`）；澄清先 `inbox --json` 取消息 id |
+| ask | `--question <文本> [--options <csv>]`，续投用 `--resume <消息id>` |
+| gate-resolve | `--id <gate_id> --resolution <文本>` |
+| dispatch | `--task <taskId> --to <终端句柄> [--inject]`（句柄先 `terminal list` 现查） |
+
+全局 flags（`--json`/`--from`/`--environment`）见下节；orchestration 的 `--from` 由 orca_exec 自动注入，**永不手填**。
 
 ## 全局 flags(所有 parsed 命令可用,usage 里不显示)
 
@@ -210,3 +232,4 @@ orca orchestration worker-start --worktree current --agent codex \
 - `orca-help --patterns`:打印 `references/playbook.md` 操作模式速览。
 - `orca-help --refresh`:Orca 升级后强制重拉 schema(平时自动检测版本变化,并缓存于 `cache/schema.json`,二进制不在时回退缓存)。
 - `orca-help --dump-md --all`:如需静态 markdown 参考(旧版 SKILL.md 的形态),可随时再生成,内容以 CLI schema 为准。
+- **速查表同步纪律**:「编排高频命令参数速查」表是 2026-12-24 对 schema v1.4.320 逐条核对的快照——每次 `orca-help --refresh`（Orca 升级）后须核对表内 usage/flag 是否漂移并更新本表;表与 schema 脱节 = 模型照表构造出废卡。
