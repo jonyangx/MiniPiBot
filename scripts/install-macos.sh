@@ -59,6 +59,13 @@ node --version
 
 # --- 2. 源码 ---
 if [[ -d "$DIR/.git" ]]; then
+  # F4（BRD-047）：更新既有仓库前先查脏树（对齐 install-pi.sh 口径：porcelain 非空即拒绝、
+  # 不自动 stash），避免 reset --hard 静默丢弃现场改动（排障补丁、误提交到工作区的配置）。
+  git_status="$(git -C "$DIR" status --porcelain)"
+  if [[ -n "$git_status" ]]; then
+    echo "工作树有未提交改动，停止安装。" >&2
+    exit 1
+  fi
   log "更新既有仓库 $DIR（fetch + reset --hard origin/$REF）"
   git -C "$DIR" fetch origin "$REF"
   git -C "$DIR" reset --hard "origin/$REF"
