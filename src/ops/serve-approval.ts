@@ -99,7 +99,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 		: undefined;
 	const approvalEnvelopes = adminApproval ? new ApprovalEnvelopes() : undefined;
 	// UC-001/UC-003（001-trash-mechanism）：TrashCtx 装配单点——与 approvalUndo 同缝构造：
-	// 开启（enabled 且 retentionDays>0，BR-012）时注入 ApprovalGate（卡面 ♻ 标注 + 捕获拦截）
+	// 开启（enabled 且 retentionDays>0，BR-012）时注入 ApprovalGate（卡面可恢复标注 + 捕获拦截）
 	// 与 ApprovalUndoStore（BR-009 双窗移交）；关闭传 undefined，装配面零膨胀
 	// （执行链判 undefined 直接跳过入桶）。BR-005：off = 现状逐字节一致。
 	// BR-019：此处读 loadConfig 产物，进程生命周期内不变（配置需重启生效）。
