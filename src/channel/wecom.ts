@@ -264,7 +264,10 @@ export class WeComBotClient {
 			const { attachment, ...meta } = message;
 			try {
 				answer = await handle({ ...meta, chatKey: this.fullKey(meta) }, attachment);
-			} catch {
+			} catch (err) {
+				// F42（BRD-047）：附件链路故障（下载/解析/视觉交接）必须留日志痕迹——
+				// 此前零日志吞掉只回固定文案，故障无法定位。用户侧固定文案语义不变。
+				log.warn("[wecom] attachment handle failed:", err);
 				answer = `${ICON.warn} 附件处理失败，请重新发送。`;
 			}
 		}
