@@ -28,6 +28,8 @@ import type { CodingTaskRecord } from "./coding-task-store.ts";
 import { correctionsPrompt } from "./correction-learning.ts";
 import { captureReviewBaseline, saveVerificationEvidence } from "./project-verify-evidence.ts";
 import { channelTag, ICON } from "./ui.ts";
+import { startCodingHeartbeat } from "./coding-heartbeat.ts";
+import { formatCodingElapsed } from "./coding-tracker.ts";
 
 /**
  * BRD-023：编码交付编排单点（架构 02 §4.4，GATE2 过审版）。
@@ -60,6 +62,8 @@ export interface DeliveryOptions extends PiCodingAgentRunOptions {
 	snapshotTestFiles?: typeof snapshotTestFiles;
 	/** 测试注入：委派轮执行器（默认 runPiCodingTurn）。 */
 	runTurn?: typeof runPiCodingTurn;
+	/** BRD-049 R3 测试注入：心跳间隔覆盖（缺省 max(60s, task.heartbeatMinutes*60s)）。 */
+	heartbeatIntervalMs?: number;
 }
 
 export interface DeliveryResult {
@@ -174,6 +178,21 @@ function settleDeliveryTask(
 		remaining: status === "completed" ? undefined : "核对交付验收回执与工作区后从已确认边界继续。",
 		unverifiedRuntime: interrupted,
 	});
+	// BRD-049 R2：编码宿主验收终态 → 离线推送（宿主注入回调；仅 completed 单终态触发，
+	// 会话回注（交付回执）恒有之外的可选通道；去重键 = 任务 id + 终态，重放只计一次）。
+	try {
+		if (status === "completed" && deps.notify) {
+			deps.notify({
+				key: `coding:${record.id}:completed`,
+				badge: `${ICON.ok} [local:pi] 编码任务完成`,
+				label: record.title.slice(0, 60),
+				keyline: `验收 ${acceptance} · 用时 ${formatCodingElapsed(Date.now() - record.createdAt)} · 任务 ${record.id}`,
+				originChatKey: record.chatKey,
+			});
+		}
+	} catch (err) {
+		log.warn("[coding-delivery] terminal notify failed (fail-open):", (err as Error).message);
+	}
 	if (acceptance !== "verified" || !verify?.callId || !deps.experience) return;
 	try {
 		deps.experience.observeTask({
@@ -244,6 +263,16 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 			const budgetMin = Math.max(1, Math.round((opts.budgetMs ?? opts.timeoutMs ?? config.codingTimeoutMs) / 60_000));
 			opts.onProgress(`${ICON.agent} ${channelTag("pi")} 已启动 · ${trackedId}（预算 ${budgetMin} 分钟，可发 /code status 查进度或 /stop 中止）`);
 		}
+		// BRD-049 R3：pi 委派进度心跳（保底层，宿主 timer）——委派在途每
+		// task.heartbeatMinutes（缺省 2）分钟经 onProgress 播报「编码进行中」；纯宿主 timer
+		// 不依赖 SDK 事件流；播报走推送通道不进主 transcript；完成即停（finally 收口）。
+		// 无 onProgress 通道（离线/--bg）时不启动任何 timer（零空转）。
+		const heartbeat = startCodingHeartbeat({
+			onProgress: opts.onProgress,
+			taskId: trackedId ?? record?.id,
+			intervalMs: opts.heartbeatIntervalMs ?? Math.max(60_000, (config.task.heartbeatMinutes ?? 2) * 60_000),
+			minIntervalMs: opts.heartbeatIntervalMs !== undefined ? 1 : 1000,
+		});
 		const turn = async (input: string, options: PiCodingAgentRunOptions) => {
 			try {
 				return await runTurn(lockedDeps, input, { ...options, record, trackedId });
@@ -392,6 +421,7 @@ ${excerpts}
 		}
 		return result;
 		} finally {
+			heartbeat.stop(); // BRD-049 R3：委派收尾即停（无论成败/中止）
 			if (ownsTracker && trackedId && deps.tracker) deps.tracker.end(trackedId);
 		}
 	});

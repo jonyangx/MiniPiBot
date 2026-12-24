@@ -23,7 +23,8 @@ import { createGateway, type GatewayHandle } from "../gateway/index.ts";
 import { log } from "../infra/logger.ts";
 import { resolveCodingBackend } from "../../tools/coding-backend.ts";
 import { executeShellScript } from "../../tools/script-shell.ts";
-import { sweepCodingJobs } from "../../tools/job-process.ts";
+import { codingJobs, sweepCodingJobs } from "../../tools/job-process.ts";
+import { formatCodingElapsed } from "../chat/coding-tracker.ts";
 import { WorkflowManager, describeSchedule } from "./cronjob-manage.ts";
 import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createCodingTaskPruner } from "../chat/coding-task-store.ts";
@@ -48,6 +49,8 @@ export interface BackgroundDeps {
 	scriptGuards: { sensitivePatterns: string[]; hardDeny: string[] };
 	/** BRD-030：Skill 演化引擎（工作流运行经其按绑定版本执行并记录 TaskPerformance；未注入回落裸 runner）。 */
 	evolution?: SkillEvolution;
+	/** BRD-049 R2：工作流运行终态回调（透传 WorkflowRunStore.onTerminal；宿主挂离线推送）。 */
+	onRunTerminal?: (run: import("./workflow-runs.ts").WorkflowRun) => void;
 }
 
 export interface BackgroundServices {
@@ -60,7 +63,7 @@ export interface BackgroundServices {
 
 /** 装配后台常驻服务：WorkflowManager / Scheduler / WorkflowScheduler / Gateway。 */
 export function buildBackgroundServices(deps: BackgroundDeps): BackgroundServices {
-	const { config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution } = deps;
+	const { config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution, onRunTerminal } = deps;
 	const { botId, notifyChatid } = config.wecom;
 	// BRD-030 R6/R7：工作流运行按 skill 绑定版本取草稿执行（无绑定语义不变），并记录运行结果供版本统计/修订分析。
 	const workflowRun: (prompt: string, signal: AbortSignal, context: WorkflowContext) => Promise<string>
@@ -71,6 +74,8 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 		timezone: config.workflowTimezone ?? "Asia/Shanghai",
 		botId,
 		run: workflowRun,
+		// BRD-049 R2：运行终态回调（透传 WorkflowRunStore.onTerminal；宿主挂离线推送）。
+		onRunTerminal,
 		requestEnableApproval: approvalGate && (async ({ draftId, revision, trialRunId, scope, approve }) => {
 			const chatKey = `${botId}:u:${scope.owner}`;
 			if (scope.botId !== botId || scope.chatKey !== chatKey) return `${ICON.deny} 只能在原单聊确认启用。`;
@@ -230,9 +235,41 @@ export function startSweeper(opts: {
 	const codingTaskPruner = createCodingTaskPruner(config);
 	// BRD-027 R4：编码经验保留期清理（同款节奏与去重）。
 	const experiencePruner = createCodingExperiencePruner(config);
+	// BRD-049 R4：本机长任务卡住检测（挂既有 sweeper，复用 BRD-038 心跳/僵尸提醒模式——
+	// 后台作业「无输出/无状态变化 ≥N 分钟」推提醒卡；同任务一次、恢复活动即复位；不自动终止）。
+	const stallMs = Math.max(60_000, (config.task.stallMinutes ?? 10) * 60_000);
+	const stallNotifiedAt = new Map<string, number>(); // jobId → 已提醒的 lastActivityAt
+	const registry = codingJobs(config);
+	const checkStalledJobs = (): void => {
+		try {
+			for (const job of registry.stalledJobs(stallMs)) {
+				if (stallNotifiedAt.get(job.jobId) === job.lastActivityAt) continue; // 同一次停滞期已提醒
+				stallNotifiedAt.set(job.jobId, job.lastActivityAt);
+				const text = [
+					`${ICON.warn} [job] 后台作业长时间无进展 · ${job.jobId}`,
+					`已连续 ${formatCodingElapsed(job.lastActivityAt - job.startedAt)} 无输出（阈值 ${Math.round(stallMs / 60_000)} 分钟）`,
+					`处理：发送 /code status 核对，或 /stop 中止；提醒不自动终止作业`,
+				].join("\n");
+				if (client && job.chatKey.includes(":u:")) {
+					void client.pushMarkdown(job.chatKey.slice(job.chatKey.indexOf(":u:") + 3), text)
+						.catch((err: unknown) => log.warn("[task-stall] 卡住提醒推送失败（下轮重试）:", (err as Error).message));
+				} else {
+					log.info("[task-stall] stalled job", { jobId: job.jobId, quiet: formatCodingElapsed(job.lastActivityAt - job.startedAt) });
+				}
+			}
+			// 复位与回收：已结束/恢复活动的作业清除标记（恢复活动即复位——下一停滞期可再提醒）。
+			for (const [jobId, notifiedAt] of stallNotifiedAt) {
+				if (registry.isRunning(jobId) && registry.lastActivityAtOf(jobId) === notifiedAt) continue;
+				stallNotifiedAt.delete(jobId);
+			}
+		} catch (err) {
+			log.warn("[task-stall] 卡住检测异常（tick 不外抛）:", (err as Error).message);
+		}
+	};
 
 	return setInterval(() => {
 		sweepCodingJobs(config);
+		checkStalledJobs();
 		router.sweep();
 		try {
 			const hotKeys = reloadHotConfig(config.stateDir, config);

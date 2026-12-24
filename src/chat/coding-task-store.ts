@@ -488,6 +488,18 @@ export class CodingTaskStore {
 			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 	}
 
+	/** BRD-049 R1：全部在途任务记录（status running/paused 未结束）——/tasks 管理员聚合用
+	 * （跨主体，仅单聊管理员宿主命令消费；模型侧无此入口）。只读现读，不新增状态存储。 */
+	listInFlight(): CodingTaskRecord[] {
+		let names: string[] = [];
+		try { names = fs.readdirSync(this.root()); } catch { return []; }
+		return names.filter((name) => name.endsWith(".json"))
+			.map((name) => readRecord(path.join(this.root(), name)))
+			.filter((record): record is CodingTaskRecord =>
+				record !== undefined && (record.status === "running" || record.status === "paused"))
+			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+	}
+
 	/** 最近一个可续跑任务（paused/failed/running——running 含进程中断遗留）。 */
 	latestResumeable(chatKey: string): CodingTaskRecord | undefined {
 		return this.list(chatKey).find((record) => record.status !== "completed" && record.status !== "cancelled");

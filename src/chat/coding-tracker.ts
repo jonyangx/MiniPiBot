@@ -48,7 +48,8 @@ export interface ActiveCodingTask {
 	abort?: () => void;
 }
 
-const PHASE_LABEL: Record<CodingPhase, string> = {
+/** BRD-049 R1：/tasks 编码域阶段标签（export 供聚合渲染；单点避免复制）。 */
+export const PHASE_LABEL: Record<CodingPhase, string> = {
 	starting: "启动中",
 	running: "执行中",
 	verifying: "验证中",

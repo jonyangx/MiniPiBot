@@ -36,6 +36,18 @@ export function loadJobs(jobsPath: string): JobDef[] {
 	}
 }
 
+/** 单任务运行摘要（BRD-049 R1：/tasks 定时任务域——下次触发 + 最近一次结果）。 */
+export interface CronJobStatus {
+	name: string;
+	intervalMs: number;
+	/** 最近一次触发时刻（未运行过 = undefined）。 */
+	lastRunAt?: number;
+	/** 最近一次结果（成功/失败；只存脱敏标记 + 时间戳，不存输出内容——同 029 纪律）。 */
+	lastOk?: boolean;
+	/** 正在执行（overlap guard busy）。 */
+	inFlight: boolean;
+}
+
 /**
  * Interval scheduler with per-job overlap guard (a still-running job is not
  * re-entered) and isolated error handling.
@@ -45,6 +57,11 @@ export class Scheduler {
 	private readonly busy = new Set<string>();
 	private readonly runJob: (job: JobDef) => Promise<void>;
 	private readonly onError?: (job: JobDef, err: unknown) => void;
+	/** BRD-049 R1：最近一次触发/结果（内存态有界：单行每任务，只存脱敏标记 + 时间戳）。 */
+	private readonly lastRunAt = new Map<string, number>();
+	private readonly lastOk = new Map<string, boolean>();
+	/** start() 时快照的任务集（status() 以调度态为权威，不重读磁盘）。 */
+	private scheduled: JobDef[] = [];
 
 	constructor(
 		runJob: (job: JobDef) => Promise<void>,
@@ -55,6 +72,7 @@ export class Scheduler {
 	}
 
 	start(jobs: JobDef[]): void {
+		this.scheduled = jobs;
 		for (const job of jobs) {
 			// F18（BRD-048）：同名 job 重复 start（jobs.json 重名或 start() 二次调用）时
 			// Map.set 只覆盖引用不清旧 interval——泄漏的旧 timer 持续空拍触发且 stop()
@@ -71,13 +89,27 @@ export class Scheduler {
 		this.timers.clear();
 	}
 
+	/** BRD-049 R1：/tasks 定时任务域数据源（现读调度态内存；只读零副作用）。 */
+	status(): CronJobStatus[] {
+		return this.scheduled.map((j) => ({
+			name: j.name,
+			intervalMs: j.intervalMs,
+			lastRunAt: this.lastRunAt.get(j.name),
+			lastOk: this.lastOk.get(j.name),
+			inFlight: this.busy.has(j.name),
+		}));
+	}
+
 	private async tick(job: JobDef): Promise<void> {
 		if (this.busy.has(job.name)) return;
 		this.busy.add(job.name);
+		this.lastRunAt.set(job.name, Date.now());
 		try {
 			await this.runJob(job);
+			this.lastOk.set(job.name, true);
 		} catch (err) {
 			this.onError?.(job, err);
+			this.lastOk.set(job.name, false);
 		} finally {
 			this.busy.delete(job.name);
 		}

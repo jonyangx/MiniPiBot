@@ -69,6 +69,13 @@ const { session } = await createAgentSession();
 
 - 同 chatKey 严格串行：`prompt()` + `waitForIdle()` 到 `agent_settled` 才算完成；忙时新消息进宿主缓冲队列（上限 `MINIPIBOT_QUEUE_MAX`=8），settle 后合并为 `[第 n 条] …` 提交。单轮超时 `MINIPIBOT_TURN_TIMEOUT_MS`（120s）abort；编码轮独立 `MINIPIBOT_CODING_TIMEOUT_MS`（600s）。会话内 `/stop` 中止在途轮。
 
+### 统一任务生命周期监控与反馈（BRD-049）
+
+- **`/tasks` 宿主直答**（仅单聊管理员；serve-inbound stage-0 同 /trash 门禁 = env ∪ pairings.json，不经模型、不排队）：五域在途只读聚合——本机编码（ActiveCodingTracker + 任务记录在途项）、shell_task（在途 + 等审批步，拾起 BRD-028 R8 面板语义）、orca（桥状态文件跟踪表 + worker 在途，桥未启用明示「未启用」）、workflow（WorkflowManager overview：active 计数 + 在途运行 + 下次触发）、定时任务（Scheduler 调度态：下次触发 + 最近结果）。渲染单点 `src/ops/tasks-status.ts`（parseTasksCommand / renderTasksOverview / renderTasksDomain）；每行「域徽章 + 目标标签 + 阶段 + 已耗时 + 数据截至时刻」（时效标注沿 043 R7③ 纪律）；标签统一 redactText（凭据形态）+ scrubTaskText（临时路径擦除，`src/ops/task-notify.ts` 单点）+ clip，不贴命令原文/输出；`/tasks <域>` 下钻单域详情。只读聚合不新增状态存储；各域空态/未启用/未接入均明示，绝不静默留白。
+- **R2 终态离线推送双通道**（`task.notifyEnabled` 缺省 false + `task.notifyChatid` 缺省回落 `WECOM_NOTIFY_CHATID`，仿 `orca.bridgeNotifyChatid` 先例；task.* 需重启）：各域终态单写点（编码宿主验收 completed / shell_task onTerminal 进程内去重 / workflow 运行终态「非终态→终态」CAS / 后台作业 settle 先落定者胜）挂同一 `TaskNotify`（`src/ops/task-notify.ts`）——会话回注恒有之外的可选推送；内容 = 终态徽章 + 目标标签 + 关键数值一行 + 续查指引（/tasks），绝不含命令原文/脚本/完整输出/临时路径；去重键（有界 FIFO）+ 各域终态唯一 CAS 双保险（同终态只推一次）；推送失败不阻塞结算、不重试轰炸；off = 现状逐字节一致零推送。
+- **R3 pi 委派进度心跳**（保底层，确定性）：`src/chat/coding-heartbeat.ts` 宿主 timer——编码委派在途每 `task.heartbeatMinutes`（缺省 2，钳位 1..60）分钟经 onProgress 播报「编码进行中：已 M 分钟（任务 <id>，/tasks 查看）」（复用 035 企微流式气泡形态）；纯宿主 timer 不依赖 SDK 事件流（增强层待 D4 上机评估，不可行则保底层为最终形态）；**播报绝不进主 transcript**（走推送通道不走会话轮）；无 onProgress 通道（离线/--bg）零 timer 空转；完成即停。
+- **R4 本机长任务卡住检测**（挂既有 sweeper，复用 038 心跳/僵尸提醒模式）：后台作业（process_manage）「无输出/无状态变化 ≥ `task.stallMinutes`（缺省 10，钳位 1..1440）分钟」推提醒卡（同任务一次、恢复活动即复位、**不自动终止**）；`--bg` 编码任务静默告警由 BRD-040 R6 watcher 承接（本 BRD 不重复建）；证据只存脱敏计数与时间戳（同 029 纪律，不存输出内容）。检测实现：JobRegistry.lastActivityAt（每输出 chunk 推进）+ `stalledJobs` 现读，serve-background sweeper 内 checkStalledJobs（jobId→已提醒 lastActivityAt 有界 Map，活动推进即复位）。
+
 ### 会话派生索引与保留期（BRD-017）
 
 - **派生索引**（`src/chat/session-index.ts`）：`sessions/<…>/index.json`（0600 原子写）承载 turns/tokens/costUsd/model/lineage；`runTurn` 返回 usage → `onTurnUsage` 采集；60s 节流 flush + 关停兜底；fail-open。正本 JSONL 不动。
@@ -413,6 +420,10 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_TRASH_RETENTION_DAYS` | `7` | trash 保留天数（0..365；0=不启用 trash 语义；config.json `delete.trash.retentionDays` 同义） |
 | `MINIPIBOT_TRASH_MAX_TOTAL_MIB` | `0` | trash 总量护栏（0=关，超限按 mtime 升序驱逐；config.json `delete.trash.maxTotalMiB` 同义） |
 | `MINIPIBOT_TRASH_ROOTS` | 空 | trash 追加安全根（绝对路径，≤16 项，union 只增不减，需重启；config.json `delete.trash.roots` 同义） |
+| `MINIPIBOT_TASK_NOTIFY_ENABLED` | `0` | BRD-049 R2 终态离线推送总开关（config.json `task.notifyEnabled` 同义；需重启；off = 现状逐字节一致零推送） |
+| `MINIPIBOT_TASK_NOTIFY_CHATID` | 空 | R2 推送目标（config.json `task.notifyChatid` 同义；缺省回落 `WECOM_NOTIFY_CHATID`，仿 orca 桥先例） |
+| `MINIPIBOT_TASK_HEARTBEAT_MINUTES` | `2` | R3 pi 编码委派进度心跳间隔（分钟，1..60；config.json `task.heartbeatMinutes` 同义，需重启） |
+| `MINIPIBOT_TASK_STALL_MINUTES` | `10` | R4 本机长任务无进展检测阈值（分钟，1..1440；config.json `task.stallMinutes` 同义，需重启） |
 
 ## 目录布局
 
