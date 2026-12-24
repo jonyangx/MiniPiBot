@@ -25,7 +25,9 @@ function reap(lock: string, legacyPidFile: boolean): boolean {
 		}
 		const entries = fs.readdirSync(lock);
 		if (entries.length) {
-			const [entry] = entries;
+			const entry = entries[0];
+			// 防御守卫：上方 entries.length 已判非空，此处不可达；失败回落与同函数其余 reap 失败路径一致（return false）。
+			if (entry === undefined) return false;
 			const pid = Number(/^owner-([1-9]\d*)-[a-f0-9-]+$/.exec(entry)?.[1]);
 			if (entries.length !== 1 || !Number.isSafeInteger(pid)) return false;
 			const owner = path.join(lock, entry);

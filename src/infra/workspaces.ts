@@ -58,7 +58,10 @@ export class CodingWorkspace {
 		}
 		const listed = aliases(this.config.stateDir);
 		if (!Object.hasOwn(listed, alias)) throw new Error("工作区未配置。请用 /work 查看可用别名。");
-		const root = fs.realpathSync(listed[alias]);
+		const target = listed[alias];
+		// 防御守卫：hasOwn 已保证键存在，此处不可达；错误形态与上方未配置路径一致。
+		if (target === undefined) throw new Error("工作区未配置。请用 /work 查看可用别名。");
+		const root = fs.realpathSync(target);
 		const state = fs.realpathSync(this.config.stateDir);
 		const home = fs.realpathSync(os.homedir());
 		if (!fs.statSync(root).isDirectory() || containsPath(root, home) || containsPath(root, state) || containsPath(state, root)) {

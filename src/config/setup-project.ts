@@ -104,7 +104,9 @@ function removeProject(config: AppConfig, name?: string): { summary: string } {
 	const projects = loadProjects(config.stateDir);
 	const idx = projects.findIndex((p) => p.name === name);
 	if (idx === -1) throw new Error(`未注册的项目：${name}`);
-	const [removed] = projects.splice(idx, 1);
+	const removed = projects.splice(idx, 1)[0];
+	// 防御守卫：idx !== -1 已保证 splice 必切出一个元素，此处不可达；错误形态与上方未注册路径一致。
+	if (removed === undefined) throw new Error(`未注册的项目：${name}`);
 	saveProjects(config.stateDir, projects);
 	return { summary: `已移除项目 ${removed.name}（${removed.repoDir}）；目录本身不受影响。` };
 }
