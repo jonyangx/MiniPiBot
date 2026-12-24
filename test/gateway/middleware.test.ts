@@ -53,7 +53,7 @@ async function startListener(over: {
 test("恒定时间 Bearer：长度/内容变体不泄漏（摘要等长比较）+ callerId 摘要 8 位", () => {
 	assert.equal(timingSafeBearerMatch(undefined, "t"), false);
 	assert.equal(timingSafeBearerMatch("Bearer t", "t"), true);
-	assert.equal(timingSafeBearerMatch("bearer t", "t"), false, "scheme 大小写敏感（与旧口径一致）");
+	assert.equal(timingSafeBearerMatch("bearer t", "t"), true, "scheme 大小写不敏感（RFC 7235，F32 修正）");
 	assert.equal(timingSafeBearerMatch("Bearer tt", "t"), false);
 	assert.equal(timingSafeBearerMatch("Bearer " + "x".repeat(10_000), "t"), false, "超长头不抛错");
 	assert.match(callerIdOf("Bearer s3cret"), /^[0-9a-f]{8}$/);
@@ -72,6 +72,19 @@ test("恒定时间 Bearer：长度/内容变体不泄漏（摘要等长比较）
 	assert.equal(limiter.allow(), false);
 	now = t0 + 60_001;
 	assert.equal(limiter.allow(), true, "窗口滚动后恢复");
+});
+
+test("F32（BRD-048）：Bearer scheme 大小写不敏感（RFC 7235）——凭证仍恒时比较", () => {
+	assert.equal(timingSafeBearerMatch("bearer t", "t"), true, "小写 scheme 应可解析（RFC 7235 scheme 不区分大小写）");
+	assert.equal(timingSafeBearerMatch("BEARER t", "t"), true);
+	assert.equal(timingSafeBearerMatch("BeArEr  t", "t"), true, "scheme 后多空白仍按规范解析");
+	// 非 Bearer scheme / 缺凭证 / 错凭证仍拒绝（兼容性收敛不等于放行面放宽）
+	assert.equal(timingSafeBearerMatch("Basic t", "t"), false);
+	assert.equal(timingSafeBearerMatch("Bearer ", "t"), false, "空凭证拒绝");
+	assert.equal(timingSafeBearerMatch("bearert", "t"), false, "scheme 与凭证之间必须有空白");
+	assert.equal(timingSafeBearerMatch("Bearer wrong", "t"), false);
+	assert.equal(timingSafeBearerMatch("Bearer t ", "t"), false, "凭证尾随空白 ≠ token（fail-closed 保持）");
+	assert.equal(timingSafeBearerMatch(undefined, "t"), false);
 });
 
 test("R2：携带 Origin 且不在允许列表 → 403；在列表/未携带放行", async (t) => {
