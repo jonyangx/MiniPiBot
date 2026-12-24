@@ -77,7 +77,7 @@ function processIdentity(pid: number): string {
 }
 
 /** 拉起一个存活 sleep 进程并按 start.sh 真实格式预写 pid_file（模拟脚本托管中的进程）。 */
-async function seedLivePidFile(t: TestContext, fx: RestartFixture): Promise<number> {
+async function seedLivePidFile(t: TestContext, fx: RestartFixture): Promise<{ pid: number; waitReaped: () => Promise<void> }> {
 	const child = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
 	t.after(() => {
 		try { process.kill(child.pid!, "SIGKILL"); } catch { /* already dead */ }
@@ -86,7 +86,17 @@ async function seedLivePidFile(t: TestContext, fx: RestartFixture): Promise<numb
 	await new Promise((resolve) => setTimeout(resolve, 200));
 	const identity = processIdentity(child.pid!);
 	writeFileSync(fx.pidFile, `${child.pid} ${identity}\n`);
-	return child.pid!;
+	// stop() 杀掉该进程后 node 侧异步 SIGCHLD 回收——回收前 kill(pid,0) 对僵尸仍成功，
+	// 死亡断言前必须等 exit 事件（回收完成）。
+	const waitReaped = async () => {
+		if (child.exitCode !== null || child.signalCode !== null) return;
+		await new Promise<void>((resolve) => {
+			child.once("exit", () => resolve());
+			const deadline = setTimeout(() => resolve(), 5_000);
+			child.once("exit", () => clearTimeout(deadline));
+		});
+	};
+	return { pid: child.pid!, waitReaped };
 }
 
 function spawnedPids(fx: RestartFixture): number[] {
@@ -112,7 +122,8 @@ test("F8：重启成功行由 start() 输出——单行真实 pid，无 start()
 	...skipUnless(hasUnixShell && !isWindows, "start.sh 需 POSIX /bin/sh（非 Windows）"),
 }, async (t) => {
 	const fx = makeFixture(t);
-	const oldPid = await seedLivePidFile(t, fx);
+	const seeded = await seedLivePidFile(t, fx);
+	const oldPid = seeded.pid;
 	const res = fx.run(["restart"]);
 	assert.equal(res.status, 0, `restart 应成功，stderr: ${res.stderr}`);
 	assertRestartPidMatchesSpawn(fx, res.stdout);
@@ -120,10 +131,11 @@ test("F8：重启成功行由 start() 输出——单行真实 pid，无 start()
 	// 缺陷形态下 start() 先打「已在后台启动（PID X）」、restart 分支再打一行，双 pid 行。
 	assert.ok(!res.stdout.includes("已在后台启动"), `重启模式不应再有 start() 通用成功行（双 pid 行来源）: ${res.stdout}`);
 	assert.ok((res.stdout.match(/重启成功/g) ?? []).length === 1, `重启成功行应恰一行: ${res.stdout}`);
-	// 旧进程已被 stop 停止。
+	// 旧进程已被 stop 停止（先等 node 侧回收，僵尸形态下 kill(pid,0) 仍成功）。
+	await seeded.waitReaped();
 	let oldDead = false;
 	try { process.kill(oldPid, 0); } catch { oldDead = true; }
-	assert.ok(oldDead, `旧进程（${oldPid}）应已被停止`);
+	assert.ok(oldDead, `旧进程（${oldPid}）应已被停止。stdout: ${res.stdout} | pid_file: ${readFileSync(fx.pidFile, "utf8")}`);
 	// pid_file 应指向新进程。
 	assert.equal(readFileSync(fx.pidFile, "utf8").split(" ")[0], String(spawnedPids(fx)[0]), "pid_file 应写新进程 pid");
 });
