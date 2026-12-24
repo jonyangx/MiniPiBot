@@ -66,7 +66,7 @@ if [[ -d "$DIR/.git" ]]; then
     echo "工作树有未提交改动，停止安装。" >&2
     exit 1
   fi
-  log "更新既有仓库 $DIR（fetch + reset --hard origin/$REF）"
+  log "更新既有仓库 ${DIR}（fetch + reset --hard origin/${REF}）"
   git -C "$DIR" fetch origin "$REF"
   git -C "$DIR" reset --hard "origin/$REF"
 else
