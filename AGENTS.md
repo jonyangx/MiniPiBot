@@ -282,7 +282,7 @@ const { session } = await createAgentSession();
 
 ### 部署要点
 
-- Node 24 LTS 经 NodeSource apt（OS 自带太旧）；`npm ci --omit=dev` + `minipibot pi install`（SDK 与扩展装 `<stateDir>/runtime`，stage 冒烟后原子激活）。
+- Node 24 LTS 经 NodeSource apt（OS 自带太旧）；`npm ci --omit=dev` + `minipibot pi install`（SDK 与扩展装 `<stateDir>/runtime`，stage 冒烟后原子激活）；手动按清单升运行时（`pi update --manifest`，直连 npmjs 不受镜像滞后影响）见 `docs/ops/runtime-manual-update.md`。
 - systemd：Type=simple 起步；Restart=always/5s（通道终态退出靠它拉起）；MemoryHigh=350M/MemoryMax=450M；硬件看门狗。
 - SD 保护：journald volatile + noatime + 禁 swap；进程写盘点均有界（JSONL 轮转/memory/日志轮转/tmp 每日清理）。
 - 更新流：`/update` 更新应用+私有运行时+扩展后按形态重启；配置 `MINIPIBOT_UPDATE_ARTIFACT_URL` 时先拉与目标 commit 全等（REV 校验+SHA-256）的预构建二进制跳过设备端编译，不可用回退本地编译（两种来源都过 node 冒烟）；自修启用时 start.sh/systemd ExecStartPost 拉起 boot-guard 看门狗。
