@@ -160,9 +160,14 @@ export class ApprovalEnvelopes {
 					if (isPathLike(val) && !pathAllowed(val)) return undefined;
 				}
 			}
-			// 路径约束：位置参数中「路径形态」的 token（含 / \ .. ~ 等）必须落在前缀内
-			for (const token of seg.tokens) {
-				if (!isPathLike(token)) continue;
+			// 路径约束：位置参数中「路径形态」的 token（含 / \ .. ~ 等）必须落在前缀内。
+			// F39：文件操作族的裸相对文件名按 workspaceRoot 解析后同样参与校验（cwd 恒等
+			// workspaceRoot，解析与命令真实作用面一致）；放行面收紧、仅对白名单内程序生效。
+			const enforceBareTokens = FILE_OPERAND_PROGRAMS.has(seg.exec);
+			for (const [index, token] of seg.tokens.entries()) {
+				if (!isPathLike(token)) {
+					if (!enforceBareTokens || (index === 0 && FILE_OPERAND_SKIP_FIRST.has(seg.exec))) continue;
+				}
 				if (!pathAllowed(token)) return undefined;
 			}
 		}
@@ -287,6 +292,26 @@ function familyMatches(families: string[], candidate: CommandParts): boolean {
 		return declared.every((token, i) => candSeq[i + 1] === token);
 	});
 }
+
+/**
+ * F39（BRD-047）：文件操作族白名单（宿主确定性程序名精确匹配，非语义猜测）——族内
+ * 命令的裸相对文件名位置参数按 workspaceRoot 解析后参与路径前缀校验（此前 isPathLike
+ * 一律跳过，计划自身声明 `kubectl apply -f secrets.yaml`（paths=["manifests"]）时工作
+ * 区根部的裸名操作数绕过前缀校验自动放行）。收录口径：
+ * - tools/risk.ts WRITE_PROGRAMS 可入信封子集（rm/dd 等 delete 类与 rsync 等 network
+ *   类经 requiresIndividualApproval 永不自动放行，无需收录）；
+ * - 归档/压缩族（位置参数即文件操作数）；
+ * - kubectl（apply -f <file> 文件消费族——评审 F39 实证场景）。
+ * 非文件操作族（npm/git/……）不检查裸名——`npm run build` 的 build 等位置参数不误伤。
+ */
+const FILE_OPERAND_PROGRAMS = new Set([
+	"mv", "cp", "ln", "install", "mkfifo", "mknod", "chmod", "chown", "chgrp",
+	"tar", "unzip", "zip", "gzip", "gunzip", "bzip2", "xz",
+	"kubectl",
+]);
+/** 首个位置参数非路径操作数的程序：chmod/chown/chgrp 的 mode/owner 规格、install 的
+ * mode 值（-m 644 的 644 落在位置参数槽）、kubectl 的子命令。 */
+const FILE_OPERAND_SKIP_FIRST = new Set(["chmod", "chown", "chgrp", "install", "kubectl"]);
 
 /** 路径形态 token（信封路径约束用）：含 / \ 或 .. / ~ 且非纯 flag。 */
 function isPathLike(token: string): boolean {

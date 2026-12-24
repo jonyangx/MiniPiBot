@@ -226,6 +226,14 @@ export class WeComBotClient {
 				if (sent.failedChunk !== undefined && canPushFallback && STREAM_EXPIRED_RE.test(String(sent.error))) {
 					log.info("[wecom] replyStream expired on finish, delivering remaining chunks via pushMarkdown", { chatKey, streamId, fromChunk: sent.failedChunk });
 					await this.pushMarkdown(msg.fromUserid, sent.remainingText!);
+				} else if (sent.failedChunk !== undefined && msg.chatid && STREAM_EXPIRED_RE.test(String(sent.error))) {
+					// F40（BRD-047）：群聊流式气泡到期（企微 10 分钟硬限）此前无任何兜底——
+					// canPushFallback=false 使 checkExpired 恒 false，expired 错误直接 throw 仅记
+					// 日志，超窗轮次的最终答复静默丢失。降级 sendMessage(chatid)（pushMarkdown
+					// 已支持群寻址），仅补发未送达分片（已成功分片不重复投递）；单聊寻址与非
+					// 到期错误的「送达失败不重跑本轮」语义均不变。
+					log.info("[wecom] group stream expired on finish, delivering final answer via pushMarkdown", { chatKey, streamId, chatid: msg.chatid, fromChunk: sent.failedChunk });
+					await this.pushMarkdown(msg.chatid, sent.remainingText!);
 				} else if (sent.error) {
 					throw sent.error;
 				}
@@ -264,7 +272,10 @@ export class WeComBotClient {
 			const { attachment, ...meta } = message;
 			try {
 				answer = await handle({ ...meta, chatKey: this.fullKey(meta) }, attachment);
-			} catch {
+			} catch (err) {
+				// F42（BRD-047）：附件链路故障（下载/解析/视觉交接）必须留日志痕迹——
+				// 此前零日志吞掉只回固定文案，故障无法定位。用户侧固定文案语义不变。
+				log.warn("[wecom] attachment handle failed:", err);
 				answer = `${ICON.warn} 附件处理失败，请重新发送。`;
 			}
 		}

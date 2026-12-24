@@ -18,7 +18,7 @@ PRIO="${3:-P1}"
 TITLE="${TITLE//$'\n'/ }"
 PRIO="${PRIO//$'\n'/ }"
 if ! [[ "$SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-	echo "invalid slug: $SLUG（须为小写字母/数字/连字符）" >&2
+	echo "invalid slug: ${SLUG}（须为小写字母/数字/连字符）" >&2
 	exit 1
 fi
 DATE="$(date +%F)"

@@ -36,6 +36,28 @@ num_field() {
     sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$2" 2>/dev/null | head -n 1
 }
 
+path_within() {
+    # F6（BRD-047）路径白名单判定：候选路径（$2）须等于锚点（$1）或位于锚点之内。
+    # 字符串级判定：先拒绝含 .. 路径段的候选（防「锚点/..」前缀拼接逃逸），再以
+    # 「相等 或 锚点/ 前缀」匹配（候选补尾斜杠保证 /anchorX 不被 /anchor 前缀误纳）。
+    # 锚点必须来自可信源（MINIPIBOT_REPO_DIR / 安装根 / 写端合法落点），不含符号链接
+    # 解析（POSIX 无可移植 realpath -f；写端与锚点同源构造，字符串形态一致）。
+    _wl_c="$2"
+    case "$_wl_c" in
+        ''|..|../*|*/..|*/../*) return 1 ;;
+    esac
+    while [ "$_wl_c" != "${_wl_c%/}" ]; do _wl_c="${_wl_c%/}"; done
+    [ -n "$_wl_c" ] || return 1
+    _wl_a="$1"
+    while [ "$_wl_a" != "${_wl_a%/}" ]; do _wl_a="${_wl_a%/}"; done
+    [ -n "$_wl_a" ] || return 1
+    [ "$_wl_c" = "$_wl_a" ] && return 0
+    case "$_wl_c/" in
+        "$_wl_a"/*) return 0 ;;
+    esac
+    return 1
+}
+
 pid_alive() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null
 }
@@ -75,11 +97,37 @@ if grep -qE '"installPrepared"|"runtimeBefore"|"nodeModulesBaseline"|"binaryPath
 
 active_repo=$(field repoDir "$active")
 if [ -n "$active_repo" ]; then
-    repo_dir="$active_repo"
+    # F6（BRD-047）：字段驱动的 repoDir 须等于或位于信任锚点（MINIPIBOT_REPO_DIR，缺省
+    # 安装根 = 本脚本上两级，与缺省回退链同源）之内且不含 .. 路径段——污染即告警并拒绝
+    # 执行回滚，事务保留走 exit 1 兜底（systemd Restart=always / 人工处置）。
+    wl_anchor="${MINIPIBOT_REPO_DIR:-$(cd "$script_dir/.." && pwd)}"
+    if path_within "$wl_anchor" "$active_repo"; then
+        repo_dir="$active_repo"
+    else
+        log "F6 whitelist violation: repoDir=$active_repo not within anchor=$wl_anchor; refusing rollback (transaction retained)"
+        exit 1
+    fi
 elif [ -n "${MINIPIBOT_REPO_DIR:-}" ]; then
     repo_dir="$MINIPIBOT_REPO_DIR"
 else
     repo_dir="$(cd "$script_dir/.." && pwd)"
+fi
+
+# F6（BRD-047）：备份路径白名单——backupNodeModules 唯一合法落点为
+# <repoDir>/.git/minipibot-repair-backups（写端 self-repair-install.ts stashNodeModules），
+# backupBinary 唯一合法落点为 <stateDir>/self-repair/backups（写端 installBinary 的
+# selfRepairPath(stateDir, "backups", ...)）。任一非空且越界 → 告警 + 拒绝执行回滚
+# （拦截点在 rm -rf / mv -f / cp -f 全部危险动作之前）。
+wl_violations=""
+if [ -n "$backup_nm" ] && ! path_within "$repo_dir/.git/minipibot-repair-backups" "$backup_nm"; then
+    wl_violations=" backupNodeModules"
+fi
+if [ -n "$backup_binary" ] && ! path_within "$state_dir/self-repair/backups" "$backup_binary"; then
+    wl_violations="$wl_violations backupBinary"
+fi
+if [ -n "$wl_violations" ]; then
+    log "F6 whitelist violation:$wl_violations not within allowed prefix; refusing rollback (transaction retained)"
+    exit 1
 fi
 
 verify_deadline=$(num_field verifyDeadline "$active")

@@ -74,6 +74,9 @@ test("boot-guard.sh：快失败（MINIPIBOT_BOOT_FAILED_FAST=1）经 TS CLI 回�
 		env: {
 			...process.env,
 			MINIPIBOT_STATE_DIR: stateDir,
+			// F6（BRD-047）白名单锚点：部署形态本就显式供给（systemd unit 写 Environment=
+			// MINIPIBOT_REPO_DIR=...），fixture 对齐部署形态——tx.repoDir 须等于或位于锚点内。
+			MINIPIBOT_REPO_DIR: repo,
 			MINIPIBOT_BIN: fakeBin,
 			MINIPIBOT_BOOT_FAILED_FAST: "1",
 			INVOCATION_ID: "test-systemd",
@@ -101,6 +104,7 @@ test("boot-guard.sh：匹配 repairId 且 pid 存活的 boot-ready.json 退出 0
 		env: {
 			...process.env,
 			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_REPO_DIR: repo, // F6 白名单锚点（对齐部署形态，见首例注）
 			MINIPIBOT_BIN: path.join(root, "nonexistent-bin"),
 			MINIPIBOT_REPAIR_BOOT_TIMEOUT_S: "5",
 			INVOCATION_ID: "test-systemd",
@@ -131,6 +135,7 @@ test("boot-guard.sh：TS CLI 不可用时纯 shell git 兜底仍回滚 HEAD、�
 		env: {
 			...process.env,
 			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_REPO_DIR: repo, // F6 白名单锚点（对齐部署形态，见首例注）
 			MINIPIBOT_BIN: path.join(root, "nonexistent-bin"),
 			MINIPIBOT_BOOT_FAILED_FAST: "1",
 			INVOCATION_ID: "test-systemd",
@@ -152,7 +157,10 @@ test("boot-guard: 新回滚事务应使用当前源码处理，保留旧二进�
 	const { root, stateDir, repo, fromCommit, toCommit } = setupRepo(t);
 	const repairId = "rep-bg-current-cli";
 	const bin = path.join(root, "minipibot");
-	const backup = path.join(root, "old");
+	// F6（BRD-047）白名单：backupBinary fixture 移至写端唯一合法落点
+	// <stateDir>/self-repair/backups/<repairId>/minipibot.prev（self-repair-install.ts installBinary）。
+	const backup = path.join(stateDir, "self-repair", "backups", repairId, "minipibot.prev");
+	mkdirSync(path.dirname(backup), { recursive: true });
 	writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 	writeFileSync(backup, "#!/bin/sh\nexit 0\n# previous binary\n", { mode: 0o755 });
 	const cli = path.join(repo, "src", "cli", "index.ts");
@@ -160,8 +168,9 @@ test("boot-guard: 新回滚事务应使用当前源码处理，保留旧二进�
 	writeFileSync(cli, `export { main } from ${JSON.stringify(CLI_INDEX_TS)};\n`);
 	writeTransaction(stateDir, makeTx(repo, fromCommit, toCommit, repairId, { deployMode: "binary", installPrepared: true, binaryPath: bin, backupBinary: backup }));
 	const res = spawnSync("/bin/sh", [BOOT_GUARD_SH], {
-		env: { ...process.env, MINIPIBOT_STATE_DIR: stateDir, MINIPIBOT_BIN: bin,
-			MINIPIBOT_COMPILED_EXECUTABLE: bin, MINIPIBOT_BOOT_FAILED_FAST: "1", INVOCATION_ID: "test-systemd" },
+		env: { ...process.env, MINIPIBOT_STATE_DIR: stateDir, MINIPIBOT_REPO_DIR: repo,
+			MINIPIBOT_BIN: bin, MINIPIBOT_COMPILED_EXECUTABLE: bin,
+			MINIPIBOT_BOOT_FAILED_FAST: "1", INVOCATION_ID: "test-systemd" },
 		encoding: "utf8", timeout: 15_000,
 	});
 	assert.equal(res.status, 1);

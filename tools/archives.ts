@@ -433,6 +433,11 @@ export async function extractTar(file: string, destDir: string, limits = DEFAULT
 		if (only && header.name !== only && header.name !== `${only}/`) continue;
 		total += header.isDir ? 0 : header.size;
 		if (total > limits.maxTotalUncompressed) throw new Error(`解压总量超过 ${(limits.maxTotalUncompressed / 1024 / 1024) | 0} MiB 上限。`);
+		// BRD-047 F27：单成员上限在解压前校验（与 extractZip 口径对齐——旧实现只查总量，
+		// 单个成员可直落盘 512MB 绕过文档化 64MiB 成员限额）。
+		if (!header.isDir && header.size > limits.maxMemberUncompressed) {
+			throw new Error(`成员 ${header.name} 解压后超过 ${(limits.maxMemberUncompressed / 1024 / 1024) | 0} MiB 单成员上限。`);
+		}
 		const target = safeMemberPath(destDir, header.name);
 		if (header.isDir) { await fsp.mkdir(target, { recursive: true }); continue; }
 		const lower = header.name.toLowerCase();

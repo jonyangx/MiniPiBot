@@ -442,13 +442,29 @@ const IMPACT_MAX_ENTRIES = 500;
 /** 有限 glob（* ? ** 字符级展开，结果数封顶 500）——不依赖实验性 fs.glob。 */
 export function expandGlob(pattern: string, cwd: string): string[] {
 	if (!/[*?]/.test(pattern)) return fs.existsSync(path.resolve(cwd, pattern)) ? [pattern] : [];
-	const parts = pattern.split(path.sep).filter(Boolean);
+	// BRD-047 F26：绝对路径以根段为锚点 walk、返回绝对路径——旧实现一律按 cwd 相对解析，
+	// 绝对 glob（rm -rf /var/log/x* 形态）恒 0 命中，审批影响预览报「不存在」误导审批人。
+	const absolute = path.isAbsolute(pattern);
+	const root = absolute ? path.parse(pattern).root : "";
+	const parts = (absolute ? pattern.slice(root.length) : pattern).split(path.sep).filter(Boolean);
+	const anchor = absolute ? root : cwd;
+	const toResult = (rel: string): string => (absolute ? path.join(root, rel) : rel);
+	// 首个通配段之前的静态前缀直接落位（statSync 跟随符号链接，OS 解析路径）——
+	// 不经 dirent.isDirectory 逐段匹配（/var 这类根级符号链接条目会断链）；前缀缺失/非目录
+	// 即无命中（与旧实现 readdir 失败回空同口径）。相对/绝对两形态同走此路，行为不变。
+	const firstGlob = parts.findIndex((p) => /[*?]/.test(p));
+	const baseRel = firstGlob > 0 ? parts.slice(0, firstGlob).join("/") : "";
+	if (firstGlob > 0) {
+		let stat: fs.Stats;
+		try { stat = fs.statSync(path.resolve(anchor, baseRel)); } catch { return []; }
+		if (!stat.isDirectory()) return [];
+	}
 	const results: string[] = [];
 	const walk = (dir: string, idx: number, rel: string): void => {
 		if (results.length >= IMPACT_MAX_ENTRIES) return;
 		const part = parts[idx]!;
 		if (part === "**") {
-			// ** 递归：剩余模式在本层与所有子层匹配（深度封顶 8）。基路径统一用 cwd 相对
+			// ** 递归：剩余模式在本层与所有子层匹配（深度封顶 8）。基路径统一用锚点相对
 			// rel 累积（旧实现内层以 e.name 重解析，二层以下误落 cwd 根）。
 			// 尾部 ** = 枚举前缀下全部条目（文件+目录，bash globstar 语义）——旧实现
 			// 两分支同码 + 越界 walk 抛 TypeError，影响预览与 /undo 快照全空（评审修复 2026-12）。
@@ -457,11 +473,11 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 				if (depth > 8 || results.length >= IMPACT_MAX_ENTRIES) return;
 				if (!trailing) walk(relBase, idx + 1, relBase);
 				let entries: fs.Dirent[] = [];
-				try { entries = fs.readdirSync(path.resolve(cwd, relBase || "."), { withFileTypes: true }); } catch { return; }
+				try { entries = fs.readdirSync(path.resolve(anchor, relBase || "."), { withFileTypes: true }); } catch { return; }
 				for (const e of entries) {
 					if (results.length >= IMPACT_MAX_ENTRIES) return;
 					const childRel = relBase ? `${relBase}/${e.name}` : e.name;
-					if (trailing) results.push(childRel);
+					if (trailing) results.push(toResult(childRel));
 					if (e.isDirectory()) collect(childRel, depth + 1);
 				}
 			};
@@ -469,18 +485,18 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 			return;
 		}
 		let entries: fs.Dirent[] = [];
-		try { entries = fs.readdirSync(path.resolve(cwd, dir || "."), { withFileTypes: true }); } catch { return; }
+		try { entries = fs.readdirSync(path.resolve(anchor, dir || "."), { withFileTypes: true }); } catch { return; }
 		const rx = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, ".*").replace(/\*/g, "[^/]*").replace(/\?/g, ".")}$`);
 		const last = idx + 1 >= parts.length;
 		for (const e of entries) {
 			if (results.length >= IMPACT_MAX_ENTRIES) return;
 			if (!rx.test(e.name)) continue;
 			const childRel = rel ? `${rel}/${e.name}` : e.name;
-			if (last) results.push(childRel);
+			if (last) results.push(toResult(childRel));
 			else if (e.isDirectory()) walk(childRel, idx + 1, childRel);
 		}
 	};
-	walk("", 0, "");
+	walk(baseRel, firstGlob, baseRel);
 	return results;
 }
 

@@ -25,6 +25,15 @@ import { platformArchKey } from "../infra/platform.ts";
  */
 export const PREBUILT_FETCH_TIMEOUT_MS = 30_000;
 
+/**
+ * F13（BRD-047）：单次下载体上限（100MiB）。依据：现行产物为 node shebang JS 单文件
+ * ~3.6MB（AGENTS.md build:bin 口径），100MiB 约 28 倍余量；与同库附件上限
+ * MAX_ATTACHMENT_BYTES（100MiB）同口径；单次下载峰值内存钉在 Pi MemoryMax（450M）的
+ * ~22% 以下。content-length 预检 + 流式超限中止双保底（缺 content-length 的 chunked
+ * 响应由流式侧兜住），超限抛错经外层 catch → fallback（绝不 throw 契约不变）。
+ */
+export const PREBUILT_MAX_BYTES = 100 * 1024 * 1024;
+
 /** 二进制下载缝（测试注入点）；ok=false 表示非 2xx。timeoutMs 由 fetchPrebuiltArtifact 传入（F12）。 */
 export type PrebuiltFetch = (url: string, timeoutMs?: number) => Promise<{ ok: boolean; body: Buffer }>;
 
@@ -33,11 +42,33 @@ export type PrebuiltArtifactResult = { candidate: string } | { fallback: string 
 const HASH_FILE = "minipibot.sha256";
 const REV_FILE = "REV";
 
-/** 默认下载：全局 fetch 读为 Buffer（res.ok 即 2xx）；带超时 AbortSignal（F12）。 */
-const defaultFetch: PrebuiltFetch = async (url, timeoutMs = PREBUILT_FETCH_TIMEOUT_MS) => {
+/** 默认下载：全局 fetch 流式读为 Buffer（res.ok 即 2xx）；带超时（F12）+ 上限（F13）。
+ * 显式三元签名（超集于 PrebuiltFetch）——maxBytes 经 fetchPrebuiltArtifact 闭包传入。 */
+const defaultFetch = async (
+	url: string,
+	timeoutMs: number = PREBUILT_FETCH_TIMEOUT_MS,
+	maxBytes: number = PREBUILT_MAX_BYTES,
+): Promise<{ ok: boolean; body: Buffer }> => {
 	const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-	const body = Buffer.from(await res.arrayBuffer());
-	return { ok: res.ok, body };
+	// F13 双保底①：content-length 预检——声明的长度超限直接拒绝，不启动整包读取。
+	const declared = Number(res.headers.get("content-length") ?? "");
+	if (Number.isFinite(declared) && declared > maxBytes) {
+		try { await res.body?.cancel(); } catch { /* 已断流则忽略 */ }
+		throw new Error(`下载超过上限（content-length ${declared} > ${maxBytes} 字节），疑似产物源异常`);
+	}
+	// F13 双保底②：流式累计读取，超限即中止（chunked 无 content-length 由本侧兜住）。
+	const chunks: Buffer[] = [];
+	let total = 0;
+	for await (const chunk of res.body ?? []) {
+		const buf = Buffer.from(chunk as Uint8Array);
+		total += buf.length;
+		if (total > maxBytes) {
+			try { await res.body?.cancel(); } catch { /* 已断流则忽略 */ }
+			throw new Error(`下载超过上限（> ${maxBytes} 字节），中止读取，疑似产物源异常`);
+		}
+		chunks.push(buf);
+	}
+	return { ok: res.ok, body: Buffer.concat(chunks) };
 };
 
 /** 二进制文件名：win32 产物带 .exe 后缀（与 scripts/build-bin.mjs / ops.ts candidate 命名一致）。 */
@@ -74,8 +105,10 @@ export async function fetchPrebuiltArtifact(opts: {
 	fetch?: PrebuiltFetch;
 	/** F12：单次拉取超时 ms（缺省 PREBUILT_FETCH_TIMEOUT_MS；测试注入短窗）。 */
 	fetchTimeoutMs?: number;
+	/** F13：单次下载体上限字节（缺省 PREBUILT_MAX_BYTES；测试注入小值锁定超限中止）。 */
+	maxBytes?: number;
 }): Promise<PrebuiltArtifactResult> {
-	const doFetch = opts.fetch ?? defaultFetch;
+	const doFetch = opts.fetch ?? ((url: string, timeoutMs?: number) => defaultFetch(url, timeoutMs, opts.maxBytes));
 	const timeoutMs = opts.fetchTimeoutMs;
 	try {
 		const base = opts.baseUrl.trim().replace(/\/+$/, "");

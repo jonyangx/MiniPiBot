@@ -119,7 +119,7 @@ const ORCHESTRATION_SUBS = new Set([
 function validateOrchestrationShape(args: string[]): string | null {
 	const sub = args[1] ?? "";
 	if (!ORCHESTRATION_SUBS.has(sub)) {
-		return `orchestration 没有子命令 "${sub}"（有效：${[...ORCHESTRATION_SUBS].join(" ")}）——清理/重置编排状态用 reset；不确定用法先加 --help 探查（恒只读直跑）。`;
+		return `orchestration 没有子命令 "${sub}"（有效：${[...ORCHESTRATION_SUBS].join(" ")}）——清理/重置编排状态用 reset；不确定用法先用 agent-context --json 或只读命令探查（变更类命令附 --help 会出审批卡）。`;
 	}
 	for (let i = 2; i < args.length; i++) {
 		const tok = args[i]!;
@@ -201,8 +201,10 @@ function resolveFrom(config: AppConfig, from: string): { ok: true; handle?: stri
 }
 
 function isReadOnly(args: string[]): boolean {
-	// --help 探查恒只读（只打印用法即退出）——变更类命令的用法查询不应出审批卡。
-	if (args.includes("--help")) return true;
+	// BRD-047 F25 收紧：删除 `args.includes("--help")` 无条件放行——旧判定把「外部 orca-ide
+	// 会先短路 --help」当门禁前提（不可验证，fail-open）：变更命令携带 --help 字样即绕审直跑。
+	// 只读性唯一判据 = READONLY 白名单前缀匹配（按子命令 schema 校验）：只读命令附 --help
+	// 仍直跑（前缀命中，放行面不扩大）；变更命令附 --help 一律走审批（拒绝面生效）。
 	return READONLY.some((prefix) => prefix.length <= args.length && prefix.every((w, i) => args[i] === w));
 }
 
@@ -310,7 +312,7 @@ function staleHandleHint(stderr: string, config?: AppConfig): string {
 	}
 	// BRD-044 B2 报错增强：flag 级漏网（预检只做子命令级，Orca 侧版本刚变/配置漂移的未知 flag 走此兜底）。
 	if (/Unknown flag:/i.test(stderr)) {
-		return "\n提示：flag 疑似非法或过时——用 orca <组> --help（恒只读直跑）或 cli.py help --search <关键词> 查该命令的完整 flags 后重试。";
+		return "\n提示：flag 疑似非法或过时——用 agent-context --json 或 cli.py help --search <关键词> 查该命令的完整 flags 后重试。";
 	}
 	return "";
 }
@@ -384,7 +386,7 @@ async function prevalidateCommandExists(
 	const schema = await fetchCommandSchema(run);
 	if (!schema) return null; // fail-open
 	if (!schema.firstTokens.has(args[0]!)) {
-		return `ERROR: 未知命令/组 "${args[0]}"（schema 有效首词：${[...schema.firstTokens].slice(0, 24).sort().join("、")}${schema.firstTokens.size > 24 ? "…" : ""}）——不确定用法先 orca-help 或 <组> --help 探查（恒只读直跑）。`;
+		return `ERROR: 未知命令/组 "${args[0]}"（schema 有效首词：${[...schema.firstTokens].slice(0, 24).sort().join("、")}${schema.firstTokens.size > 24 ? "…" : ""}）——不确定用法先 orca-help 或 agent-context --json 探查。`;
 	}
 	const set = schema.groups.get(args[0]!);
 	if (!set || !set.size) return null; // 单段顶层命令（open/serve 等）无子命令形态
@@ -395,7 +397,7 @@ async function prevalidateCommandExists(
 	const sub = set.has(first) ? first : second && set.has(`${first}.${second}`) ? `${first}.${second}` : first;
 	if (set.has(sub)) return null;
 	const valid = [...set].sort().join(" ");
-	return `ERROR: 组 ${args[0]} 没有子命令 "${sub}"（有效：${valid.slice(0, 400)}${valid.length > 400 ? "…" : ""}）——不确定用法先加 --help 探查（恒只读直跑）。`;
+	return `ERROR: 组 ${args[0]} 没有子命令 "${sub}"（有效：${valid.slice(0, 400)}${valid.length > 400 ? "…" : ""}）——不确定用法先用 agent-context --json 或只读命令探查（变更类命令附 --help 会出审批卡）。`;
 }
 
 /* ---------------- BRD-044 B3：worker-start 前重复派发检测（确定性零模型，fail-open） ---------------- */
@@ -631,8 +633,8 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 			"适用边界：[orca] 适用于后台异步、隔离 worktree、独立分支、多任务并行；当前工作区小改请优先 pi_code_agent（[local:pi]）。用户只说「用 claude 改代码」未指定通道时，先给推荐项并附 2 选 1 短问（1 [local:claude] vs 2 [orca]），勿静默二选一。",
 			"【状态先查纪律】回答任何 orca 任务状态问题（还在跑吗/完成了吗/进展如何）前，必须先查实时数据（或 worker-list/task-list，二选一），禁止凭会话记忆或既往答复作答——会话记忆可能比实际状态旧；查到什么答什么。",
 			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
-			"查询命令细节加 --help（恒只读直跑）或用 agent-context --json；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
-			"【提交审批卡前必先核实命令与 flag】任何变更命令出卡前，先用 orca <组> --help（恒只读直跑）或 cli.py help --search 核实组+子命令与 flag 真实存在——臆造名/过期 flag 会废掉一张卡和一轮等待（宿主已做子命令级拦截，flag 级靠这条纪律兜底）。",
+			"查询命令细节用 agent-context --json（只读白名单命令可附 --help 直跑；变更类命令附 --help 会出审批卡）；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
+			"【提交审批卡前必先核实命令与 flag】任何变更命令出卡前，先用 agent-context --json 或 cli.py help --search 核实组+子命令与 flag 真实存在——臆造名/过期 flag 会废掉一张卡和一轮等待（宿主已做子命令级拦截，flag 级靠这条纪律兜底）。",
 			"【有界等待纪律】等待任务结果一律用有界模板（窗口 ≤96s + 循环内每 ~15s 心跳输出已等待时长与最新状态，到期未达终态即退出并报告当前状态与续查指引——模板见 orca skill「有界等待」节）；勿自写无界轮询脚本（run_shell_script 执行预算 120s，超时即被强杀）。",
 			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送；worker-start/dispatch 派出后宿主桥自动跟进任务进展并推送（终态即停），需要即时状态可用只读 worker-list/task-list 或 skill 的 scripts/orca-tasks。",
 			"输出仅供你分析：回复用户只给关键摘要与结论（SHELL_OUTPUT_REPORT_RULE 同纪律）。",

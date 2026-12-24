@@ -498,7 +498,15 @@ export class AttachmentInbox {
 
 	private async handoffOrProcessImage(job: AttachmentJob, file: ReceivedAttachment, input: string, intent: string): Promise<string> {
 		const signal = job.controller.signal;
-		this.setExpiry(job, Math.max(job.expires, this.now() + ATTACHMENT_TTL_MS));
+		try {
+			this.setExpiry(job, Math.max(job.expires, this.now() + ATTACHMENT_TTL_MS));
+		} catch (error) {
+			// F41（BRD-047）：续期落盘失败（磁盘满/权限错误）降级为仅内存续期，追问流程
+			// 继续——此前 setExpiry 在 try 之外，一次写盘异常即让整次图片追问变成笼统报错；
+			// 对齐 resolveImage「续期失败不阻塞读取」口径，落盘滞后仅在重启后少续一轮 TTL。
+			job.expires = Math.max(job.expires, this.now() + ATTACHMENT_TTL_MS);
+			log.warn("[attachment] expiry persistence failed; renewed in memory only:", (error as Error).message);
+		}
 		try {
 			const handoffReply = await this.options.onVisionHandoff!({ message: job.message, file, caption: input, signal });
 			if (handoffReply !== null && handoffReply !== undefined) {
