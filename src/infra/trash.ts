@@ -531,14 +531,77 @@ export async function purgeAll(_ctx: TrashCtx, _opts: { dryRun?: boolean }): Pro
 }
 
 // —— API-007：保留期清扫（retentionDays=0 或 disabled 时 no-op；BR-012）——
-export async function sweepExpired(_ctx: TrashCtx, _now?: number): Promise<{ removed: number; bytes: number }> {
-	// TODO: 整条删除；清单损坏按垃圾清理 + 诊断计数。失败仅 log.warn 不外抛。
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+export async function sweepExpired(ctx: TrashCtx, now?: number): Promise<{ removed: number; bytes: number }> {
+	// BR-012/BR-005：disabled 或 retentionDays=0 = 语义关闭，no-op（条目原样）
+	if (!ctx.config.enabled || !(ctx.config.retentionDays > 0)) return { removed: 0, bytes: 0 };
+	const nowMs = now ?? Date.now();
+	const cutoff = nowMs - ctx.config.retentionDays * DAY_MS;
+	let removed = 0;
+	let bytes = 0;
+	try {
+		const root = trashRootDir(ctx.stateDir);
+		let names: string[];
+		try { names = fs.readdirSync(root); } catch { return { removed, bytes }; }
+		for (const name of names) {
+			const dir = path.join(root, name);
+			let expired = false;
+			let entryBytes = 0;
+			const manifest = readValidManifest(dir, name);
+			if (manifest) {
+				expired = manifest.capturedAt + manifest.retentionDays * DAY_MS <= nowMs; // capturedAt 权威（BR-012）
+				entryBytes = manifest.bytes;
+			} else {
+				// 非有效条目：capturedAt 不可读 → 按目录 mtime 判届满，垃圾清理 + 诊断（detail §3.6）
+				try {
+					const m = fs.statSync(dir).mtimeMs;
+					expired = m + ctx.config.retentionDays * DAY_MS <= nowMs;
+				} catch { continue; }
+			}
+			if (!expired) continue;
+			try {
+				fs.rmSync(dir, { recursive: true, force: true });
+				removed++;
+				bytes += entryBytes;
+			} catch (err) {
+				log.warn(`[trash] 过期条目删除失败（留待下轮）: ${name} · ${(err as Error).message}`);
+			}
+		}
+	} catch (err) {
+		log.warn(`[trash] sweepExpired 失败（不外抛）: ${(err as Error).message}`);
+	}
+	return { removed, bytes };
 }
 
 // —— API-008：容量护栏（capturedAt 升序驱逐至限额内；BR-013）——
-export async function enforceTrashCapacity(_ctx: TrashCtx, _maxBytes: number): Promise<{ removed: number; bytes: number }> {
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+export async function enforceTrashCapacity(ctx: TrashCtx, maxBytes: number, opts?: { rmTree?: (p: string) => void }): Promise<{ removed: number; bytes: number }> {
+	const rmTree = opts?.rmTree ?? ((p: string) => fs.rmSync(p, { recursive: true, force: true }));
+	if (!(maxBytes > 0)) return { removed: 0, bytes: 0 }; // 护栏关（BR-013 默认 maxTotalMiB=0）
+	let removed = 0;
+	let bytes = 0;
+	try {
+		const entries = listValidEntries(ctx).sort((a, b) => a.manifest.capturedAt - b.manifest.capturedAt); // 升序：最旧优先
+		let total = 0;
+		const sizes = new Map<string, number>();
+		for (const e of entries) {
+			total += e.manifest.bytes;
+			sizes.set(e.manifest.entryId, e.manifest.bytes);
+		}
+		for (const e of entries) {
+			if (total <= maxBytes) break;
+			try {
+				rmTree(e.dir);
+				const size = sizes.get(e.manifest.entryId) ?? 0;
+				total -= size;
+				removed++;
+				bytes += size;
+			} catch (err) {
+				log.warn(`[trash] 容量驱逐失败（跳过续驱逐）: ${e.manifest.entryId} · ${(err as Error).message}`);
+			}
+		}
+	} catch (err) {
+		log.warn(`[trash] enforceTrashCapacity 失败（不外抛）: ${(err as Error).message}`);
+	}
+	return { removed, bytes };
 }
 
 // —— API-009：聚合状态（/status 与 doctor 披露消费；只读；BR-020）——

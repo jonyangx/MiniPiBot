@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "../infra/logger.ts";
+import { enforceTrashCapacity, sweepExpired } from "../infra/trash.ts";
 
 export interface CleanupStats {
 	/** 删除的文件/目录条数（目录树整体记 1） */
@@ -264,21 +265,41 @@ export function createTempCleaner(config: AppConfig): TempCleaner {
 				const cutoff = now - tmpCleanup.olderThanDays * 24 * 60 * 60 * 1000;
 				const stats = await cleanTempDir(tmpDir, cutoff);
 				// ====== 增量修改开始（001-trash-mechanism / UC-004 保留期清扫）======
-				// [修改] TODO: tmp 清理后串行驱动 trash 保留期清扫——
-				//   await sweepExpired(trashCtx, now)（src/infra/trash.ts API-007；同进程串行，
-				//   先 tmp 后 trash）。trash 关闭或 retentionDays=0 时 no-op。
+				// [新增] tmp 清理后串行驱动 trash 保留期清扫 + 容量护栏（同进程串行，先 tmp 后
+				//   trash；trash 关闭或 retentionDays=0 / maxTotalMiB=0 时各自 no-op）。
+				//   失败仅 log.warn，不外抛（tmp 清理同款容错口径——内层 try/catch 保证 tmp
+				//   统计不受 trash 故障影响）。
 				// 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
-				// 应用规则：BR-012（retentionDays 默认 7，0 = 关闭清扫——A2 设计期确认落法）；
-				//   BR-013（清扫后总量仍超限 → trash 容量护栏按最旧优先驱逐，UC-005）。
-				//   sweep 失败仅 log.warn，不外抛（tmp 清理已有同款容错口径）。
+				// 应用规则：BR-012（retentionDays 默认 7，0 = 关闭清扫）；BR-013（最旧优先驱逐）；
+				//   BR-014（trash 已注册 STRUCTURAL_ROOTS，容器根不受本流程整树删除）。
 				// ====== 增量修改结束 ======
+				let trashRemoved = 0;
+				let trashBytes = 0;
+				try {
+					const trashCfg = config.delete?.trash;
+					if (trashCfg?.enabled && trashCfg.retentionDays > 0) {
+						const swept = await sweepExpired({ stateDir: config.stateDir, config: trashCfg }, now);
+						trashRemoved += swept.removed;
+						trashBytes += swept.bytes;
+					}
+					if (trashCfg?.enabled && trashCfg.maxTotalMiB > 0) {
+						const evicted = await enforceTrashCapacity({ stateDir: config.stateDir, config: trashCfg }, trashCfg.maxTotalMiB * 1048576);
+						trashRemoved += evicted.removed;
+						trashBytes += evicted.bytes;
+					}
+					if (trashRemoved) {
+						log.info("[tmp-cleanup] trash governed", { removed: trashRemoved, mib: Math.round(trashBytes / 1048576) });
+					}
+				} catch (err) {
+					log.warn("[tmp-cleanup] trash sweep failed:", err);
+				}
 				// F1 容量护栏：age 清理后总量仍超限时按 mtime 升序驱逐最老条目（默认关闭）。
 				const maxBytes = tmpCleanup.maxTotalMiB * 1048576;
 				const cap = maxBytes > 0 ? await enforceCapacity(tmpDir, maxBytes) : { removed: 0, bytes: 0, overBytes: 0 };
 				if (cap.removed) {
 					log.info("[tmp-cleanup] capacity enforced", { maxMib: tmpCleanup.maxTotalMiB, evicted: cap.removed, mib: Math.round(cap.bytes / 1048576) });
 				}
-				const merged: CleanupStats = { removed: stats.removed + cap.removed, bytes: stats.bytes + cap.bytes };
+				const merged: CleanupStats = { removed: stats.removed + cap.removed + trashRemoved, bytes: stats.bytes + cap.bytes + trashBytes };
 				if (merged.removed) {
 					log.info("[tmp-cleanup] cleaned", { removed: merged.removed, mib: Math.round(merged.bytes / 1048576) });
 				}

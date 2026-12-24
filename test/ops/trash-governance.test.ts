@@ -84,7 +84,7 @@ test("sweepExpired：损坏条目按 mtime 届满垃圾清理（capturedAt 不�
 	// 损坏条目：无 manifest + 老 mtime
 	const corruptOld = path.join(f.stateDir, "tmp", "trash", "t-brokenold-00000000");
 	mkdirSync(path.join(corruptOld, "payload"), { recursive: true });
-	utimesSync(corruptOld, base - 30 * DAY_MS / 1000, base - 30 * DAY_MS / 1000);
+	utimesSync(corruptOld, (base - 30 * DAY_MS) / 1000, (base - 30 * DAY_MS) / 1000);
 	// 损坏条目：坏 JSON + 新鲜 mtime
 	const corruptFresh = path.join(f.stateDir, "tmp", "trash", "t-brokennew-00000000");
 	mkdirSync(path.join(corruptFresh, "payload"), { recursive: true });
