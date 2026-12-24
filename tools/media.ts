@@ -347,7 +347,9 @@ export async function deliverMedia(opts: {
 }): Promise<{ ok: boolean; text: string }> {
 	const oversize = validateUploadSize(opts.artifactPath, opts.maxUploadBytes);
 	if (oversize) return { ok: false, text: `REJECTED: ${oversize}` };
-	const buffer = fs.readFileSync(opts.artifactPath);
+	// F33（BRD-048）：异步读取产物——readFileSync 整读（可配至 100MB）同步阻塞事件循环；
+	// guardDelivery 校验顺序不变（stat 先行超限拒绝 → 读 → 撤权复查 → 上传）。
+	const buffer = await fs.promises.readFile(opts.artifactPath);
 	const mime = mimeFromArtifactPath(opts.artifactPath);
 	const mediaType = mediaTypeFromMime(mime);
 	const { allowed, sendKey } = guardDelivery(opts.stateDir, "media/deliveries.json", {
