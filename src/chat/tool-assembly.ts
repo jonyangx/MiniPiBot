@@ -190,8 +190,9 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 			catalog: assembled.skillCatalog, scope: skillScope,
 			solidified: (name) => resolveExecutableSkillScriptEntry(options.config, name) !== null,
 		});
-		direct.push(skillsList);
-		deferred.push(skillView);
+		// 不变量：createSkillViewTools 恒返回 [listTool, viewTool] 两件；缺件为不可达防御分支（跳过注册）。
+		if (skillsList) direct.push(skillsList);
+		if (skillView) deferred.push(skillView);
 		direct.push(createSkillManageTool({
 			invocation,
 			scope: invocationScope,

@@ -193,12 +193,17 @@ class Chunker {
 	private markdownHeading(text: string): string | undefined {
 		const marker = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(text);
 		if (marker) {
-			if (!this.fence) this.fence = marker[1];
-			else if (marker[1][0] === this.fence[0] && marker[1].length >= this.fence.length && !marker[2].trim()) this.fence = undefined;
+			const token = marker[1];
+			const tail = marker[2];
+			// token/tail 来自必参与捕获组（围栏符与围栏后文本），非空匹配时恒有定义；undefined 分支不改变围栏状态、仅 satisfy noUncheckedIndexedAccess。
+			if (!this.fence) this.fence = token;
+			else if (token !== undefined && tail !== undefined
+				&& token[0] === this.fence[0] && token.length >= this.fence.length && !tail.trim()) this.fence = undefined;
 			return;
 		}
 		if (this.fence) return;
-		const heading = /^ {0,3}#{1,6}[ \t]+([^\n]+)/.exec(text)?.[1].replace(/[ \t]+#+[ \t]*$/, "").trim();
+		// 捕获组必参与，[1] 恒有定义；?. 仅 satisfy noUncheckedIndexedAccess，undefined 回落与无标题路径一致。
+		const heading = /^ {0,3}#{1,6}[ \t]+([^\n]+)/.exec(text)?.[1]?.replace(/[ \t]+#+[ \t]*$/, "").trim();
 		if (heading) return Array.from(heading.slice(0, 145)).slice(0, 72).join("");
 	}
 
@@ -377,26 +382,33 @@ function better(a: Hit, b: Hit): boolean {
 
 /** A min-heap keeps the worst retained hit at the root. */
 function retainHit(hits: Hit[], hit: Hit, limit: number): void {
+	// 堆不变量：parent/left/right/worse 恒为 [0, hits.length) 内的有效索引（调用方已保证 limit ≥ 1 且
+	// 上浮/下沉循环的索引关系成立），取到的元素不可能 undefined；undefined 分支走同分支既有 break/return，仅 satisfy noUncheckedIndexedAccess。
 	if (hits.length < limit) {
 		let i = hits.length;
 		hits.push(hit);
 		while (i > 0) {
 			const parent = Math.floor((i - 1) / 2);
-			if (!better(hits[parent], hit)) break;
-			hits[i] = hits[parent];
+			const parentHit = hits[parent];
+			if (parentHit === undefined || !better(parentHit, hit)) break;
+			hits[i] = parentHit;
 			i = parent;
 		}
 		hits[i] = hit;
 		return;
 	}
-	if (!better(hit, hits[0])) return;
+	const root = hits[0];
+	if (root === undefined || !better(hit, root)) return;
 	let i = 0;
 	while (2 * i + 1 < hits.length) {
 		const left = 2 * i + 1;
 		const right = left + 1;
-		const worse = right < hits.length && better(hits[left], hits[right]) ? right : left;
-		if (!better(hit, hits[worse])) break;
-		hits[i] = hits[worse];
+		const leftHit = hits[left];
+		const rightHit = right < hits.length ? hits[right] : undefined;
+		const worse = leftHit !== undefined && rightHit !== undefined && better(leftHit, rightHit) ? right : left;
+		const worseHit = hits[worse];
+		if (worseHit === undefined || !better(hit, worseHit)) break;
+		hits[i] = worseHit;
 		i = worse;
 	}
 	hits[i] = hit;

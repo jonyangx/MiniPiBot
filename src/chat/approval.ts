@@ -3,7 +3,8 @@ import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { sameExecutionSnapshot, snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
-import { assessRisk, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
+import { assessRisk, captureVerdict, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
+import type { TrashCtx } from "../infra/trash.ts";
 import { log } from "../infra/logger.ts";
 import { ICON, RISK } from "./ui.ts";
 import {
@@ -52,6 +53,23 @@ interface ApprovalRequest {
 	denyManaged?: () => void;
 	allowedScopes?: Array<"once" | "session" | "always">;
 }
+
+
+/**
+ * [新增] 装配 trash 上下文 → impactPreview 标注 deps（ImpactDeps.trashVerdict 注入点）。
+ * off / retentionDays=0 → undefined（零标注，BR-005/BR-007）；启用时 verdict 闭包绑定
+ * captureVerdict 判定单点（roots/stateDir 来自同一装配上下文——与执行拦截同源，TC-0013）。
+ */
+function trashPreviewDeps(trash: TrashCtx | undefined): { verdict: (absPath: string) => ReturnType<typeof captureVerdict>; retentionDays: number } | undefined {
+	if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0)) return undefined;
+	const roots = trash.config.roots ?? [];
+	const { stateDir, config } = trash;
+	return {
+		verdict: (absPath) => captureVerdict(absPath, { roots, enabled: true, retentionDays: config.retentionDays, stateDir }),
+		retentionDays: config.retentionDays,
+	};
+}
+
 
 /**
  * Hermes 式三级命令审批（管理员单聊，BRD-001 重构）+ BRD-014 Smart Approve：
@@ -206,8 +224,16 @@ export class ApprovalGate {
 		const segments = parseCommandSegments(command);
 		const risk = assessRisk(segments);
 		if (risk.risk === "low") return { risk: { risk: risk.risk, reversible: risk.reversible }, impact: undefined };
+		// [修改] impact 尾部拼接 trash 标注（tools/risk.ts trashImpactAnnotation 单点，经
+		// ImpactDeps.trashVerdict 注入保持 impactPreview 纯函数）。仅删除/移动分支生效；
+		// off（未注入 trash 上下文）不追加任何标注（BR-005/BR-007/EX-008）。标注与执行拦截
+		// 共用 parseLiteralDeletionTargets + captureVerdict 同源判定（TC-0013 一致性）；
+		// 解析失败/异常 fail-closed 标「不可恢复」（宁可错报不可恢复，不可错报可恢复）。
+		// 应用规则：BR-007（卡面标注与执行结局同源判定）；BR-008（不改分类与放行链）。
+		// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
+		const trashDeps = trashPreviewDeps(this.options.trash);
 		const impact = !snapshot || snapshot.backend === "local"
-			? await impactPreview(command, snapshot?.cwd ?? this.options.stateDir) : undefined;
+			? await impactPreview(command, snapshot?.cwd ?? this.options.stateDir, trashDeps ? { trashVerdict: trashDeps.verdict, trashRetentionDays: trashDeps.retentionDays } : undefined) : undefined;
 		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
 	}
 

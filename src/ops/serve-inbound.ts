@@ -26,7 +26,8 @@ import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import { log } from "../infra/logger.ts";
 import type { HookPayload } from "./hooks.ts";
-import { parseSystemCommand, systemCommandReply, type OpsDeps } from "./ops.ts";
+import { parseSystemCommand, parseTrashCommand, renderTrashListReply, renderTrashRestoreReply, renderTrashSummaryReply, systemCommandReply, type OpsDeps } from "./ops.ts";
+import { listEntries, restoreEntry } from "../infra/trash.ts";
 import type { WorkflowScheduler } from "./workflow-scheduler.ts";
 
 export interface InboundDeps {
@@ -220,6 +221,39 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			}
 
 			emitHook({ event: "message", text: m.text, chatKey: m.chatKey, isGroup: m.isGroup });
+			// [修改] /trash 宿主直答分派（模型不可直达——R5 安全红线）：仅单聊管理员
+			// （/clear 同款 admins 判定 = env ∪ pairings.json）；summary/list/restore 三式，
+			// 聊天内无 purge（UC-009 仅 CLI，BR-018）。解析与渲染经 ops.ts 单点
+			// （parseTrashCommand/renderTrash*），注册表消费与 CLI 同源（listEntries/restoreEntry）。
+			// 关闭态恒等回执「未启用」（BR-005）；恢复冲突零覆盖并逐项明细（BR-017）。
+			// 用例文档：docs/domains/002-reversible-deletion/usecases/003-restore-observability/usecase.md
+			{
+				const trashCommand = parseTrashCommand(m.text);
+				if (trashCommand) {
+					if (m.isGroup) return `${ICON.warn} /trash 仅单聊管理员可用。`;
+					const trashAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					if (!trashAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看/恢复 trash 暂存。`;
+					const trashCtx = { stateDir: config.stateDir, config: config.delete.trash };
+					if (trashCommand.kind === "summary") {
+						const entries = await listEntries(trashCtx, { limit: 200 });
+						return renderTrashSummaryReply(entries, config.delete.trash);
+					}
+					if (trashCommand.kind === "list") {
+						const entries = await listEntries(trashCtx, { limit: trashCommand.limit ?? 20 });
+						if ((!config.delete.trash.enabled || !(config.delete.trash.retentionDays > 0)) && entries.length === 0) {
+							return `${ICON.info} trash 暂存未启用（delete.trash.enabled=false 或 retentionDays=0；合法稳态）。`;
+						}
+						return renderTrashListReply(entries, config.delete.trash.retentionDays);
+					}
+					try {
+						const outcome = await restoreEntry(trashCtx, trashCommand.entryId);
+						return renderTrashRestoreReply(outcome);
+					} catch (error) {
+						log.warn("[ops] /trash restore failed:", error);
+						return `${ICON.error} 恢复失败：${readableError(error).slice(0, 200)}`;
+					}
+				}
+			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。
 			// 重启类命令（/update、/restart）采用「回复先行重启」：此处仅置位，真实重启器在
 			// 答复送达后由 afterReply 触发（/update 事务化收口——restart(update=true) 拉起的新

@@ -37,3 +37,16 @@ BRD-048 §2 约束：>50 文件需修则缩窄为分模块渐进。**本批 tsco
 - 开启门槛锚点：**src+tools 生产面 47 文件 / 154 条清零**即满足开启条件（test 376 条允许留尾同批收）。
 - 修复纪律：用显式 undefined 守卫 / `at()` 分支，不用 `!` 非空断言刷绿；每批跑 `npm run build` + `npm test` 相关面子集。
 - 与并行批协同：src/ops/scheduler.ts、tools/job-process.ts 属 BRD-047/048 并行修复面，P3/P4 轮到时先 rebase 对齐避免同文件冲突。
+
+## 收官记录（2026-12-24，P1-P5 完成 + 固化达成）
+
+| 批 | 分支 | 交付 | 数字 |
+|---|---|---|---|
+| P1-P3 | feature/uia-p13（697f6a3/e0ba533/98feee0） | infra+config+cli+agent+channel+ops 守卫化，43 处位点全可证不可达防御守卫+不变量注释，fallback 走既有失败语义；顺带拆除既有 `!` 断言一处（workflow-scheduler cadence.at(-1)!） | 27 文件 72→0 |
+| P4-P5 | feature/uia-p45（663f42a/3eb7ea3） | tools 解析面 + chat 守卫化，31 守卫点全不可达分支背书（crc32 `?? 0` 与旧 ToInt32(undefined)=0 位运算逐位等价）；首轮 memory-command 守卫误拦「忘掉」路径被既有测试当场逮住收窄 | 20 文件 82→0 |
+
+**固化形态**：`tsconfig.no-uia.json`（extends 主配置 + `noUncheckedIndexedAccess: true`，include=src+tools+scripts，**不含 test**）+ `npm run build:strict`——生产面 154 条清零达成开启门槛锚点，开关在 strict 配置开启态锁定，任何新增未判空索引访问在 build:strict 红、主 build 不受影响。P6 test 尾巴（45 文件/376 条）清零后开关翻入主 tsconfig.json、本配置退役。
+
+**验证**（编排者）：`build:strict` exit 0 / `build` exit 0 / `lint` exit 0 / 全量 1958 tests / 1950 pass / 0 fail / 8 skipped。
+
+**行为零变化证据**：两代理合计 74 处守卫点全数可证不可达（必参捕获组/长度前置校验/循环界/堆不变量/配置钳制/键格式构造处），fallback 语义等价或复用既有失败路径；两个代理的首版实现错误（INTERVAL 漏跳一位、memory-command 误拦忘掉路径）均被既有测试当场逮住修正——守卫网自证。新增测试 0（守卫不引入理论可达新路径，既有套件即行为锚）。

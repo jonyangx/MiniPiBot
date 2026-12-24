@@ -295,7 +295,10 @@ export class WorkspaceStateManager {
 		const created = new Set<string>();
 		for (const [key] of this.postWriteShas) {
 			const [, relPath] = key.split("\u0000");
-			if (!manifestPaths.has(relPath)) created.add(relPath);
+			// 不变量：键恒为 `${checkpointId}\u0000${relPath}`（见本类 set 处）⇒ split 必产生第 2 段；
+			// 缺段为不可达防御分支（跳过，不进 created）。
+			if (relPath === undefined || manifestPaths.has(relPath)) continue;
+			created.add(relPath);
 		}
 		if (persisted) {
 			for (const relPath of persisted.managedPaths()) {

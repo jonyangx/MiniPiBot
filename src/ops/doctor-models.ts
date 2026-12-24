@@ -15,7 +15,11 @@ export async function defaultModelProbe(config: AppConfig, apiKey?: string) {
 
 function collectEnvRefs(value: unknown, refs: Set<string>): void {
 	if (typeof value === "string") {
-		for (const m of value.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) refs.add(m[1]);
+		// 捕获组必参与，非空匹配时恒有定义；undefined 分支跳过（与无引用一致，原式会存入 undefined）。
+		for (const m of value.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
+			const name = m[1];
+			if (name !== undefined) refs.add(name);
+		}
 	} else if (Array.isArray(value)) {
 		for (const v of value) collectEnvRefs(v, refs);
 	} else if (value && typeof value === "object") {

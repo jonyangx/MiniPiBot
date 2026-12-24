@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { platformId, restrictToOwner } from "../infra/platform.ts";
+import type { TrashConfig } from "../infra/trash.ts";
 import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
 import { resolveChannelEnv } from "./setup.ts";
 import type { AcpEngineConfig } from "../../tools/acp-client.ts";
@@ -187,6 +188,12 @@ export interface AppConfig {
 	logFiles: number;
 	/** 临时目录定时清理：每天到达 hour（本地时区）后执行一次，删除 mtime 早于 olderThanDays 的条目 */
 	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
+	// [新增] 删除暂存配置段 delete.trash（TrashConfig 类型单点 src/infra/trash.ts）：
+	//   缺省 enabled=false 全零键产出（BR-005 off = 现状逐字节一致）；全四键需重启生效
+	//   （BR-019：门禁面键不进 reloadHotConfig 热键）。schema 校验见 runtime-config.ts
+	//   OPERATOR_SCHEMA.delete；深化装载见 loadConfig 内 delete 段（env > config > 默认）。
+	// 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
+	delete: { trash: TrashConfig };
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
@@ -691,6 +698,48 @@ export function loadConfig(): AppConfig {
 			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
 			maxTotalMiB: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_MAX_MIB", "tmp", "maxTotalMiB", 0, 0, 1048576),
 		},
+		// [新增] delete.trash 深化装载（env > config.json > 默认；env 键 MINIPIBOT_TRASH_*）。
+		// config 级非法值已被 schema 拒（OPERATOR_SCHEMA.delete + validateConfigObject 特化块，
+		// 错误带 delete.trash.<key> 路径）；此处对 env 值同口径校验（env 不经 schema）。
+		// 全四键需重启生效（BR-019：不进 reloadHotConfig 热键）；缺省 = off/7/0/空（BR-005/012/013/015）。
+		delete: (() => {
+			const trashDoc = (() => {
+				const sec = configDoc["delete"];
+				if (!sec || typeof sec !== "object" || Array.isArray(sec)) return undefined;
+				const t = (sec as Record<string, unknown>).trash;
+				return t && typeof t === "object" && !Array.isArray(t) ? (t as Record<string, unknown>) : undefined;
+			})();
+			const bool = (envName: string, key: string, fallback: boolean): boolean => {
+				const raw = envKey(envName) ?? (typeof trashDoc?.[key] === "boolean" ? String(trashDoc![key]) : undefined) ?? String(fallback);
+				return raw === "1" || raw === "true";
+			};
+			const intIn = (envName: string, key: string, fallback: number, min: number, max: number): number => {
+				const raw = envKey(envName) ?? (typeof trashDoc?.[key] === "number" ? String(trashDoc![key]) : undefined);
+				const value = Number(raw ?? String(fallback));
+				if (!Number.isInteger(value) || value < min || value > max) {
+					throw new Error(`${envName}/delete.trash.${key} must be an integer in [${min}, ${max}]`);
+				}
+				return value;
+			};
+			const roots = ((): string[] => {
+				const raw = envKey("MINIPIBOT_TRASH_ROOTS");
+				if (raw !== undefined) return splitList(raw);
+				const fromConfig = trashDoc?.["roots"];
+				return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? (fromConfig as string[]) : [];
+			})();
+			if (roots.length > 16) throw new Error("MINIPIBOT_TRASH_ROOTS/delete.trash.roots 最多 16 项追加根");
+			if (!roots.every((p) => path.isAbsolute(p) && p.length <= 4096)) {
+				throw new Error("MINIPIBOT_TRASH_ROOTS/delete.trash.roots 每项必须是绝对路径且 ≤4096 字符");
+			}
+			return {
+				trash: {
+					enabled: bool("MINIPIBOT_TRASH_ENABLED", "enabled", false),
+					retentionDays: intIn("MINIPIBOT_TRASH_RETENTION_DAYS", "retentionDays", 7, 0, 365),
+					maxTotalMiB: intIn("MINIPIBOT_TRASH_MAX_TOTAL_MIB", "maxTotalMiB", 0, 0, 1048576),
+					roots,
+				},
+			};
+		})(),
 		verify: {
 			fixAttempts: layeredIntInRange("MINIPIBOT_VERIFY_FIX_ATTEMPTS", "verify", "fixAttempts", 2, 0, 5),
 			checkTimeoutMs: layeredIntInRange("MINIPIBOT_VERIFY_CHECK_TIMEOUT_MS", "verify", "checkTimeoutMs", 300_000, 5000, 600_000),

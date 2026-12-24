@@ -287,6 +287,8 @@ export function setConfigKey(config: AppConfig, dotted: string, value: unknown):
 		throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
 	}
 	const [section, key] = dotted.split(".");
+	// 防御守卫：SETTABLE_KEYS 全部为 section.key 两段点号形态，split 必产两段，此处不可达；错误形态与上方不可设置路径一致。
+	if (section === undefined || key === undefined) throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
 	updateRuntimeSection(config.stateDir, section, (current) => {
 		const base = current && typeof current === "object" && !Array.isArray(current) ? current : {};
 		return { ...base, [key]: value };
@@ -297,6 +299,8 @@ export function setConfigKey(config: AppConfig, dotted: string, value: unknown):
 export function unsetConfigKey(config: AppConfig, dotted: string): SetupOutcome {
 	if (!SETTABLE_KEYS.has(dotted)) throw new Error(`不可操作的键：${dotted}`);
 	const [section, key] = dotted.split(".");
+	// 防御守卫：同 setConfigKey，SETTABLE_KEYS 保证两段点号形态，此处不可达。
+	if (section === undefined || key === undefined) throw new Error(`不可操作的键：${dotted}`);
 	return updateConfigJson(config.stateDir, (doc, save) => {
 		const current = doc[section] as Record<string, unknown> | undefined;
 		if (!current || !Object.hasOwn(current, key)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };

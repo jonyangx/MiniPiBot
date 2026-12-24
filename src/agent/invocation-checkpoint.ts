@@ -160,7 +160,9 @@ export class CheckpointStore {
 		}
 		const settled = events.filter((event) => event.kind === "settled");
 		if (settled.length) {
-			const last = settled[settled.length - 1];
+			const last = settled.at(-1);
+			// 防御守卫：上方 settled.length 已判非空，last 不可能 undefined；undefined 分支回落与下方无 settled 事件路径同形态。
+			if (last === undefined) return { found: true, status: undefined, auditStatus: corrupt ? "degraded" : "committed", events: events.length };
 			return { found: true, status: last.status, reasonCode: last.reasonCode, auditStatus: "committed", events: events.length };
 		}
 		return { found: true, status: undefined, auditStatus: corrupt ? "degraded" : "committed", events: events.length };

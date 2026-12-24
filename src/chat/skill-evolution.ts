@@ -76,7 +76,9 @@ export class SkillEvolution {
 
 	async handle(meta: Session, args: string, gate?: ApprovalGate): Promise<string | null> {
 		const match = /^\s*(\S+)\s*(?:(\S+)\s*)?([\s\S]*)$/.exec(args);
-		const [, command, name = "", text = ""] = match ?? [];
+		// 捕获组 (command) 非可选 ⇒ 匹配成功必为 string；正则不匹配时 match 为 null，= "" 与旧 undefined 一样
+		// 落不进下方命令白名单（includes false → return null），可达行为逐字一致。
+		const [, command = "", name = "", text = ""] = match ?? [];
 		if (!["stats", "feedback", "versions", "draft", "trial", "enable", "rollback", "share", "checks", "run", "review", "archive"].includes(command)) return null;
 		if (meta.isGroup) return `${ICON.deny} 请在单聊中使用 Skill 管理命令。`;
 		try {
@@ -470,9 +472,12 @@ function lineDiff(before: string, after: string): string[] {
 	const table = new Uint32Array((rows + 1) * (cols + 1));
 	for (let i = rows - 1; i >= 0; i--) {
 		for (let j = cols - 1; j >= 0; j--) {
-			table[i * (cols + 1) + j] = a[i] === b[j]
-				? table[(i + 1) * (cols + 1) + j + 1] + 1
-				: Math.max(table[(i + 1) * (cols + 1) + j], table[i * (cols + 1) + j + 1]);
+			// 不变量：三个索引均由 rows/cols 界内循环变量推出，恒落在 (rows+1)*(cols+1) 表内；
+			// ?? 0 与零初始化 LCS 表的空格语义一致（不可达兜底）。
+			const below = table[(i + 1) * (cols + 1) + j] ?? 0;
+			const right = table[i * (cols + 1) + j + 1] ?? 0;
+			const diag = table[(i + 1) * (cols + 1) + j + 1] ?? 0;
+			table[i * (cols + 1) + j] = a[i] === b[j] ? diag + 1 : Math.max(below, right);
 		}
 	}
 	const ops: string[] = [];
@@ -480,7 +485,8 @@ function lineDiff(before: string, after: string): string[] {
 	let j = 0;
 	while (i < rows && j < cols) {
 		if (a[i] === b[j]) { ops.push(`  ${a[i]}`); i++; j++; }
-		else if (table[(i + 1) * (cols + 1) + j] >= table[i * (cols + 1) + j + 1]) { ops.push(`- ${a[i]}`); i++; }
+		// 同上：两索引恒在表内；?? 0 仅为类型面兜底（不可达分支）。
+		else if ((table[(i + 1) * (cols + 1) + j] ?? 0) >= (table[i * (cols + 1) + j + 1] ?? 0)) { ops.push(`- ${a[i]}`); i++; }
 		else { ops.push(`+ ${b[j]}`); j++; }
 	}
 	while (i < rows) { ops.push(`- ${a[i]!}`); i++; }

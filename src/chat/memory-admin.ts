@@ -30,7 +30,8 @@ export class MemoryAdmin {
 
 	status(): MemoryStatus {
 		const counts = TARGETS.map((target) => this.store.getEntries(target).length);
-		return { summary: `长期记忆（MEMORY）：${counts[0]} 条 / ${this.store.memoryCharLimit} 字符上限\n用户画像（USER）：${counts[1]} 条 / ${this.store.userCharLimit} 字符上限`, memoryEntries: counts[0], userEntries: counts[1] };
+		// 不变量：TARGETS 恒为 [memory, user] 两目标 ⇒ counts 恰两元素；缺位为不可达防御分支（按 0 条计）。
+		return { summary: `长期记忆（MEMORY）：${counts[0]} 条 / ${this.store.memoryCharLimit} 字符上限\n用户画像（USER）：${counts[1]} 条 / ${this.store.userCharLimit} 字符上限`, memoryEntries: counts[0] ?? 0, userEntries: counts[1] ?? 0 };
 	}
 
 	async statusSafe(): Promise<string> {

@@ -29,13 +29,20 @@ function utf16beToText(hex: string): string {
 function parseCMap(text: string): CodeMap {
 	const map: CodeMap = new Map();
 	for (const [, block] of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+		// 捕获组非可选：匹配成功即已参与捕获，undefined 分支不可达（防御跳过，不改变可达行为）。
+		if (block === undefined) continue;
 		for (const [, src, dst] of block.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
 			if (map.size >= 65_536) return map;
+			// 同上：src/dst 捕获组匹配成功必为 string，防御跳过。
+			if (src === undefined || dst === undefined) continue;
 			map.set(parseInt(src, 16), utf16beToText(dst.slice(0, 64)));
 		}
 	}
 	for (const [, block] of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+		if (block === undefined) continue;
 		for (const [, start, end, dst] of block.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+			// 同上：start/end/dst 捕获组匹配成功必为 string，防御跳过。
+			if (start === undefined || end === undefined || dst === undefined) continue;
 			const lo = parseInt(start, 16);
 			const hi = Math.min(parseInt(end, 16), lo + 65_535);
 			const basePoints = utf16beToText(dst);
@@ -71,7 +78,11 @@ function decodeString(bytes: Buffer, cmap: CodeMap | null): string {
 		let hits = 0;
 		const codes = bytes.length / 2;
 		for (let i = 0; i < bytes.length; i += 2) {
-			const mapped = cmap.get((bytes[i] << 8) | bytes[i + 1]);
+			// 不变量：length 为偶数且 i < length ⇒ i 与 i+1 均在界内；缺字节为不可达防御分支（跳过该码点）。
+			const hiByte = bytes[i];
+			const loByte = bytes[i + 1];
+			if (hiByte === undefined || loByte === undefined) continue;
+			const mapped = cmap.get((hiByte << 8) | loByte);
 			if (mapped !== undefined) { out += mapped; hits++; }
 		}
 		if (hits / codes >= 0.5) return out;
@@ -126,11 +137,14 @@ function extractContent(content: Buffer, cmap: CodeMap | null): string {
 	let i = 0;
 	while (i < text.length && out.length < MAX_OUTPUT_CHARS) {
 		const ch = text[i];
+		// 不变量：循环条件 i < text.length ⇒ 字符必存在；undefined 为不可达防御分支。
+		if (ch === undefined) break;
 		if (ch === "(") { const s = readLiteral(text, i); pending.push(decodeString(s.bytes, cmap)); i = s.next; }
 		else if (ch === "<" && text[i + 1] !== "<") { const s = readHex(text, i); pending.push(decodeString(s.bytes, cmap)); i = s.next; }
 		else if (/[A-Za-z'"]/.test(ch)) {
 			let word = "";
-			while (i < text.length && /[A-Za-z0-9'"*]/.test(text[i])) word += text[i++];
+			// 同上：i < text.length ⇒ text[i] 必存在；?? "" 仅类型面收窄，不可达。
+			while (i < text.length && /[A-Za-z0-9'"*]/.test(text[i] ?? "")) word += text[i++];
 			if (TEXT_OPS.has(word)) flush();
 			else if (NEWLINE_OPS.has(word)) newline();
 		} else i++;

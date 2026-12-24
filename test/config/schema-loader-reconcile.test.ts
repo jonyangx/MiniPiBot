@@ -24,6 +24,8 @@ const RECONCILED_SECTIONS = [
 	"approval", "bash", "session", "claude", "tools", "tmp", "limits", "reflection",
 	"selfRepair", "verify", "update", "models", "memory", "gateway", "orca", "web",
 	"jobs", "checkpoints", "codingTasks", "codingExperience", "panel", "agents",
+	// 001-trash-mechanism：delete.trash 门禁面四键 loadConfig 深化读取（嵌套段，loadConfig 内联读取器）
+	"delete",
 ] as const;
 
 /**
@@ -92,6 +94,8 @@ test("P0-3 守卫：对账段内 schema 声明的键必须被 loadConfig 读取�
 		// panel / agents
 		"panel.maxActiveTasks", "panel.retentionDays", "panel.dueActions",
 		"agents.maxParallelSubtasks",
+		// 001-trash-mechanism：delete.trash 四键（loadConfig 内联读取器 env > config > 默认）
+		"delete.trash",
 	]);
 	const missing: string[] = [];
 	for (const section of RECONCILED_SECTIONS) {

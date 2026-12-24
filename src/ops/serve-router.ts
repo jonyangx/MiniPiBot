@@ -73,6 +73,8 @@ export interface ChatRouterDeps {
 	workflowManager: WorkflowManager;
 	/** 回调期读取：gateway 在 router 装配后才启动（/status gateway 行现读）。 */
 	gatewayStatusLine: () => string;
+	/** UC-010（001-trash-mechanism）：/status Trash 行（serve 侧 trashStats 聚合 + 降级文案）。 */
+	trashStatus: () => Promise<string>;
 	/** 回调期读取：inbox 在 inbound 装配后才就绪（media edit_image 原图解析现读）。 */
 	resolveAttachmentImage: import("../../tools/batch-tools.ts").BatchToolDeps["resolveAttachmentImage"];
 }
@@ -82,7 +84,7 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		config, runtime, appVersion, client, emitHook, approvalGate, approvalEnvelopes, approvalRules,
 		registerWorkspace, workOrders, selfRepair, corrections, skillReflection, skillEvolution, taskReflection,
 		shellTaskStore, memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
-		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, resolveAttachmentImage,
+		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, trashStatus, resolveAttachmentImage,
 	} = deps;
 	return new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
@@ -126,6 +128,8 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		codingStatus: (chatKey) => codingTracker.statusLine(chatKey),
 		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
 		gatewayStatus: () => gatewayStatusLine(),
+		// UC-010（001-trash-mechanism）：/status Trash 行——关闭态恒显示（BR-020）。
+		trashStatus,
 		approvals: (key) => {
 			if (!approvalGate && !approvalEnvelopes && !approvalRules) return undefined;
 			const parts: string[] = [];

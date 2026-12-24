@@ -208,6 +208,7 @@ const { session } = await createAgentSession();
   - R7 规则学习（同族 7 天 3 批准 0 拒绝 → 建议卡 → `/approve rule` 确认；规则存 config.json）；R8 韧性（到期提醒/`/approve later` 延期/pending 持久化重启恢复；传统审批在派发前持久认领，认领未结算的请求重启后报结果待核对）；R9 统计+出卡限流+盲批检测（`/approvals stats`）；**BRD-042 R4 复批升格建议**：同款脚本（sha256，与 pending 规范化同源）第 2+ 次批准起卡尾经 `why` 通道提示升格（技能包装 → `/skill solidify`、命令族 → `propose_plan`；计数即时持久化于 approval-stats `scriptApprovals` 段，≤64 条插入序淘汰，deny/超时/替换不计）。
   - **门禁自改写永不自动放行（BRD-035 R4）**：写门禁载体（`config.json`/`pairings.json`/`approvals-pending.json`/`sandbox-grants.json`/`channels.json`/`models.enabled.json`/`projects.json`/`skill-proposals.json`/`skill-versions.json`——唯一名 basename 命中即判、通用名需 `.minipibot`/`$MINIPIBOT_STATE_DIR` 路径线索；只看写目标，读不受影响）→ `requiresIndividualApproval` 强制人工卡，信封/规则/reviewer/scope 放行全排除（单点 `tools/risk.ts`）；**command / script 两审批通道同口径**（2026-12 对抗审查 P0-1 修复：`requiresIndividualForPending` 单点谓词，approval request 与 `/approve` 两端共用——写门禁载体的脚本拒绝 always/session 放行，杜绝「一次批准终身免审」）；免审批脚本（`run_adopted_skill`）经 `scriptTouchesGateCarrier` 拒并引导显式卡；宿主固定 slash 命令不经门禁链，不受影响。
   - 配置键：`approval.pendingMax/waitLimit/cardRatePerMin`（schema POSITIVE_INT，需重启）。
+- **删除可逆化（BRD-045，默认关 `delete.trash.enabled`）**：人工批准后的删除执行前经宿主 trash 原语（`src/infra/trash.ts` 单点，EXDEV 复制回退 + manifest 0600 原子写 + symlink 只本体化）入桶 `<stateDir>/tmp/trash/`——**有界边界**：仅声明安全根内（当前 workspace / stateDir 业务容器 / Orca 数据根（`orca.userDataPath` 单源）/ config.json `delete.trash.roots` 追加 ≤16 项），realpath 判定；**敏感目标/硬拒清单/系统路径任何配置不可 trash 化**。入桶失败=删除失败 fail-closed（绝不退化物理删除）；卡面影响预览界内标「♻ 可恢复 N 天」、界外明示不可恢复（`tools/risk.ts` trashVerdict 与分类同源）；`/undo` 快照 TTL/discard/sweep 结算后移交 trash 持久窗（10min 卡面撤销窗 + N 天恢复窗双窗，注册表 API 不变）；恢复入口 `/trash list|restore` 宿主直答（仅单聊管理员，**模型侧无 restore 工具**）+ CLI `minipibot trash list|restore|purge`（purge 默认 dry-run、服务存活拒绝）；保留期清扫/容量驱逐挂 tmp-cleanup 每日串行；**off（或缺省）全链路与现状逐字节一致**；红线不动：删除类永不自动放行、无交互通道删除仍 deny。
 
 **编码委派与执行**
 
@@ -250,7 +251,7 @@ const { session } = await createAgentSession();
 
 - 零依赖轮转日志 `<stateDir>/logs/minipibot.log` + `.1..N`（默认 100MiB×3）；级别 env 控制；默认镜像 stdout。
 - **工具结果溢出落盘**（`src/infra/spillover.ts`）：超 `MINIPIBOT_TOOL_RESULT_MAX_CHARS`（100K）原文落 `tmp/spillover/`（3 天过期），上下文留桩；写盘失败回退纯截断。
-- **tmp 清理**（`src/ops/tmp-cleanup.ts`，BRD-018）：每日 `MINIPIBOT_TMP_CLEANUP_HOUR`（默认 4）清 mtime 早于 3 天的 `<stateDir>/tmp`；symlink 绝不跟随；STRUCTURAL_ROOTS 八容器绝不整树删除（新生产者准入契约 + 扫描守卫 `test/ops/tmp-cleanup-ledger.test.ts`）；容量护栏 `tmp.maxTotalMiB`（热键，默认关——超限按 mtime 升序驱逐，无新鲜下限的最后手段阀门）；CLI `tmp status|clean`（默认 dry-run）；doctor tmp 体检。
+- **tmp 清理**（`src/ops/tmp-cleanup.ts`，BRD-018）：每日 `MINIPIBOT_TMP_CLEANUP_HOUR`（默认 4）清 mtime 早于 3 天的 `<stateDir>/tmp`；symlink 绝不跟随；STRUCTURAL_ROOTS 十容器（coding/wecom-attachments/tool-results/media/approval-undo/scripts/checkpoints/npm-cache/self-repair/trash）绝不整树删除（新生产者准入契约 + 扫描守卫 `test/ops/tmp-cleanup-ledger.test.ts`）；容量护栏 `tmp.maxTotalMiB`（热键，默认关——超限按 mtime 升序驱逐，无新鲜下限的最后手段阀门）；CLI `tmp status|clean`（默认 dry-run）；doctor tmp 体检。
 
 ### 反思驱动自我修复（BRD-012，`MINIPIBOT_SELF_REPAIR=1` 开启）
 
@@ -408,6 +409,10 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS` | `15000` | BRD-043 R7② 在途短档轮询（跟踪表非空时生效、清空回落；5000..60000；config.json `orca.bridgeActivePollMs`，需重启） |
 | `MINIPIBOT_ORCA_PREFLIGHT` | `0` | BRD-043 R4 orca 派发前轻量可行性预评估（config.json `orca.preflight` 同义；热键 60s 重读） |
 | `MINIPIBOT_APPROVAL_READONLY_AUTO` | `0` | BRD-043 R5 只读脚本确定性自动放行（config.json `approval.readonlyAuto` 同义；热键 60s 重读；敏感/硬拒先行不变） |
+| `MINIPIBOT_TRASH_ENABLED` | `0` | BRD-045 删除可逆化开关（config.json `delete.trash.enabled` 同义；门禁面语义，需重启；off=现状逐字节一致） |
+| `MINIPIBOT_TRASH_RETENTION_DAYS` | `7` | trash 保留天数（0..365；0=不启用 trash 语义；config.json `delete.trash.retentionDays` 同义） |
+| `MINIPIBOT_TRASH_MAX_TOTAL_MIB` | `0` | trash 总量护栏（0=关，超限按 mtime 升序驱逐；config.json `delete.trash.maxTotalMiB` 同义） |
+| `MINIPIBOT_TRASH_ROOTS` | 空 | trash 追加安全根（绝对路径，≤16 项，union 只增不减，需重启；config.json `delete.trash.roots` 同义） |
 
 ## 目录布局
 

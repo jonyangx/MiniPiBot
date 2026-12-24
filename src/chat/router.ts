@@ -104,6 +104,8 @@ export interface RouterOptions {
 	selfRepairStatus?: () => string;
 	/** BRD-015：Gateway 行文案（各协议监听地址与暴露数）；未注入/未启用则该行省略。 */
 	gatewayStatus?: () => string;
+	/** UC-010（001-trash-mechanism）：/status Trash 行（trashStats 聚合）；未注入则该行省略（终端旧装配兼容）。 */
+	trashStatus?: () => Promise<string>;
 	/** BRD-014：审批形态行（待批/任务信封/放行规则摘要——Smart Approve 可见性）。 */
 	approvals?: (key: string) => string | undefined;
 	/** 带图轮视觉模型解析（多模型自适应切换；serve 注入 resolveVisionModel 闭包）。undefined/返回 undefined = 不切换、按当前模型处理。 */
@@ -401,9 +403,13 @@ export class ChatRouter {
 		slot.queue = result.then(() => {}, () => {}).then(async () => {
 			while (slot.buffer.length > 0) {
 				const next = this.nextBatch(slot);
+				const first = next[0];
+				// 不变量：slot.buffer.length > 0 ⇒ nextBatch 至少弹出一条 ⇒ next[0] 必存在；
+				// 缺首条为不可达防御分支（退出合并循环）。
+				if (!first) break;
 				try {
 					// 图片只随批次首条消息生效；合并批中其余消息的图片丢弃、文字保留。
-					const reply = await this.runOnce(key, slot, this.combinedText(next), next[0].callbacks, undefined, next[0].images);
+					const reply = await this.runOnce(key, slot, this.combinedText(next), first.callbacks, undefined, first.images);
 					this.settleBatch(next, reply);
 				} catch (err) {
 					this.settleBatch(next, err as Error);
@@ -419,7 +425,9 @@ export class ChatRouter {
 			// 兑底：清空循环退出后迟到的缓冲消息（handle 入队与循环退出的竞速窗口），
 			// 开新链处理，避免其 Promise 永不 settle。
 			const late = this.nextBatch(slot);
-			if (late.length) this.startRun(key, slot, this.combinedText(late), late[0].callbacks, late, late[0].images);
+			const lateFirst = late[0];
+			// 不变量：lateFirst 存在 ⇔ nextBatch 非空（与旧 late.length 判定等价）；空批走既有 retire 兜底。
+			if (lateFirst) this.startRun(key, slot, this.combinedText(late), lateFirst.callbacks, late, lateFirst.images);
 			else if (slot.modelDirty && slot.pending === 0) this.retire(key, slot);
 		});
 	}
@@ -431,24 +439,38 @@ export class ChatRouter {
 			for (const m of batch) m.resolve(msg);
 			return;
 		}
-		batch[0].resolve(reply);
+		const first = batch[0];
+		// 不变量：调用面批次均来自 nextBatch（非空保证）；空批为不可达防御分支（无首答可派，直接返回）。
+		if (!first) return;
+		first.resolve(reply);
 		for (const m of batch.slice(1)) m.resolve(MERGED_NOTICE);
 	}
 
 	/** 从缓冲取下一批：barrier 命令单独成轮（屏障），普通消息合并相邻批。 */
 	private nextBatch(slot: Slot): BufferedMessage[] {
 		if (!slot.buffer.length) return [];
-		const batch = [slot.buffer.shift()!];
-		if (!batch[0].callbacks.signal && !this.isBarrier(batch[0].text)) {
-			while (slot.buffer.length && !slot.buffer[0].callbacks.signal && !this.isBarrier(slot.buffer[0].text)) batch.push(slot.buffer.shift()!);
+		const first = slot.buffer.shift();
+		// 不变量：上方 !slot.buffer.length 已返回 ⇒ shift 必得首条；缺失为不可达防御分支（同空批返回）。
+		if (!first) return [];
+		const batch = [first];
+		if (!first.callbacks.signal && !this.isBarrier(first.text)) {
+			while (slot.buffer.length) {
+				const next = slot.buffer[0];
+				if (!next || next.callbacks.signal || this.isBarrier(next.text)) break;
+				const shifted = slot.buffer.shift();
+				if (shifted) batch.push(shifted);
+			}
 		}
 		return batch;
 	}
 
 	/** 多条合并为一条提交；单条原样；屏障命令原样。 */
 	private combinedText(batch: BufferedMessage[]): string {
-		return batch.length === 1 || this.isBarrier(batch[0].text)
-			? batch[0].text
+		const first = batch[0];
+		// 不变量：调用面批次均为非空（nextBatch 保证）；空批为不可达防御分支（返回空串）。
+		if (!first) return "";
+		return batch.length === 1 || this.isBarrier(first.text)
+			? first.text
 			: batch.map((m, i) => `[第 ${i + 1} 条] ${m.text}`).join("\n");
 	}
 	private async release(resource: ChatResource): Promise<void> {
@@ -547,6 +569,7 @@ export class ChatRouter {
 					codingStatus: resource.coding ? this.opts.codingStatus : undefined,
 					selfRepairStatus: this.opts.selfRepairStatus,
 					gatewayStatus: this.opts.gatewayStatus,
+					trashStatus: this.opts.trashStatus,
 					approvals: (k) => this.opts.approvals?.(k),
 					memoryAdmin: () => resource.memoryAdmin?.(),
 					memoryRouterStatus: resource.memoryRouterStatus,
