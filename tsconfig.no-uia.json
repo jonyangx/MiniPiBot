@@ -1,0 +1,12 @@
+{
+  // noUncheckedIndexedAccess 渐进收官配置（BRD-048 待裁定项②，2026-12-24）。
+  // 生产面（src+tools 47 文件 / 154 条）已 P1-P5 清零（feature/uia-p13 + feature/uia-p45），
+  // 本配置以开关开启态锁定生产面——回归守护：任何新增未判空索引访问在此红、主 build 不受影响。
+  // include 不含 test/：P6 尾巴（45 文件 / 376 条）未清零；全量清零后开关翻入主 tsconfig.json、
+  // 本配置退役。与 npm run build:strict 配套。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noUncheckedIndexedAccess": true
+  },
+  "include": ["src/**/*.ts", "tools/**/*.ts", "scripts/**/*.ts"]
+}
