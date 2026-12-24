@@ -298,7 +298,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// BRD-017 R2：会话元数据派生索引（JSONL 正本不动；usage/血缘每轮进内存，sweeper 节流 flush）。
 	const sessionIndex = new SessionIndexStore({ stateDir: config.stateDir });
 	const memoryHistory = config.memoryHistory ? new MemoryHistory(config.stateDir) : undefined;
-	const memoryAdmins = new Map<string, Promise<MemoryAdmin>>();
+	const memoryAdmins = createMemoryAdminCache();
 	const memoryAdminFor = (chatKey: string): Promise<MemoryAdmin> => {
 		let admin = memoryAdmins.get(chatKey);
 		if (!admin) {
@@ -742,4 +742,18 @@ export async function serveFatal(err: unknown): Promise<void> {
 	if (activeConfig) markUncleanShutdown(activeConfig, "fatal startup/runtime error");
 	log.close();
 	process.exit(1);
+}
+
+/**
+ * memoryAdmins 缓存上界（F19/BRD-048）：chatKey → Promise<MemoryAdmin> 的进程内缓存帽。
+ * 依据随 fix 提交落地（选型 LRU 上限而非 sweeper 淘汰）。
+ */
+export const MEMORY_ADMIN_CACHE_CAP = 256;
+
+/**
+ * memoryAdmins 缓存构造缝（F19/BRD-048 回归测试入口）。RED 骨架：暂回原生无界 Map
+ * （既有缺陷行为——回归测试在本提交时点失败），fix 提交换有界 LRU 实现。
+ */
+export function createMemoryAdminCache(cap: number = MEMORY_ADMIN_CACHE_CAP): Map<string, Promise<MemoryAdmin>> {
+	return new Map();
 }
