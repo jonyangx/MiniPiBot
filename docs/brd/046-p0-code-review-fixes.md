@@ -32,4 +32,25 @@
 
 ## 3. 实施记录
 
-（实施中回写：分支 feature/046-p0-fixes；六条 commit + 测试证据待补）
+分支 feature/046-p0-fixes；TDD 逐条小步提交——每条先失败回归测试（RED commit，锁定报告所述缺陷行为）再修复（fix commit）。
+
+| # | RED commit | 修复 commit | 回归测试 | 证据摘要 |
+|---|---|---|---|---|
+| F37 | ec7d9b4 | 94d52c8 | `test/chat/approval-brd014.test.ts` | RED：族=「npm run」断言失败。GREEN 16/16：族键改 exec+完整位置序列（`npm run build`），`npm run dev/anything` 不再放行；flag 差异忽略与链式全段校验既有断言保持（familyMatches 前缀语义，声明族无位置参数时候选也不得携带——恒收紧） |
+| F38 | 31c0c82 | 2a03901 | `test/chat/shell-task.test.ts` | RED：executed(exit 0)→步骤 done 断言失败（任务永久 awaiting_approval）。GREEN 20/20：settleAwaitingShellTasks 补 executed/approved_only/approved_failed 对账——exit 0→done（无检查→executed_unverified）、approved_failed→exec_failed、approved_only→不声称 done；缺失退出码保留 unknown 不推测成功（R3）；deny/expire/supersede 既有语义逐字保持 |
+| F22 | b313470 | 3860238 | `test/cli/job-run-notify.test.ts` + `test/cli/commands.test.ts` | RED：seam 导出缺失 + 结构断言失败。GREEN 4/4 + 25/25：runJobNow finally 零 process.exit；runJobRun 先输出结果/错误、catch 非零码结算（用法错 2/其余 1）；`exitAfterJobNotify` = drainCliOutput（stdout/stderr 排空，1s 兜底）→exit；WeCom socket 不阻塞 CLI 退出的既有诉求保持 |
+| F1 | be0921d | ab97756 | `test/ops/reflect-brd-new.test.ts` | RED：4/4（双缺失→空文件静默登记；标题含 / & 破坏 sed；替换链顺序落空）。GREEN 4/4：`set -euo pipefail` + 正文先算后写（失败零残留）+ 内置 heredoc 模板兜底 + sed_escape（\\｜&）+ 一次 sed 四个互不重叠占位符 + INDEX 首次注册带表头 + slug 校验（防路径穿越）+ `MINIPIBOT_REFLECT_REPO` stub 缝（与 reflect-digest.sh 同口径） |
+| F12 | f3c985f | 9f60a84 | `test/ops/update-artifact.test.ts` | RED：真实挂起 http 源 5s 看门狗复现无限阻塞。GREEN 16/16：`AbortSignal.timeout(PREBUILT_FETCH_TIMEOUT_MS=30_000)` 三处下载统一，`fetchTimeoutMs` 可选注入（测试 400ms 短窗），超时走既有 catch→fallback；「绝不 throw」模块契约不变，注入式 fetch 签名向后兼容 |
+| F15 | 1dc82d9 | ec2cafb | `test/ops/service-stop-guard.test.ts` | RED：守卫导出缺失。GREEN 5/5：新守卫 `identitySafeToForceKill`（checkPidIdentity 单点：mismatch/gone 跳过强杀记日志、unknown 旧格式放行）四态以真实 sleep 子进程 + 平台单点 processIdentity 验证 + 结构回归（killTree 被守卫先行）；killTree 仍走平台单点（BRD-013 R1） |
+
+**收官门禁（2026-12-24，darwin 27.2.0 / Node v26.15.1）**：
+
+- `npm test`：1789 tests / 1780 pass / 1 fail / 8 skipped。唯一 fail = `test/ops/reflect-digest.test.ts`「采集目标改道」——其 helper `repoFiles` 使用 GNU `stat -c %F`，darwin BSD stat 不支持该 flag（`stat: illegal option -- c`），属环境性失败；已在本批基线 commit 089345a 干净 worktree 复现同一失败（基线即红，非本批引入；该测试不在本批范围，未触碰）。
+- `npm run build`（tsc --noEmit）：exit 0。
+- platform-guard（`test/infra/platform-guard.test.ts`）：2/2 pass。
+
+**偏差注记**：
+
+- F15 的 RED 提交携带测试 skip 谓词反写（`skipUnless(isWindows)` 误写致四例 SKIP），随修复提交 ec2cafb 勘正为 `skipUnless(!isWindows)`，五例转实跑。
+- F22 正常路径需真实 ModelRuntime + 网络，进程内回归不可达——以结构回归（源码面钉死缺陷形态与收口次序）+ 导出缝行为单测（drain/exit）双锚定，见测试文件头说明。
+- F1 采用 §1 改法两选项中的「heredoc 内置兜底」（未新增 docs/brd/TEMPLATE.md 入库），实现最小扰动且对仓库快照自足。
