@@ -69,7 +69,8 @@ export function readableError(error: unknown): string {
 		hint ??= code && Object.hasOwn(hints, code) ? hints[code] : undefined;
 		if (!hint) {
 			const match = message.match(systemCodePattern);
-			if (match) hint = hints[match[1]];
+			// match[1] 来自 hints 键集构造的捕获组，非空匹配时恒有定义；undefined 分支回落与原 hints[undefined]→undefined 等价。
+			if (match && match[1] !== undefined) hint = hints[match[1]];
 		}
 		current = item?.cause;
 	}

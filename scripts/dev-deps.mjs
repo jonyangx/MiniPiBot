@@ -113,7 +113,7 @@ function missingBranch() {
 // 守卫矩阵——分支序固定：symlink/junction → 真实目录 → 其他存在实体 → 缺失。
 const nmLstat = lstatOrNull(NM);
 if (nmLstat?.isSymbolicLink()) {
-	let targetRoot = "";
+	let targetRoot;
 	try {
 		const rawTarget = fs.readlinkSync(NM);
 		const absTarget = path.resolve(R, rawTarget);

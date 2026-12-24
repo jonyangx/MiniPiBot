@@ -197,6 +197,8 @@ export function collectReviewDiff(root: string, arg: string): ReviewScope {
 	const baseMatch = /^--base(?:\s+|=)(\S+)$/.exec(input);
 	if (baseMatch) {
 		const ref = baseMatch[1];
+		// 捕获组 (\S+) 非可选：匹配成功必为 string；undefined 为不可达防御分支，走既有「无效引用」错误。
+		if (ref === undefined) throw new ReviewInputError(`差异基线不是有效引用（用法 /review --base <分支|提交|tag>）`);
 		const sha = resolveCommitRef(root, ref);
 		if (!sha) throw new ReviewInputError(`差异基线不是有效引用：${ref}（用法 /review --base <分支|提交|tag>）`);
 		const files = listChangedFiles(root, ["diff", sha]);

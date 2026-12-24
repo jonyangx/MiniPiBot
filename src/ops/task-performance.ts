@@ -521,7 +521,8 @@ function scopeCandidate(scope: Scope) {
 		const eligible = scope.runs.filter((run) => run.key === key && run.id > track.reviewedThrough);
 		return signals(eligible).map((signal) => ({ ...signal, track }));
 	});
-	return candidates.sort((a, b) => b.evidence[0].id - a.evidence[0].id)[0];
+	// 不变量：signals() 仅在 evidence ≥ 阈值（≥2 条）时入列，evidence[0] 不可能 undefined；?? 0 仅 satisfy noUncheckedIndexedAccess（原式在该分支会 throw，不可达）。
+	return candidates.sort((a, b) => (b.evidence[0]?.id ?? 0) - (a.evidence[0]?.id ?? 0))[0];
 }
 
 export class TaskPerformance {
@@ -685,7 +686,10 @@ export class TaskPerformance {
 			const candidate = scope && scopeCandidate(scope);
 			if (!candidate) return { result: undefined };
 			const { track, evidence, reason } = candidate;
-			const through = evidence[0].id;
+			// 防御守卫：signals() 仅在 evidence ≥ 阈值时入列，evidence[0] 不可能 undefined；undefined 回落与无候选路径一致（result: undefined）。
+			const firstEvidence = evidence[0];
+			if (firstEvidence === undefined) return { result: undefined };
+			const through = firstEvidence.id;
 			const changed = through > track.offeredThrough;
 			if (changed) track.offeredThrough = through;
 			const samples = evidence.flatMap((run) => run.sample ? [run.sample] : []).slice(0, 3).toReversed();

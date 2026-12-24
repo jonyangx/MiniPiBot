@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readRuntimeSection } from "../src/config/runtime-config.ts";
-import { writeJsonAtomic } from "../src/config/config-files.ts";
+import { writeJsonAtomicDeferred } from "../src/config/config-files.ts";
 import { readModelsJson } from "../src/config/setup.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { guardDelivery, settleDelivery } from "../src/ops/delivery-receipt.ts";
@@ -120,8 +120,12 @@ export function readDailyUsage(stateDir: string, dateKey: string): number {
 export function incrementDailyUsage(stateDir: string, dateKey: string): void {
 	const dir = path.join(stateDir, "media");
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const current = readDailyUsage(stateDir, dateKey);
-	writeJsonAtomic(path.join(dir, `usage-${dateKey}.json`), { count: current + 1, date: dateKey });
+	// F30（BRD-048）：自增载荷在写盘点内重读求值——当日计数在写暂存前最后时刻重读再 +1，
+	// 跨进程并发的丢自增窗口从「读 → rename 全程」收敛到「重读 → rename」残留。
+	writeJsonAtomicDeferred(path.join(dir, `usage-${dateKey}.json`), () => ({
+		count: readDailyUsage(stateDir, dateKey) + 1,
+		date: dateKey,
+	}));
 }
 
 /** fake provider（测试装配注册面——真实云 provider 按接口逐家签收待环境）。 */
@@ -343,7 +347,9 @@ export async function deliverMedia(opts: {
 }): Promise<{ ok: boolean; text: string }> {
 	const oversize = validateUploadSize(opts.artifactPath, opts.maxUploadBytes);
 	if (oversize) return { ok: false, text: `REJECTED: ${oversize}` };
-	const buffer = fs.readFileSync(opts.artifactPath);
+	// F33（BRD-048）：异步读取产物——readFileSync 整读（可配至 100MB）同步阻塞事件循环；
+	// guardDelivery 校验顺序不变（stat 先行超限拒绝 → 读 → 撤权复查 → 上传）。
+	const buffer = await fs.promises.readFile(opts.artifactPath);
 	const mime = mimeFromArtifactPath(opts.artifactPath);
 	const mediaType = mediaTypeFromMime(mime);
 	const { allowed, sendKey } = guardDelivery(opts.stateDir, "media/deliveries.json", {

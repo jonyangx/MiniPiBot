@@ -211,6 +211,8 @@ const READ_ONLY_SIMPLE = new Set([
 	"which", "whereis", "locale",
 	"echo", "printf", "seq", "sleep", "true", "false",
 	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
+	// BRD-043 R5：jq 纯过滤（stdin→stdout 变换，无副作用形态）——与 matchesReadOnly 同源同口径扩展。
+	"jq",
 	"md5sum", "sha1sum", "sha256sum", "cksum", "basename", "dirname", "readlink", "realpath",
 	"cut", "tr", "uniq", "comm", "column", "tac", "rev", "join", "paste",
 ]);

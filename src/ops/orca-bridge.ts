@@ -33,6 +33,10 @@ import type { AppConfig } from "../config/config.ts";
 // BRD-038 跟踪差分实现已切至 orca-tracker.ts（依赖单向：orca-bridge → orca-tracker）。
 import { clip, DISCOVERY_WINDOW_MS, pickStr, runTrackerTick, settleByMail } from "./orca-tracker.ts";
 import type { OrcaBridgeDiag, OrcaBridgeState, OrcaCliRunner, OrcaPendingAsk, OrcaPendingSettle, OrcaTrackedTask } from "./orca-tracker.ts";
+// BRD-043 R1：CLI 多路径探测回退（单点 resolveOrcaBin）。
+import { resolveOrcaBin } from "./orca-cli-resolve.ts";
+// F14（BRD-047）：输出截断复用 coding-exec runProcess 的 capture 原语（单点，不另造）。
+import { cappedCapture } from "../../tools/coding-exec.ts";
 
 // 被搬出的公开符号在此转口 re-export（消费方 import 路径零改动）。
 export type { OrcaBridgeDiag, OrcaCliRunner, OrcaPendingAsk, OrcaTrackedTask } from "./orca-tracker.ts";
@@ -41,6 +45,13 @@ export { renderAgentWaitCard, renderHeartbeatCard, renderLostCard, renderSettleC
 const STATE_FILE = "orca-bridge.json";
 const SEEN_CAP = 256;
 const CLI_TIMEOUT_MS = 30_000;
+/**
+ * F14（BRD-047）：CLI stdout/stderr 捕获上限。口径取 256KiB——与 orca-status（同一 CLI
+ * 族的 execSync maxBuffer）一致；截断逻辑复用 coding-exec runProcess 的 capture 原语
+ * （cappedCapture 单点）。超限丢弃后续输出并带显式标记——CLI 刷屏不再无界累积耗尽
+ * Pi 内存；超限 JSON 的解析失败错误信息可诊断（此前无界累积静默吃内存）。
+ */
+export const CLI_OUTPUT_CAPTURE_LIMIT = 256 * 1024;
 const BODY_EXCERPT_CHARS = 600;
 /** BRD-041 R2：主动推送 WeCom markdown 保守字节上限（实际硬限 ~4096B，留余量并按行分片不丢选项）。 */
 export const ORCA_CARD_MAX_BYTES = 3_500;
@@ -50,9 +61,12 @@ const MAX_PUSH_RETRIES = 3;
 const PENDING_ASKS_CAP = 10;
 /** BRD-041 R4：派发后短期加频核查延时（无需死等 60s 周期）。 */
 const BURST_POLL_DELAYS_MS = [10_000, 30_000] as const;
+/** BRD-043 R7①：读时对账去抖窗口（tickNow 连续调用 5s 内合并，不重复开销整轮）。 */
+const DEBOUNCE_MS = 5_000;
 
-/** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。 */
-const LIVENESS_EVERY_N_TICKS = 5;
+/** 句柄验活周期：每 N 轮 inbox 轮询做一次 terminal list 验活（60s 轮询 ≈ 5 分钟）。
+ * BRD-044 A2：导出供工具侧/状态侧计算「预计 N 秒」自愈窗口（N = 本值 × bridgePollMs）。 */
+export const LIVENESS_EVERY_N_TICKS = 5;
 
 /** inbox --json 的消息行（字段按 schema v1.4.316 实测形态归一解析）。 */
 export interface OrcaMailRow {
@@ -73,8 +87,13 @@ export interface OrcaMailRow {
 
 export interface OrcaBridgeHandle {
 	stop(): void;
-	/** 手动触发一轮（测试/诊断用）。 */
+	/** 手动触发一轮（测试/诊断用——立即执行，无去抖）。 */
 	tickNow(): Promise<void>;
+	/**
+	 * BRD-043 R7①：用户可读入口的读时对账（5s 去抖合并；fire-and-forget 语义）。
+	 * /orca status、/orca tasks、/code status 聚合区块渲染前调用——消灭「假在途 ≤1 拍」窗口。
+	 */
+	readSync(): Promise<void>;
 	/** BRD-038/041：orca_exec 变更派发注记——开启发现窗口、记发起单聊、触发短期加频核查。 */
 	noteMutation(originChatKey?: string): void;
 }
@@ -104,6 +123,8 @@ export function readBridgeState(stateDir: string): OrcaBridgeState {
 		const diag = doc.diag && typeof doc.diag === "object"
 			? {
 				health: doc.diag.health === "running" || doc.diag.health === "quiet" ? doc.diag.health : undefined,
+				// BRD-043 R1：静默原因分类（读侧同样消毒——非法值 undefined 回退通用文案）。
+				quietReason: doc.diag.quietReason === "cli-missing" || doc.diag.quietReason === "runtime-unavailable" ? doc.diag.quietReason : undefined,
 				lastPollOkAt: typeof doc.diag.lastPollOkAt === "string" ? doc.diag.lastPollOkAt : undefined,
 				lastPushOkAt: typeof doc.diag.lastPushOkAt === "string" ? doc.diag.lastPushOkAt : undefined,
 				lastPushErrorAt: typeof doc.diag.lastPushErrorAt === "string" ? doc.diag.lastPushErrorAt : undefined,
@@ -116,6 +137,10 @@ export function readBridgeState(stateDir: string): OrcaBridgeState {
 			: [];
 		return {
 			terminalHandle: typeof doc.terminalHandle === "string" ? doc.terminalHandle : undefined,
+			// BRD-044 A2：句柄失效/重建事件与连续失败计数（读侧同样消毒——非法值 undefined）。
+			handleLostAt: typeof doc.handleLostAt === "string" ? doc.handleLostAt : undefined,
+			handleRebuiltAt: typeof doc.handleRebuiltAt === "string" ? doc.handleRebuiltAt : undefined,
+			handleFailStreak: typeof doc.handleFailStreak === "number" && Number.isFinite(doc.handleFailStreak) && doc.handleFailStreak >= 0 ? Math.floor(doc.handleFailStreak) : undefined,
 			seen: doc.seen.filter((id) => typeof id === "string"),
 			baselined: doc.baselined === true,
 			tracked,
@@ -144,16 +169,26 @@ function writeState(stateDir: string, state: OrcaBridgeState): void {
 	}
 }
 
-/** 共享 CLI 执行原语（桥与 orca_exec 工具同一 argv 直跑/超时/数据根注入口径）。 */
+/** 共享 CLI 执行原语（桥与 orca_exec 工具同一 argv 直跑/超时/数据根注入口径）。
+ * BRD-043 R1：bin 解析升级为多路径候选回退（resolveOrcaBin 单点）——显式 bin 死链时
+ * 逐个跳过候选（PATH 双名 orca/orca-ide → 常见安装位置），全部失败才报错（错误信息
+ * 含候选探测清单，供 /orca status 与 doctor 修复指引）。 */
 export function runOrcaCli(opts: { bin: string; userDataPath?: string; timeoutMs?: number }, args: string[]): Promise<{
 	ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string;
 }> {
 	const extraEnv: Record<string, string> = {};
 	if (opts.userDataPath) extraEnv.ORCA_USER_DATA_PATH = opts.userDataPath;
+	// BRD-043 R1：候选解析先行（进程内缓存；失败错误带探测清单）。
+	const resolution = resolveOrcaBin({ bin: opts.bin });
+	if (!resolution.bin) {
+		const probedList = resolution.probed.slice(0, 4).map((p) => `${p.candidate}(${p.error ?? "?"})`).join("、");
+		return Promise.resolve({ ok: false, exitCode: null, stdout: "", stderr: "", error: `未找到 orca CLI（候选探测全失败：${probedList}${resolution.probed.length > 4 ? "…" : ""}）——修复指引见 /orca status 或 minipibot doctor` });
+	}
+	const effectiveBin = resolution.bin;
 	return new Promise((resolve) => {
 		let spec;
 		try {
-			spec = spawnSpec(opts.bin, args);
+			spec = spawnSpec(effectiveBin, args);
 		} catch (err) {
 			resolve({ ok: false, exitCode: null, stdout: "", stderr: "", error: `orca CLI 解析失败: ${(err as Error).message}` });
 			return;
@@ -166,21 +201,32 @@ export function runOrcaCli(opts: { bin: string; userDataPath?: string; timeoutMs
 			signal: AbortSignal.timeout(opts.timeoutMs ?? CLI_TIMEOUT_MS),
 			killSignal: "SIGKILL",
 		});
-		let out = "";
-		let errOut = "";
+		// F14（BRD-047）：stdout/stderr 截断捕获（复用 cappedCapture 原语）——Buffer 累积
+		// 超限即丢弃后续；收尾按截断字节数补显式标记（logger 同款形态），JSON 损坏可诊断。
+		let out: Buffer = Buffer.alloc(0);
+		let errOut: Buffer = Buffer.alloc(0);
+		const stdoutState = { received: 0 };
+		const stderrState = { received: 0 };
 		let spawnError: Error | undefined;
 		child.on("error", (e) => { spawnError = e; });
-		child.stdout?.on("data", (d: Buffer) => { out += d.toString("utf8"); });
-		child.stderr?.on("data", (d: Buffer) => { errOut += d.toString("utf8"); });
+		child.stdout?.on("data", (d: Buffer) => { stdoutState.received += d.length; out = cappedCapture(out, d, CLI_OUTPUT_CAPTURE_LIMIT); });
+		child.stderr?.on("data", (d: Buffer) => { stderrState.received += d.length; errOut = cappedCapture(errOut, d, CLI_OUTPUT_CAPTURE_LIMIT); });
 		child.once("close", (code) => {
 			if (spawnError) {
 				const errno = (spawnError as NodeJS.ErrnoException).code;
-				resolve({ ok: false, exitCode: null, stdout: out, stderr: errOut, error: errno === "ENOENT" ? `未找到 orca CLI（${opts.bin}）` : spawnError.message });
+				resolve({ ok: false, exitCode: null, stdout: decodeCaptured(out, stdoutState), stderr: decodeCaptured(errOut, stderrState), error: errno === "ENOENT" ? `未找到 orca CLI（${effectiveBin}）` : spawnError.message });
 				return;
 			}
-			resolve({ ok: code === 0, exitCode: code, stdout: out, stderr: errOut });
+			resolve({ ok: code === 0, exitCode: code, stdout: decodeCaptured(out, stdoutState), stderr: decodeCaptured(errOut, stderrState) });
 		});
 	});
+}
+
+/** F14（BRD-047）：截断捕获的 Buffer 解码；有丢弃字节时补显式标记（logger 同款形态）。 */
+function decodeCaptured(buf: Buffer, state: { received: number }): string {
+	const text = buf.toString("utf8");
+	const dropped = state.received - buf.length;
+	return dropped > 0 ? `${text}\n…[truncated ${dropped} bytes]` : text;
 }
 
 /** 组装桥轮询用 runner：runOrcaCli 的 JSON 语义封装。 */
@@ -237,6 +283,12 @@ function isTerminalMail(row: OrcaMailRow): boolean {
 	const type = (row.type ?? "").toLowerCase();
 	return type.includes("done") || type.includes("complete") || type.includes("finish")
 		|| type.includes("fail") || type.includes("stop") || type.includes("error");
+}
+
+/** BRD-043 R8③：终态邮件的 verdict 判定（fail 族 → fail；done/complete/finish → ok）。 */
+function isFailMail(row: OrcaMailRow): boolean {
+	const type = (row.type ?? "").toLowerCase();
+	return type.includes("fail") || type.includes("stop") || type.includes("error");
 }
 
 /** 接收方归一（常规 to / --full to_handle）——worker 间邮件过滤与渲染共用。 */
@@ -440,9 +492,18 @@ function isFormatOrSizeError(msg: string): boolean {
 	return /markdown|bad format|invalid format|unsupported format|content format/i.test(msg);
 }
 
-/** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。 */
+/** 桥是否应忽略该错误（Orca 未运行 / CLI 缺失属预期静默态）。
+ * BRD-043 R1：CLI 缺失类静默（含候选探测全失败新文案）区别于 serve 未运行——
+ * quietErrorKind 分类供状态文件 diag.quietReason 与告警卡（D1 默认关）取用。 */
 function isQuietError(error: string): boolean {
-	return error.includes("runtime_unavailable") || error.includes("未找到 orca CLI") || error.includes("no_active_sender_terminal") || error.includes("connect ECONNREFUSED") || error.includes("ENOENT");
+	return quietErrorKind(error) !== undefined;
+}
+
+/** 静默原因分类（R1 预期行为 2：CLI 缺失/死链 vs 运行时不可达）。 */
+export function quietErrorKind(error: string): "cli-missing" | "runtime-unavailable" | undefined {
+	if (error.includes("未找到 orca CLI") || error.includes("候选探测全失败")) return "cli-missing";
+	if (error.includes("runtime_unavailable") || error.includes("no_active_sender_terminal") || error.includes("connect ECONNREFUSED") || error.includes("ENOENT")) return "runtime-unavailable";
+	return undefined;
 }
 
 export function startOrcaBridge(opts: {
@@ -454,6 +515,12 @@ export function startOrcaBridge(opts: {
 	pollMsOverride?: number;
 	/** BRD-041 R5：澄清/升级/agentWait 推送成功后回注主会话上下文（router.note）。 */
 	onCardPushed?: (evt: { chatKey: string; msgId: string; kind: string; summary: string }) => void;
+	/**
+	 * BRD-043 R8③：任务终态结算回注（邮箱全卡或差分简卡两条路径都触发）——向发起会话
+	 * note 一条含终态与 dispatchId 的最新事实，覆盖 compact 摘要里陈旧的「进行中」叙述。
+	 * 回执与 onCardPushed 同款 fail-open（回调异常只记日志）。
+	 */
+	onSettled?: (evt: { chatKey: string; dispatchId: string; verdict: "ok" | "fail"; title?: string }) => void;
 }): OrcaBridgeHandle | null {
 	if (!opts.config.orca.bridgeEnabled) return null;
 	const run = opts.runner ?? defaultRunner(opts.config);
@@ -464,6 +531,8 @@ export function startOrcaBridge(opts: {
 	let quiet = false; // 静默态去重：进入/离开只记一次
 	let stopped = false;
 	let tickCount = 0;
+	// BRD-043 R7①：最近一次 tick 完成时刻（读时对账去抖——tickNow 5s 内合并）。
+	let lastTickDoneAt = 0;
 	// BRD-038：最近推送时刻（内存态，邮箱/跟踪两通道共用；重启后首张跟踪卡立即恢复可见性）。
 	let lastPushAt = 0;
 	// BRD-041 R3：单条失败重试计数与多片续传进度（防毒丸阻塞与已送达分片重复推送）。
@@ -577,15 +646,32 @@ export function startOrcaBridge(opts: {
 	};
 
 	const createTerminal = async (): Promise<string | null> => {
-		const res = await run(["terminal", "create", "--title", "minipibot-bridge", "--json"]);
-		const handle = res.ok
+		let res = await run(["terminal", "create", "--title", "minipibot-bridge", "--json"]);
+		let handle = res.ok
 			? ((res.json?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle)
 			: undefined;
+		if (typeof handle !== "string" || !handle) {
+			// 无头 serve（无 app 窗口）无默认工作区可解析，plain create 恒败——2026-12-23 实发
+			// （本机无头沙箱 serve 句柄永不生成，树莓派 systemd 部署同型）：回退探测首个已注册
+			// 工作区显式 --worktree 重试，句柄自愈不再依赖窗口/默认工作区存在。
+			const wt = await run(["worktree", "ps", "--json"]);
+			const first = (wt.json?.result as { worktrees?: { repoId?: unknown; path?: unknown }[] } | undefined)
+				?.worktrees?.find((w) => typeof w?.repoId === "string" && typeof w?.path === "string");
+			if (first) {
+				res = await run(["terminal", "create", "--title", "minipibot-bridge", "--worktree", `id:${first.repoId}::${first.path}`, "--json"]);
+				handle = res.ok
+					? ((res.json?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle)
+					: undefined;
+			}
+		}
 		if (typeof handle !== "string" || !handle) {
 			log.debug("[orca-bridge] 专属终端创建失败:", res.error ?? "无 handle");
 			return null;
 		}
 		state.terminalHandle = handle;
+		// BRD-044 A2：重建成功事件（自愈中 → 就绪判据）；连续失败计数复位。
+		state.handleRebuiltAt = new Date().toISOString();
+		state.handleFailStreak = 0;
 		writeState(stateDir, state);
 		log.info("[orca-bridge] 已创建专属编排终端", { handle });
 		return handle;
@@ -613,6 +699,11 @@ export function startOrcaBridge(opts: {
 		}
 		log.info("[orca-bridge] 句柄已失效（serve 重启恢复/终端回收），重建中", { stale: handle });
 		// 先持久化失效再重建：工具侧 @bridge 现读状态文件，重建失败期间读到死句柄不如 fail-fast。
+		// BRD-044 A2：失效事件记录（/orca status 与 orca_exec 报错的「自愈中」三态渲染原料）；
+		// 连续失败计数累计——重建成功在 createTerminal 内复位。
+		state.handleLostAt = new Date().toISOString();
+		state.handleRebuiltAt = undefined;
+		state.handleFailStreak = (state.handleFailStreak ?? 0) + 1;
 		state.terminalHandle = undefined;
 		writeState(stateDir, state);
 		await createTerminal();
@@ -631,11 +722,19 @@ export function startOrcaBridge(opts: {
 			const res = await run(["orchestration", "inbox", "--json", "--full", "--limit", "200"]);
 			if (!res.ok) {
 				const dFail = ensureDiag();
-				const flipped = dFail.health !== "quiet";
+				const kind = quietErrorKind(res.error ?? "");
+				const flipped = dFail.health !== "quiet" || dFail.quietReason !== kind;
 				dFail.health = "quiet";
+				// BRD-043 R1：静默原因分类（CLI 缺失 vs 运行时不可达）——原因翻转即落盘（status 细化读此键）。
+				if (kind) dFail.quietReason = kind;
 				if (flipped) writeState(stateDir, state);
-				if (isQuietError(res.error ?? "")) {
-					if (!quiet) { quiet = true; log.info("[orca-bridge] Orca 运行时不可达，暂停轮询（恢复后自动继续）"); }
+				if (kind) {
+					if (!quiet) {
+						quiet = true;
+						log.info(kind === "cli-missing"
+							? "[orca-bridge] orca CLI 不可用（缺失/死链，候选回退全失败），暂停轮询——修复指引见 /orca status"
+							: "[orca-bridge] Orca 运行时不可达，暂停轮询（恢复后自动继续）");
+					}
 					return;
 				}
 				log.warn("[orca-bridge] inbox 轮询失败:", res.error);
@@ -706,7 +805,12 @@ export function startOrcaBridge(opts: {
 						hydratedCache.delete(row.id);
 						markSeen([row.id]);
 						failCounts.delete(row.id);
-						if (d && isTerminalMail(effRow)) settleByMail(state, pending, d);
+						if (d && isTerminalMail(effRow)) {
+							const settledTask = state.tracked?.find((t) => t.dispatchId === d);
+							settleByMail(state, pending, d);
+							// BRD-043 R8③：邮箱全卡路径同样回注终态事实（verdict 按邮件类型判定——fail 族 → fail）。
+							if (settledTask) noteSettled({ chatKey: settledTask.originChatKey ?? "", dispatchId: d, verdict: isFailMail(effRow) ? "fail" : "ok", title: settledTask.title });
+						}
 						// BRD-041 R5：先写 seen 再调 onCardPushed（避免回调异常导致漏标 seen）。
 						let askEvt: OrcaPendingAsk | undefined;
 						if (isActionMail(effRow)) {
@@ -772,17 +876,40 @@ export function startOrcaBridge(opts: {
 			log.warn("[orca-bridge] tick 异常:", (err as Error).message);
 		} finally {
 			inFlight = false;
+			lastTickDoneAt = Date.now();
+			// BRD-043 R7②：tick 结算后按最新跟踪态变频（在途→短档；清空→回落长档）。
+			// 注意 tick 是闭包前向引用（armTimer 在下方定义、调用点均在启动后），互不早触发。
+			if (!stopped) armTimer();
 		}
 	};
 
 	// BRD-038 跟踪通道实现已切至 orca-tracker.ts：runTrackerTick 窄接口注入（状态/队列/推送回调仍由本闭包持有）。
+	const noteSettled = (evt: { chatKey: string; dispatchId: string; verdict: "ok" | "fail"; title?: string }): void => {
+		if (!evt.chatKey || !evt.chatKey.includes(":u:")) return;
+		const label = evt.verdict === "ok" ? "完成" : "失败";
+		const title = evt.title ? `「${clip(redactText(evt.title), 40)}」` : "";
+		const text = `[orca] 任务${label}（dispatchId ${evt.dispatchId.slice(0, 20)}）${title}——此为最新终态事实；此前会话里若仍有「进行中」的旧叙述，以本条为准（回答状态问题前先查 /orca status 或 worker-list）。`;
+		try { opts.onSettled?.({ ...evt, chatKey: evt.chatKey }); }
+		catch (err) { log.warn("[orca-bridge] onSettled failed:", (err as Error).message); }
+		log.info("[orca-bridge] 终态回注发起会话", { dispatchId: evt.dispatchId.slice(0, 24), verdict: evt.verdict, note: text.slice(0, 80) });
+	};
 	const watchTick = async (): Promise<void> => {
-		await runTrackerTick({ stateDir, state, run, writeState, pushCard, recordPendingAsk, getLastPushAt: () => lastPushAt, pending, titleCache });
+		await runTrackerTick({ stateDir, state, run, writeState, pushCard, recordPendingAsk, getLastPushAt: () => lastPushAt, pending, titleCache, onSettled: noteSettled });
 	};
 
-	const timer = setInterval(() => { void tick(); }, pollMs);
+	// BRD-043 R7②：在途自适应加频——单 timer 变频（不新增常驻进程/timer）：
+	// 跟踪表非空（含 pending 结算队列）→ 短档 activePollMs（缺省 15s，钳位 5..60s）；清空回落 pollMs。
+	// 在途期正是用户盯着要结果的时期；空闲期不增负载。每次 tick 结算后按最新跟踪态重排下一拍间隔。
+	const activePollMs = Math.max(5_000, Math.min(60_000, opts.pollMsOverride ? Math.max(opts.pollMsOverride, 5_000) : opts.config.orca.bridgeActivePollMs));
+	const effectiveInterval = (): number => ((state.tracked?.length ?? 0) > 0 || pending.size > 0) && activePollMs < pollMs ? activePollMs : pollMs;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	const armTimer = (): void => {
+		if (timer) clearInterval(timer);
+		timer = setInterval(() => { void tick(); }, effectiveInterval());
+	};
+	armTimer();
 	const early = setTimeout(() => { void tick(); }, 3_000);
-		const scheduleBurstPolls = (): void => {
+	const scheduleBurstPolls = (): void => {
 		for (const bt of burstTimers) clearTimeout(bt);
 		burstTimers.clear();
 		for (const delay of BURST_POLL_DELAYS_MS) {
@@ -796,12 +923,29 @@ export function startOrcaBridge(opts: {
 	return {
 		stop(): void {
 			stopped = true;
-			clearInterval(timer);
+			if (timer) clearInterval(timer);
+			timer = undefined;
 			clearTimeout(early);
 			for (const bt of burstTimers) clearTimeout(bt);
 			burstTimers.clear();
 		},
-		tickNow(): Promise<void> { return tick(); },
+		tickNow(): Promise<void> {
+			// BRD-043 R7①：读时对账入口（tick 完成后按跟踪态重排间隔）。
+			const p = tick();
+			void p.then(() => { if (!stopped) armTimer(); }).catch(() => {});
+			return p;
+		},
+		/**
+		 * BRD-043 R7①：用户可读入口（/orca status、/orca tasks、/code status 区块）的读时对账——
+		 * 5s 去抖合并连续读取（inFlight 重入保护在 tick 内）；fire-and-forget：渲染不等轮询完成
+		 * （渲染读状态文件，本触发只保证「下一次读取前数据已新鲜」；去抖期内返回进行中的 Promise）。
+		 */
+		readSync(): Promise<void> {
+			if (stopped) return Promise.resolve();
+			if (inFlight) return Promise.resolve(); // 一轮在途：合并进本轮即可
+			if (lastTickDoneAt && Date.now() - lastTickDoneAt < DEBOUNCE_MS) return Promise.resolve();
+			return this.tickNow();
+		},
 		noteMutation(originChatKey?: string): void {
 			if (stopped) return;
 			const nowIso = new Date().toISOString();

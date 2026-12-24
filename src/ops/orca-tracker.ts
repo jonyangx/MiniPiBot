@@ -67,6 +67,8 @@ export interface OrcaPendingAsk {
 /** BRD-041 R7：桥健康与推送诊断快照（不含正文敏感内容）。 */
 export interface OrcaBridgeDiag {
 	health?: "running" | "quiet";
+	/** BRD-043 R1：静默原因分类（cli-missing = CLI 缺失/死链；runtime-unavailable = serve 未运行）。 */
+	quietReason?: "cli-missing" | "runtime-unavailable";
 	lastPollOkAt?: string;
 	lastPushOkAt?: string;
 	lastPushErrorAt?: string;
@@ -77,6 +79,12 @@ export interface OrcaBridgeDiag {
 /** 桥状态（0600 原子写；仅句柄/已见消息 id/跟踪表/待答澄清指针/诊断，无敏感内容）。 */
 export interface OrcaBridgeState {
 	terminalHandle?: string;
+	/** BRD-044 A2：句柄失效事件 ISO 时刻（validateHandle 判亡即记；自愈中三态渲染原料）。 */
+	handleLostAt?: string;
+	/** BRD-044 A2：句柄重建成功 ISO 时刻（createTerminal 成功即记；重建后「就绪」判据）。 */
+	handleRebuiltAt?: string;
+	/** BRD-044 A2：句柄失效连续失败计数（重建失败累计；重建成功复位 0）。 */
+	handleFailStreak?: number;
 	/** 已推送过的消息 id（有界 FIFO；首轮基线也记入）。 */
 	seen: string[];
 	/** 是否已完成首轮基线（未基线前不逐条风暴推送）。 */
@@ -254,11 +262,13 @@ export interface OrcaTrackerDeps {
 	pending: Map<string, OrcaPendingSettle>;
 	/** taskId→title 缓存（task-list 补全，省调用；有界 FIFO）。 */
 	titleCache: Map<string, string>;
+	/** BRD-043 R8③：终态结算回注（差分简卡路径；宿主注入 onSettled→router.note）。缺省无操作。 */
+	onSettled?: (evt: { chatKey: string; dispatchId: string; verdict: "ok" | "fail"; title?: string }) => void;
 }
 
 /** BRD-038 跟踪通道：窗口发现注册 → 差分（终态 pending / agentWait 探测 / 僵尸）→ pending 结算 → 心跳。 */
 export async function runTrackerTick(deps: OrcaTrackerDeps): Promise<void> {
-	const { stateDir, state, run, writeState, pushCard, recordPendingAsk, pending, titleCache, getLastPushAt } = deps;
+	const { stateDir, state, run, writeState, pushCard, recordPendingAsk, pending, titleCache, getLastPushAt, onSettled } = deps;
 	const now = Date.now();
 	const tracked = state.tracked ?? (state.tracked = []);
 	const windowOpen = state.lastMutationAt ? now - Date.parse(state.lastMutationAt) < DISCOVERY_WINDOW_MS : false;
@@ -337,6 +347,11 @@ export async function runTrackerTick(deps: OrcaTrackerDeps): Promise<void> {
 				}
 				if (proven) await pushCard(renderSettleCard(task, proven, raw, now), task.dispatchId);
 				else await pushCard(renderLostCard(task), task.dispatchId);
+				// BRD-043 R8③：行消失定性结算同样回注终态事实（proven 路径；lost 不注——无终态事实）。
+				if (proven && onSettled) {
+					try { onSettled({ chatKey: task.originChatKey ?? "", dispatchId: task.dispatchId, verdict: proven, title: task.title }); }
+					catch (err) { log.warn("[orca-bridge] onSettled failed:", (err as Error).message); }
+				}
 				const idx = tracked.findIndex((t) => t.dispatchId === task.dispatchId);
 				if (idx >= 0) tracked.splice(idx, 1);
 				log.info("[orca-bridge] 跟踪行消失注销", { dispatchId: task.dispatchId.slice(0, 24), proven: proven ?? "lost" });
@@ -405,6 +420,11 @@ export async function runTrackerTick(deps: OrcaTrackerDeps): Promise<void> {
 		if (idx >= 0) tracked.splice(idx, 1);
 		pending.delete(id);
 		log.info("[orca-bridge] 跟踪任务结算注销", { dispatchId: id.slice(0, 24), verdict: p.verdict });
+		// BRD-043 R8③：差分简卡结算同样回注终态事实（邮箱全卡路径在 orca-bridge settleByMail 调用侧）。
+		if (onSettled) {
+			try { onSettled({ chatKey: p.task.originChatKey ?? "", dispatchId: id, verdict: p.verdict, title: p.task.title }); }
+			catch (err) { log.warn("[orca-bridge] onSettled failed:", (err as Error).message); }
+		}
 		dirty = true;
 	}
 

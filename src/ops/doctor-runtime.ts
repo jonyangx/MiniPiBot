@@ -108,7 +108,8 @@ export function runtimeHealthChecks(config: AppConfig, ctx: DoctorContext): Doct
 		const cutoff = ctx.now.getTime() - 24 * 60 * 60 * 1000;
 		const errors = lines.filter((l) => {
 			const m = l.match(/^(\S+) \[ERROR\]/);
-			return m && Date.parse(m[1]) >= cutoff;
+			// 捕获组必参与，非空匹配时恒有定义；undefined 分支 false 与原 Date.parse(undefined)→NaN 比较结果一致。
+			return m !== null && m[1] !== undefined && Date.parse(m[1]) >= cutoff;
 		});
 		if (errors.length === 0) {
 			checks.push({ id: "logs", label: "最近日志", status: "ok", detail: "近 24h 无 ERROR" });

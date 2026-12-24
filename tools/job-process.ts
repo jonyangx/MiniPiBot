@@ -78,7 +78,7 @@ export interface SubmitInput {
 	authorize?: () => boolean;
 	signal?: AbortSignal;
 	/** submit 经受管管道（OBSP-4：审计三事件）；缺省直跑仅测试用。 */
-	invokeSubmit?: (input: { needsApproval: boolean; why?: string; execute: () => Promise<{ text: string; error?: string }>; planArgs: Record<string, unknown> }) => Promise<{ callId?: string; status: string; reasonCode?: string; summary: string }>;
+	invokeSubmit?: (input: { needsApproval: boolean; why?: string; execute: () => Promise<{ text: string; jobId?: string; error?: string }>; planArgs: Record<string, unknown> }) => Promise<{ callId?: string; status: string; reasonCode?: string; summary: string }>;
 }
 
 export const UNAUTHORIZED_JOB_REPLY = "作业不存在或无权访问。";
@@ -122,7 +122,9 @@ export class JobRegistry {
 		child?: ChildProcess;
 		chatKey: string;
 		authorize?: () => boolean;
-		ring: Buffer;
+		/** 环形缓冲（F28：预分配固定容量，零 per-chunk 全量 concat）；有效窗口 = [0, ringLen)。 */
+		ringBuf: Buffer;
+		ringLen: number;
 		ringStart: number; // 环形缓冲丢弃后的全局起始偏移
 		totalWritten: number;
 		outPath: string;
@@ -222,7 +224,11 @@ export class JobRegistry {
 			return { ok: false, reason: "该后台作业需要人工确认，当前无可用审批通道。", reasonCode: "approval_unavailable" };
 		}
 		// 审批可能晚于原轮结束。启动时重查权限、后端、工作区和进程级并发槽。
-		const execute = async (): Promise<{ text: string; error?: string }> => {
+		// F34（BRD-048）：jobId 结构化产出——execute 直接返回 `{ jobId }`（文案仅展示），
+		// 闭包变量供 invokeSubmit 路径取回（受管管道会改写 receipt.summary，正则反解
+		// 文案一改即静默「作业注册失败」，已退役）。
+		let spawnedJobId: string | undefined;
+		const execute = async (): Promise<{ text: string; jobId?: string; error?: string }> => {
 			if (!isAuthorized() || this.ownerScopeOf(input.scope, input.workspaceRoot) !== ownerScope || (input.backendName && input.backendName() !== backendName)) {
 				return { text: "", error: "作业权限、工作区或后端已变化。" };
 			}
@@ -232,22 +238,22 @@ export class JobRegistry {
 			if (spawnedRecord?.status === "failed" && spawnedRecord.failureReason) {
 				return { text: "", error: spawnedRecord.failureReason };
 			}
-			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。` };
+			spawnedJobId = spawned.jobId;
+			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。`, jobId: spawned.jobId };
 		};
 		if (input.invokeSubmit) {
 			const receipt = await input.invokeSubmit({ needsApproval, why, execute, planArgs: { commandDigest: digestOf(command), workspaceRoot: input.workspaceRoot } });
 			if (receipt.status !== "succeeded") {
 				return { ok: false, reason: receipt.reasonCode === "pending_approval" ? receipt.summary : `提交失败：${receipt.summary}`, reasonCode: receipt.reasonCode };
 			}
-			const jobId = /作业 (\S+) 已在后台启动/.exec(receipt.summary)?.[1];
-			const job = jobId ? [...this.jobs.values()].find((candidate) => candidate.jobId === jobId) : undefined;
+			const job = spawnedJobId ? this.jobs.get(spawnedJobId) : undefined;
 			if (job && receipt.callId) job.submitCallId = receipt.callId; // OP-4：审计映射补记
 			return job ? { ok: true, jobId: job.jobId, status: job.status } : { ok: false, reason: "作业注册失败。" };
 		}
 		const result = await execute();
 		if (result.error) return { ok: false, reason: result.error };
-		const jobId = /作业 (\S+) 已在后台启动/.exec(result.text)?.[1];
-		return jobId ? { ok: true, jobId, status: "running" } : { ok: false, reason: "作业注册失败。" };
+		if (!result.jobId) return { ok: false, reason: "作业注册失败。" };
+		return { ok: true, jobId: result.jobId, status: "running" };
 	}
 
 	/** 执行已通过门禁的宿主验证。复用后台作业槽和进程组生命周期，验证调用等待终态。 */
@@ -289,7 +295,8 @@ export class JobRegistry {
 			droppedBytes: 0,
 			truncated: false,
 			stdinOpen: true,
-			ring: Buffer.alloc(0) as Buffer,
+			ringBuf: Buffer.alloc(this.options.config.jobsRingBufferBytes),
+			ringLen: 0,
 			ringStart: 0,
 			totalWritten: 0,
 			outPath,
@@ -356,23 +363,29 @@ export class JobRegistry {
 				return;
 			}
 			// 环形缓冲：保留最近 ringBufferBytes，丢弃计数可查。
+			// F28（BRD-047）：预分配固定容量 + 写入偏移轮转，append 只搬运新 chunk 本身——
+			// 旧实现每 chunk Buffer.concat([ring, chunk]) 全量拷贝，高频小 chunk 输出
+			// （编译/进度类作业）O(事件数×容量)，Pi 单核跑满。不变量：ringStart + ringLen == totalWritten。
 			const capacity = this.options.config.jobsRingBufferBytes;
 			record.totalWritten += chunk.byteLength;
 			if (chunk.byteLength >= capacity) {
-				record.droppedBytes += record.ring.byteLength + chunk.byteLength - capacity;
-				record.ring = chunk.subarray(chunk.byteLength - capacity);
-				record.ringStart = record.totalWritten - record.ring.byteLength;
+				// 整块覆盖：仅保留 chunk 末尾 capacity 字节，原环有效内容全部计入丢弃。
+				record.droppedBytes += record.ringLen + chunk.byteLength - capacity;
+				chunk.subarray(chunk.byteLength - capacity).copy(record.ringBuf, 0);
+				record.ringLen = capacity;
+			} else if (record.ringLen + chunk.byteLength <= capacity) {
+				// 未溢出：尾随追加（零丢弃）。
+				chunk.copy(record.ringBuf, record.ringLen);
+				record.ringLen += chunk.byteLength;
 			} else {
-				const merged = Buffer.concat([record.ring, chunk]);
-				if (merged.byteLength > capacity) {
-					const drop = merged.byteLength - capacity;
-					record.droppedBytes += drop;
-					record.ring = merged.subarray(drop);
-					record.ringStart = record.totalWritten - record.ring.byteLength;
-				} else {
-					record.ring = merged;
-				}
+				// 溢出：环内有效字节左移腾位后尾接 chunk（同缓冲 copy = memmove 语义）。
+				const overflow = record.ringLen + chunk.byteLength - capacity;
+				record.droppedBytes += overflow;
+				record.ringBuf.copy(record.ringBuf, 0, overflow, record.ringLen);
+				chunk.copy(record.ringBuf, record.ringLen - overflow);
+				record.ringLen = capacity;
 			}
+			record.ringStart = record.totalWritten - record.ringLen;
 			// 全量流式落盘（spill 关闭或超限时标 truncated）。
 			if (record.outFd !== undefined && this.options.config.jobsSpillEnabled) {
 				if (record.outBytes + chunk.byteLength > OUT_FILE_MAX_BYTES) {
@@ -441,7 +454,7 @@ export class JobRegistry {
 	}
 
 	/** 归属校验：ownerScope 不相等 → 统一安全回执（0 数据）。 */
-	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ring: Buffer; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; commandDisplay: string; tempFile?: string; failureReason?: string } } | { error: string } {
+	private authorize(jobId: string, ownerScope: string): { record: JobRecord & { ringBuf: Buffer; ringLen: number; ringStart: number; totalWritten: number; outPath: string; outFd?: number; outBytes: number; finalSettled: boolean; child?: ChildProcess; drain?: NodeJS.Timeout; commandDisplay: string; tempFile?: string; failureReason?: string } } | { error: string } {
 		this.sweepExpired();
 		const record = this.jobs.get(jobId);
 		if (!record || record.ownerScope !== ownerScope) return { error: UNAUTHORIZED_JOB_REPLY };
@@ -494,11 +507,11 @@ export class JobRegistry {
 				// 落盘不可用 → 环形缓冲回退
 			}
 		}
-		// 环形缓冲窗口：仅保留最近 ringBufferBytes。
+		// 环形缓冲窗口：仅保留最近 ringBufferBytes（有效字节 [0, ringLen)，分页收口在窗口内）。
 		const availableFrom = Math.max(job.ringStart, offset);
 		if (availableFrom >= job.totalWritten) return { text: "（无更多输出）" };
 		const relative = availableFrom - job.ringStart;
-		const chunk = job.ring.subarray(relative, relative + LOG_PAGE_BYTES);
+		const chunk = job.ringBuf.subarray(relative, Math.min(relative + LOG_PAGE_BYTES, job.ringLen));
 		if (!chunk.byteLength) return { text: job.droppedBytes > 0 ? `（最早 ${job.droppedBytes} 字节已按环形策略丢弃，输出仅保留最近 ${this.options.config.jobsRingBufferBytes} 字节）` : "（无更多输出）" };
 		return this.page(job, availableFrom, chunk);
 	}
@@ -587,7 +600,7 @@ export class JobRegistry {
 		try {
 			content = fs.readFileSync(record.outPath);
 		} catch {
-			content = record.ring;
+			content = record.ringBuf.subarray(0, record.ringLen);
 		}
 		if (!content.byteLength) {
 			this.jobs.delete(jobId);

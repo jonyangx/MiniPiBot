@@ -9,11 +9,8 @@ import { atomicReplace, restrictToOwner } from "../infra/platform.ts";
  * 写入一律回 JSON；写回后可用 removeLegacyYaml 清理旧文件。
  */
 
-/** 原子写私有 JSON 文件（600）；写入失败保留原文件。Windows 上目标被占用时有界重试（BRD-013 R4 atomicReplace）。
- * BRD-013 R4：写回后收紧为仅属主（POSIX 与临时文件 0600 模式一致，幂等；win32 mode 位无效——icacls 切继承+仅当前用户），
- * 失败吞错不阻塞（doctor permissions 项会呈现过宽）。 */
-export function writeJsonAtomic(file: string, value: unknown): void {
-	fs.mkdirSync(path.dirname(file), { recursive: true });
+/** 原子写单点内核：调用方保证目录已建（writeJsonAtomic / writeJsonAtomicDeferred 共用）。 */
+function writeJsonAtomicPrepared(file: string, value: unknown): void {
 	const temporary = `${file}.${randomUUID()}.tmp`;
 	try {
 		fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
@@ -22,6 +19,22 @@ export function writeJsonAtomic(file: string, value: unknown): void {
 	} finally {
 		if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
 	}
+}
+
+/** 原子写私有 JSON 文件（600）；写入失败保留原文件。Windows 上目标被占用时有界重试（BRD-013 R4 atomicReplace）。
+ * BRD-013 R4：写回后收紧为仅属主（POSIX 与临时文件 0600 模式一致，幂等；win32 mode 位无效——icacls 切继承+仅当前用户），
+ * 失败吞错不阻塞（doctor permissions 项会呈现过宽）。 */
+export function writeJsonAtomic(file: string, value: unknown): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	writeJsonAtomicPrepared(file, value);
+}
+
+/** F30（BRD-048）：延迟求值原子写——载荷由 compute() 在写盘点内最后时刻求值（mkdir 之后、写暂存之前）。
+ * 读-改-写调用方借此把「重读最新值」收敛到写盘序内，跨进程并发丢更新窗口从「读 → rename 全程」
+ * 缩到「重读 → rename」；完全消除需跨进程文件锁，超该批微修面。 */
+export function writeJsonAtomicDeferred(file: string, compute: () => unknown): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	writeJsonAtomicPrepared(file, compute());
 }
 
 /**

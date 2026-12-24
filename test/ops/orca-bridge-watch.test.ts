@@ -30,6 +30,8 @@ function watchRunner(behavior: {
 	/** dispatchId → observation 对象（缺 key = result 无 observation 字段）。 */
 	observations?: Record<string, Record<string, unknown>> | (() => Record<string, Record<string, unknown>>);
 	tasks?: Array<{ id?: string; status?: string; task_title?: string }> | (() => Array<{ id?: string; status?: string; task_title?: string }>);
+	/** true 时 worker-list 返回失败（模拟 Orca 不可达）。 */
+	workerListFail?: boolean | (() => boolean);
 	calls: string[][];
 }): OrcaCliRunner {
 	const readWorkers = (): Record<string, unknown>[] =>
@@ -46,6 +48,8 @@ function watchRunner(behavior: {
 			return { ok: true, json: { result: { messages: mail } } };
 		}
 		if (args[0] === "orchestration" && args[1] === "worker-list") {
+			const fail = typeof behavior.workerListFail === "function" ? behavior.workerListFail() : behavior.workerListFail;
+			if (fail) return { ok: false, error: "runtime down" };
 			return { ok: true, json: { result: { workers: readWorkers() } } };
 		}
 		if (args[0] === "orchestration" && args[1] === "worker-show") {
@@ -294,6 +298,141 @@ test("失败终态：差分结算卡带 Orca 原文状态与排障指引", async
 			assert.ok(card, "失败结算卡应推送");
 			assert.ok(card.includes("failed"), "应带 Orca 原文状态");
 			assert.ok(card.includes("worker-read"), "应带排障指引");
+		},
+	);
+});
+
+// ===== 切分后覆盖缺口补齐（runTrackerTick 分支对照，2026-12） =====
+
+test("窗口关闭后清理 originChatKey/pendingOrigins（防陈旧全局目标劫持）", async () => {
+	const calls: string[][] = [];
+	const stale = new Date(Date.now() - 31 * 60_000).toISOString();
+	await withWatchBridge(
+		{
+			runner: watchRunner({ calls }),
+			seed: {
+				seen: [], baselined: true, lastMutationAt: stale,
+				originChatKey: "wecom:bot:u:alice",
+				pendingOrigins: [{ chatKey: "wecom:bot:u:bob", at: stale }],
+			},
+		},
+		async (bridge, _pushed, stateDir) => {
+			await bridge.tickNow(); // 窗口已过期：先清理 origin 再走零开销出口
+			const st = readBridgeState(stateDir);
+			assert.equal(st.originChatKey, undefined, "窗口关闭应清 originChatKey");
+			assert.equal(st.pendingOrigins?.length, 0, "窗口关闭应清 pendingOrigins");
+		},
+	);
+});
+
+test("pendingOrigins FIFO 认领：A/B 两次派发各归其 origin（B 不覆盖 A）", async () => {
+	const calls: string[][] = [];
+	await withWatchBridge(
+		{ runner: watchRunner({ calls, workers: [workerRow("ctx_a"), workerRow("ctx_b")], tasks: [] }) },
+		async (bridge, _pushed, stateDir) => {
+			await bridge.tickNow(); // 基线
+			bridge.noteMutation("wecom:bot:u:alice");
+			bridge.noteMutation("wecom:bot:u:bob");
+			await bridge.tickNow(); // 窗口注册：ctx_a shift 认领 alice，ctx_b shift 认领 bob
+			const st = readBridgeState(stateDir);
+			const a = st.tracked?.find((t) => t.dispatchId === "ctx_a");
+			const b = st.tracked?.find((t) => t.dispatchId === "ctx_b");
+			assert.equal(a?.originChatKey, "wecom:bot:u:alice", "先派发的 origin 归先发现的行");
+			assert.equal(b?.originChatKey, "wecom:bot:u:bob", "后续派发按 FIFO 认领，不覆盖前者");
+		},
+	);
+});
+
+test("窗口内只注册在途行：终态行不跟踪", async () => {
+	const calls: string[][] = [];
+	await withWatchBridge(
+		{
+			runner: watchRunner({
+				calls,
+				workers: [workerRow("ctx_live"), workerRow("ctx_done", { workerState: "succeeded", dispatchStatus: "completed" })],
+				tasks: [],
+			}),
+		},
+		async (bridge, _pushed, stateDir) => {
+			await bridge.tickNow();
+			bridge.noteMutation();
+			await bridge.tickNow();
+			const st = readBridgeState(stateDir);
+			assert.equal(st.tracked?.length, 1, "终态行不入跟踪表");
+			assert.equal(st.tracked?.[0]?.dispatchId, "ctx_live");
+		},
+	);
+});
+
+test("未知状态 fail-open 续跟：不结算不注销（不误报）", async () => {
+	const calls: string[][] = [];
+	let workers = [workerRow("ctx_u")];
+	await withWatchBridge(
+		{ runner: watchRunner({ calls, workers: () => workers }) },
+		async (bridge, pushed, stateDir) => {
+			await bridge.tickNow();
+			bridge.noteMutation();
+			await bridge.tickNow(); // 注册
+			workers = [workerRow("ctx_u", { workerState: "mystery_state", dispatchStatus: "in_a_far_galaxy" })];
+			await bridge.tickNow();
+			await bridge.tickNow();
+			assert.equal(pushed.filter((p) => p.includes("任务完成")).length, 0, "未知状态不应误报完成");
+			assert.equal(pushed.filter((p) => p.includes("任务失败")).length, 0, "未知状态不应误报失败");
+			assert.equal(readBridgeState(stateDir).tracked?.length, 1, "未知状态按在途续跟");
+		},
+	);
+});
+
+test("worker-list 失败整 tick 静默：不误结算；恢复后差分照常", async () => {
+	const calls: string[][] = [];
+	let down = false;
+	let workers = [workerRow("ctx_q")];
+	await withWatchBridge(
+		{ runner: watchRunner({ calls, workers: () => workers, workerListFail: () => down }) },
+		async (bridge, pushed, stateDir) => {
+			await bridge.tickNow();
+			bridge.noteMutation();
+			await bridge.tickNow(); // 注册
+			workers = [workerRow("ctx_q", { workerState: "succeeded", dispatchStatus: "completed" })];
+			down = true;
+			await bridge.tickNow(); // Orca 不可达：整 tick 静默（pending 不进、不结算）
+			await bridge.tickNow();
+			assert.equal(pushed.filter((p) => p.includes("任务完成")).length, 0, "不可达期间不误结算");
+			assert.equal(readBridgeState(stateDir).tracked?.length, 1, "跟踪不清零");
+			down = false;
+			await bridge.tickNow(); // 恢复：终态 → pending（ticks=1 不推）
+			await bridge.tickNow(); // ticks=2 → 结算卡 + 注销
+			assert.equal(pushed.filter((p) => p.includes("任务完成")).length, 1, "恢复后差分照常结算");
+		},
+	);
+});
+
+test("agentWait 探测预算：每 tick 最老 4 个，预算外（最新）不探测", async () => {
+	const calls: string[][] = [];
+	const ids = ["ctx_p1", "ctx_p2", "ctx_p3", "ctx_p4", "ctx_p5"];
+	const seed = {
+		seen: [], baselined: true,
+		tracked: ids.map((id, i) => ({
+			dispatchId: id, taskId: `task_${id}`, runId: "run_watch",
+			registeredAt: new Date(Date.now() - 60_000 + i * 1000).toISOString(),
+			lastEventAt: new Date(Date.now() - 60_000).toISOString(),
+		})),
+	};
+	await withWatchBridge(
+		{
+			runner: watchRunner({
+				calls,
+				workers: ids.map((id) => workerRow(id, { taskId: `task_${id}` })),
+				observations: { ctx_p5: { agentWait: { reason: "nobody home" } } },
+			}),
+			seed,
+		},
+		async (bridge, pushed) => {
+			await bridge.tickNow(); // registeredAt 最老优先：p1..p4 探测，p5 在预算外
+			const probes = calls.filter((c) => c[1] === "worker-show").map((c) => c[c.indexOf("--dispatch") + 1]);
+			assert.equal(probes.length, 4, "探测预算上限 4 个");
+			assert.ok(!probes.includes("ctx_p5"), "最新行在预算外不被探测");
+			assert.equal(pushed.filter((p) => p.includes("等待人工输入")).length, 0, "预算外的等待不触发卡");
 		},
 	);
 });

@@ -24,6 +24,8 @@ const RECONCILED_SECTIONS = [
 	"approval", "bash", "session", "claude", "tools", "tmp", "limits", "reflection",
 	"selfRepair", "verify", "update", "models", "memory", "gateway", "orca", "web",
 	"jobs", "checkpoints", "codingTasks", "codingExperience", "panel", "agents",
+	// 001-trash-mechanism：delete.trash 门禁面四键 loadConfig 深化读取（嵌套段，loadConfig 内联读取器）
+	"delete",
 ] as const;
 
 /**
@@ -41,6 +43,8 @@ test("P0-3 守卫：对账段内 schema 声明的键必须被 loadConfig 读取�
 		// approval（loadConfig layered*/fromJson；sideEffects 为对账守卫发现的 P0-3 同型裂缝修复面）
 		"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.resume",
 		"approval.pendingMax", "approval.waitLimit", "approval.cardRatePerMin", "approval.sideEffects",
+		// BRD-043：只读脚本自动放行 / orca 派发预评估
+		"approval.readonlyAuto", "orca.preflight",
 		// bash（P0-3 修复面：sensitivePatterns/hardDeny 分层 union 默认 ∪ config ∪ env）
 		"bash.allowlist", "bash.sensitivePatterns", "bash.hardDeny",
 		// session
@@ -77,6 +81,7 @@ test("P0-3 守卫：对账段内 schema 声明的键必须被 loadConfig 读取�
 		// orca
 		"orca.bridgeEnabled", "orca.bridgePollMs", "orca.bridgeTerminalHandle",
 		"orca.bridgeNotifyChatid", "orca.bin", "orca.userDataPath",
+		"orca.bridgeActivePollMs",
 		// web
 		"web.searchProvider", "web.searchBaseUrl", "web.searchApiKeyEnv",
 		"web.searchMaxResults", "web.extractMaxUrls",
@@ -89,6 +94,8 @@ test("P0-3 守卫：对账段内 schema 声明的键必须被 loadConfig 读取�
 		// panel / agents
 		"panel.maxActiveTasks", "panel.retentionDays", "panel.dueActions",
 		"agents.maxParallelSubtasks",
+		// 001-trash-mechanism：delete.trash 四键（loadConfig 内联读取器 env > config > 默认）
+		"delete.trash",
 	]);
 	const missing: string[] = [];
 	for (const section of RECONCILED_SECTIONS) {

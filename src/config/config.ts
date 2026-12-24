@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { platformId, restrictToOwner } from "../infra/platform.ts";
+import type { TrashConfig } from "../infra/trash.ts";
 import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
 import { resolveChannelEnv } from "./setup.ts";
 import type { AcpEngineConfig } from "../../tools/acp-client.ts";
@@ -187,6 +188,12 @@ export interface AppConfig {
 	logFiles: number;
 	/** 临时目录定时清理：每天到达 hour（本地时区）后执行一次，删除 mtime 早于 olderThanDays 的条目 */
 	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
+	// [新增] 删除暂存配置段 delete.trash（TrashConfig 类型单点 src/infra/trash.ts）：
+	//   缺省 enabled=false 全零键产出（BR-005 off = 现状逐字节一致）；全四键需重启生效
+	//   （BR-019：门禁面键不进 reloadHotConfig 热键）。schema 校验见 runtime-config.ts
+	//   OPERATOR_SCHEMA.delete；深化装载见 loadConfig 内 delete 段（env > config > 默认）。
+	// 用例文档：docs/domains/002-reversible-deletion/usecases/002-retention-governance/usecase.md
+	delete: { trash: TrashConfig };
 	/** 默认思考档位（会话创建时应用；/thinking 可按会话即时调整并跨会话重建保持） */
 	thinkingLevel: ThinkingLevelValue;
 	/** 单轮同工具调用熔断阈值：超限后该工具本轮返回引导信息（防模型工具循环） */
@@ -223,6 +230,20 @@ export interface AppConfig {
 	approvalCardRatePerMin?: number;
 	/** BRD-009 R5：审批结局事件驱动续跑总开关（默认开；0 = 全部结局退回纯被动 note） */
 	approvalResume: boolean;
+	/**
+	 * BRD-043 R5：只读脚本确定性自动放行开关（缺省关——D5 推荐保守默认）。
+	 * 开启后 run_shell_script 提交的脚本先过确定性只读判定（每段命令族在只读清单 + 无写
+	 * 重定向/副作用结构/门禁载体写）→ 0 卡执行并审计 readonly-autoallow；任何一段不满足
+	 * 维持完整审批链。env MINIPIBOT_APPROVAL_READONLY_AUTO（热键：60s 重读）。
+	 */
+	approvalReadonlyAuto: boolean;
+	/**
+	 * BRD-043 R4：orca worker 派发前轻量可行性预评估开关（缺省关——保守默认，长任务价值
+	 * 由运营者拍板开启）。开启后 orca_exec 提交 worker-start 出卡前先用一次性无工具 LLM
+	 * 判定可行/不可行/建议拆分，不可行直接把结论回给用户（0 卡 0 worker）；评估失败
+	 * fail-open 走现状派发。env MINIPIBOT_ORCA_PREFLIGHT（热键：60s 重读）。
+	 */
+	orcaPreflight: boolean;
 	bashAllowlist: string[];
 	/** A2A 远端 agent 白名单（管理员单聊的 a2a_call 工具） */
 	a2aAgents: Array<{ name: string; baseUrl: string; token?: string }>;
@@ -320,6 +341,8 @@ export interface AppConfig {
 		bridgeNotifyChatid?: string;
 		/** orca-ide CLI（PATH 名或绝对路径；缺省 orca-ide）。 */
 		bin: string;
+		/** BRD-043 R7②：跟踪表非空时的短档轮询间隔（缺省 15000ms，钳位 5000..60000；需重启）。 */
+		bridgeActivePollMs: number;
 		/** 无头 serve 的 Orca 数据根（ORCA_USER_DATA_PATH；空 = 默认 profile）。 */
 		userDataPath?: string;
 	};
@@ -372,13 +395,18 @@ export function ensureGlobalHome(stateDir: string): void {
 		/* 收紧失败不致命（doctor permissions 项呈现） */
 	}
 	const dotenv = path.join(stateDir, ".env");
-	if (!fs.existsSync(dotenv)) {
+	// F21（BRD-048）：wx 独占创建消除 existsSync 预检 + w flag 的 TOCTOU 覆盖窗口
+	// （并发首启动时后写者不再截断先写者的 .env）；EEXIST = 已有真实内容，跳过。
+	// 与 control-channel ctrl-token 同款独占创建口径。
+	try {
 		fs.writeFileSync(dotenv, [
 			"# MiniPiBot 全局配置（密钥/凭据等；不提交 git，权限建议 600）",
 			"# 例: ANTHROPIC_API_KEY=sk-...",
 			"# 例: WECOM_BOT_ID=...",
 			"",
-		].join("\n"), { mode: 0o600 });
+		].join("\n"), { mode: 0o600, flag: "wx" });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 	}
 	try { restrictToOwner(dotenv); } catch { /* 密钥文件 ACL 收紧失败：doctor permissions 项呈现 */ }
 	try { restrictToOwner(path.join(stateDir, "tmp"), { dir: true }); } catch { /* 收紧失败不致命 */ }
@@ -670,6 +698,48 @@ export function loadConfig(): AppConfig {
 			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
 			maxTotalMiB: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_MAX_MIB", "tmp", "maxTotalMiB", 0, 0, 1048576),
 		},
+		// [新增] delete.trash 深化装载（env > config.json > 默认；env 键 MINIPIBOT_TRASH_*）。
+		// config 级非法值已被 schema 拒（OPERATOR_SCHEMA.delete + validateConfigObject 特化块，
+		// 错误带 delete.trash.<key> 路径）；此处对 env 值同口径校验（env 不经 schema）。
+		// 全四键需重启生效（BR-019：不进 reloadHotConfig 热键）；缺省 = off/7/0/空（BR-005/012/013/015）。
+		delete: (() => {
+			const trashDoc = (() => {
+				const sec = configDoc["delete"];
+				if (!sec || typeof sec !== "object" || Array.isArray(sec)) return undefined;
+				const t = (sec as Record<string, unknown>).trash;
+				return t && typeof t === "object" && !Array.isArray(t) ? (t as Record<string, unknown>) : undefined;
+			})();
+			const bool = (envName: string, key: string, fallback: boolean): boolean => {
+				const raw = envKey(envName) ?? (typeof trashDoc?.[key] === "boolean" ? String(trashDoc![key]) : undefined) ?? String(fallback);
+				return raw === "1" || raw === "true";
+			};
+			const intIn = (envName: string, key: string, fallback: number, min: number, max: number): number => {
+				const raw = envKey(envName) ?? (typeof trashDoc?.[key] === "number" ? String(trashDoc![key]) : undefined);
+				const value = Number(raw ?? String(fallback));
+				if (!Number.isInteger(value) || value < min || value > max) {
+					throw new Error(`${envName}/delete.trash.${key} must be an integer in [${min}, ${max}]`);
+				}
+				return value;
+			};
+			const roots = ((): string[] => {
+				const raw = envKey("MINIPIBOT_TRASH_ROOTS");
+				if (raw !== undefined) return splitList(raw);
+				const fromConfig = trashDoc?.["roots"];
+				return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? (fromConfig as string[]) : [];
+			})();
+			if (roots.length > 16) throw new Error("MINIPIBOT_TRASH_ROOTS/delete.trash.roots 最多 16 项追加根");
+			if (!roots.every((p) => path.isAbsolute(p) && p.length <= 4096)) {
+				throw new Error("MINIPIBOT_TRASH_ROOTS/delete.trash.roots 每项必须是绝对路径且 ≤4096 字符");
+			}
+			return {
+				trash: {
+					enabled: bool("MINIPIBOT_TRASH_ENABLED", "enabled", false),
+					retentionDays: intIn("MINIPIBOT_TRASH_RETENTION_DAYS", "retentionDays", 7, 0, 365),
+					maxTotalMiB: intIn("MINIPIBOT_TRASH_MAX_TOTAL_MIB", "maxTotalMiB", 0, 0, 1048576),
+					roots,
+				},
+			};
+		})(),
 		verify: {
 			fixAttempts: layeredIntInRange("MINIPIBOT_VERIFY_FIX_ATTEMPTS", "verify", "fixAttempts", 2, 0, 5),
 			checkTimeoutMs: layeredIntInRange("MINIPIBOT_VERIFY_CHECK_TIMEOUT_MS", "verify", "checkTimeoutMs", 300_000, 5000, 600_000),
@@ -734,6 +804,10 @@ export function loadConfig(): AppConfig {
 		approvalCardRatePerMin: layeredInt("MINIPIBOT_APPROVAL_CARD_RATE", "approval", "cardRatePerMin", 6),
 		// BRD-009 R5：审批事件续跑总开关（默认开；热加载键 approval.resume——60s sweeper 重读，关唤醒不需重启）。
 		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
+		// BRD-043 R5：只读脚本确定性自动放行（缺省关；热键——审批工具装配经会话级 getter 现读）。
+		approvalReadonlyAuto: layeredBool("MINIPIBOT_APPROVAL_READONLY_AUTO", "approval", "readonlyAuto", false),
+		// BRD-043 R4：orca 派发预评估（缺省关；热键——orca_exec 装配经会话级 getter 现读）。
+		orcaPreflight: layeredBool("MINIPIBOT_ORCA_PREFLIGHT", "orca", "preflight", false),
 		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
 			defaultAllowlist(platformId())), // BRD-013 R3：Linux 四条原文不变；darwin/windows 平台默认
 		a2aAgents: (() => {
@@ -901,6 +975,8 @@ export function loadConfig(): AppConfig {
 			bridgeTerminalHandle: layeredString("MINIPIBOT_ORCA_BRIDGE_TERMINAL", "orca", "bridgeTerminalHandle"),
 			bridgeNotifyChatid: layeredString("MINIPIBOT_ORCA_BRIDGE_NOTIFY", "orca", "bridgeNotifyChatid"),
 			bin: layeredString("MINIPIBOT_ORCA_BIN", "orca", "bin") || "orca-ide",
+			// BRD-043 R7②：在途短档轮询（跟踪表非空时生效，清空回落 bridgePollMs；需重启）。
+			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS", "orca", "bridgeActivePollMs", 15_000, 5_000, 60_000),
 			userDataPath: layeredString("MINIPIBOT_ORCA_USER_DATA_PATH", "orca", "userDataPath"),
 		},
 	};

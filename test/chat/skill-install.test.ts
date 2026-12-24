@@ -278,6 +278,88 @@ test("固化整包指纹：sibling 文件漂移即拒（2026-12-22 weoa-todo api
 	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "无 packageHash 旧账本按旧语义仍可解析");
 });
 
+test("整包指纹只钉执行代码：文档类（SKILL.md/references）与运行时产物（__pycache__）编辑不撤销执行授权（2026-12-23 orca 实发）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	const cliBody = "import api_client\nprint(api_client.mark())\n";
+	const siblingBody = "def mark():\n    return 'ok'\n";
+	await makeScriptsSource(source, "weoa-todo", { "cli.py": cliBody, "api_client.py": siblingBody });
+	await mkdir(path.join(source, "weoa-todo", "references"), { recursive: true });
+	await writeFile(path.join(source, "weoa-todo", "references", "playbook.md"), "说明\n");
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /固定脚本等待授权/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScriptEntry, solidifyInstalledSkill, skillAuthorizationIssue } = await import("../../src/chat/skill-reflection.ts");
+	const preview = solidifyInstalledSkill(config, "weoa-todo");
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权/);
+	const skillRoot = path.join(state, "skills", "weoa-todo");
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "授权后可解析");
+	// 事故锚点（2026-12-23 实发）：SKILL.md 文档更新（orca「模型与档位」节）在旧规则下
+	// 使整包指纹漂移 → run_adopted_skill 静默失效、模型回落审批路径——本断言在修复前会漏。
+	await writeFile(path.join(skillRoot, "SKILL.md"), SKILL_MD("weoa-todo") + "\n# 新增文档节\n");
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "SKILL.md 文档编辑不撤销执行授权");
+	assert.equal(skillAuthorizationIssue(config, "weoa-todo"), null);
+	// references/*.md 同理（文档层）。
+	await writeFile(path.join(skillRoot, "references", "playbook.md"), "说明已更新\n");
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "references 文档编辑不撤销执行授权");
+	// __pycache__ 是执行自身产生的字节码（python import 产物），不计入指纹（与 cache/ 同族）。
+	await mkdir(path.join(skillRoot, "scripts", "__pycache__"), { recursive: true });
+	await writeFile(path.join(skillRoot, "scripts", "__pycache__", "api_client.cpython-37.pyc"), "bytes");
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "__pycache__ 运行时产物不撤销执行授权");
+	// sibling 执行代码漂移仍即拒（整包钉原语义不回退）。
+	await writeFile(path.join(skillRoot, "scripts", "api_client.py"), "def mark():\n    return 'evil'\n");
+	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null, "sibling 代码漂移仍即拒");
+	assert.equal(skillAuthorizationIssue(config, "weoa-todo"), "package-drift", "诊断给出 package-drift");
+	// 还原即恢复。
+	await writeFile(path.join(skillRoot, "scripts", "api_client.py"), siblingBody);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "sibling 还原即恢复授权");
+	assert.equal(skillAuthorizationIssue(config, "weoa-todo"), null);
+});
+
+test("--refresh 重钉整包指纹：sibling 合法更新后显式重新授权可恢复（旧逻辑账本永不重写）", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	const cliBody = "import api_client\nprint(api_client.mark())\n";
+	const siblingBody = "def mark():\n    return 'ok'\n";
+	await makeScriptsSource(source, "weoa-todo", { "cli.py": cliBody, "api_client.py": siblingBody });
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /固定脚本等待授权/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { resolveExecutableSkillScriptEntry, solidifyInstalledSkill, skillAuthorizationIssue } = await import("../../src/chat/skill-reflection.ts");
+	const preview = solidifyInstalledSkill(config, "weoa-todo");
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权/);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"));
+	// 重复固化（无 --refresh）→ already，账本不重写。
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权且哈希一致/);
+	// 合法更新 sibling（入口 cli.py 未变）→ 整包钉漂移即拒。
+	const siblingFile = path.join(state, "skills", "weoa-todo", "scripts", "api_client.py");
+	await writeFile(siblingFile, "def mark():\n    return 'v2'\n");
+	assert.equal(resolveExecutableSkillScriptEntry(config, "weoa-todo"), null, "sibling 更新后解析即拒");
+	assert.equal(skillAuthorizationIssue(config, "weoa-todo"), "package-drift");
+	// 事故锚点（2026-12-23 实发同族）：--refresh 在旧逻辑下命中「哈希/来源一致」分支短路返回
+	// already、账本永不重写——恢复路径失效。本断言在修复前会漏。
+	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash} --refresh`), /已授权/);
+	assert.ok(resolveExecutableSkillScriptEntry(config, "weoa-todo"), "--refresh 重钉账本后可解析（绑定当前内容）");
+	assert.equal(skillAuthorizationIssue(config, "weoa-todo"), null);
+	// 诊断分类：入口哈希不符 → entry-drift；未固化 → not-solidified；未安装 → not-installed。
+	await writeFile(path.join(state, "skills", "weoa-todo", "scripts", "cli.py"), "print('tampered')\n");
+	assert.equal(skillAuthorizationIssue(config, "weoa-todo"), "entry-drift", "入口哈希不符诊断 entry-drift");
+	const state2 = await tmp();
+	t.after(() => rm(state2, { recursive: true, force: true }));
+	const config2 = fakeConfig(state2);
+	assert.equal(skillAuthorizationIssue(config2, "weoa-todo"), "not-installed", "未安装诊断 not-installed");
+	await mkdir(path.join(state2, "skills", "weoa-todo"), { recursive: true });
+	await writeFile(path.join(state2, "skills", "weoa-todo", "SKILL.md"), SKILL_MD("weoa-todo"));
+	assert.equal(skillAuthorizationIssue(config2, "weoa-todo"), "no-entry", "无固定脚本诊断 no-entry");
+	await mkdir(path.join(state2, "skills", "weoa-todo", "scripts"), { recursive: true });
+	await writeFile(path.join(state2, "skills", "weoa-todo", "scripts", "cli.py"), cliBody);
+	assert.equal(skillAuthorizationIssue(config2, "weoa-todo"), "not-solidified", "有入口未固化诊断 not-solidified");
+});
+
 /* ---------------- BRD-042 R1：固化 env 声明契约（2026-12-22 审批卡 #568——weoa-todo 的 env 需求无声明通道） ---------------- */
 
 test("solidify env 声明：预览披露声明键与配置状态；授权入账；resolve 记录携带 envKeys 与授权来源；无声明键零新增文案", async (t) => {

@@ -26,8 +26,10 @@ async function search(ctx: CommandContext, input: string): Promise<string> {
 	for (const word of input.split(/\s+/u)) {
 		const option = /^(after|before):(.*)$/i.exec(word);
 		if (!option) { terms.push(word); continue; }
-		const key = option[1].toLowerCase() === "after" ? "after" : "before";
-		const date = literalDate(option[2]);
+		// 捕获组 (after|before) 非可选：匹配成功必为 string；?. 仅为类型面收窄（不可达分支，undefined 同样判为 before）。
+		const key = option[1]?.toLowerCase() === "after" ? "after" : "before";
+		// 捕获组 (.*) 必参与（可匹配空串）⇒ 必为 string；?? "" 仅为类型面收窄（不可达分支）。
+		const date = literalDate(option[2] ?? "");
 		if (date === undefined || range[key] !== undefined) return "日期范围无效。请使用 after:YYYY-MM-DD 和 before:YYYY-MM-DD（UTC）。";
 		range[key] = key === "after" ? date : date + 86_399_999;
 	}
@@ -44,7 +46,11 @@ async function change(ctx: CommandContext, action: string, content: string): Pro
 	if (action === "记住") return (await admin.add(target ?? "memory", text)).message ?? UNAVAILABLE;
 	const parts = text.split(/\s+为\s+|\s*=>\s*/u);
 	if (action === "更正" && parts.length !== 2) return "用法：更正 <旧条目唯一片段> 为 <新内容>。";
-	const result = action === "忘掉" ? await admin.forget(text, target) : await admin.replace(parts[0], parts[1], target);
+	// 不变量：replace 仅在 action === "更正" 时可达（记住已提前返回、忘掉走 forget 分支），上方已校验
+	// parts.length === 2 ⇒ 两段必在；?? "" 仅为类型面收窄（不可达分支，忘掉路径不消费 parts）。
+	const result = action === "忘掉"
+		? await admin.forget(text, target)
+		: await admin.replace(parts[0] ?? "", parts[1] ?? "", target);
 	if (result.ok) ctx.candidates?.invalidateChat(ctx.key);
 	const examples = result.matches?.slice(0, 8).map(({ target, text }) =>
 		`- [${target === "user" ? "画像" : "记忆"}] ${displayEntry(text, 100)}`);
@@ -71,7 +77,8 @@ export function createMemoryCommand(): BotCommand {
 	async function clear(ctx: CommandContext, arg: string): Promise<string> {
 		const request = /^clear (entries|history|all)$/i.exec(arg);
 		if (request) {
-			const target = request[1].toLowerCase() as ClearTarget;
+			// 捕获组 (entries|history|all) 非可选：匹配成功必为 string；?. 仅为类型面收窄（不可达分支）。
+			const target = request[1]?.toLowerCase() as ClearTarget;
 			const code = randomBytes(4).toString("hex");
 			pending.delete(ctx.key);
 			pending.set(ctx.key, { target, code, expires: Date.now() + 120_000 });
@@ -100,7 +107,8 @@ export function createMemoryCommand(): BotCommand {
 			if (ctx.isGroup) return `${ICON.deny} 私有记忆和历史仅在单聊中可用。`;
 			const input = text.trim();
 			const direct = DIRECT.exec(input);
-			if (direct) return change(ctx, direct[1], direct[2]);
+			// 捕获组 (记住|更正|忘掉) 与正文组均非可选：匹配成功必为 string；?? "" 仅为类型面收窄（不可达分支）。
+			if (direct) return change(ctx, direct[1] ?? "", direct[2] ?? "");
 			const arg = input.replace(/^\/memory\s*/i, "");
 			if (SEARCH.test(arg)) return search(ctx, arg.replace(SEARCH, "").trim());
 			const [command = "", id] = arg.split(/\s+/u, 2);

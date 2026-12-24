@@ -34,15 +34,33 @@ trap 'rm -f "$MATERIAL"' EXIT
 
 # ---- 素材条目：各自只在有内容时写入 MATERIAL；空 MATERIAL = 当天无素材，不追加 ----
 
+# F7（BRD-048）：SECRET 打码层——与 src/chat/memory-history.ts:26 的 SECRET 正则同家族口径
+# （该正则不导出，shell 侧按家族对齐实现，POSIX ERE 形态）：
+#   ① 私钥块（BEGIN..END 范围地址，源正则 [A-Z ]* 本就只认大写）整行打码——src 侧整块
+#      [\s\S]* 打码的逐行形态，截断块（只有 BEGIN 无 END）同样持续打码到文件尾，fail-safe 同向；
+#   ② 知名 token 形态（sk-* / AKIA* / gh[pousr]_* / github_pat_* / xox[baprs]-*）整体打码；
+#   ③ Bearer <token> → 打码 token；
+#   ④ key=value / key: value（api key / client secret / token / password / passwd / secret /
+#      credential，大小写变体经 [..] 折叠）→ 保留键名打码值。src 侧为整段替换〔已屏蔽〕，
+#      shell 侧刻意保留键名（打码后仍保留聚合可读性：同型不同值聚合为一行）。
+# 占位符与 src 侧一致（〔已屏蔽〕）。必须在数字归一化之前跑——全数字 secret 若先过
+# [0-9]{4,} 归一会被洗成 <n>（键值关联仍泄漏）；先打码直接断链。
+# 打码在 sort|uniq 之前做——同型不同值聚合为一行，聚合可读性不降反升。
+SECRET_MASK_SED='/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/s/.+/〔已屏蔽〕/
+s/(sk-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9_-]{10,})/〔已屏蔽〕/g
+s|([bB][eE][aA][rR][eE][rR])[[:space:]]+([A-Za-z0-9._~+/=-]+)|\1 〔已屏蔽〕|g
+s/([aA][pP][iI][-_]?[kK][eE][yY]|[cC][lL][iI][eE][nN][tT][-_]?[sS][eE][cC][rR][eE][tT]|[tT][oO][kK][eE][nN]|[pP][aA][sS][sS][wW][oO][rR][dD]|[pP][aA][sS][sS][wW][dD]|[sS][eE][cC][rR][eE][tT]|[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL])(["'\'']?[[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1\2〔已屏蔽〕/g'
+
 # 1. 日志错误/告警聚合（重复模式 → 可反思的失败信号）
 if [ -r "$LOG" ] && [ -s "$LOG" ]; then
   COUNT="$(grep -icE 'error|failed|失败|timeout|超时|ECONN|abort' "$LOG" 2>/dev/null || true)"
   TOP="$(grep -iE 'error|failed|失败|timeout|超时|ECONN|abort' "$LOG" 2>/dev/null \
+    | sed -E "$SECRET_MASK_SED" \
     | sed -E 's/^[0-9T:.Z -]+//; s/[0-9a-f]{8}-[0-9a-f-]{27,}/<uuid>/g; s/[0-9]{4,}/<n>/g' \
     | sort | uniq -c | sort -rn | head -10)"
   if [ -n "$TOP" ]; then
     {
-      echo "- 日志错误/告警聚合：共 ${COUNT} 条（error/failed/timeout/abort 等），Top 模式："
+      echo "- 日志错误/告警聚合：共 ${COUNT} 条（error/failed/timeout/abort 等；敏感值已打码），Top 模式："
       printf '%s\n' "$TOP" | while read -r c rest; do echo "  - ${c}× ${rest}"; done
       echo
     } >> "$MATERIAL"
@@ -158,6 +176,51 @@ if [ -r "$LOG" ] && [ -s "$LOG" ]; then
 fi
 
 # 无素材 → 不追加，保持文件干净（摩擦 bullet 也算素材：仅摩擦亦可成节）
+# 6. 当日会话活动摘要（BRD-043 R9）：sessions/*/index.json 扫描当日活跃会话——
+#    素材形态 = 会话 key 脱敏（sanitizeId 后的目录名，含 botId 前缀但 userid 已哈希化）+ 轮数 + 当日活跃度。
+#    契约不变：零 LLM、只读、幂等（同日重跑主素材跳过——小节已存在分支）、无活动零噪声、恒退 0。
+#    摘要深度 = 仅活动计数（D9 保守默认——尾部轮结论抽取未启用，避免把未沉淀碎念当经验）。
+SESSION_BULLET=""
+if [ -d "$STATE/sessions" ]; then
+  # 当日活跃判定：index.json lastActiveAt 按本地日匹配 $DATE（无 index.json 的会话不计——正本解析超出 shell 职责）。
+  SESSION_SUMMARY="$(node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const stateDir = process.argv[1];
+    const date = process.argv[2];
+    const sessionsDir = path.join(stateDir, "sessions");
+    let entries = [];
+    try { entries = fs.readdirSync(sessionsDir, { withFileTypes: true }); } catch { process.exit(0); }
+    const rows = [];
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      let doc;
+      try { doc = JSON.parse(fs.readFileSync(path.join(sessionsDir, e.name, "index.json"), "utf8")); } catch { continue; }
+      if (!doc || typeof doc !== "object" || typeof doc.lastActiveAt !== "number" || typeof doc.turns !== "number") continue;
+      // 本地日匹配（lastActiveAt 为 epoch ms）。
+      const d = new Date(doc.lastActiveAt);
+      const p = (n) => String(n).padStart(2, "0");
+      const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+      if (day !== date) continue;
+      // 会话 key 脱敏形态：目录名 = sanitizeId(chatKey)（含哈希段，userid 不出现原文）。
+      rows.push({ key: e.name, turns: doc.turns, tokens: typeof doc.tokens === "number" ? doc.tokens : 0 });
+    }
+    if (!rows.length) process.exit(0);
+    // 有界：每会话一行、上限 8 行（超限汇总计数）。
+    const capped = rows.slice(0, 8).map((r) => `  - ${r.key} · ${r.turns} 轮 · ${(r.tokens / 1000).toFixed(1)}k tokens`);
+    const more = rows.length > 8 ? `  …（共 ${rows.length} 个活跃会话，仅列前 8）` : "";
+    console.log(`- 当日活跃会话 ${rows.length} 个（含轮数与 token 消耗——会话经验沉淀线索；key 为脱敏目录名）：\n${capped.join("\n")}${more}`);
+  ' "$STATE" "$DATE" 2>/dev/null || true)"
+  if [ -n "$SESSION_SUMMARY" ]; then
+    SESSION_BULLET="$SESSION_SUMMARY"
+  fi
+fi
+
+# 会话摘要 bullet 并入主素材（随节首次落盘；节已存在时幂等跳过——与主素材同语义）。
+if [ -n "$SESSION_BULLET" ]; then
+  printf '%s\n\n' "$SESSION_BULLET" >> "$MATERIAL"
+fi
+
 SECTION_EXISTS=0
 if [ -f "$OUT" ] && grep -qE "^## ${DATE}([[:space:]]|$)" "$OUT" 2>/dev/null; then
   SECTION_EXISTS=1

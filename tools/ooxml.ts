@@ -35,7 +35,11 @@ function localName(raw: string): string {
 
 function parseAttrs(raw: string): Record<string, string> {
 	const attrs: Record<string, string> = {};
-	for (const [, name, value] of raw.matchAll(/([A-Za-z_][\w.:-]*)="([^"]*)"/g)) attrs[name] = decodeEntities(value);
+	for (const [, name, value] of raw.matchAll(/([A-Za-z_][\w.:-]*)="([^"]*)"/g)) {
+		// 捕获组 (name)(value) 非可选：匹配成功必为 string；undefined 为不可达防御分支（跳过该属性）。
+		if (name === undefined || value === undefined) continue;
+		attrs[name] = decodeEntities(value);
+	}
 	return attrs;
 }
 
@@ -52,17 +56,20 @@ function scanXml(xml: string, handlers: XmlHandlers): void {
 			if (!suppressed(stack)) handlers.onText(cdata);
 		} else if (tag) {
 			const name = localName(tag);
+			// XML_TOKENS 第 5 组（属性段）为「必参与、可匹配空串」的捕获组 ⇒ 匹配成功恒为 string；
+			// ?? "" 仅为类型面兜底（不可达分支），运行时行为与既有逐字一致。
+			const attrsRaw = attrRaw ?? "";
 			if (closing) {
 				const open = stack.pop();
 				if (open === name && !suppressed(stack)) handlers.onEnd(name);
-			} else if (attrRaw.endsWith("/")) {
+			} else if (attrsRaw.endsWith("/")) {
 				if (!suppressed(stack)) {
-					handlers.onStart(name, parseAttrs(attrRaw));
+					handlers.onStart(name, parseAttrs(attrsRaw));
 					handlers.onEnd(name);
 				}
 			} else {
 				stack.push(name);
-				if (!suppressed(stack)) handlers.onStart(name, parseAttrs(attrRaw));
+				if (!suppressed(stack)) handlers.onStart(name, parseAttrs(attrsRaw));
 			}
 		} else if (source && !suppressed(stack)) handlers.onText(decodeEntities(source));
 	}

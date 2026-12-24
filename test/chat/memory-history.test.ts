@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { MemoryHistory } from "../../src/chat/memory-history.ts";
+import { ftsPhrase, MemoryHistory } from "../../src/chat/memory-history.ts";
 import { sanitizeId } from "../../src/config/config.ts";
 
 const ALICE = "bot1:u:alice";
@@ -190,6 +190,25 @@ test("read-only status preserves the corrupt database and quarantine groups WAL/
 	assert.match(history.status(), /损坏索引已隔离/);
 	assert.match(await history.rebuild(), /已重建/);
 	assert.doesNotMatch(await history.search(ALICE, "原文保留标记"), /有界原文检索/);
+});
+
+test("F43：FTS5 短语转义——含双引号的 scope/term 表达式自洽，检索走 FTS 不降级", async (t) => {
+	// 转义规则（FTS5 字符串字面量：`"` → `""`）——scope 同步 term 的既有口径。
+	assert.equal(ftsPhrase('a"b'), '"a""b"');
+	assert.equal(ftsPhrase("plain"), '"plain"');
+	// 端到端：chatKey 含双引号的会话照常建索检索（sanitizeId 屏障 + FTS 转义双防线），
+	// 不落入「有界原文检索」降级——FTS 表达式一旦被引号打破即触发降级文案。
+	const dir = fixture(t);
+	const quoted = 'bot1:u:al"ice';
+	transcript(dir, quoted, header() + message('quoted key "marker" alpha'));
+	const history = new MemoryHistory(dir);
+	const result = await history.search(quoted, "marker");
+	assert.match(result, /quoted key/);
+	assert.doesNotMatch(result, /有界原文检索/, "FTS 路径未降级");
+	// 关键词含双引号同样命中（term 既有转义口径回归锚）。
+	const termQuoted = await history.search(quoted, '"marker"');
+	assert.match(termQuoted, /marker/);
+	assert.doesNotMatch(termQuoted, /有界原文检索/);
 });
 
 function waitForMessage(child: ChildProcess): Promise<unknown> {

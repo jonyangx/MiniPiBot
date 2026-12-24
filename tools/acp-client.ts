@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { Readable, Writable } from "node:stream";
 import type {
 	PermissionOption,
@@ -255,6 +256,33 @@ function progressFromUpdate(engineName: string, update: SessionUpdate): string |
 
 // ---- ACP 标准客户端执行 ----
 
+/** F36（BRD-048）：read_text_file 读取上限——fstat 先行（stat-first 峰值内存护栏，同 media
+ * validateUploadSize 口径），超限拒绝不整读。2GB Pi 上引擎误请求大文件的内存尖峰防护。 */
+export const ACP_READ_TEXT_FILE_MAX_BYTES = 10 * 1024 * 1024;
+
+/** F36：行切片流式跳读——readline 逐行扫到目标窗即停，不整读字符串再 split（双倍内存）。
+ * CRLF 按 crlfDelay: Infinity 确定性归一为单行界（与旧 split("\n") 的差异：不再残留 \r）。 */
+async function readTextFileSlice(filePath: string, line: number, limit?: number): Promise<string> {
+	const start = Math.max(1, Math.floor(line));
+	const take = limit == null ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(limit));
+	if (take === 0) return "";
+	const input = fs.createReadStream(filePath, { encoding: "utf8" });
+	const reader = createInterface({ input, crlfDelay: Infinity });
+	try {
+		const lines: string[] = [];
+		let index = 1;
+		for await (const text of reader) {
+			if (index >= start) lines.push(text);
+			index++;
+			if (lines.length >= take) break;
+		}
+		return lines.join("\n");
+	} finally {
+		reader.close();
+		if (!input.destroyed) input.destroy();
+	}
+}
+
 export async function runAcpTask(opts: AcpTaskOptions): Promise<AcpTaskResult> {
 	if (opts.signal?.aborted) throw new Error(`${opts.engineName} 任务已取消。`);
 	const sdk = await loadAcpSdk();
@@ -293,18 +321,23 @@ export async function runAcpTask(opts: AcpTaskOptions): Promise<AcpTaskResult> {
 		.onRequest("session/request_permission", ({ params }) =>
 			decideAcpPermission(params, { autoApprove, gate, gateConfig: opts.gateConfig }),
 		)
-		.onRequest("fs/read_text_file", ({ params }) => {
+		.onRequest("fs/read_text_file", async ({ params }) => {
 			let safePath: string;
 			try { safePath = resolvePathInWorkspace(cwdReal, params.path, false); }
 			catch (err) { throw sdk.RequestError.invalidParams(undefined, (err as Error).message); }
-			let content = fs.readFileSync(safePath, "utf8");
-			if (params.line != null || params.limit != null) {
-				const lines = content.split("\n");
-				const start = Math.max(0, (params.line ?? 1) - 1);
-				const end = params.limit != null ? start + Math.max(0, params.limit) : undefined;
-				content = lines.slice(start, end).join("\n");
+			// F36（BRD-048）：fstat 限额先行（不整读超限文件）；带 line/limit 走流式跳读——
+			// 消除「无上限整读 + split 双倍内存」的 Pi 内存尖峰。
+			let stat: fs.Stats;
+			try { stat = fs.statSync(safePath); }
+			catch (err) { throw sdk.RequestError.invalidParams(undefined, readableError(err)); }
+			if (!stat.isFile()) throw sdk.RequestError.invalidParams(undefined, "不是常规文件。");
+			if (stat.size > ACP_READ_TEXT_FILE_MAX_BYTES) {
+				throw sdk.RequestError.invalidParams(undefined, `文件 ${stat.size}B 超过 read_text_file 上限 ${ACP_READ_TEXT_FILE_MAX_BYTES}B（fstat 峰值内存护栏——不整读）。`);
 			}
-			return { content };
+			if (params.line != null || params.limit != null) {
+				return { content: await readTextFileSlice(safePath, params.line ?? 1, params.limit ?? undefined) };
+			}
+			return { content: await fs.promises.readFile(safePath, "utf8") };
 		})
 		.onRequest("fs/write_text_file", ({ params }) => {
 			let safePath: string;

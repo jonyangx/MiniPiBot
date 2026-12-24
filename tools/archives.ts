@@ -42,7 +42,12 @@ const CRC_TABLE = (() => {
 
 function crc32(buf: Buffer): number {
 	let c = 0xFFFFFFFF;
-	for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+	for (let i = 0; i < buf.length; i++) {
+		// 不变量：i < buf.length ⇒ 字节必存在；表索引 & 0xFF 恒落在 256 项表内。
+		// ?? 0 仅类型面兜底（不可达），且与旧 ToInt32(undefined)=0 的位运算语义恰好等价。
+		const byte = buf[i] ?? 0;
+		c = (CRC_TABLE[(c ^ byte) & 0xFF] ?? 0) ^ (c >>> 8);
+	}
 	return (c ^ 0xFFFFFFFF) >>> 0;
 }
 
@@ -188,6 +193,9 @@ export async function extractZip(
 		const lower = entry.name.toLowerCase();
 		if (sensitive.some((pat) => pat !== "" && lower.includes(pat.toLowerCase()))) { skipped.push(entry.name); continue; }
 		await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+		// F31（BRD-048）：method 校验提前到 open/建写流之前——不支持的压缩方法在创建任何
+		// 资源（fd、目标文件）前失败，不再泄漏 fd 或残留 0 字节目标文件。
+		if (entry.method !== 0 && entry.method !== 8) throw new Error(`不支持的 zip 压缩方法：${entry.method}`);
 		const fd = await fsp.open(file, "r");
 		try {
 			const local = Buffer.alloc(30);
@@ -201,8 +209,7 @@ export async function extractZip(
 			const counter = limitCounter(memberLimit, `成员 ${entry.name} 解压后`);
 			const dest = fs.createWriteStream(target, { mode: 0o600 });
 			if (entry.method === 8) await pipeline(source, createInflateRaw(), counter, dest);
-			else if (entry.method === 0) await pipeline(source, counter, dest);
-			else throw new Error(`不支持的 zip 压缩方法：${entry.method}`);
+			else await pipeline(source, counter, dest);
 			files++;
 			bytes += (await fsp.stat(target)).size;
 			if (bytes > limits.maxTotalUncompressed) {
@@ -433,6 +440,11 @@ export async function extractTar(file: string, destDir: string, limits = DEFAULT
 		if (only && header.name !== only && header.name !== `${only}/`) continue;
 		total += header.isDir ? 0 : header.size;
 		if (total > limits.maxTotalUncompressed) throw new Error(`解压总量超过 ${(limits.maxTotalUncompressed / 1024 / 1024) | 0} MiB 上限。`);
+		// BRD-047 F27：单成员上限在解压前校验（与 extractZip 口径对齐——旧实现只查总量，
+		// 单个成员可直落盘 512MB 绕过文档化 64MiB 成员限额）。
+		if (!header.isDir && header.size > limits.maxMemberUncompressed) {
+			throw new Error(`成员 ${header.name} 解压后超过 ${(limits.maxMemberUncompressed / 1024 / 1024) | 0} MiB 单成员上限。`);
+		}
 		const target = safeMemberPath(destDir, header.name);
 		if (header.isDir) { await fsp.mkdir(target, { recursive: true }); continue; }
 		const lower = header.name.toLowerCase();
@@ -503,6 +515,8 @@ async function listSeven(file: string, limits = DEFAULT_LIMITS): Promise<SevenEn
 		const match = /^(Path|Size|Folder|Attributes)\s*=\s*(.*)$/.exec(line);
 		if (!match) continue;
 		const [, key, value] = match;
+		// 捕获组 (key)(value) 非可选：匹配成功必为 string；undefined 为不可达防御分支（跳过该行）。
+		if (key === undefined || value === undefined) continue;
 		if (key === "Path") {
 			if (current.name !== undefined) entries.push({ name: current.name, size: current.size ?? 0, isDir: Boolean(current.isDir) });
 			current = { name: value.trim() };
@@ -534,7 +548,10 @@ export async function read7zMember(file: string, member: string, limits = DEFAUL
 	const entries = await listSeven(file, limits);
 	const matches = entries.filter((entry) => entry.name === member);
 	if (matches.length !== 1) throw new Error(`压缩包中没有唯一匹配的成员：${member}`);
-	return readSevenEntry(file, matches[0], limits.maxMemberUncompressed);
+	const match = matches[0];
+	// 不变量：上方唯一匹配校验（length !== 1 已抛）⇒ 恰一元素；缺元素为不可达防御分支，走同款错误。
+	if (!match) throw new Error(`压缩包中没有唯一匹配的成员：${member}`);
+	return readSevenEntry(file, match, limits.maxMemberUncompressed);
 }
 
 export async function extract7z(file: string, destDir: string, limits = DEFAULT_LIMITS, sensitive: string[] = []): Promise<{ files: number; bytes: number; skipped: string[] }> {
@@ -549,6 +566,9 @@ export async function extract7z(file: string, destDir: string, limits = DEFAULT_
 			if (entry.isDir) continue;
 			if (sensitive.some((pattern) => pattern && entry.name.toLowerCase().includes(pattern.toLowerCase()))) { skipped.push(entry.name); continue; }
 			const target = targets[index];
+			// 不变量：targets 由 entries.map 生成，index 来自同一数组的 entries() ⇒ 必定义；
+			// 缺失为不可达防御分支，抛错走既有 catch（清理 destDir 后重抛）路径。
+			if (target === undefined) throw new Error(`压缩包成员目标缺失：${entry.name}`);
 			const data = await readSevenEntry(file, entry, Math.min(limits.maxMemberUncompressed, limits.maxTotalUncompressed - bytes));
 			await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
 			await fsp.writeFile(target, data, { flag: "wx", mode: 0o600 });

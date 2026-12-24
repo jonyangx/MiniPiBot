@@ -304,7 +304,8 @@ interface SectionSpec { [key: string]: (v: unknown) => boolean }
  * schema 声明的键必须有读取方——该类裂缝曾致 bash.sensitivePatterns/hardDeny 安全收紧静默无效）。
  */
 export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
-	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray },
+	approval: { mode: (v) => v === "admin" || v === "off", ttlMs: POSITIVE_INT, reviewer: BOOL, sideEffects: STR_ARRAY, always: STR_ARRAY, resume: BOOL, pendingMax: POSITIVE_INT, waitLimit: POSITIVE_INT, cardRatePerMin: POSITIVE_INT, rules: Array.isArray, // BRD-043 R5：只读脚本确定性自动放行（缺省关）。
+		readonlyAuto: BOOL },
 	bash: { allowlist: STR_ARRAY, sensitivePatterns: STR_ARRAY, hardDeny: STR_ARRAY },
 	session: { idleTtlMs: POSITIVE_INT, turnTimeoutMs: POSITIVE_INT, codingTimeoutMs: POSITIVE_INT, queueMax: POSITIVE_INT, retentionDays: INT_IN(0, 3650), compactionReserveTokens: INT_IN(2048, 131072) },
 	claude: { maxTurns: POSITIVE_INT },
@@ -324,6 +325,10 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	verify: { fixAttempts: INT_IN(0, 5), checkTimeoutMs: INT_IN(5000, 600000), checks: Array.isArray },
 	// BRD-042 R5：/update dev 依赖保留开关（缺省 false = 部署口径 --omit=dev 不变；与 selfRepair.enabled 并集生效）。
 	update: { preserveDevDependencies: BOOL },
+	// [新增] delete.trash 门禁面配置段：trash 对象级形状在此校验；四键逐键类型/边界/
+	// 未知键拒由 validateConfigObject 的 delete 特化块给出带路径错误（delete.trash.<key>），
+	// loadConfig 深化读取（env > config > 默认）。全四键需重启生效（不进 HOT_ENV）。
+	delete: { trash: (v) => v !== null && typeof v === "object" && !Array.isArray(v) },
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
 	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY, review: ROLE_KEY },
@@ -429,12 +434,15 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	},
 	// BRD-037：Orca 编排桥（邮箱旁观轮询 → 企微推送）。默认关；句柄/数据根/CLI
 	// 路径均为运营键（userDataPath 是无头 serve 的独立 profile 根，拒 ".." 穿越）。
+	// BRD-043 R7② 新增 bridgeActivePollMs（在途短档轮询）/ R4 preflight（派发预评估，缺省关）。
 	orca: {
 		bridgeEnabled: BOOL,
 		bridgePollMs: INT_IN(15_000, 3_600_000),
 		bridgeTerminalHandle: (v) => typeof v === "string" && v.length > 0 && v.length <= 128,
 		bridgeNotifyChatid: (v) => typeof v === "string" && v.length > 0 && v.length <= 128,
 		bin: (v) => typeof v === "string" && v.length > 0 && v.length <= 256,
+		bridgeActivePollMs: INT_IN(5_000, 60_000),
+		preflight: BOOL,
 		userDataPath: (v) => typeof v === "string" && v.length > 0 && v.length <= 1024 && !v.includes(".."),
 	},
 };
@@ -491,6 +499,43 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 				}
 			}
 		}
+		// [新增] delete.trash 四键逐键校验（错误信息带 delete.trash.<key> 路径——启动即拒）。
+		// 门禁载体段：trash 段内未知键**拒**（与通用「未知键不报错」前向兼容语义不同——
+		// 本段影响审批执行语义，多余键 fail-closed，BR-019；BR-005 off 缺省零键产出）。
+		if (section === "delete") {
+			const trash = (value as Record<string, unknown>).trash;
+			if (trash !== undefined) {
+				if (!trash || typeof trash !== "object" || Array.isArray(trash)) {
+					errors.push("delete.trash 必须是对象");
+				} else {
+					const rec = trash as Record<string, unknown>;
+					for (const k of Object.keys(rec)) {
+						if (k !== "enabled" && k !== "retentionDays" && k !== "maxTotalMiB" && k !== "roots") {
+							errors.push(`delete.trash.${k} 未知键（门禁段 fail-closed：仅允许 enabled/retentionDays/maxTotalMiB/roots）`);
+						}
+					}
+					if (rec.enabled !== undefined && typeof rec.enabled !== "boolean") {
+						errors.push(`delete.trash.enabled 类型非法：必须布尔（boolean）`);
+					}
+					if (rec.retentionDays !== undefined && !INT_IN(0, 365)(rec.retentionDays)) {
+						errors.push(`delete.trash.retentionDays 类型非法：必须整数 [0, 365]（0 = 不启用 trash 语义）`);
+					}
+					if (rec.maxTotalMiB !== undefined && !INT_IN(0, 1048576)(rec.maxTotalMiB)) {
+						errors.push(`delete.trash.maxTotalMiB 类型非法：必须整数 [0, 1048576]（0 = 关闭容量护栏）`);
+					}
+					if (rec.roots !== undefined) {
+						const rootsArr = Array.isArray(rec.roots) && rec.roots.every((s) => typeof s === "string") ? (rec.roots as string[]) : null;
+						if (!rootsArr) {
+							errors.push(`delete.trash.roots 类型非法：必须是字符串数组`);
+						} else if (rootsArr.length > 16) {
+							errors.push(`delete.trash.roots 类型非法：最多 16 项追加根`);
+						} else if (!rootsArr.every((p) => path.isAbsolute(p) && p.length <= 4096)) {
+							errors.push(`delete.trash.roots 类型非法：每项必须是绝对路径且 ≤4096 字符`);
+						}
+					}
+				}
+			}
+		}
 	}
 	return errors;
 }
@@ -534,6 +579,9 @@ const HOT_ENV: Record<string, string> = {
 	"reflection.dailyProposals": "MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS",
 	"reflection.skipCooldownHours": "MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS",
 	"approval.resume": "MINIPIBOT_APPROVAL_RESUME",
+	// BRD-043：只读脚本自动放行 / orca 派发预评估（读点现读语义，env 设置时不覆盖）。
+	"approval.readonlyAuto": "MINIPIBOT_APPROVAL_READONLY_AUTO",
+	"orca.preflight": "MINIPIBOT_ORCA_PREFLIGHT",
 	// BRD-008 B：新段热键（60s sweeper + retire 重建生效；mcp 结构变更经会话 retire 重建生效——
 	// 工厂列表按会话装配，无需进程重启；OBSP-6 口径写入 mcp-assembly 与 doctor 提示）。
 	"web.searchMaxResults": "MINIPIBOT_WEB_SEARCH_MAX_RESULTS",
@@ -557,6 +605,8 @@ const HOT_ENV: Record<string, string> = {
 export function reloadHotConfig(stateDir: string, config: {
 	bashAllowlist: string[];
 	tmpCleanup: { enabled: boolean; olderThanDays: number; hour: number; maxTotalMiB: number };
+	approvalReadonlyAuto: boolean;
+	orcaPreflight: boolean;
 	toolCallLimit: number;
 	toolResultMaxChars: number;
 	skillReflection: boolean;
@@ -666,6 +716,18 @@ export function reloadHotConfig(stateDir: string, config: {
 	if (!envSet("approval.resume") && resume !== undefined && resume !== config.approvalResume) {
 		config.approvalResume = resume;
 		changed.push("approval.resume");
+	}
+	// BRD-043 R5/R4：只读脚本自动放行 + orca 派发预评估（缺省关；会话工具装配经 getter 现读，
+	// 与 approval.resume 同款「读点现读」语义——开关翻转即时生效，无需重启）。
+	const readonlyAuto = bool("approval", "readonlyAuto");
+	if (!envSet("approval.readonlyAuto") && readonlyAuto !== undefined && readonlyAuto !== config.approvalReadonlyAuto) {
+		config.approvalReadonlyAuto = readonlyAuto;
+		changed.push("approval.readonlyAuto");
+	}
+	const preflight = bool("orca", "preflight");
+	if (!envSet("orca.preflight") && preflight !== undefined && preflight !== config.orcaPreflight) {
+		config.orcaPreflight = preflight;
+		changed.push("orca.preflight");
 	}
 	// BRD-008 B 热键：web.* / jobs.* / checkpoints.* / panel.* / agents.* / mcp.maxInFlight（严守 OPERATOR_SCHEMA 范围校验）。
 	const hotInt = (envKey: string, section: string, field: string, current: number, mutate: (v: number) => void): void => {

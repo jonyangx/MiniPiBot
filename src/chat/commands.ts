@@ -96,7 +96,8 @@ const codeCommand: BotCommand = {
 		].join("\n");
 		const sub = CODE_SUBCOMMAND.exec(body);
 		if (sub) {
-			const [, verb, rawArg = ""] = sub;
+			// 捕获组 (verb) 非可选且外层 if (sub) 已判匹配成功 ⇒ 必为 string；= "" 仅为类型面收窄（不可达分支）。
+			const [, verb = "", rawArg = ""] = sub;
 			const arg = rawArg.replace(/--(?:confirm|yes)\b/gi, "").trim();
 			const flags = { confirm: /--confirm\b/i.test(rawArg), yes: /--yes\b/i.test(rawArg) };
 			if (!ctx.coding.taskCommand) return `${ICON.warn} 任务持久化入口未启用（编码面被关闭）。`;
@@ -171,7 +172,7 @@ const codeCommand: BotCommand = {
 const orcaDenied = `${ICON.deny} Orca 编排命令仅在管理员单聊和本机终端中可用。`;
 
 /**
- * BRD-039 R3：`/orca` 轻量只读命令（宿主直答，不经 LLM）。
+ * BRD-039 R3 + BRD-043 R2：`/orca` 只读命令 + cleanup 复合宏（宿主直答，不经 LLM）。
  * 全部 orca skill 变更编排能力仍完整保留（自然语言 + `orca_exec` 审批卡）。
  */
 const orcaCommand: BotCommand = {
@@ -181,9 +182,22 @@ const orcaCommand: BotCommand = {
 		if (!ctx.orca || ctx.isGroup) return orcaDenied;
 		const body = text.trim().slice("/orca".length).trim();
 		if (!body || /^(?:help|-h|--help)$/i.test(body)) return ctx.orca.help();
-		if (/^status$/i.test(body)) return ctx.orca.status();
+		if (/^status$/i.test(body)) {
+			// BRD-043 R7①：读时对账——渲染前触发桥轮询（5s 去抖），消灭「假在途 ≤1 拍」窗口。
+			await ctx.orca.readSync?.();
+			return ctx.orca.status();
+		}
 		const tasksMatch = /^tasks(?:\s+([\s\S]*))?$/i.exec(body);
-		if (tasksMatch) return await ctx.orca.tasks(tasksMatch[1] ?? "");
+		if (tasksMatch) {
+			await ctx.orca.readSync?.();
+			return await ctx.orca.tasks(tasksMatch[1] ?? "");
+		}
+		// BRD-043 R2：僵死 worker 一键清理（变更宏经一张审批卡；仅管理员单聊会话注入 cleanup 入口）。
+		const cleanupMatch = /^cleanup\s+(\S+)$/i.exec(body);
+		if (cleanupMatch) {
+			if (!ctx.orca.cleanup) return `${ICON.warn} 当前会话未接入清理宏（需审批模式的管理员会话）。`;
+			return await ctx.orca.cleanup(cleanupMatch[1]!);
+		}
 		return `${ICON.warn} 未知子命令 /orca ${body.split(/\s+/)[0]}\n${ctx.orca.help()}`;
 	},
 };
@@ -240,7 +254,8 @@ const fetchCommand: BotCommand = {
 		const page = PAGE_REQUEST.exec(input)?.groups;
 		const args = input.replace(FETCH_COMMAND, "").trim();
 		const option = /^--summary(?:\s+|$)/;
-		const summarize = page ? Boolean(page.summary || /^(总结|摘要|概括)$/.test(page.verb)) : option.test(args);
+		// 命名组 (?<verb>) 非可选：匹配成功必为 string；?? "" 仅为类型面收窄（不可达分支，test("") 同样 false）。
+		const summarize = page ? Boolean(page.summary || /^(总结|摘要|概括)$/.test(page.verb ?? "")) : option.test(args);
 		const url = page?.url ?? args.replace(option, "").trim();
 		if (!/^https?:\/\/\S+$/i.test(url)) return "用法：/fetch <URL> 或 /fetch --summary <URL>";
 		try {
@@ -583,7 +598,8 @@ export function modelCommands(): BotCommand[] {
 				}
 				const match = /^\/model\s+([^/\s]+)\/(\S+)$/.exec(input);
 				if (!match) return `${ICON.info} 用法：/models 或 /model <provider>/<model-id>`;
-				const [, provider, modelId] = match;
+				// 捕获组 (provider)(modelId) 非可选：匹配成功必为 string；= "" 仅为类型面收窄（不可达分支，空串同样查无模型走既有文案）。
+				const [, provider = "", modelId = ""] = match;
 				// 只允许切换 minipibot 自己配置的模型；目录里其他模型一律拒绝。
 				const configured = ctx.configuredModels?.();
 				if (configured && !configured.some((m) => m.provider === provider && m.id === modelId)) {

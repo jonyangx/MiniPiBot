@@ -138,6 +138,33 @@ test("expandGlob：尾部 ** 枚举全部条目、中段 ** 跨层匹配（评�
 	}
 });
 
+test("F26 RED：绝对路径 glob 以根段锚点展开（审批影响预览不再失真）", () => {
+	const base = fs.mkdtempSync(path.join(tmpdir(), "mpb-glob-abs-"));
+	try {
+		mkdirSync(path.join(base, "var", "log"), { recursive: true });
+		writeFileSync(path.join(base, "var", "log", "a.log"), "a");
+		writeFileSync(path.join(base, "var", "log", "b.log"), "b");
+		// 与目标无交集的 cwd——旧实现把绝对 glob 按 cwd 相对解析 → 恒 0 命中，
+		// 审批卡报「目标路径不存在或为空」误导审批人（rm -rf /var/log/x* 形态）。
+		const cwd = path.join(base, "cwd-root");
+		mkdirSync(cwd, { recursive: true });
+		const pattern = path.join(base, "var", "log", "*.log");
+		const hits = expandGlob(pattern, cwd);
+		assert.deepEqual(hits.sort(), [path.join(base, "var", "log", "a.log"), path.join(base, "var", "log", "b.log")].sort(), `绝对 glob 应以根段锚点命中 2 项（旧实现按 cwd 解析得 0）: ${JSON.stringify(hits)}`);
+		assert.ok(hits.every((h) => path.isAbsolute(h)), "绝对 glob 返回绝对路径（审批卡所见即目标）");
+		// 中段 ** 绝对形态同样锚定根段。
+		const deep = expandGlob(path.join(base, "var", "**", "*.log"), cwd);
+		assert.deepEqual(deep.sort(), [path.join(base, "var", "log", "a.log"), path.join(base, "var", "log", "b.log")].sort(), "绝对 ** 跨层匹配");
+		// 误伤防护：相对 glob 行为不变（仍按 cwd 解析）；无通配符绝对路径存在性判定不变。
+		writeFileSync(path.join(cwd, "r.log"), "r");
+		assert.deepEqual(expandGlob("*.log", cwd), ["r.log"], "相对 glob 仍按 cwd 解析");
+		const plain = path.join(base, "var", "log", "a.log");
+		assert.deepEqual(expandGlob(plain, cwd), [plain], "无通配符绝对路径存在性判定不变");
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
 test("普通 Git 推送保留网络外发语义", () => {
 	assert.equal(isNetworkExfilClass(assessRisk(parseCommandSegments("git push origin main"))), true);
 	assert.equal(isNetworkExfilClass(assessRisk(parseCommandSegments("git -C project push origin main"))), true);

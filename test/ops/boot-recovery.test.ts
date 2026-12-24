@@ -71,3 +71,18 @@ test("surveyBootState：verifying 活 pid 不动；死 pid 接手验收", (t) =>
 	assert.equal(surveyBootState(config, () => true), undefined);
 	assert.deepEqual(surveyBootState(config, () => false)?.kind, "stale-verifying");
 });
+
+test("F20（BRD-048）：EPERM 视为存活——verifying 事务下进行中的实例不被重复接手", (t) => {
+	const { stateDir, config } = fixture(t);
+	const tx = txOf(stateDir, "verifying");
+	writeTransaction(stateDir, tx);
+	writeBootReady(config, { repairId: tx.repairId, pid: 12345, commit: "c" });
+	// 注入跨用户场景：signal 0 探测被 EPERM 拒绝（进程存在但无权限信号——如系统服务 vs 用户进程）。
+	t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+		if (signal === 0 && pid === 12345) throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+		return true as unknown as void;
+	});
+	// 业务断言：EPERM = 进程在 → 不接手验收（旧口径把 EPERM 判死，与 workspaces/service 相反，
+	// 会把进行中的实例当已死而重复拉起）。
+	assert.equal(surveyBootState(config), undefined);
+});
