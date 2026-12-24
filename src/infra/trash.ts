@@ -39,22 +39,29 @@
  * - BR-019: 配置由 loadConfig fail-closed 产出，模块只读消费（需重启）
  * - BR-020: trashStats/trashDoctorChecks 供 /status 与 doctor 披露（关闭态也须可披露）
  */
+import fs from "node:fs";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import { log } from "./logger.ts";
+import { writeJsonDurable } from "../config/durable-write.ts";
 
 /** 入桶裁决（与 tools/risk.ts captureVerdict 一致；detail-design §2 权威定义）。 */
 export type CaptureVerdict = "recoverable" | "outside-root" | "protected" | "disabled";
 
-/** 单个入桶条目的目标记录。 */
+/** 单个入桶条目的目标记录（detail-design §2.1 权威形状）。 */
 export interface TrashTarget {
 	/** 原绝对路径（capture 时解析，含符号链接本体路径） */
 	originalPath: string;
 	/** 目标形态：file | symlink | directory | content-snapshot（EXDEV 降级） */
 	kind: "file" | "symlink" | "directory" | "content-snapshot";
 	size: number;
-	mode: number;
-	/** 载荷内相对路径（恢复时按此围栏，逐段反链接） */
-	relInside: string;
-	workspaceRoot: string;
-	/** 常规文件内容 sha256（目录内文件逐条记录） */
+	/** 文件 mode（0o777 位；恢复还原权限） */
+	mode?: number;
+	/** 载荷内相对路径（恢复时按此围栏，逐段反链接；origin=undo 批快照时必填） */
+	relInside?: string;
+	/** 快照工作区根（origin=undo 时 restore 校验用） */
+	workspaceRoot?: string;
+	/** 常规文件内容 sha256（EXDEV 回退校验 / content-snapshot 校验） */
 	sha256?: string;
 }
 
@@ -85,6 +92,8 @@ export interface TrashEntrySummary {
 	bytes: number;
 	targets: number;
 	expiresInDays: number;
+	/** 原路径清单（展示用；/trash list 与 CLI list 同源渲染） */
+	originalPaths: string[];
 }
 
 export interface TrashStats {
@@ -116,6 +125,98 @@ export interface TrashConfig {
 	roots?: string[];
 }
 
+// ====== 注册表内部原语（T003；上表面只暴露 API-004..010，本节为模块内私有实现）======
+
+const DAY_MS = 86_400_000;
+
+/** trash 结构化容器根（STRUCTURAL_ROOTS 注册键 "trash"，BRD-014；off 态不创建） */
+function trashRootDir(stateDir: string): string {
+	return path.join(stateDir, "tmp", "trash");
+}
+
+/** 条目标识：`t-<capturedAt base36>-<随机 8 hex>`（文件系统安全字符集；目录名即 ID）。 */
+function genEntryId(capturedAt: number): string {
+	return `t-${capturedAt.toString(36)}-${randomBytes(4).toString("hex")}`;
+}
+
+/** 聚合状态文件（detail §2.2：`<stateDir>/trash-state.json`，0600 原子写；可选文件缺失按空态）。 */
+interface TrashState {
+	lastRestoreAt?: number;
+}
+
+function trashStatePath(stateDir: string): string {
+	return path.join(stateDir, "trash-state.json");
+}
+
+function readTrashState(stateDir: string): TrashState {
+	try {
+		const doc = JSON.parse(fs.readFileSync(trashStatePath(stateDir), "utf8")) as TrashState;
+		return doc && typeof doc === "object" ? doc : {};
+	} catch {
+		return {};
+	}
+}
+
+function writeTrashState(stateDir: string, state: TrashState): void {
+	const result = writeJsonDurable(trashStatePath(stateDir), state);
+	if (result.kind !== "committed") {
+		log.warn(`[trash] trash-state.json 写入未证实提交（${result.kind}）：${result.kind === "failed" ? result.reason : result.reason}`);
+	}
+}
+
+/**
+ * manifest 校验单点（非有效条目谓词）：manifest.json 可解析 + version===1 + entryId 与
+ * 目录名一致 + targets 非空数组 + capturedAt 数值 + payload/ 存在。任一不满足 → null
+ * （list/sweep/purge 统一按「非有效条目」处理：跳过或垃圾清理 + 诊断）。
+ */
+function readValidManifest(entryDir: string, entryId: string): TrashManifest | null {
+	try {
+		const raw = fs.readFileSync(path.join(entryDir, "manifest.json"), "utf8");
+		const doc = JSON.parse(raw) as TrashManifest;
+		if (!doc || typeof doc !== "object") return null;
+		if (doc.version !== 1 || doc.entryId !== entryId) return null;
+		if (typeof doc.capturedAt !== "number" || !Number.isFinite(doc.capturedAt)) return null;
+		if (!Array.isArray(doc.targets) || doc.targets.length === 0) return null;
+		if (!doc.targets.every((t) => t && typeof t.originalPath === "string")) return null;
+		if (!fs.existsSync(path.join(entryDir, "payload"))) return null;
+		return doc;
+	} catch {
+		return null;
+	}
+}
+
+/** 有效条目枚举（文件系统即账本；目录名 = entryId）。 */
+interface ValidEntry {
+	manifest: TrashManifest;
+	dir: string;
+}
+
+function listValidEntries(ctx: TrashCtx): ValidEntry[] {
+	const root = trashRootDir(ctx.stateDir);
+	let names: string[];
+	try {
+		names = fs.readdirSync(root);
+	} catch {
+		return []; // trash 根不存在 = 空桶（绝不创建，读路径零副作用）
+	}
+	const entries: ValidEntry[] = [];
+	for (const name of names) {
+		const dir = path.join(root, name);
+		try {
+			if (!fs.statSync(dir).isDirectory()) continue; // 散落非条目文件忽略
+		} catch {
+			continue;
+		}
+		const manifest = readValidManifest(dir, name);
+		if (!manifest) {
+			log.warn(`[trash] 非有效条目（已跳过，待 sweep 按垃圾清理）: ${name}`);
+			continue;
+		}
+		entries.push({ manifest, dir });
+	}
+	return entries;
+}
+
 // —— API-002：单目标入桶（rename 为主；EXDEV → content-snapshot 受限快照）——
 export function trashDelete(_targetAbsPath: string, _meta: { subject: string; origin: "approval" | "undo" }, _ctx: TrashCtx): { entryId: string; bytes: number } {
 	// TODO: 步骤1 - mkdir trash 根（0700，BR-014 注册键见 tmp-cleanup.ts）；
@@ -133,8 +234,21 @@ export function snapshotAsTrashEntry(_paths: string[], _meta: { subject: string;
 }
 
 // —— API-004：列表（capturedAt 降序，limit 缺省 20；损坏条目跳过计诊断）——
-export async function listEntries(_ctx: TrashCtx, _opts?: { limit?: number }): Promise<TrashEntrySummary[]> {
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+export async function listEntries(ctx: TrashCtx, opts?: { limit?: number }): Promise<TrashEntrySummary[]> {
+	const limit = opts?.limit ?? 20;
+	const now = Date.now();
+	return listValidEntries(ctx)
+		.sort((a, b) => b.manifest.capturedAt - a.manifest.capturedAt)
+		.slice(0, Math.max(0, limit))
+		.map(({ manifest }) => ({
+			entryId: manifest.entryId,
+			capturedAt: manifest.capturedAt,
+			origin: manifest.origin,
+			bytes: manifest.bytes,
+			targets: manifest.targets.length,
+			expiresInDays: Math.max(0, Math.floor((manifest.capturedAt + manifest.retentionDays * DAY_MS - now) / DAY_MS)),
+			originalPaths: manifest.targets.map((t) => t.originalPath),
+		}));
 }
 
 // —— API-005：恢复（目标存在 → conflict 拒并保全条目；层级缺失 → 重建；BR-017）——
