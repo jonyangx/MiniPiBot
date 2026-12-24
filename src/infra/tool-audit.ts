@@ -328,7 +328,7 @@ export class ToolAuditStore {
 			fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 			// 活动段 = 当前最大代际；仅轮转时开新代际。
 			const segsNow = this.segments();
-			const generation = segsNow.length ? segsNow[segsNow.length - 1].generation : 1;
+			const generation = segsNow.at(-1)?.generation ?? 1;
 			const active = this.activePath(generation);
 			let size = 0;
 			let existed = false;

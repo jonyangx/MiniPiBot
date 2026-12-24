@@ -35,8 +35,11 @@ const queues = new Map<string, Promise<void>>();
 function segmentFromName(filename: string): Segment | undefined {
 	const match = SEGMENT_NAME.exec(filename);
 	if (!match || match[0] !== filename) return undefined;
-	const sequence = Number(match[1]);
+	// 两个捕获组均必参与（16 位序号与日期段），非空匹配时恒有定义；undefined 回落与段名不合法路径一致（return undefined）。
+	const sequenceText = match[1];
 	const day = match[2];
+	if (sequenceText === undefined || day === undefined) return undefined;
+	const sequence = Number(sequenceText);
 	const timestamp = Date.parse(day);
 	if (sequence > 0 && Number.isSafeInteger(sequence) && Number.isFinite(timestamp)
 		&& new Date(timestamp).toISOString().startsWith(day)) {

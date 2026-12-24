@@ -481,7 +481,10 @@ function extractAttachmentMessage(frame: unknown): AttachmentEvent | null {
 		return { ...meta, error: `${ICON.info} 未能识别消息中的图片或文本，请重新发送。` };
 	}
 	if (images.length > 1) return { ...meta, error: `${ICON.info} 请每条消息只发送一张图片，再附上你的问题。` };
-	const attachment = readMedia(images[0].image);
+	const media = images[0];
+	// 防御守卫：上方已拦截 length === 0 与 length > 1，此处 images 恰含一项，media 不可能 undefined；错误形态与图片无效路径一致。
+	if (media === undefined) return { ...meta, error: invalidImage };
+	const attachment = readMedia(media.image);
 	if (!attachment) return { ...meta, error: invalidImage };
 	const captions: string[] = [];
 	for (const item of items) {
@@ -503,7 +506,8 @@ export function chunkUtf8(text: string, maxBytes: number): string[] {
 	let offset = 0;
 	while (offset < buf.length) {
 		let end = Math.min(offset + maxBytes, buf.length);
-		while (end < buf.length && (buf[end] & 0xc0) === 0x80) end--;
+		// 不变量：end 恒 < buf.length（由循环条件保证），buf[end] 不可能 undefined；?? 0 与原位运算对 undefined 的 JS 求值（undefined→NaN→0）逐位一致。
+		while (end < buf.length && ((buf[end] ?? 0) & 0xc0) === 0x80) end--;
 		if (end === offset) throw new Error("maxBytes cannot fit a UTF-8 code point");
 		chunks.push(dec.decode(buf.subarray(offset, end)));
 		offset = end;

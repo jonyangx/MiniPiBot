@@ -49,8 +49,9 @@ function number(raw: string): number {
 	for (const [unit, multiplier] of [["百", 100], ["十", 10]] as const) {
 		if (!rest.includes(unit)) continue;
 		const [digit, suffix] = rest.split(unit);
+		// rest 已 contains(unit)，split 必产 ≥2 段；suffix 不可能 undefined，?? "" 与原 falsy 求值（undefined→0）终值一致。
 		value += (digit ? digits.indexOf(digit) : 1) * multiplier;
-		rest = suffix;
+		rest = suffix ?? "";
 	}
 	return value + (rest ? digits.indexOf(rest) : 0);
 }
@@ -63,15 +64,21 @@ export function parseScheduleRequest(text: string): Request | undefined {
 	const input = text.trim().replace(INTRO, "");
 	const interval = INTERVAL.exec(input);
 	if (interval) {
+		const [, rawCount, unit, tail] = interval;
+		// INTERVAL 三个捕获组均必参与，非空匹配时恒有定义；undefined 分支回落与解析失败路径一致（return undefined）。
+		if (rawCount === undefined || unit === undefined || tail === undefined) return;
 		const unitMs = { 分钟: MINUTE, 小时: 60 * MINUTE, 天: DAY, 周: 7 * DAY };
-		const intervalMs = number(interval[1]) * unitMs[interval[2] as keyof typeof unitMs];
-		const prompt = promptOf(interval[3]);
+		const intervalMs = number(rawCount) * unitMs[unit as keyof typeof unitMs];
+		const prompt = promptOf(tail);
 		if (prompt && intervalMs >= MINUTE && intervalMs <= 366 * DAY) return { kind: "interval", intervalMs, prompt };
 		return;
 	}
 	const clock = CLOCK.exec(input);
 	if (!clock) return;
 	const [, cadence, period, rawHour, colonMinute, pointMinute, remainder] = clock;
+	// cadence/rawHour/remainder 为 CLOCK 必参与组（period/colonMinute/pointMinute 为可选组，已由 ?? 链兜底）；
+	// undefined 分支回落与解析失败路径一致（return undefined）。
+	if (cadence === undefined || rawHour === undefined || remainder === undefined) return;
 	let hour = number(rawHour);
 	const minute = pointMinute === "半" ? 30 : number((colonMinute ?? pointMinute ?? "0").replace(/分钟?$/, ""));
 	if (period || cadence === "每晚") {
@@ -83,7 +90,10 @@ export function parseScheduleRequest(text: string): Request | undefined {
 	const prompt = promptOf(remainder);
 	if (!(hour >= 0 && hour < 24 && minute >= 0 && minute < 60) || !prompt) return;
 	if (cadence.startsWith("每周") || cadence.startsWith("每星期")) {
-		const weekday = DAY_NAMES.indexOf(cadence.at(-1)!.replace("天", "日"));
+		const weekdayChar = cadence.at(-1);
+		// 防御守卫：cadence 形如 每周X/每星期X（CLOCK 组内字符类保证非空），尾字符不可能 undefined；undefined 回落与解析失败路径一致。原非空断言同步拆除。
+		if (weekdayChar === undefined) return;
+		const weekday = DAY_NAMES.indexOf(weekdayChar.replace("天", "日"));
 		return { kind: "weekly", weekday, hour, minute, prompt };
 	}
 	return { kind: "daily", hour, minute, prompt };
@@ -91,7 +101,8 @@ export function parseScheduleRequest(text: string): Request | undefined {
 
 function localTime(time: number, formatter: Intl.DateTimeFormat): number {
 	const parts = Object.fromEntries(formatter.formatToParts(time).map(({ type, value }) => [type, Number(value)]));
-	return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+	// 不变量：formatter 显式请求 year/month/day/hour/minute/second 六段，formatToParts 恒全量返回；?? NaN 与原 Date.UTC(undefined) 求值同为 NaN，终值一致。
+	return Date.UTC(parts.year ?? NaN, (parts.month ?? NaN) - 1, parts.day ?? NaN, parts.hour ?? NaN, parts.minute ?? NaN, parts.second ?? NaN);
 }
 
 /** Calculate the first future occurrence in the task timezone. A missing DST minute is skipped. */

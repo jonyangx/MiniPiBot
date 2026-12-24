@@ -45,7 +45,7 @@ async function runSkill(ctx: CliContext): Promise<number> {
 	try {
 		if (!verb || verb === "list") {
 			const items = listSkillDirs(config);
-			const rows = items.map((s) => [s.name, `${s.adopted ? "已采纳脚本" : s.hasScript ? `有未采纳 ${scriptFileName()}` : "prompt"} skill`]);
+			const rows = items.map((s): [string, string] => [s.name, `${s.adopted ? "已采纳脚本" : s.hasScript ? `有未采纳 ${scriptFileName()}` : "prompt"} skill`]);
 			return out.json(items, rows.length ? `skills/（唯一挂载点 <stateDir>/skills/）:\n${rows.map(([a, b]) => `  ${a.padEnd(24)}${b}`).join("\n")}` : "（无已安装 skill）");
 		}
 		if (verb === "install") {

@@ -372,7 +372,9 @@ export async function summarizeAttachment(document: AttachmentDocument, options:
 				text = await extractChunk(document, index, options, budget, limit);
 			} catch (error) {
 				rethrowAbort(error, signal);
-				if (failedLocations.length < MAX_REPORTED_DETAILS) failedLocations.push(`[片段 ${index + 1}] ${label(document.chunks[index].location)}`);
+				// 防御守卫：index < total = document.chunks.length（本函数入口处取值），chunks[index] 不可能 undefined；undefined 分支仅跳过失败位置记录。
+				const failedChunk = document.chunks[index];
+				if (failedChunk !== undefined && failedLocations.length < MAX_REPORTED_DETAILS) failedLocations.push(`[片段 ${index + 1}] ${label(failedChunk.location)}`);
 				continue;
 			}
 			await writeCheckpoint(checkpoint, text, signal);

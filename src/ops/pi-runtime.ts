@@ -110,7 +110,12 @@ export function resolveDependencies(currentDeps: Dependencies, baseline: Depende
 
 /** R1 同名冲突（导出供测试）：本地 file: 来源覆盖 registry 来源的包名即冲突，fail-closed 以显式移除为先。 */
 export function localConflicts(declared: Dependencies, staged: Dependencies): string[] {
-	return Object.keys(staged).filter((name) => name in declared && staged[name].startsWith("file:") && !declared[name].startsWith("file:"));
+	return Object.keys(staged).filter((name) => {
+		const spec = staged[name];
+		const base = declared[name];
+		// 防御守卫：name 来自 staged 自身键集（spec 恒定义）、`name in declared` 已判（base 恒定义）；undefined 按不冲突语义过滤掉（false）。
+		return spec !== undefined && base !== undefined && name in declared && spec.startsWith("file:") && !base.startsWith("file:");
+	});
 }
 
 export async function withRuntimeLock<T>(stateDir: string, action: () => Promise<T>): Promise<T> {
@@ -139,7 +144,8 @@ export function runtimeReport(release: string): string {
 		const pkg = path.join(runtimePackageDir(release, name), "package.json");
 		const version = JSON.parse(fs.readFileSync(pkg, "utf8")).version;
 		const spec = deps[name];
-		const mark = spec.startsWith("file:") ? "（本地）" : spec === "latest" || /[\^~*]/.test(spec) ? "（范围，更新时可能漂移）" : "";
+		// 防御守卫：name 来自 deps 自身键集，spec 不可能 undefined；undefined 按固定版本语义回落空标记。
+		const mark = spec === undefined ? "" : spec.startsWith("file:") ? "（本地）" : spec === "latest" || /[\^~*]/.test(spec) ? "（范围，更新时可能漂移）" : "";
 		return `${name}@${version}${mark}`;
 	}).join("\n");
 }

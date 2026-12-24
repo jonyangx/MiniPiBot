@@ -149,12 +149,16 @@ export const systemdBackend: ServiceBackend = {
 
 /** systemctl 转发：系统级失败且非 root → sudo 重试；用户级失败 → --user 重试。 */
 function run(args: string[], fallback: string[]): number {
-	let res = spawnSync(args[0], args.slice(1), { stdio: "inherit" });
+	const bin = args[0];
+	const fallbackBin = fallback[0];
+	// 防御守卫：调用方恒传 systemctl 字面量开头的非空数组，二者不可能 undefined；undefined 分支与命令失败路径一致（返回非零退出码）。
+	if (bin === undefined || fallbackBin === undefined) return 1;
+	let res = spawnSync(bin, args.slice(1), { stdio: "inherit" });
 	if ((res.status ?? 1) !== 0) {
 		if (typeof process.getuid === "function" && process.getuid() !== 0) {
 			res = spawnSync("sudo", args, { stdio: "inherit" });
 		}
-		if ((res.status ?? 1) !== 0) res = spawnSync(fallback[0], fallback.slice(1), { stdio: "inherit" });
+		if ((res.status ?? 1) !== 0) res = spawnSync(fallbackBin, fallback.slice(1), { stdio: "inherit" });
 	}
 	return res.status ?? 1;
 }

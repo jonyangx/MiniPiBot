@@ -112,7 +112,10 @@ async function runHook(hook: Hook, payload: HookPayload): Promise<void> {
 	const timeout = clampTimeout(hook.timeoutMs);
 	try {
 		if (hook.type === "command") {
-			const { stdout, stderr } = await execFileP(hook.argv[0], hook.argv.slice(1), {
+			const bin = hook.argv[0];
+			// 防御守卫：注册面校验保证 argv 非空（isHook/addHook 均查 length > 0），bin 不可能 undefined；undefined 走本函数既有 catch 记日志路径。
+			if (bin === undefined) throw new Error("command 钩子需要非空的 argv");
+			const { stdout, stderr } = await execFileP(bin, hook.argv.slice(1), {
 				timeout,
 				killSignal: "SIGKILL",
 				maxBuffer: 1024 * 1024,
