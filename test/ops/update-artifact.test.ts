@@ -226,3 +226,37 @@ test("platformKey 稳定性与格式（平台抽象层唯一来源）", () => {
 	assert.equal(platformArchKey({ platform: "linux", arch: "arm64" }), "linux-arm64");
 	assert.equal(platformArchKey({ platform: "win32", arch: "x64" }), "win32-x64");
 });
+
+/* ---------------- F12（BRD-046）：产物拉取 fetch 超时 ---------------- */
+
+test("F12：产物源挂起（连接后永不响应）→ 短窗内回落 fallback，不无限期阻塞 /update 事务", async () => {
+	// 真实 defaultFetch（无注入 fetch）+ 挂起不响应的本地产物源：缺陷形态 = fetch 无
+	// AbortSignal，挂起不是失败，事务永久阻塞。修复后 fetchTimeoutMs 短窗内 abort →
+	// 既有 catch → fallback。注入缝 fetchTimeoutMs 为修复引入（修复前该键被运行时忽略
+	// ——挂起由看门狗 5s 判定为 RED）。
+	const http = await import("node:http");
+	const server = http.createServer(() => { /* 挂起：接受请求但永不响应 */ });
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const port = (server.address() as { port: number }).port;
+	let watchdog: NodeJS.Timeout | undefined;
+	try {
+		const stage = mkdtempSync(path.join(tmpdir(), "mpb-artifact-f12-"));
+		try {
+			const shortTimeout = { fetchTimeoutMs: 400 } as unknown as Record<string, never>;
+			const result = await Promise.race([
+				fetchPrebuiltArtifact({ baseUrl: `http://127.0.0.1:${port}`, stageDir: stage, expectedRev: EXPECTED_REV, ...shortTimeout }),
+				new Promise<never>((_, reject) => {
+					watchdog = setTimeout(() => reject(new Error("F12 红线：产物源挂起 5s 未回落 fallback——fetch 无超时（缺陷复现）")), 5_000);
+					watchdog.unref?.();
+				}),
+			]);
+			assert.ok("fallback" in result, `超时应走既有 fallback 路径（实际：${JSON.stringify(result)}）`);
+		} finally {
+			rmSync(stage, { recursive: true, force: true });
+		}
+	} finally {
+		clearTimeout(watchdog!);
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
