@@ -78,7 +78,7 @@ export interface SubmitInput {
 	authorize?: () => boolean;
 	signal?: AbortSignal;
 	/** submit 经受管管道（OBSP-4：审计三事件）；缺省直跑仅测试用。 */
-	invokeSubmit?: (input: { needsApproval: boolean; why?: string; execute: () => Promise<{ text: string; error?: string }>; planArgs: Record<string, unknown> }) => Promise<{ callId?: string; status: string; reasonCode?: string; summary: string }>;
+	invokeSubmit?: (input: { needsApproval: boolean; why?: string; execute: () => Promise<{ text: string; jobId?: string; error?: string }>; planArgs: Record<string, unknown> }) => Promise<{ callId?: string; status: string; reasonCode?: string; summary: string }>;
 }
 
 export const UNAUTHORIZED_JOB_REPLY = "作业不存在或无权访问。";
@@ -224,7 +224,11 @@ export class JobRegistry {
 			return { ok: false, reason: "该后台作业需要人工确认，当前无可用审批通道。", reasonCode: "approval_unavailable" };
 		}
 		// 审批可能晚于原轮结束。启动时重查权限、后端、工作区和进程级并发槽。
-		const execute = async (): Promise<{ text: string; error?: string }> => {
+		// F34（BRD-048）：jobId 结构化产出——execute 直接返回 `{ jobId }`（文案仅展示），
+		// 闭包变量供 invokeSubmit 路径取回（受管管道会改写 receipt.summary，正则反解
+		// 文案一改即静默「作业注册失败」，已退役）。
+		let spawnedJobId: string | undefined;
+		const execute = async (): Promise<{ text: string; jobId?: string; error?: string }> => {
 			if (!isAuthorized() || this.ownerScopeOf(input.scope, input.workspaceRoot) !== ownerScope || (input.backendName && input.backendName() !== backendName)) {
 				return { text: "", error: "作业权限、工作区或后端已变化。" };
 			}
@@ -234,22 +238,22 @@ export class JobRegistry {
 			if (spawnedRecord?.status === "failed" && spawnedRecord.failureReason) {
 				return { text: "", error: spawnedRecord.failureReason };
 			}
-			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。` };
+			spawnedJobId = spawned.jobId;
+			return { text: `作业 ${spawned.jobId} 已在后台启动（后端 ${backendName}）。用 process_manage op=poll/log/wait/stop/close 管理。`, jobId: spawned.jobId };
 		};
 		if (input.invokeSubmit) {
 			const receipt = await input.invokeSubmit({ needsApproval, why, execute, planArgs: { commandDigest: digestOf(command), workspaceRoot: input.workspaceRoot } });
 			if (receipt.status !== "succeeded") {
 				return { ok: false, reason: receipt.reasonCode === "pending_approval" ? receipt.summary : `提交失败：${receipt.summary}`, reasonCode: receipt.reasonCode };
 			}
-			const jobId = /作业 (\S+) 已在后台启动/.exec(receipt.summary)?.[1];
-			const job = jobId ? [...this.jobs.values()].find((candidate) => candidate.jobId === jobId) : undefined;
+			const job = spawnedJobId ? this.jobs.get(spawnedJobId) : undefined;
 			if (job && receipt.callId) job.submitCallId = receipt.callId; // OP-4：审计映射补记
 			return job ? { ok: true, jobId: job.jobId, status: job.status } : { ok: false, reason: "作业注册失败。" };
 		}
 		const result = await execute();
 		if (result.error) return { ok: false, reason: result.error };
-		const jobId = /作业 (\S+) 已在后台启动/.exec(result.text)?.[1];
-		return jobId ? { ok: true, jobId, status: "running" } : { ok: false, reason: "作业注册失败。" };
+		if (!result.jobId) return { ok: false, reason: "作业注册失败。" };
+		return { ok: true, jobId: result.jobId, status: "running" };
 	}
 
 	/** 执行已通过门禁的宿主验证。复用后台作业槽和进程组生命周期，验证调用等待终态。 */
