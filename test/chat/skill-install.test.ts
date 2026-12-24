@@ -199,6 +199,48 @@ async function makeScriptsSource(dir: string, name: string, pyFiles: Record<stri
 	}
 }
 
+test("/skill solidify 授权后自动改写 SKILL.md：追加执行通道（免审批）段落、幂等、不含 run_shell_script 包装推荐", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => {
+		await rm(state, { recursive: true, force: true });
+		await rm(source, { recursive: true, force: true });
+	});
+	await makeSource(source);
+	await writeFile(path.join(source, "script.sh"), "echo v1\n");
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /装好了/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	const preview = solidifyInstalledSkill(config, "test-skill");
+	const skillMd = path.join(state, "skills", "test-skill", "SKILL.md");
+	// 授权前：SKILL.md 未被改写（来源副本也不动）
+	const before = await readFile(skillMd, "utf8");
+	assert.doesNotMatch(before, /执行通道（免审批）/);
+	assert.doesNotMatch(await readFile(path.join(source, "SKILL.md"), "utf8"), /执行通道（免审批）/);
+	// 授权（solidify）后：SKILL.md 含执行通道段落——run_adopted_skill 直传 args、禁止 run_shell_script 包装
+	assert.match(await command.execute(ctx, `/skill solidify test-skill ${preview.scriptHash}`), /已授权/);
+	const after = await readFile(skillMd, "utf8");
+	assert.match(after, /执行通道（免审批）/);
+	assert.match(after, /run_adopted_skill/);
+	assert.match(after, /固定脚本入口 `script\.sh`/);
+	assert.match(after, /不要[\s\S]{0,40}run_shell_script/, "含明确禁止句（不要用 run_shell_script 包装）");
+	assert.doesNotMatch(after, /(?:请|建议|推荐|可|通过|使用).{0,8}run_shell_script/, "不得出现任何推荐 run_shell_script 包装执行的表述");
+	// 幂等：同哈希重复固化（already）不重复插入
+	assert.match(await command.execute(ctx, `/skill solidify test-skill ${preview.scriptHash}`), /已授权/);
+	assert.equal((await readFile(skillMd, "utf8")).match(/执行通道（免审批）/g)?.length, 1);
+	// 幂等：内容更新后 --refresh 重新授权（solidified）也不重复插入
+	await writeFile(path.join(state, "skills", "test-skill", "script.sh"), "echo v2\n");
+	const preview2 = solidifyInstalledSkill(config, "test-skill");
+	assert.notEqual(preview2.scriptHash, preview.scriptHash);
+	assert.match(await command.execute(ctx, `/skill solidify test-skill ${preview2.scriptHash} --refresh`), /已授权/);
+	const finalMd = await readFile(skillMd, "utf8");
+	assert.equal(finalMd.match(/执行通道（免审批）/g)?.length, 1, "重复 solidify 不重复插入段落");
+	assert.equal(finalMd.match(/run_adopted_skill/g)?.length, 1);
+	assert.doesNotMatch(finalMd, /(?:请|建议|推荐|可|通过|使用).{0,8}run_shell_script/);
+});
+
 test("scripts/cli.py 形态：安装识别固定脚本、solidify 预览列出入口、哈希 pin 与漂移复查正确", async (t) => {
 	const state = await tmp();
 	const source = await tmp();
@@ -222,6 +264,9 @@ test("scripts/cli.py 形态：安装识别固定脚本、solidify 预览列出�
 	assert.equal(resolveExecutableSkillScript(config, "weoa-todo"), null);
 	// 哈希 pin 授权后：执行端解析命中（脚本文本 + 入口 + 真实 source + skill 根）
 	assert.match(await command.execute(ctx, `/skill solidify weoa-todo ${preview.scriptHash}`), /已授权/);
+	const skillMd = await readFile(path.join(state, "skills", "weoa-todo", "SKILL.md"), "utf8");
+	assert.match(skillMd, /执行通道（免审批）/, "python 入口 skill 固化后 SKILL.md 追加执行通道段落");
+	assert.match(skillMd, /固定脚本入口 `scripts\/cli\.py`/, "段落写明 python 入口路径");
 	assert.equal(resolveExecutableSkillScript(config, "weoa-todo"), cliBody);
 	const record = resolveExecutableSkillScriptEntry(config, "weoa-todo");
 	assert.equal(record?.script, cliBody);
