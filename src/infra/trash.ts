@@ -44,6 +44,7 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { log } from "./logger.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
+import { atomicReplace } from "./platform.ts";
 
 /** 入桶裁决（与 tools/risk.ts captureVerdict 一致；detail-design §2 权威定义）。 */
 export type CaptureVerdict = "recoverable" | "outside-root" | "protected" | "disabled";
@@ -285,25 +286,26 @@ function rollbackEntryDir(entryDir: string, moved: MovedTarget[]): void {
 	}
 }
 
-/** 单目标入桶到指定条目（trashDelete 与 snapshotAsTrashEntry 共用原语）。 */
-function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, opts: TrashCaptureOptions | undefined): { target: TrashTarget; moved: MovedTarget } {
+/** 单目标入桶到指定条目（trashDelete 与 snapshotAsTrashEntry 共用原语）。relInside 决定载荷落位（恢复围栏单源）。 */
+function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, relInside: string, opts: TrashCaptureOptions | undefined): { target: TrashTarget; moved: MovedTarget } {
 	const rename = opts?.rename ?? ((a: string, b: string) => fs.renameSync(a, b));
 	const hashFile = opts?.sha256File ?? sha256FileSync;
 	const st = fs.lstatSync(targetAbsPath, { throwIfNoEntry: false });
 	if (!st) throw new CaptureError(`目标不存在（无可捕获本体）: ${targetAbsPath}`, "capture-failed");
-	const base = path.basename(targetAbsPath);
 	// BR-006：lstat 不跟随捕本体
 	if (st.isSymbolicLink()) {
 		const linkTarget = fs.readlinkSync(targetAbsPath);
-		const payloadPath = path.join(entryDir, "payload", `${base}.link`);
+		const payloadPath = path.join(entryDir, "payload", `${relInside}.link`);
+		fs.mkdirSync(path.dirname(payloadPath), { recursive: true, mode: 0o700 });
 		fs.writeFileSync(payloadPath, linkTarget, { mode: 0o600 });
 		fs.unlinkSync(targetAbsPath);
 		return {
-			target: { originalPath: targetAbsPath, kind: "symlink", size: st.size, mode: st.mode & 0o777, relInside: `${base}.link`, sha256: hashFile(payloadPath) },
+			target: { originalPath: targetAbsPath, kind: "symlink", size: st.size, mode: st.mode & 0o777, relInside: `${relInside}.link`, sha256: hashFile(payloadPath) },
 			moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 本体（文本）已在 payload；源端链接已 unlink——失败须搬回文本
 		};
 	}
-	const payloadPath = path.join(entryDir, "payload", base);
+	const payloadPath = path.join(entryDir, "payload", relInside);
+	fs.mkdirSync(path.dirname(payloadPath), { recursive: true, mode: 0o700 });
 	try {
 		rename(targetAbsPath, payloadPath);
 		// 目录条目 size = 树内文件字节合计（rename 后原位已空，须在搬移前测量）
@@ -314,7 +316,7 @@ function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, opts: T
 				kind: st.isDirectory() ? "directory" : "file",
 				size,
 				mode: st.mode & 0o777,
-				relInside: base,
+				relInside,
 			},
 			moved: { payloadPath, originalPath: targetAbsPath, kind: "move-back" },
 		};
@@ -332,7 +334,7 @@ function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, opts: T
 		const sha = first ? hashFile(first) : undefined;
 		fs.rmSync(targetAbsPath, { recursive: true, force: true });
 		return {
-			target: { originalPath: targetAbsPath, kind: "content-snapshot", size: bytes, mode: st.mode & 0o777, relInside: base, sha256: sha },
+			target: { originalPath: targetAbsPath, kind: "content-snapshot", size: bytes, mode: st.mode & 0o777, relInside, sha256: sha },
 			moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 源端已删——失败按 move-back 语义由 caller 处理（见下）
 		};
 	}
@@ -346,7 +348,7 @@ function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, opts: T
 	}
 	fs.unlinkSync(targetAbsPath);
 	return {
-		target: { originalPath: targetAbsPath, kind: "content-snapshot", size: st.size, mode: st.mode & 0o777, relInside: base, sha256: digest },
+		target: { originalPath: targetAbsPath, kind: "content-snapshot", size: st.size, mode: st.mode & 0o777, relInside, sha256: digest },
 		moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 源端已 unlink——失败须 copy 回源端
 	};
 }
@@ -402,7 +404,7 @@ export function trashDelete(targetAbsPath: string, meta: { subject: string; orig
 	try {
 		// 惰性创建容器根（off 态零写盘的前置；mkdir 0700，detail §2.2）
 		fs.mkdirSync(path.join(entryDir, "payload"), { recursive: true, mode: 0o700 });
-		const { target, moved: m } = captureTargetIntoEntry(targetAbsPath, entryDir, opts);
+		const { target, moved: m } = captureTargetIntoEntry(targetAbsPath, entryDir, path.basename(targetAbsPath), opts);
 		moved = m;
 		// EXDEV 目录快照：源端树已删——失败时载荷树搬回原位（move-back 语义修正）
 		const effective: MovedTarget = target.kind === "content-snapshot" && fs.statSync(targetAbsPath, { throwIfNoEntry: false }) === undefined
@@ -442,14 +444,15 @@ export function snapshotAsTrashEntry(paths: string[], meta: { subject: string; o
 		fs.mkdirSync(path.join(entryDir, "payload"), { recursive: true, mode: 0o700 });
 		let bytes = 0;
 		for (const p of paths) {
-			const { target, moved: m } = captureTargetIntoEntry(p, entryDir, opts);
+			// relInside 先行计算并作为载荷落位单源（manifest 与 payload 结构一致——恢复按 relInside 围栏）
 			const realRoot = meta.workspaceRoot ? safeRealRoot(meta.workspaceRoot) : undefined;
-			let relInside = target.relInside;
+			let relInside = path.basename(p);
 			if (realRoot) {
 				const rel = path.relative(realRoot, path.resolve(p));
 				if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) relInside = rel;
 			}
-			targets.push({ ...target, relInside, workspaceRoot: meta.workspaceRoot });
+			const { target, moved: m } = captureTargetIntoEntry(p, entryDir, relInside, opts);
+			targets.push({ ...target, workspaceRoot: meta.workspaceRoot });
 			moved.push(m);
 			bytes += target.size;
 		}
@@ -518,16 +521,143 @@ export async function listEntries(ctx: TrashCtx, opts?: { limit?: number }): Pro
 }
 
 // —— API-005：恢复（目标存在 → conflict 拒并保全条目；层级缺失 → 重建；BR-017）——
-export async function restoreEntry(_ctx: TrashCtx, _entryId: string): Promise<RestoreOutcome> {
-	// TODO: 步骤1 - 读 manifest；步骤2 - 逐 target 按 relInside 围栏逐段反链接
-	//（resolveSafeWorkspacePath 先例）；步骤3 - 原位置 lstat 存在 → conflict；
-	// 步骤4 - 还原内容/权限/链接形态；步骤5 - 结算 manifest（幂等）。
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+
+/**
+ * 恢复父链反链接围栏 + 层级重建（resolveSafeWorkspacePath 先例，approval-undo.ts:314 同款）：
+ * 从原路径父目录向上找首个存在祖先——链上任一 symlink 即拒（fail-closed 抛错，条目保全）；
+ * 缺失祖先由 mkdir recursive 重建（BR-016）。
+ */
+function ensureRestoreParent(originalPath: string): void {
+	let cursor = path.dirname(originalPath);
+	for (;;) {
+		const st = fs.lstatSync(cursor, { throwIfNoEntry: false });
+		if (st) {
+			if (st.isSymbolicLink()) throw new Error(`恢复路径祖先含符号链接，拒绝还原: ${cursor}`);
+			break;
+		}
+		const up = path.dirname(cursor);
+		if (up === cursor) break;
+		cursor = up;
+	}
+	fs.mkdirSync(path.dirname(originalPath), { recursive: true, mode: 0o700 });
+}
+
+/**
+ * [新增] 恢复条目至原路径（UC-008；BR-016/017）：
+ * 1) 全量预检（原位置存在 → conflict 明细；payload 缺失 → missing）——任一命中零变更返回，
+ *    条目保全可重试（零覆盖，BR-017）；
+ * 2) 逐 target 按 kind 还原（file/directory rename（EXDEV 回退 copy）/symlink 按 payload 文本重建/
+ *    content-snapshot copy+chmod+atomicReplace 保权限）；
+ * 3) 单 target 中途失败 → 已恢复 target 逆序回收入 payload（失败仅诊断）→ 抛错（条目保留，
+ *    绝不静默部分成功对外——半恢复防护，detail §3.5）；
+ * 4) 全部成功 → 条目整条结算（rmTree）+ trash-state.lastRestoreAt。
+ */
+export async function restoreEntry(ctx: TrashCtx, entryId: string): Promise<RestoreOutcome> {
+	const entryDir = path.join(trashRootDir(ctx.stateDir), entryId);
+	const manifest = readValidManifest(entryDir, entryId);
+	if (!manifest) throw new Error(`trash 条目不存在或已失效（无法恢复）: ${entryId}`);
+	// 步骤1：全量预检（零变更快速返回——conflict 优先于 missing）
+	const conflicts: RestoreOutcome["conflicts"] = [];
+	const missing: RestoreOutcome["missing"] = [];
+	for (const target of manifest.targets) {
+		const st = fs.lstatSync(target.originalPath, { throwIfNoEntry: false });
+		if (st) {
+			conflicts.push({ originalPath: target.originalPath, reason: `恢复目标已存在（${st.isDirectory() ? "目录" : st.isSymbolicLink() ? "链接" : "文件"}），零覆盖拒绝（BR-017）` });
+			continue;
+		}
+		const payloadPath = path.join(entryDir, "payload", target.relInside ?? path.basename(target.originalPath));
+		if (!fs.existsSync(payloadPath)) missing.push({ originalPath: target.originalPath });
+	}
+	if (conflicts.length > 0 || missing.length > 0) {
+		return { entryId, restored: [], conflicts, missing: missing.length > 0 ? missing : undefined };
+	}
+	// 步骤2..3：逐 target 还原 + 半恢复防护
+	const restored: RestoreOutcome["restored"] = [];
+	const rollbacks: Array<() => void> = [];
+	try {
+		for (const target of manifest.targets) {
+			const payloadPath = path.join(entryDir, "payload", target.relInside ?? path.basename(target.originalPath));
+			ensureRestoreParent(target.originalPath);
+			if (target.kind === "symlink") {
+				// 链接本体：payload 文本 = readlink 原文（capture 时记录）——按文本重建，绝不跟随
+				const linkText = fs.readFileSync(payloadPath, "utf8");
+				fs.symlinkSync(linkText, target.originalPath);
+				rollbacks.push(() => { try { fs.unlinkSync(target.originalPath); } catch { /* 回收失败仅诊断 */ } });
+			} else if (target.kind === "content-snapshot") {
+				// EXDEV 快照：copy → chmod → 原子替换（approval-undo.undo 同款三步，保权限零覆盖窗口）
+				const tmpPath = path.join(path.dirname(target.originalPath), `.${path.basename(target.originalPath)}.mpb-restore-${randomBytes(4).toString("hex")}`);
+				fs.copyFileSync(payloadPath, tmpPath);
+				if (target.mode !== undefined) fs.chmodSync(tmpPath, target.mode);
+				atomicReplace(tmpPath, target.originalPath);
+				rollbacks.push(() => { try { fs.rmSync(target.originalPath, { force: true }); } catch { /* 回收失败仅诊断 */ } });
+			} else {
+				// file / directory：rename 直还（restore 期 EXDEV → copy 回退，payload 保留供重试回收）
+				try {
+					fs.renameSync(payloadPath, target.originalPath);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+					fs.copyFileSync(payloadPath, target.originalPath);
+				}
+				if (target.mode !== undefined) fs.chmodSync(target.originalPath, target.mode);
+				rollbacks.push(() => { try { fs.renameSync(target.originalPath, payloadPath); } catch { /* 回收失败仅诊断 */ } });
+			}
+			restored.push({ originalPath: target.originalPath });
+		}
+	} catch (err) {
+		for (const undo of rollbacks.reverse()) undo();
+		log.warn(`[trash] 恢复中断，已恢复项逆序回收（条目保全可重试）: ${entryId} · ${(err as Error).message}`);
+		throw err;
+	}
+	// 步骤4：结算（条目整条 rmTree）+ state 记录
+	fs.rmSync(entryDir, { recursive: true, force: true });
+	writeTrashState(ctx.stateDir, { ...readTrashState(ctx.stateDir), lastRestoreAt: Date.now() });
+	log.info(`[trash] restore ok: ${entryId} · ${restored.length} targets · subject=${manifest.subject}`);
+	return { entryId, restored, conflicts: [], missing: undefined };
 }
 
 // —— API-006：显式清除（dryRun 缺省 true 仅列清单；BR-018）——
-export async function purgeAll(_ctx: TrashCtx, _opts: { dryRun?: boolean }): Promise<{ entries: TrashEntrySummary[]; bytes: number }> {
-	throw new Error("待实现 - 增量开发（001-trash-mechanism Flow 3）");
+
+/**
+ * [新增] 显式清除全部条目（UC-009；BR-018）：
+ * dryRun（缺省 true）= 仅返回有效条目清单与字节汇总，磁盘零变化；
+ * dryRun=false = 有效条目 + 非有效垃圾同轮 rmTree + trash-state 复位
+ * （确认与服务存活拒绝由调用方负责——CLI confirmDestructive + 控制通道探测惯例）。
+ */
+export async function purgeAll(ctx: TrashCtx, opts?: { dryRun?: boolean }): Promise<{ entries: TrashEntrySummary[]; bytes: number }> {
+	const dryRun = opts?.dryRun !== false;
+	const valid = listValidEntries(ctx);
+	const now = Date.now();
+	const entries: TrashEntrySummary[] = valid.map(({ manifest }) => ({
+		entryId: manifest.entryId,
+		capturedAt: manifest.capturedAt,
+		origin: manifest.origin,
+		bytes: manifest.bytes,
+		targets: manifest.targets.length,
+		expiresInDays: Math.max(0, Math.floor((manifest.capturedAt + manifest.retentionDays * DAY_MS - now) / DAY_MS)),
+		originalPaths: manifest.targets.map((t) => t.originalPath),
+	}));
+	const bytes = valid.reduce((sum, v) => sum + v.manifest.bytes, 0);
+	if (dryRun) {
+		log.info(`[trash] purge dry-run: ${entries.length} entries · ${bytes}B`);
+		return { entries, bytes };
+	}
+	const root = trashRootDir(ctx.stateDir);
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(root);
+	} catch {
+		names = []; // 空桶
+	}
+	for (const name of names) {
+		try {
+			fs.rmSync(path.join(root, name), { recursive: true, force: true });
+		} catch (err) {
+			log.warn(`[trash] purge 清理失败（跳过，留待下轮收敛）: ${name} · ${(err as Error).message}`);
+		}
+	}
+	writeTrashState(ctx.stateDir, {});
+	log.info(`[trash] purge done: ${entries.length} entries · ${bytes}B · dryRun=false`);
+	return { entries, bytes };
 }
 
 // —— API-007：保留期清扫（retentionDays=0 或 disabled 时 no-op；BR-012）——
