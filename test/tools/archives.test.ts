@@ -176,3 +176,48 @@ test("7z：列表、解压、单成员提取、打包（需要 p7zip）", async 
 	const { outPath } = await extract7zMember(seven, "project/nested/b.txt", memberDir);
 	assert.equal(await fsp.readFile(outPath, "utf8"), "seven b");
 });
+
+/** 手工构造单成员 zip（任意 compression method）——writeZipFromEntries 只产 method 0/8。 */
+function makeZipWithMethod(name: string, method: number): Buffer {
+	const nameBuf = Buffer.from(name, "utf8");
+	const data = Buffer.from("AAAA", "utf8");
+	const local = Buffer.alloc(30 + nameBuf.length);
+	local.writeUInt32LE(0x04034b50, 0);
+	local.writeUInt16LE(20, 4);
+	local.writeUInt16LE(0x800, 6);
+	local.writeUInt16LE(method, 8);
+	local.writeUInt32LE(0, 14); // crc（解压前不校验）
+	local.writeUInt32LE(data.length, 18);
+	local.writeUInt32LE(data.length, 22);
+	local.writeUInt16LE(nameBuf.length, 26);
+	nameBuf.copy(local, 30);
+	const central = Buffer.alloc(46 + nameBuf.length);
+	central.writeUInt32LE(0x02014b50, 0);
+	central.writeUInt16LE(20, 4);
+	central.writeUInt16LE(20, 6);
+	central.writeUInt16LE(0x800, 8);
+	central.writeUInt16LE(method, 10);
+	central.writeUInt32LE(0, 16);
+	central.writeUInt32LE(data.length, 20);
+	central.writeUInt32LE(data.length, 24);
+	central.writeUInt16LE(nameBuf.length, 28);
+	central.writeUInt32LE(0, 42); // local header offset
+	nameBuf.copy(central, 46);
+	const eocd = Buffer.alloc(22);
+	eocd.writeUInt32LE(0x06054b50, 0);
+	eocd.writeUInt16LE(1, 8);
+	eocd.writeUInt16LE(1, 10);
+	eocd.writeUInt32LE(central.length, 12);
+	eocd.writeUInt32LE(local.length + data.length, 16);
+	return Buffer.concat([local, data, central, eocd]);
+}
+
+test("F31（BRD-048）：不支持的 zip method——拒绝解压且不残留 0 字节目标文件", async (t) => {
+	const dir = fixture(t);
+	const zip = path.join(dir, "method12.zip");
+	fs.writeFileSync(zip, makeZipWithMethod("evil.bin", 12));
+	const outDir = path.join(dir, "out");
+	await assert.rejects(extractZip(zip, outDir), /不支持的 zip 压缩方法：12/);
+	// 业务断言：method 校验失败不得创建目标文件（0 字节残留与 fd 泄漏同源——写流已建立后抛错）。
+	assert.equal(fs.readdirSync(outDir).length, 0, "不支持的 method 不得残留 0 字节目标文件");
+});
