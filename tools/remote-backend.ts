@@ -60,9 +60,18 @@ export function sshArgv(config: RemoteConfig, remoteCommand: string): string[] {
 	return argv;
 }
 
-/** 远端命令包装：timeout <n> bash -c 'cd <authorizedDir> && <command>'（远端 shell 超时兜底）。 */
+/** POSIX shlex 单引号转义（远端 login shell / bash -c 载荷共用；' → '\''）。 */
+function shquote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * 远端命令包装：timeout <n> bash -c 'cd <authorizedDir> && <command>'（远端 shell 超时兜底）。
+ * BRD-047 F23：authorizedDir 与 command 统一 shlex 单引号转义——目录含空格/单引号不再断引号
+ * （旧实现只转义 command，目录名元字符可逃逸单引号上下文注入额外命令）。
+ */
 export function remoteCommand(config: RemoteConfig, command: string, timeoutSeconds: number): string {
-	return `timeout ${Math.ceil(timeoutSeconds / 1000)} bash -c 'cd ${config.authorizedDir} && ${command.replaceAll("'", "'\\''")}'`;
+	return `timeout ${Math.ceil(timeoutSeconds / 1000)} bash -c ${shquote(`cd ${shquote(config.authorizedDir)} && ${command}`)}`;
 }
 
 export function createSshRemoteBackend(opts: {

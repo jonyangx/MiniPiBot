@@ -30,7 +30,8 @@ test("remote-backend 可导入（BUG-TAE-1 验收：import 路径修复后转绿
 		assert.equal(missing.ready, false);
 		assert.match(missing.reason ?? "", /凭据缺失.*MPB_TAE_MISSING_KEY/);
 		const wrapped = remoteCommand(config, "echo hi", 6000);
-		assert.match(wrapped, /^timeout 6 bash -c 'cd \/srv\/ws && echo hi'$/, "远端命令应 timeout 包裹并 cd 授权目录");
+		// BRD-047 F23：authorizedDir 与命令统一 shlex 单引号转义（目录名元字符不再断引号）。
+		assert.match(wrapped, /^timeout 6 bash -c 'cd '\\''\/srv\/ws'\\'' && echo hi'$/, "远端命令应 timeout 包裹、shlex 转义后 cd 授权目录");
 		const argv = sshArgv(config, wrapped);
 		assert.equal(argv[0], "-p");
 		assert.ok(argv.includes("BatchMode=yes"));
