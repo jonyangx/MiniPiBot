@@ -133,7 +133,7 @@ case "${1:-start}" in
     stop) stop ;;
     restart)
         # F8（BRD-048）：成功信息由 start() 输出（见 start() 内 label 注释）——本分支
-        # 不再引用共享 $pid（陈旧/空打印的结构性来源），不再独立打印 pid 行。
+        # 不再引用共享变量 pid、不再独立打印 pid 行（陈旧/空打印的结构性来源）。
         stop && start restart
         ;;
     *) printf '用法：%s [start|stop|restart]\n' "$0" >&2; exit 2 ;;
