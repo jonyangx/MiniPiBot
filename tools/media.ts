@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readRuntimeSection } from "../src/config/runtime-config.ts";
-import { writeJsonAtomic } from "../src/config/config-files.ts";
+import { writeJsonAtomicDeferred } from "../src/config/config-files.ts";
 import { readModelsJson } from "../src/config/setup.ts";
 import type { AppConfig } from "../src/config/config.ts";
 import { guardDelivery, settleDelivery } from "../src/ops/delivery-receipt.ts";
@@ -120,8 +120,12 @@ export function readDailyUsage(stateDir: string, dateKey: string): number {
 export function incrementDailyUsage(stateDir: string, dateKey: string): void {
 	const dir = path.join(stateDir, "media");
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const current = readDailyUsage(stateDir, dateKey);
-	writeJsonAtomic(path.join(dir, `usage-${dateKey}.json`), { count: current + 1, date: dateKey });
+	// F30（BRD-048）：自增载荷在写盘点内重读求值——当日计数在写暂存前最后时刻重读再 +1，
+	// 跨进程并发的丢自增窗口从「读 → rename 全程」收敛到「重读 → rename」残留。
+	writeJsonAtomicDeferred(path.join(dir, `usage-${dateKey}.json`), () => ({
+		count: readDailyUsage(stateDir, dateKey) + 1,
+		date: dateKey,
+	}));
 }
 
 /** fake provider（测试装配注册面——真实云 provider 按接口逐家签收待环境）。 */
