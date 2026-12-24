@@ -53,7 +53,7 @@ async function startListener(over: {
 test("恒定时间 Bearer：长度/内容变体不泄漏（摘要等长比较）+ callerId 摘要 8 位", () => {
 	assert.equal(timingSafeBearerMatch(undefined, "t"), false);
 	assert.equal(timingSafeBearerMatch("Bearer t", "t"), true);
-	assert.equal(timingSafeBearerMatch("bearer t", "t"), false, "scheme 大小写敏感（与旧口径一致）");
+	assert.equal(timingSafeBearerMatch("bearer t", "t"), true, "scheme 大小写不敏感（RFC 7235，F32 修正）");
 	assert.equal(timingSafeBearerMatch("Bearer tt", "t"), false);
 	assert.equal(timingSafeBearerMatch("Bearer " + "x".repeat(10_000), "t"), false, "超长头不抛错");
 	assert.match(callerIdOf("Bearer s3cret"), /^[0-9a-f]{8}$/);
