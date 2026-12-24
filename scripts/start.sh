@@ -13,6 +13,17 @@ pid_file="$state_dir/launcher.pid"
 log_file="$state_dir/logs/launcher.log"
 lock_dir="$state_dir/.launcher.lock"
 
+field() {
+    # 无 jq 的扁平 JSON 字符串字段提取（与 boot-guard.sh 同口径）。
+    # F2（BRD-047）：phase 判定改走字段宽松提取——grep 固定串 '"phase": "restarting"'
+    # 隐式依赖写入端 JSON.stringify(x, null, 2) 的带空格格式，格式漂移即静默不拉看门狗。
+    sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" 2>/dev/null | head -n 1
+}
+
+repair_phase() {
+    field phase "$state_dir/self-repair/active.json"
+}
+
 # 串行化三种操作，避免并发启动或在重启时覆盖 PID。
 if ! mkdir "$lock_dir" 2>/dev/null; then
     printf '无法锁定 %s，请检查是否已有启动或停止操作。\n' "$lock_dir" >&2
@@ -63,8 +74,7 @@ start() {
         sleep 0.5
         if ! identity=$(process_identity "$pid"); then
             printf 'MiniPiBot 启动失败（进程已退出），请查看 %s。\n' "$log_file" >&2
-            if grep -q '"phase": "restarting"' "$state_dir/self-repair/active.json" 2>/dev/null \
-                && [ -x "$script_dir/boot-guard.sh" ]; then
+            if [ "$(repair_phase)" = "restarting" ] && [ -x "$script_dir/boot-guard.sh" ]; then
                 MINIPIBOT_BOOT_FAILED_FAST=1 MINIPIBOT_LAUNCH_MODE=launcher MINIPIBOT_COMPILED_EXECUTABLE="$bin" \
                     nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
             fi
@@ -76,8 +86,8 @@ start() {
     printf '%s %s\n' "$pid" "$identity" > "$lock_dir/pid"
     mv -f "$lock_dir/pid" "$pid_file"
     # BRD-012 R6/D4：自修事务处于 restarting 时拉起启动看门狗（就绪窗口内无握手即回滚）。
-    if grep -q '"phase": "restarting"' "$state_dir/self-repair/active.json" 2>/dev/null \
-        && [ -x "$script_dir/boot-guard.sh" ]; then
+    # F2（BRD-047）：phase 判定与线 66 统一走 field() 宽松提取（含 compact/pretty 序列化形态）。
+    if [ "$(repair_phase)" = "restarting" ] && [ -x "$script_dir/boot-guard.sh" ]; then
         MINIPIBOT_LAUNCH_MODE=launcher MINIPIBOT_COMPILED_EXECUTABLE="$bin" \
             nohup "$script_dir/boot-guard.sh" >> "$state_dir/logs/boot-guard.log" 2>&1 </dev/null &
     fi
