@@ -1,5 +1,28 @@
 #!/usr/bin/env node
 // minipibot CLI 入口：以 strip-types 方式拉起 src/cli/index.ts（要求 Node >= 22.19，BRD-016 模块化入口）。
+// F5（BRD-047）：shim 头部 Node 版本守卫——旧 Node 下 `--experimental-strip-types` 报晦涩
+// "bad option"（<22.6 无该 flag；22.6–22.18 strip-types 语义不完整），engines 仅在 npm install
+// 时告警（npm i -g 甚至不告警），用户第一入口拿到的是与版本无关的语法错误堆栈。守卫在
+// 任何子进程拉起之前执行；代码形态保持旧 Node 可解析（纯字符串拼接 + Number 字段比较，
+// 无新语法；下方既有 `code ?? 0` 亦改写为等价三元，把本文件可解析下限压至 ESM 支持下限）。
+// MINIPIBOT_TEST_NODE_VERSION 为测试注入口径（同 MINIPIBOT_TEST_SDK 测试钩子先例），
+// 生产环境无人设置即读真实 process.versions.node。
+const versionRaw =
+	(process.env && process.env.MINIPIBOT_TEST_NODE_VERSION) ||
+	(process.versions && process.versions.node) ||
+	"";
+const versionParts = String(versionRaw).split(".");
+const versionMajor = Number(versionParts[0]);
+const versionMinor = Number(versionParts[1] || 0);
+const versionOk = Boolean(versionRaw)
+	&& (versionMajor > 22 || (versionMajor === 22 && versionMinor >= 19));
+if (!versionOk) {
+	console.error(
+		"[minipibot] 需要 Node >= 22.19.0（当前 " + (versionRaw || "未知")
+		+ "）——请升级 Node 后重试: https://nodejs.org",
+	);
+	process.exit(1);
+}
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +57,8 @@ function launch(args) {
 			setTimeout(() => process.exit(fallback), 50);
 			return;
 		}
-		process.exit(code ?? 0);
+		// `code != null ? code : 0` 等价于 `??`，但可解析下限更老（F5：守卫报错路径本身须在旧 Node 可解析）。
+		process.exit(code != null ? code : 0);
 	});
 }
 
