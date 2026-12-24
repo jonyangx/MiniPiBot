@@ -184,7 +184,9 @@ export class ShellTaskStore {
 		return `st-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 	}
 
-	/** 保留期清理（随低峰 sweeper 调用）。 */
+	/** 保留期清理（随低峰 sweeper 调用）。F45（BRD-048）：内存 lastOutcome 终态去重键
+	 * 与磁盘记录同生共死——记录文件被保留期清除时同步回收，不再按 id 永久滞留
+	 * （文件名经 sanitizeId 变换不可逆查，回收须读记录取 id）。 */
 	prune(): number {
 		const dir = path.join(this.stateDir, "shell-tasks");
 		let entries: string[];
@@ -195,7 +197,17 @@ export class ShellTaskStore {
 			if (!entry.endsWith(".json")) continue;
 			const full = path.join(dir, entry);
 			try {
-				if (fs.statSync(full).mtimeMs < cutoff) { fs.rmSync(full, { force: true }); removed++; }
+				const st = fs.statSync(full);
+				if (st.mtimeMs >= cutoff) continue;
+				// F45：先读后删——回收内存键需要记录 id；损坏/超限文件跳过内存回收（尽力而为）。
+				if (st.size <= MAX_RECORD_BYTES) {
+					try {
+						const parsed: unknown = JSON.parse(fs.readFileSync(full, "utf8"));
+						if (isRecord(parsed)) this.lastOutcome.delete(parsed.id);
+					} catch { /* 损坏记录跳过内存回收 */ }
+				}
+				fs.rmSync(full, { force: true });
+				removed++;
 			} catch { /* 尽力而为 */ }
 		}
 		return removed;
@@ -234,15 +246,60 @@ function terminalFromScript(result: ShellScriptResult): ShellTerminal {
 	}
 }
 
-/** 审批事件对账（serve-approval gate.onOutcome 全局单点）：deny/expire/supersede → 结算
- * 对应 chatKey 下等待中的同内容步（executed 由脚本 test 回调/同步等待承接；跨主体零数据）。 */
-export function settleAwaitingShellTasks(store: ShellTaskStore, event: { chatKey: string; kind: string; command: string }): void {
-	if (event.kind !== "denied" && event.kind !== "expired" && event.kind !== "superseded") return;
+/** F38（BRD-046）：审批通过并真实执行的三类结局——fallback 卡批准后宿主执行完毕回传。 */
+const APPROVED_OUTCOME_KINDS = new Set(["executed", "approved_only", "approved_failed"]);
+
+/**
+ * F38：审批执行结局 → 步骤尝试 terminal。event.terminal 是 CommandTerminal 词表，
+ * 仅透传 ShellTerminal 兼容值（timed_out/cancelled/output_overflow）；其余按 kind 与
+ * 退出码推导，缺失退出码保留 unknown（R3：禁止从回执文案推测成功）。
+ */
+function terminalForApprovedOutcome(kind: string, terminal: string | undefined, exitCode: number | undefined): ShellTerminal {
+	if (terminal === "timed_out" || terminal === "cancelled" || terminal === "output_overflow") return terminal;
+	if (kind === "approved_failed") return terminal === "launch_failed" ? "launch_failed" : "exec_failed";
+	if (exitCode !== undefined) return exitCode === 0 ? "executed" : "exec_failed";
+	return "unknown";
+}
+
+/** 审批事件对账（serve-approval gate.onOutcome 全局单点）：
+ * - deny/expire/supersede → 结算对应 chatKey 下等待中的同内容步（未启动失败；跨主体零数据）；
+ * - F38（BRD-046）：executed/approved_only/approved_failed → fallback 审批卡批准后宿主
+ *   真实执行的结局对账——按 event.exitCode/terminal 将匹配内容的 awaiting_approval 步
+ *   收敛 done/failed 并结算任务终态（执行事实不再丢失，BRD-029 复盘桥 onTerminal 可触发）。
+ */
+export function settleAwaitingShellTasks(
+	store: ShellTaskStore,
+	event: { chatKey: string; kind: string; command: string; exitCode?: number | null; terminal?: string },
+): void {
+	const approvedOutcome = APPROVED_OUTCOME_KINDS.has(event.kind);
+	if (!approvedOutcome && event.kind !== "denied" && event.kind !== "expired" && event.kind !== "superseded") return;
 	for (const record of store.list(event.chatKey, 20)) {
 		if (record.outcome) continue;
 		let touched = false;
 		for (const step of record.steps) {
 			if (step.status !== "awaiting_approval" || step.content !== event.command) continue;
+			if (approvedOutcome) {
+				// 审批后执行结局：exitCode 有值才算真实启动（approved_only 未发起；缺失退出码不推测成功）。
+				const exitCode = typeof event.exitCode === "number" ? event.exitCode : undefined;
+				const executed = event.kind === "executed" && exitCode === 0;
+				step.attempts.push({
+					at: Date.now(),
+					launched: exitCode !== undefined,
+					...(exitCode !== undefined ? { exitCode } : {}),
+					terminal: terminalForApprovedOutcome(event.kind, event.terminal, exitCode),
+					approvalDecision: "approved",
+				});
+				step.status = executed ? "done" : "failed";
+				if (!executed) {
+					step.skipReason = event.kind === "approved_only"
+						? "已获批准，实际执行未发起（审批回执）"
+						: event.kind === "approved_failed"
+							? "已获批准，执行未成功（见审批回执）"
+							: "已执行但退出码缺失，按未成功结算（缺失退出码不推测成功）";
+				}
+				touched = true;
+				continue;
+			}
 			const decision = event.kind === "expired" ? "expired" : "denied";
 			step.attempts.push({ at: Date.now(), launched: false, terminal: "cancelled", approvalDecision: decision });
 			step.status = "failed";
@@ -250,7 +307,7 @@ export function settleAwaitingShellTasks(store: ShellTaskStore, event: { chatKey
 			touched = true;
 		}
 		if (touched) {
-			settleOutcome(record, "存在未获批准的步骤，任务未继续。");
+			settleOutcome(record, approvedOutcome ? "审批后执行结局对账收敛。" : "存在未获批准的步骤，任务未继续。");
 			store.save(record);
 		}
 	}

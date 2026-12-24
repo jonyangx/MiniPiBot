@@ -10,6 +10,7 @@ import { test } from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { buildChatToolset, createChatResource, trustFor } from "../src/chat/assembly.ts";
 import { ApprovalGate } from "../src/chat/approval.ts";
+import { ApprovalEnvelopes } from "../src/chat/approval-envelope.ts";
 import { createBotRuntime } from "../src/agent/session.ts";
 import { SkillCatalog } from "../src/chat/skill-catalog.ts";
 import { SkillVersionStore } from "../src/chat/skill-versions.ts";
@@ -158,6 +159,10 @@ test("e2e: orca skill 具备固定脚本入口 scripts/cli.py（run_adopted_skil
 	assert.deepEqual(entry, { relative: "scripts/cli.py", kind: "python" }, "orca 应解析出 scripts/cli.py 固定入口");
 	assert.ok(existsSync(path.join(repoOrca, "scripts", "orca-tasks")), "scripts/orca-tasks 应存在（cli.py tasks 派发目标）");
 	assert.ok(existsSync(path.join(repoOrca, "scripts", "orca-help")), "scripts/orca-help 应存在（cli.py help 派发目标）");
+	// BRD-044 B1：scripts/orca-status 新 sibling（cli.py status 派发目标）必须在包内且可执行。
+	assert.ok(existsSync(path.join(repoOrca, "scripts", "orca-status")), "scripts/orca-status 应存在（cli.py status 派发目标，BRD-044 B1）");
+	const st = statSync(path.join(repoOrca, "scripts", "orca-status"));
+	assert.ok((st.mode & 0o111) !== 0, "scripts/orca-status 应带可执行位");
 	// 入口可执行位（run_adopted_skill 以 python3 真实路径直跑；终端直调同款前提）。
 	const cli = statSync(path.join(repoOrca, "scripts", "cli.py"));
 	assert.ok((cli.mode & 0o111) !== 0, "scripts/cli.py 应带可执行位");
@@ -184,6 +189,10 @@ test("e2e: orca cli.py 派发器——用法/未知子命令退出码与参数�
 	const tasksHelp = run(["tasks", "--help"]);
 	assert.equal(tasksHelp.status, 0);
 	assert.match(tasksHelp.stdout, /orca-tasks/, "tasks --help 应打印 orca-tasks 用法");
+	// BRD-044 B1：status 子命令派发面——--help 转发 orca-status 用法（不触真实二进制/CLI）。
+	const statusHelp = run(["status", "--help"]);
+	assert.equal(statusHelp.status, 0);
+	assert.match(statusHelp.stdout, /orca-status — Orca 全景一键只读查询/, "status --help 应打印 orca-status 用法");
 });
 
 test("e2e: SkillCatalog 从 <stateDir>/skills 发现 orca（skills_list 数据面）", async (t) => {
@@ -205,4 +214,123 @@ test("e2e: SkillCatalog 从 <stateDir>/skills 发现 orca（skills_list 数据�
 	assert.ok(view.ok, `skill_view 应能读已装 orca 正文: ${view.reason ?? ""}`);
 	assert.match(view.content ?? "", /^name:\s*orca$/m, "view 正文应含 frontmatter name: orca");
 	assert.ok(view.fingerprint, "view 应返回内容指纹");
+});
+
+
+test("e2e: BRD-043 R8②「状态先查」纪律注入 orca_exec promptGuidelines（装配级断言钉死）", async (t) => {
+	// AGENTS.md 集成判断方法：提示层规则必须装配级断言——本断言钉死「回答 orca 任务状态前
+	// 必须先查实时数据、禁止凭会话记忆作答」的纪律原文进 promptGuidelines（X4 实发锚：
+	// 用户问「为什么记忆中还在进行中」，模型按会话记忆答「进行中」而实际已完成）。
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-orca-stq-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["orca-admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "orca-admin" };
+	const admin = await createChatResource(config, runtime, {
+		key: "bot:u:orca-admin", meta, trust: "admin", toolset,
+	});
+	try {
+		const session = admin.session as AgentSession;
+		// SDK 把工具 promptGuidelines 并入 system prompt 的 rules 段——装配级断言钉系统提示原文。
+		const prompt = session.systemPrompt ?? "";
+		assert.ok(
+			prompt.includes("状态先查") && prompt.includes("禁止凭会话记忆") && prompt.includes("worker-list"),
+			`系统提示应含「状态先查」纪律原文（promptGuidelines 经 buildRules 并入）: ${prompt.slice(-400)}`,
+		);
+	} finally {
+		admin.detach?.();
+		await admin.session.dispose();
+		admin.shutdown?.();
+	}
+});
+
+test("e2e: BRD-044 B4「有界等待」纪律注入 orca_exec promptGuidelines（装配级断言钉死）", async (t) => {
+	// AGENTS.md 集成判断方法：提示层规则必须装配级断言——有界等待模板（窗口 ≤96s + 心跳 +
+	// 到期退出报现状）进 promptGuidelines（#114 实发锚：自写轮询脚本被 120s 预算强杀）。
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-orca-bw-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["orca-admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "orca-admin" };
+	const admin = await createChatResource(config, runtime, {
+		key: "bot:u:orca-admin", meta, trust: "admin", toolset,
+	});
+	try {
+		const session = admin.session as AgentSession;
+		const prompt = session.systemPrompt ?? "";
+		assert.ok(
+			prompt.includes("有界等待") && prompt.includes("96s") && prompt.includes("心跳") && prompt.includes("勿自写无界轮询"),
+			`系统提示应含有界等待纪律原文（promptGuidelines 经 buildRules 并入）: ${prompt.slice(-500)}`,
+		);
+	} finally {
+		admin.detach?.();
+		await admin.session.dispose();
+		admin.shutdown?.();
+	}
+	// 模板正文落盘 SKILL.md（单点——有界等待节含窗口/心跳/到期退出三要素）。
+	const skillMd = readFileSync(path.join(repoOrca, "SKILL.md"), "utf8");
+	assert.ok(skillMd.includes("有界等待"), "SKILL.md 应有「有界等待」节");
+	assert.match(skillMd, /窗口 \*\*≤96s\*\*/, "节内钉死窗口数值");
+	assert.ok(skillMd.includes("心跳输出"), "节内含心跳要求");
+	assert.ok(skillMd.includes("到期未达终态即退出"), "节内含到期退出要求");
+	assert.ok(skillMd.includes("执行预算缺省 120s") && skillMd.includes("120s 预算强杀"), "节内明示 120s 预算约束（勿自写无界轮询）");
+});
+
+test("e2e: BRD-044 C1/C2 派发 spec 约定落盘 playbook + SKILL.md 互链（装配可见）", () => {
+	// C1 网络可达性预检 + C2 换行符噪音判别：模板单点成文于 playbook「派发 spec 约定」节，
+	// SKILL.md「编排领域要点」互链提示（同一事实只写一处纪律）；skill_view 可见即装配可见。
+	const playbook = readFileSync(path.join(repoOrca, "references", "playbook.md"), "utf8");
+	assert.ok(playbook.includes("派发 spec 约定"), "playbook 应有「派发 spec 约定」节");
+	assert.ok(playbook.includes("git ls-remote"), "网络预检浅探测约定（带超时上限）");
+	assert.ok(playbook.includes("unreachable"), "不可达标注约定");
+	assert.ok(playbook.includes("不中途提问"), "环境类不可达不中途提问（防网络半途死）");
+	assert.ok(playbook.includes("--ignore-all-space"), "换行符噪音判别步骤（正例固化）");
+	assert.ok(playbook.includes("环境类不可达 = 降级标注跳过"), "环境类与决策类拆开成文");
+	const skillMd = readFileSync(path.join(repoOrca, "SKILL.md"), "utf8");
+	assert.ok(skillMd.includes("派发 spec 模板约定"), "SKILL.md 应互链提示派发 spec 约定");
+	assert.ok(skillMd.includes("网络可达性预检"), "SKILL.md 提示含网络预检关键词");
+	assert.ok(skillMd.includes("--ignore-all-space"), "SKILL.md 提示含 CRLF 判别关键词");
+});
+
+test("e2e: BRD-043 R6 propose_orca_plan 按审批模式注入（装配级断言）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-orca-r6-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["orca-admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "orca-admin" };
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (c) => `ran:${c}`,
+	});
+	const envelopes = new ApprovalEnvelopes();
+	const admin = await createChatResource(config, runtime, {
+		key: "bot:u:orca-admin", meta, trust: "admin", toolset, approvalGate: gate, envelopes,
+	});
+	try {
+		const session = admin.session as AgentSession;
+		const names = session.getActiveToolNames();
+		assert.ok(names.includes("propose_orca_plan"), `审批模式管理员会话应有 propose_orca_plan（R6 信封入口）: ${names}`);
+	} finally {
+		admin.detach?.();
+		await admin.session.dispose();
+		admin.shutdown?.();
+	}
+
+	// 无审批门禁：propose_orca_plan 不注入（与 propose_plan 同口径）。
+	const noGate = await createChatResource(config, runtime, { key: "bot:u:orca-admin", meta, trust: "admin", toolset });
+	try {
+		const names = (noGate.session as AgentSession).getActiveToolNames();
+		assert.ok(!names.includes("propose_orca_plan"), `无门禁不应注入 propose_orca_plan: ${names}`);
+	} finally {
+		noGate.detach?.();
+		await noGate.session.dispose();
+		noGate.shutdown?.();
+	}
 });

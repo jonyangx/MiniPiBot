@@ -18,19 +18,57 @@ import { platformArchKey } from "../infra/platform.ts";
  * - REV：纯文本 commit sha，trim 后与 expectedRev 全等。
  */
 
-/** 二进制下载缝（测试注入点）；ok=false 表示非 2xx。 */
-export type PrebuiltFetch = (url: string) => Promise<{ ok: boolean; body: Buffer }>;
+/**
+ * F12（BRD-046）：产物拉取超时。挂起不是失败——无超时即 /update 事务永久阻塞；30s
+ * 与同库其它网络点（hooks.ts / orca-bridge.ts 的 AbortSignal.timeout）同量级。超时经
+ * AbortError 进既有 catch → fallback（本模块绝不 throw 的模块契约不变）。
+ */
+export const PREBUILT_FETCH_TIMEOUT_MS = 30_000;
+
+/**
+ * F13（BRD-047）：单次下载体上限（100MiB）。依据：现行产物为 node shebang JS 单文件
+ * ~3.6MB（AGENTS.md build:bin 口径），100MiB 约 28 倍余量；与同库附件上限
+ * MAX_ATTACHMENT_BYTES（100MiB）同口径；单次下载峰值内存钉在 Pi MemoryMax（450M）的
+ * ~22% 以下。content-length 预检 + 流式超限中止双保底（缺 content-length 的 chunked
+ * 响应由流式侧兜住），超限抛错经外层 catch → fallback（绝不 throw 契约不变）。
+ */
+export const PREBUILT_MAX_BYTES = 100 * 1024 * 1024;
+
+/** 二进制下载缝（测试注入点）；ok=false 表示非 2xx。timeoutMs 由 fetchPrebuiltArtifact 传入（F12）。 */
+export type PrebuiltFetch = (url: string, timeoutMs?: number) => Promise<{ ok: boolean; body: Buffer }>;
 
 export type PrebuiltArtifactResult = { candidate: string } | { fallback: string };
 
 const HASH_FILE = "minipibot.sha256";
 const REV_FILE = "REV";
 
-/** 默认下载：全局 fetch 读为 Buffer（res.ok 即 2xx）。 */
-const defaultFetch: PrebuiltFetch = async (url) => {
-	const res = await fetch(url);
-	const body = Buffer.from(await res.arrayBuffer());
-	return { ok: res.ok, body };
+/** 默认下载：全局 fetch 流式读为 Buffer（res.ok 即 2xx）；带超时（F12）+ 上限（F13）。
+ * 显式三元签名（超集于 PrebuiltFetch）——maxBytes 经 fetchPrebuiltArtifact 闭包传入。 */
+const defaultFetch = async (
+	url: string,
+	timeoutMs: number = PREBUILT_FETCH_TIMEOUT_MS,
+	maxBytes: number = PREBUILT_MAX_BYTES,
+): Promise<{ ok: boolean; body: Buffer }> => {
+	const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+	// F13 双保底①：content-length 预检——声明的长度超限直接拒绝，不启动整包读取。
+	const declared = Number(res.headers.get("content-length") ?? "");
+	if (Number.isFinite(declared) && declared > maxBytes) {
+		try { await res.body?.cancel(); } catch { /* 已断流则忽略 */ }
+		throw new Error(`下载超过上限（content-length ${declared} > ${maxBytes} 字节），疑似产物源异常`);
+	}
+	// F13 双保底②：流式累计读取，超限即中止（chunked 无 content-length 由本侧兜住）。
+	const chunks: Buffer[] = [];
+	let total = 0;
+	for await (const chunk of res.body ?? []) {
+		const buf = Buffer.from(chunk as Uint8Array);
+		total += buf.length;
+		if (total > maxBytes) {
+			try { await res.body?.cancel(); } catch { /* 已断流则忽略 */ }
+			throw new Error(`下载超过上限（> ${maxBytes} 字节），中止读取，疑似产物源异常`);
+		}
+		chunks.push(buf);
+	}
+	return { ok: res.ok, body: Buffer.concat(chunks) };
 };
 
 /** 二进制文件名：win32 产物带 .exe 后缀（与 scripts/build-bin.mjs / ops.ts candidate 命名一致）。 */
@@ -65,8 +103,13 @@ export async function fetchPrebuiltArtifact(opts: {
 	stageDir: string;
 	expectedRev: string;
 	fetch?: PrebuiltFetch;
+	/** F12：单次拉取超时 ms（缺省 PREBUILT_FETCH_TIMEOUT_MS；测试注入短窗）。 */
+	fetchTimeoutMs?: number;
+	/** F13：单次下载体上限字节（缺省 PREBUILT_MAX_BYTES；测试注入小值锁定超限中止）。 */
+	maxBytes?: number;
 }): Promise<PrebuiltArtifactResult> {
-	const doFetch = opts.fetch ?? defaultFetch;
+	const doFetch = opts.fetch ?? ((url: string, timeoutMs?: number) => defaultFetch(url, timeoutMs, opts.maxBytes));
+	const timeoutMs = opts.fetchTimeoutMs;
 	try {
 		const base = opts.baseUrl.trim().replace(/\/+$/, "");
 		const expectedRev = opts.expectedRev.trim();
@@ -78,12 +121,12 @@ export async function fetchPrebuiltArtifact(opts: {
 		const urlFor = (name: string) => `${base}/${key}/${name}`;
 
 		// 1) 二进制本体
-		const bin = await doFetch(urlFor(binName));
+		const bin = await doFetch(urlFor(binName), timeoutMs);
 		if (!bin.ok) return fallback(`产物源不可用（${binName} 非 2xx）`);
 		if (bin.body.length === 0) return fallback("产物二进制为空");
 
 		// 2) SHA-256 校验（先验清单格式，再对下载体现算恒定时间比对）
-		const hashRes = await doFetch(urlFor(HASH_FILE));
+		const hashRes = await doFetch(urlFor(HASH_FILE), timeoutMs);
 		if (!hashRes.ok) return fallback(`产物源不可用（${HASH_FILE} 非 2xx）`);
 		const expectedHash = firstToken(hashRes.body.toString("utf8"));
 		if (!isSha256Hex(expectedHash.trim().toLowerCase())) return fallback("SHA-256 清单无效（非 64 位 hex）");
@@ -91,7 +134,7 @@ export async function fetchPrebuiltArtifact(opts: {
 		if (!hexEquals(expectedHash, actualHash)) return fallback("SHA-256 校验不匹配（产物损坏或不完整）");
 
 		// 3) REV 与本次更新目标 commit 全等——防止产物源滞后于 origin/<ref> 拉到旧版本
-		const revRes = await doFetch(urlFor(REV_FILE));
+		const revRes = await doFetch(urlFor(REV_FILE), timeoutMs);
 		if (!revRes.ok) return fallback(`产物源不可用（${REV_FILE} 非 2xx）`);
 		const rev = revRes.body.toString("utf8").trim();
 		if (!rev || rev !== expectedRev) {

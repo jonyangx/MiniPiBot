@@ -359,6 +359,51 @@ test("R2：硬拒/敏感命中 → 未执行 + 明示禁止换工具拆段重试
 	})();
 });
 
+test("F38（BRD-046）：fallback 审批后真实执行的结局对账——executed/approved_* 收敛终态", (t) => {
+	const state = fixture(t);
+	return (async () => {
+		const fallbackGate: ShellTaskGate = {
+			requestAndWaitCommand: async () => ({ status: "fallback", receipt: "card" }),
+			requestScriptTrial: async () => "card",
+		};
+		// 场景 1：executed（exit 0）→ 步骤 done、任务收敛终态（非永久 awaiting_approval）。
+		const { runner, store } = makeRunner(state, { gate: fallbackGate });
+		await runner.run("local:u:a", { goal: "g", kind: "mutation", steps: [{ id: "s1", command: "appctl pending" }] });
+		const recordId = store.list("local:u:a")[0]!.id;
+		assert.equal(store.get(recordId, "local:u:a")!.outcome, undefined, "fallback → 挂起无终态");
+		settleAwaitingShellTasks(store, { chatKey: "local:u:a", kind: "executed", command: "appctl pending", exitCode: 0, terminal: "executed" });
+		const settled = store.get(recordId, "local:u:a")!;
+		assert.equal(settled.steps[0]!.status, "done", "executed(exit 0) → 步骤 done");
+		assert.ok(settled.outcome, "任务应收敛终态（执行事实不丢失）");
+		assert.equal(settled.outcome, "executed_unverified", "无声明检查 → executed_unverified（R3 不推测成功）");
+		const attempt = settled.steps[0]!.attempts.at(-1)!;
+		assert.equal(attempt.approvalDecision, "approved", "结局尝试记 approved");
+		assert.equal(attempt.launched, true, "真实执行 launched=true");
+		assert.equal(attempt.exitCode, 0);
+		assert.equal(attempt.terminal, "executed");
+
+		// 场景 2：approved_failed（exit 1）→ 步骤 failed、终态 exec_failed。
+		const { runner: r2, store: s2 } = makeRunner(state, { gate: fallbackGate });
+		await r2.run("local:u:a", { goal: "g2", kind: "mutation", steps: [{ id: "s1", command: "appctl boom" }] });
+		const id2 = s2.list("local:u:a")[0]!.id; // list 最新在前
+		settleAwaitingShellTasks(s2, { chatKey: "local:u:a", kind: "approved_failed", command: "appctl boom", exitCode: 1, terminal: "tool_error" });
+		const settled2 = s2.get(id2, "local:u:a")!;
+		assert.equal(settled2.steps[0]!.status, "failed", "approved_failed → 步骤 failed");
+		assert.equal(settled2.outcome, "exec_failed", "终态 exec_failed");
+		assert.match(settled2.steps[0]!.skipReason!, /已获批准，执行未成功/);
+
+		// 场景 3：approved_only（批准但执行未发起）→ 收敛失败态，不声称 done。
+		const { runner: r3, store: s3 } = makeRunner(state, { gate: fallbackGate });
+		await r3.run("local:u:a", { goal: "g3", kind: "mutation", steps: [{ id: "s1", command: "appctl deferred" }] });
+		const id3 = s3.list("local:u:a")[0]!.id; // list 最新在前
+		settleAwaitingShellTasks(s3, { chatKey: "local:u:a", kind: "approved_only", command: "appctl deferred" });
+		const settled3 = s3.get(id3, "local:u:a")!;
+		assert.equal(settled3.steps[0]!.status, "failed", "approved_only 不声称 done");
+		assert.ok(settled3.outcome, "任务收敛终态");
+		assert.equal(settled3.steps[0]!.attempts.at(-1)!.launched, false, "未真实执行 launched=false");
+	})();
+});
+
 test("AC4：跨主体任务 ID 零数据；审批 deny 对账只结算同会话等待步", (t) => {
 	const state = fixture(t);
 	return (async () => {
@@ -495,6 +540,32 @@ test("BRD-028 MAX_RECORD_BYTES：超限记录拒绝落盘（fail-open 不抛）�
 	store.onTerminal = () => { fired++; };
 	store.save({ ...big, id: store.newId(), outcome: "exec_failed" });
 	assert.equal(fired, 1, "超限不落盘但终态回调照常触发一次");
+});
+
+// F45（BRD-048）：lastOutcome 内存终态去重账本此前只增不减——prune() 只删磁盘文件
+// 不回收内存键，长期运行按任务 id 无界增长。
+test("F45：prune() 同步回收 lastOutcome 终态去重键——保留期清除后内存账本不滞留", (t) => {
+	const state = fixture(t);
+	let nowMs = Date.now();
+	const store = new ShellTaskStore(state, () => nowMs);
+	let fired = 0;
+	store.onTerminal = () => { fired++; };
+	const record: ShellTaskRecord = {
+		schema: 1, id: store.newId(), chatKey: "local:u:a", goal: "回收验证", kind: "mutation",
+		createdAt: nowMs, updatedAt: nowMs,
+		steps: [{ id: "s1", kind: "command", content: "df -h", dependsOn: [], status: "done", attempts: [{ at: 1, launched: true, exitCode: 0, terminal: "executed" }] }],
+		outcome: "verified",
+	};
+	store.save(record);
+	assert.equal(fired, 1, "终态首次落盘触发复盘回调");
+	store.save(record);
+	assert.equal(fired, 1, "同终态重放只计一次（BRD-029 R2 既有语义不回归）");
+	// 保留期（30 天）过后 prune：记录文件被清，内存去重键须同步回收
+	// （文件名经 sanitizeId 变换不可逆查，回收须读记录取 id）。
+	nowMs = Date.now() + 31 * 86_400_000;
+	assert.equal(store.prune(), 1, "保留期外记录文件被清理");
+	store.save(record);
+	assert.equal(fired, 2, "prune 后 lastOutcome 键已回收：重新落盘同终态不再被陈旧键吞掉（缺陷形态：键滞留吞回调）");
 });
 
 // 2026-12 对抗审查 P0-4：审批 denied 在步骤执行器内结算终态（「任务未继续」）后返回 "failed"，

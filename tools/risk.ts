@@ -442,13 +442,29 @@ const IMPACT_MAX_ENTRIES = 500;
 /** 有限 glob（* ? ** 字符级展开，结果数封顶 500）——不依赖实验性 fs.glob。 */
 export function expandGlob(pattern: string, cwd: string): string[] {
 	if (!/[*?]/.test(pattern)) return fs.existsSync(path.resolve(cwd, pattern)) ? [pattern] : [];
-	const parts = pattern.split(path.sep).filter(Boolean);
+	// BRD-047 F26：绝对路径以根段为锚点 walk、返回绝对路径——旧实现一律按 cwd 相对解析，
+	// 绝对 glob（rm -rf /var/log/x* 形态）恒 0 命中，审批影响预览报「不存在」误导审批人。
+	const absolute = path.isAbsolute(pattern);
+	const root = absolute ? path.parse(pattern).root : "";
+	const parts = (absolute ? pattern.slice(root.length) : pattern).split(path.sep).filter(Boolean);
+	const anchor = absolute ? root : cwd;
+	const toResult = (rel: string): string => (absolute ? path.join(root, rel) : rel);
+	// 首个通配段之前的静态前缀直接落位（statSync 跟随符号链接，OS 解析路径）——
+	// 不经 dirent.isDirectory 逐段匹配（/var 这类根级符号链接条目会断链）；前缀缺失/非目录
+	// 即无命中（与旧实现 readdir 失败回空同口径）。相对/绝对两形态同走此路，行为不变。
+	const firstGlob = parts.findIndex((p) => /[*?]/.test(p));
+	const baseRel = firstGlob > 0 ? parts.slice(0, firstGlob).join("/") : "";
+	if (firstGlob > 0) {
+		let stat: fs.Stats;
+		try { stat = fs.statSync(path.resolve(anchor, baseRel)); } catch { return []; }
+		if (!stat.isDirectory()) return [];
+	}
 	const results: string[] = [];
 	const walk = (dir: string, idx: number, rel: string): void => {
 		if (results.length >= IMPACT_MAX_ENTRIES) return;
 		const part = parts[idx]!;
 		if (part === "**") {
-			// ** 递归：剩余模式在本层与所有子层匹配（深度封顶 8）。基路径统一用 cwd 相对
+			// ** 递归：剩余模式在本层与所有子层匹配（深度封顶 8）。基路径统一用锚点相对
 			// rel 累积（旧实现内层以 e.name 重解析，二层以下误落 cwd 根）。
 			// 尾部 ** = 枚举前缀下全部条目（文件+目录，bash globstar 语义）——旧实现
 			// 两分支同码 + 越界 walk 抛 TypeError，影响预览与 /undo 快照全空（评审修复 2026-12）。
@@ -457,11 +473,11 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 				if (depth > 8 || results.length >= IMPACT_MAX_ENTRIES) return;
 				if (!trailing) walk(relBase, idx + 1, relBase);
 				let entries: fs.Dirent[] = [];
-				try { entries = fs.readdirSync(path.resolve(cwd, relBase || "."), { withFileTypes: true }); } catch { return; }
+				try { entries = fs.readdirSync(path.resolve(anchor, relBase || "."), { withFileTypes: true }); } catch { return; }
 				for (const e of entries) {
 					if (results.length >= IMPACT_MAX_ENTRIES) return;
 					const childRel = relBase ? `${relBase}/${e.name}` : e.name;
-					if (trailing) results.push(childRel);
+					if (trailing) results.push(toResult(childRel));
 					if (e.isDirectory()) collect(childRel, depth + 1);
 				}
 			};
@@ -469,18 +485,18 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 			return;
 		}
 		let entries: fs.Dirent[] = [];
-		try { entries = fs.readdirSync(path.resolve(cwd, dir || "."), { withFileTypes: true }); } catch { return; }
+		try { entries = fs.readdirSync(path.resolve(anchor, dir || "."), { withFileTypes: true }); } catch { return; }
 		const rx = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, ".*").replace(/\*/g, "[^/]*").replace(/\?/g, ".")}$`);
 		const last = idx + 1 >= parts.length;
 		for (const e of entries) {
 			if (results.length >= IMPACT_MAX_ENTRIES) return;
 			if (!rx.test(e.name)) continue;
 			const childRel = rel ? `${rel}/${e.name}` : e.name;
-			if (last) results.push(childRel);
+			if (last) results.push(toResult(childRel));
 			else if (e.isDirectory()) walk(childRel, idx + 1, childRel);
 		}
 	};
-	walk("", 0, "");
+	walk(baseRel, firstGlob, baseRel);
 	return results;
 }
 
@@ -592,6 +608,44 @@ export function requiresIndividualForPending(kind: string, normalized: string): 
 	if (kind === "script") return scriptTouchesGateCarrier(normalized);
 	if (kind === "command") return requiresIndividualApproval(assessRisk(parseCommandSegments(normalized)));
 	return false;
+}
+
+/* ---------------- BRD-043 R5：声明式只读脚本确定性判定 ---------------- */
+
+/**
+ * 只读段判定（与 tools/bash.ts matchesReadOnly 同源同口径的段级形态——risk.ts 不能反向
+ * import bash.ts（bash.ts 依赖 shell-launcher/risk 形成环），故此处经注入的段只读判定器
+ * 实现：调用方传 matchesReadOnly 单点，本模块只做「每段命中 + 无写结构」的组合判定。
+ *
+ * 判定（fail-closed 保守）：
+ * - parseCommandSegments 分段（脚本正文按行拆段——与 scriptTouchesGateCarrier 同口径）；
+ * - 每段：exec 在只读清单（segmentIsReadOnly 谓词注入）且无写重定向（非 < 与 /dev/null）、
+ *   无副作用结构（hasStructuredSideEffect = false）、无子 shell（hasSubshell）；
+ * - 任何一段不满足 → false（维持现状完整审批链）。
+ * - 敏感/硬拒先行由调用方（classifyScript 层）保证，本判定不重复。
+ */
+export function isReadonlyScript(
+	script: string,
+	segmentIsReadOnly: (command: string) => boolean,
+	extraSideEffectPatterns: string[] = [],
+): boolean {
+	const lines = normalizeScriptNewlines(script).split("\n");
+	for (const line of lines) {
+		const text = line.trim();
+		if (!text || text.startsWith("#")) continue; // 空行/注释行跳过
+		const segments = parseCommandSegments(text);
+		if (!segments.length) return false; // 解析不出段（如纯 shell 控制流）→ 保守不放行
+		for (const seg of segments) {
+			if (!seg.exec || seg.hasSubshell) return false;
+			// 写重定向（> >> 2> &> 目标非 /dev/null）→ 不放行。
+			if (seg.redirects.some((r) => r.op !== "<" && r.target.toLowerCase() !== "/dev/null")) return false;
+			// 副作用结构（tee/sed -i/find -delete/写程序/包/服务/git 变更/子 shell 高危词）→ 不放行。
+			if (hasStructuredSideEffect([seg], extraSideEffectPatterns)) return false;
+			// 命令族在只读清单（与 matchesReadOnly 同源——调用方注入单点谓词）。
+			if (!segmentIsReadOnly(seg.raw)) return false;
+		}
+	}
+	return true;
 }
 
 /** 风险等级 → 卡片图标与文案（R6.1）。 */

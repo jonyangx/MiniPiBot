@@ -324,6 +324,20 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 
 	const section = (): McpSection => readMcpSection(deps.stateDir);
 
+	/** F44（BRD-048）：过期武装绑定惰性清扫——批准后未重发的条目按 expires 回收，
+	 * 不再滞留进程生命周期。回收点：mcp tool_call 入口 + 武装登记前（approve 闭包）；
+	 * 无常驻定时器，内存上界 = TTL 窗口（缺省 5 分钟）内未消费的审批数。 */
+	function sweepArmed(): number {
+		let removed = 0;
+		for (const [key, entry] of armed) {
+			if (entry.expires < now()) {
+				armed.delete(key);
+				removed++;
+			}
+		}
+		return removed;
+	}
+
 	function planFor(toolName: string, server: string, tool: string, spec: McpServerSpec, input: Record<string, unknown>): ActionPlan {
 		return {
 			toolId: `mcp/${server}/${tool}`,
@@ -410,6 +424,15 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 			const plan = planFor(toolName, server, tool, spec, input);
 			const effect = plan.effect;
 			const armedKey = `${toolName}\u0000${digestOf(deps.stateDir, [canonicalArgs(input)])}\u0000${scopeRef}`;
+			// 过期重发优先判（保留「批准已超时失效」明示语义；命中条目单独删除后重扫其余）。
+			const stale = armed.get(armedKey);
+			if (stale && stale.expires < now()) {
+				armed.delete(armedKey);
+				sweepArmed();
+				return { block: true, reason: "该操作的批准已超时失效，请重新发起（将重新出卡）。" };
+			}
+			// F44：惰性清扫其余过期绑定（批准后未重发条目不滞留进程生命周期）。
+			sweepArmed();
 			const armedEntry = armed.get(armedKey);
 			if (effect === "write" && !armedEntry) {
 				// 首次 write 调用：begin + approval_requested → managed 卡（armed-retry，D3 探针结论）。
@@ -443,6 +466,8 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 								outputState: "none",
 							} as InvocationReceipt;
 						}
+						// F44：登记点即回收点——武装登记前清掉其余过期绑定。
+						sweepArmed();
 						armed.set(armedKey, {
 							approvalId: binding.approvalId,
 							callId: begun.callId,
@@ -483,10 +508,8 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 				const cardText = typeof ack === "string" && ack ? ack : "已提交审批，等待用户确认。";
 				return { block: true, reason: `${cardText}\n审批 ID：${binding.approvalId}（用户 /approve 后请**原样重发该工具调用**——参数不得变化；系统将恰放行一次并返回结果）。` };
 			}
-			if (armedEntry && armedEntry.expires < now()) {
-				armed.delete(armedKey);
-				return { block: true, reason: "该操作的批准已超时失效，请重新发起（将重新出卡）。" };
-			}
+			// 过期重发已在 armedKey 查取点前置判定（「批准已超时失效」明示路径不变）——
+			// 走到这里 armedEntry（若有）必在 TTL 内。
 			// 同步抢占 per-server 并发槽（在任何 await 之前计数，防并行 tool_call TOCTOU 绕过 maxInFlight）。
 			const currentInFlight = inFlight.get(server) ?? 0;
 			if (currentInFlight >= maxInFlight) {

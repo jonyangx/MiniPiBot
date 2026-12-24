@@ -329,6 +329,39 @@ export class MountAuthority {
 /** bwrap 二进制路径（探测与执行单源；apt/deb 安装位）。 */
 const BWRAP_BIN = "/usr/bin/bwrap";
 
+/** 授权目录遮蔽扫描条目上限（跨挂载累计；原 2 万口径不变）。 */
+const MASK_SCAN_ENTRY_LIMIT = 20_000;
+/** 遮蔽扫描缓存容量（授权目录数有界：静态 + 持久 grants ≤100 + 动态 TTL；上限仅防御性）。 */
+const MASK_SCAN_CACHE_CAP = 128;
+
+/**
+ * F29（BRD-047 性能组）：授权目录遮蔽扫描缓存——每条沙箱命令启动不再同步重扫整棵
+ * 授权目录（≤2 万条目的 opendirSync/readSync 同步遍历阻塞事件循环）。命中条件 =
+ * (host, mode, mask) 同键且目录 mtimeMs 未变；mtime 变化（条目增删/改名）即失效重扫。
+ * 失效粒度为顶层 host 目录 mtime：嵌套子目录内部变更不改 host mtime，不在察觉范围
+ * （遮蔽以启动时扫描为准的既定口径）。抛错路径（超条目上限 / 目录内符号链接）不写
+ * 缓存，下次照常重扫复现原错误。
+ */
+interface MaskScanCacheEntry {
+	mtimeMs: number;
+	/** 本次扫描读到的条目数（跨挂载累计上限的对账口径）。 */
+	entries: number;
+	/** 第 4 层待追加的 argv 片段（["--tmpfs", target] / ["--ro-bind", "/dev/null", target]）。 */
+	fragments: string[][];
+}
+
+const maskScanCache = new Map<string, MaskScanCacheEntry>();
+
+function maskScanCacheKey(mount: SandboxMountRule, maskPatterns: string[]): string {
+	// mode 参与 key（RW 独有 .git/hooks 遮蔽）；maskPatterns 参与 key（不同敏感集产生不同遮蔽表）。
+	return JSON.stringify([mount.host, mount.mode, maskPatterns]);
+}
+
+/** 目录 mtime 读取（失效判定缝）；不存在/不可读返回 undefined → 跳过缓存照常实扫。 */
+function statMtimeMsSafe(p: string): number | undefined {
+	try { return fs.statSync(p).mtimeMs; } catch { return undefined; }
+}
+
 /** 基础只读层（旧沙箱层清单复用）：存在才挂；resolv.conf 仅 share-net 时需要。 */
 const BASE_READ_ONLY_DIRS = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/ssl/certs", "/etc/hosts", "/etc/nsswitch.conf"];
 
@@ -393,26 +426,51 @@ export function bwrapInvocation(req: BwrapRequest): { program: string; args: str
 		args.push(mount.mode === "ro" ? "--ro-bind" : "--bind", mount.host, mount.sandbox);
 	}
 	// 第 4 层（必须最后）：启动前扫描授权目录，遮蔽已有敏感路径。扫描不完整则拒绝启动。
+	// F29（BRD-047）：递归同步扫描按 (host, mode, mask) + mtimeMs 缓存（见 MaskScanCacheEntry），
+	// mtime 未变直接复用遮蔽片段——每条命令启动路径只剩 O(1) stat。
 	let inspected = 0;
 	for (const mount of req.mounts) {
+		const cacheKey = maskScanCacheKey(mount, req.maskPatterns);
+		const mtimeMs = statMtimeMsSafe(mount.host);
+		const cached = mtimeMs === undefined ? undefined : maskScanCache.get(cacheKey);
+		if (cached && cached.mtimeMs === mtimeMs) {
+			inspected += cached.entries;
+			if (inspected > MASK_SCAN_ENTRY_LIMIT) throw new Error("授权目录包含过多条目，请缩小挂载范围。");
+			for (const fragment of cached.fragments) args.push(...fragment);
+			continue;
+		}
+		const fragments: string[][] = [];
+		let entries = 0;
 		const directories = [""];
 		while (directories.length) {
 			const relative = directories.pop()!;
 			const dir = fs.opendirSync(path.join(mount.host, relative));
 			try {
 				for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
-					if (++inspected > 20_000) throw new Error("授权目录包含过多条目，请缩小挂载范围。");
+					entries += 1;
+					if (++inspected > MASK_SCAN_ENTRY_LIMIT) throw new Error("授权目录包含过多条目，请缩小挂载范围。");
 					const child = relative ? `${relative}/${entry.name}` : entry.name;
 					const mask = isMaskedName(entry.name, req.maskPatterns) || isMaskedName(child, req.maskPatterns)
 						|| (mount.mode === "rw" && (child === ".git/hooks" || child.endsWith("/.git/hooks")));
 					if (mask) {
 						if (entry.isSymbolicLink()) throw new Error(`无法安全遮蔽授权目录内的符号链接：${child}`);
 						const target = `${mount.sandbox}/${child}`;
-						if (entry.isDirectory()) args.push("--tmpfs", target);
-						else args.push("--ro-bind", "/dev/null", target);
+						const fragment = entry.isDirectory() ? ["--tmpfs", target] : ["--ro-bind", "/dev/null", target];
+						args.push(...fragment);
+						fragments.push(fragment);
 					} else if (entry.isDirectory()) directories.push(child);
 				}
 			} finally { dir.closeSync(); }
+		}
+		if (mtimeMs !== undefined) {
+			// 完整扫描成功才入缓存；重插保序（LRU 语义的驱逐基线）。
+			maskScanCache.delete(cacheKey);
+			maskScanCache.set(cacheKey, { mtimeMs, entries, fragments });
+			while (maskScanCache.size > MASK_SCAN_CACHE_CAP) {
+				const oldest = maskScanCache.keys().next();
+				if (oldest.done) break;
+				maskScanCache.delete(oldest.value);
+			}
 		}
 	}
 	// 引擎：凭据种子 HOME + 引擎二进制（旧沙箱层 /engine-home + /engine 形态复用）。
@@ -514,9 +572,10 @@ export function probeBwrap(platform: string = platformId(), deps?: {
 	return probedBwrap;
 }
 
-/** 测试隔离：重置 bwrap 探测与沙箱单例。 */
+/** 测试隔离：重置 bwrap 探测、遮蔽扫描缓存与沙箱单例。 */
 export function resetCodingSandboxCache(): void {
 	probedBwrap = undefined;
+	maskScanCache.clear();
 	singleton = undefined;
 }
 

@@ -19,9 +19,9 @@ interface ScopeParts {
 	taskId?: string;
 }
 
-function makeRegistry(opts?: { maxActive?: number; sensitive?: string[]; hardDeny?: string[]; review?: ConstructorParameters<typeof JobRegistry>[0]["review"]; requestApproval?: ConstructorParameters<typeof JobRegistry>[0]["requestApproval"]; ringBytes?: number }): { registry: JobRegistry; dir: string; scopeRef: (parts: ScopeParts) => string } {
+function makeRegistry(opts?: { maxActive?: number; sensitive?: string[]; hardDeny?: string[]; review?: ConstructorParameters<typeof JobRegistry>[0]["review"]; requestApproval?: ConstructorParameters<typeof JobRegistry>[0]["requestApproval"]; ringBytes?: number; spill?: boolean }): { registry: JobRegistry; dir: string; scopeRef: (parts: ScopeParts) => string } {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-jobs-"));
-	const config = { ...fakeConfig(dir), jobsMaxActive: opts?.maxActive ?? 4, jobsTimeoutMs: 60_000, jobsRingBufferBytes: opts?.ringBytes ?? 512 * 1024, jobsSpillEnabled: true };
+	const config = { ...fakeConfig(dir), jobsMaxActive: opts?.maxActive ?? 4, jobsTimeoutMs: 60_000, jobsRingBufferBytes: opts?.ringBytes ?? 512 * 1024, jobsSpillEnabled: opts?.spill ?? true };
 	const registry = new JobRegistry({
 		config,
 		codingTimeoutMs: 600_000,
@@ -98,6 +98,36 @@ test("submit 经 invokeSubmit：审计映射补记 submitCallId（OP-4）与审�
 	const listing = registry.list(scopeRef(SCOPE_A));
 	assert.match(listing, /submit=call-abc/);
 	registry.stop(result.ok ? result.jobId : "", scopeRef(SCOPE_A));
+	rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * F34（BRD-048 行为微修）：submit 经 invokeSubmit 时从成功文案正则反解
+ * jobId（`/作业 (\S+) 已在后台启动/` 对 receipt.summary）——文案是展示面，
+ * 审批管道（redactText/超限截断/措辞调整）一改即静默「作业注册失败」。
+ * 修复契约：execute 结构化返回 `{ jobId }`，消费方读结构化字段；文案仅作展示。
+ */
+test("F34：审批管道改写成功文案后 jobId 仍可取回（不再正则反解 summary）", async () => {
+	const { registry, dir, scopeRef } = makeRegistry();
+	const result = await registry.submit({
+		command: "sleep 1",
+		scope: SCOPE_A,
+		workspaceRoot: dir,
+		invokeSubmit: async ({ execute }) => {
+			// 审批管道形态：summary 由管道改写（不含原文案措辞），模拟文案漂移。
+			const out = await execute();
+			return { callId: "call-f34", status: "succeeded", summary: `后台命令已受理（回执 ${out.text.length} 字）` };
+		},
+	});
+	assert.ok(result.ok, `文案改写不得致作业注册失败：${!result.ok && "reason" in result ? result.reason : ""}`);
+	if (!result.ok) {
+		rmSync(dir, { recursive: true, force: true });
+		return;
+	}
+	assert.match(result.jobId, /^job_/);
+	// OP-4 审计映射仍补记（list 可见 submit=call-f34 前缀）。
+	assert.match(registry.list(scopeRef(SCOPE_A)), /submit=call-f34/);
+	registry.stop(result.jobId, scopeRef(SCOPE_A));
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -199,6 +229,55 @@ test("作业元数据 24h 保留（惰性清理）；jobs 目录存在（落盘 
 	assert.ok(existsSync(outPath));
 	// jobs 目录在 tmp 清理范围内（路径约定）。
 	assert.ok(readdirSync(path.join(dir, "tmp", "jobs")).includes(`${started.jobId}.out`));
+	rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * F28（BRD-047 性能组）：环形缓冲 append 路径缺陷形态 = 每 chunk 全量
+ * `Buffer.concat([ring, chunk])`——高频小 chunk 输出（编译/进度类作业）下 O(事件数×容量)
+ * 拷贝，Pi 单核跑满。修复契约：预分配固定容量 + 写入偏移轮转，append 只搬运新 chunk。
+ *
+ * 判据形态：以 Buffer.concat 计数替代耗时断言——高频小 chunk 经真实管道不可稳定复现
+ * （管道会把快写合并成大 chunk），分配形态计数能稳定区分新旧实现；同时锁定读出口径
+ * （环形窗口直读 / close 回退发布字节）逐字节不变——这是性能重构不是行为修改。
+ */
+test("F28：环形缓冲 append 零全量 concat（预分配+轮转）；读出口径逐字节不变", async (t) => {
+	const { registry, dir, scopeRef } = makeRegistry({ ringBytes: 8 * 1024, spill: false });
+	const owner = scopeRef(SCOPE_A);
+	const originalConcat = Buffer.concat;
+	let concatCalls = 0;
+	const bufferLike = Buffer as unknown as { concat: (list: readonly Uint8Array[], totalLength?: number) => Buffer };
+	bufferLike.concat = (list, totalLength) => {
+		concatCalls += 1;
+		return originalConcat(list, totalLength);
+	};
+	let restored = false;
+	const restore = (): void => {
+		if (restored) return;
+		restored = true;
+		bufferLike.concat = originalConcat;
+	};
+	t.after(restore);
+	const started = await registry.submit({ command: "echo ring-f28-probe", scope: SCOPE_A, workspaceRoot: dir });
+	assert.ok(started.ok);
+	if (!started.ok) return;
+	await registry.wait(started.jobId, owner, 10_000);
+	restore();
+	// 缺陷判据：append 路径应零 Buffer.concat（预分配轮转后 chunk 直写环形缓冲）。
+	assert.equal(concatCalls, 0, `环形缓冲 append 路径出现 ${concatCalls} 次 Buffer.concat——每 chunk 全量 concat 缺陷形态仍在（O(事件数×容量)），应改预分配+偏移轮转`);
+	// 读出口径不变（spill 关 → log 直读环形窗口）：输出原文可读。
+	const page = registry.log(started.jobId, owner);
+	assert.ok(!("error" in page));
+	if (!("error" in page)) assert.match(page.text, /ring-f28-probe/);
+	// close 回退发布口径不变：.out 不可读（删除模拟落盘失败）→ 回退环形缓冲，字节 = 输出全集。
+	rmSync(path.join(dir, "tmp", "jobs", `${started.jobId}.out`), { force: true });
+	const published: Buffer[] = [];
+	const closed = registry.close(started.jobId, owner, (content, ref) => {
+		published.push(content);
+		return `artifact-${ref}`;
+	});
+	assert.match(closed, /授权产物/);
+	assert.equal(published[0]?.toString(), "ring-f28-probe\n", "close 回退环形缓冲发布的字节必须与输出全集一致");
 	rmSync(dir, { recursive: true, force: true });
 });
 

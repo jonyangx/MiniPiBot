@@ -15,6 +15,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+// F10（BRD-048）：信号转发/退出码映射收敛到 forward-signals.mjs 单一逻辑源（bin shim 同源）。
+// 与 shim 的有意差异：shim 在 child 被信号杀死后对自身 re-raise（生命周期复刻 CLI，父进程
+// 见信号死法）；dev 是开发便利 wrapper——以 signalExitCode 的 128+n 码正常退出，不 re-raise。
+// SIGHUP 143→129 / SIGBREAK 143→149 是 F10 的行为修正（对齐 128+n 全表，此前仅 130/143 两类）。
+import { FORWARDED_SIGNALS, forwardSignals, signalExitCode } from "./forward-signals.mjs";
 
 const win32 = process.platform === "win32";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -99,16 +104,12 @@ if (needRuntime && !fs.existsSync(path.join(stateDir, "runtime", "current"))) {
 const child = spawn(process.execPath, [path.join(R, "bin", "minipibot.js"), ...cliArgs], {
 	cwd: R, env, stdio: "inherit",
 });
-for (const sig of ["SIGTERM", "SIGINT", "SIGBREAK", "SIGHUP"]) {
-	process.on(sig, () => {
-		try { child.kill(sig); } catch { /* already exited */ }
-	});
-}
+forwardSignals(child, FORWARDED_SIGNALS);
 child.on("error", (err) => {
 	console.error("dev: 启动失败:", err.message);
 	process.exit(1);
 });
 child.on("exit", (code, signal) => {
-	if (signal) process.exit(signal === "SIGINT" ? 130 : 143);
+	if (signal) process.exit(signalExitCode(signal));
 	process.exit(code ?? 0);
 });

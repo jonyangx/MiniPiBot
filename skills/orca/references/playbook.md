@@ -40,6 +40,7 @@ terminal wait --terminal <h> --for tui-idle --timeout-ms 300000
 
 - `wait --for tui-idle`(或 `exit`)等命令跑完再读,避免读到半截输出;`--enter` 相当于替你敲回车。
 - serve 重启恢复的空壳 tab(`verdict: exited` / `ptyId: null`)可列不可写,可靠常驻终端见 SKILL.md「编排领域要点」。
+- **等待任务结果的有界模板**（BRD-044 B4）：`--wait` 被 orca_exec 拒收——确需在轮内等待时用 SKILL.md「有界等待」节的模板（窗口 ≤96s + 心跳 + 到期退出报现状），勿自写无界轮询（run_shell_script 预算 120s，超时即被强杀）。
 
 ## 浏览器三步循环:snapshot → act → snapshot
 
@@ -97,6 +98,20 @@ worktree rm --worktree <sel> --force      # 不可逆:看过 diff、任务确认
 1. worker 在隔离 worktree——ease 产物（BRD/docs/specs）落在 worktree 内，合并时随分支一并带回 ✓
 2. **澄清交互**：headless worker 无人值守——spec 明示「需澄清处按合理默认继续并在产出中标注假设」；重要决策点让 worker 用 `orchestration ask` 升级到协调者邮箱 → 宿主桥推企微 → 用户答复 → `reply --id` 转达（闭环既有通道）
 3. 插件升级两侧独立（沙箱 ~/.minipibot/.claude/plugins 与用户 ~/.claude/plugins 各自更新），版本可能漂移——任务对 skill 版本敏感时在 spec 里钉版本要求
+
+## 派发 spec 约定（BRD-044 C1/C2——同步/批量任务模板，环境类降级、决策类升级）
+
+派发同步类/批量类任务（拉取/同步/批量改写仓库）时，spec 开头固定带两步（单点成文于此；SKILL.md「编排领域要点」有互链提示）：
+
+1. **网络可达性预检（防网络半途死）**：先探测各 origin 可达——浅探测带超时上限（如 `git ls-remote <origin>` / 浅 fetch），不可达的直接标注 `unreachable` 并**跳过该 origin，不中途提问**；产出中汇总各 origin 的可达结论。**环境类不可达 = 降级标注跳过；只有重要决策点才经 `orchestration ask` 升级提问**（与「澄清交互」纪律并列——环境类与决策类拆开，网络半途死不再卡在提问态）。
+2. **换行符噪音判别（防 CRLF 虚惊）**：同步/批量任务遇报大量差异的「脏」仓库，先做 `git diff --ignore-all-space --stat` 判别换行符噪音与真实冲突，再决定同步策略；判别结论进产出（正例固化：503 个文件 CRLF 虚惊用 `--ignore-all-space` 排除噪音）。
+
+示例 spec 模板开头（可照抄）：
+```text
+【前置】先探测各 origin 可达（git ls-remote，每 origin 超时 ≤10s）；不可达的标注 unreachable 跳过、产出中汇总结论，不中途提问。
+对报大量差异的仓库先 git diff --ignore-all-space --stat 区分换行符噪音与真实冲突，再定同步策略。
+【任务】<正文…>
+```
 
 ## 开发任务闭环(feature 分支 → 人审 → 合并推送)
 

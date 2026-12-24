@@ -33,7 +33,7 @@ interface Harness {
 	requests: Array<{ binding: { approvalId: string }; approve: (scope: "once" | "session" | "always") => Promise<unknown>; display: string }>;
 }
 
-function setup(configServers: Record<string, unknown>, opts?: { maxInFlight?: number; breaker?: TurnToolBreaker; approvalChannel?: boolean }): Harness {
+function setup(configServers: Record<string, unknown>, opts?: { maxInFlight?: number; breaker?: TurnToolBreaker; approvalChannel?: boolean; now?: () => number }): Harness {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-mcp-"));
 	writeFileSync(path.join(dir, "config.json"), JSON.stringify({ mcp: { enabled: true, maxInFlight: opts?.maxInFlight ?? 4, servers: configServers } }), { mode: 0o600 });
 	const audit = new ToolAuditStore({ stateDir: dir });
@@ -59,6 +59,7 @@ function setup(configServers: Record<string, unknown>, opts?: { maxInFlight?: nu
 		}),
 		...(opts?.breaker ? { breaker: opts.breaker } : {}),
 		...(opts?.maxInFlight !== undefined ? { maxInFlight: opts.maxInFlight } : {}),
+		...(opts?.now ? { now: opts.now } : {}),
 	});
 	const pi = fakePi();
 	// SAFETY: guard.factory 为纯函数形态的 InlineExtension（createMcpGuard 内构造并 cast）。
@@ -238,6 +239,36 @@ test("守卫：单轮熔断（第 21 次不启动返引导）与在途并发上�
 	assert.equal(after, undefined, "在途递减后可再次调用");
 	rmSync(h.stateDir, { recursive: true, force: true });
 	rmSync(h2.stateDir, { recursive: true, force: true });
+});
+
+test("F44：armed 武装表过期绑定回收——批准后未重发的条目按 expires 清理，不滞留进程生命周期", async () => {
+	const t0 = 1_700_000_000_000;
+	let clock = t0;
+	const h = setup(SERVERS, { now: () => clock });
+	const inputA = { doc: "a.md", content: "hello" };
+	const inputB = { doc: "b.md", content: "world" };
+	// 两条 write 均出卡并批准，批准后都不重发（缺陷形态：armed 条目滞留进程生命周期）。
+	await h.fire("tool_call", { type: "tool_call", toolName: "mcp__writer__write_doc", toolCallId: "w1", input: inputA });
+	await h.requests.at(-1)!.approve("once");
+	await h.fire("tool_call", { type: "tool_call", toolName: "mcp__writer__write_doc", toolCallId: "w2", input: inputB });
+	await h.requests.at(-1)!.approve("once");
+	assert.equal(h.requests.length, 2, "两条审批卡");
+	// TTL 窗口内重发 A：armed 恰一次放行（既有 armed-retry 语义不回归）。
+	clock = t0 + 60_000;
+	const pass = await h.fire("tool_call", { type: "tool_call", toolName: "mcp__writer__write_doc", toolCallId: "w3", input: inputA });
+	assert.equal(pass, undefined, "TTL 内 armed 重发放行");
+	await h.fire("tool_result", { type: "tool_result", toolName: "mcp__writer__write_doc", toolCallId: "w3", content: [{ type: "text", text: "written" }], isError: false });
+	// 超 TTL（缺省 5 分钟）：B 的批准始终未被消费。任意后续 mcp tool_call 触发惰性清扫。
+	clock = t0 + 400_000;
+	const read = await h.fire("tool_call", { type: "tool_call", toolName: "mcp__readonly__read_doc", toolCallId: "r1", input: {} });
+	assert.equal(read, undefined);
+	// 原样重发 B：过期绑定已被回收 → 全新审批卡
+	// （缺陷形态：陈旧绑定拦「批准已超时失效」文案、不出新卡——条目滞留的证据）。
+	const before = h.requests.length;
+	const resend = await h.fire("tool_call", { type: "tool_call", toolName: "mcp__writer__write_doc", toolCallId: "w4", input: inputB }) as { block: boolean };
+	assert.equal(resend.block, true);
+	assert.equal(h.requests.length, before + 1, "过期 armed 已按 expires 回收：重发走全新出卡而非陈旧超时拦阻");
+	rmSync(h.stateDir, { recursive: true, force: true });
 });
 
 test("守卫诊断：deferredToolNames/canActivate/activeToolNames/serversStatus", async () => {

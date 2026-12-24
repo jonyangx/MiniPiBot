@@ -1,9 +1,7 @@
 import path from "node:path";
-import { createBotRuntime, createOneShotAsk, isFailoverModel } from "../agent/session.ts";
+import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
-import { WeComBotClient } from "../channel/wecom.ts";
-import { buildChatToolset, configuredModelList, createChatResource, createCodingBashGate, trustFor } from "../chat/assembly.ts";
-import { correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
+import { buildChatToolset, createCodingBashGate } from "../chat/assembly.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { ClarifyService } from "../chat/clarify.ts";
@@ -12,18 +10,16 @@ import { TaskInteractionStore } from "../chat/task-interaction.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
 import { MemoryCandidates } from "../chat/memory-candidates.ts";
 import { MemoryHistory } from "../chat/memory-history.ts";
-import { resolveVisionModel } from "../chat/model-roles.ts";
 import { Postmortem } from "../chat/postmortem.ts";
-import { ChatRouter } from "../chat/router.ts";
+import type { ChatRouter } from "../chat/router.ts";
 import { SessionIndexStore } from "../chat/session-index.ts";
-import { recordTurnFailure, SelfReflection } from "../chat/self-repair/reflection.ts";
+import { SelfReflection } from "../chat/self-repair/reflection.ts";
 import { ICON, icon } from "../chat/ui.ts";
 import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
-import { ShellTaskReflection, taskReflectionExtras } from "../chat/task-reflection.ts";
+import { ShellTaskReflection } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
-import { orcaStatusLine } from "../ops/orca-status.ts";
 import { ActiveCodingTracker, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
@@ -32,23 +28,22 @@ import { pairedAdmins } from "../config/pairing.ts";
 import type { GatewayHandle } from "../gateway/index.ts";
 import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
+import { LruMap } from "../infra/lru-map.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
-import { CodingWorkspace } from "../infra/workspaces.ts";
-import { backendStatusLine } from "../../tools/coding-backend.ts";
-import { sandboxStatusLine } from "../../tools/coding-sandbox.ts";
 import { surveyBootState, writeBootReady } from "./boot-recovery.ts";
 import { startControlChannel } from "./control-channel.ts";
-import { platformLine } from "./doctor.ts";
 import { fireHooks, hooksPath, loadHooks, type HookPayload } from "./hooks.ts";
 import { readAppVersion, sourceUpdateDeps, type OpsDeps } from "./ops.ts";
 import { withRuntimeLock } from "./pi-runtime.ts";
-import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
+import { beginRun, markUncleanShutdown } from "./recovery.ts";
 import { GovernanceStore, IssueStore, readTransaction } from "./self-repair-store.ts";
 import { buildApprovalStack } from "./serve-approval.ts";
-import { shutdownCodingJobs } from "../../tools/job-process.ts";
+import { buildWeComChannel } from "./serve-channel.ts";
+import { buildChatRouter } from "./serve-router.ts";
+import { buildShutdown } from "./serve-shutdown.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
-import { clearPidFile, readPidEntry, recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript, writePidFile } from "./service.ts";
+import { recordServiceDeployment, resolveRestartStrategy, spawnRestart, spawnRestartScript, writePidFile } from "./service.ts";
 import { confirmPendingUpdateBoot, rollbackPendingUpdateBoot } from "./update-recovery.ts";
 
 let activeConfig: AppConfig | undefined;
@@ -100,50 +95,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const runtime = await createBotRuntime(config, process.env[`${config.modelProvider.toUpperCase()}_API_KEY`]);
 	log.info("[model] selected", `${runtime.model.provider}/${runtime.model.id}`);
 	const toolset = buildChatToolset(config);
-	// 更新候选启动验证需等通道认证就绪再 confirm 事务（认证失败/超时 → 回滚）；
-	// 自修重启握手 / 回滚告警推送也复用通道认证状态（防未认证即写 boot-ready 或推送被静默丢弃）。
-	let authenticated: (() => void) | undefined;
+	// F17（BRD-048）：通道装配（认证/就绪脚手架 + WeComBotClient）拆至 serve-channel.ts；
+	// 晚绑定依赖（候选态 / shutdown / 恢复审批推送）回调期才可得，以 getter 注入。
 	let notifyRecoveredApprovals: (() => Promise<void>) | undefined;
-	let authenticationFailed: ((error: Error) => void) | undefined;
-	let resolveChannelReady: ((ready: boolean) => void) | undefined;
-	const channelReady = enabled ? new Promise<boolean>((resolve) => {
-		resolveChannelReady = resolve;
-	}) : undefined;
-	const waitForChannelReady = channelReady ? (timeoutMs: number): Promise<boolean> => {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<boolean>((resolve) => {
-			timer = setTimeout(() => resolve(false), timeoutMs);
-			timer.unref?.();
-		});
-		return Promise.race([channelReady, timeout]).finally(() => {
-			if (timer) clearTimeout(timer);
-		});
-	} : undefined;
-	const authentication = enabled && candidateStateDir ? new Promise<void>((resolve, reject) => {
-		authenticated = resolve;
-		authenticationFailed = reject;
-	}) : undefined;
-	// Authentication can fail before the rest of startup reaches the readiness check.
-	void authentication?.catch(() => {});
 	let requestShutdown: ((signal: string, code?: number) => void) | undefined;
-	const client = enabled ? new WeComBotClient({
-		botId,
-		secret,
-		onAuthenticated: () => {
-			resolveChannelReady?.(true);
-			authenticated?.();
-			void notifyRecoveredApprovals?.();
-		},
-		onFatal: () => {
-			resolveChannelReady?.(false);
-			const reason = "企业微信连接终止";
-			if (candidateStateDir) {
-				authenticationFailed?.(new Error(reason));
-				void serveFatal(new Error(reason));
-			} else if (requestShutdown) requestShutdown(reason, 1);
-			else void serveFatal(new Error(reason));
-		},
-	}) : null;
+	const { client, resolveChannelReady, waitForChannelReady, authentication, authenticationFailed } = buildWeComChannel({
+		config,
+		getCandidateStateDir: () => candidateStateDir,
+		getRequestShutdown: () => requestShutdown,
+		getNotifyRecoveredApprovals: () => notifyRecoveredApprovals,
+		serveFatal,
+	});
 	const scriptGuards = { sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny };
 
 	const hookFile = hooksPath(config.stateDir);
@@ -298,7 +260,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// BRD-017 R2：会话元数据派生索引（JSONL 正本不动；usage/血缘每轮进内存，sweeper 节流 flush）。
 	const sessionIndex = new SessionIndexStore({ stateDir: config.stateDir });
 	const memoryHistory = config.memoryHistory ? new MemoryHistory(config.stateDir) : undefined;
-	const memoryAdmins = new Map<string, Promise<MemoryAdmin>>();
+	const memoryAdmins = createMemoryAdminCache();
 	const memoryAdminFor = (chatKey: string): Promise<MemoryAdmin> => {
 		let admin = memoryAdmins.get(chatKey);
 		if (!admin) {
@@ -354,6 +316,12 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// 优先推回发起任务的管理员单聊 originChatKey，缺省回落 orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID；
 	// 澄清/升级/agentWait 推送成功后经 router.note 回注主会话上下文（免用户催促重新拉取）。
 	let routerRef: ChatRouter | undefined;
+	// BRD-043 R4：orca 派发预评估（一次性无工具 LLM；config.orca.preflight 热键 getter 现读——
+	// 未启用时零调用零会话创建）。
+	const { createOrcaPreflight } = await import("../chat/orca-preflight.ts");
+	const orcaPreflight = createOrcaPreflight(createOneShotAsk(config, runtime, { workload: "background" }));
+	const orcaPreflightAsk = (spec: string, agent: string | undefined) =>
+		config.orcaPreflight ? orcaPreflight(spec, agent) : Promise.resolve(undefined);
 	const orcaNotifyChatid = config.orca.bridgeNotifyChatid || config.wecom.notifyChatid;
 	// BRD-041：即使未配置全局默认 notifyChatid，只要启用桥且有企微通道就启动（支持按任务 originChatKey 回推发起单聊）。
 	const orcaBridge = client
@@ -365,6 +333,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				return client.pushMarkdown(dest, text);
 			},
 			onCardPushed: ({ chatKey, summary }) => { routerRef?.note(chatKey, summary); },
+			// BRD-043 R8③：终态结算回注发起会话（compact 摘要里的「进行中」叙述被显式最新事实覆盖）。
+			onSettled: ({ chatKey, dispatchId, verdict, title }) => {
+				routerRef?.note(chatKey, `[orca] 任务${verdict === "ok" ? "完成" : "失败"}（dispatchId ${dispatchId.slice(0, 20)}）${title ? `「${title.slice(0, 40)}」` : ""}——此为最新终态事实，此前叙述如有「进行中」旧口径以本条为准。`);
+			},
 		})
 		: null;
 	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但企微通道不可用，桥未启动");
@@ -382,113 +354,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
-	const router: ChatRouter = new ChatRouter({
-		ttlMs: config.sessionIdleTtlMs,
-		maxActiveSessions: config.maxActiveSessions,
-		queueMax: config.queueMax,
-		timeoutMs: config.turnTimeoutMs,
-		codingTimeoutMs: config.codingTimeoutMs,
-		modelRuntime: runtime.modelRuntime,
-		// 故障转移虚拟模型（BRD-020）：注册后进 /models 列表、/model 可切回
-		//（显式 /model 切到物理模型即绕过转移；runtime.model 即注册产物，未注册不加）。
-		configuredModels: () => {
-			const list = configuredModelList(config);
-			return isFailoverModel(runtime.model)
-				? [...list, { provider: "minipibot", id: "failover" }]
-				: list;
-		},
-		resolveVisionModel: () => resolveVisionModel(config, runtime.modelRuntime),
-		// /status Model 行：failover 虚拟模型的主/回退展示名（注册点解析；未注册不注入）。
-		statusModels: runtime.failover ? () => runtime.failover : undefined,
-		commands: [
-			...defaultCommands(), pairingCommand(config),
-			skillCommand(skillReflection, config, skillEvolution, approvalGate),
-			correctionCommand(corrections), evolutionCommand(config, taskReflectionExtras(taskReflection)),
-			...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : []),
-		],
-		sessionMaxBytes: config.sessionMaxBytes,
-		platformStatus: () => (client ? client.statusLabel() : "无（离线模式 MINIPIBOT_WECOM_ENABLED=0）"),
-		appVersion: () => appVersion,
-		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
-		onStop: (chatKey) => { approvalEnvelopes?.void(chatKey); },
-		onTurnResult: (chatKey, input, reason, errorMessage) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason, errorMessage); },
-		onTurnUsage: (chatKey, usage, model) => sessionIndex.recordUsage(chatKey, usage, model),
-		sessionUsage: (chatKey) => sessionIndex.peek(chatKey),
-		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
-		pendingNotice: (key) => approvalGate?.describePending(key),
-		platformLine: () => platformLine(config),
-		sandboxStatus: () => sandboxStatusLine(config),
-		backendStatus: () => backendStatusLine(config),
-		taskStatus: () => workOrders?.statusLine() ?? "未启用（需企微通道 + 审批模式）",
-		orcaStatus: () => orcaStatusLine(config),
-		codingStatus: (chatKey) => codingTracker.statusLine(chatKey),
-		selfRepairStatus: () => selfRepair?.statusLine() ?? (config.selfRepair.enabled ? "反思启用、修复未启用（需企微通道 + 审批模式）" : "未启用（MINIPIBOT_SELF_REPAIR=1 开启）"),
-		gatewayStatus: () => gatewayHandle?.statusLine() ?? "未启用",
-		approvals: (key) => {
-			if (!approvalGate && !approvalEnvelopes && !approvalRules) return undefined;
-			const parts: string[] = [];
-			const pending = approvalGate?.pendingCount(key) ?? 0;
-			if (pending) parts.push(`${pending} 项待批（/approve <编号> 或 /approve all）`);
-			const envelope = approvalEnvelopes?.describe(key);
-			if (envelope) parts.push(envelope);
-			const ruleCount = approvalRules?.list().length ?? 0;
-			if (ruleCount) parts.push(`放行规则 ${ruleCount} 条（/approvals rules）`);
-			return parts.length ? parts.join(" · ") : undefined;
-		},
-		memoryHistory: memoryHistory ? {
-			search: (key, keyword, range) => memoryHistory.search(key, keyword, range),
-			status: () => memoryHistory.status(),
-			clear: (key) => memoryHistory.clear(key),
-			clearAll: () => memoryHistory.clearAll(),
-		} : undefined,
-		invalidateHistory: memoryHistory ? (key) => memoryHistory.clear(key) : undefined,
-		memoryCandidates: memoryCandidates.enabled() ? {
-			list: (key) => memoryCandidates.list(key),
-			accept: (key, id, edited) => memoryCandidates.accept(key, id, edited),
-			reject: (key, id) => memoryCandidates.reject(key, id),
-			invalidateChat: (key) => memoryCandidates.invalidateChat(key),
-		} : undefined,
-		create: (key, meta) => {
-			const trust = trustFor(meta, config);
-			lastTrust.set(key, trust);
-			const workspace = new CodingWorkspace(config, key);
-			registerWorkspace(key, workspace);
-			return createChatResource(config, runtime, {
-				key, meta, trust, toolset, workspace, approvalGate, skillReflection,
-				evolution: skillEvolution,
-				shellTaskStore,
-				// BRD-034：引擎交互澄清（ask_user 卡片 + 同步等待；无推送通道时服务自报不可用）。
-				clarify,
-				// BRD-040 R1/R7：在途编码任务实时注册表 + 后台主动推送回调。
-				codingTracker,
-				codingPush,
-				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
-				correctionLearning: corrections,
-				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
-				envelopes: approvalEnvelopes,
-				rules: approvalRules,
-				// BRD-038/041：orca 变更派发注记 → 桥发现窗口 + 记录发起单聊 + 短期加频核查。
-				orcaMutationNote: orcaBridge ? (_sub, chatKey) => orcaBridge.noteMutation(chatKey) : undefined,
-				onSessionRotate: (chatKey) => sessionIndex.recordLineage(chatKey, "rotate"),
-				workflowManager: { manage: (scope, input) => workflowManager.manage(scope, input as never) },
-				panelPush: client ? (chatKey, text) => {
-					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
-					return undefined;
-				} : undefined,
-				// BRD-027：经验候选就绪推送（与记忆候选同款通道形态）。
-				experienceNotify: client ? (chatKey, text) => {
-					if (chatKey.includes(":u:")) return client.pushMarkdown(chatKey.slice(chatKey.indexOf(":u:") + 3), text);
-					return undefined;
-				} : undefined,
-				mediaTransport: client ? {
-					uploadMedia: (buffer, mediaType, filename) => client.uploadMedia(buffer, mediaType, filename),
-					sendMedia: (chatid, mediaType, mediaId) => client.sendMediaMessage(chatid, mediaType, mediaId),
-					resolveTarget: (chatKey) => client.resolveDeliveryTarget(chatKey),
-				} : undefined,
-				deliveryGuard: () => trustFor({ isGroup: false, fromUserid: meta.fromUserid }, config) === "admin",
-				resolveAttachmentImage: (chatKey, id) => inbox?.resolveImage(chatKey, id),
-			});
-		},
+	// F17（BRD-048）：主路由装配拆至 serve-router.ts（依赖显式传参）；gateway/inbox
+	// 在 router 装配时尚不存在，以 getter 回调期现读（原闭包读 let 同语义）。
+	const router = buildChatRouter({
+		config, runtime, appVersion, client, emitHook,
+		approvalGate, approvalEnvelopes, approvalRules, registerWorkspace,
+		workOrders, selfRepair,
+		corrections, skillReflection, skillEvolution, taskReflection, shellTaskStore,
+		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
+		codingTracker, codingPush, orcaBridge, orcaPreflightAsk, workflowManager,
+		gatewayStatusLine: () => gatewayHandle?.statusLine() ?? "未启用",
+		resolveAttachmentImage: (chatKey, id) => inbox?.resolveImage(chatKey, id),
 	});
 	routerRef = router;
 
@@ -546,101 +422,18 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// 关停最后一刻仅当条目仍是自己的才摘除（见 shutdown 内 removeOwnPidEntry）。
 	if (controlChannel) writePidFile(config, process.pid);
 
-	const shutdown = (signal: string, code = 0): void => {
-		if (stopping) return;
-		stopping = true;
-		resolveChannelReady?.(false);
-		// pid 文件最后一刻才摘除：优雅关停链最长 120s，期间进程还活着——提前摘会让并发的
-		// restart 误判“未在运行”再起一个实例（与在退实例冲突）。仅当条目仍是自己的才动，
-		// 被更新版/新实例覆盖时不误删。
-		const removeOwnPidEntry = (): void => {
-			try {
-				if (readPidEntry(config)?.pid === process.pid) clearPidFile(config);
-			} catch { /* 尽力 */ }
-		};
-		log.info(`[minipibot] ${signal}, shutting down`);
-		scheduler.stop();
-		shutdownCodingJobs(config);
-		clearInterval(sweeper);
-		orcaBridge?.stop();
-		codingWatcher?.stop();
-		for (const active of codingTracker.listAll()) {
-			codingTracker.abort(active.taskId, active.chatKey);
-		}
-		try { controlChannel?.close(); } catch (error) { log.debug(`[minipibot] 控制通道关闭失败（多为已关）：${(error as Error).message}`); }
-		const approvalShutdown = approvalGate?.close();
-		const chatShutdown = router.disposeAll()
-			.then(() => memoryCandidates.idle())
-			.finally(async () => {
-				try { await skillReflection.waitForBuilds(); }
-				finally {
-					// 在途运维操作（重启器）跑完再停通道——回复后动作不丢。
-					await Promise.all(opsInFlight);
-					client?.stop();
-				}
-			});
-		// 关停组件登记：看门狗超时时报出仍挂起的组件名（卡点自诊断）。
-		const pending = new Map<string, Promise<unknown>>();
-		const track = (name: string, p: unknown): void => {
-			if (!p || typeof (p as { then?: unknown }).then !== "function") return; // 同步 close（void）不登记
-			const promise = p as Promise<unknown>;
-			pending.set(name, promise);
-			promise.then(() => { if (pending.get(name) === promise) pending.delete(name); }, () => { if (pending.get(name) === promise) pending.delete(name); });
-		};
-		track("chat/router+memory", chatShutdown);
-		track("session-index", chatShutdown.then(() => sessionIndex.flush()));
-		// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
-		track("inbox", inbox?.close());
-		track("gateway", gatewayHandle?.close());
-		track("approval", approvalShutdown);
-		track("approval-stats", approvalStats?.close());
-		track("work-orders", workOrders?.close());
-		track("self-repair", selfRepair?.close());
-		track("workflows", workflows?.close());
-		track("workflow-manager", workflowManager.close());
-		// BRD-030：先中止在途修订分析，再等待其结算——关停等待不丢尾巴。
-		track("skill-evolution", skillEvolution.close());
-		track("jobs-in-flight", Promise.all([...jobsInFlight].map((p) => p.catch(() => {}))));
-		void Promise.allSettled([
-			chatShutdown,
-			// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
-			chatShutdown.then(() => sessionIndex.flush()).catch(() => {}),
-			inbox?.close(),
-			gatewayHandle?.close(),
-			approvalShutdown,
-			approvalStats?.close(),
-			workOrders?.close(),
-			selfRepair?.close(),
-			workflows?.close(),
-			workflowManager.close(),
-			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
-			...[...jobsInFlight].map((p) => p.catch(() => {})),
-		]).then((settled) => {
-			clearTimeout(shutdownWatchdog);
-			const failure = settled.find((result) => result.status === "rejected");
-			if (failure) log.error("[minipibot] shutdown failed:", failure.reason);
-			if (failure || code) markUncleanShutdown(config, failure ? "shutdown failed" : signal);
-			else markCleanShutdown(config, signal);
-			log.info("[minipibot] stopped");
-			log.close();
-			removeOwnPidEntry();
-			process.exit(failure ? 1 : code);
-		});
-		// 防僵尸看门狗：优雅关停链中任一 promise 挂起会让进程带着 stopping=true 存活——
-		// WS 未关，每条消息都回复「服务正在关闭」（2026-12 设备实发）。30s 先诊断（打挂起组件），
-		// 120s 强制退出（对齐重启器 130s SIGKILL 死线，在其之前先行落位；应用按崩溃容忍设计，
-		// 会话可从 JSONL 恢复）。强制退出按意图关停记 clean，真实卡点经 warn 留痕。
-		const shutdownWatchdog = setTimeout(() => {
-			log.warn("[minipibot] 优雅关停存在挂起组件", { pending: [...pending.keys()] });
-		}, 30_000);
-		setTimeout(() => {
-			log.warn("[minipibot] 优雅关停超时（120s），强制退出", { pending: [...pending.keys()] });
-			try { markCleanShutdown(config, signal); } catch { /* 尽力落位 */ }
-			removeOwnPidEntry();
-			log.close();
-			process.exit(0);
-		}, 120_000);
-	};
+	// F17（BRD-048）：优雅关停装配拆至 serve-shutdown.ts（组件停序/登记/落位逐字迁移）；
+	// 关停旗 stopping 归本函数持有（restart / inbound isStopping / 候选确认同读），getter 注入。
+	const shutdown = buildShutdown({
+		config,
+		isStopping: () => stopping,
+		beginStopping: () => { stopping = true; },
+		resolveChannelReady,
+		scheduler, sweeper, orcaBridge, codingWatcher, codingTracker, controlChannel,
+		approvalGate, approvalStats, workOrders,
+		router, memoryCandidates, skillReflection, opsInFlight, client, inbox,
+		gatewayHandle, selfRepair, workflows, workflowManager, skillEvolution, jobsInFlight, sessionIndex,
+	});
 	requestShutdown = shutdown;
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
@@ -728,4 +521,26 @@ export async function serveFatal(err: unknown): Promise<void> {
 	if (activeConfig) markUncleanShutdown(activeConfig, "fatal startup/runtime error");
 	log.close();
 	process.exit(1);
+}
+
+/**
+ * memoryAdmins 缓存上界（F19/BRD-048）：chatKey → Promise<MemoryAdmin> 的进程内缓存帽。依据：
+ * - 下界：不低于缺省并发会话帽（maxActiveSessions=16）——活跃会话的 admin 永不驱逐是行为底线；
+ * - 量级：对齐同库进程内有界缓存先例的保守档（wecom msgid 去重 LRU=512），覆盖长 uptime
+ *   下不活跃单聊的合理重访密度；
+ * - 驱逐安全：MemoryAdmin 不持独占资源，createMemoryAdmin 重建即 loadFromDisk 从盘恢复
+ *   （MEMORY.md/USER.md 是唯一真值源），驱逐只是一次重建成本；
+ * - 最坏情形收敛：公网 bot 被大量一次性单聊刷屏时，缓存收敛于 256 × 单会话记忆条目内存
+ *   （store charLimit 封顶），而非随 chatKey 数线性无界。
+ */
+export const MEMORY_ADMIN_CACHE_CAP = 256;
+
+/**
+ * memoryAdmins 缓存构造缝（回归测试入口）。选型 LRU 上限而非 sweeper 淘汰：访问点是
+ * 「每轮答复 memoryCandidates.observe 命中 persist 时 get / miss 才 set」，近期度隐含在
+ * 访问序里（Map 插入序 + get 命中重插即天然 LRU，零定时器）；sweeper 淘汰则需要另立
+ * TTL 语义，与现有访问模式不匹配。
+ */
+export function createMemoryAdminCache(cap: number = MEMORY_ADMIN_CACHE_CAP): Map<string, Promise<MemoryAdmin>> {
+	return new LruMap(cap);
 }

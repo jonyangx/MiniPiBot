@@ -12,6 +12,7 @@ import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../f
 import { Out, renderRows } from "../output.ts";
 import { ICON } from "../../chat/ui.ts";
 import type { AppConfig } from "../../config/config.ts";
+import { writeJsonAtomic } from "../../config/config-files.ts";
 import {
 	addJob,
 	addProvider,
@@ -181,7 +182,6 @@ async function runJobNow(config: AppConfig, name: string | undefined, notify: bo
 		return { summary: `【${job.name}】${text}` };
 	} finally {
 		await session.dispose();
-		if (notify) process.exit(EXIT.ok); // 推送通道的 socket 不阻塞 CLI 退出
 	}
 }
 
@@ -365,7 +365,9 @@ export function readWorkspaces(stateDir: string): Record<string, string> {
 
 function writeWorkspaces(stateDir: string, workspaces: Record<string, string>): void {
 	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-	fs.writeFileSync(path.join(stateDir, "workspaces.json"), `${JSON.stringify({ workspaces }, null, "	")}\n`, { mode: 0o600 });
+	// F35（BRD-048）：改走项目原子写单点（tmp + rename，0600）——裸 writeFileSync 直写
+	// 在写盘中断时留下截断 JSON 并破坏既有登记（其余状态文件均为原子写，此处是例外）。
+	writeJsonAtomic(path.join(stateDir, "workspaces.json"), { workspaces });
 }
 
 /** 全量安全校验后登记工作区（与 CodingWorkspace 同口径：绝对路径/realpath/不覆盖 HOME 与 stateDir/不嵌套/保留名）。 */
@@ -495,19 +497,56 @@ function runDomain(ctx: CliContext, name: string, dispatch: (config: AppConfig, 
 	}
 }
 
-/** R6.5 `job run` 异步包装：runJobNow 加载 ModelRuntime（heavy 语义），输出同 runDomain 口径。 */
+/**
+ * F22（BRD-046）：--notify 退出收口缝。结果/错误已先行输出、退出码已结算，此处先排空
+ * stdout（管道写是异步 flush，硬退出会截断已打印内容；上限兜底防对端不读悬挂）再硬退出
+ * ——WeCom SDK 长连 socket 不阻塞 CLI 退出的既有诉求保持。
+ */
+export async function drainCliOutput(
+	streams: Array<{ writableNeedDrain: boolean; once(ev: string, listener: () => void): unknown }> = [process.stdout, process.stderr],
+	limitMs = 1_000,
+): Promise<void> {
+	const pending = streams.filter((s) => s.writableNeedDrain);
+	if (!pending.length) return;
+	await new Promise<void>((resolve) => {
+		let left = pending.length;
+		const timer = setTimeout(resolve, limitMs);
+		timer.unref?.();
+		for (const s of pending) {
+			s.once("drain", () => {
+				left -= 1;
+				if (left <= 0) { clearTimeout(timer); resolve(); }
+			});
+		}
+	});
+}
+
+export async function exitAfterJobNotify(exitCode: number, exit: (code: number) => void = (code) => process.exit(code)): Promise<number> {
+	await drainCliOutput();
+	exit(exitCode);
+	return exitCode;
+}
+
+/** R6.5 `job run` 异步包装：runJobNow 加载 ModelRuntime（heavy 语义），输出同 runDomain 口径。
+ *  F22（BRD-046）：结果/错误先行输出、退出码先结算（catch 非零），--notify 硬退出收口
+ *  在输出与退出码之后——原 runJobNow finally process.exit 使结果不打印、错误被吞、退出码恒 0。 */
 async function runJobRun(ctx: CliContext): Promise<number> {
 	const out = new Out(ctx.io, ctx.flags);
+	const notify = ctx.args.includes("--notify");
+	let exitCode: number = EXIT.ok;
 	try {
 		const name = ctx.args.slice(1).find((a) => !a.startsWith("--"));
-		const result = await runJobNow(ctx.config, name, ctx.args.includes("--notify"));
-		if (ctx.flags.json) return out.json({ summary: result.summary });
-		out.line(result.summary);
-		return EXIT.ok;
+		const result = await runJobNow(ctx.config, name, notify);
+		if (ctx.flags.json) exitCode = out.json({ summary: result.summary });
+		else out.line(result.summary);
 	} catch (err) {
 		const message = (err as Error).message;
-		return out.error(`job 失败: ${message}`, message.startsWith("用法:") ? EXIT.usage : EXIT.error);
+		exitCode = out.error(`job 失败: ${message}`, message.startsWith("用法:") ? EXIT.usage : EXIT.error);
+	} finally {
+		// F22：notify 时输出已落、退出码已定——排空 stdout 后硬退出（socket 不阻塞退出）。
+		if (notify) await exitAfterJobNotify(exitCode);
 	}
+	return exitCode;
 }
 
 export const commands: CliCommand[] = [

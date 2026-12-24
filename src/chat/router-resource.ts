@@ -63,6 +63,13 @@ export interface OrcaCommandAccess {
 	help(): string;
 	status(): string;
 	tasks(arg: string): Promise<string>;
+	/** BRD-043 R2：僵死 worker 一键清理（复合宏：检测→abandon/stop/close→复验，一张审批卡）。 */
+	cleanup?(dispatchId: string): Promise<string>;
+	/**
+	 * BRD-043 R7①：读时对账（/orca status 与 tasks 渲染前触发桥轮询去抖——消灭「假在途 ≤1 拍」窗口；
+	 * serve 注入桥 readSync；未注入/未开桥时命令直接渲染状态文件快照）。
+	 */
+	readSync?(): Promise<void>;
 }
 export interface ChatResource {
 	session: TurnSession;

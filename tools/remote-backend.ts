@@ -1,5 +1,6 @@
 import { log } from "../src/infra/logger.ts";
 import { readRuntimeSection } from "../src/config/runtime-config.ts";
+import { containsPath } from "../src/infra/workspaces.ts";
 import { codingEnv, runProcess } from "./coding-exec.ts";
 import type { CodingExecutionBackend, CodingExecutionRunOptions } from "./coding-backend.ts";
 
@@ -9,7 +10,9 @@ import type { CodingExecutionBackend, CodingExecutionRunOptions } from "./coding
  * 门禁链在前（与既有执行后端正交性一致）：命令经 runCodingCommand 全链后进 backend.run——
  * 远端不改变任何批准语义。命令执行形态 = `ssh <host> "cd <authorizedDir> && <command>"`
  * （argv 组装不经本地 shell 解释；远端 shell 元字符按编码命令语义放行——门禁在前）。
- * 文件路由经 RemoteWorkspaceTransport（readFile/writeFile/list/stat——pi-coding.ts 注入点）。
+ * 文件路由经 RemoteWorkspaceTransport（readFile/writeFile/list/stat——pi-coding.ts 注入点）；
+ * BRD-047 F23/F24：目录与命令统一 shlex 单引号转义，transport 路径 containsPath(authorizedDir)
+ * 强制收口（越界拒绝）后再转义拼接——绝对逃逸路径与 `"`/`$` 元字符不再可达远端 shell。
  * 取消传播 = abort → 终止本地 ssh 客户端进程组（runProcess 内核）+ 远端命令 timeout 包装兜底。
  * 凭据零明文：identityFileEnv 只存 env 名引用（私钥文件由 ssh 进程自行读取）。
  * BR-005：连接失败/断连 → 该后端明确失败，local/wsl 0 次回退。
@@ -60,9 +63,18 @@ export function sshArgv(config: RemoteConfig, remoteCommand: string): string[] {
 	return argv;
 }
 
-/** 远端命令包装：timeout <n> bash -c 'cd <authorizedDir> && <command>'（远端 shell 超时兜底）。 */
+/** POSIX shlex 单引号转义（远端 login shell / bash -c 载荷共用；' → '\''）。 */
+function shquote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * 远端命令包装：timeout <n> bash -c 'cd <authorizedDir> && <command>'（远端 shell 超时兜底）。
+ * BRD-047 F23：authorizedDir 与 command 统一 shlex 单引号转义——目录含空格/单引号不再断引号
+ * （旧实现只转义 command，目录名元字符可逃逸单引号上下文注入额外命令）。
+ */
 export function remoteCommand(config: RemoteConfig, command: string, timeoutSeconds: number): string {
-	return `timeout ${Math.ceil(timeoutSeconds / 1000)} bash -c 'cd ${config.authorizedDir} && ${command.replaceAll("'", "'\\''")}'`;
+	return `timeout ${Math.ceil(timeoutSeconds / 1000)} bash -c ${shquote(`cd ${shquote(config.authorizedDir)} && ${command}`)}`;
 }
 
 export function createSshRemoteBackend(opts: {
@@ -97,9 +109,18 @@ export function createSshRemoteBackend(opts: {
 			return { exitCode: result.code };
 		},
 		transport(): RemoteWorkspaceTransport {
-			const readFile = async (remotePath: string): Promise<Buffer> => {
+			// BRD-047 F24：路径收口——相对路径解析到授权目录；绝对/.. 穿越越出授权目录即拒绝
+			// （旧实现 startsWith("/") 直接采信任意绝对路径，可读写远端任意文件）。
+			const resolveRemotePath = (remotePath: string): string => {
 				const resolved = remotePath.startsWith("/") ? remotePath : `${opts.config.authorizedDir}/${remotePath}`;
-				const result = await runner(sshArgv(opts.config, `cat "${resolved}"`), { timeoutMs: 15_000 });
+				if (!containsPath(opts.config.authorizedDir, resolved)) {
+					throw new Error(`远端路径越出授权目录，已拒绝：${remotePath.slice(0, 200)}`);
+				}
+				return resolved;
+			};
+			const readFile = async (remotePath: string): Promise<Buffer> => {
+				const resolved = shquote(resolveRemotePath(remotePath));
+				const result = await runner(sshArgv(opts.config, `cat ${resolved}`), { timeoutMs: 15_000 });
 				if (result.code !== 0) throw new Error(`远端读取失败（${resolved}）：${result.stderr.slice(0, 200)}`);
 				return Buffer.from(result.stdout, "utf8");
 			};
@@ -111,21 +132,21 @@ export function createSshRemoteBackend(opts: {
 				},
 				readFile,
 				writeFile: async (remotePath, content) => {
-					const resolved = remotePath.startsWith("/") ? remotePath : `${opts.config.authorizedDir}/${remotePath}`;
-					const result = await runner(sshArgv(opts.config, `tee "${resolved}" > /dev/null`), { timeoutMs: 15_000, stdin: content.toString("utf8") });
+					const resolved = shquote(resolveRemotePath(remotePath));
+					const result = await runner(sshArgv(opts.config, `tee ${resolved} > /dev/null`), { timeoutMs: 15_000, stdin: content.toString("utf8") });
 					if (result.code !== 0) throw new Error(`远端写入失败（${resolved}）：${result.stderr.slice(0, 200)}`);
 				},
 				list: async (remotePath) => {
-					const resolved = remotePath.startsWith("/") ? remotePath : `${opts.config.authorizedDir}/${remotePath}`;
-					const result = await runner(sshArgv(opts.config, `find "${resolved}" -maxdepth 1 -type f -o -type d | head -100`), { timeoutMs: 15_000 });
+					const resolved = shquote(resolveRemotePath(remotePath));
+					const result = await runner(sshArgv(opts.config, `find ${resolved} -maxdepth 1 -type f -o -type d | head -100`), { timeoutMs: 15_000 });
 					return result.stdout.split("\n").filter(Boolean).map((line) => {
 						const name = path.posix.basename(line);
 						return { name, type: "file" as const, size: 0 };
 					});
 				},
 				stat: async (remotePath) => {
-					const resolved = remotePath.startsWith("/") ? remotePath : `${opts.config.authorizedDir}/${remotePath}`;
-					const result = await runner(sshArgv(opts.config, `stat --format='%s %Y' "${resolved}" 2>/dev/null || echo ""`), { timeoutMs: 10_000 });
+					const resolved = shquote(resolveRemotePath(remotePath));
+					const result = await runner(sshArgv(opts.config, `stat --format='%s %Y' ${resolved} 2>/dev/null || echo ""`), { timeoutMs: 10_000 });
 					const match = result.stdout.trim().match(/^(\d+) (\d+)$/);
 					return match ? { size: Number(match[1]), mtime: Number(match[2]) * 1000 } : undefined;
 				},

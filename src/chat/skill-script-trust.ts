@@ -69,10 +69,17 @@ const PACKAGE_MAX_FILE_BYTES = 512 * 1024;
 const PACKAGE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
 /**
- * skill 整包指纹：递归收集 dir 下全部常规文件（相对路径 POSIX 分隔符，symlink 不跟随），
+ * skill 整包指纹：递归收集 dir 下全部**执行相关**常规文件（相对路径 POSIX 分隔符，symlink 不跟随），
  * 按相对路径排序后依次喂 sha256（`相对路径 \0 文件字节 \0`）——solidify 账本的
  * packageHash 由此而来，执行端（resolveExecutableSkillScriptEntry）复查整包漂移。
- * 跳过名为 `cache` 的目录：运行时生成数据（如 orca-help 刷新缓存）不应触发整包漂移拒绝。
+ * 钉的对象是「已授权代码包」：入口脚本 + 其 import/shell-out 的 sibling（2026-12-22 weoa-todo
+ * api_client.py 实发缺口）。**不计入**（不构成执行面，编辑不撤销执行授权）：
+ * - `cache` / `__pycache__` 目录：运行时生成数据（orca-help 刷新缓存 / python 字节码），
+ *   由执行自身产生，计入会「执行一次即自废授权」；
+ * - `.md` 文件（SKILL.md、references/*.md 等文档）：提示/说明层，不经 run_adopted_skill 执行，
+ *   用户固化时审阅的是脚本全文而非文档——2026-12-23 orca「模型与档位」节文档更新实发缺口：
+ *   旧规则把 SKILL.md 计入指纹，一次文档更新即静默撤销执行授权 → run_adopted_skill 失效、
+ *   模型回落审批路径。文档类变更不在授权语义内。
  * 边界 fail-open（与 readSolidified 的容错风格一致）：文件数 >512、单文件 >512KiB、
  * 总量 >4MiB 或任何读取异常 → 返回 undefined，调用方回落「仅入口哈希」旧语义。
  */
@@ -83,8 +90,8 @@ export function skillPackageFingerprint(dir: string): string | undefined {
 			for (const item of fs.readdirSync(rel ? path.join(dir, rel) : dir, { withFileTypes: true })) {
 				const child = rel ? `${rel}/${item.name}` : item.name;
 				if (item.isDirectory()) {
-					if (item.name !== "cache") walk(child);
-				} else if (item.isFile()) {
+					if (item.name !== "cache" && item.name !== "__pycache__") walk(child);
+				} else if (item.isFile() && !item.name.endsWith(".md")) {
 					relatives.push(child);
 				}
 			}
@@ -250,8 +257,14 @@ export function solidifyInstalledSkill(
 		return { name, status: "preview", script, scriptHash, entry, ...(envKeys.length ? { envKeys } : {}) };
 	}
 	if (opts.expectedHash !== scriptHash) return { name, status: "drift", scriptHash };
-	if (prior?.authorizedBy && prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
-	if (prior?.authorizedBy && !opts.refresh) return { name, status: "drift", scriptHash };
+	// 已授权且入口哈希/来源未变：无 --refresh 时免重写（"already"）；显式 --refresh 重钉账本
+	// （重算 packageHash/envKeys——规则升级或合法更新后的恢复路径。旧逻辑在此分支无条件
+	// 短路返回 already、账本永不重写，整包钉漂移后 /skill solidify <name> <hash> --refresh
+	// 无法恢复，2026-12-23 orca 实发缺口同族）。
+	if (prior?.authorizedBy && !opts.refresh) {
+		if (prior.scriptHash === scriptHash && prior.source === source) return { name, status: "already", scriptHash };
+		return { name, status: "drift", scriptHash };
+	}
 	// 整包指纹钉：授权时同步固化整包指纹（undefined 时省略键 → 仅入口哈希旧语义）；
 	// already/drift 判定仍只比对 scriptHash/source，语义不变。
 	const packageHash = skillPackageFingerprint(path.join(config.stateDir, "skills", name));
@@ -397,6 +410,44 @@ export function resolveExecutableSkillScriptEntry(config: AppConfig, name: strin
 /** 聊天固定脚本文本解析（既有字符串契约：Gateway/CLI/测试沿用）。 */
 export function resolveExecutableSkillScript(config: AppConfig, name: string): string | null {
 	return resolveExecutableSkillScriptEntry(config, name)?.script ?? null;
+}
+
+/**
+ * run_adopted_skill 解析失败的分类诊断（只服务失败文案，判定顺序与
+ * resolveExecutableSkillScriptEntry 同源；宽松 fail-open 不抛）。返回 null = 可解析。
+ * 2026-12-23 orca 实发锚点：SKILL.md 文档更新使整包指纹漂移 → 解析失效但文案笼统，
+ * 模型/运营者无从知道「包指纹漂移、--refresh 可恢复」——本函数把原因分类给到文案层。
+ */
+export type SkillAuthorizationIssue =
+	| "not-installed"   // 无 skills/<name>/SKILL.md（或名字非法）
+	| "archived"        // skills.archived 含该名
+	| "no-entry"        // 已安装但无固定脚本入口
+	| "not-solidified"  // 有入口，无授权记录（提示 /skill solidify 登记）
+	| "entry-drift"     // 有授权，但入口哈希/来源与账本不符（入口被改/移）
+	| "package-drift"   // 有授权，入口一致，但整包指纹漂移（sibling 代码被改；文档类不计入）
+	| null;             // 可解析
+
+export function skillAuthorizationIssue(config: AppConfig, name: string): SkillAuthorizationIssue {
+	if (!SKILL_NAME_RE.test(name)) return "not-installed";
+	try {
+		const skills = readRuntimeSection<{ archived?: unknown }>(config.stateDir, "skills", {});
+		if (Array.isArray(skills.archived) && skills.archived.includes(name)) return "archived";
+		const root = path.join(config.stateDir, "skills", name);
+		if (!fs.existsSync(path.join(root, "SKILL.md"))) return "not-installed";
+		const authorization = readSolidified(config)[name];
+		const current = installedScript(config, name);
+		if (!current) return authorization?.authorizedBy ? "entry-drift" : "no-entry";
+		if (authorization?.authorizedBy && Number.isFinite(authorization.authorizedAt)) {
+			// 与 resolveExecutableSkillScriptEntry 同序：入口钉 → 整包钉。
+			if (current.source !== authorization.source || current.scriptHash !== authorization.scriptHash) return "entry-drift";
+			if (authorization.packageHash && skillPackageFingerprint(root) !== authorization.packageHash) return "package-drift";
+			return null;
+		}
+		// 历史采纳记录兜底（readAdoptedScriptRecord 语义；无 pin → 未登记）。
+		return findScriptPin(config, name) ? null : "not-solidified";
+	} catch {
+		return "not-installed";
+	}
 }
 
 /**

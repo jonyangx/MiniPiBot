@@ -11,6 +11,7 @@ import { permissionChecks, platformDoctorChecks, platformLine, serviceStatusChec
 import { appVersionDoctorCheck, runtimeHealthChecks, selfRepairChecks } from "./doctor-runtime.ts";
 import { runToolAuditQuery, toolsDoctorChecks, type ToolAuditQueryResult } from "./doctor-tools.ts";
 import { claudeSdkDoctorChecks } from "./doctor-claude.ts";
+import { orcaDoctorChecks } from "./doctor-orca.ts";
 import { resolveExecutable } from "../infra/platform.ts";
 
 export { doctorExitCode, platformLine, runToolAuditQuery };
@@ -88,6 +89,8 @@ export async function runDoctor(
 	checks.push(...gatewayDoctorChecks(config));
 	checks.push(...claudeSdkDoctorChecks(config, ctx));
 	checks.push(...acpEnginesDoctorChecks(config));
+	// BRD-043 R1：orca 体检组（未启用 → info 单行零打扰；CLI 候选探测/版本自检/数据根/serve 可达）。
+	checks.push(...(await orcaDoctorChecks(config)));
 
 	if (opts.fix) {
 		for (const c of checks) {

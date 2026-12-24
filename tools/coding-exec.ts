@@ -16,6 +16,18 @@ export { codingEnv } from "../src/infra/platform.ts";
 
 const LIMIT = 128 * 1024;
 
+/**
+ * F14（BRD-047）：输出捕获原语单点化（runProcess 原地逻辑原样提出）——超限截断的
+ * Buffer 累积：只保留前 limit 字节，超出部分丢弃。argv 直跑点（orca-bridge 等）复用
+ * 同一截断逻辑，不再各自无界累积（口径一致，不另造截断）。
+ */
+export function cappedCapture(previous: Buffer, chunk: Buffer, limit: number, onData?: (part: Buffer) => void): Buffer {
+	const part = chunk.subarray(0, Math.max(0, limit - previous.length));
+	if (!part.length) return previous;
+	onData?.(part);
+	return Buffer.concat([previous, part]);
+}
+
 /** BRD-014 R2 同步等待结局（ApprovalGate.requestAndWait 的返回；此处只消费 approved/denied 分支语义）。 */
 
 /** BRD-023 加性结构化终态：审批拒绝/中止/超时与真实 exit 1 的区分（检查级终态映射依据；既有字段不变）。 */
@@ -299,12 +311,7 @@ export async function runProcess(program: string, args: string[], opts: {
 		if (opts.signal?.aborted) abort();
 		let stdout: Buffer = Buffer.alloc(0);
 		let stderr: Buffer = Buffer.alloc(0);
-		const capture = (previous: Buffer, chunk: Buffer): Buffer => {
-			const part = chunk.subarray(0, Math.max(0, LIMIT - previous.length));
-			if (!part.length) return previous;
-			opts.onData?.(part);
-			return Buffer.concat([previous, part]);
-		};
+		const capture = (previous: Buffer, chunk: Buffer): Buffer => cappedCapture(previous, chunk, LIMIT, opts.onData);
 		child.stdout.on("data", (chunk: Buffer) => { stdout = capture(stdout, chunk); });
 		child.stderr.on("data", (chunk: Buffer) => { stderr = capture(stderr, chunk); });
 		child.stdin.on("error", () => {});

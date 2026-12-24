@@ -14,7 +14,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 - 二进制:`orca`(2026-12 起 CLI 由 `orca-ide` 改名;旧名 `orca-ide` 仍受支持,脚本同时解析双名)
 - 通式:`orca <组> <子命令> [flags]`;只读用 `list/show/read/get`,变更用 `create/edit/rm/set/clear/add/remove`
-- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 442 条命令 / 95 组,schema v1.4.316)
+- 规模与版本以 CLI 为准:`orca-help --info`(本文档写作时为 454 条命令 / 97 组,schema v1.4.319)
 - **权威来源是 CLI 自身**:`orca <命令> --help` 打印 usage/flags/notes;`orca agent-context --json` 输出全量机器可读 schema。命令参考不维护静态文档(全部收敛进 `scripts/orca-help`);跨命令操作模式见 `references/playbook.md`(或 `orca-help --patterns`)。
 
 ## 先查后跑(核心工作流)
@@ -25,6 +25,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 2. 只知道大概功能 → 按本文档域名与 `references/playbook.md` 的操作模式定位组再组级 `--help` 浏览;也可 `orca agent-context --json` 拿机器可读全量 schema 自行筛选。
 3. 终端环境下可顺手用 `scripts/orca-help <关键词>` / `--search <文本>` / `--groups` 快查（仅供人在终端使用）。
 4. 执行前按 usage/示例/备注构造命令;拿不准 flags 就加 `--help` 试跑(只读命令安全)。
+5. **提交审批卡前必先核实命令与 flag**（BRD-044 B2 纪律，宿主已做子命令级拦截，flag 级靠本条兜底）：任何变更命令出卡前，先用 `orca <组> --help`（恒只读直跑）或 `cli.py help --search <关键词>` 确认组+子命令与 flag 真实存在——臆造名/过期 flag 会废掉一张卡和一轮等待。
 
 ## 全局 flags(所有 parsed 命令可用,usage 里不显示)
 
@@ -58,7 +59,7 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 
 - **启动/健康**:`open` 启动(仅当用户要求,或 `status --json` 显示未运行且等待约 30 秒仍连不上)· `serve` 无头服务 · `status` 健康检查
 - **服务化/配对**:`serve service install/status/uninstall` 后台服务 · `pair` / `pair devices` / `pair revoke`
-- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**聊天内固化后走 `run_adopted_skill`(args `tasks …`,见「任务查询」节)或宿主命令 `/orca tasks`,终端用 `scripts/orca-tasks`(免拼 CLI 链)
+- **编排**:`orchestration run-create/run-list/run-show` · `task-create/task-list/task-update` · `worker-start/worker-list/worker-show` · `dispatch` · `inbox` · `gate-create/gate-resolve`;**按日期/状态查任务**聊天内固化后走 `run_adopted_skill`(args `tasks …`,见「任务查询」节)或宿主命令 `/orca tasks`,终端用 `scripts/orca-tasks`(免拼 CLI 链);**指定模型/思考档位**用 `--model`/`--effort`(见「模型与档位」节)
 - **开发资源**:`repo list` · `worktree` · `project` · `file` · `terminal list` · `tab list` · `vm` · `emulator`
 - **终端闭环**:`read → send → wait --for tui-idle → read`(`--cursor` 增量读;`--enter` 补回车;句柄先 `terminal list` 取)
 - **集成**:`linear issue` / `linear list-issues` · `jira issue` · `slack` · `calendar` · `drive` · `gmail` · `bot`
@@ -90,11 +91,13 @@ description: 操作 Orca IDE 的 CLI 技能(442 条命令、95 组)。当用户�
 - 起 claude worker（变更类——会出审批卡，用户批准后由宿主执行）：`{"args": ["orchestration", "worker-start", "--agent", "claude", "--worktree", "current", "--task-title", "标题", "--spec", "任务正文多行文本…"]}`
 - 读 worker 输出：`{"args": ["orchestration", "worker-read", "--dispatch", "ctx_xxx", "--source", "auto"]}`
 
-只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。worker-start/dispatch 派出后**宿主桥自动分任务跟进**（发现即注册跟踪 → 差分推送进展与 agentWait 卡 → 终态推卡即停止跟进），勿用 --wait 也不必手动轮询进度；用户问历史/跨天任务时用固化入口 `run_adopted_skill`（args `tasks …`，见下节）。脚本面只剩两类合法用途：①固化后经 `run_adopted_skill` 跑本 skill 固定入口 `scripts/cli.py`（tasks/help 只读查询，免审批）；②一次性运维动作（如 serve 启动）。查询不要写成 run_shell_script 脚本——`orca_exec`（命令）与 `run_adopted_skill`（任务查询）已覆盖，手写 orca-ide 诊断脚本只会弹审批卡。
+只读查询（status/各 list·show·read/inbox）工具直跑；**变更类命令（worker-start/gate-resolve/reply/terminal send/computer/…）不直跑**——审批模式提交审批卡（宿主已生成完整命令行），批准后由宿主执行并回注结果。worker-start/dispatch 派出后**宿主桥自动分任务跟进**（发现即注册跟踪 → 差分推送进展与 agentWait 卡 → 终态推卡即停止跟进），勿用 --wait 也不必手动轮询进度；用户问历史/跨天任务时用固化入口 `run_adopted_skill`（args `tasks …`，见下节）。脚本面只剩两类合法用途：①固化后经 `run_adopted_skill` 跑本 skill 固定入口 `scripts/cli.py`（tasks/help/status 只读查询，免审批）；②一次性运维动作（如 serve 启动）。查询不要写成 run_shell_script 脚本——`orca_exec`（命令）与 `run_adopted_skill`（任务查询）已覆盖，手写 orca-ide 诊断脚本只会弹审批卡。
 
 ## 任务查询（按日期/状态）——scripts/cli.py（固化入口）/ scripts/orca-tasks（终端）
 
 **聊天内（优先，免审批）**：固化（`/skill solidify orca`）后 `run_adopted_skill {"skillName":"orca","args":["tasks","--status","running"]}`——即固定入口 `scripts/cli.py tasks …`（只读派发 orca-tasks，自动补 ORCA_USER_DATA_PATH 默认数据根；参数与终端完全同款，见下方清单）。不经过模型时用宿主命令 `/orca tasks [running|done|failed|all] [--date …] [--run …] [--full]`（宿主直答零 LLM）。**不要为任务查询手写 run_shell_script 脚本**——固化入口存在时，包装脚本也会被宿主改道回 run_adopted_skill。
+
+**一键全景（BRD-044 B1）**：`run_adopted_skill {"skillName":"orca","args":["status"]}`（或 `["status","--full","--json"]`）——即固定入口 `scripts/cli.py status …`（只读派发 orca-status）：一次输出 runs 概要 + 当日/在途 tasks + workers 全景 + 桥状态（读 `<stateDir>/orca-bridge.json`），头部一行「活跃 worker：N 个」判定供一眼定向；桥未启用/状态文件缺失时降级输出可用部分并明示。全程只读零审批、零变更命令调用。
 
 「今天/指定日期的编排任务」查询用封装脚本，不拼 CLI 链——CLI 无日期过滤 API（`run-list` 仅 `--limit/--cursor`，带 `--full` 才有 created/updated 时间戳但行内 `status` 恒 null；`task-list` 有 `--status/--ready` 且必须绑定 `--run`），日期过滤只能在客户端做：脚本遍历 run × task 逐个过滤——run 级预滤经实证不可行（run 行无 status；updated_at 不随任务活动推进，样本 run updated 02:51Z 而其任务活动到 03:15Z），任务级过滤不可省：
 
@@ -113,6 +116,78 @@ skills/orca/scripts/orca-tasks --date all --status running --json   # 跨天在�
 - legacy 伪 run（`run_legacy_local`）默认跳过，`--include-legacy` 才查。
 - bot 侧（无头 profile）与 CLI 同口径需带环境前缀：`env ORCA_USER_DATA_PATH=<stateDir>/.config/orca <stateDir>/skills/orca/scripts/orca-tasks …`；经固化入口 cli.py（run_adopted_skill）执行则无需手动前缀——派发器自动补默认数据根（显式设置的 env 优先）。
 
+## 有界等待（BRD-044 B4——等待任务结果的唯一合法模板，勿自写无界轮询）
+
+`--wait` 被 orca_exec 拒收（可阻塞 10 分钟超预算），宿主桥自动跟进推送终态。**确需在轮内等待**（如等一个查询结果落地再决策）时，只能用下面的**有界模板**：窗口 **≤96s**（run_shell_script / 固化入口执行预算缺省 120s，减启动与输出开销的余量）、循环内每 **~15s 心跳输出**（已等待时长 + 最新状态行，防静默被判死）、**到期未达终态即退出**并报告当前状态 + 续查指引（等宿主桥推送 / 下一轮再查 worker-list/task-list），绝不空转硬等。自写无界轮询脚本会被 120s 预算强杀（#114 实发）。
+
+```bash
+# 有界等待模板（POSIX bash；win32 按 cmd/PowerShell 方言改写同口径）
+export ORCA_USER_DATA_PATH="${ORCA_USER_DATA_PATH:-<stateDir>/.config/orca}"   # bot 侧缺省数据根
+start=$(date +%s); deadline=$((start + 96))
+while :; do
+  now=$(date +%s)
+  state=$(orca orchestration worker-list --json --limit 100 2>/dev/null | python3 -c '
+import sys, json
+rows = (json.load(sys.stdin).get("result") or {}).get("workers") or []
+print(next((w.get("workerState") or w.get("dispatchStatus") or "?") for w in rows if w.get("dispatchId") == "<dispatchId>"), end="")' 2>/dev/null || echo unknown)
+  echo "[bounded-wait] 已等待 $((now - start))s · 最新状态: $state"
+  case "$state" in
+    succeeded|completed|done|ok|failed|error|abandoned|stopped|cancelled|denied)
+      echo "[bounded-wait] 达终态: $state"; exit 0 ;;
+  esac
+  if (( now >= deadline )); then
+    echo "[bounded-wait] ${deadline}s 内未达终态，退出。当前 $state；续查：等宿主桥推送终态卡，或下轮用 orca_exec 查 worker-list/task-list。"
+    exit 0
+  fi
+  sleep 15
+done
+```
+
+模板要点：窗口与心跳间隔是硬约束（≤96s / ~15s）；循环体必须每拍打印一行（不静默）；到期必须退出并带续查指引（不空转）。
+
+## 模型与档位（--model / --effort，本次启动生效）
+
+`agent launch` 与 `orchestration worker-start` 都支持 `--model <id>` + `--effort <level>`，**只对本次启动生效**（不改该 agent 的默认设置）。三条硬口径：
+
+- **`--effort` 必须与 `--model` 一起传**（单独传 `--effort` 无效）。
+- **先查后传**：档位按模型定（`gemini-4-neon` 支持到 `xhigh`，`gemini-4-carbon` 最高只列 `high`），勿凭记忆猜。查询可用模型与档位（只读直跑）：
+
+```bash
+for agent in claude codex antigravity; do
+  echo "[$agent]"
+  orca agent models --agent "$agent" --worktree current --json |
+    jq -r '.result.models[] | [.id, ([.efforts[].value] | join(", "))] | @tsv'
+done
+```
+
+第一列传 `--model`，第二列选一个值传 `--effort`（`resolvedModel`/`label` 字段可对照别名实际指向）。
+
+- agent ID 三选一：`claude`（原生 CLI `claude`）· `codex`（原生 `codex`）· `antigravity`（原生 CLI **`agy`**）。模型别名（opus/sonnet/haiku…）按本机 agent 配置解析——要确定实际指向，用清单第一列的具体 id。
+
+示例（终端形态；聊天内经 `orca_exec` 时把 flags 拆成 args 数组元素，如 `"--model", "glm-5.3", "--effort", "high"`）：
+
+```bash
+# Claude Code
+orca agent launch --worktree current --agent claude \
+  --model glm-5.3 --effort high --prompt '审查当前分支的改动'
+
+# Codex
+orca agent launch --worktree current --agent codex \
+  --model gpt-6.3-astra --effort xhigh --prompt '审查当前分支的改动'
+
+# Antigravity（原生 CLI agy）
+orca agent launch --worktree current --agent antigravity \
+  --model gemini-4-neon --effort xhigh --prompt '审查当前分支的改动'
+
+# 编排跟踪任务同一组参数；任务正文用 --spec（worker-start 派出后宿主桥自动分任务跟进）
+orca orchestration worker-start --worktree current --agent codex \
+  --model gpt-6.3-astra --effort xhigh --spec '审查当前分支的改动' --json
+```
+
+- `--surface chat|terminal` 可选：强制**本次**走 Orca Chat 或原生 CLI（缺省按用户的 Chat | CLI 设置；`--surface terminal` 恒跑 agent CLI；`--surface chat` 在启动前可判定不可用时会拒绝，无法预判时可能回退 terminal，回执 `outcome.kind`/`receipt.detail` 说明实际走向）。
+- 定时自动化 `automations create` 同样接受模型/档位（bot 场景 `--agent <agent> --model <id> --effort <level>`，须配 `--runs-in new`；通用形态 `--extra-agent-args="--model <id> --effort <level>"`——仅接受 model/effort 等少量安全项），作用于**每次**定时运行的 agent 启动。
+- `worker-start` 是变更类照旧走审批卡——模型/档位参数不改变审批语义与跟进流程。
+
 ## 编排领域要点（与执行入口无关的命令语义）
 
 - **worktree 选型**：调用方不在 Orca 管理的工作区里，`--worktree new-child` 会报 workspace 无法解析——用 `--worktree new-top-level --repo <repo-id|路径>`（repo id 用 `repo list --json` 查）。
@@ -128,6 +203,7 @@ skills/orca/scripts/orca-tasks --date all --status running --json   # 跨天在�
 - **claude worker 权限模式（已实证）**：Orca 拉起 worker 的真实 argv 为 `claude --dangerously-skip-permissions --plugin-dir <orca-agent-view>`（2026-12-20 /proc cmdline 抓取确认）；叠加 `~/.claude/settings.json` `permissions.defaultMode: "bypassPermissions"` 双保险——写文件任务零 escalation 直接 succeeded。settings 的 `deny` 规则（如 `Bash(rm -rf :*)`）在 bypass 下仍生效。若重建环境丢失 settings 键，CLI flag 仍兜底免提示，但 deny 防线随之消失。
 - **终端 tab 会骗人**：`terminal list` 里 `verdict: exited`/`ptyId: null` 的是 serve 重启恢复的空壳 tab（可列不可写）；宿主桥终端（`orca-bridge.json` 的句柄，桥保活）是唯一可靠常驻终端。环境探测用它 `terminal read`，**不要为探测一次性 `terminal create`**（命令退出终端即消失，读回为空会误判环境异常）。
 - **启动无头运行时**（仅当 status 显示未运行且用户要求）：经 run_shell_script 后台执行 `HOME=<stateDir> ORCA_USER_DATA_PATH=<stateDir>/.config/orca orca serve --project-root <仓库> --supervise`——**HOME 必须是 `~/.minipibot` 沙箱**（worker 终端继承它：claude 读沙箱 `.claude/settings.json`、PATH 由沙箱 `.zshenv` 注入；完整安装与自检清单见 `references/sandbox-setup.md`）。已在运行时重复启动会 exit 3 无害；重启须连 supervisor 一起停（只杀 orcad 会被以旧 HOME 复活）。
+- **派发 spec 模板约定（BRD-044 C1/C2，同步/批量任务）**：派发同步类任务时，spec 开头固定带两步——①**网络可达性预检**：先探测各 origin 可达（浅探测带超时上限），不可达的直接标注 unreachable 并跳过，不中途提问，产出中汇总各 origin 可达结论；②**换行符噪音判别**：遇报大量差异的「脏」仓库先 `git diff --ignore-all-space --stat` 区分换行符噪音与真实冲突再定同步策略。环境类不可达 = 降级标注跳过，**只有重要决策点才经 `orchestration ask` 升级提问**。完整模板见 `references/playbook.md`「派发 spec 约定」节。
 
 ## 维护
 

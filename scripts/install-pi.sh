@@ -73,7 +73,7 @@ service_command() (
 )
 check_origin() {
   if ! service_command git "$@" >/dev/null 2>&1; then
-    echo "服务用户无法读取目标分支 $REF。请传入 --git-url，或为 /home/minipibot/.ssh 配置只读部署密钥和已验证的 known_hosts。" >&2
+    echo "服务用户无法读取目标分支 ${REF}。请传入 --git-url，或为 /home/minipibot/.ssh 配置只读部署密钥和已验证的 known_hosts。" >&2
     exit 1
   fi
 }
@@ -94,7 +94,7 @@ if [[ -d "$DIR/.git" ]]; then
 else
   GIT_URL="${GIT_URL:-https://github.com/jonyangx/MiniPiBot.git}"
   check_origin ls-remote --exit-code --refs -- "$GIT_URL" "refs/heads/$REF"
-  log "克隆仓库到 $DIR（branch: $REF）"
+  log "克隆仓库到 ${DIR}（branch: ${REF}）"
   sudo mkdir -p "$DIR"
   sudo chown minipibot:minipibot "$DIR"
   service_command git clone --branch "$REF" -- "$GIT_URL" "$DIR"

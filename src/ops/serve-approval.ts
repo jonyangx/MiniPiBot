@@ -170,6 +170,12 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			pendingMax: config.approvalPendingMax,
 			waitLimit: config.approvalWaitLimit,
 			executePlan: async (plan) => {
+				// BRD-043 R6：orca 派发信封分支（envelopeKind="orca"——注册 orchestration 族信封，无工作区/路径约束）。
+				if (plan.envelopeKind === "orca") {
+					const orcaEnvelope = approvalEnvelopes?.registerOrca(plan.chatKey, { goal: plan.goal, families: plan.expectedCommands });
+					if (!orcaEnvelope) return `${ICON.warn} Orca 计划已批准，但无可入族（worker-start/reply/gate-resolve）——信封未注册，命令将逐条审批。`;
+					return `${ICON.ok} Orca 派发信封已生效（${Math.round((orcaEnvelope.expires - Date.now()) / 60_000)} 分钟内）：命中「${orcaEnvelope.families.join("、")}」族的 orca_exec 变更命令自动放行；高危族与信封外命令仍逐条审批。/stop 作废信封。`;
+				}
 				const workspace = workspaceRegistry.get(plan.chatKey);
 				if (!workspace || fs.realpathSync(workspace.root()) !== plan.workspaceRoot) {
 					return `${ICON.warn} 计划提交后工作区已变更，信封未生效。请重新提交计划。`;

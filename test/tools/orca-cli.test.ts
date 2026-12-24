@@ -114,6 +114,7 @@ test("变更类命令：无审批通道 fail-closed；有审批通道提交宿�
 		const denied = await callBare({ args: ["orchestration", "worker-start", "--spec", spec] });
 		assert.ok(denied.isError, "变更类无审批通道应拒绝");
 		assert.match(denied.content[0]!.text, /需审批通道/);
+		// BRD-043 R3：无 --agent 时预校验直接跳过（不触发 agent list 只读探测）。
 		assert.equal(runnerCalls.length, 0, "变更类绝不直跑底层 runner");
 		// 有审批通道：提交宿主生成的完整命令行（env 前缀 + --from 注入 + shlex 引号）。
 		const gated = createOrcaExecTool({
@@ -129,7 +130,9 @@ test("变更类命令：无审批通道 fail-closed；有审批通道提交宿�
 		assert.match(approvals[0]!, /--from term_bridge_live/);
 		assert.match(approvals[0]!, /'\\''带引号'\\''/, "shlex 内嵌单引号 POSIX 转义（'\\'' 形态）");
 		assert.ok(approvals[0]!.includes("任务正文") && approvals[0]!.includes("$变量"), "长文本成分原样保留（$ 不展开——单引号包裹）");
-		assert.equal(runnerCalls.length, 0, "审批路径不触发工具内执行（执行由审批链承担）");
+		// BRD-043 R3：--agent 预校验触发一次只读 agent list 探测（探测失败 fail-open 不阻塞审批）；
+		// 审批路径不执行**目标命令本身**（执行由审批链承担）。
+		assert.ok(runnerCalls.every((c) => !(c[0] === "orchestration" && c[1] === "worker-start")), "审批路径不执行目标命令本身");
 		assert.match(submitted.content[0]!.text, /已出卡 #123/);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
@@ -160,15 +163,19 @@ test("对抗用例：orchestration 位置参数形态在出卡前拦截（两次
 		const r2 = await call({ args: ["orchestration", "run-create", "清理任务"] });
 		assert.ok(r2.isError);
 		assert.match(r2.content[0]!.text, /缺少必需参数/);
-		// --help 探查恒只读：变更类命令的用法查询不出卡、直跑。
+		// BRD-047 F25 收紧：变更类子命令（reset）附 --help 不再绕审——同样出审批卡。
 		const rh = await call({ args: ["orchestration", "reset", "--help"] });
-		assert.ok(!rh.isError, "--help 应按只读直跑（不出审批卡）");
-		assert.equal(approvals.length, 0, "--help 不产生审批卡");
+		assert.ok(!rh.isError, "变更类 + --help 走审批提交（不出运行时错误）");
+		assert.equal(approvals.length, 1, "变更类 + --help 出审批卡（不再绕审）");
+		// 只读白名单命令附 --help 仍免审直跑（放行面不扩大；worker-list ∉ FROM_COMMANDS 无 --from 依赖）。
+		const rh2 = await call({ args: ["orchestration", "worker-list", "--help"] });
+		assert.ok(!rh2.isError, "只读白名单 + --help 仍直跑");
+		assert.equal(approvals.length, 1, "只读命令 + --help 不产生审批卡");
 		// 正确形态：--spec 长文本 + 必需 flag 齐备 → 进审批（不出运行时错误）。
 		const r3 = await call({ args: ["orchestration", "worker-start", "--agent", "claude", "--spec", "多行\n任务正文 with spaces"] });
 		assert.ok(!r3.isError, "正确 flag 形态应放行至审批");
-		assert.equal(approvals.length, 1, "仅正确形态出卡");
-		assert.match(approvals[0]!, /--from term_bridge_live/);
+		assert.equal(approvals.length, 2, "变更形态逐条出卡");
+		assert.match(approvals[1]!, /--from term_bridge_live/);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}

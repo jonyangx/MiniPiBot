@@ -685,12 +685,14 @@ export {
 	resolveExecutableSkillScript,
 	resolveExecutableSkillScriptEntry,
 	resolveSkillScriptEntry,
+	skillAuthorizationIssue,
 	skillPackageFingerprint,
 	solidifyInstalledSkill,
 } from "./skill-script-trust.ts";
 export type {
 	ExecutableSkillScript,
 	InstalledSkillInfo,
+	SkillAuthorizationIssue,
 	SkillScriptEntry,
 	SkillScriptEntryKind,
 	SolidifyOutcome,

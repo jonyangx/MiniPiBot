@@ -32,20 +32,41 @@ MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
 command -v git >/dev/null 2>&1 || { echo "缺少 git: xcode-select --install" >&2; exit 1; }
 
 # --- 1. Node 24 LTS（Homebrew；nvm 不适合 launchd 常驻） ---
-if command -v node >/dev/null 2>&1 && [[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]]; then
+# F3（BRD-047）：对齐 install-pi.sh 的 minor 校验（major > 22 || major == 22 && minor >= 19）——
+# 只查 major 会把缺 22.19+ 修复的 22.0–22.18 误判就绪（22.6 以下无 --experimental-strip-types，
+# 装完即启动失败）。字段化数值比较，不依赖 sort -V（macOS BSD sort 无 -V）。
+node_ready() {
+  command -v node >/dev/null 2>&1 || return 1
+  local ver major minor
+  ver="$(node -p 'process.versions.node' 2>/dev/null)" || return 1
+  major="${ver%%.*}"
+  minor="${ver#*.}"; minor="${minor%%.*}"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -gt 22 ] && return 0
+  [ "$major" -eq 22 ] && [ "$minor" -ge 19 ]
+}
+if node_ready; then
   log "Node 已就绪: $(node --version)"
 elif command -v brew >/dev/null 2>&1; then
   log "经 Homebrew 安装 Node 24 LTS"
   brew install node@24 || brew install node
 else
-  echo "缺少 Homebrew 与 Node——请先安装 Homebrew: https://brew.sh" >&2
+  echo "Node >= 22.19.0 未就绪（当前: $(command -v node >/dev/null 2>&1 && node --version || echo '未安装')），且缺少 Homebrew——请先安装 Homebrew: https://brew.sh 或升级 Node" >&2
   exit 1
 fi
 node --version
 
 # --- 2. 源码 ---
 if [[ -d "$DIR/.git" ]]; then
-  log "更新既有仓库 $DIR（fetch + reset --hard origin/$REF）"
+  # F4（BRD-047）：更新既有仓库前先查脏树（对齐 install-pi.sh 口径：porcelain 非空即拒绝、
+  # 不自动 stash），避免 reset --hard 静默丢弃现场改动（排障补丁、误提交到工作区的配置）。
+  git_status="$(git -C "$DIR" status --porcelain)"
+  if [[ -n "$git_status" ]]; then
+    echo "工作树有未提交改动，停止安装。" >&2
+    exit 1
+  fi
+  log "更新既有仓库 ${DIR}（fetch + reset --hard origin/${REF}）"
   git -C "$DIR" fetch origin "$REF"
   git -C "$DIR" reset --hard "origin/$REF"
 else

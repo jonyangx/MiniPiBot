@@ -122,6 +122,20 @@ export function checkPidIdentity(config: AppConfig, pid: number): "match" | "mis
 	return canonicalIdentity(current) === entry.identity ? "match" : "mismatch";
 }
 
+/**
+ * F15（BRD-046）：强杀前身份复核（daemonStop 90s 等待后调用）。等待期间目标可能退出
+ * 且 pid 被无关进程复用，盲 killTree 即误杀——mismatch/gone 跳过强杀（记日志，调用方
+ * 清 pid 文件如实报告）；unknown（旧格式 pid 文件无身份）按既有语义放行，不阻塞既有部署。
+ */
+export function identitySafeToForceKill(config: AppConfig, pid: number): boolean {
+	const verdict = checkPidIdentity(config, pid);
+	if (verdict === "mismatch" || verdict === "gone") {
+		log.warn("[service] daemonStop 强杀前身份复核不通过，跳过 killTree", { pid, verdict });
+		return false;
+	}
+	return true;
+}
+
 /** systemctl 转发（stdio 继承）；非 root 失败时自动重试 sudo。返回退出码。 */
 export function runSystemctl(action: string, opts: { quiet?: boolean } = {}): number {
 	const base = ["systemctl", action, SERVICE_NAME];
@@ -245,6 +259,12 @@ export async function daemonStop(config: AppConfig): Promise<number> {
 		await new Promise((r) => setTimeout(r, 300));
 	}
 	if (isPidAlive(pid)) {
+		// F15（BRD-046）：等待期间目标退出且 pid 被复用绝不误杀——强杀前再复核身份（与入口同口径）。
+		if (!identitySafeToForceKill(config, pid)) {
+			clearPidFile(config);
+			console.log(`pid ${pid} 等待期间已被其他进程复用（身份复核不通过），清理 pid 文件，未触碰该进程`);
+			return 0;
+		}
 		recordForcedStop(config, "daemonStop 90s 未退出强杀", { pid });
 		killTree(pid); // BRD-013 R1：平台单点（POSIX 进程组 SIGKILL；win32 taskkill /T /F）
 		console.error("90s 未退出，已强制终止（run-state 已记 forced-stop）");

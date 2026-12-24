@@ -75,6 +75,11 @@ Log "确认 Node: $(& node --version)"
 
 # --- 2. 源码（D3：默认保持 SSH 地址，支持 -RepoUrl 参数覆盖） ---
 if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
+    # F4（BRD-047）：更新既有仓库前先查脏树（对齐 install-pi.sh 口径：porcelain 非空即拒绝、
+    # 不自动 stash），避免 reset --hard 静默丢弃本地改动。
+    $gitStatus = & git -C $Dir status --porcelain
+    if ($LASTEXITCODE -ne 0) { throw "[install-windows] git status 失败（exit $LASTEXITCODE）" }
+    if ($gitStatus) { throw "[install-windows] 工作树有未提交改动，停止安装。" }
     Log "更新既有仓库 $Dir（fetch + reset --hard origin/$Ref）"
     Invoke-Native -FilePath "git" -Arguments @("-C", $Dir, "fetch", "origin", $Ref) -Label "git fetch"
     Invoke-Native -FilePath "git" -Arguments @("-C", $Dir, "reset", "--hard", "origin/$Ref") -Label "git reset"
