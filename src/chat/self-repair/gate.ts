@@ -54,7 +54,10 @@ export async function runGateChecks(deps: GateDeps, opts: { project: ResolvedPro
 		try {
 			const argv = splitCommand(cmd);
 			if (!argv.length) throw new Error(`命令为空：${cmd}`);
-			const result = await run(argv[0], argv.slice(1), NPM_TIMEOUT_MS, opts.cwd);
+			const head = argv[0];
+			// 不变量：上方 !argv.length 已抛 ⇒ 首元素必在；缺失为不可达防御分支，走同款错误。
+			if (head === undefined) throw new Error(`命令为空：${cmd}`);
+			const result = await run(head, argv.slice(1), NPM_TIMEOUT_MS, opts.cwd);
 			output = `${result.stdout}\n${result.stderr}`;
 		} catch (err) {
 			ok = false;
@@ -101,7 +104,10 @@ export async function runFailingBeforeProbe(deps: GateDeps, opts: { project: Res
 	try {
 		const argv = splitCommand(cmd);
 		if (!argv.length) return undefined;
-		const result = await run(argv[0], argv.slice(1), timeoutMs, opts.cwd);
+		const head = argv[0];
+		// 不变量：上方 !argv.length 已返回 ⇒ 首元素必在；缺失为不可达防御分支，按无命令处理（既有 return undefined）。
+		if (head === undefined) return undefined;
+		const result = await run(head, argv.slice(1), timeoutMs, opts.cwd);
 		const output = `${result.stdout}\n${result.stderr}`.trim();
 		return { cmd, reproduced: false, excerpt: `探针通过（基线未复现失败）——失败可能与环境相关或已随外部变化消失；输出末 400 字：${redactText(output.slice(-400), deps.config.sensitivePatterns)}` };
 	} catch (err) {

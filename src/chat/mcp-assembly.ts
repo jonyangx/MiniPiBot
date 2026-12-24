@@ -370,6 +370,9 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 		}
 		for (const [key, observedTool] of observed) {
 			const [server, tool] = key.split("\u0000");
+			// 不变量：observed 键恒为 `${server}\u0000${tool}`（见 observe 处组装）⇒ split 必产生两段；
+			// 缺段为不可达防御分支（跳过该条目，不注册）。
+			if (server === undefined || tool === undefined) continue;
 			deps.catalog.register({
 				id: `mcp/${server}/${tool}`,
 				name: `mcp__${server}__${tool}`,
@@ -602,10 +605,15 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 			return [...observed.entries()]
 				.filter(([key]) => {
 					const server = key.split("\u0000")[0];
-					const spec = current.servers[server];
+					// 不变量：observed 键恒为 `${server}\u0000${tool}` ⇒ 首段必在；?? "" 仅为类型面收窄（不可达，查无此 server 同样过滤掉）。
+					const spec = current.servers[server ?? ""];
 					return Boolean(spec?.enabled) && spec?.exposure === "deferred";
 				})
-				.map(([key]) => `mcp__${key.split("\u0000")[0]}__${key.split("\u0000")[1]}`);
+				.map(([key]) => {
+					const [server, tool] = key.split("\u0000");
+					// 同上：两段必在；?? "" 仅为类型面收窄（不可达分支）。
+					return `mcp__${server ?? ""}__${tool ?? ""}`;
+				});
 		},
 		canActivate: (toolName: string) => {
 			const qualified = qualification(toolName);
@@ -618,10 +626,15 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 			return [...observed.entries()]
 				.filter(([key]) => {
 					const server = key.split("\u0000")[0];
-					const spec = current.servers[server];
+					// 不变量：observed 键恒为 `${server}\u0000${tool}` ⇒ 首段必在；?? "" 仅为类型面收窄（不可达，查无此 server 同样过滤掉）。
+					const spec = current.servers[server ?? ""];
 					return Boolean(spec?.enabled) && spec?.exposure === "direct";
 				})
-				.map(([key]) => `mcp__${key.split("\u0000")[0]}__${key.split("\u0000")[1]}`);
+				.map(([key]) => {
+					const [server, tool] = key.split("\u0000");
+					// 同上：两段必在；?? "" 仅为类型面收窄（不可达分支）。
+					return `mcp__${server ?? ""}__${tool ?? ""}`;
+				});
 		},
 		serversStatus: () => {
 			const current = section();

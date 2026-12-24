@@ -427,6 +427,9 @@ export class CodingTaskStore {
 		const ended = this.list(chatKey).filter((record) => record.endedAt !== undefined);
 		for (let i = ended.length; i >= max; i--) {
 			const victim = ended[i - 1];
+			// 不变量：maxPerChat 配置钳制 ≥ 1（INT_IN(1,100)）且 i ≤ ended.length ⇒ i-1 恒为界内下标；
+			// 缺失为不可达防御分支（跳过该轮淘汰）。
+			if (!victim) continue;
 			try { fs.rmSync(taskFile(this.options.config.stateDir, victim.id), { force: true }); } catch { /* 下轮再试 */ }
 		}
 	}
@@ -448,7 +451,8 @@ export class CodingTaskStore {
 			id: this.nextId(),
 			chatKey: input.chatKey,
 			owner: input.owner,
-			title: input.goal.trim().split("\n")[0].slice(0, TITLE_MAX_CHARS) || "编码任务",
+			// split 按规范恒返回非空数组 ⇒ [0] 必为 string；?. 仅为类型面收窄（不可达分支）。
+			title: input.goal.trim().split("\n")[0]?.slice(0, TITLE_MAX_CHARS) || "编码任务",
 			goal,
 			...(input.engine ? { engine: input.engine } : {}),
 			...(input.trackMode ? { trackMode: input.trackMode } : {}),

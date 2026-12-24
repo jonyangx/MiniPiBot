@@ -76,7 +76,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 	// BRD-008 §4.1：宿主受管工具的目录元数据注册一次（进程级目录；投影按入口/主体实时过滤）。
 	try {
 		registerCatalogEntries(toolAssemblyFor(config).catalog, [
-			{ id: "minipibot/run_whitelisted_command", name: "run_whitelisted_command", group: TOOL_GROUPS[0], exposure: "direct", summary: "白名单命令/只读诊断（既有 bash 工具）" },
+			{ id: "minipibot/run_whitelisted_command", name: "run_whitelisted_command", group: TOOL_GROUPS[0] ?? "operations", exposure: "direct", summary: "白名单命令/只读诊断（既有 bash 工具）" },
 			{ id: "minipibot/fetch_url", name: "fetch_url", group: "web", exposure: "direct", summary: "公开网页读取" },
 			{ id: "minipibot/a2a_call", name: "a2a_call", group: "agents", exposure: "direct", summary: "A2A 远端 agent 调用（配置后）" },
 			{ id: "minipibot/read_document", name: "read_document", group: "documents", exposure: "direct", summary: "工作区文档/归档读取" },
