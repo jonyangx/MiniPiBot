@@ -4,7 +4,7 @@
 // system prompt 与现状一致（trash 不注入任何模型侧工具或提示文本——装配面零膨胀）。
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -122,7 +122,12 @@ test("e2e: trash on 时工具可见性与 system prompt 与现状一致（装配
 });
 
 test("e2e: trash on 装配——审批卡面带 ♻ 可恢复标注（T024 serve-approval 单点注入；TC-0013/BEH-022）", async (t) => {
-	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-trash-on-card-"));
+	// 夹具缺陷修正（RED 复核 2026-12-24）：tmpdir() 在 macOS = /var/folders/…，而 /var 与
+	// /private/var 属 captureVerdict protectedSystemRoots（BR-002 受保护目标永不 trash 化，
+	// 「任何配置不可越」红线）——该落位下 verdict 结构性恒为 protected，♻ 可恢复标注不可能
+	// 出现，原 RED 归因「装配未接线」不成立。改用 homedir 落位（trash-doctor.test.ts 同款
+	// 先例，非保护根），使本用例真正检验装配链标注行为。
+	const dir = mkdtempSync(path.join(homedir(), "mpb-e2e-trash-on-card-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	writeFileSync(path.join(dir, "c.txt"), "C");
 	const { gate, pushes, cleanup } = await buildStack(dir, { enabled: true, retentionDays: 7, roots: [dir] });
