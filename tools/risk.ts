@@ -561,6 +561,199 @@ export function isDeletionClass(risk: RiskAssessment): boolean {
 	return risk.destructive === true || risk.category === "delete";
 }
 
+// ====== 增量开发注释 [新增方法]（001-trash-mechanism / 002-reversible-deletion）======
+/**
+ * [新增] TODO: captureVerdict —— trash 可入桶判定（纯函数，只读，不抛）- 增量开发
+ *
+ * 签名（arch-design §4 API-001 / detail-design §2 权威形态）：
+ *   captureVerdict(absPath: string, opts: { roots: string[]; enabled: boolean }): CaptureVerdict
+ *   type CaptureVerdict = "recoverable" | "outside-root" | "protected" | "disabled"
+ *
+ * 用例引用：UC-003（删除审批卡可恢复性标注）、UC-001（界内删除经批准后可恢复执行）
+ * 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
+ * 规则文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/rules.md
+ * 设计依据：.eases/001-trash-mechanism/flow-2-design/detail/detail-design.md §2（判定顺序伪码）
+ *
+ * 新增原因：卡面标注（UC-003）与执行拦截（UC-001）必须消费同一判定来源，
+ * 杜绝「标注可恢复却物理删」。两侧各自在卡面渲染时与命令启动前调用
+ * （执行时重算，不信任卡面时的陈旧结论）。
+ *
+ * 实现步骤（detail-design §2 判定顺序，逐条对齐）：
+ * 1. disabled 短路：!enabled 或 retentionDays===0 → "disabled"（零 fs 访问）。
+ *    - 应用规则：BR-005（off 恒等：关闭态不产生任何额外 fs 行为）
+ * 2. protected 先行（在根检查之前）：命中 SENSITIVE/HARD_DENY 形态或保护清单
+ *    → "protected"。根集误配不可放开受保护目标。
+ *    - 应用规则：BR-002（受保护目标永不 trash 化；「任何配置不可越」红线）
+ * 3. 根边界：fs.realpathSync(absPath)（失败 → "outside-root"，fail-closed）；
+ *    lstat 链上任一 symlink → 逃逸 → "outside-root"（识破 symlink 逃逸）。
+ *    - 应用规则：BR-001（安全根边界）；BR-006（链接本体形态由 trashDelete 处理，
+ *      本函数只做逃逸识破）
+ * 4. 其余 → "recoverable"。
+ *    - 应用规则：BR-008（本函数只读消费既有分类产物，绝不修改 destructive/delete
+ *      分类与放行链）；BR-003（判定永不参与自动放行：删除类恒走人工审批）
+ * 注：EXDEV 受限快照预算（BR-010）在 trashDelete 执行层处理，不在本判定层。
+ *
+ * 业务规则映射：
+ * - BR-001: 安全根边界（realpath 界内才 recoverable）
+ * - BR-002: 受保护目标永不 trash 化（protected 先行于根检查）
+ * - BR-003: 判定永不自动放行删除类
+ * - BR-005: disabled 短路零 fs 访问
+ * - BR-008: 风险分类判定顺序不变
+ *
+ * @see collectAffectedPaths（目标展开单点，标注/拦截两侧复用其输出）
+ * @see docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
+ */
+// ====== 增量开发注释结束 ======
+
+// ====== 增量修改开始（001-trash-mechanism / API-001 captureVerdict 实现）======
+
+/** 平台敏感/硬拒清单单源（guard-defaults.ts；与 bash.ts 分类器同源不同面——路径目标形态）。 */
+import { defaultHardDeny, defaultSensitive, type GuardPlatform } from "./guard-defaults.ts";
+import { containsPathFs, platformId } from "../src/infra/platform.ts";
+
+/** captureVerdict 的平台档位（与 bash.ts classifierPlatform 同口径；win32 → windows 清单）。 */
+function guardPlatform(): GuardPlatform {
+	return platformId() === "win32" ? "win32" : platformId() === "darwin" ? "darwin" : platformId() === "linux" ? "linux" : "other";
+}
+
+/**
+ * POSIX 系统保护根前缀（detail §3.1 2c；darwin 追加 /private/* 实体前缀——/etc、/var、
+ * /tmp 在 darwin 是指向 /private/* 的 symlink，realpath 判定需实体形态才生效）。
+ */
+function protectedSystemRoots(platform: GuardPlatform): string[] {
+	const common = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/proc", "/sys", "/dev", "/var"];
+	if (platform === "darwin") return [...common, "/private/etc", "/private/var", "/private/tmp", "/System", "/Library"];
+	return common;
+}
+
+/** 敏感子串命中（与 bash.ts sensitiveHit 同口径：`.` 开头模式命中后不随 [a-z]——os.environ 类不误伤）。 */
+function sensitiveHit(p: string, pat: string): boolean {
+	if (!pat.startsWith(".")) return p.includes(pat);
+	for (let from = 0; ; ) {
+		const at = p.indexOf(pat, from);
+		if (at < 0) return false;
+		const after = p[at + pat.length];
+		if (after === undefined || !/[a-z]/.test(after)) return true;
+		from = at + 1;
+	}
+}
+
+/** 路径目标敏感判定（bash.ts matchesSensitive 同口径：小写化 + win32 双分隔符归一）。 */
+function pathSensitive(p: string, platform: GuardPlatform): boolean {
+	const patterns = defaultSensitive(platform);
+	const lower = p.toLowerCase();
+	if (platform !== "win32") return patterns.some((pat) => pat !== "" && sensitiveHit(lower, pat.toLowerCase()));
+	const normalized = lower.replace(/\//g, "\\");
+	return patterns.some((pat) => {
+		const lowered = pat.toLowerCase();
+		return lowered !== "" && (sensitiveHit(lower, lowered) || sensitiveHit(normalized, lowered.replace(/\//g, "\\")));
+	});
+}
+
+/** 路径目标硬拒判定（argv 全词+basename 同口径：候选 = 全路径 + basename；`*` 后缀 glob）。 */
+function pathHardDenied(p: string, platform: GuardPlatform): boolean {
+	const candidates = new Set<string>([p, path.basename(p)]);
+	if (platform === "win32") {
+		const stripped = p.replace(/\.exe$/i, "");
+		candidates.add(stripped);
+		candidates.add(path.basename(stripped));
+	}
+	return defaultHardDeny(platform).some((pattern) => {
+		const negated = pattern.startsWith("!");
+		const pat = negated ? pattern.slice(1) : pattern;
+		const glob = pat.endsWith("*");
+		const base = glob ? pat.slice(0, -1) : pat;
+		for (const c of candidates) {
+			const hit = glob ? c.toLowerCase().startsWith(base.toLowerCase()) : c.toLowerCase() === base.toLowerCase();
+			if (hit) return !negated;
+		}
+		return false;
+	});
+}
+
+/**
+ * API-001：trash 可入桶四态判定（纯读函数：零写盘、零日志副作用；不抛——否定结论一律以
+ * 返回值表达，解析失败 fail-closed → outside-root）。
+ *
+ * 判定顺序（detail §3.1，逐条对齐）：
+ * 1. disabled 短路：!enabled 或 retentionDays===0 → "disabled"（BR-005；零 fs 访问）。
+ * 2. protected 先行（BR-002「任何配置不可越」——根集误配不可放开受保护目标）：
+ *    a. 敏感目标（guard-defaults 单源，basename+子串同 bash.ts 口径）；
+ *    b. 硬拒清单全词（全路径 + basename；`*` 后缀 glob）；
+ *    c. 平台系统保护根（POSIX 九前缀 ∪ darwin /private/* 实体前缀；resolve 输入路径与
+ *       realpath 双查——darwin /etc 为 symlink，仅查字面路径会漏）；
+ *    d. stateDir 本体（可选入参；trash 容器在 tmp/ 下不受影响——只保护状态根自身）。
+ * 3. 边界判定（BR-001）：
+ *    - lstat 目标失败（不存在）→ "outside-root"；
+ *    - 逐段反链接校验（resolveSafeWorkspacePath 同款）：**祖先链**（根下至父目录）任一
+ *      symlink → 逃逸 → "outside-root"（TC 逃逸样例）；
+ *    - **末段 symlink 本体**不跟随（EX-005/BR-006：判定对象是本体，unlink 级）——按
+ *      resolve 路径做根命中；
+ *    - 末段非 symlink：realpathSync 失败 → "outside-root"；containsPathFs(root, real,
+ *      {inclusive:false}) 根命中（排他：目标 === 根不算界内）。
+ * 4. 其余 → "recoverable"。
+ *
+ * retentionDays 由调用方透传（缺省按已启用处理）；roots 契约为已 realpath 解析的生效根集
+ * （builtinSafetyRoots ∪ config roots——detail §2.3），本函数对根再 realpath 兜底（失败根跳过）。
+ */
+export function captureVerdict(absPath: string, opts: { roots: string[]; enabled: boolean; retentionDays?: number; stateDir?: string }): CaptureVerdict {
+	// 1) disabled 短路（BR-005：零 fs 访问）
+	if (!opts.enabled || opts.retentionDays === 0) return "disabled";
+	// 2) protected 先行（BR-002：在根检查之前，任何配置不可越）
+	const platform = guardPlatform();
+	try {
+		const resolved = path.resolve(absPath);
+		if (pathSensitive(resolved, platform)) return "protected";
+		if (pathHardDenied(resolved, platform)) return "protected";
+		let real: string | undefined;
+		try { real = fs.realpathSync(absPath); } catch { real = undefined; }
+		for (const candidate of [resolved, ...(real ? [real] : [])]) {
+			for (const sysRoot of protectedSystemRoots(platform)) {
+				if (containsPathFs(sysRoot, candidate, { inclusive: true })) return "protected";
+			}
+		}
+		if (opts.stateDir && path.resolve(opts.stateDir) === resolved) return "protected";
+		// 3) 边界判定（BR-001）
+		let st: fs.Stats | undefined;
+		try { st = fs.lstatSync(absPath, { throwIfNoEntry: false }); } catch { st = undefined; }
+		if (!st) return "outside-root"; // 目标不存在：无可捕获本体（fail-closed）
+		const finalIsSymlink = st.isSymbolicLink();
+		for (const root of opts.roots) {
+			let realRoot: string;
+			try { realRoot = fs.realpathSync(root); } catch { continue; } // 解析失败的根不参与判定
+			const relInside = path.relative(realRoot, resolved);
+			if (!relInside || relInside === ".." || relInside.startsWith(`..${path.sep}`) || path.isAbsolute(relInside)) continue;
+			// 祖先链逐段反链接（末段除外——末段本体语义见上）
+			const parts = relInside.split(path.sep);
+			let cursor = realRoot;
+			let escaped = false;
+			for (const part of parts.slice(0, -1)) {
+				cursor = path.join(cursor, part);
+				try {
+					if (fs.lstatSync(cursor).isSymbolicLink()) { escaped = true; break; }
+				} catch {
+					break; // 不存在的祖先段：目标存在性已由 lstat 确认，保守停止（不再深查）
+				}
+			}
+			if (escaped) return "outside-root"; // 中间组件 symlink 逃逸（fail-closed，即时返回）
+			if (finalIsSymlink) {
+				// 本体语义：不跟随末段链接；resolve 路径已验证祖先真实且界内
+				return "recoverable";
+			}
+			if (!real) return "outside-root";
+			if (containsPathFs(realRoot, real, { inclusive: false })) return "recoverable";
+		}
+		return "outside-root";
+	} catch {
+		return "outside-root"; // fail-closed：判定层任何意外按根外处理（现状物理删除语义）
+	}
+}
+
+/** 入桶裁决类型（与 src/infra/trash.ts 同名类型一致；risk.ts 不 import trash.ts——依赖方向 trash/上层 → risk 单向）。 */
+export type CaptureVerdict = "recoverable" | "outside-root" | "protected" | "disabled";
+
+// ====== 增量修改结束 ======
+
 /** 网络外发类判定（同上）。 */
 export function isNetworkExfilClass(risk: RiskAssessment): boolean {
 	return risk.networkEgress === true || risk.category === "network";
