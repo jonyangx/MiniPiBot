@@ -75,10 +75,11 @@ test("remote transport：readFile/writeFile/exec/list/stat 走授权目录（聚
 		});
 		const transport = backend.transport();
 		await transport.writeFile("/srv/ws/new.txt", Buffer.from("data"));
-		assert.ok(calls.some((cmd) => cmd.includes('tee "/srv/ws/new.txt" > /dev/null')), "writeFile 应 tee 到授权目录路径");
+		// BRD-047 F24：路径 shlex 单引号转义拼接（旧实现双引号可被 `"` 逃逸）。
+		assert.ok(calls.some((cmd) => cmd.includes("tee '/srv/ws/new.txt' > /dev/null")), "writeFile 应 tee 到授权目录路径");
 		const content = await transport.readFile("rel.txt");
 		assert.equal(content.toString("utf8"), "file-content", "readFile 相对路径应解析到授权目录");
-		assert.ok(calls.some((cmd) => cmd.includes('cat "/srv/ws/rel.txt"')), "相对路径应拼接 authorizedDir");
+		assert.ok(calls.some((cmd) => cmd.includes("cat '/srv/ws/rel.txt'")), "相对路径应拼接 authorizedDir");
 		const entries = await transport.list("/srv/ws");
 		assert.deepEqual(entries.map((entry) => entry.name), ["a.ts", "sub"]);
 		const stat = await transport.stat("/srv/ws/a.ts");
