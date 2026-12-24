@@ -626,10 +626,24 @@ export function startOrcaBridge(opts: {
 	};
 
 	const createTerminal = async (): Promise<string | null> => {
-		const res = await run(["terminal", "create", "--title", "minipibot-bridge", "--json"]);
-		const handle = res.ok
+		let res = await run(["terminal", "create", "--title", "minipibot-bridge", "--json"]);
+		let handle = res.ok
 			? ((res.json?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle)
 			: undefined;
+		if (typeof handle !== "string" || !handle) {
+			// 无头 serve（无 app 窗口）无默认工作区可解析，plain create 恒败——2026-12-23 实发
+			// （本机无头沙箱 serve 句柄永不生成，树莓派 systemd 部署同型）：回退探测首个已注册
+			// 工作区显式 --worktree 重试，句柄自愈不再依赖窗口/默认工作区存在。
+			const wt = await run(["worktree", "ps", "--json"]);
+			const first = (wt.json?.result as { worktrees?: { repoId?: unknown; path?: unknown }[] } | undefined)
+				?.worktrees?.find((w) => typeof w?.repoId === "string" && typeof w?.path === "string");
+			if (first) {
+				res = await run(["terminal", "create", "--title", "minipibot-bridge", "--worktree", `id:${first.repoId}::${first.path}`, "--json"]);
+				handle = res.ok
+					? ((res.json?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle)
+					: undefined;
+			}
+		}
 		if (typeof handle !== "string" || !handle) {
 			log.debug("[orca-bridge] 专属终端创建失败:", res.error ?? "无 handle");
 			return null;
