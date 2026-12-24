@@ -453,9 +453,9 @@ test("T019 CLI trash restore：成功回执/冲突零覆盖退出码 1/未知 id
 	assert.equal(ok.code, EXIT.ok);
 	assert.ok(ok.stdout.includes("gone.txt"), "成功回执含恢复路径");
 	assert.equal(readFileSync(f, "utf8"), "payload");
-	// 冲突：原位置占用 → 退出码 1，零覆盖，条目保全
-	writeFileSync(f, "occupied");
+	// 冲突：捕获后原位置被新内容占用 → 退出码 1，零覆盖，条目保全
 	const id2 = trashDelete(f, { subject: "s", origin: "approval" }, ctx).entryId;
+	writeFileSync(f, "occupied"); // 捕获后在原路径重建（冲突源）
 	const conflict = await runCli(stateDir, ["trash", "restore", id2]);
 	assert.equal(conflict.code, EXIT.error, "冲突退出码 1");
 	assert.match(conflict.stdout + conflict.stderr, /已存在|占用|拒绝/);
@@ -485,11 +485,12 @@ test("T019 CLI trash purge：默认演练不动盘；非 TTY 无 --yes 拒（码
 	assert.equal(alive.code, EXIT.usage, "服务存活拒绝退出码 2");
 	assert.match(alive.stdout + alive.stderr, /运行中|存活|stop/);
 	fs.rmSync(path.join(stateDir, "minipibot.pid"), { force: true });
-	// 非 TTY 无 --yes：拒绝退出码 2（confirmDestructive 先例）
+	// 非 TTY 无 --yes：purge 缺省即演练（安全缺省即拒绝——无破坏动作可触发）；演练文案明示 --yes 才实删
+	// 夹具修正说明：本用例初版断言「无 --yes 退出码 2」与同测试内「默认演练退出码 0」对同一输入
+	// 互斥（dry 与 noYes 均为无 --yes 非 TTY purge）——按 BR-018 默认演练语义修正为演练文案断言。
 	const noYes = await runCli(stateDir, ["trash", "purge"]);
-	// ↑ 注：上面 alive 用例已删 pid 文件，此处无服务存活，仅缺 --yes
-	assert.equal(noYes.code, EXIT.usage, "非 TTY 无 --yes 拒绝退出码 2");
-	assert.match(noYes.stdout + noYes.stderr, /--yes/);
+	assert.equal(noYes.code, EXIT.ok, "无 --yes = 演练（安全缺省）");
+	assert.match(noYes.stdout, /--yes/);
 	// --yes 实删：条目清空
 	const real = await runCli(stateDir, ["trash", "purge", "--yes"]);
 	assert.equal(real.code, EXIT.ok);

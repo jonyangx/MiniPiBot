@@ -35,6 +35,98 @@ export function parseSystemCommand(text: string): SystemCommandName | null {
 	return null;
 }
 
+// ====== 增量修改开始（001-trash-mechanism / T018 / CMD-001..003 /trash 宿主直答单点）======
+
+/** /trash 子命令形态（无参/help=摘要、list [N]、restore <entryId>；聊天内无 purge——UC-009 仅 CLI）。 */
+export type TrashCommand =
+	| { kind: "summary" }
+	| { kind: "list"; limit?: number }
+	| { kind: "restore"; entryId: string };
+
+const TRASH_ENTRY_ID_RE = /^t-[0-9a-z]+-[0-9a-f]{8}$/i;
+
+/**
+ * [新增] /trash 宿主直答解析（纯函数，零副作用）：命中三式之一返回命令对象；其余
+ * （非 trash 文本/未知子式/聊天内 purge 越权形态/非法参数）返回 null 穿透正常路由。
+ * 大小写不敏感；limit 限 1..99 正整数。
+ */
+export function parseTrashCommand(text: string): TrashCommand | null {
+	const t = text.trim();
+	if (!/^\/trash(?:\s|$)/i.test(t)) return null;
+	const rest = t.replace(/^\/trash/i, "").trim().toLowerCase();
+	if (!rest || rest === "help") return { kind: "summary" };
+	const listMatch = /^list(?:\s+(\d{1,2}))?$/.exec(rest);
+	if (listMatch) {
+		const limit = listMatch[1] !== undefined ? Number(listMatch[1]) : undefined;
+		if (limit !== undefined && !(limit >= 1 && limit <= 99)) return null;
+		return { kind: "list", limit };
+	}
+	const restoreMatch = /^restore\s+(\S+)$/.exec(rest);
+	if (restoreMatch) {
+		const entryId = restoreMatch[1]!;
+		if (!TRASH_ENTRY_ID_RE.test(entryId)) return null;
+		return { kind: "restore", entryId };
+	}
+	return null;
+}
+
+function fmtTrashBytes(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function fmtTrashTime(capturedAt: number): string {
+	const d = new Date(capturedAt);
+	const p = (n: number) => String(n).padStart(2, "0");
+	return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/**
+ * [新增] /trash list 回执渲染（与 CLI list 同源消费 TrashEntrySummary——注册表逻辑零复制）。
+ * 每条：entryId · 捕获时间 · 大小 · 剩余保留天数 · 原路径清单。
+ */
+export function renderTrashListReply(entries: Array<{ entryId: string; capturedAt: number; origin: string; bytes: number; expiresInDays: number; originalPaths: string[] }>, retentionDays: number): string {
+	if (!entries.length) return `${ICON.info} trash 暂存为空（保留 ${retentionDays} 天）。`;
+	const lines = entries.map((e) =>
+		`• \`${e.entryId}\` · ${fmtTrashTime(e.capturedAt)} · ${fmtTrashBytes(e.bytes)} · 剩 ${e.expiresInDays} 天 · ${e.originalPaths.join("、")}`);
+	return `${ICON.info} trash 暂存 ${entries.length} 条（保留 ${retentionDays} 天）：\n${lines.join("\n")}`;
+}
+
+/**
+ * [新增] /trash restore 回执渲染（BRD-001 落空文案纪律：成功只给简短回执；
+ * 冲突/缺失逐项明示原因，绝不静默丢弃）。
+ */
+export function renderTrashRestoreReply(outcome: { entryId: string; restored: Array<{ originalPath: string }>; conflicts: Array<{ originalPath: string; reason: string }>; missing?: Array<{ originalPath: string }> }): string {
+	const parts: string[] = [];
+	if (outcome.restored.length) {
+		parts.push(`${ICON.ok} 已恢复 ${outcome.restored.length} 项：${outcome.restored.map((r) => r.originalPath).join("、")}`);
+	}
+	for (const c of outcome.conflicts) {
+		parts.push(`${ICON.warn} 恢复拒绝（零覆盖，条目保留可重试）：${c.originalPath} —— ${c.reason}`);
+	}
+	for (const miss of outcome.missing ?? []) {
+		parts.push(`${ICON.warn} 载荷缺失，无法恢复：${miss.originalPath}`);
+	}
+	if (!parts.length) return `${ICON.warn} 恢复未产生任何效果（条目 ${outcome.entryId}）。`;
+	return parts.join("\n");
+}
+
+/**
+ * [新增] /trash（无参/help）摘要回执：用法 + 当前统计；关闭态恒等回执（BR-005——
+ * 「未启用」明示，无可恢复性承诺字样）。
+ */
+export function renderTrashSummaryReply(entries: Array<{ bytes: number }>, cfg: { enabled: boolean; retentionDays: number }): string {
+	if (!cfg.enabled || !(cfg.retentionDays > 0)) {
+		return `${ICON.info} trash 暂存未启用（delete.trash.enabled=false 或 retentionDays=0；合法稳态）。`;
+	}
+	const bytes = entries.reduce((sum, e) => sum + e.bytes, 0);
+	return `${ICON.info} trash 暂存：${entries.length} 条 · ${fmtTrashBytes(bytes)} · 保留 ${cfg.retentionDays} 天。\n`
+		+ `用法：/trash list [N]（列表）· /trash restore <ID>（恢复至原路径）。清除请用终端 minipibot trash purge。`;
+}
+
+// ====== 增量修改结束 ======
+
 export interface OpsDeps {
 	/** /update 的 git 仓库目录 */
 	repoDir: string;
