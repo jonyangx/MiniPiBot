@@ -26,6 +26,9 @@ if (!versionOk) {
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+// F10（BRD-048）：信号转发/退出码映射收敛到 scripts/forward-signals.mjs 单一逻辑源
+//（与 scripts/dev.mjs 同源；dev 面差异——不 re-raise、以 128+n 码退出——见模块头注释）。
+import { FORWARDED_SIGNALS, forwardSignals, removeSignalForwarding, signalExitCode } from "../scripts/forward-signals.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -33,15 +36,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 // `kill <shim-pid>` 不再孤儿化真正的 serve 进程。child 对重复投递幂等：serve.ts 关停链有
 // stopping 守卫；terminal-chat 的 readline 重复 close 无副作用；交互终端 Ctrl+C 本来就是
 // 进程组广播（child 先收原生一份），转发只补「显式 kill shim pid / 终端关闭 SIGHUP」的缺口。
-const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGBREAK", "SIGHUP"];
 
 function launch(args) {
 	const child = spawn(process.execPath, ["--experimental-strip-types", ...args], { stdio: "inherit" });
-	for (const sig of FORWARDED_SIGNALS) {
-		process.on(sig, () => {
-			try { child.kill(sig); } catch { /* child 已退出 */ }
-		});
-	}
+	forwardSignals(child, FORWARDED_SIGNALS);
 	child.on("error", (err) => {
 		console.error("[minipibot] spawn failed:", err.message);
 		process.exit(1);
@@ -50,10 +48,10 @@ function launch(args) {
 		if (signal) {
 			// child 被信号杀死 → shim 复刻同一信号死法：先摘掉转发处理器恢复默认 disposition，
 			// 再对自身重发同一信号（否则 handler 会把重发又转投给已死的 child，shim 变僵尸）。
-			for (const sig of FORWARDED_SIGNALS) process.removeAllListeners(sig);
+			removeSignalForwarding(FORWARDED_SIGNALS);
 			process.kill(process.pid, signal);
 			// 兜底：个别平台信号被吞（如 Windows 模拟信号或 SIG_IGN 继承）——按 128+n 约定退出码收场（不 unref，避免事件循环立刻以 0 退出）。
-			const fallback = signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : signal === "SIGBREAK" ? 149 : 143;
+			const fallback = signalExitCode(signal);
 			setTimeout(() => process.exit(fallback), 50);
 			return;
 		}
