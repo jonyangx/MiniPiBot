@@ -102,6 +102,9 @@ test("仅 env 配置（无 config.json delete 段）四键生效", (t) => {
 			{ enabled: true, retentionDays: 3, maxTotalMiB: 128, roots: ["/srv/extra"] },
 			"仅 env 四键应生效（缺省兜底其余键）",
 		);
+		// env 值不经 schema——loader 侧同口径校验（相对路径拒，BR-015 绝对路径硬要求）
+		process.env.MINIPIBOT_TRASH_ROOTS = "relative/path";
+		assert.throws(() => loadConfig(), /delete\.trash\.roots|MINIPIBOT_TRASH_ROOTS/, "env 相对路径根应拒启");
 	} finally {
 		for (const k of ["MINIPIBOT_TRASH_ENABLED", "MINIPIBOT_TRASH_RETENTION_DAYS", "MINIPIBOT_TRASH_MAX_TOTAL_MIB", "MINIPIBOT_TRASH_ROOTS"]) {
 			delete process.env[k];
