@@ -99,7 +99,7 @@ test("A1: worktree/repo/project/tab 纯只读子命令直跑零审批（扩容�
 	assert.ok(calls.some((c) => c[0] === "tab" && c[1] === "annotations"), "tab annotations 直跑底层 runner");
 });
 
-test("A1: 变更类命令仍出审批卡（worktree rm 行为不回归）；--help 探查恒只读", async () => {
+test("A1: 变更类命令仍出审批卡（worktree rm 行为不回归）；附 --help 一样出卡（F25 收紧）", async () => {
 	const approvals: string[] = [];
 	const config = fakeConfig("/tmp/mpb-orca-044-a1-mut");
 	const runner = makeRunner(() => Promise.resolve({ ok: true, exitCode: 0, stdout: "{\"ok\":true}", stderr: "" }));
@@ -108,10 +108,14 @@ test("A1: 变更类命令仍出审批卡（worktree rm 行为不回归）；--he
 	const r1 = await exec({ args: ["worktree", "rm", "--worktree", "active"] });
 	assert.ok(!r1.isError, "变更类放行至审批");
 	assert.equal(approvals.length, 1, "变更类仍出卡");
-	// 变更命令的用法探查 --help 恒只读直跑（不出卡）。
+	// BRD-047 F25 收紧：变更命令附 --help 不再绕审——同样出审批卡（B2 预检通过后进卡）。
 	const r2 = await exec({ args: ["worktree", "rm", "--help"] });
-	assert.ok(!r2.isError);
-	assert.equal(approvals.length, 1, "--help 不产生审批卡");
+	assert.ok(!r2.isError, "有审批通道时提交审批不出错");
+	assert.equal(approvals.length, 2, "变更命令 + --help 出审批卡（不再绕审）");
+	// 只读白名单条目附 --help 仍免审直跑（放行面不扩大）。
+	const r3 = await exec({ args: ["worktree", "list", "--help"] });
+	assert.ok(!r3.isError, "只读白名单 + --help 仍直跑");
+	assert.equal(approvals.length, 2, "只读命令 + --help 不产生审批卡");
 });
 
 /* ---------------- A2：桥句柄三态与报错指引 ---------------- */
