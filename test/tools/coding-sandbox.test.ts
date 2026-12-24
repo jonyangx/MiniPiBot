@@ -252,7 +252,7 @@ test("F29: 授权目录遮蔽扫描按 (host, mtime) 缓存——同参数再构
 		root,
 		command: "ls",
 		mounts: [{ host: grant, sandbox: sandboxAlias(grant), mode: "rw" }],
-		maskPatterns: ["token", "credential"],
+		maskPatterns: ["token", "credential", "id_rsa"],
 		net: true,
 		cacheMounts: false,
 	});
