@@ -32,6 +32,7 @@ import { pairedAdmins } from "../config/pairing.ts";
 import type { GatewayHandle } from "../gateway/index.ts";
 import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
+import { LruMap } from "../infra/lru-map.ts";
 import { pruneOldRuntimes } from "../infra/sdk.ts";
 import { CodingWorkspace } from "../infra/workspaces.ts";
 import { backendStatusLine } from "../../tools/coding-backend.ts";
@@ -745,15 +746,23 @@ export async function serveFatal(err: unknown): Promise<void> {
 }
 
 /**
- * memoryAdmins 缓存上界（F19/BRD-048）：chatKey → Promise<MemoryAdmin> 的进程内缓存帽。
- * 依据随 fix 提交落地（选型 LRU 上限而非 sweeper 淘汰）。
+ * memoryAdmins 缓存上界（F19/BRD-048）：chatKey → Promise<MemoryAdmin> 的进程内缓存帽。依据：
+ * - 下界：不低于缺省并发会话帽（maxActiveSessions=16）——活跃会话的 admin 永不驱逐是行为底线；
+ * - 量级：对齐同库进程内有界缓存先例的保守档（wecom msgid 去重 LRU=512），覆盖长 uptime
+ *   下不活跃单聊的合理重访密度；
+ * - 驱逐安全：MemoryAdmin 不持独占资源，createMemoryAdmin 重建即 loadFromDisk 从盘恢复
+ *   （MEMORY.md/USER.md 是唯一真值源），驱逐只是一次重建成本；
+ * - 最坏情形收敛：公网 bot 被大量一次性单聊刷屏时，缓存收敛于 256 × 单会话记忆条目内存
+ *   （store charLimit 封顶），而非随 chatKey 数线性无界。
  */
 export const MEMORY_ADMIN_CACHE_CAP = 256;
 
 /**
- * memoryAdmins 缓存构造缝（F19/BRD-048 回归测试入口）。RED 骨架：暂回原生无界 Map
- * （既有缺陷行为——回归测试在本提交时点失败），fix 提交换有界 LRU 实现。
+ * memoryAdmins 缓存构造缝（回归测试入口）。选型 LRU 上限而非 sweeper 淘汰：访问点是
+ * 「每轮答复 memoryCandidates.observe 命中 persist 时 get / miss 才 set」，近期度隐含在
+ * 访问序里（Map 插入序 + get 命中重插即天然 LRU，零定时器）；sweeper 淘汰则需要另立
+ * TTL 语义，与现有访问模式不匹配。
  */
 export function createMemoryAdminCache(cap: number = MEMORY_ADMIN_CACHE_CAP): Map<string, Promise<MemoryAdmin>> {
-	return new Map();
+	return new LruMap(cap);
 }
