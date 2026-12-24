@@ -84,6 +84,39 @@ test("信封 describe 与 hits 计数（R9 审计）", () => {
 	rmSync(ws, { recursive: true, force: true });
 });
 
+test("F37（BRD-046）：批准 npm run build 不得放行 npm run <任意脚本>——家族键纳入完整位置序列", () => {
+	const ws = tmp("env-f37");
+	const envelopes = new ApprovalEnvelopes({ now: () => 1_000_000 });
+	const plan: TaskPlan = { goal: "构建", steps: [], expectedCommands: ["npm run build"], paths: ["src"] };
+	const envelope = envelopes.register("bot:u:f37", plan, ws);
+	assert.ok(envelope, "注册信封");
+	// 族键粒度 = 展示粒度：完整位置序列（exec + 全部位置参数），不再是宽松的 exec+首子命令。
+	assert.ok(
+		envelope.families.includes("npm run build"),
+		`族应含「npm run build」（实际：${envelope.families.join("、")}）`,
+	);
+	assert.ok(!envelope.families.includes("npm run"), "族不得是宽松的 exec+首子命令粒度");
+	// 声明的命令本身命中（flag 差异忽略的既有语义保持）。
+	const riskOf = (c: string) => assessRisk(parseCommandSegments(c));
+	assert.ok(envelopes.allows("bot:u:f37", "npm run build", ws, riskOf("npm run build")), "声明的命令命中");
+	assert.ok(
+		envelopes.allows("bot:u:f37", "npm run build --silent", ws, riskOf("npm run build --silent")),
+		"flag 差异仍命中",
+	);
+	// 同族其他脚本不再自动放行（收紧方向；npm run <x> 风险分级与脚本名无关，差异只能来自族键粒度）。
+	assert.equal(
+		envelopes.allows("bot:u:f37", "npm run dev", ws, riskOf("npm run dev")),
+		undefined,
+		"npm run dev 不得被 npm run build 的信封放行",
+	);
+	assert.equal(
+		envelopes.allows("bot:u:f37", "npm run anything", ws, riskOf("npm run anything")),
+		undefined,
+		"npm run <任意脚本> 不得被放行",
+	);
+	rmSync(ws, { recursive: true, force: true });
+});
+
 test("信封：链式命令全段校验——第二段族不在信封内即不命中（评审修复 2026-12）", () => {
 	const ws = tmp("env-chain");
 	const envelopes = new ApprovalEnvelopes({ now: () => 1_000_000 });
