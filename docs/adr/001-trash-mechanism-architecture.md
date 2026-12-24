@@ -102,7 +102,20 @@ MiniPiBot 的删除类命令（rm/mv 覆盖等）经审批链批准后由 shell 
 
 ## Implementation Evidence
 
-> 由 flow-3-implement 回填（两阶段记录制）。当前为 unknown。
+**Actual Implementation**（2026-12-24，T001–T026 全量 GREEN）：
+- 单点模块 `src/infra/trash.ts`（API-001..010 全导出：captureVerdict 判定单点在 `tools/risk.ts`；trashDelete/snapshotAsTrashEntry/listEntries/restoreEntry/purgeAll/sweepExpired/enforceTrashCapacity/trashStats/trashDoctorChecks）。
+- 审批拦截 `src/chat/approval-exec.ts`（trashCaptureIntercept——入桶成功才完成删除语义，失败 fail-closed 保留原状）；卡面标注 `tools/risk.ts trashImpactAnnotation` 经 `src/chat/approval.ts trashPreviewDeps`/ImpactDeps 注入（impactPreview 保持纯函数）。
+- 装配单点 `src/ops/serve-approval.ts`（TrashCtx 构造：enabled 且 retentionDays>0，注入 ApprovalGate + ApprovalUndoStore；关闭 undefined 装配面零膨胀）；`src/chat/approval-undo.ts handoffToTrash`（BR-009 双窗移交，origin=undo）。
+- 可观测：`src/chat/commands-report.ts`（trashStatus/formatTrashStatus）+ `src/chat/router.ts` 透传 + `src/ops/serve.ts` 恒注入 + `src/ops/doctor.ts` trashDoctorChecks 注册。
+- 配置 `src/config/config.ts` delete.trash 四键 fail-closed（BR-019 需重启）；治理挂接 `src/ops/tmp-cleanup.ts`（STRUCTURAL_ROOTS 十容器 + 每日 sweep/驱逐串行）。
+- 实现与设计一致，无偏差。
+
+**Runtime Data**：
+- 分支内全量 `npm test`：1860 tests / 1851 pass / 1 fail（reflect-digest——分支基线继承的上游可移植性缺陷，develop 6168084 已修） / 8 skipped；`npm run build`（tsc --noEmit）exit 0。
+- 16 长期 TC 对账（manage_test_assets admission/execution/obligation-recovery）全 pass；change-impact delivery 校验 passed（冻结提交 a2a278e）。
+- 同卷 rename 入桶耗时：**未实测**（见 Quantified Evidence Pending 行；上机实测按七问清单另行执行）。
+
+**Implementation Date**: 2026-12-24
 
 ## Follow-up Actions
 
