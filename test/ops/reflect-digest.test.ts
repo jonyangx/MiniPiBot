@@ -11,7 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -62,7 +62,7 @@ function repoFiles(repo: string): string[] {
 			const full = path.join(dir, entry);
 			if (entry === ".git") continue;
 			const rel = prefix ? `${prefix}/${entry}` : entry;
-			if (execFileSync("stat", ["-c", "%F", full], { encoding: "utf8" }).trim() === "directory") walk(full, rel);
+			if (statSync(full).isDirectory()) walk(full, rel);
 			else out.push(rel);
 		}
 	};
