@@ -233,6 +233,67 @@ test("R5: 外部引擎同轨——/engine-home + /engine 形态、HOME 钉 /engi
 	assert.equal(invocation.args[invocation.args.length - 1], "x");
 });
 
+/**
+ * F29（BRD-047 性能组）：授权目录遮蔽扫描缺陷形态 = 每条沙箱命令启动都同步重扫整棵
+ * 授权目录（≤2 万条目的 opendirSync/readSync 遍历），阻塞事件循环。修复契约：按
+ * (host, mode, mask) + mtimeMs 缓存扫描结果——mtime 未变复用遮蔽片段（零扫描），目录
+ * 变更（mtime 变化）即失效重扫且遮蔽反映新内容。
+ *
+ * 判据形态：fs.opendirSync 计数缝——bwrapInvocation 的目录扫描唯一入口是 opendirSync，
+ * 同参数二次构造的扫描增量即为重扫证据（同步计数，确定性判据）。
+ */
+test("F29: 授权目录遮蔽扫描按 (host, mtime) 缓存——同参数再构造零重扫；目录变更即失效重扫", (t) => {
+	const { state, ext } = fixture(t);
+	const grant = mkdir(ext, "cached-g");
+	fs.writeFileSync(path.join(grant, "token.pem"), "x");
+	fs.mkdirSync(path.join(grant, "credential-box"), { recursive: true });
+	const root = mkdir(ext, "proj");
+	const build = () => bwrapInvocation({
+		root,
+		command: "ls",
+		mounts: [{ host: grant, sandbox: sandboxAlias(grant), mode: "rw" }],
+		maskPatterns: ["token", "credential"],
+		net: true,
+		cacheMounts: false,
+	});
+	type OpenDirFn = typeof fs.opendirSync;
+	const fsMutable = fs as unknown as { opendirSync: OpenDirFn };
+	const original: OpenDirFn = fsMutable.opendirSync;
+	let scans = 0;
+	let restored = false;
+	const patch = (): void => {
+		fsMutable.opendirSync = (p, o) => {
+			scans += 1;
+			return original(p, o);
+		};
+	};
+	const restore = (): void => {
+		if (restored) return;
+		restored = true;
+		fsMutable.opendirSync = original;
+	};
+	t.after(restore);
+	patch();
+	const first = build();
+	const afterFirst = scans;
+	const second = build();
+	restore();
+	assert.ok(afterFirst >= 1, "首次构造应扫描授权目录");
+	assert.deepEqual(second.args, first.args, "同参数构造的挂载参数必须一致（缓存不得改变 argv）");
+	assert.equal(scans, afterFirst, `第二次构造重扫授权目录（${afterFirst} → ${scans}）——缺陷形态：每条沙箱命令同步重扫整棵授权目录阻塞事件循环，应按 (host, mtime) 缓存`);
+	// 目录变更即失效：mtime 显式前移 + 新敏感条目 → 必须重扫且遮蔽新内容。
+	const bump = new Date(Date.now() + 60_000);
+	fs.utimesSync(grant, bump, bump);
+	fs.writeFileSync(path.join(grant, "id_rsa_new"), "y");
+	restored = false;
+	scans = afterFirst;
+	patch();
+	const third = build();
+	restore();
+	assert.ok(scans > afterFirst, "mtime 变化后必须重扫（缓存失效，不得吃旧遮蔽表）");
+	assert.ok(third.args.includes(`${sandboxAlias(grant)}/id_rsa_new`), "重扫后新敏感条目应被遮蔽");
+});
+
 /* ---------------- R3：动态授权 ---------------- */
 
 test("R3: MountAuthority——once/session TTL、always 持久化、RW 覆盖 RO、黑名单拒、cap 100", (t) => {
