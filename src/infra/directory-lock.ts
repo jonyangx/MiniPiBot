@@ -42,9 +42,14 @@ function reap(lock: string, legacyPidFile: boolean): boolean {
 	}
 }
 
-/** Publish a fully initialized lock directory atomically. A live owner makes acquisition fail fast. */
-export function acquireDirectoryLock(lock: string, legacyPidFile = false): (() => void) | undefined {
-	const stage = fs.mkdtempSync(`${lock}-`);
+/** Publish a fully initialized lock directory atomically. A live owner makes acquisition fail fast.
+ * 暂存目录缺省建在 lock 同级（`${lock}-XXXX`）；传入 stageDir（如 `<stateDir>/tmp/lock-stage`）时
+ * 改在 stageDir 下建——同文件系统 rename 原子性不变，但进程在 mkdtemp 与 rename 之间被
+ * SIGKILL/断电时残留物落在 tmp/ 下，随 tmp-cleanup 过期回收，不再散落在 stateDir 根目录。 */
+export function acquireDirectoryLock(lock: string, legacyPidFile = false, opts?: { stageDir?: string }): (() => void) | undefined {
+	const stageBase = opts?.stageDir;
+	if (stageBase) fs.mkdirSync(stageBase, { recursive: true, mode: 0o700 });
+	const stage = fs.mkdtempSync(stageBase ? path.join(stageBase, "lock-") : `${lock}-`);
 	const owner = `owner-${process.pid}-${randomUUID()}`;
 	let held = false;
 	try {

@@ -9,7 +9,7 @@
  */
 import { EXIT, type CliCommand, type CliContext } from "../framework.ts";
 import { Out } from "../output.ts";
-import { cleanTempDir, collectTmpUsage, enforceCapacity } from "../../ops/tmp-cleanup.ts";
+import { cleanTempDir, collectTmpUsage, enforceCapacity, sweepRootScatter } from "../../ops/tmp-cleanup.ts";
 
 const MIB = 1048576;
 
@@ -84,9 +84,38 @@ async function runTmp(ctx: CliContext): Promise<number> {
 		return out.json(data, summary);
 	}
 
-	return out.error(`用法: tmp <status | clean [--days N] [--yes]>（未知子命令: ${verb}）`, EXIT.usage);
+	if (verb === "sweep-root") {
+		// 散落临时产物收敛（存量 + 崩溃残留）：默认 dry-run 打印清单，--yes 才移动到 tmp/root-swept/
+		//（不删除，之后随 tmp-cleanup 常规保留期过期回收）。已知模式 + 24h mtime 门槛，状态/配置/凭据不可能命中。
+		const yes = ctx.flags.yes === true;
+		const result = await sweepRootScatter(ctx.config.stateDir, tmpDir, { dryRun: !yes });
+		const now = Date.now();
+		const rows = result.scanned.map((e) => [e.path, e.kind, fmtAge(e.mtimeMs, now)] as [string, string, string]);
+		const data = {
+			dryRun: !yes,
+			count: result.scanned.length,
+			moved: result.moved,
+			failed: result.failed,
+			sweepDir: result.sweepDir ?? null,
+			entries: result.scanned,
+		};
+		const lines: string[] = [];
+		if (!rows.length) {
+			lines.push(yes ? "没有发现可收敛的散落临时产物。" : "[dry-run] 没有发现散落临时产物（无需清理）。");
+		} else {
+			lines.push(`${yes ? "已收敛" : "[dry-run] 将收敛"} ${rows.length} 条散落临时产物（移动到 tmp/root-swept/，不删除）：`);
+			const w1 = Math.max(...rows.map(([p]) => p.length));
+			const w2 = Math.max(...rows.map(([, k]) => k.length));
+			for (const [p, k, age] of rows) lines.push(`  ${p.padEnd(w1)}  ${k.padEnd(w2)}  ${age}`);
+			if (!yes) lines.push("（加 --yes 执行移动）");
+			if (result.failed) lines.push(`（${result.failed} 条移动失败，保留原处）`);
+		}
+		return out.json(data, lines.join("\n"));
+	}
+
+	return out.error(`用法: tmp <status | clean [--days N] [--yes] | sweep-root [--yes]>（未知子命令: ${verb}）`, EXIT.usage);
 }
 
 export const commands: CliCommand[] = [
-	{ name: "tmp", summary: "tmp/ 临时目录占用查看与手动清理（BRD-018 F2；clean 与每日 sweeper 同语义、幂等互容）", usage: "tmp <status | clean [--days N] [--yes]>", run: runTmp },
+	{ name: "tmp", summary: "tmp/ 临时目录占用查看与手动清理（BRD-018 F2；clean 与每日 sweeper 同语义、幂等互容）", usage: "tmp <status | clean [--days N] [--yes] | sweep-root [--yes]>", run: runTmp },
 ];
