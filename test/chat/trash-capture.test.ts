@@ -19,6 +19,214 @@ import { canSymlink, isWindows, skipUnless } from "../helpers.ts";
 // 骨架增量开发期经命名空间访问（RED = 导出缺失断言；GREEN 后为直通引用）
 const captureVerdict = (risk as { captureVerdict?: (absPath: string, opts: { roots: string[]; enabled: boolean; retentionDays?: number; stateDir?: string }) => string }).captureVerdict;
 
+// —— TC-D002-0002 入桶原语（trashDelete / snapshotAsTrashEntry）——
+import { CaptureError, snapshotAsTrashEntry, trashDelete, type TrashCtx, type TrashManifest } from "../../src/infra/trash.ts";
+
+/** EXDEV 预算（沿 approval-undo DEFAULT_* 先例；BR-010）。 */
+const EXDEV_MAX_BYTES = 20 * 1024 * 1024;
+const EXDEV_MAX_FILES = 200;
+
+function captureCtx(stateDir: string): TrashCtx {
+	return { stateDir, config: { enabled: true, retentionDays: 7, maxTotalMiB: 0, roots: [] } };
+}
+
+function makeCaptureFixture(): { base: string; ws: string; stateDir: string; ctx: TrashCtx; restore(): void } {
+	const base = mkdtempSync(path.join(homedir(), "mpb-trash-del-"));
+	const ws = path.join(base, "ws");
+	const stateDir = path.join(base, "state");
+	mkdirSync(ws, { recursive: true });
+	mkdirSync(stateDir, { recursive: true });
+	return { base, ws, stateDir, ctx: captureCtx(stateDir), restore: () => rmSync(base, { recursive: true, force: true }) };
+}
+
+/** 强制 EXDEV 的 rename 注入（TC 注：单测以 rename EXDEV 注入模拟跨设备）。 */
+function exdevRename(): never {
+	const err = new Error("cross-device link") as NodeJS.ErrnoException;
+	err.code = "EXDEV";
+	throw err;
+}
+
+function entryDirs(stateDir: string): string[] {
+	const root = path.join(stateDir, "tmp", "trash");
+	try {
+		return fs.readdirSync(root).map((n) => path.join(root, n));
+	} catch {
+		return [];
+	}
+}
+
+function readManifestAt(stateDir: string, entryId: string): TrashManifest {
+	return JSON.parse(fs.readFileSync(path.join(stateDir, "tmp", "trash", entryId, "manifest.json"), "utf8")) as TrashManifest;
+}
+
+test("trashDelete：同卷 rename 单文件入桶（payload 布局 + manifest 契约 + 原路径消失 + 0600）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	writeFileSync(path.join(f.ws, "a.txt"), "hello");
+	const fixedNow = 1_766_600_000_000;
+	// Act
+	const r = trashDelete(path.join(f.ws, "a.txt"), { subject: "chat:u1", origin: "approval" }, f.ctx, { now: () => fixedNow });
+	// Assert：返回契约
+	assert.match(r.entryId, /^t-[0-9a-z]+-[0-9a-f]{8}$/, "entryId 形态 t-<capturedAt base36>-<8hex>");
+	assert.equal(r.bytes, 5, "bytes 应等于文件字节数");
+	// 原路径消失（移动即删除）
+	assert.equal(fs.existsSync(path.join(f.ws, "a.txt")), false, "原路径应消失（rename 语义）");
+	// payload 布局
+	const payloadFile = path.join(f.stateDir, "tmp", "trash", r.entryId, "payload", "a.txt");
+	assert.equal(fs.readFileSync(payloadFile, "utf8"), "hello", "载荷内容应一致");
+	// manifest 契约（先内容后 manifest——成功后两者俱在）
+	const manifest = readManifestAt(f.stateDir, r.entryId);
+	assert.equal(manifest.version, 1);
+	assert.equal(manifest.entryId, r.entryId);
+	assert.equal(manifest.capturedAt, fixedNow, "capturedAt 应取注入时钟（BR-012 到期计算权威）");
+	assert.equal(manifest.subject, "chat:u1");
+	assert.equal(manifest.origin, "approval");
+	assert.equal(manifest.retentionDays, 7, "manifest 记录入桶时生效保留期");
+	assert.equal(manifest.bytes, 5);
+	assert.equal(manifest.targets.length, 1);
+	assert.equal(manifest.targets[0]?.originalPath, path.join(f.ws, "a.txt"));
+	assert.equal(manifest.targets[0]?.kind, "file");
+	// 0600 manifest / 0700 目录（detail §2.2）
+	const entryDir = path.join(f.stateDir, "tmp", "trash", r.entryId);
+	assert.equal(fs.statSync(path.join(entryDir, "manifest.json")).mode & 0o777, 0o600, "manifest.json 应 0600");
+});
+
+test("trashDelete：symlink 本体入桶——<basename>.link 文本保存目标路径，目标绝不动（BR-006）", (t) => {
+	if (!canSymlink) { t.skip("Windows 需开发者模式建 symlink"); return; }
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	const targetFile = path.join(f.base, "outside.txt");
+	writeFileSync(targetFile, "real");
+	symlinkSync(targetFile, path.join(f.ws, "cfg-link"), "file");
+	// Act
+	const r = trashDelete(path.join(f.ws, "cfg-link"), { subject: "chat:u1", origin: "approval" }, f.ctx);
+	// Assert：链接本体消失、目标原样
+	assert.equal(fs.existsSync(path.join(f.ws, "cfg-link")), false, "链接本体应入桶（lstat 捕获不跟随）");
+	assert.equal(fs.readFileSync(targetFile, "utf8"), "real", "链接目标绝不动（BR-006）");
+	// payload 内 .link 文本
+	const linkText = fs.readFileSync(path.join(f.stateDir, "tmp", "trash", r.entryId, "payload", "cfg-link.link"), "utf8");
+	assert.equal(linkText, targetFile, ".link 文本应保存 readlink 目标路径（restore 重建用）");
+	const manifest = readManifestAt(f.stateDir, r.entryId);
+	assert.equal(manifest.targets[0]?.kind, "symlink", "target kind 应为 symlink");
+});
+
+test("trashDelete：目录整树搬移（kind=directory，字节合计）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	mkdirSync(path.join(f.ws, "sub"), { recursive: true });
+	writeFileSync(path.join(f.ws, "sub", "x.bin"), "12345");
+	writeFileSync(path.join(f.ws, "sub", "y.bin"), "1");
+	// Act
+	const r = trashDelete(path.join(f.ws, "sub"), { subject: "chat:u1", origin: "approval" }, f.ctx);
+	// Assert
+	assert.equal(fs.existsSync(path.join(f.ws, "sub")), false, "目录应整树搬离原位");
+	assert.equal(fs.readFileSync(path.join(f.stateDir, "tmp", "trash", r.entryId, "payload", "sub", "x.bin"), "utf8"), "12345");
+	assert.equal(r.bytes, 6, "bytes 应为树内文件字节合计");
+	assert.equal(readManifestAt(f.stateDir, r.entryId).targets[0]?.kind, "directory");
+});
+
+test("trashDelete：EXDEV 注入 → 受限快照回退（copy+verify+unlink 源端，kind=content-snapshot）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	writeFileSync(path.join(f.ws, "big.bin"), "0123456789");
+	// Act：rename 恒 EXDEV → copy 兜底
+	const r = trashDelete(path.join(f.ws, "big.bin"), { subject: "chat:u1", origin: "approval" }, f.ctx, { rename: exdevRename });
+	// Assert
+	assert.equal(fs.existsSync(path.join(f.ws, "big.bin")), false, "校验通过后才 unlink 源端（BR-010）");
+	assert.equal(fs.readFileSync(path.join(f.stateDir, "tmp", "trash", r.entryId, "payload", "big.bin"), "utf8"), "0123456789");
+	assert.equal(readManifestAt(f.stateDir, r.entryId).targets[0]?.kind, "content-snapshot", "EXDEV 回退条目应标 content-snapshot（restore 走 copyFile）");
+	assert.equal(readManifestAt(f.stateDir, r.entryId).targets[0]?.sha256?.length, 64, "content-snapshot 应记录 sha256 校验值");
+});
+
+test("trashDelete：EXDEV 超字节预算（>20MB）→ CaptureError oversize，源端原样，无残留条目（BR-010）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	const bigPath = path.join(f.ws, "huge.bin");
+	fs.writeFileSync(bigPath, Buffer.alloc(EXDEV_MAX_BYTES + 1));
+	// Act + Assert
+	assert.throws(
+		() => trashDelete(bigPath, { subject: "chat:u1", origin: "approval" }, f.ctx, { rename: exdevRename }),
+		(e: unknown) => e instanceof CaptureError && /oversize/i.test((e as Error).message),
+		"超 20MB 快照应抛 CaptureError(oversize)",
+	);
+	assert.equal(fs.existsSync(bigPath), true, "快照拒绝时源端必须原样（绝不半删除）");
+	assert.equal(entryDirs(f.stateDir).length, 0, "失败条目应回滚（无残留目录）");
+});
+
+test("trashDelete：EXDEV 目录超 200 文件预算 → oversize（BR-010）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	const dir = path.join(f.ws, "many");
+	mkdirSync(dir, { recursive: true });
+	for (let i = 0; i <= EXDEV_MAX_FILES; i++) writeFileSync(path.join(dir, `f${i}.txt`), "x");
+	assert.throws(
+		() => trashDelete(dir, { subject: "chat:u1", origin: "approval" }, f.ctx, { rename: exdevRename }),
+		(e: unknown) => e instanceof CaptureError && /oversize/i.test((e as Error).message),
+		"超 200 文件快照应抛 CaptureError(oversize)",
+	);
+	assert.equal(fs.existsSync(dir), true, "目录源端原样");
+	assert.equal(entryDirs(f.stateDir).length, 0, "无残留条目");
+});
+
+test("trashDelete：EXDEV 校验失败 → 不删源端 + 条目回滚（无半删除，BR-010/BR-011）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	const src = path.join(f.ws, "verify.bin");
+	writeFileSync(src, "payload-content");
+	// Act + Assert：哈希注入恒错 → copy 后校验失败 → 抛错、源端在、条目回滚
+	assert.throws(
+		() => trashDelete(src, { subject: "chat:u1", origin: "approval" }, f.ctx, { rename: exdevRename, sha256File: () => "deadbeef".repeat(8) }),
+		(e: unknown) => e instanceof CaptureError,
+		"校验失败应抛 CaptureError",
+	);
+	assert.equal(fs.existsSync(src), true, "校验失败不执行源端移除（BR-010 硬规则）");
+	assert.equal(entryDirs(f.stateDir).length, 0, "失败条目应回滚");
+});
+
+test("snapshotAsTrashEntry：多目标批量单条目入桶（targets[] 记录 relInside）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	writeFileSync(path.join(f.ws, "1.txt"), "one");
+	writeFileSync(path.join(f.ws, "2.txt"), "two");
+	// Act
+	const entryId = snapshotAsTrashEntry(
+		[path.join(f.ws, "1.txt"), path.join(f.ws, "2.txt")],
+		{ subject: "undo:chat:u1#3", origin: "undo", workspaceRoot: f.ws },
+		f.ctx,
+		{ now: () => 1_766_600_000_000 },
+	);
+	// Assert：单条目多目标
+	assert.equal(typeof entryId, "string");
+	const manifest = readManifestAt(f.stateDir, entryId);
+	assert.equal(manifest.targets.length, 2, "undo 快照批应聚合为单条目多 targets");
+	assert.equal(manifest.origin, "undo");
+	assert.equal(manifest.subject, "undo:chat:u1#3");
+	assert.equal(manifest.targets[0]?.relInside, "1.txt", "workspaceRoot 给定时 relInside 应为相对路径");
+	assert.equal(manifest.targets[0]?.workspaceRoot, f.ws);
+	assert.equal(fs.existsSync(path.join(f.ws, "1.txt")), false, "快照即移除（undo 快照改经 trash 原语，BR-009）");
+});
+
+test("snapshotAsTrashEntry：任一目标失败 → 已成功条目逆序搬回 + 无残留 + 抛 CaptureError（BR-011 A1）", (t) => {
+	const f = makeCaptureFixture();
+	t.after(f.restore);
+	const p1 = path.join(f.ws, "1.txt");
+	const p2 = path.join(f.ws, "2.txt");
+	const p3 = path.join(f.ws, "3.txt");
+	writeFileSync(p1, "one");
+	writeFileSync(p2, "two");
+	// p3 不存在 → 第 3 目标失败
+	assert.throws(
+		() => snapshotAsTrashEntry([p1, p2, p3], { subject: "undo:x", origin: "undo", workspaceRoot: f.ws }, f.ctx),
+		(e: unknown) => e instanceof CaptureError,
+		"任一失败应抛 CaptureError（删除失败语义）",
+	);
+	// 已成功目标逆序搬回
+	assert.equal(fs.readFileSync(p1, "utf8"), "one", "目标 1 应搬回原位");
+	assert.equal(fs.readFileSync(p2, "utf8"), "two", "目标 2 应搬回原位");
+	assert.equal(entryDirs(f.stateDir).length, 0, "失败批次应无残留条目");
+});
+
+
 interface Fixture {
 	base: string;
 	ws: string;
