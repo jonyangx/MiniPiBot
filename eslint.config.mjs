@@ -38,6 +38,12 @@ export default [
 	{
 		files: ["bin/**/*.js", "scripts/**/*.mjs"],
 		...js.configs.recommended,
+		rules: {
+			// 吞错 catch 是仓内惯例（错误变量按需命名留调试缝，不强制 void 化）；
+			// 且 scripts 面受 ES2015 语法纪律约束（bin shim 旧 Node 可解析，F10/BRD-048）
+			// 不可用 optional catch binding（ES2019），错误变量必须保留命名。
+			"no-unused-vars": ["error", { caughtErrors: "none" }],
+		},
 		languageOptions: {
 			ecmaVersion: 2024,
 			sourceType: "module",
