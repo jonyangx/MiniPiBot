@@ -570,9 +570,9 @@ export function isDeletionClass(risk: RiskAssessment): boolean {
 	return risk.destructive === true || risk.category === "delete";
 }
 
-// ====== 增量开发注释 [新增方法]（001-trash-mechanism / 002-reversible-deletion）======
 /**
- * [新增] TODO: captureVerdict —— trash 可入桶判定（纯函数，只读，不抛）- 增量开发
+ * captureVerdict —— trash 可入桶四态判定（纯函数，只读，不抛；001-trash-mechanism 已实现，
+ * 行为级 TDD 证据见 .eases/001-trash-mechanism/flow-3-implement/testing/behavior-loops.md BEH-005..008）
  *
  * 签名（arch-design §4 API-001 / detail-design §2 权威形态）：
  *   captureVerdict(absPath: string, opts: { roots: string[]; enabled: boolean }): CaptureVerdict
@@ -612,7 +612,6 @@ export function isDeletionClass(risk: RiskAssessment): boolean {
  * @see collectAffectedPaths（目标展开单点，标注/拦截两侧复用其输出）
  * @see docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
  */
-// ====== 增量开发注释结束 ======
 
 
 /** 平台敏感/硬拒清单单源（guard-defaults.ts；与 bash.ts 分类器同源不同面——路径目标形态）。 */

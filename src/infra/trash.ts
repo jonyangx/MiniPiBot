@@ -1,6 +1,6 @@
-// ====== 增量开发注释 [新增文件]（001-trash-mechanism / 002-reversible-deletion）======
 /**
- * [新增] TODO: trash 原语单点模块 - 增量开发（Flow 3 实现本文件全部函数体）
+ * trash 原语单点模块（001-trash-mechanism / 002-reversible-deletion；API-001..010 已实现，
+ * 行为级 TDD 证据见 .eases/001-trash-mechanism/flow-3-implement/testing/behavior-loops.md）
  *
  * 用例引用：UC-001（界内删除入桶）/ UC-004（保留期清扫）/ UC-005（容量护栏）/
  *          UC-006（容器注册）/ UC-007（列表）/ UC-008（恢复）/ UC-009（显式清除）
@@ -23,7 +23,7 @@
  *   <stateDir>/tmp/trash/<entryId>/payload/        后落（载荷）
  *   <stateDir>/tmp/trash/trash-state.json          聚合状态（原子写 0600）
  *
- * 业务规则映射（实现时逐条落实）：
+ * 业务规则映射（已落实；逐条实现位置如下）：
  * - BR-001: capture 仅接受 captureVerdict="recoverable" 的目标（判定单点 tools/risk.ts）
  * - BR-002: protected 目标永不入桶（判定先行，本模块信任 verdict 不复判保护清单）
  * - BR-006: 符号链接捕本体不跟随（lstat；恢复还原链接形态）
@@ -830,4 +830,3 @@ export async function trashDoctorChecks(config: TrashCtx, ctx?: TrashDoctorProbe
 	return checks;
 }
 
-// ====== 增量开发注释结束 ======
