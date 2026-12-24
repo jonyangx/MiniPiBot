@@ -56,7 +56,7 @@ test("F15 结构回归：daemonStop 的 killTree 必须被强杀前身份复核�
 	assert.ok(killAt > guardAt, "身份复核必须先于 killTree");
 });
 
-test("F15：身份不匹配（pid 已被复用）→ 跳过强杀（返回 false）", { ...skipUnless(isWindows, "POSIX 真实子进程 + ps/proc 探测") }, (t) => {
+test("F15：身份不匹配（pid 已被复用）→ 跳过强杀（返回 false）", { ...skipUnless(!isWindows, "POSIX 真实子进程 + ps/proc 探测") }, (t) => {
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-stop-guard-"));
 	t.after(() => rmSync(state, { recursive: true, force: true }));
 	const sleeper = spawnSleeper();
@@ -69,7 +69,7 @@ test("F15：身份不匹配（pid 已被复用）→ 跳过强杀（返回 false
 	assert.equal(identitySafeToForceKill(config, child.pid!), false, "mismatch → 跳过强杀");
 });
 
-test("F15：身份匹配（确是原进程）→ 允许强杀（返回 true）", { ...skipUnless(isWindows, "POSIX 真实子进程 + ps/proc 探测") }, (t) => {
+test("F15：身份匹配（确是原进程）→ 允许强杀（返回 true）", { ...skipUnless(!isWindows, "POSIX 真实子进程 + ps/proc 探测") }, (t) => {
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-stop-guard-"));
 	t.after(() => rmSync(state, { recursive: true, force: true }));
 	const sleeper = spawnSleeper();
@@ -81,7 +81,7 @@ test("F15：身份匹配（确是原进程）→ 允许强杀（返回 true）",
 	assert.equal(identitySafeToForceKill(config, child.pid!), true, "match → 可强杀");
 });
 
-test("F15：身份探测为空（目标已死/gone）→ 跳过强杀", { ...skipUnless(isWindows, "POSIX 真实子进程 + ps/proc 探测") }, async (t) => {
+test("F15：身份探测为空（目标已死/gone）→ 跳过强杀", { ...skipUnless(!isWindows, "POSIX 真实子进程 + ps/proc 探测") }, async (t) => {
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-stop-guard-"));
 	t.after(() => rmSync(state, { recursive: true, force: true }));
 	const sleeper = spawnSleeper();
@@ -96,7 +96,7 @@ test("F15：身份探测为空（目标已死/gone）→ 跳过强杀", { ...ski
 	assert.equal(identitySafeToForceKill(config, child.pid!), false, "gone → 跳过强杀");
 });
 
-test("F15：旧格式 pid 文件（无身份）→ unknown 按既有语义放行", { ...skipUnless(isWindows, "POSIX 真实子进程 + ps/proc 探测") }, (t) => {
+test("F15：旧格式 pid 文件（无身份）→ unknown 按既有语义放行", { ...skipUnless(!isWindows, "POSIX 真实子进程 + ps/proc 探测") }, (t) => {
 	const state = mkdtempSync(path.join(tmpdir(), "mpb-stop-guard-"));
 	t.after(() => rmSync(state, { recursive: true, force: true }));
 	const sleeper = spawnSleeper();
