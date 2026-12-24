@@ -120,3 +120,17 @@ test("e2e: trash on 时工具可见性与 system prompt 与现状一致（装配
 		on.resource.shutdown?.();
 	}
 });
+
+test("e2e: trash on 装配——审批卡面带 ♻ 可恢复标注（T024 serve-approval 单点注入；TC-0013/BEH-022）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-trash-on-card-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(path.join(dir, "c.txt"), "C");
+	const { gate, pushes, cleanup } = await buildStack(dir, { enabled: true, retentionDays: 7, roots: [dir] });
+	try {
+		await gate.request(meta, "rm c.txt", { snapshot: { workspaceRoot: dir, cwd: dir, backend: "local", timeoutMs: 10_000 } });
+		assert.equal(pushes.length, 1, "卡片直推一次");
+		const card = pushes[0]![1];
+		assert.ok(card.includes("影响预览：将影响"), "现状影响预览保留");
+		assert.match(card, /♻ 可恢复：trash 保留 7 天/, "on 态卡面带可恢复标注（BR-007；真实装配链 assessPendingRisk → impactPreview）");
+	} finally { await cleanup(); }
+});
