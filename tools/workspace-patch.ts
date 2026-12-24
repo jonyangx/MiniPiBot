@@ -148,6 +148,8 @@ export function applyPatchAllOrNothing(current: string, patch: { hunks: PatchHun
 		for (let i = 0; i < hunk.expected.length; i++) {
 			const at = pos + i;
 			const expectedLine = hunk.expected[i];
+			// 不变量：i < hunk.expected.length ⇒ 元素必存在；undefined 为不可达防御分支（按比较终止）。
+			if (expectedLine === undefined) break;
 			const actualLine = at >= 0 && at < lines.length ? lines[at] : undefined;
 			if (actualLine !== expectedLine) {
 				mismatch = {

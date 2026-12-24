@@ -125,7 +125,11 @@ export function createClaudeCodeTool(opts: ClaudeCodeToolOptions): ToolDefinitio
 				return result(`ERROR: 任务工作区创建失败: ${readableError(err)}`, true);
 			}
 		} else {
-			requested = path.resolve(params.workdir ?? opts.workdirs[0]);
+			const base = params.workdir ?? opts.workdirs[0];
+			// 不变量：函数入口已挡空白名单（!opts.workdirs.length 提前返回）⇒ 首目录必存在；
+			// 缺失为不可达防御分支，复用入口同款错误文案。
+			if (base === undefined) return result("ERROR: 未配置任何允许的工作目录", true);
+			requested = path.resolve(base);
 		}
 			if (!opts.workdirs.some(w => requested === path.resolve(w) || requested.startsWith(path.resolve(w) + path.sep))) return result("ERROR: workdir 不在白名单内", true);
 			// 任务工作区启用时禁止以白名单根目录为 workdir：防止模型把生成物落在根目录
