@@ -184,7 +184,9 @@ export class ShellTaskStore {
 		return `st-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 	}
 
-	/** 保留期清理（随低峰 sweeper 调用）。 */
+	/** 保留期清理（随低峰 sweeper 调用）。F45（BRD-048）：内存 lastOutcome 终态去重键
+	 * 与磁盘记录同生共死——记录文件被保留期清除时同步回收，不再按 id 永久滞留
+	 * （文件名经 sanitizeId 变换不可逆查，回收须读记录取 id）。 */
 	prune(): number {
 		const dir = path.join(this.stateDir, "shell-tasks");
 		let entries: string[];
@@ -195,7 +197,17 @@ export class ShellTaskStore {
 			if (!entry.endsWith(".json")) continue;
 			const full = path.join(dir, entry);
 			try {
-				if (fs.statSync(full).mtimeMs < cutoff) { fs.rmSync(full, { force: true }); removed++; }
+				const st = fs.statSync(full);
+				if (st.mtimeMs >= cutoff) continue;
+				// F45：先读后删——回收内存键需要记录 id；损坏/超限文件跳过内存回收（尽力而为）。
+				if (st.size <= MAX_RECORD_BYTES) {
+					try {
+						const parsed: unknown = JSON.parse(fs.readFileSync(full, "utf8"));
+						if (isRecord(parsed)) this.lastOutcome.delete(parsed.id);
+					} catch { /* 损坏记录跳过内存回收 */ }
+				}
+				fs.rmSync(full, { force: true });
+				removed++;
 			} catch { /* 尽力而为 */ }
 		}
 		return removed;
