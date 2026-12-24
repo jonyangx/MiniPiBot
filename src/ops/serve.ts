@@ -1,7 +1,6 @@
 import path from "node:path";
 import { createBotRuntime, createOneShotAsk, isFailoverModel } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
-import { WeComBotClient } from "../channel/wecom.ts";
 import { buildChatToolset, configuredModelList, createChatResource, createCodingBashGate, trustFor } from "../chat/assembly.ts";
 import { correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
@@ -46,6 +45,7 @@ import { withRuntimeLock } from "./pi-runtime.ts";
 import { beginRun, markCleanShutdown, markUncleanShutdown } from "./recovery.ts";
 import { GovernanceStore, IssueStore, readTransaction } from "./self-repair-store.ts";
 import { buildApprovalStack } from "./serve-approval.ts";
+import { buildWeComChannel } from "./serve-channel.ts";
 import { shutdownCodingJobs } from "../../tools/job-process.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
@@ -101,50 +101,17 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const runtime = await createBotRuntime(config, process.env[`${config.modelProvider.toUpperCase()}_API_KEY`]);
 	log.info("[model] selected", `${runtime.model.provider}/${runtime.model.id}`);
 	const toolset = buildChatToolset(config);
-	// 更新候选启动验证需等通道认证就绪再 confirm 事务（认证失败/超时 → 回滚）；
-	// 自修重启握手 / 回滚告警推送也复用通道认证状态（防未认证即写 boot-ready 或推送被静默丢弃）。
-	let authenticated: (() => void) | undefined;
+	// F17（BRD-048）：通道装配（认证/就绪脚手架 + WeComBotClient）拆至 serve-channel.ts；
+	// 晚绑定依赖（候选态 / shutdown / 恢复审批推送）回调期才可得，以 getter 注入。
 	let notifyRecoveredApprovals: (() => Promise<void>) | undefined;
-	let authenticationFailed: ((error: Error) => void) | undefined;
-	let resolveChannelReady: ((ready: boolean) => void) | undefined;
-	const channelReady = enabled ? new Promise<boolean>((resolve) => {
-		resolveChannelReady = resolve;
-	}) : undefined;
-	const waitForChannelReady = channelReady ? (timeoutMs: number): Promise<boolean> => {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<boolean>((resolve) => {
-			timer = setTimeout(() => resolve(false), timeoutMs);
-			timer.unref?.();
-		});
-		return Promise.race([channelReady, timeout]).finally(() => {
-			if (timer) clearTimeout(timer);
-		});
-	} : undefined;
-	const authentication = enabled && candidateStateDir ? new Promise<void>((resolve, reject) => {
-		authenticated = resolve;
-		authenticationFailed = reject;
-	}) : undefined;
-	// Authentication can fail before the rest of startup reaches the readiness check.
-	void authentication?.catch(() => {});
 	let requestShutdown: ((signal: string, code?: number) => void) | undefined;
-	const client = enabled ? new WeComBotClient({
-		botId,
-		secret,
-		onAuthenticated: () => {
-			resolveChannelReady?.(true);
-			authenticated?.();
-			void notifyRecoveredApprovals?.();
-		},
-		onFatal: () => {
-			resolveChannelReady?.(false);
-			const reason = "企业微信连接终止";
-			if (candidateStateDir) {
-				authenticationFailed?.(new Error(reason));
-				void serveFatal(new Error(reason));
-			} else if (requestShutdown) requestShutdown(reason, 1);
-			else void serveFatal(new Error(reason));
-		},
-	}) : null;
+	const { client, resolveChannelReady, waitForChannelReady, authentication, authenticationFailed } = buildWeComChannel({
+		config,
+		getCandidateStateDir: () => candidateStateDir,
+		getRequestShutdown: () => requestShutdown,
+		getNotifyRecoveredApprovals: () => notifyRecoveredApprovals,
+		serveFatal,
+	});
 	const scriptGuards = { sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny };
 
 	const hookFile = hooksPath(config.stateDir);
