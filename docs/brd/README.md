@@ -65,6 +65,8 @@
 | [048](048-p2-structure-batch.md) | code-review P2 结构批（可读性/结构×19 + lint 基建） | 已实现（2026-12-24，第一批 merge f170778 + 第二批 feature/048-s2） | 第一批 27 commits（行为微修 11 + 结构重构 2，详见第一批行记忆）；第二批 17 commits：F34 结构化 jobId/F18 旧 interval 清理/F7 聚合脱敏/F8 restart 归位/F9 stale 锁清理/F10 forward-signals.mjs 单一逻辑源 + eslint 10 窄基线引入（.ts 暂不在面，tsgo 兼容解除条件入 config）+ noUncheckedIndexedAccess 普查 530/92 决策不开渐进序列入库 + F11 systemd 评估保持现状待裁定；1871 tests/0 fail 归并态编排者复跑 |
 | [049](049-unified-task-lifecycle-monitoring.md) | 统一任务生命周期监控与反馈（在途统一视图 / 终态离线推送 / pi 委派心跳 / 本机卡住检测） | 已实现（2026-12-24，jonyang/feat-brd049） | P0 R1+R2 + P1 R3 保底层/R4 全量：`/tasks` 五域只读聚合（含拾起 028 R8）、`task.*` 终态离线推送（默认关）、委派心跳（缺省 2min，onProgress 通道）、后台作业卡住检测（缺省 10min，挂 sweeper）；R3 增强层（SDK mid-turn 事件流）待 D4 上机评估；1982 tests/4 环境性失败（F9 boot-guard，与基准同） |
 | [049](049-unified-task-lifecycle-monitoring.md) | 统一任务生命周期监控与反馈（在途任务统一视图 / 终态离线推送双通道 / pi 委派进度缝 / 本机卡住检测） | 草案（P0 可排期） | 来源为 Claude Code 任务模型对照反思；R1 `/tasks` 五域聚合（拾起 028 R8 面板）+ R2 终态「会话回注恒有 + 可选离线推送」双通道（P0）；R3 pi 委派进度缝（宿主心跳保底 + SDK 事件流待上机评估）+ R4 本机卡住检测（复用 038 心跳模式，不代杀）（P1）；D1 已拍板（全收两期）；mid-turn 打断有意不做（§4 边界） |
+| [050](050-approval-protocol-convergence.md) | 审批协议收口与语义化反馈（四通道确认统一 / 带意见打回 / 脚本风险与修订 Diff / 任务绑定信封） | 草案 | Owner 架构反思（审批篇）：R1 Claude `canUseTool` 旁路双缺陷修复（`choice===0` 错位 + 元字符误拒）并回归 `ApprovalGate`、`managed`/试跑短编号寻址、Orca 行动卡宿主快捷批复（P0）；R2 `/deny [编号] <意见>` 带反馈打回（P0）；R3 脚本风险预览与 `superseded` LCS 增量 Diff（P1）；R4 信封任务生命周期绑定与 `maxHits` 护栏（P1）；D0–D5 待拍板 |
+| [051](051-hitl-task-collaboration.md) | 人机协同任务处理增强（待人裁决统一收件箱 / 跨引擎同步澄清与延期 / 检查点软转向 / 动态检查点工作单） | 草案 | Owner 架构反思（协同篇）：R1 `/inbox` 待人裁决统一收件箱 + `/tasks` 阻塞置顶（P0）；R2 `/clarify later` 延期（P0）+ `pi_code_agent`/工作单可选同步 `ask_user`（P1）；R3 `/steer` 四检查点软转向（P1）；R4 动态检查点工作单 + `/todo` 看板联动终态转 `review`（P1）；R5 主动推送分级与免打扰静默窗（P2，可并入收口 036）；D0–D5 待拍板 |
 
 ## 编号与文件约定
 
@@ -72,5 +74,5 @@
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
 - **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
-- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **043**。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **052**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。
