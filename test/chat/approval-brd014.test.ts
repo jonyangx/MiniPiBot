@@ -16,6 +16,7 @@ import { ApprovalRules } from "../../src/chat/approval-rules.ts";
 import { ApprovalStats, countScriptApprovals, familyKey } from "../../src/chat/approval-stats.ts";
 import { ApprovalUndoStore, listWorkspaceFilesUnder } from "../../src/chat/approval-undo.ts";
 import { assessRisk, parseCommandSegments } from "../../tools/risk.ts";
+import { runCodingCommand } from "../../tools/coding-exec.ts";
 import { writeJsonAtomic } from "../../src/config/config-files.ts";
 
 function tmp(name: string): string {
@@ -128,6 +129,48 @@ test("信封：链式命令全段校验——第二段族不在信封内即不�
 	// 两段都在信封族内 → 命中
 	assert.ok(envelopes.allows("bot:u:e", "npm test && ls src", ws, riskOf("npm test && ls src")), "全段命中放行");
 	rmSync(ws, { recursive: true, force: true });
+});
+
+test("BRD-050：信封作用域双隔离——跨工作区/跨 chatKey 均不命中（对照：同键同区命中）", () => {
+	const wsA = tmp("env-wsa");
+	const wsB = tmp("env-wsb");
+	const envelopes = new ApprovalEnvelopes({ now: () => 1_000_000 });
+	envelopes.register("bot:u:a", { goal: "构建", steps: [], expectedCommands: ["npm test"], paths: [] }, wsA);
+	const riskOf = (c: string) => assessRisk(parseCommandSegments(c));
+	// 跨工作区：同 chatKey 换 cwd 不命中（B 工作区命令不借 A 工作区信封自动放行）
+	assert.equal(envelopes.allows("bot:u:a", "npm test", wsB, riskOf("npm test")), undefined, "换工作区不命中");
+	// 跨 chatKey：同一工作区他人信封不可复用
+	assert.equal(envelopes.allows("bot:u:b", "npm test", wsA, riskOf("npm test")), undefined, "chatKey 隔离不命中");
+	// 对照：同 chatKey + 同 cwd + 族命中
+	assert.ok(envelopes.allows("bot:u:a", "npm test", wsA, riskOf("npm test")), "同键同区照常命中");
+	rmSync(wsA, { recursive: true, force: true });
+	rmSync(wsB, { recursive: true, force: true });
+});
+
+test("BRD-050：runCodingCommand 门禁链——信封只在本工作区自动放行；换 cwd 落审批分支（不自动执行）", async (t) => {
+	const ws = tmp("env-exec-a");
+	const other = tmp("env-exec-b");
+	t.after(() => { rmSync(ws, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true }); });
+	const envelopes = new ApprovalEnvelopes({ now: () => 1_000_000 });
+	envelopes.register("bot:u:a", { goal: "构建", steps: [], expectedCommands: ["touch out.txt"], paths: [] }, ws);
+	// autoAllow 闭包接到信封（与装配侧同构：allows 命中 → 免审免卡直接执行）
+	const autoAllow = (command: string, cwd: string) => {
+		const envelope = envelopes.allows("bot:u:a", command, cwd, assessRisk(parseCommandSegments(command)));
+		return envelope ? { allowed: true as const, source: "envelope" as const } : undefined;
+	};
+	let approvals = 0;
+	const requestApproval = async () => { approvals += 1; return "审批卡文本"; };
+	// 同 cwd：信封自动放行——零审批卡、命令执行
+	const inEnveloped = await runCodingCommand("touch out.txt", { cwd: ws, timeoutMs: 3000, autoAllow, requestApproval });
+	assert.equal(inEnveloped.terminal, "executed", "信封内自动放行执行");
+	assert.equal(approvals, 0, "信封内不出审批卡");
+	assert.ok(existsSync(path.join(ws, "out.txt")), "命令真实执行");
+	// 换 cwd：信封不命中 → 落审批分支出卡（denied_pending，不自动执行）
+	const cross = await runCodingCommand("touch out.txt", { cwd: other, timeoutMs: 3000, autoAllow, requestApproval });
+	assert.equal(cross.terminal, "denied_pending", "跨工作区落审批卡分支");
+	assert.equal(cross.exitCode, 1);
+	assert.equal(approvals, 1, "审批钩子恰被调一次");
+	assert.equal(existsSync(path.join(other, "out.txt")), false, "跨工作区不自动执行");
 });
 
 /* ---------------- R7 规则学习 ---------------- */

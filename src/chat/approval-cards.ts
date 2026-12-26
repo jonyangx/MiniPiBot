@@ -24,6 +24,7 @@ export interface ApprovalMessage {
  * 由宿主把摘要写入对应 chatKey 的会话上下文——治「模型认知停留在等待批准」的结构性漂移。
  */
 export interface ApprovalOutcomeEvent {
+	denyReason?: string;
 	chatKey: string;
 	kind: "executed" | "approved_only" | "approved_failed" | "unknown" | "denied" | "expired" | "superseded";
 	/** 待批内容形态（命令/脚本/挂载授权/任务工作单/自修发布/计划卡/受管操作）。 */
@@ -56,7 +57,7 @@ export interface ApprovalTelemetry {
 export type WaitOutcome =
 	| { status: "approved"; output: string; exitCode: number | null; terminal?: CommandTerminal }
 	| { status: "granted" }
-	| { status: "denied" }
+	| { status: "denied"; reason?: string }
 	| { status: "expired" }
 	| { status: "aborted" }
 	| { status: "fallback"; receipt: string | null };
@@ -147,6 +148,7 @@ export interface PendingCommand {
 	verdict?: "allow" | "deny" | "ask";
 	waiter?: Waiter;
 	quiet?: boolean;
+	authorizationOnly?: boolean;
 	plan?: WorkspaceTaskPlan;
 	test?: (result: ShellScriptResult) => Promise<string>;
 	validateTrial?: () => Promise<boolean>;
@@ -297,6 +299,7 @@ export function approvalOutcomeNote(event: ApprovalOutcomeEvent): string {
 				`回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文，也不要展示临时结果或中间文件。`;
 		}
 		case "denied":
+			if (event.denyReason) return `${what}已取消，未执行。用户修正意见：${event.denyReason}。请按意见调整方案。`;
 			return `${what}已被用户取消（/deny），未执行。除非用户明确要求，否则不要再次提交同一请求。`;
 		case "expired":
 			return `${what}已因超时自动取消（用户未在限期内回复 /approve），未执行。请本轮直接告知用户审批已超时取消；若仍需完成该任务，待用户确认后再重新发起。`;
@@ -318,7 +321,7 @@ export function shellFenceLabel(): "cmd" | "bash" {
 
 /** BRD-009 R2：结局分类唤醒策略。 */
 export function shouldResumeOnApproval(event: ApprovalOutcomeEvent): boolean {
-	return event.kind === "expired" || ((event.kind === "executed" || event.kind === "approved_only" || event.kind === "approved_failed")
+	return (event.kind === "denied" && !!event.denyReason) || event.kind === "expired" || ((event.kind === "executed" || event.kind === "approved_only" || event.kind === "approved_failed")
 		&& event.pendingKind !== "task" && event.pendingKind !== "repair" && event.pendingKind !== "plan");
 }
 
@@ -367,7 +370,7 @@ export function summaryCard(pendings: PendingCommand[], ttlMs: number, extraNote
 		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
 		+ `${OPT.approve} 批量批准（不含高风险/计划/工作单）：/approve all\n`
 		+ "逐条处理：/approve <编号> · /approve session <编号> · /approve always <编号> · /deny <编号>\n"
-		+ "受管操作：/approve <审批 ID>（见对应卡片末尾 ID）\n"
+		+ "受管操作：/approve <编号> 或 /approve <审批 ID>\n"
 		+ "稍后处理：/approve later 30m（最多延期 2 次、总窗口 2 小时）\n"
 		+ `${OPT.deny} 全部取消：/deny all\n`
 		+ `${highCount ? `\n${ICON.warn} ${highCount} 项为高风险/计划/受管类，需逐条确认，/approve all 不会包含它们。\n` : ""}`
@@ -453,7 +456,7 @@ export function describePendingCommands(list: PendingCommand[], now: () => numbe
 		const remaining = Math.max(0, Math.round((p.expires - now()) / 1000));
 		const display = p.command.replaceAll("`", "'").slice(0, 100);
 		const kindLabel = p.kind === "script" ? "脚本" : p.kind === "mount" ? "目录挂载授权" : p.kind === "task" ? "任务工作单" : p.kind === "repair" ? "自修发布" : p.kind === "plan" ? "任务计划" : p.kind === "managed" ? "受管操作" : "命令";
-		const idSuffix = p.kind === "managed" && p.approvalId ? `；批准/取消需显式回复 /approve ${p.approvalId}（裸 /approve 不结算）` : "";
+		const idSuffix = p.kind === "managed" && p.approvalId ? `；批准/取消需显式回复 /approve ${p.seq} 或 /approve ${p.approvalId}（裸 /approve 不结算）` : "";
 		return `#${p.seq} ${kindLabel} \`${display}\`（约 ${remaining} 秒后自动取消）${idSuffix}`;
 	};
 	if (list.length === 1) {
@@ -484,7 +487,13 @@ export function renderPendingCard(pending: PendingCommand, opts: {
 		return `${opts.supersededNote ? `${opts.supersededNote}\n\n` : ""}${planApprovalCard(pending.plan)}${idLine}${ttlSuffix}`;
 	}
 	if (pending.kind === "managed") {
-		return managedApprovalCard(pending.command, opts.why, opts.ttlMs, opts.supersededNote, pending.approvalId);
+		return `#${pending.seq} · /approve ${pending.seq} · /deny ${pending.seq}\n` + managedApprovalCard(pending.command, opts.why, opts.ttlMs, opts.supersededNote, pending.approvalId);
+	}
+	if (pending.authorizationOnly) {
+		return `${ICON.warn} Claude 请求本次授权 #${pending.seq} · ${opts.why}
+${formatApprovalCommand(pending.command)}
+/approve ${pending.seq} · /deny ${pending.seq} <意见>
+单项待批时回复 1 允许、0 拒绝。有效期 ${Math.round(opts.ttlMs / 1000)} 秒。`;
 	}
 	const execution = pending.snapshot ? formatApprovalContext(pending.snapshot) : undefined;
 	const context = [opts.sandboxNote, execution].filter(Boolean).join(" · ");

@@ -1,7 +1,9 @@
 import path from "node:path";
 import { createBotRuntime, createOneShotAsk } from "../agent/session.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
-import { buildChatToolset, createCodingBashGate } from "../chat/assembly.ts";
+import { buildChatToolset, createCodingBashGate, trustFor } from "../chat/assembly.ts";
+import { createFallbackDnsResolver } from "../../tools/fetch-url.ts";
+import { ChangeWatch } from "./change-watch.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { ClarifyService } from "../chat/clarify.ts";
@@ -20,6 +22,7 @@ import { SelfRepairManager } from "../chat/self-repair/repair.ts";
 import { reflectionAsk, SkillReflection } from "../chat/skill-reflection.ts";
 import { ShellTaskReflection } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
+import { inboxStatus } from "./inbox-status.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
 import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
@@ -45,6 +48,7 @@ import { buildChatRouter } from "./serve-router.ts";
 import { buildShutdown } from "./serve-shutdown.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
+import { HealthMonitor } from "./health.ts";
 import { TaskNotify, terminalBadge } from "./task-notify.ts";
 import type { TasksStatusDeps } from "./tasks-status.ts";
 import { CodingTaskStore } from "../chat/coding-task-store.ts";
@@ -303,6 +307,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		onRunTerminal: (run) => {
 			void taskNotify.notify({
 				domain: "workflow",
+				failed: run.execution !== "succeeded",
 				key: `workflow:${run.id}:${run.execution}`,
 				badge: terminalBadge("workflow", run.execution === "succeeded"),
 				label: `任务 ${run.jobId}`,
@@ -362,6 +367,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			onCardPushed: ({ chatKey, summary }) => { routerRef?.note(chatKey, summary); },
 			// BRD-043 R8③：终态结算回注发起会话（compact 摘要里的「进行中」叙述被显式最新事实覆盖）。
 			onSettled: ({ chatKey, dispatchId, verdict, title }) => {
+				taskNotify.history.record(chatKey, {
+					id: dispatchId, domain: "orca", label: title ?? "Orca 任务",
+					result: verdict === "ok" ? "已完成" : "失败", failed: verdict !== "ok",
+				});
 				routerRef?.note(chatKey, `[orca] 任务${verdict === "ok" ? "完成" : "失败"}（dispatchId ${dispatchId.slice(0, 20)}）${title ? `「${title.slice(0, 40)}」` : ""}——此为最新终态事实，此前叙述如有「进行中」旧口径以本条为准。`);
 			},
 		})
@@ -407,6 +416,42 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	routerRef = router;
 
 	approval.restoreOnBoot();
+	const codingRecords = new CodingTaskStore({ config });
+	codingRecords.startTracking(record => {
+		const result = record.lastPhase === "interrupted" ? "进程中断，执行结果未知，请先核对现场"
+			: `${record.status} · 验收 ${record.acceptance?.status ?? "未验证"}`;
+		const failed = record.status !== "completed";
+		if (record.trackMode === "lite" && record.lastPhase !== "interrupted") {
+			void taskNotify.notify({
+				domain: "coding", key: `coding:${record.id}:${record.status}`, failed,
+				badge: terminalBadge("coding", !failed), label: record.title, keyline: result, originChatKey: record.chatKey,
+			});
+		} else if (failed) {
+			taskNotify.history.record(record.chatKey, {
+				domain: "coding", id: record.id, label: record.title, failed, result,
+			});
+		}
+	}, record => {
+		taskNotify.history.record(record.chatKey, {
+			id: record.id, domain: "coding", label: record.title, failed: record.status !== "completed",
+			result: record.lastPhase === "interrupted" ? "进程中断，结果未知，请先核对现场"
+				: `${record.status} · 验收 ${record.acceptance?.status ?? "未验证"}`,
+			at: record.endedAt ?? record.updatedAt,
+		}, "disabled", true);
+	});
+	shellTaskStore.startTracking(
+		record => record.steps.some(step => step.status === "awaiting_approval" && approvalGate?.hasPendingCommand(record.chatKey, step.content)),
+		record => taskNotify.history.record(record.chatKey, {
+			id: record.id, domain: "shell", label: record.goal, failed: true,
+			result: record.outcomeNote ?? "执行结果未知",
+		}),
+		record => taskNotify.history.record(record.chatKey, {
+			id: record.id, domain: "shell", label: record.goal, failed: record.outcome !== "verified",
+			result: record.outcome === "terminated" && record.outcomeNote?.startsWith("进程中断") ? "进程中断，执行结果未知，请先核对现场"
+				: record.outcome ? OUTCOME_LABELS[record.outcome] : "未知",
+			at: record.outcomeAt ?? record.updatedAt,
+		}, "disabled", true),
+	);
 	// BRD-029：Shell 任务终态 → 证据桥（重放同一终态只计一次；store 内进程内去重）。
 	// BRD-049 R2：同一终态单写点追加离线推送（shell 域——终态徽章 + 目标 + 关键数值 + 续查指引）。
 	approval.shellTaskStore.onTerminal = (record) => {
@@ -414,6 +459,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		if (record.outcome) {
 			void taskNotify.notify({
 				domain: "shell",
+				failed: record.outcome !== "verified",
 				key: `shell:${record.id}:${record.outcome}`,
 				badge: terminalBadge("shell", record.outcome === "verified"),
 				label: record.goal.slice(0, 60),
@@ -424,10 +470,14 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	};
 	// BRD-049 R2：后台作业终态 → 离线推送（settle 先落定者胜恰一次；job 域）。
 	// 纪律：推送内容绝不含命令原文/脚本/输出——label 只给作业 ID，脱敏命令摘要仅进日志。
+	codingJobs(config).onStarted = (id, chatKey) => {
+		taskNotify.history.record(chatKey, { id, domain: "job", label: `作业 ${id}`, result: "执行中", failed: false });
+	};
 	codingJobs(config).onTerminal = (settled) => {
 		log.info("[task-notify] job terminal", { jobId: settled.jobId, status: settled.status, cmd: settled.commandDisplay });
 		void taskNotify.notify({
 			domain: "job",
+			failed: settled.status !== "succeeded",
 			key: `job:${settled.jobId}`,
 			badge: terminalBadge("job", settled.status === "succeeded"),
 			label: `作业 ${settled.jobId}`,
@@ -438,18 +488,30 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	notifyRecoveredApprovals = approval.notifyRecovered;
 	gatewayHandle = await bg.startGateway();
 
-	// BRD-049 R1：/tasks 统一在途任务视图——五域数据源窄接口（既有单点现读，
-	// 只读聚合不新增状态存储；跨主体仅限单聊管理员宿主命令消费）。
+	// /tasks 在途总览限单聊管理员，历史查询额外按发起会话过滤。
 	const tasksStatus: TasksStatusDeps = {
 		config,
 		coding: codingTracker,
-		codingRecords: new CodingTaskStore({ config }),
+		codingRecords,
+		history: taskNotify.history,
+		workflowRuns: () => workflowManager.runStore.listRuns(),
 		shell: shellTaskStore,
 		workflow: workflowManager,
 		jobs: scheduler,
 	};
 
+	const health = new HealthMonitor({ stateDir: config.stateDir });
+	const changeWatch = client ? new ChangeWatch({
+		stateDir: config.stateDir, botId,
+		isAdmin: fromUserid => trustFor({ isGroup: false, fromUserid }, config) === "admin",
+		notify: (owner, text) => client.pushMarkdown(owner, text),
+		fetchOptions: { timeoutMs: 15_000, fallbackResolveHost: createFallbackDnsResolver(config.fetchDnsServers ?? []) },
+	}) : undefined;
 	const inbound = await startInboundChannel({
+		changeWatch,
+		orcaBridge,
+		inboxStatus: (chatKey) => inboxStatus({ config, chatKey, approvalGate, clarify, memoryCandidates, skillEvolution, router }),
+		healthReport: () => health.render(client?.statusLabel() ?? "离线模式", router.activeKeys().length, codingTracker.listAll().length),
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
 		sessionIndex,
@@ -478,6 +540,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	}).catch((err: unknown) => log.error("[self-repair] boot handoff failed:", (err as Error).message));
 
 	const sweeper = startSweeper({
+		changeWatch,
+		health,
 		config, router, client, inbox, approvalGate,
 		memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager,
 		sessionIndex,
@@ -502,9 +566,10 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// F17（BRD-048）：优雅关停装配拆至 serve-shutdown.ts（组件停序/登记/落位逐字迁移）；
 	// 关停旗 stopping 归本函数持有（restart / inbound isStopping / 候选确认同读），getter 注入。
 	const shutdown = buildShutdown({
+		changeWatch,
 		config,
 		isStopping: () => stopping,
-		beginStopping: () => { stopping = true; },
+		beginStopping: () => { stopping = true; health.flush(); },
 		resolveChannelReady,
 		scheduler, sweeper, orcaBridge, codingWatcher, codingTracker, controlChannel,
 		approvalGate, approvalStats, workOrders,

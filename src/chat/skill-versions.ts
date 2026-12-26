@@ -262,6 +262,15 @@ export class SkillVersionStore {
 		return undefined;
 	}
 
+	async reviewCount(chatKey: string, staleBefore: number): Promise<number> {
+		const state = await this.read();
+		return state.skills.filter(h => {
+			if (h.owner !== chatKey) return false;
+			const active = current(h);
+			return newestPending(h) || (active && (active.lastUsedAt ?? active.verifiedAt ?? active.createdAt) <= staleBefore);
+		}).length;
+	}
+
 	async list(chatKey: string): Promise<SkillVersion[]> {
 		const state = await this.read();
 		const visible = new Map<string, SkillVersion>();

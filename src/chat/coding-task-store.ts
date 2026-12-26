@@ -372,6 +372,12 @@ export interface CodingTaskStoreOptions {
 	now?: () => number;
 }
 
+/** 同一服务的各会话共享在途文件名。启动时从正本重建，后续仅跟踪成功写入。 */
+const activeByConfig = new WeakMap<CodingTaskStoreOptions["config"], {
+	files: Set<string>;
+	onFinish: (record: CodingTaskRecord) => void;
+}>();
+
 export class CodingTaskStore {
 	private readonly options: CodingTaskStoreOptions;
 	private readonly now: () => number;
@@ -408,6 +414,12 @@ export class CodingTaskStore {
 		if (result.kind !== "committed") {
 			log.warn("[coding-tasks] durable write not committed:", result.kind, result.reason ?? "");
 			return { ok: false, persistent: false };
+		}
+		const active = activeByConfig.get(this.options.config);
+		if (active) {
+			const file = taskFile(this.options.config.stateDir, record.id);
+			if (record.status === "running" || record.status === "paused") active.files.add(file);
+			else active.files.delete(file);
 		}
 		return { ok: true, persistent: true };
 	}
@@ -488,15 +500,46 @@ export class CodingTaskStore {
 			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 	}
 
-	/** BRD-049 R1：全部在途任务记录（status running/paused 未结束）——/tasks 管理员聚合用
-	 * （跨主体，仅单聊管理员宿主命令消费；模型侧无此入口）。只读现读，不新增状态存储。 */
+	/** 服务启动时对账。旧进程可能已产生副作用，续跑前必须核对现场。 */
+	startTracking(onFinish: (record: CodingTaskRecord) => void, onHistorical?: (record: CodingTaskRecord) => void): void {
+		const active = { files: new Set<string>(), onFinish };
+		activeByConfig.set(this.options.config, active);
+		for (const record of this.scanInFlight(onHistorical)) {
+			active.files.add(taskFile(this.options.config.stateDir, record.id));
+			if (record.status === "running") {
+				this.finish(record, {
+					status: record.trackMode === "lite" ? "failed" : "paused",
+					remaining: "进程中断，执行结果未知，请先核对工作区。",
+					unverifiedRuntime: true,
+					lastPhase: "interrupted",
+				});
+			}
+		}
+	}
+
 	listInFlight(): CodingTaskRecord[] {
+		const active = activeByConfig.get(this.options.config);
+		if (!active) return this.scanInFlight();
+		const records: CodingTaskRecord[] = [];
+		for (const file of active.files) {
+			const record = readRecord(file);
+			if (record && (record.status === "running" || record.status === "paused")) records.push(record);
+			else active.files.delete(file);
+		}
+		return records.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+	}
+
+	private scanInFlight(onHistorical?: (record: CodingTaskRecord) => void): CodingTaskRecord[] {
 		let names: string[] = [];
 		try { names = fs.readdirSync(this.root()); } catch { return []; }
 		return names.filter((name) => name.endsWith(".json"))
 			.map((name) => readRecord(path.join(this.root(), name)))
-			.filter((record): record is CodingTaskRecord =>
-				record !== undefined && (record.status === "running" || record.status === "paused"))
+			.filter((record): record is CodingTaskRecord => {
+				if (!record) return false;
+				if (record.status === "running") return true;
+				onHistorical?.(record);
+				return record.status === "paused";
+			})
 			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 	}
 
@@ -566,6 +609,7 @@ export class CodingTaskStore {
 		if (input.unverifiedRuntime) record.unverifiedRuntime = true;
 		record.endedAt = input.status === "running" ? undefined : this.now();
 		this.save(record);
+		if (input.status !== "running") activeByConfig.get(this.options.config)?.onFinish(record);
 	}
 
 	setResumeBlock(record: CodingTaskRecord, code: NonNullable<CodingTaskRecord["resumeBlock"]>["code"], reason: string): void {

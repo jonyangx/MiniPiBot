@@ -16,6 +16,7 @@ import { ChatRouter } from "../src/chat/router.ts";
 import { readSessionIndex, sessionIndexPath, SessionIndexStore } from "../src/chat/session-index.ts";
 import { createSessionPruner } from "../src/ops/session-retention.ts";
 import { startInboundChannel } from "../src/ops/serve-inbound.ts";
+import { ChangeWatch } from "../src/ops/change-watch.ts";
 import { FakeWeComTransport } from "./fixtures/wecom-transport.ts";
 import { fakeConfig } from "./helpers.ts";
 
@@ -169,14 +170,25 @@ test("e2e: WeCom clear removes the transcript and pending usage before the next 
 	const transport = new FakeWeComTransport();
 	const client = new WeComBotClient({ botId: "bot", secret: "fixture", transport, onFatal: () => assert.fail("unexpected channel fatal event") });
 	t.after(() => client.stop());
+	const changeWatch = new ChangeWatch({
+		stateDir: config.stateDir, botId: "bot",
+		isAdmin: fromUserid => trustFor({ fromUserid, isGroup: false }, config) === "admin",
+		notify: async () => assert.fail("unexpected notification"),
+		fetchOptions: { resolveHost: async () => [{ address: "93.184.216.34" }] },
+	});
+	t.after(() => changeWatch.close());
+	const { HealthMonitor } = await import("../src/ops/health.ts");
+	const health = new HealthMonitor({ stateDir: config.stateDir });
 	await startInboundChannel({
+		changeWatch,
+		healthReport: () => health.render(client.statusLabel(), router.activeKeys().length, 0),
 		config, runtime, router, client, sessionIndex: index,
 		memoryCandidates: new MemoryCandidates({ config, ask: async () => assert.fail("unexpected memory extraction") }),
 		memoryAdmins: new Map(), lastTrust: new Map(), opsDeps: { repoDir: config.stateDir, updateRef: "main" },
 		restart: async () => assert.fail("unexpected restart"), opsInFlight: new Set(), isStopping: () => false, emitHook: () => {},
 	});
-	async function send(msgid: string, text: string) {
-		const frame = { headers: { req_id: msgid }, body: { msgid, msgtype: "text", chattype: "single", from: { userid: meta.fromUserid }, text: { content: text } } };
+	async function send(msgid: string, text: string, userid = meta.fromUserid) {
+		const frame = { headers: { req_id: msgid }, body: { msgid, msgtype: "text", chattype: "single", from: { userid }, text: { content: text } } };
 		const received = once(transport, "final-reply", { signal: AbortSignal.timeout(8000) });
 		transport.emit("message.text", frame);
 		const [reply] = await received as [FakeWeComTransport["replies"][number]];
@@ -193,6 +205,12 @@ test("e2e: WeCom clear removes the transcript and pending usage before the next 
 	assert.ok(oldTranscript);
 	assert.ok(existsSync(oldTranscript));
 
+	assert.match(await send("health", "/health"), /健康报告.*\nRSS/);
+	assert.match(await send("health-denied", "/health", "another-user"), /仅单聊管理员/);
+	assert.equal(requests.length, 2, "/health is handled by the host");
+	assert.match(await send("watch", "/watch add https://example.org/news"), /已订阅/);
+	assert.match(await send("watch-list", "/watch list"), /example.org\/news/);
+	assert.equal(requests.length, 2, "/watch is handled by the host");
 	assert.match(await send("clear", "/clear"), /已清空所有会话/);
 	assert.equal(requests.length, 2, "/clear is handled by the host");
 	assert.equal(existsSync(oldTranscript), false);

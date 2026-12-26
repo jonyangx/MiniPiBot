@@ -203,7 +203,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				getSelfRepair()?.handleApprovalOutcome(event);
 				// BRD-028：审批 deny/expire/supersede → 结算等待中的 Shell 任务步（任务 ID 关联事实）。
 				settleAwaitingShellTasks(shellTaskStore, event);
-				if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
+				if ((!config.approvalResume && !event.denyReason) || !shouldResumeOnApproval(event)) return;
 				void router.resume(event.chatKey).then((reply) => {
 					if (!reply) return;
 					pushApprovalCard?.(event.chatKey, icon(reply, "resume"));

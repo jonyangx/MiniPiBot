@@ -426,3 +426,59 @@ ${excerpts}
 		}
 	});
 }
+
+/**
+ * BRD-051 R2③：后台终态判定（纯函数，runBackground pi 分支头行单点）。
+ *
+ * 验收语义细分——宿主验证未通过/阻塞/暂停不冒充「后台任务完成」（2026-12-26 实发口径：
+ * 旧映射只看会话状态 sessionStatus，验证失败时会话仍 ok → 头行误报完成）。note 为头行
+ * 直给原因；详细证据恒在交付报告正文（不因头行精简而丢失）。
+ */
+export function piDeliveryVerdict(result: {
+	status: SessionStatus;
+	acceptance: AcceptanceStatus;
+	verify?: VerifyReport;
+	stopReason?: RepairStopReason;
+}): { verdict: "ok" | "failed" | "cancelled" | "timed_out"; note?: string } {
+	if (result.status === "cancelled") return { verdict: "cancelled" };
+	if (result.status === "timed_out") return { verdict: "timed_out" };
+	// 交付成立 = 会话正常结束且（已验证，或本就无验证范围 source=none）。
+	const deliveredOk = result.status === "ok"
+		&& (result.acceptance === "verified" || (result.acceptance === "unverified" && result.verify?.source === "none"));
+	if (deliveredOk) return { verdict: "ok" };
+	const failedChecks = (result.verify?.checks ?? []).filter((check) => check.terminal === "exec_failed").length;
+	const note = result.stopReason === "scope_tampered" && !result.verify
+		? "验收范围已变化，已暂停待确认（/code resume <任务号> --confirm）"
+		: result.acceptance === "verification_failed"
+			? `宿主验证未通过${failedChecks ? `（失败 ${failedChecks} 项）` : ""}`
+			: result.acceptance === "blocked"
+				? "验证命令未获批准，任务阻塞"
+				: `验收状态 ${result.acceptance}（详见交付报告）`;
+	return { verdict: "failed", note };
+}
+
+/**
+ * BRD-051 R2③：外部引擎回执尾部的宿主验证确认块（inline /code 与 --bg 共用单点）。
+ *
+ * 外部引擎接入宿主验证前先确认验证范围和工作区基线：建议范围现检测（config / 已批准方案，
+ * 与 pi 交付同一 resolveVerifyChecks 单源）+ 基线取任务记录创建时的 gitHead；无检查集返回
+ * 空串不出卡（无可确认范围，回执维持现状）。执行入口 = /code verify <任务号>（管理员显式
+ * 确认后才跑检查；验证命令照常过审批门禁）。
+ */
+export async function externalVerifyOffer(
+	config: PiCodingAgentDeps["config"],
+	workspaceRoot: string,
+	taskId: string,
+	baseline?: { gitHead?: string },
+	approvedChecksFor?: (root: string) => readonly VerifyCheckSpec[] | undefined,
+): Promise<string> {
+	const selection = resolveVerifyChecks({ config, workspaceRoot, approvedChecks: approvedChecksFor?.(workspaceRoot) });
+	if (!selection.checks.length) return "";
+	const cmds = selection.checks.map((check) => check.cmd).slice(0, 3).join("；");
+	const source = selection.source === "config" ? "config" : "已批准方案";
+	const head = baseline?.gitHead ? baseline.gitHead.slice(0, 8) : "无 git 基线";
+	return [
+		`宿主验证（可选）· 建议范围（${source}）${selection.checks.length} 项：${cmds}${selection.checks.length > 3 ? "…" : ""}`,
+		`基线 HEAD ${head} · 回复 /code verify ${taskId} 执行宿主验证（命令过审批门禁；范围/基线变化需 --confirm）。`,
+	].join("\n");
+}

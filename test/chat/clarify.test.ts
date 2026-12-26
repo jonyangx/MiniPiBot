@@ -292,3 +292,48 @@ test("BRD-034 R7：无 waiter 答复（pi 路径历史形态）→ onUnwaitedAns
 		f.cleanup();
 	}
 });
+
+test("澄清延期：同步更新持久化期限与等待定时器；上限与超 2h 拒绝；原期限过后仍可答复；到期提醒仅一次（可控时钟）", async (t) => {
+	// 2026-12-26 时序修复：真实时钟 100ms TTL 版在负载下，同步 fs 重路径（pendingActions+extend 两次
+	// withLock）越线后被惰性 prune 删除 → 首次延期误报「未延期」。改 mock.timers 冻结 Date+setTimeout。
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+	const f = newService({ waitMs: 10 * 60_000 }); // 10min：>2min 提醒窗，定时器全部由 tick 驱动
+	try {
+		const pending = f.service.ask({ chatKey: CHAT, runId: "r" }, { question: "目标", choices: ["A"] });
+		const id = cardId(f, 0); // 卡面短 ID（handleText 寻址口径）；store 按 UUID 键存，读取走前缀匹配
+		const readExpires = (): number | undefined =>
+			f.store.listPendingClarifications(CHAT).find((c) => c.id.startsWith(id))?.expiresAt;
+		const base = readExpires();
+		assert.ok(base, "挂起问题已持久化");
+		// 可控时钟下首次显式延期成功
+		assert.match(f.service.handleText(META, `/clarify later ${id} 1m`)!, /已延期/);
+		const extended = readExpires();
+		assert.ok(extended !== undefined && base !== undefined && extended - base === 60_000, "持久化期限恰 +1min");
+		// 超 2h 总寿命（自创建 ≤2h：10min+120min 越限）拒绝，且不消耗延期次数
+		assert.match(f.service.handleText(META, `/clarify later ${id} 120m`)!, /未延期/);
+		// 第二次延期（无 ID 作用于全部挂起）成功；第三次达 2 次上限拒绝
+		assert.match(f.service.handleText(META, "/clarify later 1m")!, /已延期/);
+		assert.match(f.service.handleText(META, "/clarify later")!, /未延期/);
+		// tick 到提醒点（12min−2min）：到期提醒恰一次；reschedule 后旧提醒定时器已被清除不重发
+		t.mock.timers.tick(10 * 60_000);
+		assert.equal(f.pushed.filter((p) => /2 分钟后到期/.test(p.text)).length, 1, "到期提醒只发一次");
+		// 原始期限（10min）已过、新期限未到：等待器已随延期重置，答复仍成功
+		assert.match(f.service.handleText(META, "1")!, /已收到：方案 1/);
+		assert.deepEqual(await pending, { status: "answered", choice: 1, label: "A", isFreeText: false, text: "A" });
+	} finally { f.cleanup(); }
+});
+
+test("澄清延期后等待定时器按新期限结算超时——原期限不误触、新期限恰触发一次（可控时钟）", async (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+	const f = newService({ waitMs: 60_000 }); // <2min 提醒窗：无提醒噪音
+	try {
+		const pending = f.service.ask({ chatKey: CHAT, runId: "r2" }, { question: "二期", choices: ["A"] });
+		const id = cardId(f, 0);
+		assert.match(f.service.handleText(META, `/clarify later ${id} 2m`)!, /已延期/);
+		t.mock.timers.tick(179_000); // 原期限（60s）与新期限（180s）之间：不误触
+		assert.equal(f.pushed.filter((p) => /超时未答复/.test(p.text)).length, 0, "原期限已过但已延期，不触发超时");
+		t.mock.timers.tick(2_000); // 越过新期限 180s → 恰触发一次
+		assert.deepEqual(await pending, { status: "unconfirmed", reason: "timeout" });
+		assert.equal(f.pushed.filter((p) => /超时未答复/.test(p.text)).length, 1, "超时回执恰一次");
+	} finally { f.cleanup(); }
+});

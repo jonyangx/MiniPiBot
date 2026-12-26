@@ -134,6 +134,21 @@ test("R5: accept → persist 走宿主写入；重复 accept 与重复候选均�
 	assert.equal(persisted.length, 1, "两次确认不会重复写盘");
 });
 
+test("R5: 候选 id 恒以字母开头——全数字 id 不再撞序号语义（2026-12-26 负载 flake 回归）", async () => {
+	const { candidates } = setup({
+		ask: async () => '{"candidates":["回答先给结论再给细节","优先给出可执行步骤"]}',
+		persist: async () => {},
+	});
+	candidates.observe("bot:u:alice", "请记住这些习惯", "好");
+	await settle(candidates);
+	const list = candidates.pendingCandidates("bot:u:alice");
+	assert.ok(list.length >= 1);
+	for (const cand of list) {
+		assert.match(cand.id, /^[a-z][0-9a-z]{7}$/, `id 首字符恒为字母（resolvePending 把纯数字串按序号解析，全数字 id 会越界不可达）：${cand.id}`);
+		assert.match(await candidates.accept("bot:u:alice", cand.id), /已写入/, "按 id 接受必达");
+	}
+});
+
 test("R5: accept 编辑后接受——以修改内容写入，原文同样失效（superseded）", async () => {
 	const persisted: string[] = [];
 	const { candidates } = setup({

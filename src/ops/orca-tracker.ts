@@ -49,6 +49,7 @@ export interface OrcaTrackedTask {
 	longStallNotified?: boolean;
 	/** agentWait 卡已推（同一等待期一次；探测到 null 复位）。 */
 	waitedNotified?: boolean;
+	lastAgentWait?: boolean;
 	/** 连续从 worker-list 消失的 tick 数。 */
 	missingTicks?: number;
 	/** BRD-041 R4 增强：任务级发起单聊 chatKey（隔离多用户，防全局 originChatKey 交叉泄漏）。 */
@@ -57,6 +58,7 @@ export interface OrcaTrackedTask {
 
 /** BRD-041 R5：已推送的待答澄清指针（有界持久化）。 */
 export interface OrcaPendingAsk {
+	originChatKey?: string;
 	msgId: string;
 	type: string;
 	title: string;
@@ -386,6 +388,11 @@ export async function runTrackerTick(deps: OrcaTrackerDeps): Promise<void> {
 		const obs = (r.json?.result as { observation?: unknown } | undefined)?.observation;
 		const wait = obs && typeof obs === "object" ? (obs as { agentWait?: unknown }).agentWait : undefined;
 		if (wait === undefined) continue;
+		if (task.lastAgentWait !== Boolean(wait)) {
+			task.lastAgentWait = Boolean(wait);
+			dirty = true;
+		}
+		if (!wait && state.pendingAsks) state.pendingAsks = state.pendingAsks.filter(a => a.msgId !== `wait:${task.dispatchId}`);
 		if (wait) {
 			if (!task.waitedNotified) {
 				try {

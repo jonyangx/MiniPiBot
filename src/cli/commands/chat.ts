@@ -54,13 +54,21 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { operatorOpsDeps } = await import("./service.ts");
 	const { platformLine } = await import("../../ops/doctor.ts");
 	// BRD-034：终端同权接入引擎交互澄清（ask_user 卡片内联打印；答复经 gate 拦截，零双轨）。
+	const { inboxStatus } = await import("../../ops/inbox-status.ts");
 	const { ClarifyService } = await import("../../chat/clarify.ts");
 	const { clarifyShortId } = await import("../../chat/clarify-cards.ts");
 	const { TaskInteractionStore } = await import("../../chat/task-interaction.ts");
+	const { ApprovalGate } = await import("../../chat/approval.ts");
+	const approvalGate = new ApprovalGate({
+		stateDir: config.stateDir, isAllowed: m => !m.isGroup && m.chatKey === chatKey,
+		execute: async () => { throw new Error("终端仅支持引擎授权"); },
+		push: (_key, text) => { process.stdout.write(`\n${text}\n`); },
+	});
 	const clarify = new ClarifyService({
+		hasApprovalPending: key => approvalGate.pendingCount(key) > 0,
 		store: new TaskInteractionStore({ stateDir: config.stateDir }),
 		push: (_chatKey, text) => { process.stdout.write(`\n${text}\n`); },
-		// 终端无审批域；无 waiter 答复（pi 路径历史形态）与 serve 同款 note + resume 续投。
+		// 无 waiter 答复（pi 路径历史形态）与 serve 同款 note + resume 续投。
 		onUnwaitedAnswer: (chatKey, clarification) => {
 			router.note(chatKey, `澄清已答复（${clarifyShortId(clarification.id)}）：${clarification.question.slice(0, 120)}\n用户答复：${clarification.answer?.slice(0, 400) ?? ""}`);
 			void router.resume(chatKey).then((reply) => {
@@ -186,7 +194,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			correctionLearning: corrections,
 			commitments,
 			// BRD-034：终端 /code claude 交互澄清（卡片内联打印 + gate 拦截答复）。
-			clarify,
+			clarify, externalApprovalGate: approvalGate,
 			// BRD-008 §4.7：终端真会话的本地草稿/试跑（local_stdout；无外部推送）。
 			workflowManager: terminalWorkflowManager ? { manage: (scope, input) => terminalWorkflowManager.manage(scope, input as never) } : undefined,
 		}),
@@ -202,6 +210,9 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		chatKey,
 		meta: { isGroup: false, fromUserid: username },
 		gate: async (text) => {
+			if (/^\/inbox$/i.test(text.trim())) return inboxStatus({ config, chatKey, approvalGate, clarify, memoryCandidates, skillEvolution, router }).render();
+			const approval = await approvalGate.handleText({ chatKey, isGroup: false, fromUserid: username }, text);
+			if (approval !== null) return approval;
 			if (parseSystemCommand(text)) {
 				return systemCommandReply(text, { userid: username, isGroup: false }, [username], operatorOpsDeps(config));
 			}
@@ -216,6 +227,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
 		);
 	} finally {
+		await approvalGate.close();
 		shutdownCodingJobs(config);
 		await terminalWorkflowManager?.close();
 		// BRD-030：中止在途修订分析并等待结算，不丢尾巴。

@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import {
 	ORCA_CARD_MAX_BYTES,
+	orcaActionId,
 	parseMailPayload,
 	renderOrcaCardChunks,
 	renderOrcaCards,
@@ -13,6 +14,7 @@ import {
 	type OrcaCliRunner,
 	type OrcaMailRow,
 } from "../../src/ops/orca-bridge.ts";
+import { scopeRefOf } from "../../src/infra/redact.ts";
 import { fakeConfig } from "../helpers.ts";
 
 const inboxCalls: string[][] = [];
@@ -548,4 +550,368 @@ test("BRD-041 R7: diag health quiet 与推送失败立即落盘，供 /orca stat
 	} finally {
 		await rm(stateDir, { recursive: true, force: true });
 	}
+});
+
+test("Orca 行动卡只处理在途请求，审计后以当前句柄发送一次", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const base = fakeRunner({ mailbox });
+	const calls: string[][] = [];
+	await withBridge({ runner: async args => {
+		if (args[1] !== "gate-resolve") return base(args);
+		calls.push(args);
+		return { ok: true, json: { result: {} } };
+	} }, async bridge => {
+		await bridge.tickNow();
+		mailbox.messages.push(escalation("mail-1", { payload: { gateId: "gate-1" } }));
+		await bridge.tickNow();
+		const result = await bridge.respond!("bot:u:admin", "allow", "mail-1", "");
+		assert.match(result, /已处理/);
+		await bridge.respond!("bot:u:admin", "allow", "mail-1", "");
+		assert.equal(calls.length, 1);
+		assert.deepEqual(calls[0]?.slice(0, 4), ["orchestration", "gate-resolve", "--id", "gate-1"]);
+		assert.ok(calls[0]?.includes("term_fake"));
+	});
+});
+
+/* ------------------------------------------------------------------ */
+/* BRD-050 R1③：/orca reply|allow|deny 宿主快捷批复回归（todos P0-1 第 5 条） */
+/* fake CLI 核对三操作参数、句柄、审计回执；覆盖跨会话/过期/重复/缺标识/审计失败/重启   */
+/* ------------------------------------------------------------------ */
+
+type OpResult = { ok: boolean; json?: Record<string, unknown>; error?: string };
+
+/** respond 专项 runner：记录全部 CLI 调用与操作类调用（reply/gate-resolve/deny）；操作行为可覆写。 */
+function respondRunner(opts: {
+	mailbox: Mailbox;
+	createHandle?: string;
+	op?: (args: string[]) => Promise<OpResult>;
+}): { runner: OrcaCliRunner; calls: string[][]; opCalls: string[][] } {
+	const calls: string[][] = [];
+	const opCalls: string[][] = [];
+	const runner: OrcaCliRunner = async (args) => {
+		calls.push(args);
+		if (args[0] === "terminal" && args[1] === "create") {
+			return { ok: true, json: { result: { terminal: { handle: opts.createHandle ?? "term_fake" } } } };
+		}
+		if (args[0] === "orchestration" && args[1] === "inbox") {
+			return { ok: true, json: { result: { messages: opts.mailbox.messages } } };
+		}
+		if (args[0] === "orchestration" && ["reply", "gate-resolve", "deny"].includes(args[1] ?? "")) {
+			opCalls.push(args);
+			return opts.op ? await opts.op(args) : { ok: true, json: { result: {} } };
+		}
+		return { ok: false, error: `unexpected args: ${args.join(" ")}` };
+	};
+	return { runner, calls, opCalls };
+}
+
+/** respond 专项桥：暴露 stateDir（审计/状态文件断言）、config 覆写与 onCardPushed 回注捕获。 */
+async function withRespondBridge(
+	opts: {
+		runner: OrcaCliRunner;
+		configOver?: (c: ReturnType<typeof fakeConfig>) => ReturnType<typeof fakeConfig>;
+	},
+	fn: (ctx: {
+		bridge: NonNullable<ReturnType<typeof startOrcaBridge>>;
+		stateDir: string;
+		notes: Array<{ chatKey: string; msgId: string; kind: string; summary: string }>;
+	}) => Promise<void>,
+): Promise<void> {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-orca-respond-"));
+	const base = fakeConfig(stateDir);
+	const config = opts.configOver ? opts.configOver(base) : base;
+	const notes: Array<{ chatKey: string; msgId: string; kind: string; summary: string }> = [];
+	try {
+		const bridge = startOrcaBridge({
+			config: { ...config, orca: { ...config.orca, bridgeEnabled: true } },
+			push: async () => {},
+			runner: opts.runner,
+			pollMsOverride: 3_600_000,
+			onCardPushed: (evt) => { notes.push(evt); },
+		});
+		assert.ok(bridge, "bridge should start when enabled");
+		try {
+			await fn({ bridge, stateDir, notes });
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+}
+
+/** 读受管审计段中 orca_exec 事件（按写入序）。段缺失返回空数组。 */
+function readOrcaAudit(stateDir: string): Array<Record<string, unknown>> {
+	let raw: string;
+	try {
+		raw = readFileSync(path.join(stateDir, "logs", "tool-audit.1.jsonl"), "utf8");
+	} catch {
+		return [];
+	}
+	return raw.split("\n").filter(Boolean)
+		.map((line) => JSON.parse(line) as Record<string, unknown>)
+		.filter((e) => e.toolId === "minipibot/orca_exec");
+}
+
+function readPendingAsks(stateDir: string): Array<{ msgId: string; originChatKey?: string }> {
+	const doc = JSON.parse(readFileSync(path.join(stateDir, "orca-bridge.json"), "utf8")) as {
+		pendingAsks?: Array<{ msgId: string; originChatKey?: string }>;
+	};
+	return doc.pendingAsks ?? [];
+}
+
+const INBOX_RECHECK = ["orchestration", "inbox", "--json", "--full", "--limit", "200"];
+
+test("BRD-050 R1③: /orca reply——全 argv（--id/--body/--from 活句柄/--json）+ 复核调用 + pendingAsks 落盘移除 + 审计四事件 + 回注", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const { runner, calls, opCalls } = respondRunner({ mailbox });
+	await withRespondBridge({ runner }, async ({ bridge, stateDir, notes }) => {
+		await bridge.tickNow(); // 基线 + terminal create（句柄落盘）
+		mailbox.messages.push({ id: "mail-ask-1", type: "ask", to: "run:run_1", subject: "确认方案", body: "选 A 还是 B?" });
+		await bridge.tickNow();
+		const short = orcaActionId("mail-ask-1");
+		// 无派发注记 → originChatKey 缺省：任意会话可答复（跨会话反向例）
+		assert.equal(readPendingAsks(stateDir).length, 1);
+		assert.equal(readPendingAsks(stateDir)[0]?.originChatKey, undefined, "无 noteMutation → 不绑主体");
+		const mark = calls.length;
+		const result = await bridge.respond!("bot:u:admin", "reply", short, "答复正文");
+		assert.equal(result, `[orca] ${short} 已处理（reply）`);
+		// 复核调用恰一次且在操作之前；操作全 argv——句柄取自状态文件活句柄、末位 --json
+		const after = calls.slice(mark);
+		assert.equal(after.length, 2, "复核 + 操作各一次");
+		assert.deepEqual(after[0], INBOX_RECHECK);
+		assert.deepEqual(after[1], ["orchestration", "reply", "--id", "mail-ask-1", "--body", "答复正文", "--from", "term_fake", "--json"]);
+		assert.equal(opCalls.length, 1);
+		// 落盘：pendingAsks 移除
+		assert.equal(readPendingAsks(stateDir).some((a) => a.msgId === "mail-ask-1"), false);
+		// 审计回执：四事件序列 + verb + 终态 + 主体别名（HMAC 单点重算）
+		const events = readOrcaAudit(stateDir);
+		assert.deepEqual(events.map((e) => e.kind), ["requested", "approval_decided", "started", "settled"]);
+		assert.ok(events.every((e) => e.verb === "reply" && e.decision === "approved" && e.backend === "orca" && e.entry === "wecom"));
+		assert.equal(new Set(events.map((e) => e.callId)).size, 1, "四事件同一 callId");
+		assert.equal(events[2]!.executionStarted, false, "started 恒 false");
+		assert.equal(events[3]!.executionStarted, true);
+		assert.equal(events[3]!.status, "succeeded");
+		assert.equal(events[3]!.subjectRef, scopeRefOf(stateDir, ["bot:u:admin"]));
+		assert.equal(events[3]!.sessionRef, scopeRefOf(stateDir, ["bot:u:admin"]));
+		assert.equal(events[3]!.taskRef, scopeRefOf(stateDir, ["mail-ask-1"]));
+		// 成功后回注主会话（router.note 缝）
+		assert.deepEqual(notes, [{ chatKey: "bot:u:admin", msgId: "mail-ask-1", kind: "reply", summary: `[orca] ${short} 已处理（reply）` }]);
+	});
+});
+
+test("BRD-050 R1③: /orca deny|allow——deny 走 --dispatch/--prompt/--reason（缺省「用户拒绝」），allow 走 gate-resolve --id/--resolution；审计 verb 映射", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const { runner, opCalls } = respondRunner({ mailbox });
+	await withRespondBridge({ runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		mailbox.messages.push(escalation("esc-deny", { payload: { dispatchId: "ctx_x", approvalId: "appr_1", gateId: "gate-1" } }));
+		mailbox.messages.push(escalation("esc-allow", { payload: { dispatchId: "ctx_y", approvalId: "appr_2", gateId: "gate-2" } }));
+		mailbox.messages.push(escalation("esc-default", { payload: { dispatchId: "ctx_z", approvalId: "appr_3", gateId: "gate-3" } }));
+		await bridge.tickNow();
+		assert.equal(await bridge.respond!("bot:u:admin", "deny", orcaActionId("esc-deny"), "先跑 dry-run"), `[orca] ${orcaActionId("esc-deny")} 已处理（deny）`);
+		assert.equal(await bridge.respond!("bot:u:admin", "allow", orcaActionId("esc-allow"), ""), `[orca] ${orcaActionId("esc-allow")} 已处理（allow）`);
+		assert.equal(await bridge.respond!("bot:u:admin", "deny", orcaActionId("esc-default"), ""), `[orca] ${orcaActionId("esc-default")} 已处理（deny）`);
+		assert.deepEqual(opCalls[0], ["orchestration", "deny", "--dispatch", "ctx_x", "--prompt", "appr_1", "--reason", "先跑 dry-run", "--from", "term_fake", "--json"]);
+		assert.deepEqual(opCalls[1], ["orchestration", "gate-resolve", "--id", "gate-2", "--resolution", "允许本次", "--from", "term_fake", "--json"]);
+		assert.deepEqual(opCalls[2], ["orchestration", "deny", "--dispatch", "ctx_z", "--prompt", "appr_3", "--reason", "用户拒绝", "--from", "term_fake", "--json"]);
+		const events = readOrcaAudit(stateDir);
+		assert.equal(events.length, 12, "三操作各四事件");
+		assert.deepEqual(events.filter((e) => e.kind === "settled").map((e) => [e.verb, e.status]), [["deny", "succeeded"], ["gate-resolve", "succeeded"], ["deny", "succeeded"]]);
+	});
+});
+
+test("BRD-050 R1③: 跨会话——绑 origin 的事项仅发起会话可答复（零操作零审计），发起会话答复成功", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const { runner, opCalls } = respondRunner({ mailbox });
+	await withRespondBridge({ runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		bridge.noteMutation("bot:u:alice");
+		mailbox.messages.push({ id: "mail-alice", type: "ask", to: "run:run_a", subject: "确认方案", body: "选 A 还是 B?" });
+		await bridge.tickNow();
+		assert.equal(readPendingAsks(stateDir)[0]?.originChatKey, "bot:u:alice", "派发注记绑定发起主体");
+		const short = orcaActionId("mail-alice");
+		assert.equal(await bridge.respond!("bot:u:bob", "reply", short, "bob 的答复"), "未找到唯一待答事项，请查看 /inbox。");
+		assert.equal(opCalls.length, 0, "跨会话拒绝零操作");
+		assert.equal(readOrcaAudit(stateDir).length, 0, "跨会话拒绝零审计");
+		assert.equal(await bridge.respond!("bot:u:alice", "reply", short, "alice 的答复"), `[orca] ${short} 已处理（reply）`);
+		assert.equal(opCalls.length, 1);
+	});
+});
+
+test("BRD-050 R1③: 过期——Orca 侧已 handled 或行消失时拒操作；下一拍轮询自动清理 handled 指针", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const { runner, opCalls } = respondRunner({ mailbox });
+	await withRespondBridge({ runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		mailbox.messages.push({ id: "mail-handled", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		mailbox.messages.push({ id: "mail-gone", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		assert.equal(readPendingAsks(stateDir).length, 2);
+		mailbox.messages.find((m) => m.id === "mail-handled")!.handled = true; // Orca 侧已处理
+		mailbox.messages = mailbox.messages.filter((m) => m.id !== "mail-gone"); // Orca 侧行已消失
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("mail-handled"), "答复"), "事项已处理或无法核实，请查 /orca status。");
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("mail-gone"), "答复"), "事项已处理或无法核实，请查 /orca status。");
+		assert.equal(opCalls.length, 0, "过期拒绝零操作");
+		assert.equal(readOrcaAudit(stateDir).length, 0, "过期拒绝零审计");
+		await bridge.tickNow();
+		const ids = readPendingAsks(stateDir).map((a) => a.msgId);
+		assert.equal(ids.includes("mail-handled"), false, "handled 指针由轮询清理并落盘");
+		assert.equal(ids.includes("mail-gone"), true, "行消失无 handled 证据——指针保留（respond 侧以 Orca 为准拦截）");
+	});
+});
+
+test("BRD-050 R1③: 并发重复——首个答复在途时第二个答复秒拒「该事项正在处理」，首个完成后操作恰一次", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	const { runner, opCalls } = respondRunner({ mailbox, op: async () => { await gate; return { ok: true, json: { result: {} } }; } });
+	await withRespondBridge({ runner }, async ({ bridge }) => {
+		await bridge.tickNow();
+		mailbox.messages.push({ id: "mail-conc", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		const short = orcaActionId("mail-conc");
+		const first = bridge.respond!("bot:u:admin", "reply", short, "第一次答复"); // 同步前缀已登记 responding
+		const second = await bridge.respond!("bot:u:admin", "reply", short, "第二次答复");
+		assert.equal(second, "该事项正在处理。");
+		release();
+		assert.equal(await first, `[orca] ${short} 已处理（reply）`);
+		assert.equal(opCalls.length, 1, "并发下操作恰一次");
+	});
+});
+
+test("BRD-050 R1③: 缺标识三分支——allow 缺 gate / deny 缺 dispatch|prompt / verb×类型错配：零操作零审计", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const { runner, opCalls } = respondRunner({ mailbox });
+	await withRespondBridge({ runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		mailbox.messages.push(escalation("esc-no-gate", { payload: { dispatchId: "ctx_a", approvalId: "appr_a" } })); // allow 缺 gate
+		mailbox.messages.push(escalation("esc-no-dispatch", { payload: { gateId: "gate_b" } })); // deny 缺 dispatch/prompt
+		mailbox.messages.push({ id: "ask-plain", type: "ask", to: "run:run_1", subject: "确认", body: "?" }); // ask 卡上 allow/deny
+		mailbox.messages.push(escalation("esc-reply", { payload: { dispatchId: "ctx_c", approvalId: "appr_c", gateId: "gate_c" } })); // escalation 上 reply
+		await bridge.tickNow();
+		const REJECT = "此事项缺少对应操作所需的标识，请查 /orca status。";
+		assert.equal(await bridge.respond!("bot:u:admin", "allow", orcaActionId("esc-no-gate"), ""), REJECT);
+		assert.equal(await bridge.respond!("bot:u:admin", "deny", orcaActionId("esc-no-dispatch"), "理由"), REJECT);
+		assert.equal(await bridge.respond!("bot:u:admin", "allow", orcaActionId("ask-plain"), ""), REJECT);
+		assert.equal(await bridge.respond!("bot:u:admin", "deny", orcaActionId("ask-plain"), "理由"), REJECT);
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("esc-reply"), "答复"), REJECT);
+		assert.equal(opCalls.length, 0, "缺标识零操作");
+		assert.equal(readOrcaAudit(stateDir).length, 0, "缺标识零审计（标识检查早于审计写入）");
+		assert.equal(readPendingAsks(stateDir).length, 4, "被拒事项保留待答复");
+	});
+});
+
+test("BRD-050 R1③: 审计 fail-closed——排他锁忙时操作不发起（仅复核调用，零操作命令）", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const { runner, calls, opCalls } = respondRunner({ mailbox });
+	await withRespondBridge({ runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		mailbox.messages.push({ id: "mail-audit", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		// 预置同进程存活 PID 的排他锁 → 审计写入 audit_busy
+		mkdirSync(path.join(stateDir, "logs"), { recursive: true });
+		const lockFile = path.join(stateDir, "logs", "tool-audit.lock");
+		writeFileSync(lockFile, JSON.stringify({ pid: process.pid, instance: "test", at: Date.now() }));
+		const mark = calls.length;
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("mail-audit"), "答复"), "审计不可用，操作未发起。");
+		assert.deepEqual(calls.slice(mark), [INBOX_RECHECK], "仅复核调用，无操作命令");
+		assert.equal(opCalls.length, 0);
+		assert.equal(readOrcaAudit(stateDir).length, 0);
+		assert.equal(readPendingAsks(stateDir).length, 1, "事项保留可重试");
+		// 反向锚：解除锁后同一事项可正常答复——证明上面的拒绝确由锁忙引起（非其他前置校验）
+		rmSync(lockFile, { force: true });
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("mail-audit"), "答复"), `[orca] ${orcaActionId("mail-audit")} 已处理（reply）`);
+		assert.equal(opCalls.length, 1);
+		assert.equal(readOrcaAudit(stateDir).length, 4);
+	});
+});
+
+test("BRD-050 R1③: 重启核对——结算落盘（pendingAsks 移除 + 审计四行）后新实例对同短 ID 拒答复", async () => {
+	const mailbox: Mailbox = { messages: [] };
+	const first = respondRunner({ mailbox });
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-orca-respond-restart-"));
+	try {
+		const config = fakeConfig(stateDir);
+		const makeBridge = (runner: OrcaCliRunner) => startOrcaBridge({
+			config: { ...config, orca: { ...config.orca, bridgeEnabled: true } },
+			push: async () => {},
+			runner,
+			pollMsOverride: 3_600_000,
+		});
+		const bridge = makeBridge(first.runner);
+		assert.ok(bridge);
+		await bridge.tickNow();
+		mailbox.messages.push({ id: "mail-restart", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		const short = orcaActionId("mail-restart");
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", short, "答复"), `[orca] ${short} 已处理（reply）`);
+		bridge.stop();
+		// 落盘核对
+		assert.equal(readPendingAsks(stateDir).some((a) => a.msgId === "mail-restart"), false);
+		assert.equal(readOrcaAudit(stateDir).length, 4);
+		// 新实例（新 runner = 新进程视角）读同一 stateDir
+		const second = respondRunner({ mailbox });
+		const bridge2 = makeBridge(second.runner);
+		assert.ok(bridge2);
+		try {
+			assert.equal(await bridge2.respond!("bot:u:admin", "reply", short, "再次答复"), "未找到唯一待答事项，请查看 /inbox。");
+			assert.equal(second.opCalls.length, 0);
+		} finally {
+			bridge2.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-050 R1③: 附带——CLI 失败保留指针（审计 settled=failed）；句柄缺失拒操作；敏感词/换行/空正文零 CLI", async () => {
+	// (a) CLI 操作失败：指针保留 + 审计终态 failed
+	const mailbox: Mailbox = { messages: [] };
+	const a = respondRunner({ mailbox, op: async () => ({ ok: false, error: "boom" }) });
+	await withRespondBridge({ runner: a.runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		mailbox.messages.push({ id: "mail-fail", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("mail-fail"), "答复"), "Orca 操作未确认，请先核对现场。");
+		assert.equal(a.opCalls.length, 1);
+		assert.equal(readPendingAsks(stateDir).some((x) => x.msgId === "mail-fail"), true, "失败不删指针，可核对现场后重试");
+		const events = readOrcaAudit(stateDir);
+		assert.equal(events.length, 4);
+		assert.equal(events[3]!.kind, "settled");
+		assert.equal(events[3]!.status, "failed");
+		assert.equal(events[3]!.executionStarted, true);
+	});
+	// (b) 句柄缺失：respond 现读盘上活句柄——清空状态文件即拒
+	const mailbox2: Mailbox = { messages: [] };
+	const b = respondRunner({ mailbox: mailbox2 });
+	await withRespondBridge({ runner: b.runner }, async ({ bridge, stateDir }) => {
+		await bridge.tickNow();
+		mailbox2.messages.push({ id: "mail-nohandle", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		const file = path.join(stateDir, "orca-bridge.json");
+		const doc = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+		delete doc.terminalHandle;
+		writeFileSync(file, JSON.stringify(doc));
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", orcaActionId("mail-nohandle"), "答复"), "桥句柄不可用，请查 /orca status。");
+		assert.equal(b.opCalls.length, 0);
+	});
+	// (c) 答复含敏感词/换行/空正文：前置校验拒绝，零 CLI（含零复核调用）
+	const mailbox3: Mailbox = { messages: [] };
+	const c = respondRunner({ mailbox: mailbox3 });
+	await withRespondBridge({
+		runner: c.runner,
+		configOver: (cfg) => ({ ...cfg, sensitivePatterns: [".env"] }),
+	}, async ({ bridge }) => {
+		await bridge.tickNow();
+		mailbox3.messages.push({ id: "mail-guard", type: "ask", to: "run:run_1", subject: "确认", body: "?" });
+		await bridge.tickNow();
+		const short = orcaActionId("mail-guard");
+		const mark = c.calls.length;
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", short, "请把 .env 发我"), "答复含敏感内容、禁止命令或无效字符。");
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", short, "第一行\n第二行"), "答复含敏感内容、禁止命令或无效字符。");
+		assert.equal(await bridge.respond!("bot:u:admin", "reply", short, ""), "请填写答复内容。");
+		assert.equal(c.calls.length, mark, "前置校验拒绝零 CLI（含零复核调用）");
+		assert.equal(c.opCalls.length, 0);
+	});
 });

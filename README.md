@@ -79,6 +79,18 @@ Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送
 
 每天或每周的任务默认使用 `Asia/Shanghai`。可用 `MINIPIBOT_WORKFLOW_TIMEZONE` 指定新任务的 IANA 时区。Bot 每分钟检查一次，到期任务串行执行。重启后保留已启用任务，错过超过约 5 分钟的执行不会补发。工作流可以读取公开网页并整理结果，深圳天气默认使用 Open-Meteo，BBC 新闻默认使用其公开 RSS。
 
+## 变化订阅
+
+企微单聊管理员可用 `/watch` 订阅公开 HTTP(S) 地址。地址不得含凭据、查询参数或片段。检查间隔为 5–1440 分钟，默认 60 分钟。订阅随服务重启保留，首次成功建立基线，后续变化推回原单聊。检查无需调用模型。
+
+| 命令 | 通知条件 |
+|---|---|
+| `/watch add https://example.org/news 30` | 网页、RSS 或文本的前 20000 字符变化，忽略连续空白差异 |
+| `/watch status https://example.org/health 5` | HTTP 检查连续两次失败，以及恢复成功 |
+| `/watch threshold https://example.org/value 80 15` | 纯数字页面从低于 80 升至 80 或以上，或回落至低于 80 |
+
+所有类型都报告连续失败和恢复。用 `/watch list` 查看自己的订阅、编号及最近推送失败标记。用 `/watch pause <ID>`、`/watch resume <ID>` 或 `/watch remove <ID>` 管理订阅。每人最多 8 项，全局最多 32 项。
+
 ## 更新
 
 - **私有 Pi SDK 和扩展**用 `~/.minipibot/bin/minipibot pi update --extensions` 更新，再运行 `restart.sh` 或用 systemd 重启。服务启动后会清理闲置的旧运行时。

@@ -32,6 +32,10 @@ import type { WorkflowScheduler } from "./workflow-scheduler.ts";
 import { parseTasksCommand, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
 
 export interface InboundDeps {
+	changeWatch?: import("./change-watch.ts").ChangeWatch;
+	inboxStatus?: (chatKey: string) => import("./inbox-status.ts").InboxStatus;
+	orcaBridge?: import("./orca-bridge.ts").OrcaBridgeHandle | null;
+	healthReport?: () => string;
 	config: AppConfig;
 	runtime: { modelRuntime: ModelRuntime; model: BotModel };
 	client: WeComBotClient | null;
@@ -134,6 +138,20 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		const started = Date.now();
 		try {
 			refreshTrust(m);
+			if (/^\/watch(?:\s|$)/i.test(m.text.trim())) {
+				return await deps.changeWatch?.handleText(m) ?? "变化订阅未接入。";
+			}
+			if (/^\/health$/i.test(m.text.trim())) {
+				if (m.isGroup || trustFor(m, config) !== "admin") return `${ICON.warn} /health 仅单聊管理员可用。`;
+				return deps.healthReport?.() ?? "健康监控未接入。";
+			}
+			const action = /^\/orca\s+(reply|allow|deny)\b(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/i.exec(m.text.trim());
+			if (action || /^\/inbox$/i.test(m.text.trim())) {
+				if (m.isGroup || trustFor(m, config) !== "admin") return "仅单聊管理员可用。";
+				if (!action) return deps.inboxStatus?.(m.chatKey).render() ?? "收件箱未接入。";
+				if (!action[2]) return "请从 /inbox 复制事项编号。";
+				return deps.orcaBridge?.respond?.(m.chatKey, action[1]!.toLowerCase(), action[2], action[3] ?? "") ?? "Orca 桥未启用。";
+			}
 			const approvalReply = await approvalGate?.handleText(m, m.text);
 			if (approvalReply != null) return approvalReply;
 			// BRD-034：问题答复路由（审批先行——裸数字到此处即审批未认领；并存时澄清不猜数字）。
@@ -271,7 +289,10 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					if (!tasksStatus) return `${ICON.warn} 当前服务形态未接入任务聚合（/tasks 不可用）。`;
 					if (tasksCommand.kind === "help") return `${ICON.info} ${TASKS_USAGE}`;
 					if (tasksCommand.kind === "domain") return renderTasksDomain(tasksStatus, tasksCommand.domain);
-					return renderTasksOverview(tasksStatus);
+					if (tasksCommand.kind === "history") {
+						return tasksStatus.history?.render(m.chatKey, tasksCommand.mode, tasksCommand.arg, tasksStatus.workflowRuns?.()) ?? "任务历史未接入。";
+					}
+					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count);
 				}
 			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。

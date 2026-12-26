@@ -206,6 +206,8 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 
 /** 启动 60s 周期巡检器（统一单源执行 postmortem / selfRepair，并捕齐异步异常）。 */
 export function startSweeper(opts: {
+	changeWatch?: import("./change-watch.ts").ChangeWatch;
+	health?: { sample(): void };
 	config: AppConfig;
 	router: ChatRouter;
 	client: WeComBotClient | null;
@@ -268,6 +270,8 @@ export function startSweeper(opts: {
 	};
 
 	return setInterval(() => {
+		void opts.changeWatch?.tick().catch(() => log.warn("[watch] 巡检异常"));
+		opts.health?.sample();
 		sweepCodingJobs(config);
 		checkStalledJobs();
 		router.sweep();

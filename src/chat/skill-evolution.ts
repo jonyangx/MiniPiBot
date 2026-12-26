@@ -102,6 +102,10 @@ export class SkillEvolution {
 		return accepted ? `${ICON.ok} 已记录最近一次任务的反馈。` : `${ICON.info} 当前没有可反馈的执行，或该次执行已提交反馈。`;
 	}
 
+	reviewCount(chatKey: string) {
+		return this.versions.reviewCount(chatKey, Date.now() - REVIEW_AFTER);
+	}
+
 	private async list(chatKey: string): Promise<string> {
 		const versions = await this.versions.list(chatKey);
 		return versions.length ? versions.map((v) => `- ${v.name} ${v.version} · ${v.scope === "chat" ? "本单聊" : "全局"} · ${v.title}`).join("\n") : `${ICON.info} 当前没有已启用的版本化 Skill。`;

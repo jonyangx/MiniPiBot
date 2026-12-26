@@ -63,7 +63,7 @@ function isPersistedKind(kind: PendingKind): kind is "command" | "script" | "mou
 }
 
 export function isRecoverableApproval(pending: PendingCommand): boolean {
-	return isPersistedKind(pending.kind) && !pending.test;
+	return isPersistedKind(pending.kind) && !pending.test && !pending.authorizationOnly;
 }
 
 function sameApprovedCommand(approved: string, command: string): boolean {

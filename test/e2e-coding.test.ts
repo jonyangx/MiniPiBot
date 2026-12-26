@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ClaudeAskOutcome } from "../tools/claude-sdk.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -12,6 +13,7 @@ import { ApprovalGate } from "../src/chat/approval.ts";
 import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
 import { runPiCodingTurn, type CodingSessionFactory } from "../src/chat/coding-agent.ts";
+import { ActiveCodingTracker } from "../src/chat/coding-tracker.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { type CommandContext } from "../src/chat/commands.ts";
 import type { TaskWorkOrders } from "../src/chat/task-workorder.ts";
@@ -211,7 +213,7 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 				yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
 			});
 			try {
-				assert.equal(await router.handle(key, "/code --engine claude same workspace", meta), "🤖 [local:claude]\n\nclaude result");
+				assert.match(await router.handle(key, "/code --engine claude same workspace", meta), /^🤖 \[local:claude\]\n\nclaude result\n\n任务 ct-[0-9a-z]+-[0-9a-f]+ · 外部引擎已结束，宿主未验证。$/, "外部引擎回执附任务号与宿主未验证标注（BRD-040 R5）");
 				{
 					// BRD-034 D3：prompt = 契约节 + 任务原文；交互通道在场 → 注入 ask_user 纪律；未带 --spec 无规格流节。
 					const prompt = prompts[0] ?? "";
@@ -225,10 +227,13 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 					assert.match(prompt, /编码纪律/, "纪律五条注入 claude 引擎提示（BRD-035 R2）");
 					assert.match(prompt, /验证器改动披露/, "反捷径披露条款注入（BRD-035 R5）");
 					assert.ok(prompt.indexOf("子代理宪法") < prompt.indexOf("same workspace"), "宪法块在任务原文之前（稳定前缀）");
+					// BRD-051 R2②：交互 sink 在场 → 禁问令换受控提问条款（单点 workerCharter，消 prompts 内矛盾）。
+					assert.match(prompt, /提问通道（受控）/, "交互在场 → 受控提问条款");
+					assert.ok(!prompt.includes("不反问发起方"), "交互在场 → 禁问令不共存");
 				}
 				{
 					// BRD-034 R6：--spec 规格流——阶段协议 + BRD 文档约定 + 确认卡门禁进入引擎提示。
-					assert.equal(await router.handle(key, "/code --engine claude --spec 整理需求成 BRD 文档并实现", meta), "🤖 [local:claude:spec]\n\nclaude result");
+					assert.match(await router.handle(key, "/code --engine claude --spec 整理需求成 BRD 文档并实现", meta), /^🤖 \[local:claude:spec\]\n\nclaude result\n\n任务 ct-[0-9a-z]+-[0-9a-f]+ · 外部引擎已结束，宿主未验证。$/, "spec 轮回执同附宿主未验证标注");
 					const specPrompt = prompts[1] ?? "";
 					assert.match(specPrompt, /整理需求成 BRD 文档并实现/, "--spec 任务原文仍在提示中");
 					assert.match(specPrompt, /规格流/, "--spec 注入规格流阶段协议");
@@ -255,18 +260,20 @@ test("e2e: trusted chats get Pi coding tools and external engines require a host
 					yield { type: "result", subtype: "success", result: "claude result", is_error: false, permission_denials: [], num_turns: 1 };
 				});
 				try {
-					assert.equal(await router2.handle("local:u:noclarify", "/code --engine claude no channel", meta), "🤖 [local:claude]\n\nclaude result");
+					assert.match(await router2.handle("local:u:noclarify", "/code --engine claude no channel", meta), /^🤖 \[local:claude\]\n\nclaude result\n\n任务 ct-[0-9a-z]+-[0-9a-f]+ · 外部引擎已结束，宿主未验证。$/, "无澄清通道回执同附宿主未验证标注");
 					const prompt = readFileSync(path.join(project, "claude2.txt"), "utf8");
 					assert.match(prompt, /no channel/);
 					assert.match(prompt, /工作约定（宿主注入）/);
 					assert.doesNotMatch(prompt, /ask_user/, "无澄清通道 → 不注入 ask_user 纪律节");
+					// BRD-051 R2②：无澄清通道 → 禁问令原句保持（逐字节稳定前缀）。
+					assert.match(prompt, /不反问发起方：本会话没有向发起方提问的通道/, "无通道 → 禁问令原句");
 				} finally {
 					setClaudeQueryImplForTests(null);
 					await router2.disposeAll();
 				}
 			}
 			assert.throws(() => readFileSync(path.join(project, "agy.txt")), { code: "ENOENT" });
-			assert.equal(await router.handle(key, "/code --engine agy second task", meta), "🤖 [local:agy]\n\nagy result");
+			assert.match(await router.handle(key, "/code --engine agy second task", meta), /^🤖 \[local:agy\]\n\nagy result\n\n任务 ct-[0-9a-z]+-[0-9a-f]+ · 外部引擎已结束，宿主未验证。$/, "agy 引擎回执同附宿主未验证标注");
 		}
 	} finally { await router.disposeAll(); }
 });
@@ -968,4 +975,332 @@ test("e2e: BRD-026 R4 review.afterCoding——默认关不追加；开启后编�
 	assert.match(withReview, /评审结论：有 1 项发现/);
 	assert.equal(reviewTexts.length, 1, "自动评审应建一次只读子会话");
 	assert.match(reviewTexts[0], /评审范围：基线/);
+});
+
+// ---------------- BRD-051 R2②：显式交互模式（/code --clarify → 子会话 ask_user） ----------------
+
+/** 禁问令原句（逐字节稳定，e2e 钉死）与受控条款标志串。 */
+const NO_ASK_CLAUSE = "- 不反问发起方：本会话没有向发起方提问的通道，用假设推进并把假设列入结果。";
+const CLARIFY_CLAUSE_MARK = "提问通道（受控）";
+
+function clarifyFixture(stateDir: string) {
+	const store = new TaskInteractionStore({ stateDir });
+	const pushed: string[] = [];
+	const service = new ClarifyService({ store, push: (_chatKey, text) => pushed.push(text), waitMs: 60_000 });
+	return { service, pushed };
+}
+
+test("BRD-051 R2②: default / readOnly / channel-less pi delegation never injects ask_user", async (t) => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-clarify-default-"));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const config = fakeConfig(state);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "demo:u:admin");
+	const { service } = clarifyFixture(path.join(state, "clarify"));
+	const seen: { tools: string[]; prompt: string }[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		seen.push({ tools: (opts.customTools ?? []).map((tool) => tool.name), prompt: opts.extraPrompt ?? "" });
+		return codingSessionStub([], async () => {}, "done");
+	};
+	const deps = { config, runtime, workspace, chatKey: "demo:u:admin", clarify: service };
+	// 缺省（无 allowClarify）：澄清服务在场也不注入。
+	await runPiCodingTurn(deps, "build it", { createSession: factory });
+	// 只读评审：显式 allowClarify 也不注入（评审只读无交互）。
+	await runPiCodingTurn(deps, "review it", { readOnly: true, allowClarify: true, createSession: factory });
+	// 无通道（deps 无 clarify）：显式 allowClarify 也不注入。
+	await runPiCodingTurn({ config, runtime, workspace, chatKey: "demo:u:admin" }, "build it", { allowClarify: true, createSession: factory });
+	assert.equal(seen.length, 3);
+	for (const { tools, prompt } of seen) {
+		assert.ok(!tools.includes("ask_user"), "缺省/只读/无通道委派不注入 ask_user");
+		assert.ok(prompt.includes(NO_ASK_CLAUSE), "禁问令原句保持（逐字节稳定前缀）");
+		assert.ok(!prompt.includes(CLARIFY_CLAUSE_MARK), "不出现受控提问条款");
+	}
+});
+
+test("BRD-051 R2②: --clarify delegation injects ask_user and swaps the charter clause", async (t) => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-clarify-interactive-"));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const config = fakeConfig(state);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "demo:u:admin");
+	const { service } = clarifyFixture(path.join(state, "clarify"));
+	let captured: ToolDefinition[] = [];
+	let prompt = "";
+	const factory: CodingSessionFactory = async (opts) => {
+		captured = opts.customTools ?? [];
+		prompt = opts.extraPrompt ?? "";
+		return codingSessionStub([], async () => {}, "done");
+	};
+	await runPiCodingTurn({ config, runtime, workspace, chatKey: "demo:u:admin", clarify: service }, "build it", { allowClarify: true, createSession: factory });
+	const ask = captured.find((tool) => tool.name === "ask_user");
+	assert.ok(ask, "显式交互注入 ask_user");
+	assert.match(prompt, new RegExp(CLARIFY_CLAUSE_MARK), "受控提问条款进入宪法");
+	assert.ok(prompt.includes("工作区可读事实严禁提问"), "先查再问边界进入宪法");
+	assert.ok(!prompt.includes(NO_ASK_CLAUSE), "禁问令被受控条款替换");
+	const schema = ask!.parameters as unknown as { required?: string[]; properties: Record<string, { type?: string; items?: unknown }> };
+	assert.deepEqual(schema.required, ["question"], "question 必填");
+	assert.equal(schema.properties.choices?.type, "array", "choices 数组参数");
+	assert.match(String(ask!.description), /槽满|额度/, "工具描述披露回退语义");
+});
+
+test("BRD-051 R2②: ask_user suspends turn timeouts and returns the user's answer", async (t) => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-clarify-answered-"));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const config = fakeConfig(state);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "demo:u:admin");
+	const fx = clarifyFixture(path.join(state, "clarify"));
+	const chatKey = "demo:u:admin";
+	let suspends = 0;
+	let resumes = 0;
+	const clarify: Pick<ClarifyService, "ask" | "isAvailable"> = {
+		isAvailable: () => fx.service.isAvailable(),
+		async ask(ctx, input) {
+			// spy：验证 coding-agent 传入 timeoutPause 且真服务在等待窗内调用 suspend/resume。
+			const wrapped = { ...ctx, timeoutPause: { suspend: () => { suspends += 1; ctx.timeoutPause?.suspend(); }, resume: () => { resumes += 1; ctx.timeoutPause?.resume(); } } };
+			return fx.service.ask(wrapped, input);
+		},
+	};
+	let captured: ToolDefinition[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		captured = opts.customTools ?? [];
+		return codingSessionStub([], async () => {}, "done");
+	};
+	await runPiCodingTurn({ config, runtime, workspace, chatKey, clarify }, "build it", { allowClarify: true, createSession: factory });
+	const ask = captured.find((tool) => tool.name === "ask_user") as unknown as StubTool;
+	assert.ok(ask);
+	// 不 await：ask 同步段（额度→建记录→推卡→挂起计时）先落定，再经宿主答复结算。
+	const pending = ask.execute("ask", { question: "用哪个数据库？", choices: ["SQLite", "Postgres"], context: "单机部署" });
+	assert.equal(fx.pushed.length, 1, "问题卡已推送");
+	assert.match(fx.pushed[0]!, /用哪个数据库/);
+	assert.match(fx.pushed[0]!, /单机部署/);
+	assert.equal(suspends, 1, "同步等待期间挂起轮超时");
+	assert.equal(resumes, 0);
+	const receipt = fx.service.handleText({ chatKey, isGroup: false, fromUserid: "admin" }, "1");
+	assert.match(receipt ?? "", /已收到：方案 1\/2 —— SQLite/);
+	const result = JSON.stringify(await pending);
+	assert.equal(resumes, 1, "结算恢复轮超时");
+	assert.match(result, /用户答复：方案 1：SQLite/);
+});
+
+test("BRD-051 R2②: ask_user maps the four clarify outcomes and rejects invalid input", async (t) => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-clarify-mapping-"));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const config = fakeConfig(state);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "demo:u:admin");
+	const outcomes: ClaudeAskOutcome[] = [
+		{ status: "answered", choice: 2, label: "Postgres", isFreeText: false, text: "Postgres" },
+		{ status: "answered", isFreeText: true, text: "先用 SQLite，后续再迁移" },
+		{ status: "unconfirmed", reason: "timeout" },
+		{ status: "unconfirmed", reason: "cancelled" },
+		{ status: "aborted" },
+		{ status: "fallback", reason: "slots" },
+		{ status: "fallback", reason: "slots" }, // 第 7 次：choices 归一化用例（服务仍被调用一次）。
+	];
+	const inputs: { question: string; choices?: string[] }[] = [];
+	let calls = 0;
+	const clarify: Pick<ClarifyService, "ask" | "isAvailable"> = {
+		isAvailable: () => true,
+		async ask(_ctx, input) {
+			inputs.push(input);
+			return outcomes[calls++]!;
+		},
+	};
+	let captured: ToolDefinition[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		captured = opts.customTools ?? [];
+		return codingSessionStub([], async () => {}, "done");
+	};
+	await runPiCodingTurn({ config, runtime, workspace, chatKey: "demo:u:admin", clarify }, "build it", { allowClarify: true, createSession: factory });
+	const ask = captured.find((tool) => tool.name === "ask_user") as unknown as StubTool;
+	assert.match(JSON.stringify(await ask.execute("a", { question: "Q?", choices: ["SQLite", "Postgres"] })), /用户答复：方案 2：Postgres/);
+	assert.match(JSON.stringify(await ask.execute("b", { question: "Q?" })), /用户答复：「先用 SQLite，后续再迁移」/);
+	assert.match(JSON.stringify(await ask.execute("c", { question: "Q?" })), /超时未获确认.*不得臆测/);
+	assert.match(JSON.stringify(await ask.execute("d", { question: "Q?" })), /已被取消.*不得臆测/);
+	assert.match(JSON.stringify(await ask.execute("e", { question: "Q?" })), /任务已被用户中止/);
+	assert.match(JSON.stringify(await ask.execute("f", { question: "Q?" })), /提问通道暂不可用/);
+	assert.equal(calls, 6, "四态各映射恰一次服务调用");
+	// 输入校验：空/超长问题被拒，不消耗服务额度。
+	assert.match(JSON.stringify(await ask.execute("g", {})), /ask_user 被拒/);
+	assert.match(JSON.stringify(await ask.execute("h", { question: "x".repeat(501) })), /ask_user 被拒/);
+	assert.equal(calls, 6, "非法输入不触服务");
+	// choices 归一化：非字符串项被滤、>8 截断。
+	await ask.execute("i", { question: "Q?", choices: ["a", 3, null, "b", "c", "d", "e", "f", "g", "h", "i"] });
+	assert.deepEqual(inputs[inputs.length - 1]!.choices, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+});
+
+test("BRD-051 R2②: /code --clarify gate at command layer and passthrough to delegation", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-clarify-command-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const state = path.join(dir, "state");
+	mkdirSync(state);
+	const config = fakeConfig(state);
+	// claude 引擎经 fake query 缝秒回（不装 SDK、不触网络；大测试同款）。
+	const { setClaudeQueryImplForTests } = await import("../tools/claude-sdk.ts");
+	setClaudeQueryImplForTests(async function* (params) {
+		yield { type: "result", subtype: "success", result: `claude result:${(params as { prompt?: string }).prompt ?? ""}`, is_error: false, permission_denials: [], num_turns: 1 };
+	});
+	t.after(() => setClaudeQueryImplForTests(null));
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "local:u:coder";
+	const meta = { fromUserid: "coder", isGroup: false };
+	let toolNames: string[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		toolNames = (opts.customTools ?? []).map((tool) => tool.name);
+		return codingSessionStub([], async () => {}, "模块已建");
+	};
+	// 无澄清通道：--clarify 命令层拒绝（--bg --clarify 同门禁）；claude 引擎 --clarify 为 no-op 不拒。
+	const resourceNo = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset: buildChatToolset(config), codingSessionFactory: factory });
+	t.after(async () => {
+		try { await resourceNo.session.dispose(); } finally { resourceNo.shutdown?.(); }
+	});
+	const routerNo = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resourceNo });
+	assert.match(await routerNo.handle(key, "/code --clarify make module", meta), /交互模式需要确认通道/);
+	assert.match(await routerNo.handle(key, "/code --bg --clarify make module", meta), /交互模式需要确认通道/, "--bg --clarify 同门禁");
+	const claudeOut = await routerNo.handle(key, "/code --engine claude --clarify make module", meta);
+	assert.ok(!claudeOut.includes("交互模式需要确认通道"), "claude 引擎 --clarify 为 no-op（交互通道本就恒开）");
+	assert.match(claudeOut, /claude result:/, "claude 委派照常执行");
+	// 有澄清通道：委派照常，ask_user 传导到子会话装配；带 tracker+push 使 /code --bg 走真后台路径。
+	const fx = clarifyFixture(path.join(state, "clarify"));
+	const bgPushes: string[] = [];
+	const resourceWith = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset: buildChatToolset(config), codingSessionFactory: factory, clarify: fx.service, codingTracker: new ActiveCodingTracker(), codingPush: async (_chatKey, text) => { bgPushes.push(text); } });
+	t.after(async () => {
+		try { await resourceWith.session.dispose(); } finally { resourceWith.shutdown?.(); }
+	});
+	const routerWith = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resourceWith });
+	assert.match(await routerWith.handle(key, "/code --clarify make module", meta), /模块已建/);
+	assert.ok(toolNames.includes("ask_user"), "命令级 --clarify 传导到子会话装配");
+	// 缺省（无 --clarify）：同一资源不注入。
+	assert.match(await routerWith.handle(key, "/code make another module", meta), /模块已建/);
+	assert.ok(!toolNames.includes("ask_user"), "缺省委派零回归");
+	// --bg --clarify：后台异步委派同透传——任务卡秒回，工厂捕获 ask_user，终态推送落定。
+	const bgOut = await routerWith.handle(key, "/code --bg --clarify make bg module", meta);
+	assert.match(bgOut, /后台|任务/, "后台任务卡秒回");
+	for (let i = 0; i < 200 && !bgPushes.length; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+	assert.ok(bgPushes.length, "后台终态推送落定");
+	assert.ok(toolNames.includes("ask_user"), "--bg --clarify 透传到后台子会话装配");
+});
+
+test("BRD-051 R2③: external engine receipt offers host verification; /code verify records acceptance", { ...skipUnless(hasUnixShell, "agy fake 引擎是 /bin/sh 脚本（POSIX）") }, async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-verify-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const state = path.join(dir, "state");
+	mkdirSync(state);
+	const config = fakeConfig(state);
+	config.verify.checks = [{ cmd: "node --version" }];
+	const fakeBin = (engine: string) => {
+		const bin = path.join(dir, engine);
+		writeFileSync(bin, `#!/bin/sh\nprintf '{"result":"${engine} result"}\\n'\n`, { mode: 0o700 });
+		return bin;
+	};
+	config.codingCli = { claude: fakeBin("claude"), agy: fakeBin("agy") };
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "local:u:coder";
+	const meta = { fromUserid: "coder", isGroup: false };
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset: buildChatToolset(config) });
+	t.after(async () => { try { await resource.session.dispose(); } finally { resource.shutdown?.(); } });
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	const reply = await router.handle(key, "/code --engine agy 修改模块", meta);
+	const taskId = /任务 (ct-[0-9a-z]+-[0-9a-f]+)/.exec(reply)?.[1];
+	assert.ok(taskId, "外部引擎回执附任务号");
+	assert.match(reply, /外部引擎已结束，宿主未验证。/);
+	// BRD-051 R2③：回执尾部确认卡——范围（来源+条数+命令）+ 基线 + /code verify 指引。
+	assert.match(reply, /宿主验证（可选）· 建议范围（config）1 项：node --version/);
+	assert.match(reply, new RegExp(`/code verify ${taskId} 执行宿主验证`));
+	// /code verify：执行前声明范围（所见即所跑），通过后交付验收 + 记录入档。
+	const verifyOut = await router.handle(key, `/code verify ${taskId}`, meta);
+	assert.match(verifyOut, /宿主验证范围（config，共 1 项）：`node --version`/);
+	assert.match(verifyOut, /交付验收：已验证/);
+	const statusOut = await router.handle(key, `/code status ${taskId}`, meta);
+	assert.match(statusOut, /已验证/, "验收结论入档（/code status 可见）");
+	// 范围变化 fail-closed：首次 verify 已绑定 setDigest，改检查集后重 verify 需 --confirm。
+	config.verify.checks = [{ cmd: "node --version" }, { cmd: "git --version" }];
+	const denied = await router.handle(key, `/code verify ${taskId}`, meta);
+	assert.match(denied, /验收命令集已变化.*--confirm/s);
+	const confirmed = await router.handle(key, `/code verify ${taskId} --confirm`, meta);
+	assert.match(confirmed, /宿主验证范围（config，共 2 项）/);
+	assert.match(confirmed, /交付验收：已验证/);
+});
+
+test("BRD-051 R2③: bg pi verification failure headline states the reason", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-bg-verify-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const state = path.join(dir, "state");
+	mkdirSync(state);
+	const config = fakeConfig(state);
+	config.verify.checks = [{ cmd: "false" }];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "local:u:coder";
+	const meta = { fromUserid: "coder", isGroup: false };
+	let toolNames: string[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		toolNames = (opts.customTools ?? []).map((tool) => tool.name);
+		return codingSessionStub([], async () => {}, "编码完成");
+	};
+	const pushes: string[] = [];
+	const resource = await createChatResource(config, runtime, {
+		key, meta, trust: "operator", toolset: buildChatToolset(config), codingSessionFactory: factory,
+		codingTracker: new ActiveCodingTracker(), codingPush: async (_chatKey, text) => { pushes.push(text); },
+	});
+	t.after(async () => { try { await resource.session.dispose(); } finally { resource.shutdown?.(); } });
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	const bgOut = await router.handle(key, "/code --bg --engine pi 修一个会验证失败的任务", meta);
+	assert.match(bgOut, /后台任务已启动/);
+	for (let i = 0; i < 400 && !pushes.length; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+	assert.ok(pushes.length, "终态推送落定");
+	const push = pushes[0]!;
+	// BRD-051 R2③：验证失败不冒充完成——头行直给原因（失败项数），正文含交付报告。
+	assert.ok(!push.includes("后台任务完成"), "验证失败不得头行报完成");
+	assert.match(push, /后台任务失败 · 宿主验证未通过（失败 1 项）/);
+	assert.match(push, /【交付验收】/, "推送正文含交付报告");
+});
+
+test("BRD-051 任务定位: /code list 忙时可查；历史任务 status/diff 绕过工作区锁", { ...skipUnless(hasUnixShell, "agy fake 引擎是 /bin/sh 脚本（POSIX）") }, async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-locate-e2e-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const state = path.join(dir, "state");
+	mkdirSync(state);
+	const config = fakeConfig(state);
+	const agyBin = path.join(dir, "agy");
+	writeFileSync(agyBin, `#!/bin/sh\nprintf '{"result":"agy result"}\\n'\n`, { mode: 0o700 });
+	config.codingCli = { agy: agyBin };
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "local:u:coder";
+	const meta = { fromUserid: "coder", isGroup: false };
+	const workspace = new CodingWorkspace(config, key);
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset: buildChatToolset(config), workspace });
+	t.after(async () => { try { await resource.session.dispose(); } finally { resource.shutdown?.(); } });
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+
+	// 空态明示。
+	assert.match(await router.handle(key, "/code list", meta), /暂无编码任务记录/);
+
+	// 一笔外部引擎任务 → 终态 lite 记录。
+	const reply = await router.handle(key, "/code --engine agy 修改模块", meta);
+	const taskId = /任务 (ct-[0-9a-z]+-[0-9a-f]+)/.exec(reply)?.[1];
+	assert.ok(taskId, "外部引擎回执附任务号");
+
+	// 占住工作区锁（模拟在途委派忙时）：宿主直答命令不经 router 锁，历史任务查询不得排队。
+	let releaseLock: () => void = () => {};
+	const held = workspace.run(async () => { await new Promise<void>((resolve) => { releaseLock = resolve; }); });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	try {
+		// /code list 纯 store 读取，忙时即时可查。
+		const listOut = await router.handle(key, "/code list", meta);
+		assert.match(listOut, new RegExp(taskId));
+		assert.match(listOut, /已完成 · \[local:agy\]/);
+		assert.match(listOut, /验证：未验证/);
+		assert.match(listOut, /下一步：\/code verify/);
+		assert.match(listOut, /数据截至/);
+		// 历史任务（终态）status 绕过锁；lite diff 走指引文本（也不经锁）。
+		const statusOut = await router.handle(key, `/code status ${taskId}`, meta);
+		assert.match(statusOut, /已完成/);
+		assert.match(statusOut, /下一步：\/code verify/, "历史 lite 任务下一步为宿主验证");
+		const diffOut = await router.handle(key, `/code diff ${taskId}`, meta);
+		assert.match(diffOut, /外部引擎 lite 记录/);
+	} finally {
+		releaseLock();
+		await held;
+	}
 });

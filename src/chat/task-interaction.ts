@@ -39,6 +39,8 @@ export interface Clarification {
 	choices: string[];
 	answer?: string;
 	expiresAt: number;
+	createdAt?: number;
+	extensions?: number;
 	acceptedAt?: number;
 	phase: ClarifyPhase;
 	initialDispatchId?: string;
@@ -178,6 +180,7 @@ export class TaskInteractionStore {
 				taskContext: (input.taskContext ?? "").slice(0, INTERACTION_TEXT_MAX),
 				question,
 				choices,
+				createdAt: this.now(),
 				expiresAt: this.now() + (input.ttlMs ?? CLARIFY_TTL_MS),
 				phase: "pending",
 			};
@@ -226,6 +229,20 @@ export class TaskInteractionStore {
 	/** BRD-034：读取单条澄清（含已结算；惰性过期清理先行）。 */
 	getClarification(chatKey: string, id: string): Clarification | undefined {
 		return this.withLock(chatKey, (doc) => ({ value: doc.clarifications[id] })).value;
+	}
+
+	extendClarification(chatKey: string, id: string, durationMs: number): number | undefined {
+		const result = this.withLock(chatKey, doc => {
+			const c = doc.clarifications[id];
+			if (!c || c.phase !== "pending" || (c.extensions ?? 0) >= 2) return { value: undefined };
+			const limit = (c.createdAt ?? c.expiresAt - CLARIFY_TTL_MS) + 2 * 3600000;
+			const expiresAt = c.expiresAt + durationMs;
+			if (expiresAt > limit || durationMs <= 0) return { value: undefined };
+			c.expiresAt = expiresAt;
+			c.extensions = (c.extensions ?? 0) + 1;
+			return { value: expiresAt, doc };
+		});
+		return result.write?.kind === "committed" ? result.value : undefined;
 	}
 
 	/** BRD-034：列出本 chatKey 挂起问题（惰性过期清理先行；按创建序返回）。 */

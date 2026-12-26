@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { ActiveCodingTracker, startCodingWatcher } from "../../src/chat/coding-tracker.ts";
 import { TurnProgress } from "../../src/chat/progress.ts";
 import { CodingTaskStore } from "../../src/chat/coding-task-store.ts";
-import { renderCodingTaskStatus } from "../../src/chat/coding-agent.ts";
+import { renderCodingTaskList, renderCodingTaskStatus } from "../../src/chat/coding-agent.ts";
 import { defaultCommands, type CommandContext } from "../../src/chat/commands.ts";
 import { PUSH_MARKDOWN_CHUNK_BYTES, STREAM_SAFE_WINDOW_MS, WeComBotClient } from "../../src/channel/wecom.ts";
 import { fakeConfig } from "../helpers.ts";
@@ -208,5 +208,52 @@ test("BRD-040 R3: WeCom 流气泡过期错误自动降级为 pushMarkdown 投递
 	for (const m of sentMessages) {
 		const content = (m.body as { markdown: { content: string } }).markdown.content;
 		assert.ok(Buffer.byteLength(content, "utf8") <= PUSH_MARKDOWN_CHUNK_BYTES);
+	}
+});
+
+test("BRD-051 任务定位: /code list 行渲染、下一步命令映射与待批编号", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-task-locate-"));
+	try {
+		const store = new CodingTaskStore({ config: fakeConfig(stateDir) });
+		// 空态明示（049 纪律：绝不静默留白）。
+		assert.match(renderCodingTaskList(store, "bot:u:alice"), /暂无编码任务记录/);
+
+		const lite = await store.create({
+			chatKey: "bot:u:alice", owner: "alice", goal: "fix lint",
+			workspaceRoot: stateDir, engine: "claude", trackMode: "lite",
+		});
+		store.finish(lite, { status: "completed", lastPhase: "settling" });
+		const full = await store.create({
+			chatKey: "bot:u:alice", owner: "alice", goal: "重构模块",
+			workspaceRoot: stateDir, engine: "pi", trackMode: "full",
+		});
+		store.finish(full, { status: "paused", remaining: "步骤 2 未完成", unverifiedRuntime: true });
+		// 跨主体零数据。
+		assert.match(renderCodingTaskList(store, "bot:u:bob"), /暂无编码任务记录/);
+
+		const list = renderCodingTaskList(store, "bot:u:alice", { pending: [{ seq: 3, kind: "command" }, { seq: 5, kind: "script" }] });
+		assert.ok(list.includes(lite.id) && list.includes(full.id), "两条任务都在列（新→旧）");
+		assert.ok(list.indexOf(full.id) < list.indexOf(lite.id), "最新任务在前");
+		assert.match(list, /已完成 · \[local:claude\]/, "lite 完成行带引擎徽章");
+		assert.match(list, /已暂停 · \[local:pi\]/);
+		assert.match(list, /验证：未验证/, "无验收记录标未验证");
+		assert.match(list, /下一步：\/code verify/, "未验证完成任务指向宿主验证");
+		assert.match(list, /下一步：\/code resume .*--confirm/, "未确认副作用续跑带 --confirm");
+		assert.match(list, /待批审批（本会话）：#3、#5 —— \/approve <编号> 处理/);
+		assert.match(list, /数据截至/, "时效标注纪律");
+
+		// 验证入档后下一步切到 diff；lite 暂停任务不支持续跑 → 指向重新发起。
+		const liteRec = store.load(lite.id, "bot:u:alice")!;
+		const liteStatus = renderCodingTaskStatus(liteRec);
+		assert.match(liteStatus, /跟踪模式：lite/);
+		assert.match(liteStatus, /下一步：\/code verify/, "lite 完成任务下一步为宿主验证");
+		store.finish(store.load(full.id, "bot:u:alice")!, { status: "completed", verification: "交付验收：已验证", acceptance: { status: "verified", setDigest: "d", checksRequired: true } });
+		const doneStatus = renderCodingTaskStatus(store.load(full.id, "bot:u:alice")!);
+		assert.match(doneStatus, /下一步：\/code diff/, "已验证完成任务下一步为变更对账");
+		assert.doesNotMatch(doneStatus, /待批审批/, "无待批时不渲染该行");
+		const pendStatus = renderCodingTaskStatus(store.load(full.id, "bot:u:alice")!, undefined, [{ seq: 7, kind: "command" }]);
+		assert.match(pendStatus, /待批审批（本会话）：#7/);
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
 	}
 });

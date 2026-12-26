@@ -6,7 +6,7 @@
  * --spec 仅在交互可用时生效（规格流的澄清/确认卡依赖 ask_user）。
  * BRD-035 R1/R2/R5：宪法块与编码纪律拼在契约最前（稳定前缀，单点 worker-charter.ts）。
  */
-import { WORKER_CHARTER, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "../src/chat/worker-charter.ts";
+import { workerCharter, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "../src/chat/worker-charter.ts";
 
 const BASE_RULES = [
 	"## 工作约定（宿主注入）",
@@ -40,7 +40,9 @@ export interface ClaudeEnginePromptOptions {
 /** 组装引擎 prompt：宪法/纪律（BRD-035）+ 契约节 + 空行分隔 + 任务原文。 */
 export function buildClaudeEnginePrompt(task: string, opts?: ClaudeEnginePromptOptions): string {
 	const sections = [
-		WORKER_CHARTER,
+		// BRD-051 R2②：交互 sink 在场时禁问令换受控提问条款（单点 workerCharter；否则 claude prompt
+		// 同时携带「没有向发起方提问的通道」与 ask_user 纪律，自相矛盾）。
+		workerCharter({ allowClarify: Boolean(opts?.interact) }),
 		CODING_DISCIPLINE_RULES,
 		`## 验证器改动披露（宿主注入）\n- ${ANTI_SHORTCUT_CLAUSE}`,
 		BASE_RULES,

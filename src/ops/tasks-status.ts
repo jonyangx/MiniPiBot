@@ -28,6 +28,8 @@ export type TaskDomain = "coding" | "shell" | "orca" | "workflow" | "jobs";
 
 /** 各域数据源窄接口（serve 注入既有单点现读；测试注入 fake——纯函数聚合零副作用）。 */
 export interface TasksStatusDeps {
+	history?: import("./task-history.ts").TaskHistory;
+	workflowRuns?: () => import("./workflow-runs.ts").WorkflowRun[];
 	config: Pick<AppConfig, "stateDir" | "orca" | "wecom" | "task">;
 	coding?: { listAll(): ActiveCodingTask[] };
 	/** 任务记录在途项（status running/paused 未结束）；与 tracker 去重后并入编码域。 */
@@ -59,12 +61,18 @@ export interface CronJobStatus {
 
 /* ---------------- 解析 ---------------- */
 
-export function parseTasksCommand(text: string): { kind: "overview" } | { kind: "domain"; domain: TaskDomain } | { kind: "help" } | null {
+export function parseTasksCommand(text: string): { kind: "overview" } | { kind: "domain"; domain: TaskDomain } | { kind: "help" }
+	| { kind: "history"; mode: "recent" | "failed" | "missed" | "show"; arg?: string } | null {
 	const t = text.trim();
 	if (!/^\/tasks(?:\s|$)/i.test(t)) return null;
+	const history = /^\/tasks\s+(recent|failed|missed)(?:\s+([1-9]\d{0,3}))?$/i.exec(t);
+	if (history) return { kind: "history", mode: history[1]!.toLowerCase() as "recent" | "failed" | "missed", arg: history[2] };
+	const show = /^\/tasks\s+show\s+([a-z0-9_-]{1,128})$/i.exec(t);
+	if (show) return { kind: "history", mode: "show", arg: show[1] };
 	const rest = t.replace(/^\/tasks/i, "").trim().toLowerCase();
 	if (rest === "help" || rest === "-h" || rest === "--help") return { kind: "help" };
 	if (!rest) return { kind: "overview" };
+	if (/^(recent|failed|missed|show)\b/.test(rest)) return { kind: "help" };
 	if (!/^[a-z]+$/.test(rest)) return null;
 	if (rest === "coding" || rest === "shell" || rest === "orca" || rest === "workflow" || rest === "jobs") {
 		return { kind: "domain", domain: rest };
@@ -98,13 +106,15 @@ const DOMAIN_BADGE: Record<TaskDomain, string> = {
 	jobs: "定时任务",
 };
 
-export const TASKS_USAGE = `用法：/tasks（五域在途总览）· /tasks <coding|shell|orca|workflow|jobs>（单域详情）`;
+export const TASKS_USAGE = `用法：/tasks（五域在途总览）· /tasks <coding|shell|orca|workflow|jobs>（单域详情）
+/tasks <recent|failed|missed> [页码] · /tasks show <任务ID>`;
 
 /* ---------------- 五域取数与渲染 ---------------- */
 
 /** /tasks 无参：五域在途总览（五域区块恒展示 + 数据截至时刻；各域空态自行明示）。 */
-export function renderTasksOverview(deps: TasksStatusDeps, now = Date.now()): string {
+export function renderTasksOverview(deps: TasksStatusDeps, now = Date.now(), inboxCount = 0): string {
 	const lines: string[] = [`${ICON.status} 在途任务总览（数据截至 ${fmtAsOf(now)}）`];
+	if (inboxCount > 0) lines.push(`${ICON.alert} 当前有 ${inboxCount} 项待你裁决阻塞任务推进（发 /inbox 查看并处理）`);
 	for (const domain of ["coding", "shell", "orca", "workflow", "jobs"] as const) {
 		lines.push(`── ${DOMAIN_BADGE[domain]} ──`);
 		lines.push(renderDomainBlock(deps, domain, now));
@@ -163,7 +173,7 @@ function renderCodingBlock(deps: TasksStatusDeps, now: number): string {
 	for (const r of deps.codingRecords?.listInFlight() ?? []) {
 		if (trackerIds.has(r.id)) continue;
 		const elapsed = formatCodingElapsed(now - (r.updatedAt ?? r.createdAt));
-		const state = r.status === "paused" ? `已暂停（/code resume ${r.id} 续跑）` : r.status;
+		const state = r.status === "paused" ? `已暂停（/code resume ${r.id}${r.unverifiedRuntime ? " --confirm，先核对现场" : ""} 续跑）` : r.status;
 		lines.push(`• ${channelTag("pi")} ${labelOf(deps.config.stateDir, r.title, 40)} · ${r.id} · ${state} · 已记录 ${elapsed} · 数据截至 ${fmtAsOf(r.updatedAt)}`);
 	}
 	if (!lines.length) return `${ICON.info} 无在途。`;

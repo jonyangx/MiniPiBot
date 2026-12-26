@@ -16,6 +16,19 @@ export const WORKER_CHARTER = [
 	"- 你是新会话：不要假设发起方上下文可见；任务相关事实以任务文本与工作区现状为准。",
 ].join("\n");
 
+/** BRD-051 R2②：显式交互模式（--clarify / allowClarify）下「不反问发起方」切换为受控提问条款（单点替换，标志句被 e2e 钉死）。 */
+export const INTERACTIVE_CLARIFY_CLAUSE =
+	"- 提问通道（受控）：工作区可读事实严禁提问；仅需求目标歧义或不可逆架构取舍可调 ask_user（每轮额度有限），提问前先陈述已知与假设。";
+
+/** 宪法装配单点：缺省返回原文（逐字节稳定前缀）；显式交互模式替换禁问令为受控条款。 */
+export function workerCharter(opts?: { allowClarify?: boolean }): string {
+	if (!opts?.allowClarify) return WORKER_CHARTER;
+	return WORKER_CHARTER.replace(
+		"- 不反问发起方：本会话没有向发起方提问的通道，用假设推进并把假设列入结果。",
+		INTERACTIVE_CLARIFY_CLAUSE,
+	);
+}
+
 /** 编码纪律五条（R2）：证明可用 / 测行为 / 修根因 / 幂等 / 可验证单元。 */
 export const CODING_DISCIPLINE_RULES = [
 	"## 编码纪律（宿主注入）",

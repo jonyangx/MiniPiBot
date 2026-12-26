@@ -141,6 +141,7 @@ export class JobRegistry {
 	private readonly options: JobProcessOptions;
 	/** BRD-049 R2：终态回调（settle 先落定者胜触发恰一次；宿主挂离线推送）。 */
 	onTerminal?: (settled: JobSettledInfo) => void;
+	onStarted?: (jobId: string, chatKey: string) => void;
 	/** spawnJob 的 record 字面量需与此内部类型一致（child/outFd/drain/timer 以 undefined 起始后赋值）。 */
 	private readonly jobs = new Map<string, JobRecord & {
 		child?: ChildProcess;
@@ -335,6 +336,10 @@ export class JobRegistry {
 			failureReason: undefined as string | undefined,
 		};
 		this.jobs.set(jobId, record);
+		if (!check) {
+			try { this.onStarted?.(jobId, chatKey); }
+			catch { log.warn("[jobs] start history unavailable"); }
+		}
 		if (!check) {
 			try {
 				fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 });
