@@ -24,6 +24,8 @@ import type { TaskWorkOrders } from "../chat/task-workorder.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
+import { redactText } from "../infra/redact.ts";
+import { scrubTaskText } from "./task-notify.ts";
 import { log } from "../infra/logger.ts";
 import type { HookPayload } from "./hooks.ts";
 import { parseSystemCommand, parseTrashCommand, renderTrashListReply, renderTrashRestoreReply, renderTrashSummaryReply, systemCommandReply, type OpsDeps } from "./ops.ts";
@@ -44,6 +46,8 @@ export interface InboundDeps {
 	approvalEnvelopes?: ApprovalEnvelopes;
 	/** BRD-034：问题答复路由（审批 handleText 之后拦截 /clarify 族与裸数字快捷答复）。 */
 	clarify?: ClarifyService;
+	/** BRD-051 R3：/steer 转向指令缓冲（stage-0 入队；/stop 清该会话、/clear 全清）。 */
+	steerBuffer?: import("../chat/steer-buffer.ts").SteerBuffer;
 	/** BRD-040 R2：实时在途 `/code` 任务表（运行期只读旁路 + /stop 中止后台任务）。 */
 	codingTracker?: ActiveCodingTracker;
 	/** BRD-049 R1：/tasks 宿主直答的五域只读聚合数据源。 */
@@ -79,6 +83,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify, codingTracker,
 		tasksStatus, workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
+		steerBuffer,
 	} = deps;
 
 	const refreshTrust = (m: { chatKey: string; isGroup: boolean; fromUserid: string }) => {
@@ -171,8 +176,28 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				for (const active of codingTracker?.listByChat(m.chatKey) ?? []) {
 					if (codingTracker?.abort(active.taskId, m.chatKey)) stoppedBgCoding = true;
 				}
+				// BRD-051 R3：/stop 即作废未消费转向指令（生命周期不越过任务生命周期）。
+				steerBuffer?.drain(m.chatKey);
 				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs || stoppedBgCoding) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
 				return `${ICON.info} 当前没有正在处理的任务。`;
+			}
+
+			// BRD-051 R3：/steer 中途转向 stage-0 宿主直答（管理员单聊；忙时入槽，编码检查点消费）。
+			if (/^\/steer(?:\s|$)/i.test(m.text.trim())) {
+				if (m.isGroup || trustFor(m, config) !== "admin") return `${ICON.warn} /steer 仅单聊管理员可用。`;
+				const steerText = m.text.trim().replace(/^\/steer\s*/i, "").trim();
+				if (!steerText) return `用法：/steer <补充/纠偏指令>（≤500 字；在途编码任务的工具返回/验证修复边界消费一次）`;
+				const active = codingTracker?.listByChat(m.chatKey) ?? [];
+				if (!active.length) return `${ICON.info} 当前无在途编码任务，请直接发送消息即可（转向指令不入槽，防残留污染下一轮）。`;
+				const external = [...new Set(active.filter((t) => t.engine !== "pi").map((t) => t.engine ?? "external"))];
+				if (external.length >= active.length) {
+					return `${ICON.info} 当前在途任务运行在外部引擎 ${external.join("/")}，不支持轮内注入；可发 /stop 中止重派，或对 Orca 任务用 orca_exec 发邮件追补。`;
+				}
+				if (!steerBuffer) return `${ICON.warn} 转向缓冲未接入（服务形态缺依赖）。`;
+				const redacted = scrubTaskText(redactText(steerText), config.stateDir);
+				const pushed = steerBuffer.push(m.chatKey, redacted);
+				if (!pushed.ok) return `${ICON.warn} ${pushed.reason}`;
+				return `${ICON.ok} 已记录转向指令（${steerBuffer.pending(m.chatKey)} 条未消费），将在工具返回/验证修复边界注入执行（如需立即强停请发 /stop）。`;
 			}
 
 			// BRD-040 R2：`/code status` 与 `/status` 只读监控旁路（绕过 router 队列与 workspace 锁）。
@@ -211,6 +236,8 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					resolveCodingSandbox(config).authority.clearTemporary();
 					await draining;
 					router.clearNotes();
+					// BRD-051 R3：/clear 全量清空转向指令（绝不残留）。
+					steerBuffer?.clearAll();
 					approvalEnvelopes?.voidAll();
 					memoryCandidates.invalidateAll();
 					memoryAdmins.clear();

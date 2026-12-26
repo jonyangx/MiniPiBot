@@ -349,7 +349,13 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 ${check.failureOutput?.slice(0, 1500) ?? ""}${check.artifactRef ? `
 证据 ${check.artifactRef}` : ""}`)
 						.join("\n");
-					const repairTask = `${task}
+					// BRD-051 R3 检查点 B（定向修复边界）：进修复轮前消费一条 /steer 转向指令注入修复提示
+					//（修复即受影响轮，注入此处与工具边界同语义；消费一次即出队）。
+					const steerNote = deps.steer?.consume();
+					const repairTask = `${task}${steerNote ? `
+
+【宿主通知 · 用户中途转向要求】${steerNote}
+（修复时请立即按此调整后续步骤）` : ""}
 
 [定向修复] 宿主验证发现以下失败：
 ${excerpts}
@@ -411,7 +417,12 @@ ${excerpts}
 			modelSummary, verify, fix, stopReason, skipReason: fallback?.reason,
 		});
 		const confirmation = opts.validatorsConfirmedAt ? "\n\n本轮验收以管理员确认后的验证范围为基线。" : "";
-		const result = { status: sessionStatus, text: `${modelSummary}\n\n${report}${confirmation}`, sessionStatus, acceptance, verify, fix, stopReason, elapsedMs: Date.now() - started };
+		// BRD-051 R3：任务结算即清残余转向指令（含取消/超时全路径），未消费项在交付文本诚实披露。
+		const droppedSteers = deps.steer?.drain() ?? [];
+		const droppedNote = droppedSteers.length
+			? `\n\n${ICON.info} 未消费的转向指令已随任务结束移除：${droppedSteers.map((s) => `「${s}」`).join("、")}`
+			: "";
+		const result = { status: sessionStatus, text: `${modelSummary}\n\n${report}${confirmation}${droppedNote}`, sessionStatus, acceptance, verify, fix, stopReason, elapsedMs: Date.now() - started };
 		if (acceptance === "verified" && verify && !opts.runVerify) {
 			await saveVerificationEvidence(config.stateDir, scope.chatKey, verify, reviewBaseline);
 		}

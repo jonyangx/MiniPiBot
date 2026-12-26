@@ -7,6 +7,7 @@ import { ChangeWatch } from "./change-watch.ts";
 import { CommitmentTracker } from "../chat/commitments.ts";
 import { CorrectionLearning, correctionAsk } from "../chat/correction-learning.ts";
 import { ClarifyService } from "../chat/clarify.ts";
+import { SteerBuffer } from "../chat/steer-buffer.ts";
 import { clarifyShortId } from "../chat/clarify-cards.ts";
 import { TaskInteractionStore } from "../chat/task-interaction.ts";
 import { createMemoryAdmin, type MemoryAdmin } from "../chat/memory-admin.ts";
@@ -390,6 +391,9 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	let inbox: Awaited<ReturnType<typeof startInboundChannel>>["inbox"];
 
+	// BRD-051 R3：/steer 转向指令缓冲（进程级单实例；serve-inbound 入队 + 编码检查点消费）。
+	const steerBuffer = new SteerBuffer();
+
 	// F17（BRD-048）：主路由装配拆至 serve-router.ts（依赖显式传参）；gateway/inbox
 	// 在 router 装配时尚不存在，以 getter 回调期现读（原闭包读 let 同语义）。
 	const router = buildChatRouter({
@@ -398,6 +402,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		workOrders, selfRepair,
 		corrections, skillReflection, skillEvolution, taskReflection, shellTaskStore,
 		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
+		steerBuffer,
 		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager,
 		gatewayStatusLine: () => gatewayHandle?.statusLine() ?? "未启用",
 		// UC-010（001-trash-mechanism）：/status Trash 行——trashStats 聚合（API-009）+
@@ -518,6 +523,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		memoryAdmins, lastTrust, opsDeps,
 		// BRD-034：问题答复路由（审批 handleText 之后插入）。
 		clarify,
+		// BRD-051 R3：/steer stage-0 入队 + /stop、/clear 清理。
+		steerBuffer,
 		// BRD-040 R2：只读监控旁路（`/code status` 与 `/status` 不等待队列）。
 		codingTracker,
 		// BRD-049 R1：/tasks 宿主直答数据源（五域只读聚合）。

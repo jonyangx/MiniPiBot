@@ -18,6 +18,7 @@ import { workerCharter, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "./
 import { suspendTurnTimeouts } from "../agent/session.ts";
 import type { DeliveryResult } from "./coding-delivery.ts";
 import type { VerifyCheckSpec } from "./project-verify.ts";
+import { resolveVerifyChecks } from "./project-verify.ts";
 import type { ProgressSink } from "./progress.ts";
 import { channelTag, ICON } from "./ui.ts";
 import { emitDiagnostic } from "../infra/diagnostics.ts";
@@ -106,6 +107,8 @@ export interface PiCodingAgentDeps {
 	notify?: (evt: CodingTaskNotifyEvent) => void;
 	/** BRD-051 R2②：交互澄清服务（显式交互模式注入 ask_user；undefined = 无通道，工具不注入）。 */
 	clarify?: Pick<import("./clarify.ts").ClarifyService, "ask" | "isAvailable">;
+	/** BRD-051 R3：/steer 转向指令消费缝（chatKey 绑定闭包；undefined = 无转向面，零注入）。 */
+	steer?: { consume(): string | undefined; drain(): string[] };
 }
 
 /** BRD-049 R2：编码终态离线推送事件（label/keyline 已脱敏摘要；key 同终态只推一次）。 */
@@ -308,6 +311,23 @@ export async function runPiCodingTurn(
 				},
 			});
 		}
+		// BRD-051 R3 检查点 A（子会话工具边界）：任意工具结果返回给模型前消费一条 /steer 转向指令，
+		// 以宿主通知追加在结果文本尾部——同一子会话内即时转向，不断点不重跑（一次消费即出队）。
+		const sessionTools: typeof customTools = deps.steer
+			? customTools.map((tool) => ({
+				...tool,
+				execute: async (...args: Parameters<ToolDefinition["execute"]>) => {
+					const result = await tool.execute(...args);
+					const steer = deps.steer!.consume();
+					if (!steer) return result;
+					const content = (result as { content?: Array<{ type: string; text?: string }> }).content;
+					const first = Array.isArray(content) ? content.find((block) => block.type === "text") : undefined;
+					if (first?.text == null) return result;
+					first.text += `\n\n【宿主通知 · 用户中途转向要求】${steer}\n（请立即按此调整后续步骤）`;
+					return result;
+				},
+			}))
+			: customTools;
 		const session = await (opts.createSession ?? createBotSession)({
 			config,
 			modelRuntime: deps.runtime.modelRuntime,
@@ -322,7 +342,7 @@ export async function runPiCodingTurn(
 			// P1（token 效率）：编码子会话挂载 codemode——多工具并发编排 + 沙盒内过滤大输出，
 			// 几十轮工具调用场景省 token/请求数最明显（readOnly 时沙盒只能调 readOnly 工具集）。
 			codemode: config.codemodeEnabled,
-			customTools,
+			customTools: sessionTools,
 			discovery: {
 				deferredNames: () => customTools.filter((tool) => tool.exposure === "deferred").map((tool) => tool.name),
 				activeNames: () => customTools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name),
@@ -470,8 +490,13 @@ async function resumeGate(
 	store.settle(record, opts.root);
 	const surface = computeResumeSurface(record, opts.root);
 	if (record.changes.length && surface.confirmedSteps === 0 && surface.intact === 0) {
+		// BRD-051 续跑与回退：漂移时列出冲突文件（≤5 个，有界）与确认范围，不只给计数。
+		const drifted = surface.entries
+			.filter((entry) => entry.state === "conflict" || entry.state === "missing" || entry.state === "reverted");
+		const driftLabel = drifted.slice(0, 5).map((entry) => `${entry.path}（${CHANGE_STATE_LABEL[entry.state]}）`).join("、")
+			+ (drifted.length > 5 ? ` 等 ${drifted.length} 个` : "");
 		return { blocked: blockResume(store, record, "conflict",
-			`没有任何已确认的变更可续跑（${surface.conflict} 冲突 / ${surface.missing} 缺失 / ${surface.reverted} 已还原）。下一步：/code diff ${record.id} 逐文件核对；或 /code rollback ${record.id} <检查点> 回退；或 /code cancel ${record.id} 结束任务。`) };
+			`没有任何已确认的变更可续跑（${surface.conflict} 冲突 / ${surface.missing} 缺失 / ${surface.reverted} 已还原）。漂移文件：${driftLabel || "（无明细）"}。确认范围：先 /code diff ${record.id} 逐文件核对现场，再决定 /code rollback ${record.id} <检查点> 回退、或 /code cancel ${record.id} 结束任务。`) };
 	}
 	return { surface };
 }
@@ -515,7 +540,11 @@ export async function resumeCodingTask(
 	return await deps.workspace.run(async (root) => {
 		const record = taskId ? store.load(taskId, deps.chatKey!) : store.latestResumeable(deps.chatKey!);
 		if (!record) return UNIFORM_TASK_MISS;
-		if (record.trackMode === "lite") return `${ICON.info} 任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无检查点边界，不支持 /code resume；请直接重新发起 /code --engine ${record.engine ?? "claude"}。`;
+		// BRD-051 续跑与回退：lite 记录提供现场核对指引（git status / diff vs 基线），禁止套用 Pi 检查点。
+		if (record.trackMode === "lite") {
+			const diffHint = record.baseline.gitHead ? `；git diff --stat ${record.baseline.gitHead.slice(0, 8)}（vs 任务基线）` : "（任务无 git 基线，请自行比对现场）";
+			return `${ICON.info} 任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无检查点边界，不支持 /code resume；请先现场核对：git status${diffHint}，确认现场后直接重新发起 /code --engine ${record.engine ?? "claude"}（不套用 Pi 检查点）。`;
+		}
 		if (record.status === "completed") return `${ICON.info} 任务 ${record.id}（${record.title}）已完成，无需续跑。`;
 		if (record.status === "cancelled") return `${ICON.info} 任务 ${record.id}（${record.title}）已取消。`;
 		const gate = await resumeGate(store, record, { root, confirm: opts.confirm, authorize: deps.authorize });
@@ -523,6 +552,15 @@ export async function resumeCodingTask(
 		const validatorsChanged = record.acceptance?.validatorsChanged === true;
 		if (validatorsChanged && !opts.approveValidatorChange) {
 			return `${ICON.warn} 宿主检测到验收范围变化。请先审阅相关测试和验证配置，再由管理员发送 /code resume ${record.id} --confirm 确认当前范围。`;
+		}
+		// BRD-051 续跑与回退：验证配置对账——记录绑定的验收命令集与当前解析结果不一致时，
+		// 列出确认范围并要求 --confirm（fail-closed；与 validatorsChanged 同通道，模型工具不能代批）。
+		if (record.acceptance?.setDigest && !opts.approveValidatorChange) {
+			const selection = resolveVerifyChecks({ config: deps.config, workspaceRoot: root, approvedChecks: deps.approvedChecksFor?.(root) });
+			if (selection.checks.length && selection.setDigest !== record.acceptance.setDigest) {
+				const scope = `当前范围（${selection.source === "config" ? "config" : "已批准方案"}，共 ${selection.checks.length} 项）：${selection.checks.slice(0, 4).map((check) => `\`${check.cmd}\``).join("；")}${selection.checks.length > 4 ? "…" : ""}`;
+				return `${ICON.warn} 验证配置已变化（任务 ${record.id} 此前绑定旧验收命令集）。${scope}。审阅相关测试和验证配置后，用 /code resume ${record.id} --confirm 确认按新范围继续。`;
+			}
 		}
 		store.clearResumeBlock(record);
 		const prompt = buildResumePrompt(record, gate.surface);
@@ -554,7 +592,11 @@ export function nextCodingCommand(record: CodingTaskRecord): string {
 			return `/code status ${record.id} 看实时进度；/code cancel ${record.id} 中止`;
 		case "paused":
 		case "failed": {
-			if (record.trackMode === "lite") return `不支持续跑，重新发起 /code --engine ${record.engine ?? "claude"} <任务描述>`;
+			// BRD-051 续跑与回退：lite 记录无检查点边界——现场核对指引 + 重新发起（禁止套用 Pi 检查点）。
+			if (record.trackMode === "lite") {
+				const diffHint = record.baseline.gitHead ? ` + git diff --stat ${record.baseline.gitHead.slice(0, 8)}` : "";
+				return `现场核对（git status${diffHint}）后重新发起 /code --engine ${record.engine ?? "claude"} <任务描述>`;
+			}
 			const needsConfirm = record.unverifiedRuntime
 				|| (record.acceptance?.validatorsChanged === true && !record.acceptance.validatorsConfirmedAt);
 			return `/code resume ${record.id}${needsConfirm ? " --confirm" : ""}（先核对现场）`;

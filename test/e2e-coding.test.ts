@@ -14,6 +14,7 @@ import { CodingWorkspace } from "../src/infra/workspaces.ts";
 import { createBotRuntime, createBotSession, type TurnSession } from "../src/agent/session.ts";
 import { runPiCodingTurn, type CodingSessionFactory } from "../src/chat/coding-agent.ts";
 import { ActiveCodingTracker } from "../src/chat/coding-tracker.ts";
+import { SteerBuffer } from "../src/chat/steer-buffer.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { type CommandContext } from "../src/chat/commands.ts";
 import type { TaskWorkOrders } from "../src/chat/task-workorder.ts";
@@ -1262,9 +1263,12 @@ test("BRD-051 任务定位: /code list 忙时可查；历史任务 status/diff �
 	const state = path.join(dir, "state");
 	mkdirSync(state);
 	const config = fakeConfig(state);
-	const agyBin = path.join(dir, "agy");
-	writeFileSync(agyBin, `#!/bin/sh\nprintf '{"result":"agy result"}\\n'\n`, { mode: 0o700 });
-	config.codingCli = { agy: agyBin };
+	const fakeBin = (engine: string) => {
+		const bin = path.join(dir, engine);
+		writeFileSync(bin, `#!/bin/sh\nprintf '{"result":"${engine} result"}\\n'\n`, { mode: 0o700 });
+		return bin;
+	};
+	config.codingCli = { claude: fakeBin("claude"), agy: fakeBin("agy") };
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const key = "local:u:coder";
 	const meta = { fromUserid: "coder", isGroup: false };
@@ -1303,4 +1307,89 @@ test("BRD-051 任务定位: /code list 忙时可查；历史任务 status/diff �
 		releaseLock();
 		await held;
 	}
+});
+
+test("BRD-051 R3 检查点 A: 子会话工具返回边界消费 /steer（一次消费即出队）", async (t) => {
+	const state = mkdtempSync(path.join(tmpdir(), "mpb-steer-a-"));
+	t.after(() => rmSync(state, { recursive: true, force: true }));
+	const config = fakeConfig(state);
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const workspace = new CodingWorkspace(config, "demo:u:admin");
+	const chatKey = "demo:u:admin";
+	const buffer = new SteerBuffer();
+	assert.equal(buffer.push(chatKey, "不要改 A 文件，只改 B 文件").ok, true);
+	let captured: ToolDefinition[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		captured = opts.customTools ?? [];
+		return codingSessionStub([], async () => {}, "done");
+	};
+	const result = await runPiCodingTurn({ config, runtime, workspace, chatKey, steer: { consume: () => buffer.consume(chatKey), drain: () => buffer.drain(chatKey) } }, "build it", { createSession: factory });
+	assert.match(result.text, /done/);
+	assert.ok(captured.length, "子会话工具已捕获");
+	const tool = (captured.find((entry) => entry.name === "ls") ?? captured[0]!) as unknown as StubTool;
+	// 第一次调用：结果文本尾部携带转向指令（宿主通知形态）。
+	const first = JSON.stringify(await tool.execute("t1", {}));
+	assert.match(first, /【宿主通知 · 用户中途转向要求】不要改 A 文件，只改 B 文件/);
+	assert.match(first, /请立即按此调整后续步骤/);
+	// 第二次调用：已消费，绝不重复注入。
+	const second = JSON.stringify(await tool.execute("t2", {}));
+	assert.ok(!second.includes("用户中途转向要求"), "一次消费即出队");
+	assert.equal(buffer.pending(chatKey), 0);
+	// 对照：无转向面（deps.steer 缺省）时工具结果零注入。
+	let plain: ToolDefinition[] = [];
+	const plainFactory: CodingSessionFactory = async (opts) => {
+		plain = opts.customTools ?? [];
+		return codingSessionStub([], async () => {}, "done");
+	};
+	await runPiCodingTurn({ config, runtime, workspace, chatKey }, "build it", { createSession: plainFactory });
+	const plainTool = (plain.find((entry) => entry.name === "ls") ?? plain[0]!) as unknown as StubTool;
+	assert.ok(!JSON.stringify(await plainTool.execute("t3", {})).includes("用户中途转向要求"), "缺省无转向面");
+});
+
+test("BRD-051 R3 检查点 B + 结算清理: 修复轮提示消费 /steer；结算 drain 残余并披露", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-steer-b-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const state = path.join(dir, "state");
+	mkdirSync(state);
+	const config = fakeConfig(state);
+	config.verify.checks = [{ cmd: "false" }];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const key = "local:u:coder";
+	const meta = { fromUserid: "coder", isGroup: false };
+	const buffer = new SteerBuffer();
+	buffer.push(key, "修复时只改 B 文件");
+	buffer.push(key, "顺带补一条变更说明");
+	const prompts: string[] = [];
+	const factory: CodingSessionFactory = async (opts) => {
+		let handler: ((event: unknown) => void) | undefined;
+		return {
+			subscribe: (fn: (event: unknown) => void) => { handler = fn; return () => { handler = undefined; }; },
+			prompt: async (input: string) => {
+				prompts.push(input);
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				handler?.({ type: "message_end", message: { role: "assistant", content: "编码完成" } });
+			},
+			abort: async () => {}, waitForIdle: async () => {}, dispose: async () => {}, messages: () => [],
+		} as unknown as TurnSession;
+	};
+	const pushes: string[] = [];
+	const resource = await createChatResource(config, runtime, {
+		key, meta, trust: "operator", toolset: buildChatToolset(config), codingSessionFactory: factory,
+		codingTracker: new ActiveCodingTracker(), codingPush: async (_chatKey, text) => { pushes.push(text); },
+		steerBuffer: buffer,
+	});
+	t.after(async () => { try { await resource.session.dispose(); } finally { resource.shutdown?.(); } });
+	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
+	const bgOut = await router.handle(key, "/code --bg --engine pi 修一个会验证失败的任务", meta);
+	assert.match(bgOut, /后台任务已启动/);
+	for (let i = 0; i < 400 && !pushes.length; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+	assert.ok(pushes.length, "终态推送落定");
+	// 检查点 B：修复轮提示头部携带转向指令；首轮委派提示不掺杂。
+	assert.ok(prompts.length >= 2, `修复轮已运行（${prompts.length} 轮）`);
+	assert.ok(!prompts[0]!.includes("用户中途转向要求"), "首轮委派提示不注入");
+	assert.match(prompts[1]!, /【宿主通知 · 用户中途转向要求】修复时只改 B 文件/);
+	assert.match(prompts[1]!, /\[定向修复\]/);
+	// 结算清理：残余第二条 drain，交付文本诚实披露；缓冲归零不残留。
+	assert.equal(buffer.pending(key), 0, "结算即清残余");
+	assert.match(pushes[0]!, /未消费的转向指令已随任务结束移除：「顺带补一条变更说明」/);
 });
