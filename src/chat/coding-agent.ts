@@ -565,8 +565,11 @@ export async function resumeCodingTask(
 		store.clearResumeBlock(record);
 		const prompt = buildResumePrompt(record, gate.surface);
 		const { runPiCodingDelivery } = await import("./coding-delivery.ts");
+		// BRD-051 续跑与回退：--confirm（approveValidatorChange）即显式确认当前验收范围——
+		// 传 validatorsConfirmedAt 让交付链 232 行的同源 digest 守卫放行（一次确认即可续跑，
+		// 不再要求连续两次 --confirm）。
 		const run = await runPiCodingDelivery({ ...deps, workspace: { root: () => root, run: (action) => action(root) } }, prompt, {
-			...opts, record, validatorsConfirmedAt: validatorsChanged ? Date.now() : undefined,
+			...opts, record, validatorsConfirmedAt: (validatorsChanged || opts.approveValidatorChange === true) ? Date.now() : undefined,
 		});
 		return `${ICON.agent} ${channelTag("pi")} 续跑任务 ${record.id}（${record.title}）\n\n${run.text}`;
 	});

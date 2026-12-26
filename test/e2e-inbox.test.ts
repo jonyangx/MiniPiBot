@@ -23,6 +23,8 @@ import { ChatRouter } from "../src/chat/router.ts";
 import { ClarifyService } from "../src/chat/clarify.ts";
 import { TaskInteractionStore } from "../src/chat/task-interaction.ts";
 import { startInboundChannel } from "../src/ops/serve-inbound.ts";
+import { settleLinkedExecTasks, TaskPanelStore } from "../src/chat/task-panel.ts";
+import { managedScopeRef } from "../src/chat/tool-assembly.ts";
 import { inboxStatus } from "../src/ops/inbox-status.ts";
 import { orcaActionId } from "../src/ops/orca-bridge.ts";
 import { FakeWeComTransport } from "./fixtures/wecom-transport.ts";
@@ -194,4 +196,31 @@ test("e2e: /inbox 脱敏烟雾——待办摘要不漏密钥与 tmp 路径原文
 	assert.match(rendered, /tmp\/\[路径\]/);
 	assert.ok(!rendered.includes("sk-e2esmoke12345"));
 	assert.ok(!rendered.includes("/tmp/leak.txt"));
+});
+
+/* ---------------- BRD-051 R4：/todo 宿主直答 + 看板终态联动（装配级） ---------------- */
+
+test("e2e: /todo 门禁三态 + 与模型侧 task_panel 同看板（linkedExec 终态联动 → review → 销项）", { timeout: 15_000 }, async (t) => {
+	const h = await setup(t);
+	// 三态门禁（/trash、/tasks 同款）
+	assert.match(await h.sendGroup("todo-g1", "/todo"), /仅单聊管理员可用/);
+	assert.match(await h.send("todo-u1", "/todo", "other-user"), /仅管理员可查看任务看板/);
+	// 管理员空看板
+	assert.match(await h.send("todo-l1", "/todo"), /看板无活跃任务/);
+	// 模型侧 task_panel 同 ownerScope 建卡并关联编码任务（serve-inbound /todo 用同构 scopeRef）
+	const ownerScope = managedScopeRef(h.config.stateDir, { botId: "bot", subject: meta.fromUserid, entry: "wecom", chatKey: key });
+	const store = new TaskPanelStore({ config: h.config, chatKey: key, ownerScope });
+	const created = store.create("落地编码交付", undefined, { domain: "coding", refId: "ct-e2e-9" });
+	if (!created.ok) assert.fail(created.reason);
+	const taskId = /task_[a-z0-9]+/.exec(created.message)![0];
+	// /todo list 可见（含 ↳ 关联标注）
+	const list = await h.send("todo-l2", "/todo");
+	assert.match(list, new RegExp(taskId));
+	assert.match(list, /↳coding:ct-e2e-9/);
+	// 宿主终态联动（coding 成功 → review）→ /todo 详情可见 + /todo done 销项
+	assert.equal(settleLinkedExecTasks(h.config.stateDir, key, { refId: "ct-e2e-9", domain: "coding", ok: true }), 1);
+	const detail = await h.send("todo-d1", `/todo ${taskId}`);
+	assert.match(detail, /"status": "review"/);
+	assert.match(await h.send("todo-done", `/todo done ${taskId}`), /→ done/);
+	assert.match(await h.send("todo-l3", "/todo"), /看板无活跃任务/);
 });

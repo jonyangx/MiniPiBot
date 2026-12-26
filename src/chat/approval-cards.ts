@@ -409,12 +409,15 @@ export function scriptApprovalUpgradeHint(stateDir: string, script: string): str
 	return `同款脚本此前已批准 ${count} 次——若是技能包装可 /skill solidify 后经 run_adopted_skill 免审批；命令族可 propose_plan 一族一票。`;
 }
 
-export function scriptApprovalCard(script: string, isRepair = false, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, sandboxNote?: string): string {
+export function scriptApprovalCard(script: string, isRepair = false, why?: string, ttlMs = DEFAULT_PENDING_TTL_MS, supersededNote?: string, sandboxNote?: string, risk?: PendingCommand["risk"], impact?: string): string {
 	const fence = (() => { const longestRun = (script.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2); return "`".repeat(longestRun + 1); })();
 	const body = script.length > MAX_SCRIPT_DISPLAY ? script.slice(0, MAX_SCRIPT_DISPLAY) + `\n…（脚本过长，仅显示前 ${MAX_SCRIPT_DISPLAY} 字符；批准后按完整脚本执行）` : script;
 	const reason = why ?? SCRIPT_WHY;
 	const header = `${isRepair ? `${ICON.warn} 请审核修订后的脚本：` : `${ICON.warn} MiniPiBot 想执行以下脚本，需要你的确认：`}${supersededNote ? `\n\n${supersededNote}` : ""}`;
-	return `${header}\n\n${fence}${shellFenceLabel()}\n${body}\n${fence}\n\n${ICON.warn} 标记原因：${reason}\n`
+	// BRD-050 R3：脚本卡语义风险预览——与命令卡 approvalCard 同一 riskLine 形态
+	//（impact 由 assessScriptRisk 聚合，trash 可恢复性标注与执行拦截同源单点）。
+	const riskLine = risk && risk.risk !== "low" ? `\n${riskBadge(risk)}${impact ? `\n${ICON.note} 影响预览：${impact}` : ""}\n` : "";
+	return `${header}\n\n${fence}${shellFenceLabel()}\n${body}\n${fence}\n${riskLine}\n${ICON.warn} 标记原因：${reason}\n`
 		+ `${sandboxNote ? `\n${ICON.warn} ${sandboxNote}\n` : ""}\n`
 		+ `${NUM["1"]} ${OPT.approve} 仅本次执行：/approve\n`
 		+ `${NUM["2"]} ${OPT.session} 本会话放行该脚本：/approve session\n`
@@ -477,7 +480,7 @@ export function renderPendingCard(pending: PendingCommand, opts: {
 		return `${opts.supersededNote ? `${opts.supersededNote}\n\n` : ""}${opts.card}${idLine}\n\n${ICON.timer} ${Math.round(opts.ttlMs / 1000)} 秒内未回复将自动取消，不会执行。`;
 	}
 	if (pending.kind === "script") {
-		return `${scriptApprovalCard(pending.command, false, opts.why, opts.ttlMs, opts.supersededNote, opts.sandboxNote)}${idLine}`;
+		return `${scriptApprovalCard(pending.command, false, opts.why, opts.ttlMs, opts.supersededNote, opts.sandboxNote, pending.risk, pending.impact)}${idLine}`;
 	}
 	if (pending.kind === "mount") {
 		return `${mountApprovalCard(pending.command, pending.mode ?? "ro", opts.why, opts.ttlMs, opts.supersededNote)}${idLine}`;

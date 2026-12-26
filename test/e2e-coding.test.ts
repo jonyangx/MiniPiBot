@@ -663,7 +663,7 @@ test("e2e: 任务工作单——/task run 出卡（真 skill Steps）→ /approv
 	// serve 形态：/approve 由门拦截（handleText 只认 /approve /deny /approvals，其余 null 穿透），/task 走命令注册表。
 	assert.equal(await gate.handleText({ ...meta, chatKey: key }, "/task run --skill ease-review --target " + target), null, "非审批命令穿透门");
 	const card = await workOrders.command().execute(ctx, `/task run --skill ease-review --target ${target}`);
-	assert.match(card, /工作单 .*（skill：ease-review）— 共 3 个阶段/);
+	assert.match(card, /工作单 .*（来源：ease-review）— 共 3 个阶段/);
 	assert.match(card, /1\. 读取目标与范围/);
 	assert.match(card, /3\. 报告写入目标 docs\//);
 	assert.match(card, new RegExp(target.replaceAll("\\", "\\\\")));

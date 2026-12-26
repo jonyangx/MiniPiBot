@@ -172,6 +172,8 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 				clarify,
 				// BRD-051 R3：/steer 转向指令缓冲（编码子会话工具/修复边界消费）。
 				steerBuffer,
+				// BRD-051 R4：任务工作单编排器（propose_plan mode=workorder 动态检查点工作单）。
+				workOrders,
 				// BRD-040 R1/R7：在途编码任务实时注册表 + 后台主动推送回调。
 				codingTracker,
 				codingPush,

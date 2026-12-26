@@ -175,6 +175,7 @@ test("coding_resume：全部变更冲突且无确认边界 → 阻断并给下�
 	store.finish(record, { status: "paused" });
 	const text = await resumeCodingTask(deps, record.id);
 	assert.match(text, /没有任何已确认的变更/);
+	assert.match(text, /漂移文件：x\.ts/, "列出漂移文件明细（不只计数）");
 	assert.match(text, /\/code diff|rollback|cancel/);
 });
 
@@ -216,4 +217,39 @@ test("宿主验收失败保留续跑，复验通过后同一任务才完成并�
 	assert.equal(completed.acceptance?.status, "verified");
 	assert.equal(evidence.length, 1);
 	assert.match(evidence[0], /已验证/);
+});
+
+test("coding_resume：验证配置漂移 → 列出确认范围阻断；--confirm 放行", async (t) => {
+	const { state } = fixture(t);
+	const { deps, workspace, store } = await buildDeps(state);
+	deps.config.verify = { checks: [{ cmd: "node --version" }], fixAttempts: 2, checkTimeoutMs: 300_000 };
+	const record = await store.create({ chatKey: deps.chatKey!, owner: "alice", goal: "验证对账任务", workspaceRoot: workspace.root() });
+	// 旧验收命令集 digest（任务此前绑定的范围）与当前 config 解析不一致。
+	store.finish(record, {
+		status: "paused", verification: "交付验收：verification_failed",
+		acceptance: { status: "verification_failed", setDigest: "stale-digest-of-old-checks", checksRequired: true },
+	});
+	const blocked = await resumeCodingTask(deps, record.id);
+	assert.match(blocked, /验证配置已变化/, "digest 不一致 fail-closed 阻断");
+	assert.match(blocked, /当前范围（config，共 1 项）：`node --version`/, "列出确认范围（来源+条数+命令）");
+	assert.match(blocked, /--confirm/);
+	// --confirm（同 approveValidatorChange 通道）确认后真正续跑。
+	const captured: string[] = [];
+	const resumed = await resumeCodingTask(deps, record.id, { confirm: true, approveValidatorChange: true, createSession: stubSessionFactory(captured, "done") });
+	assert.match(resumed, /续跑任务/, "--confirm 放行进入续跑");
+	assert.ok(captured[0].includes("验证对账任务"), "--confirm 放行进入续跑");
+});
+
+test("coding_resume：lite 记录 → 现场核对指引（git status/diff vs 基线），禁止套用 Pi 检查点", async (t) => {
+	const { state } = fixture(t);
+	const { deps, workspace, store } = await buildDeps(state);
+	const record = await store.create({ chatKey: deps.chatKey!, owner: "alice", goal: "外部引擎任务", workspaceRoot: workspace.root(), engine: "claude", trackMode: "lite" });
+	record.baseline.gitHead = "abc1234567890abcdef1234567890abcdef1234";
+	store.finish(record, { status: "paused" });
+	const text = await resumeCodingTask(deps, record.id);
+	assert.match(text, /现场核对/);
+	assert.match(text, /git status/);
+	assert.match(text, /git diff --stat abc12345/, "基线短 SHA 进指引");
+	assert.match(text, /不套用 Pi 检查点/);
+	assert.match(text, /重新发起/);
 });

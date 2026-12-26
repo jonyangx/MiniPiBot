@@ -31,7 +31,9 @@ import type { HookPayload } from "./hooks.ts";
 import { parseSystemCommand, parseTrashCommand, renderTrashListReply, renderTrashRestoreReply, renderTrashSummaryReply, systemCommandReply, type OpsDeps } from "./ops.ts";
 import { listEntries, restoreEntry } from "../infra/trash.ts";
 import type { WorkflowScheduler } from "./workflow-scheduler.ts";
-import { parseTasksCommand, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
+import { parseTasksCommand, panelBoardSummary, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
+import { parseTodoCommand, renderTodoReply, TaskPanelStore } from "../chat/task-panel.ts";
+import { managedScopeRef } from "../chat/tool-assembly.ts";
 
 export interface InboundDeps {
 	changeWatch?: import("./change-watch.ts").ChangeWatch;
@@ -302,6 +304,24 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					}
 				}
 			}
+			// BRD-051 R4：/todo 宿主直答（仅单聊管理员——/trash 同款 admins 判定）：私有任务
+			// 看板查看与快捷销项；store 与模型侧 task_panel 同 ownerScope 同一状态机（非法流转
+			// 诚实回执）；忙时同样直答（看板正是要看的东西）。
+			{
+				const todoCommand = parseTodoCommand(m.text);
+				if (todoCommand) {
+					if (m.isGroup) return `${ICON.warn} /todo 仅单聊管理员可用。`;
+					const todoAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					if (!todoAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看任务看板。`;
+					const botId = m.chatKey.includes(":") ? m.chatKey.slice(0, m.chatKey.indexOf(":")) : "minipibot";
+					const todoStore = new TaskPanelStore({
+						config,
+						chatKey: m.chatKey,
+						ownerScope: managedScopeRef(config.stateDir, { botId, subject: m.fromUserid, entry: "wecom", chatKey: m.chatKey }),
+					});
+					return renderTodoReply(todoStore, todoCommand);
+				}
+			}
 			// BRD-049 R1：/tasks 宿主直答（不经模型；仅单聊管理员——与 /trash 同款 admins
 			// 判定 = env ∪ pairings.json）。五域只读聚合：本机编码 / shell_task / orca /
 			// workflow / 定时任务；`/tasks <域>` 下钻单域详情。渲染单点在 tasks-status.ts
@@ -319,7 +339,8 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					if (tasksCommand.kind === "history") {
 						return tasksStatus.history?.render(m.chatKey, tasksCommand.mode, tasksCommand.arg, tasksStatus.workflowRuns?.()) ?? "任务历史未接入。";
 					}
-					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count);
+					// BRD-051 R4：底部附本会话看板摘要行（空看板零噪音——panelBoardSummary 返回 undefined）。
+					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count, panelBoardSummary(config.stateDir, m.chatKey));
 				}
 			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。

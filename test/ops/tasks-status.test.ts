@@ -9,7 +9,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fakeConfig } from "../helpers.ts";
-import { parseTasksCommand, renderTasksDomain, renderTasksOverview, type TasksStatusDeps } from "../../src/ops/tasks-status.ts";
+import fs from "node:fs";
+import { panelBoardSummary, parseTasksCommand, renderTasksDomain, renderTasksOverview, type TasksStatusDeps } from "../../src/ops/tasks-status.ts";
+import { sanitizeId } from "../../src/config/config.ts";
 import { ActiveCodingTracker } from "../../src/chat/coding-tracker.ts";
 import type { CodingTaskRecord } from "../../src/chat/coding-task-store.ts";
 import type { ShellTaskRecord } from "../../src/chat/shell-task.ts";
@@ -160,6 +162,48 @@ test("renderTasksOverview：标签脱敏（凭据形态擦除）不贴命令原�
 		const out = renderTasksDomain(deps, "shell", NOW);
 		assert.ok(!out.includes("sk-abc1234567890"), "凭据形态应被脱敏");
 		assert.ok(!out.includes("/tmp/leak.txt"), "临时路径不应出现在渲染");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/* ---------------- BRD-051 R4：看板摘要行（/tasks 总览底部） ---------------- */
+
+test("panelBoardSummary：活跃计数行 / 空看板 undefined 零噪音 / 24h 内到期 / renderTasksOverview 接线", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tasks-panel-"));
+	try {
+		const chatKey = "bot:u:admin";
+		// 无文件 → undefined
+		assert.equal(panelBoardSummary(dir, chatKey, NOW), undefined);
+		// 只有终态卡 → undefined（零噪音）
+		const doc = { ownerScope: "scope", updatedAt: NOW, tasks: [
+			{ id: "task_done1", title: "已归档", status: "done", revision: 1, createdAt: NOW - 1000, updatedAt: NOW - 1000, timeline: [], comments: [], attachments: [] },
+		] };
+		const file = path.join(dir, "panel", `${sanitizeId(chatKey)}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify(doc));
+		assert.equal(panelBoardSummary(dir, chatKey, NOW), undefined);
+		// 活跃 + 临期 → 摘要行
+		fs.writeFileSync(file, JSON.stringify({ ...doc, tasks: [
+			{ id: "task_r1", title: "进行中卡", status: "in_progress", revision: 1, createdAt: NOW, updatedAt: NOW, timeline: [], comments: [], attachments: [] },
+			{ id: "task_r2", title: "阻塞卡", status: "blocked", revision: 1, createdAt: NOW, updatedAt: NOW, timeline: [], comments: [], attachments: [] },
+			{ id: "task_r3", title: "临期卡", status: "todo", revision: 1, createdAt: NOW, updatedAt: NOW, timeline: [], comments: [], attachments: [],
+				due: { dueAt: NOW + 2 * 60 * 60_000, action: "remind" } },
+			{ id: "task_r4", title: "过期不计数", status: "todo", revision: 1, createdAt: NOW, updatedAt: NOW, timeline: [], comments: [], attachments: [],
+				due: { dueAt: NOW - 1000, action: "remind", firedAt: NOW } },
+			{ id: "task_r5", title: "界外不计数", status: "todo", revision: 1, createdAt: NOW, updatedAt: NOW, timeline: [], comments: [], attachments: [],
+				due: { dueAt: NOW + 48 * 60 * 60_000, action: "remind" } },
+		] }));
+		const line = panelBoardSummary(dir, chatKey, NOW);
+		assert.ok(line, "活跃看板返回摘要行");
+		assert.match(line!, /任务看板/);
+		assert.match(line!, /进行中 1 · 阻塞 1 · 待办 3 · 24h 内到期 1/);
+		assert.match(line!, /\/todo 查看/);
+		// renderTasksOverview 接线：panelLine 展示在总览底部
+		const out = renderTasksOverview(emptyDeps(dir), NOW, undefined, line!);
+		assert.ok(out.includes("任务看板"), "总览含看板摘要行");
+		const out2 = renderTasksOverview(emptyDeps(dir), NOW);
+		assert.ok(!out2.includes("任务看板 ──"), "空看板总览零噪音");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

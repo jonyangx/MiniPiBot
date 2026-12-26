@@ -27,6 +27,16 @@ import { ICON } from "./ui.ts";
 
 export type PanelStatus = "todo" | "in_progress" | "blocked" | "review" | "done" | "cancelled";
 
+/** BRD-051 R4：执行域关联（模型登记面板卡片时可绑定 ct-* / st-* / dispatchId）。 */
+export interface PanelLinkedExec {
+	domain: "coding" | "shell" | "orca";
+	/** 关联任务 id（精确匹配宿主终态事件的记录 id）。 */
+	refId: string;
+	/** 终态结算标记（重复事件只结算一次——先查此标记再流转）。 */
+	settledAt?: number;
+	settledOutcome?: "review" | "blocked";
+}
+
 export interface PanelTask {
 	id: string;
 	title: string;
@@ -37,6 +47,8 @@ export interface PanelTask {
 	/** 进度时间线（heartbeat/request 等追加，≤20 条）。 */
 	timeline: Array<{ at: number; event: string; note?: string }>;
 	dependsOn?: string[];
+	/** BRD-051 R4：执行域关联（宿主终态 → 看板自动推进）。 */
+	linkedExec?: PanelLinkedExec;
 	blockReason?: string;
 	comments: Array<{ at: number; text: string }>;
 	attachments: Array<{ kind: "artifact" | "file" | "url"; ref: string; addedAt: number }>;
@@ -81,6 +93,18 @@ export type PanelOutcome = { ok: true; message: string } | { ok: false; reason: 
 const MAX_TIMELINE = 20;
 /** 每面板文件任务上限（存储有界）。 */
 const MAX_TASKS = 200;
+/** BRD-051 R4：可关联执行域（宿主终态结算点覆盖面；workflow/job 为周期域不入）。 */
+const LINKED_DOMAINS = ["coding", "shell", "orca"] as const;
+export type LinkedExecDomain = (typeof LINKED_DOMAINS)[number];
+
+/** linkedExec 入参校验（create / link_exec 同口径；合法 → 归一对象，否则 undefined）。 */
+function parseLinkedExec(input: { domain?: unknown; refId?: unknown }): PanelLinkedExec | undefined {
+	const domain = input.domain;
+	const refId = input.refId;
+	if (typeof domain !== "string" || !LINKED_DOMAINS.includes(domain as LinkedExecDomain)) return undefined;
+	if (typeof refId !== "string" || !refId.trim() || refId.trim().length > 64) return undefined;
+	return { domain: domain as LinkedExecDomain, refId: refId.trim() };
+}
 
 export class TaskPanelStore {
 	private readonly options: TaskPanelOptions;
@@ -163,7 +187,7 @@ export class TaskPanelStore {
 		return doc.ownerScope === this.options.ownerScope;
 	}
 
-	create(title: string, dependsOn?: string[]): PanelOutcome {
+	create(title: string, dependsOn?: string[], linkedExec?: PanelLinkedExec): PanelOutcome {
 		return this.mutate((doc) => {
 			if (!this.owns(doc)) return { ok: false, reason: "跨主体访问：面板不存在或无权访问。", reasonCode: "not_found" };
 			const active = doc.tasks.filter((task) => task.status !== "done" && task.status !== "cancelled");
@@ -179,6 +203,7 @@ export class TaskPanelStore {
 				updatedAt: this.now(),
 				timeline: [{ at: this.now(), event: "created" }],
 				...(dependsOn?.length ? { dependsOn: dependsOn.slice(0, 10) } : {}),
+				...(linkedExec ? { linkedExec } : {}),
 				comments: [],
 				attachments: [],
 			};
@@ -249,6 +274,21 @@ export class TaskPanelStore {
 			task.dependsOn = [...new Set([...(task.dependsOn ?? []), dependsOn])].slice(0, 10);
 			this.touch(task, "linked", dependsOn);
 			return { ok: true, message: `已关联依赖 ${dependsOn} → ${taskId}。` };
+		});
+	}
+
+	/** BRD-051 R4：登记执行域关联（委派长任务后把 ct-* / st-* / dispatchId 绑到面板卡片）。 */
+	linkExec(taskId: string, domain: "coding" | "shell" | "orca", refId: string): PanelOutcome {
+		return this.mutate((doc) => {
+			if (!this.owns(doc)) return { ok: false, reason: "跨主体访问：面板不存在或无权访问。", reasonCode: "not_found" };
+			const task = this.find(doc, taskId);
+			if (!task) return { ok: false, reason: `任务 ${taskId} 不存在。`, reasonCode: "not_found" };
+			if (!LINKED_DOMAINS.includes(domain)) return { ok: false, reason: `domain 必须是 ${LINKED_DOMAINS.join("|")}。`, reasonCode: "invalid" };
+			const ref = refId.trim();
+			if (!ref || ref.length > 64) return { ok: false, reason: "refId 必须是 1-64 字符的任务 ID（ct-* / st-* / dispatchId）。", reasonCode: "invalid" };
+			task.linkedExec = { domain, refId: ref };
+			this.touch(task, "linked_exec", `${domain}:${ref}`);
+			return { ok: true, message: `已关联执行任务 ${ref}（${domain}）→ ${taskId}；宿主捕获其终态后自动推进本卡片（成功 → review，失败 → blocked）。` };
 		});
 	}
 
@@ -326,6 +366,23 @@ export class TaskPanelStore {
 	}
 
 	/** 跨主体防御性示例（AC-7 的 0 数据 0 生效）：不同 ownerScope 的实例天然读不到对方文件。 */
+
+	/** BRD-051 R4：/todo 列表（活跃任务优先；终态计数一行；空面板明示）。 */
+	renderTodoList(): string {
+		const doc = this.load();
+		if (this.foreign) return `${ICON.warn} 面板不存在或无权访问。`;
+		const active = doc.tasks.filter((task) => task.status !== "done" && task.status !== "cancelled");
+		const doneCount = doc.tasks.length - active.length;
+		const lines = active.length
+			? active.map((task) => `- ${task.id} · ${task.status}${task.linkedExec ? ` · ↳${task.linkedExec.domain}:${task.linkedExec.refId}` : ""} · ${task.title.slice(0, 60)}`)
+			: ["（看板无活跃任务）"];
+		return [
+			`${ICON.status} 任务看板（活跃 ${active.length}${doneCount ? ` · 已归档/取消 ${doneCount}` : ""}）：`,
+			...lines,
+			"",
+			"销项：/todo done <ID> · 取消：/todo cancel <ID> · 详情：/todo <ID>",
+		].join("\n");
+	}
 }
 
 /* ---------------- 到期动作执行器（sweeper 挂点；OBSP-3 口径） ---------------- */
@@ -421,7 +478,7 @@ export function createTaskPanelTool(options: TaskPanelToolOptions): ToolDefiniti
 	return {
 		name: "task_panel",
 		label: "Private task panel",
-		description: "This subject's private task panel (kanban equivalent): create/list/get/link/block/unblock/heartbeat/request_review/request_changes/comment/attach/attach_url/attachments/schedule_due/start/complete/cancel. Panel tasks are private to this bot+subject; cross-subject access returns zero data. schedule_due fires ONE-shot due actions.",
+		description: "This subject's private task panel (kanban equivalent): create/list/get/link/link_exec/block/unblock/heartbeat/request_review/request_changes/comment/attach/attach_url/attachments/schedule_due/start/complete/cancel. Panel tasks are private to this bot+subject; cross-subject access returns zero data. schedule_due fires ONE-shot due actions. link_exec binds a delegated execution (coding ct-* / shell st-* / orca dispatchId) so the host auto-advances the card on its terminal state (success → review, failure → blocked).",
 		promptGuidelines: ["多步协作任务用面板跟踪（创建→开始→依赖→阻塞/解除→进度→评审→完成）；到期动作一次性（remind 或流转）。"],
 		parameters: JSON_SCHEMA,
 		async execute(_toolCallId: string, params: unknown) {
@@ -434,7 +491,11 @@ export function createTaskPanelTool(options: TaskPanelToolOptions): ToolDefiniti
 					const title = typeof input.title === "string" ? input.title : "";
 					if (!title.trim()) return text("参数无效：create 需要 title。", false);
 					const dependsOn = Array.isArray(input.dependsOn) ? input.dependsOn.filter((d): d is string => typeof d === "string") : undefined;
-					return run(options.store.create(title, dependsOn));
+					const linked = parseLinkedExec({ domain: input.linkedDomain, refId: input.linkedRefId });
+					if ((input.linkedDomain !== undefined || input.linkedRefId !== undefined) && !linked) {
+						return text("参数无效：linkedDomain 必须是 coding | shell |orca，linkedRefId 必须是 1-64 字符任务 ID。", false);
+					}
+					return run(options.store.create(title, dependsOn, linked));
 				}
 				case "list":
 				case "get":
@@ -445,6 +506,11 @@ export function createTaskPanelTool(options: TaskPanelToolOptions): ToolDefiniti
 					const dependsOn = typeof input.dependsOn === "string" ? input.dependsOn : "";
 					if (!dependsOn) return text("参数无效：link 需要 dependsOn（依赖任务 ID）。", false);
 					return run(options.store.link(taskId, dependsOn, revision));
+				}
+				case "link_exec": {
+					const linked = parseLinkedExec(input);
+					if (!linked) return text("参数无效：link_exec 需要 domain（coding | shell | orca）与 refId（1-64 字符任务 ID）。", false);
+					return run(options.store.linkExec(taskId, linked.domain, linked.refId));
 				}
 				case "block": {
 					const reason = typeof input.note === "string" ? input.note : "blocked";
@@ -492,8 +558,117 @@ export function createTaskPanelTool(options: TaskPanelToolOptions): ToolDefiniti
 					return run(options.store.scheduleDue(taskId, dueAt, action));
 				}
 				default:
-					return text("参数无效：op 需要 create | list | get | link | block | unblock | heartbeat | request_review | request_changes | comment | attach | attach_url | attachments | schedule_due | start | complete | cancel。", false);
+					return text("参数无效：op 需要 create | list | get | link | link_exec | block | unblock | heartbeat | request_review | request_changes | comment | attach | attach_url | attachments | schedule_due | start | complete | cancel。", false);
 			}
 		},
 	};
+}
+
+/* ---------------- BRD-051 R4：宿主终态联动结算 + /todo 宿主直答 ---------------- */
+
+export interface LinkedExecTerminalEvent {
+	refId: string;
+	domain: LinkedExecDomain;
+	ok: boolean;
+	/** 结算说明（blocked → blockReason；调用方保证已脱敏）。 */
+	note?: string;
+}
+
+/** /todo 直答命令形态（宿主 stage-0 解析结果；非 /todo 文本返回 undefined 放行后续阶段）。 */
+export type TodoCommand = { kind: "list" | "help" } | { kind: "done" | "cancel" | "show"; taskId: string };
+
+/** /todo 宿主直答解析（list | done <id> | cancel <id> | <id> 详情 | help；非 /todo 文本 → undefined）。 */
+export function parseTodoCommand(text: string): TodoCommand | undefined {
+	const match = /^\/todo(?:\s+(\S+)(?:\s+(\S+))?)?\s*$/.exec(text.trim());
+	if (!match) return undefined;
+	const [, op, arg] = match;
+	if (!op || op === "list") return { kind: "list" };
+	if (op === "help") return { kind: "help" };
+	if ((op === "done" || op === "cancel") && arg) return { kind: op, taskId: arg };
+	// 裸 id 详情：操作词（done/cancel/list/help）永不当任务 ID；坏参数按 help。
+	if (!arg && op !== "done" && op !== "cancel" && /^[\w.-]{4,64}$/.test(op)) return { kind: "show", taskId: op };
+	return { kind: "help" };
+}
+
+/** /todo 宿主直答渲染（与模型侧 task_panel 同一 store 同一状态机——非法流转诚实回执）。 */
+export function renderTodoReply(store: TaskPanelStore, command: TodoCommand): string {
+	switch (command.kind) {
+		case "help":
+			return `${ICON.info} /todo 用法：/todo（看板列表）· /todo <任务ID>（详情）· /todo done <ID>（销项）· /todo cancel <ID>（取消）`;
+		case "list":
+			return store.renderTodoList();
+		case "show": {
+			const outcome = store.get(command.taskId);
+			return outcome.ok ? outcome.message : outcome.reason;
+		}
+		case "done": {
+			const outcome = store.complete(command.taskId);
+			return outcome.ok ? `${ICON.ok} ${outcome.message}` : `${ICON.warn} ${outcome.reason}`;
+		}
+		case "cancel": {
+			const outcome = store.cancel(command.taskId);
+			return outcome.ok ? `${ICON.ok} ${outcome.message}` : `${ICON.warn} ${outcome.reason}`;
+		}
+	}
+}
+
+/**
+ * BRD-051 R4：宿主终态 → 看板联动结算（serve.ts 各域终态单写点调用）。
+ * 直接读 panel/<sanitizeId(chatKey)>.json（宿主特权路径，不经 ownerScope 校验——文件本身
+ * 按 chatKey 隔离）；命中 linkedExec（domain+refId 精确匹配）且未结算的非终态卡片：
+ * 成功 → review，失败 → blocked + blockReason（todo 等非法直达先落 in_progress——宿主事实
+ * 优先于看板礼貌）。**重复事件只结算一次**：linkedExec.settledAt 先查后写，同 refId 重放
+ * 0 生效；持久化失败 = 结算不生效（fail-closed，下轮事件可重结算）。返回结算卡片数。
+ */
+export function settleLinkedExecTasks(stateDir: string, chatKey: string, evt: LinkedExecTerminalEvent, now = Date.now()): number {
+	const file = path.join(stateDir, "panel", `${sanitizeId(chatKey)}.json`);
+	let doc: PanelFile;
+	try {
+		doc = JSON.parse(fs.readFileSync(file, "utf8")) as PanelFile;
+	} catch {
+		return 0;
+	}
+	let settled = 0;
+	let dirty = false;
+	const legal: Record<PanelStatus, PanelStatus[]> = {
+		todo: ["in_progress", "cancelled"],
+		in_progress: ["blocked", "review", "done", "cancelled"],
+		blocked: ["in_progress", "cancelled"],
+		review: ["in_progress", "done", "cancelled"],
+		done: [],
+		cancelled: [],
+	};
+	const to: PanelStatus = evt.ok ? "review" : "blocked";
+	for (const task of doc.tasks) {
+		const linked = task.linkedExec;
+		if (!linked || linked.refId !== evt.refId || linked.domain !== evt.domain) continue;
+		if (linked.settledAt !== undefined) continue; // 重复事件只结算一次
+		if (task.status === "done" || task.status === "cancelled") continue; // 终态卡不推进
+		if (task.status !== to && !legal[task.status].includes(to)) {
+			if (!legal[task.status].includes("in_progress")) continue;
+			task.status = "in_progress"; // 宿主事实前置流转（todo/blocked/review → in_progress）
+			task.timeline.push({ at: now, event: "linked_exec_stage", note: "终态联动前置流转" });
+		}
+		if (task.status !== to) task.status = to;
+		if (to === "blocked") task.blockReason = (evt.note ?? "关联执行未达成").slice(0, 200);
+		linked.settledAt = now;
+		linked.settledOutcome = to;
+		task.revision += 1;
+		task.updatedAt = now;
+		task.timeline.push({ at: now, event: "linked_terminal", note: `${evt.domain}:${evt.refId} → ${to}` });
+		if (task.timeline.length > MAX_TIMELINE) task.timeline.splice(0, task.timeline.length - MAX_TIMELINE);
+		settled += 1;
+		dirty = true;
+	}
+	if (!dirty) return settled;
+	doc.updatedAt = now;
+	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	} catch { /* 写入时再试 */ }
+	const result = writeJsonDurable(file, doc);
+	if (result.kind !== "committed") {
+		log.warn("[task-panel] linked-exec settle persist failed:", sanitizeId(chatKey));
+		return 0;
+	}
+	return settled;
 }

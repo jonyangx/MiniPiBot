@@ -59,6 +59,8 @@ export const ICON = {
 	// —— BRD-037 Orca 编排桥新增 ——
 	notify: "🔔", // 通用通知（Orca 邮箱事件等）
 	mailbox: "📬", // 邮箱 / 多条消息聚合
+	// —— BRD-051 R4 动态检查点工作单新增 ——
+	checkpoint: "🔁", // 人工检查点（完成后暂停等确认）
 } as const;
 
 export type IconName = keyof typeof ICON;

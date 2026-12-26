@@ -52,6 +52,7 @@ import { startInboundChannel } from "./serve-inbound.ts";
 import { HealthMonitor } from "./health.ts";
 import { TaskNotify, terminalBadge } from "./task-notify.ts";
 import type { TasksStatusDeps } from "./tasks-status.ts";
+import { settleLinkedExecTasks } from "../chat/task-panel.ts";
 import { CodingTaskStore } from "../chat/coding-task-store.ts";
 import { codingJobs } from "../../tools/job-process.ts";
 import { OUTCOME_LABELS } from "../chat/shell-task.ts";
@@ -130,12 +131,16 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	let selfReflection: SelfReflection | undefined;
 	let gatewayHandle: GatewayHandle | undefined;
 	let stopping = false;
+	// BRD-050 R4：信封任务活跃探针的 late-bound holder——buildApprovalStack 早于 codingTracker
+	// 创建，闭包持引用（非快照）注入，tracker 就绪后赋值即生效。
+	const codingTaskProbeRef: { tracker?: ActiveCodingTracker } = {};
 
 	const approval = buildApprovalStack({
 		config, runtime, client, scriptGuards,
 		getRouter: () => router,
 		getSelfRepair: () => selfRepair,
 		emitHook,
+		taskActive: (chatKey) => (codingTaskProbeRef.tracker?.listByChat(chatKey).length ?? 0) > 0,
 	});
 	const { approvalStats, approvalRules, approvalEnvelopes, approvalGate, workOrders, shellTaskStore, registerWorkspace } = approval;
 
@@ -302,6 +307,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		config,
 		push: client ? (chatid, text) => client.pushMarkdown(chatid, text) : undefined,
 	});
+	// BRD-051 R4：执行域终态 → 任务看板联动（模型 link_exec 绑定的面板卡片：成功 → review、
+	// 失败 → blocked；重复事件只结算一次由 settleLinkedExecTasks 内部守卫）。fail-open——
+	// 联动失败不影响终态结算与推送。
+	const settlePanelLink = (chatKey: string, refId: string, domain: "coding" | "shell" | "orca", ok: boolean, note: string): void => {
+		try { settleLinkedExecTasks(config.stateDir, chatKey, { refId, domain, ok, note }); }
+		catch (err) { log.warn("[task-panel] linked-exec settle failed:", (err as Error).message); }
+	};
 	const bg = buildBackgroundServices({
 		config, appVersion, runtime, toolset, client, approvalGate, scriptGuards, evolution: skillEvolution,
 		// BRD-049 R2：workflow 运行终态 → 离线推送（WorkflowRunStore 终态唯一 CAS 恰一次）。
@@ -372,6 +384,9 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 					id: dispatchId, domain: "orca", label: title ?? "Orca 任务",
 					result: verdict === "ok" ? "已完成" : "失败", failed: verdict !== "ok",
 				});
+				// BRD-051 R4：orca 终态 → 看板联动（ok → review，其余 → blocked）。
+				settlePanelLink(chatKey, dispatchId, "orca", verdict === "ok",
+					verdict === "ok" ? "Orca 任务完成，待验收" : "Orca 任务失败");
 				routerRef?.note(chatKey, `[orca] 任务${verdict === "ok" ? "完成" : "失败"}（dispatchId ${dispatchId.slice(0, 20)}）${title ? `「${title.slice(0, 40)}」` : ""}——此为最新终态事实，此前叙述如有「进行中」旧口径以本条为准。`);
 			},
 		})
@@ -381,6 +396,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	// BRD-040 R1 + R6：`/code` 实时在途注册表 + 按需心跳/静默监控（无在途零 timer）。
 	const codingTracker = new ActiveCodingTracker();
+	codingTaskProbeRef.tracker = codingTracker; // BRD-050 R4：信封任务活跃探针接线（late-bound holder）。
 	const codingPush = client
 		? (chatKey: string, text: string) => {
 			if (!chatKey.includes(":u:")) return Promise.resolve();
@@ -426,6 +442,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		const result = record.lastPhase === "interrupted" ? "进程中断，执行结果未知，请先核对现场"
 			: `${record.status} · 验收 ${record.acceptance?.status ?? "未验证"}`;
 		const failed = record.status !== "completed";
+		// BRD-051 R4：编码终态 → 看板联动（成功 completed → review，其余 → blocked）。
+		settlePanelLink(record.chatKey, record.id, "coding", !failed, failed ? result : `编码任务完成，待验收（${record.id}）`);
 		if (record.trackMode === "lite" && record.lastPhase !== "interrupted") {
 			void taskNotify.notify({
 				domain: "coding", key: `coding:${record.id}:${record.status}`, failed,
@@ -462,6 +480,9 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	approval.shellTaskStore.onTerminal = (record) => {
 		taskReflection.recordShellTask(record);
 		if (record.outcome) {
+			// BRD-051 R4：shell_task 终态 → 看板联动（verified → review，其余 → blocked）。
+			settlePanelLink(record.chatKey, record.id, "shell", record.outcome === "verified",
+				record.outcome === "verified" ? `运维任务完成，待验收（${record.id}）` : OUTCOME_LABELS[record.outcome] ?? record.outcome);
 			void taskNotify.notify({
 				domain: "shell",
 				failed: record.outcome !== "verified",

@@ -3,7 +3,8 @@ import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { sameExecutionSnapshot, snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
-import { assessRisk, captureVerdict, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
+import { assessRisk, assessScriptRisk, captureVerdict, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
+import { lineChangeStats } from "./line-diff.ts";
 import type { TrashCtx } from "../infra/trash.ts";
 import { log } from "../infra/logger.ts";
 import { ICON, RISK } from "./ui.ts";
@@ -71,6 +72,22 @@ function trashPreviewDeps(trash: TrashCtx | undefined): { verdict: (absPath: str
 		verdict: (absPath) => captureVerdict(absPath, { roots, enabled: true, retentionDays: config.retentionDays, stateDir }),
 		retentionDays: config.retentionDays,
 	};
+}
+
+/**
+ * BRD-050 R3：脚本修订增量描述（superseded 卡）——同一 chatKey 新脚本替换未结算旧脚本时，
+ * 让用户看清「改了什么」而不必逐行对比两版脚本：
+ * - 变更行 ≤20 行且变更占比 ≤50% → 内联行级 diff（-/+ 行，computeLineDiff 同源 skill-evolution）；
+ * - 否则只给变更行数（完整脚本恒在卡内保留，绝不摘要省略正文）。
+ */
+function describeScriptRevision(before: string, after: string): string {
+	const stats = lineChangeStats(before, after);
+	const changed = stats.removed + stats.added;
+	const total = stats.unchanged + changed;
+	if (changed > 20 || (total > 0 && changed / total > 0.5)) {
+		return `\n\n${ICON.note} 修订规模：新增 ${stats.added} 行 / 删除 ${stats.removed} 行，请审阅下方完整脚本。`;
+	}
+	return `\n\n${ICON.note} 修订增量（+${stats.added} 行 / -${stats.removed} 行）：\n${stats.ops.join("\n")}`;
 }
 
 
@@ -240,6 +257,18 @@ export class ApprovalGate {
 		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
 	}
 
+	/**
+	 * BRD-050 R3：脚本卡语义风险预览——tools/risk.ts assessScriptRisk 单点
+	 * （逐行静态聚合最高档 + 删除/移动行影响预览 + 动态路径诚实标注）。
+	 * 非本地后端不逐行展开影响预览（cwd 语义不适用），保留风险档与动态标注。
+	 */
+	private async assessScriptPendingRisk(script: string, snapshot?: ExecutionSnapshot): Promise<{ risk: PendingCommand["risk"]; impact?: string }> {
+		const local = !snapshot || snapshot.backend === "local";
+		const trashDeps = trashPreviewDeps(this.options.trash);
+		const { risk, impact } = await assessScriptRisk(script, snapshot?.cwd ?? this.options.stateDir, trashDeps ? { trashVerdict: trashDeps.verdict, trashRetentionDays: trashDeps.retentionDays } : undefined, { preview: local });
+		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
+	}
+
 	/** R8.3：重启恢复（serve 启动时调用一次）。 */
 	restorePersisted(): ReturnType<ApprovalStore["restorePendings"]> {
 		const result = this.store.restorePendings(this.seqCounters, (p) => this.insertPending(p));
@@ -287,8 +316,10 @@ export class ApprovalGate {
 		// 先完成异步风险评估，再做去重/淘汰/入队，防止并发请求跨 await 竞态写入重复项。
 		let risk: PendingCommand["risk"];
 		let impact: string | undefined;
-		if (kind === "command" && !opts?.authorizationOnly) {
-			({ risk, impact } = await this.assessPendingRisk(normalized, opts?.snapshot));
+		if ((kind === "command" || kind === "script") && !opts?.authorizationOnly) {
+			({ risk, impact } = kind === "script"
+				? await this.assessScriptPendingRisk(normalized, opts?.snapshot)
+				: await this.assessPendingRisk(normalized, opts?.snapshot));
 		}
 
 		if (this.closing) return `${ICON.warn} 审批服务正在关闭，请重试。`;
@@ -303,6 +334,10 @@ export class ApprovalGate {
 				this.settleWithoutRun(existing, "superseded");
 				const oldLabel = existing.kind === "script" ? "脚本" : existing.kind === "task" ? "任务工作单" : existing.kind === "repair" ? "自修发布" : "任务计划";
 				supersededNote = `${ICON.note} 注意：此审批卡已替换你之前的待批请求（${oldLabel} #${existing.seq}），旧请求不会执行。`;
+				// BRD-050 R3：脚本修订增量——让用户看到「改了什么」，不必对比两版全文。
+				if (kind === "script" && existing.command !== normalized) {
+					supersededNote += describeScriptRevision(existing.command, normalized);
+				}
 			}
 		} else {
 			const duplicate = kind === "managed"

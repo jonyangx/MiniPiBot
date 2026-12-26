@@ -253,6 +253,16 @@ test("BRD-051 任务定位: /code list 行渲染、下一步命令映射与待�
 		assert.doesNotMatch(doneStatus, /待批审批/, "无待批时不渲染该行");
 		const pendStatus = renderCodingTaskStatus(store.load(full.id, "bot:u:alice")!, undefined, [{ seq: 7, kind: "command" }]);
 		assert.match(pendStatus, /待批审批（本会话）：#7/);
+
+		// BRD-051 续跑与回退：lite 暂停任务下一步 = 现场核对指引（git status + diff vs 基线）。
+		const litePaused = await store.create({
+			chatKey: "bot:u:alice", owner: "alice", goal: "外部暂停任务",
+			workspaceRoot: stateDir, engine: "claude", trackMode: "lite",
+		});
+		litePaused.baseline.gitHead = "abc1234567890abcdef1234567890abcdef1234";
+		store.finish(litePaused, { status: "paused" });
+		const locateList = renderCodingTaskList(store, "bot:u:alice");
+		assert.match(locateList, /现场核对（git status \+ git diff --stat abc12345）后重新发起 \/code --engine claude/, "lite 暂停下一步为现场核对指引");
 	} finally {
 		await rm(stateDir, { recursive: true, force: true });
 	}

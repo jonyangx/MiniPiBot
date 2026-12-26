@@ -11,7 +11,10 @@
  * - 时效标注沿 BRD-043 R7③ 纪律：每域区块附「数据截至 <时刻>」。
  * - 仅单聊管理员可用（serve-inbound 门禁）；`/tasks <域>` 下钻单域详情。
  */
+import fs from "node:fs";
+import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
+import { sanitizeId } from "../config/config.ts";
 import type { ActiveCodingTask } from "../chat/coding-tracker.ts";
 import { formatCodingElapsed, PHASE_LABEL, tagForCodingTask } from "../chat/coding-tracker.ts";
 import type { CodingTaskRecord } from "../chat/coding-task-store.ts";
@@ -112,15 +115,47 @@ export const TASKS_USAGE = `用法：/tasks（五域在途总览）· /tasks <co
 /* ---------------- 五域取数与渲染 ---------------- */
 
 /** /tasks 无参：五域在途总览（五域区块恒展示 + 数据截至时刻；各域空态自行明示）。 */
-export function renderTasksOverview(deps: TasksStatusDeps, now = Date.now(), inboxCount = 0): string {
+export function renderTasksOverview(deps: TasksStatusDeps, now = Date.now(), inboxCount = 0, panelLine?: string): string {
 	const lines: string[] = [`${ICON.status} 在途任务总览（数据截至 ${fmtAsOf(now)}）`];
 	if (inboxCount > 0) lines.push(`${ICON.alert} 当前有 ${inboxCount} 项待你裁决阻塞任务推进（发 /inbox 查看并处理）`);
 	for (const domain of ["coding", "shell", "orca", "workflow", "jobs"] as const) {
 		lines.push(`── ${DOMAIN_BADGE[domain]} ──`);
 		lines.push(renderDomainBlock(deps, domain, now));
 	}
+	// BRD-051 R4：看板摘要行（仅当存在活跃/临期条目时展示——空看板零噪音）。
+	if (panelLine) lines.push("", panelLine);
 	lines.push("", TASKS_USAGE);
 	return lines.join("\n");
+}
+
+/**
+ * BRD-051 R4：任务看板摘要行（/tasks 总览底部；读请求会话的 panel 文件现算）。
+ * 仅当存在 in_progress/blocked/review 活跃条目或 24h 内到期条目时返回一行摘要；
+ * 空看板/无文件 → undefined（零噪音）。
+ */
+export function panelBoardSummary(stateDir: string, chatKey: string, now = Date.now()): string | undefined {
+	const file = path.join(stateDir, "panel", `${sanitizeId(chatKey)}.json`);
+	let doc: import("../chat/task-panel.ts").PanelFile;
+	try {
+		doc = JSON.parse(fs.readFileSync(file, "utf8")) as import("../chat/task-panel.ts").PanelFile;
+	} catch {
+		return undefined;
+	}
+	const counts = { in_progress: 0, blocked: 0, review: 0, todo: 0 };
+	let dueSoon = 0;
+	for (const task of doc.tasks) {
+		if (task.status in counts) counts[task.status as keyof typeof counts] += 1;
+		if (task.due && task.due.dueAt > now && task.due.dueAt <= now + 24 * 60 * 60_000 && task.due.firedAt === undefined) dueSoon += 1;
+	}
+	const active = counts.in_progress + counts.blocked + counts.review + counts.todo;
+	if (!active && !dueSoon) return undefined;
+	const parts: string[] = [];
+	if (counts.in_progress) parts.push(`进行中 ${counts.in_progress}`);
+	if (counts.blocked) parts.push(`阻塞 ${counts.blocked}`);
+	if (counts.review) parts.push(`待验收 ${counts.review}`);
+	if (counts.todo) parts.push(`待办 ${counts.todo}`);
+	if (dueSoon) parts.push(`24h 内到期 ${dueSoon}`);
+	return `── ${ICON.queue} 任务看板 ── ${parts.join(" · ")}（/todo 查看）`;
 }
 
 /** 单域渲染（每行「域徽章 + 目标标签 + 阶段 + 已耗时 + 数据截至」）。 */

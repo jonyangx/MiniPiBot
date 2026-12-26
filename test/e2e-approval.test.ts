@@ -14,6 +14,9 @@ import { ApprovalGate, approvalOutcomeNote, formatExecutedReply, shouldResumeOnA
 import { scriptApprovalHash } from "../src/chat/approval-cards.ts";
 import { ApprovalStats, countScriptApprovals } from "../src/chat/approval-stats.ts";
 import { createBotRuntime, type TurnSession } from "../src/agent/session.ts";
+import { listWorkOrders, TaskWorkOrders } from "../src/chat/task-workorder.ts";
+import { MountAuthority, loadSandboxConfig, type CodingSandbox } from "../tools/coding-sandbox.ts";
+import type { CommandContext } from "../src/chat/commands.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
@@ -720,4 +723,87 @@ test("e2e: 受管定时任务试跑后，经原单聊审批 ID 启用", async (t
 	assert.equal(workflowManager.runStore.load().managedJobs?.length ?? 0, 0);
 	assert.match(await approvalGate.handleText({ chatKey: scope.chatKey, fromUserid: scope.owner, isGroup: false }, `/approve ${approvalId}`) ?? "", /已启用/);
 	assert.equal(workflowManager.runStore.load().managedJobs?.[0].executionScope, "text_only");
+});
+
+/**
+ * BRD-051 R4 装配级断言（工具可见性 + 全链路）：
+ * 1) privileged 会话注入 propose_plan（description 含 workorder 模式）与 task_panel（含 link_exec）；
+ * 2) propose_plan mode=workorder 经注入的 workOrders 出动态工作单卡（直推）→ /approve →
+ *    检查点暂停 → resume 完成（真实 ApprovalGate + TaskWorkOrders 编排）。
+ */
+test("e2e: BRD-051 R4 动态检查点工作单（propose_plan workorder 模式）+ task_panel link_exec 可见", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-brd051r4-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const key = "bot:u:admin-r4";
+	const pushed: { chatKey: string; text: string }[] = [];
+	const sandbox: CodingSandbox = {
+		active: false, reason: "单测 fake",
+		authority: new MountAuthority({ stateDir: dir, config: loadSandboxConfig(dir) }),
+		net: true,
+	};
+	const gate = new ApprovalGate({
+		stateDir: dir,
+		isAllowed: (m) => trustFor(m, config) === "admin",
+		execute: async (c) => `ran:${c}`,
+		executeTask: async (id) => workOrders!.start(id),
+		push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+	});
+	const router = new ChatRouter({
+		ttlMs: 60_000, maxActiveSessions: 4, timeoutMs: 1000,
+		create: async () => { throw new Error("单测不经会话装配"); },
+	});
+	t.after(() => router.disposeAll());
+	const runs: number[] = [];
+	let workOrders!: TaskWorkOrders;
+	workOrders = new TaskWorkOrders({
+		config, runtime: { modelRuntime: {} as never, model: {} as never }, sandbox, approvalGate: gate,
+		getRouter: () => router, push: async (chatKey, text) => { pushed.push({ chatKey, text }); },
+		runPhase: async (_order, index) => { runs.push(index); return { text: `阶段${index + 1}产物` }; },
+	});
+	t.after(() => workOrders.close());
+	const resource = await createChatResource(config, runtime, { key, meta, trust: "admin", toolset, approvalGate: gate, workOrders });
+	try {
+		const session = resource.session as AgentSession;
+		// 工具可见性：propose_plan 描述含 workorder 模式；task_panel 描述含 link_exec
+		const propose = session.agent.state.tools.find((tool) => tool.name === "propose_plan")!;
+		assert.ok(propose, "propose_plan 注入（workOrders 装配门通过）");
+		assert.match(propose.description, /workorder/);
+		const panel = session.agent.state.tools.find((tool) => tool.name === "task_panel")!;
+		assert.ok(panel, "task_panel 注入");
+		assert.match(panel.description, /link_exec/);
+		// propose_plan mode=workorder → 动态工作单卡直推
+		const execute = propose.execute as unknown as
+			(id: string, params: { mode: string; goal: string; steps: string[]; expectedCommands?: string[]; humanCheckpoints?: number[] }) =>
+				Promise<{ content: { text: string }[] }>;
+		const ack = await execute("id", { mode: "workorder", goal: "落地重构", steps: ["梳理现状", "实施重构", "回归验证"], humanCheckpoints: [2] });
+		assert.match(ack.content[0]!.text, /动态工作单卡已直接发送给用户|需要你的确认/);
+		const card = pushed.at(-1)!.text;
+		assert.match(card, /来源：动态计划「落地重构」/);
+		assert.match(card, /完成后暂停等确认/, "阶段 2 检查点标记上卡");
+		// /approve → 编排：阶段 1 完成 → 阶段 2 检查点暂停
+		await gate.handleText({ ...meta, chatKey: key }, "/approve");
+		const deadline = Date.now() + 5_000;
+		while (Date.now() < deadline) {
+			const orders = listWorkOrders(config, key);
+			if (orders[0]?.status === "paused") break;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		await workOrders.close();
+		const paused = listWorkOrders(config, key)[0]!;
+		assert.equal(paused.status, "paused");
+		assert.deepEqual(runs, [0, 1], "检查点阶段 2 完成后暂停（不越检查点）");
+		assert.ok(pushed.some((p) => /人工检查点 · 阶段 2\/3/.test(p.text)), "checkpointReport 直推");
+		// resume → 完成
+		assert.match(await workOrders.command().execute(
+			{ key, session: {} as never, isGroup: false, trust: "admin", fromUserid: "admin", getSelectedModel: () => undefined, setSelectedModel: () => {}, currentModel: () => undefined, switchModel: async () => {} } as CommandContext,
+			"/task resume",
+		), /继续工作单/);
+		await workOrders.close();
+		assert.equal(listWorkOrders(config, key)[0]!.status, "completed");
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });

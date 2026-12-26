@@ -1,6 +1,7 @@
 import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
+import { execFile } from "node:child_process";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { BotModel } from "../agent/session.ts";
 import { sanitizeId, type AppConfig } from "../config/config.ts";
@@ -25,6 +26,7 @@ import { sandboxAlias, type CodingSandbox } from "../../tools/coding-sandbox.ts"
 import { listWorkOrders, MAX_ORDERS_PER_KEY, orderFile, readOrderFile, tasksDir } from "./workorder-store.ts";
 export { listWorkOrders } from "./workorder-store.ts";
 import {
+	checkpointReport,
 	finalNotice,
 	finalReport,
 	fmtDuration,
@@ -32,21 +34,24 @@ import {
 	phaseReport,
 	phaseTask,
 	shortInstruction,
+	sourceLabel,
 	startNotice,
 	statusLabel,
 	summarizePhase,
 	workOrderCard,
 	type WorkOrderPhase,
 	type WorkOrderRecord,
+	type WorkOrderSource,
 } from "./workorder-report.ts";
 export {
 	finalReport,
 	phaseReport,
 	phaseTask,
+	sourceLabel,
 	statusLabel,
 	workOrderCard,
 } from "./workorder-report.ts";
-export type { WorkOrderPhase, WorkOrderRecord, WorkOrderStatus } from "./workorder-report.ts";
+export type { WorkOrderPhase, WorkOrderRecord, WorkOrderSource, WorkOrderStatus } from "./workorder-report.ts";
 
 /**
  * BRD-005 任务工作单（Task Work Order）：宿主编排器把「人当调度器」换成「宿主当调度器」。
@@ -135,6 +140,22 @@ const LOCK_RETRY_DELAY_MS = 5_000;
 const LOCK_RETRY_MAX = 24;
 const LOCK_BUSY_MARK = "工作区已有任务运行";
 
+/** BRD-051 R4：动态工作单阶段上限（BRD ≤10；skill 来源解析沿用 MAX_PHASES=20 不变）。 */
+const MAX_PLAN_PHASES = 10;
+
+/** 工作区变更统计（git diff --stat 只读摘要；非 git 仓库/失败 → undefined 降级明示）。 */
+async function workspaceChangeStat(root: string): Promise<string | undefined> {
+	try {
+		const stdout = await new Promise<string>((resolve, reject) =>
+			execFile("git", ["--no-pager", "diff", "--stat"], { cwd: root, timeout: 5_000, maxBuffer: 256 * 1024 }, (error, out) =>
+				error ? reject(error) : resolve(String(out))));
+		const text = stdout.trim();
+		return text ? text.split("\n").slice(-8).join("\n").slice(0, 1200) : "（无未提交变更）";
+	} catch {
+		return undefined;
+	}
+}
+
 export class TaskWorkOrders {
 	private readonly deps: TaskWorkOrderDeps;
 	/** 内存态工作单（id → record）；其余从盘上读。 */
@@ -205,6 +226,7 @@ export class TaskWorkOrders {
 				return [
 					`${ICON.info} 任务工作单用法：`,
 					"/task run --skill <name> [--target <目录>] [--workspace <别名>] — 生成工作单卡（一次 /approve 批准整单）",
+			"动态检查点工作单：让 bot 调 propose_plan（mode=workorder）提交阶段计划（可带人工检查点），免预装 skill",
 					"/task status — 当前工作单进度",
 					"/task list — 本会话工作单列表",
 					"/task resume [序号] — 继续未完成工作单（重启后从断点续跑）",
@@ -260,6 +282,7 @@ export class TaskWorkOrders {
 			chatKey: ctx.key,
 			owner: ctx.fromUserid ?? "",
 			skill,
+			source: { kind: "skill", name: skill },
 			phases,
 			approvedChecks: this.deps.approvedChecksFor?.(ctx.key, this.workspaceFor(ctx.key, alias).root()),
 			target: resolvedTarget,
@@ -289,6 +312,66 @@ export class TaskWorkOrders {
 		return reply;
 	}
 
+	/**
+	 * BRD-051 R4：动态检查点工作单（Plan-to-WorkOrder）——模型经 propose_plan mode=workorder
+	 * 提交有序阶段清单（≤10 阶段，可声明人工检查点），免预装 SKILL.md。宿主校验 fail-closed
+	 * 后生成工作单卡（kind="task"，D4 拍板：保留整单审批卡；工作单批准 ≠ 命令豁免），
+	 * 批准走既有 executeTask → start 编排。返回与 request 一致的回执文本。
+	 */
+	async startPlanRequest(chatKey: string, owner: string, plan: {
+		goal: string;
+		stages: Array<{ instruction: string; humanCheckpoint?: boolean }>;
+	}): Promise<string> {
+		const goal = plan.goal.trim();
+		if (!goal) return `${ICON.warn} 动态工作单需要目标（goal）。`;
+		if (!plan.stages.length) return `${ICON.warn} 动态工作单至少需要 1 个阶段。`;
+		if (plan.stages.length > MAX_PLAN_PHASES) return `${ICON.warn} 动态工作单阶段上限 ${MAX_PLAN_PHASES} 个（当前 ${plan.stages.length}）——请合并或拆分任务。`;
+		const bad = plan.stages.find((stage) => !stage.instruction.trim());
+		if (bad !== undefined) return `${ICON.warn} 阶段指令不能为空。`;
+		const existing = this.activeFor(chatKey);
+		if (existing) {
+			return `${ICON.warn} 本会话已有未完成工作单 ${existing.id}（${statusLabel(existing.status)}，阶段 ${existing.currentPhase}/${existing.phases.length}）。请 /task resume 或 /task cancel 后再发起新工作单。`;
+		}
+		const phases: WorkOrderPhase[] = plan.stages.map((stage) => ({
+			instruction: stage.instruction.trim().slice(0, 500),
+			...(stage.humanCheckpoint ? { humanCheckpoint: true } : {}),
+		}));
+		const source: WorkOrderSource = { kind: "plan", goal: goal.slice(0, 200) };
+		const seq = listWorkOrders(this.deps.config, chatKey).length + 1;
+		const id = `${sanitizeId(chatKey)}-${String(seq).padStart(3, "0")}`;
+		let uniqueId = id;
+		for (let n = seq; this.records.has(uniqueId) || fs.existsSync(orderFile(this.deps.config, uniqueId)); n++) {
+			if (n > seq + MAX_ORDERS_PER_KEY * 2) break;
+			uniqueId = `${sanitizeId(chatKey)}-${String(n).padStart(3, "0")}`;
+		}
+		const order: WorkOrderRecord = {
+			id: uniqueId,
+			chatKey,
+			owner,
+			source,
+			phases,
+			approvedChecks: this.deps.approvedChecksFor?.(chatKey, this.workspaceFor(chatKey).root()),
+			status: "pending-approval",
+			currentPhase: 0,
+			summaries: phases.map(() => ""),
+			budgetMs: phases.length * this.deps.config.codingTimeoutMs,
+			spentMs: 0,
+			createdAt: this.now(),
+			updatedAt: this.now(),
+		};
+		this.records.set(order.id, order);
+		this.save(order);
+		const checkpoints = phases.filter((phase) => phase.humanCheckpoint).length;
+		const card = workOrderCard(order, this.deps.config, this.deps.sandbox.active);
+		const reply = await this.deps.approvalGate.request(
+			{ chatKey, fromUserid: owner, isGroup: false },
+			order.id,
+			{ kind: "task", why: `动态工作单（目标：${goal.slice(0, 60)}，${phases.length} 个阶段${checkpoints ? `，${checkpoints} 个人工检查点` : ""}）`, card },
+		);
+		if (reply === null) return this.start(order.id);
+		return reply;
+	}
+
 	/** R1：工作单批准回调（approvalGate.executeTask 接线）。返回回执文本，编排在后台继续。 */
 	start(orderId: string): string {
 		const order = this.records.get(orderId) ?? this.loadById(orderId);
@@ -314,7 +397,7 @@ export class TaskWorkOrders {
 		order.endedAt = undefined;
 		order.startedAt ??= this.now();
 		this.save(order);
-		log.info("[workorder] approved; orchestration starting", { id: order.id, skill: order.skill, phases: order.phases.length });
+		log.info("[workorder] approved; orchestration starting", { id: order.id, source: sourceLabel(order), phases: order.phases.length });
 		const work = this.orchestrate(order);
 		this.inflight.add(work);
 		void work.then(() => this.inflight.delete(work), () => this.inflight.delete(work));
@@ -326,13 +409,14 @@ export class TaskWorkOrders {
 		const abort = new AbortController();
 		this.aborts.set(order.id, abort);
 		this.notify(order, startNotice(order));
+		let checkpointPushed = false; // BRD-051 R4：检查点暂停已推 checkpointReport，finally 不再重复推 finalReport
 		try {
 			while (order.currentPhase < order.phases.length) {
 				if (order.status !== "running") break;
 				if (order.spentMs >= order.budgetMs) {
 					order.status = "budget-exhausted";
 					order.reason = `总预算 ${fmtDuration(order.budgetMs)} 已耗尽`;
-					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）预算耗尽：${order.reason}` });
+					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（source=${sourceLabel(order)}）预算耗尽：${order.reason}` });
 					break;
 				}
 				if (this.deps.authorize?.(order.owner) === false) {
@@ -361,7 +445,7 @@ export class TaskWorkOrders {
 					order.status = "failed";
 					order.failedPhase = index;
 					order.reason = `阶段 ${index + 1} 委派异常：${readableError(error).slice(0, 300)}`;
-					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）${order.reason}` });
+					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（source=${sourceLabel(order)}）${order.reason}` });
 					break;
 				}
 				order.spentMs += Math.max(0, this.now() - started);
@@ -374,13 +458,27 @@ export class TaskWorkOrders {
 					order.status = "failed";
 					order.failedPhase = index;
 					order.reason = `阶段 ${index + 1} 失败：${result.reason ?? "委派未返回有效结果"}`.slice(0, 400);
-					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（skill=${order.skill}）${order.reason}` });
+					emitDiagnostic({ kind: "workorder-failure", summary: `工作单 ${order.id}（source=${sourceLabel(order)}）${order.reason}` });
 					break;
 				}
 				order.summaries[index] = summarizePhase(result.text);
 				order.currentPhase = index + 1;
 				this.save(order);
 				log.info("[workorder] phase completed", { id: order.id, phase: index + 1, total: order.phases.length, spentMs: this.now() - started });
+				// BRD-051 R4：人工检查点——阶段完成后暂停（推送结论 + 工作区变更统计替代常规阶段
+				// 汇报与模型通知），等 /task resume 或修正说明；绝不跳过检查点自动续跑。
+				// 最后一个阶段同样暂停（用户确认后才结算 completed，resume 即结算不重跑）。
+				if (phase.humanCheckpoint && order.status === "running") {
+					order.status = "paused";
+					order.reason = `人工检查点：阶段 ${index + 1} 已完成，等待确认后继续。`;
+					this.save(order);
+					const stat = await workspaceChangeStat(this.workspaceFor(order.chatKey, order.workspaceAlias).root());
+					await this.push(order.chatKey, checkpointReport(order, index, stat));
+					checkpointPushed = true;
+					this.notify(order, `【任务工作单·人工检查点】阶段 ${index + 1} 完成，工作单已暂停等用户确认（/task resume 继续）。用户确认或修正前不要假设后续阶段会执行。`);
+					log.info("[workorder] human checkpoint pause", { id: order.id, phase: index + 1 });
+					break;
+				}
 				this.notify(order, phaseNotice(order, index, phase.instruction));
 				if (order.currentPhase < order.phases.length) {
 					await this.push(order.chatKey, phaseReport(order, index));
@@ -393,8 +491,11 @@ export class TaskWorkOrders {
 			order.updatedAt = this.now();
 			this.save(order);
 			log.info("[workorder] finished", { id: order.id, status: order.status, phases: order.currentPhase, spentMs: order.spentMs, reason: order.reason });
-			const stale = await this.stalePhases(order);
-			await this.push(order.chatKey, finalReport(order, stale));
+			// 检查点暂停：用户侧已收 checkpointReport，跳过重复的 finalReport（模型侧 finalNotice 照发）。
+			if (!checkpointPushed) {
+				const stale = await this.stalePhases(order);
+				await this.push(order.chatKey, finalReport(order, stale));
+			}
 			this.notify(order, finalNotice(order));
 		}
 	}
@@ -580,7 +681,7 @@ export class TaskWorkOrders {
 		if (!orders.length) return `${ICON.info} 本会话还没有工作单。用法：/task run --skill <name> [--target <目录>]`;
 		return [
 			`${ICON.info} 本会话工作单（新→旧）：`,
-			...orders.map((order) => `- ${order.id} · ${statusLabel(order.status)} · 阶段 ${order.currentPhase}/${order.phases.length} · skill ${order.skill} · ${new Date(order.createdAt).toISOString().slice(0, 16).replace("T", " ")}`),
+			...orders.map((order) => `- ${order.id} · ${statusLabel(order.status)} · 阶段 ${order.currentPhase}/${order.phases.length} · ${sourceLabel(order)} · ${new Date(order.createdAt).toISOString().slice(0, 16).replace("T", " ")}`),
 			"查看详情：/task status；继续：/task resume；取消：/task cancel <序号>",
 		].join("\n");
 	}
@@ -605,7 +706,7 @@ export class TaskWorkOrders {
 		if (!current) return `${ICON.info} 本会话没有工作单（/task run --skill <name> 创建）。`;
 		const lines = [
 			`${ICON.status} 工作单 ${current.id}`,
-			`Skill:      ${current.skill}`,
+			`Source:     ${sourceLabel(current)}`,
 			`Status:     ${statusLabel(current.status)}`,
 			`Phase:      ${Math.min(current.currentPhase + (current.status === "running" ? 1 : 0), current.phases.length)}/${current.phases.length}`,
 			`预算:       ${fmtDuration(current.spentMs)} / ${fmtDuration(current.budgetMs)}`,
