@@ -36,6 +36,9 @@ export interface ApprovalStackDeps {
 	getRouter: () => ChatRouter;
 	getSelfRepair: () => SelfRepairManager | undefined;
 	emitHook: (payload: HookPayload) => void;
+	/** BRD-050 R4：信封任务活跃探针（late-bound——serve.ts 经 holder 闭包注入，
+	 *  tracker 创建晚于本函数调用也不失效）。 */
+	taskActive?: (chatKey: string) => boolean;
 }
 
 export interface ApprovalStack {
@@ -58,7 +61,7 @@ export interface ApprovalStack {
  * 装配服务审批栈（ApprovalGate / Smart Approve / CodingSandbox / TaskWorkOrders）。
  */
 export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
-	const { config, runtime, client, scriptGuards, getRouter, getSelfRepair, emitHook } = deps;
+	const { config, runtime, client, scriptGuards, getRouter, getSelfRepair, emitHook, taskActive } = deps;
 	const sendApprovalCard = client
 		? async (chatKey: string, text: string) => {
 			const separator = chatKey.indexOf(":u:");
@@ -97,7 +100,8 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			onLedger: (kind, detail) => { try { logEvolution(config, kind, detail); } catch { /* 账本失败不影响审批流 */ } },
 		})
 		: undefined;
-	const approvalEnvelopes = adminApproval ? new ApprovalEnvelopes() : undefined;
+	// BRD-050 R4：taskActive 经闭包注入（late-bound——探针引用 holder，tracker 后创建亦生效）。
+	const approvalEnvelopes = adminApproval ? new ApprovalEnvelopes({ taskActive }) : undefined;
 	// UC-001/UC-003（001-trash-mechanism）：TrashCtx 装配单点——与 approvalUndo 同缝构造：
 	// 开启（enabled 且 retentionDays>0，BR-012）时注入 ApprovalGate（卡面可恢复标注 + 捕获拦截）
 	// 与 ApprovalUndoStore（BR-009 双窗移交）；关闭传 undefined，装配面零膨胀
@@ -203,7 +207,7 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 				getSelfRepair()?.handleApprovalOutcome(event);
 				// BRD-028：审批 deny/expire/supersede → 结算等待中的 Shell 任务步（任务 ID 关联事实）。
 				settleAwaitingShellTasks(shellTaskStore, event);
-				if (!config.approvalResume || !shouldResumeOnApproval(event)) return;
+				if ((!config.approvalResume && !event.denyReason) || !shouldResumeOnApproval(event)) return;
 				void router.resume(event.chatKey).then((reply) => {
 					if (!reply) return;
 					pushApprovalCard?.(event.chatKey, icon(reply, "resume"));

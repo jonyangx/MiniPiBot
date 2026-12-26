@@ -71,14 +71,16 @@ const workCommand: BotCommand = {
 // 与自由任务文本的兼容边界：子命令词后必须紧跟词边界；参数非任务 id 形态时
 // 回落自由任务解析（如「/code diff 两个模块的性能差异」仍是 pi 编码任务）。
 // 注意：body 已剥 "/code" 前缀（execute 内 slice），正则只匹配子命令词。
-const CODE_SUBCOMMAND = /^(status|diff|checkpoints|resume|cancel|rollback)\b(?:\s+([\s\S]*))?$/i;
+const CODE_SUBCOMMAND = /^(list|status|diff|checkpoints|resume|cancel|rollback|verify)\b(?:\s+([\s\S]*))?$/i;
 const CODE_SUB_USAGE = [
 	"任务子命令：",
+	"  /code list — 任务定位：本会话编码任务清单（状态/最近动作/验证结果/下一步命令，忙时可查）",
 	"  /code status [任务id] — 查看最近（或指定）编码任务的恢复面",
 	"  /code diff [任务id] — 逐文件变更对账（已确认/冲突/缺失/已还原）",
 	"  /code checkpoints [任务id] — 检查点列表与回退可用性",
 	"  /code rollback [任务id] <检查点> [--yes] — 回退预览；--yes 执行",
 	"  /code resume [任务id] [--confirm] — 从已确认边界续跑（--confirm 确认漂移/未知副作用）",
+	"  /code verify [任务id] [--confirm] — 执行宿主验证（外部引擎任务接入宿主验收；范围/基线变化需 --confirm）",
 	"  /code cancel <任务id> — 结束任务（不再续跑）",
 ].join("\n");
 
@@ -90,7 +92,7 @@ const codeCommand: BotCommand = {
 		const engines = ctx.coding.availableEngines?.() ?? ["pi", "claude", "agy"];
 		const body = text.trim().slice("/code".length).trim();
 		if (!body) return [
-			`用法：/code [--bg] <任务>（${channelTag("pi")}）或 /code --engine <${engines.join("|")}> [--spec] [--bg] <任务>（claude 引擎 ${channelTag("claude")} 可加 --spec 进入规格流 ${channelTag("claude", "spec")}；--bg 后台异步执行秒回任务卡）`,
+			`用法：/code [--bg] <任务>（${channelTag("pi")}）或 /code --engine <${engines.join("|")}> [--spec] [--clarify] [--bg] <任务>（claude 引擎 ${channelTag("claude")} 可加 --spec 进入规格流 ${channelTag("claude", "spec")}；pi 引擎 ${channelTag("pi")} 加 --clarify 开启显式交互（子会话可 ask_user 提问）；--bg 后台异步执行秒回任务卡）`,
 			CODE_SUB_USAGE,
 			`需要后台异步 / 隔离分支 / 多任务并行？请用 /orca（${channelTag("orca")}，或直接说「用 orca 后台开发」）。`,
 		].join("\n");
@@ -112,14 +114,17 @@ const codeCommand: BotCommand = {
 			}
 			// 非 id 形态：落入下方自由任务解析（engine=pi 默认）。
 		}
-		// BRD-034/040：仅从前缀位置剥离 --spec / --bg（避免误删任务正文中的 --bg 字样）。
+		// BRD-034/040/051：仅从前缀位置剥离 --spec / --clarify / --bg（避免误删任务正文中的 --bg 字样）。
 		let specFlag = false;
+		let clarifyFlag = false;
 		let bgFlag = false;
 		let rest = body;
 		while (true) {
-			const flag = /^--(spec|bg)(?=\s|$)\s*/i.exec(rest);
+			const flag = /^--(spec|clarify|bg)(?=\s|$)\s*/i.exec(rest);
 			if (!flag) break;
-			if (flag[1]!.toLowerCase() === "spec") specFlag = true;
+			const name = flag[1]!.toLowerCase();
+			if (name === "spec") specFlag = true;
+			else if (name === "clarify") clarifyFlag = true;
 			else bgFlag = true;
 			rest = rest.slice(flag[0].length);
 		}
@@ -131,9 +136,11 @@ const codeCommand: BotCommand = {
 			engine = match?.[1]?.toLowerCase() ?? "";
 			let afterEngine = match?.[2]?.trim() ?? "";
 			while (true) {
-				const flag = /^--(spec|bg)(?=\s|$)\s*/i.exec(afterEngine);
+				const flag = /^--(spec|clarify|bg)(?=\s|$)\s*/i.exec(afterEngine);
 				if (!flag) break;
-				if (flag[1]!.toLowerCase() === "spec") specFlag = true;
+				const name = flag[1]!.toLowerCase();
+				if (name === "spec") specFlag = true;
+				else if (name === "clarify") clarifyFlag = true;
 				else bgFlag = true;
 				afterEngine = afterEngine.slice(flag[0].length);
 			}
@@ -145,12 +152,14 @@ const codeCommand: BotCommand = {
 		if (specFlag && engine !== "claude") {
 			return `${ICON.warn} --spec 规格流仅 claude 引擎支持（当前引擎 ${engine}）。`;
 		}
-		if (spec && !ctx.coding.clarifyAvailable?.()) {
-			return `${ICON.warn} --spec 需要交互确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
+		// BRD-051 R2②：--clarify 显式交互（pi 引擎注入 ask_user；claude 引擎交互通道本就恒开，标记为 no-op）。
+		const clarify = clarifyFlag && engine === "pi";
+		if ((spec || clarify) && !ctx.coding.clarifyAvailable?.()) {
+			return `${ICON.warn} 交互模式需要确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
 		}
 		if (bgFlag && ctx.coding.runBackground) {
 			try {
-				return await ctx.coding.runBackground(engine, task, { spec });
+				return await ctx.coding.runBackground(engine, task, { spec, clarify });
 			} catch (error) {
 				return `${ICON.warn} ${appendOrcaLockHint(readableError(error), Boolean(ctx.orca?.bridgeEnabled))}`;
 			}
@@ -163,7 +172,7 @@ const codeCommand: BotCommand = {
 				return out.includes(tag) ? out : `${ICON.agent} ${tag}\n\n${out}`;
 			}
 			// BRD-003 R2 方案 A：宿主直委派 pi_code_agent 子会话（不经主会话 LLM）。
-			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal, onProgress: ctx.onProgress }) : "Pi 编码会话未启用。";
+			return ctx.coding.runPi ? await ctx.coding.runPi(task, { signal: ctx.signal, onProgress: ctx.onProgress, clarify }) : "Pi 编码会话未启用。";
 		} catch (error) {
 			return `${ICON.warn} ${appendOrcaLockHint(readableError(error), Boolean(ctx.orca?.bridgeEnabled))}`;
 		}

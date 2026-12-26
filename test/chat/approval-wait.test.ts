@@ -296,3 +296,34 @@ test("撤销在异步后端复核期间生效，未落长期授权", async (t) =
 	await approving;
 	assert.match(await box.request(meta, "fixture command", { snapshot }) ?? "", /需.*确认/);
 });
+
+test("Claude 权限等待只授权原引擎，拒绝意见直达等待器，裸授权与批量策略隔离", async (t) => {
+	const { box, calls, outcomes } = gate(t, { push: () => {} });
+	const waiting = box.requestAndWait(meta, "npm test 2>&1 | tail -n 20", { authorizationOnly: true });
+	await drain();
+	assert.match((await box.handleText(meta, "/approve all"))!, /没有可批量/);
+	assert.match((await box.handleText(meta, "2"))!, /仅支持本次/);
+	assert.match((await box.handleText(meta, "1"))!, /已授权/);
+	assert.deepEqual(await waiting, { status: "granted" });
+	assert.equal(calls.length, 0);
+	const denied = box.requestAndWait(meta, "npm test", { authorizationOnly: true });
+	await drain();
+	await box.handleText(meta, "0 改用 --dry-run");
+	assert.deepEqual(await denied, { status: "denied", reason: "改用 --dry-run" });
+	assert.equal(outcomes.length, 0);
+	await box.request(meta, "demo");
+	await box.handleText(meta, "/deny 3 先解释一下");
+	assert.equal(outcomes[0]?.denyReason, "先解释一下");
+});
+
+test("受管操作显式短编号只执行一次", async (t) => {
+	const { box } = gate(t);
+	let count = 0;
+	await box.request(meta, "demo", { kind: "managed", executeManaged: async () => { count++; return "done"; } });
+	await box.handleText(meta, "1");
+	await box.handleText(meta, "/approve all");
+	assert.equal(count, 0);
+	await box.handleText(meta, "/approve 1");
+	await box.handleText(meta, "/approve 1");
+	assert.equal(count, 1);
+});

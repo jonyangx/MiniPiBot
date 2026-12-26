@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { createTaskPanelTool, runDueTaskPanelActions, TaskPanelStore } from "../../src/chat/task-panel.ts";
+import { createTaskPanelTool, parseTodoCommand, renderTodoReply, runDueTaskPanelActions, settleLinkedExecTasks, TaskPanelStore } from "../../src/chat/task-panel.ts";
 import { fakeConfig } from "../helpers.ts";
 
 type Exec = (id: string, params: unknown) => Promise<{ content: Array<{ text: string }>; details?: unknown; isError?: boolean }>;
@@ -200,5 +201,133 @@ test("面板：transition 到期动作 + panel 目录受 tmp 清理范围约束�
 	// 存储布局：<stateDir>/panel/<sanitizeId(chatKey)>.json。
 	assert.ok(existsSync(path.join(h.dir, "panel")));
 	assert.equal(readdirSync(path.join(h.dir, "panel")).length, 1);
+	rmSync(h.dir, { recursive: true, force: true });
+});
+
+/* ---------------- BRD-051 R4：/todo 宿主直答 + linkedExec 终态联动 ---------------- */
+
+test("BRD-051 R4：task_panel linkedExec 登记（create 参数 + link_exec）与非法参数拒收", async () => {
+	const h = setup();
+	const a = await call(h.tool, { op: "create", title: "编码交付卡", linkedDomain: "coding", linkedRefId: "ct-abc-001" });
+	const idA = /task_[a-z0-9]+/.exec(a.content[0]!.text)![0];
+	const b = await call(h.tool, { op: "create", title: "运维卡" });
+	const idB = /task_[a-z0-9]+/.exec(b.content[0]!.text)![0];
+	assert.match((await call(h.tool, { op: "link_exec", taskId: idB, domain: "shell", refId: "st-x-9" })).content[0]!.text, /已关联执行任务 st-x-9/);
+	// 非法 domain / 空 refId / 未知任务 → 拒收
+	assert.match((await call(h.tool, { op: "link_exec", taskId: idB, domain: "job", refId: "x" })).content[0]!.text, /参数无效/);
+	assert.match((await call(h.tool, { op: "link_exec", taskId: idB, domain: "orca", refId: "" })).content[0]!.text, /参数无效/);
+	assert.match((await call(h.tool, { op: "link_exec", taskId: "task_none", domain: "orca", refId: "d-1" })).content[0]!.text, /不存在/);
+	// create 时 linkedDomain/linkedRefId 不成对 → 拒收
+	assert.match((await call(h.tool, { op: "create", title: "x", linkedDomain: "coding" })).content[0]!.text, /参数无效/);
+	// 详情可见关联；/todo 列表带 ↳ 标注
+	const detail = await call(h.tool, { op: "get", taskId: idA });
+	assert.match(detail.content[0]!.text, /ct-abc-001/);
+	const todo = h.store.renderTodoList();
+	assert.match(todo, /↳coding:ct-abc-001/);
+	assert.match(todo, /↳shell:st-x-9/);
+	assert.match(todo, /销项：\/todo done/);
+	rmSync(h.dir, { recursive: true, force: true });
+});
+
+test("BRD-051 R4：parseTodoCommand 五形态与 renderTodoReply（done/cancel 走 store 状态机）", () => {
+	assert.deepEqual(parseTodoCommand("/todo"), { kind: "list" });
+	assert.deepEqual(parseTodoCommand("/todo list"), { kind: "list" });
+	assert.deepEqual(parseTodoCommand("/todo help"), { kind: "help" });
+	assert.deepEqual(parseTodoCommand("/todo done task_abc123"), { kind: "done", taskId: "task_abc123" });
+	assert.deepEqual(parseTodoCommand("/todo cancel task_abc123"), { kind: "cancel", taskId: "task_abc123" });
+	assert.deepEqual(parseTodoCommand("/todo task_abc123"), { kind: "show", taskId: "task_abc123" });
+	assert.deepEqual(parseTodoCommand("/todo xx"), { kind: "help" }, "过短裸词不当 ID");
+	assert.deepEqual(parseTodoCommand("/todo done"), { kind: "help" }, "done 无参按 help");
+	assert.deepEqual(parseTodoCommand("/todo 查看全部"), { kind: "help" });
+	// 非 /todo 文本 → undefined（stage-0 放行后续阶段；2026-12-26 e2e 实发：help 形态 truthy
+	// 截胡全部普通消息——/tasks 非管理员断言收到 /todo 文案）。
+	assert.equal(parseTodoCommand("/tasks"), undefined);
+	assert.equal(parseTodoCommand("帮我看看今天的安排"), undefined);
+	assert.equal(parseTodoCommand(""), undefined);
+	// renderTodoReply：done 走 store.complete（todo 直达 done 属非法流转 → 诚实回执）
+	const h = setup();
+	const todoCmd = (text: string) => {
+		const cmd = parseTodoCommand(text);
+		assert.ok(cmd, `解析失败：${text}`);
+		return cmd;
+	};
+	const created = h.store.create("直答卡");
+	assert.ok(created.ok);
+	const id = /task_[a-z0-9]+/.exec(created.message)![0];
+	assert.match(renderTodoReply(h.store, todoCmd(`/todo ${id}`)), /"status": "todo"/);
+	assert.match(renderTodoReply(h.store, todoCmd(`/todo done ${id}`)), /非法流转/);
+	h.store.start(id);
+	assert.match(renderTodoReply(h.store, todoCmd(`/todo done ${id}`)), /→ done/);
+	assert.match(renderTodoReply(h.store, todoCmd("/todo")), /任务看板/);
+	assert.match(renderTodoReply(h.store, todoCmd("/todo 意外输入")), /\/todo 用法/);
+	rmSync(h.dir, { recursive: true, force: true });
+});
+
+test("BRD-051 R4：settleLinkedExecTasks——成功→review、失败→blocked、todo 前置流转、重复事件只结算一次、终态卡跳过", () => {
+	const h = setup();
+	const createId = (title: string, linked: { domain: "coding" | "shell" | "orca"; refId: string }): string => {
+		const outcome = h.store.create(title, undefined, linked);
+		assert.ok(outcome.ok);
+		return /task_[a-z0-9]+/.exec(outcome.message)![0];
+	};
+	const idA = createId("编码卡（todo 直达）", { domain: "coding", refId: "ct-r4-1" });
+	const idB = createId("运维卡（已阻塞）", { domain: "shell", refId: "st-r4-2" });
+	h.store.start(idB);
+	h.store.block(idB, undefined, "等窗口");
+	const idC = createId("已完成卡不推进", { domain: "orca", refId: "orc-r4-3" });
+	h.store.start(idC);
+	h.store.complete(idC);
+	const t0 = h.now();
+	// 详情 JSON 读取（get 结果收窄 + 断言存在）
+	const taskJson = (taskId: string): { status: string; linkedExec?: { settledAt?: number; settledOutcome?: string }; blockReason?: string; timeline: Array<{ event: string }> } => {
+		const got = h.store.get(taskId);
+		assert.ok(got.ok);
+		return JSON.parse(got.message);
+	};
+	// ① coding 成功（todo 前置流转 in_progress → review）
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "ct-r4-1", domain: "coding", ok: true, note: "编码任务完成" }, t0), 1);
+	const gotA = taskJson(idA);
+	assert.equal(gotA.status, "review");
+	assert.equal(gotA.linkedExec?.settledAt, t0);
+	assert.equal(gotA.linkedExec?.settledOutcome, "review");
+	assert.ok(gotA.timeline.some((e) => e.event === "linked_exec_stage"), "前置流转事件");
+	// ② shell 失败（blocked + blockReason）
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "st-r4-2", domain: "shell", ok: false, note: "运维任务失败：exit 1" }, t0 + 1), 1);
+	const gotB = taskJson(idB);
+	assert.equal(gotB.status, "blocked");
+	assert.match(gotB.blockReason ?? "", /exit 1/);
+	// ③ 终态卡跳过（done 不推进）
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "orc-r4-3", domain: "orca", ok: true }, t0 + 2), 0);
+	assert.equal(taskJson(idC).status, "done");
+	// ④ 重复事件只结算一次（settledAt 先查后写）
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "ct-r4-1", domain: "coding", ok: true }, t0 + 3), 0);
+	assert.equal(taskJson(idA).linkedExec?.settledAt, t0, "settledAt 未被重放覆盖");
+	// ⑤ 无关联/无文件 → 0
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "ct-none", domain: "coding", ok: true }, t0 + 4), 0);
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:other", { refId: "ct-r4-1", domain: "coding", ok: true }, t0 + 5), 0);
+	rmSync(h.dir, { recursive: true, force: true });
+});
+
+test("BRD-051 R4：settleLinkedExecTasks 持久化失败 fail-closed（返回 0、结算不生效可重试）", async (t) => {
+	const h = setup();
+	const a = h.store.create("持久化卡", undefined, { domain: "coding", refId: "ct-r4-io" });
+	assert.ok(a.ok);
+	const id = /task_[a-z0-9]+/.exec(a.message)![0];
+	// 锁死 panel 目录（rename 落盘 EACCES）
+	const panelDir = path.join(h.dir, "panel");
+	fs.chmodSync(panelDir, 0o500);
+	t.after(() => { try { fs.chmodSync(panelDir, 0o700); } catch { /* fixture 清理 */ } });
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "ct-r4-io", domain: "coding", ok: true }, h.now()), 0, "失败返回 0");
+	fs.chmodSync(panelDir, 0o700);
+	// 结算未生效 → 下轮事件可重结算
+	const got = h.store.get(id);
+	assert.ok(got.ok);
+	const doc = JSON.parse(got.message) as { status: string; linkedExec?: { settledAt?: number } };
+	assert.notEqual(doc.status, "review", "状态未推进（fail-closed）");
+	assert.equal(doc.linkedExec?.settledAt, undefined);
+	assert.equal(settleLinkedExecTasks(h.dir, "demo:u:admin", { refId: "ct-r4-io", domain: "coding", ok: true }, h.now() + 1), 1, "重结算生效");
+	const got2 = h.store.get(id);
+	assert.ok(got2.ok);
+	assert.equal((JSON.parse(got2.message) as { status: string }).status, "review");
 	rmSync(h.dir, { recursive: true, force: true });
 });

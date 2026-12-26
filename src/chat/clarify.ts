@@ -56,10 +56,21 @@ type ClarifyAnswer =
 	| { kind: "free"; text: string };
 
 interface ClarifyWaiter {
+	reschedule?: (delayMs: number) => void;
+	reminder?: ReturnType<typeof setTimeout>;
+	reminded?: boolean;
 	timer?: ReturnType<typeof setTimeout>;
 	onAbort?: () => void;
 	signal?: AbortSignal;
 	finish: (outcome: ClaudeAskOutcome) => void;
+}
+
+/**
+ * Clarification → 卡面信息单点映射（2026-12-26 e2e 实发：Clarification 存 taskContext，
+ * renderClarifyCard 读 context（可选字段静默漏传）——「背景」行恒不渲染，claude/pi 两路径同中招）。
+ */
+function toCardInfo(c: Clarification) {
+	return { id: c.id, question: c.question, choices: c.choices, context: c.taskContext || undefined, expiresAt: c.expiresAt };
 }
 
 export class ClarifyService {
@@ -119,7 +130,7 @@ export class ClarifyService {
 			return { status: "fallback", reason: "limit" };
 		}
 		const clarification = reply.clarification;
-		this.push?.(ctx.chatKey, redactText(renderClarifyCard(clarification)));
+		this.push?.(ctx.chatKey, redactText(renderClarifyCard(toCardInfo(clarification))));
 		log.info("[clarify] question card pushed", {
 			chatKey: sanitizeId(ctx.chatKey), id: clarifyShortId(clarification.id), choices: clarification.choices.length,
 		});
@@ -135,6 +146,7 @@ export class ClarifyService {
 				this.waiters.delete(clarification.id);
 				this.activeWaits = Math.max(0, this.activeWaits - 1);
 				if (waiter.timer) clearTimeout(waiter.timer);
+				if (waiter.reminder) clearTimeout(waiter.reminder);
 				if (waiter.onAbort && waiter.signal) waiter.signal.removeEventListener("abort", waiter.onAbort);
 				ctx.timeoutPause?.resume();
 				resolve(outcome);
@@ -149,7 +161,18 @@ export class ClarifyService {
 				void this.store.cancelPendingClarification(ctx.chatKey, clarification.id);
 				settle({ status: "aborted" });
 			};
-			waiter.timer = setTimeout(onTimeout, this.waitMs);
+			waiter.reschedule = (delayMs) => {
+				clearTimeout(waiter.timer);
+				clearTimeout(waiter.reminder);
+				waiter.timer = setTimeout(onTimeout, delayMs);
+				if (!waiter.reminded && delayMs > 120000) {
+					waiter.reminder = setTimeout(() => {
+						waiter.reminded = true;
+						this.push?.(ctx.chatKey, `问题 ${clarifyShortId(clarification.id)} 将在 2 分钟后到期，可回复 /clarify later ${clarifyShortId(clarification.id)} 30m 延期。`);
+					}, delayMs - 120000);
+				}
+			};
+			waiter.reschedule(this.waitMs);
 			// 先登记再检查 aborted——防挂起窗内已中止时 settle 早退导致永久悬挂。
 			this.waiters.set(clarification.id, waiter);
 			if (ctx.signal) {
@@ -186,9 +209,26 @@ export class ClarifyService {
 		return null;
 	}
 
+	pendingActions(chatKey: string) {
+		return this.store.listPendingClarifications(chatKey).filter(c => c.expiresAt > Date.now());
+	}
+
 	private handleCommand(chatKey: string, raw: string): string {
 		const body = raw.slice("/clarify".length).trim();
-		if (!body) return renderClarifyList(this.store.listPendingClarifications(chatKey));
+		if (!body) return renderClarifyList(this.store.listPendingClarifications(chatKey).map(toCardInfo));
+		if (/^later\b/i.test(body)) {
+			const match = /^later(?:\s+([a-f0-9-]{4,36}))?(?:\s+(\d{1,3})m)?$/i.exec(body);
+			const minutes = Number(match?.[2] ?? 30);
+			if (!match || minutes < 1 || minutes > 120) return "用法 /clarify later [问题ID] [30m]";
+			const pending = this.pendingActions(chatKey).filter(c => !match[1] || c.id.startsWith(match[1].toLowerCase()));
+			if (!pending.length || (match[1] && pending.length !== 1)) return "没有唯一匹配的挂起问题，请查看 /clarify。";
+			return pending.map(c => {
+				const expires = this.store.extendClarification(chatKey, c.id, minutes * 60000);
+				if (!expires) return `${clarifyShortId(c.id)} 未延期，请核对问题状态及 2 次、总计 2 小时上限。`;
+				this.waiters.get(c.id)?.reschedule?.(Math.max(1, expires - Date.now()));
+				return `${clarifyShortId(c.id)} 已延期 ${minutes} 分钟。`;
+			}).join("\n");
+		}
 		const cancelMatch = new RegExp(`^cancel\\s+(${ID_TOKEN})$`, "i").exec(body);
 		if (cancelMatch) {
 			const resolved = this.resolveId(chatKey, cancelMatch[1]!);
@@ -222,7 +262,7 @@ export class ClarifyService {
 					? `${ICON.info} 问题 ${clarifyShortId(resolved.id)} 已答复（${resolved.answer.slice(0, 80)}）。`
 					: `${ICON.info} 问题 ${clarifyShortId(resolved.id)} 已不在挂起状态。`;
 			}
-			return renderClarifyCard(resolved);
+			return renderClarifyCard(toCardInfo(resolved));
 		}
 		return `用法：/clarify（列出挂起问题）· /clarify <问题ID> <序号> · /clarify <问题ID> 其他：<自由答复> · /clarify cancel <问题ID>`;
 	}

@@ -408,3 +408,117 @@ test("R6：/status Tasks 行与 /task status 展示进度", async (t) => {
 	const status2 = await h.workOrders.command().execute(h.ctx(), "/task status");
 	assert.match(status2, /已完成/);
 });
+
+/* ---------------- BRD-051 R4：动态检查点工作单（Plan-to-WorkOrder） ---------------- */
+
+test("R4 动态工作单：startPlanRequest 出卡（来源=动态计划+检查点标记）；校验 fail-closed；重叠拒", async (t) => {
+	const h = harness(t);
+	// fail-closed 校验：空 goal / 空 stages / 超 10 阶段 / 空指令
+	assert.match(await h.workOrders.startPlanRequest(KEY, "admin1", { goal: "  ", stages: [{ instruction: "x" }] }), /需要目标/);
+	assert.match(await h.workOrders.startPlanRequest(KEY, "admin1", { goal: "g", stages: [] }), /至少需要 1 个阶段/);
+	const eleven = Array.from({ length: 11 }, () => ({ instruction: "步" }));
+	assert.match(await h.workOrders.startPlanRequest(KEY, "admin1", { goal: "g", stages: eleven }), /阶段上限 10/);
+	assert.match(await h.workOrders.startPlanRequest(KEY, "admin1", { goal: "g", stages: [{ instruction: "  " }] }), /指令不能为空/);
+	assert.equal(h.calls.length, 0, "校验失败零委派");
+	// 正常出卡：来源=动态计划 + 检查点标记行
+	const reply = await h.workOrders.startPlanRequest(KEY, "admin1", {
+		goal: "重构登录模块",
+		stages: [{ instruction: "梳理现状并写方案" }, { instruction: "实施重构", humanCheckpoint: true }, { instruction: "回归验证" }],
+	});
+	assert.match(reply, /需要你的确认/, "整单审批卡（D4 拍板保留）");
+	const onDisk = listWorkOrders(h.config, KEY)[0]!;
+	assert.equal(onDisk.status, "pending-approval");
+	assert.equal(onDisk.source?.kind, "plan");
+	assert.match(onDisk.source?.goal ?? "", /重构登录模块/);
+	assert.equal(onDisk.skill, undefined, "动态单无 skill 字段");
+	assert.equal(onDisk.phases[1]!.humanCheckpoint, true);
+	assert.match(reply, /来源：动态计划「重构登录模块」/, "卡头来源行");
+	assert.match(reply, /完成后暂停等确认/, "卡上检查点标记");
+	assert.match(reply, /1 个阶段标记了人工检查点/, "检查点提示块");
+	assert.equal(h.calls.length, 0, "未批准不执行");
+	// 重叠拒：已有未完成工作单时再发起 → 指引 resume/cancel
+	const second = await h.workOrders.startPlanRequest(KEY, "admin1", { goal: "另一个", stages: [{ instruction: "x" }] });
+	assert.match(second, /已有未完成工作单/);
+	assert.match(second, /\/task resume 或 \/task cancel/);
+	await h.gate.handleText({ ...META, chatKey: KEY }, "/deny");
+});
+
+test("R4 动态工作单：末阶段检查点——批准→全部阶段完成自动暂停（结算前确认）→resume 即结算不重跑", async (t) => {
+	const runs: number[] = [];
+	const h = harness(t, {
+		runPhase: async (_order, index) => {
+			runs.push(index);
+			return { text: `阶段${index + 1}产物：写 report-${index + 1}.md` };
+		},
+	});
+	const reply = await h.workOrders.startPlanRequest(KEY, "admin1", {
+		goal: "末阶段检查点任务",
+		stages: [{ instruction: "阶段一实施" }, { instruction: "阶段二收尾", humanCheckpoint: true }],
+	});
+	assert.match(reply, /需要你的确认/);
+	const approve = await h.gate.handleText({ ...META, chatKey: KEY }, "/approve");
+	assert.match(approve ?? "", /已批准，开始逐阶段执行/);
+	await settle(h.config); // 检查点暂停（paused 在终态集合内）
+	await h.workOrders.close(); // 排空在途编排 = 排空推送
+	const paused = listWorkOrders(h.config, KEY)[0]!;
+	assert.equal(paused.status, "paused");
+	assert.equal(paused.currentPhase, 2, "末阶段已完成但未结算 completed");
+	assert.match(paused.reason!, /人工检查点/);
+	assert.deepEqual(runs, [0, 1], "全部阶段已执行，停在结算前");
+	// 推送恰一次 checkpointReport；finally 不重复推 finalReport（无「各阶段产物」形态）
+	const checkpoints = h.pushed.filter((p) => /人工检查点 · 阶段 2\/2/.test(p.text));
+	assert.equal(checkpoints.length, 1, "checkpointReport 恰一推");
+	assert.match(checkpoints[0]!.text, /本阶段结论：.*阶段2产物/);
+	assert.match(checkpoints[0]!.text, /工作区变更：/);
+	assert.match(checkpoints[0]!.text, /\/task resume 结算工作单/, "最后阶段收尾指引");
+	assert.ok(!h.pushed.some((p) => /各阶段产物/.test(p.text)), "检查点暂停不重复推 finalReport");
+	// 模型回注：检查点暂停通知
+	assert.ok(h.noted.some((n) => /【任务工作单·人工检查点】阶段 2 完成/.test(n.text)), "router.note 检查点通知");
+	// /task resume 结算（不重跑任何阶段）→ completed；结算同步完成时回执回落 start() 形态
+	const resumeReply = await h.workOrders.command().execute(h.ctx(), "/task resume");
+	assert.match(resumeReply, /继续工作单|已批准，开始逐阶段执行/);
+	await h.workOrders.close();
+	const done = listWorkOrders(h.config, KEY)[0]!;
+	assert.equal(done.status, "completed");
+	assert.equal(done.currentPhase, 2);
+	assert.deepEqual(runs, [0, 1], "resume 结算不重跑阶段");
+	assert.ok(h.pushed.some((p) => /工作单 .*已完成/.test(p.text) && /阶段：2\/2/.test(p.text)), "最终汇报 completed");
+});
+
+test("R4 动态工作单：重启后从盘上记录 resume（共享 stateDir 新实例续跑）", async (t) => {
+	const phaseLog: string[] = [];
+	const h = harness(t, {
+		runPhase: async (_order, index) => {
+			phaseLog.push(`inst1:${index}`);
+			return { text: `阶段${index + 1}产物` };
+		},
+	});
+	await h.workOrders.startPlanRequest(KEY, "admin1", {
+		goal: "跨重启任务",
+		stages: [{ instruction: "一", humanCheckpoint: true }, { instruction: "二" }, { instruction: "三" }],
+	});
+	await h.gate.handleText({ ...META, chatKey: KEY }, "/approve");
+	await settle(h.config);
+	await h.workOrders.close(); // 排空推送
+	assert.equal(listWorkOrders(h.config, KEY)[0]!.status, "paused");
+	assert.deepEqual(phaseLog, ["inst1:0"]);
+	// 中间阶段检查点推送形态：结论 + 续跑指引（下一阶段）
+	const checkpoint = h.pushed.find((p) => /人工检查点 · 阶段 1\/3/.test(p.text));
+	assert.ok(checkpoint, "checkpointReport 恰一推");
+	assert.match(checkpoint.text, /回复 \/task resume 继续下一阶段（2\/3/);
+	// 重启语义：新实例（内存态丢失、盘上记录保留）
+	const h2 = harness(t, {
+		sharedState: h.state,
+		runPhase: async (_order, index) => {
+			phaseLog.push(`inst2:${index}`);
+			return { text: `阶段${index + 1}产物` };
+		},
+	});
+	const resumeReply = await h2.workOrders.command().execute(h2.ctx(), "/task resume");
+	assert.match(resumeReply, /继续工作单/);
+	await h2.workOrders.close();
+	assert.deepEqual(phaseLog.filter((entry) => entry.startsWith("inst2:")), ["inst2:1", "inst2:2"], "检查点阶段不重跑");
+	const final = listWorkOrders(h2.config, KEY)[0]!;
+	assert.equal(final.status, "completed");
+	assert.match(final.summaries[0]!, /阶段1产物/, "盘上恢复的摘要保留");
+});

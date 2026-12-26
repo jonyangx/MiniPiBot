@@ -8,17 +8,20 @@ import { codingEnv } from "../src/infra/platform.ts";
 import { codingEntryGate } from "./coding-backend.ts";
 import { runAcpTask, runCodexExecTask, type AcpEngineConfig } from "./acp-client.ts";
 import { resolveEngineExecutable, runExternalEngine } from "./coding-exec.ts";
-import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeAskOutcome, type ClaudeStreamEvent, type TimeoutPauseHandle } from "./claude-sdk.ts";
+import { claudeGateEnabled, createClaudeSdkCanUseTool, runClaudeSdkTask, type ClaudeStreamEvent, type TimeoutPauseHandle } from "./claude-sdk.ts";
 import { buildClaudeEnginePrompt } from "./claude-engine-prompt.ts";
 import { spillResult } from "../src/infra/spillover.ts";
 import { TurnProgress } from "../src/chat/progress.ts";
 import { channelTag, ICON } from "../src/chat/ui.ts";
 // 纯类型导入（运行时零加载——懒加载不变量不破）；服务实例经 opts.interact 注入。
+import type { ApprovalGate } from "../src/chat/approval.ts";
 import type { ClarifyService } from "../src/chat/clarify.ts";
 
 export type ExternalCodingEngine = string;
 
 export interface ExternalCodingRunOptions {
+	approval?: { gate: ApprovalGate; chatKey: string; fromUserid: string };
+	autoAllow?: (command: string, cwd: string) => { allowed: boolean } | undefined;
 	signal?: AbortSignal;
 	onProgress?: (text: string) => void;
 	/** BRD-034：--spec 规格流（需求分析 → BRD 文档 → 确认 → 设计/编码；仅 claude 引擎生效）。 */
@@ -90,47 +93,23 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 		activeWaitDepth = Math.max(0, activeWaitDepth - 1);
 		if (activeWaitDepth === 0) opts?.onTrackEvent?.({ kind: "resume" });
 	};
-	const askUser = interact
-		? async (question: string, choices: string[], context?: string): Promise<ClaudeAskOutcome> => {
-			enterWait("wait_approval", question.slice(0, 80));
-			try {
-				return await interact.service.ask(
-					{
-						chatKey: interact.chatKey,
-						runId,
-						signal: opts?.signal,
-						timeoutPause: { suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
-					},
-					{ question, choices, ...(context ? { context } : {}) },
-				);
-			} finally {
-				exitWait();
-			}
-		}
-		: undefined;
-	const permissionReviewer = askUser
-		? async (command: string): Promise<{ verdict: "allow" | "deny"; reason: string }> => {
-			const outcome = await askUser(
-				"Claude 引擎请求执行以下命令（白名单外），是否允许？",
-				["允许本次", "拒绝"],
-				command.slice(0, 1000),
+	const approval = opts?.approval;
+	const permissionReviewer = approval ? async (command: string) => {
+		enterWait("wait_approval", command.slice(0, 80));
+		try {
+			const outcome = await approval.gate.requestAndWait(
+				{ chatKey: approval.chatKey, fromUserid: approval.fromUserid, isGroup: false }, command,
+				{ authorizationOnly: true, why: root, signal: opts?.signal,
+					suspend: () => timeoutPause?.suspend(), resume: () => timeoutPause?.resume() },
 			);
-			if (outcome.status === "answered") {
-				// 自由文本从严判定（"不允许"不得误判为放行）——只有明确肯定语才放行。
-				const allow = outcome.choice === 0
-					|| (outcome.isFreeText && /^(允许|同意|可以|ok|okay|yes|继续)/i.test(outcome.text.trim()));
-				const deniedText = outcome.isFreeText ? outcome.text : (outcome.label ?? outcome.text);
-				return allow
-					? { verdict: "allow", reason: "用户已确认放行" }
-					: { verdict: "deny", reason: `用户拒绝：${deniedText.slice(0, 120)}` };
-			}
-			const reason = outcome.status === "aborted" ? "任务已中止" : outcome.status === "fallback" ? "确认通道不可用" : "确认等待超时";
-			return { verdict: "deny", reason: `未获用户确认（${reason}）` };
+			return outcome.status === "granted" && !opts?.signal?.aborted
+				? { verdict: "allow" as const, reason: "已授权本次" }
+				: { verdict: "deny" as const, reason: outcome.status === "denied" ? outcome.reason ?? "用户拒绝" : "未获授权" };
+		} finally {
+			exitWait();
 		}
-		: undefined;
-	// 门控启用面：MINIPIBOT_CLAUDE_GATE=1（宿主门禁）或交互确认通道在场 → canUseTool 生效
-	// 并撤 Bash 预授权（改为过门禁链：白名单/只读自动放行，其余出卡等用户）。
-	const gateActive = gateOn || Boolean(permissionReviewer);
+	} : undefined;
+	const gateActive = gateOn || Boolean(interact || approval);
 	log.info("[coding] starting claude engine via Agent SDK", { gate: gateOn, interact: Boolean(interact), spec, confirm: Boolean(permissionReviewer) });
 	const env = codingEnv(root);
 	env.HOME = home;
@@ -164,6 +143,7 @@ async function runClaudeEngineSdk(config: AppConfig, root: string, input: string
 			sensitivePatterns: config.sensitivePatterns,
 			hardDeny: config.shellHardDeny,
 			reviewer: permissionReviewer,
+			autoAllow: (command) => opts?.autoAllow?.(command, root)?.allowed === true,
 		}) : undefined,
 		env,
 		timeoutMs: config.codingTimeoutMs,

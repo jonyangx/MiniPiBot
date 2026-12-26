@@ -117,6 +117,7 @@ export class ShellTaskStore {
 	 */
 	onTerminal?: (record: ShellTaskRecord) => void;
 	private readonly lastOutcome = new Map<string, ShellTaskOutcome>();
+	private activeFiles?: Set<string>;
 
 	constructor(stateDir: string, now: () => number = Date.now) {
 		this.stateDir = stateDir;
@@ -155,11 +156,39 @@ export class ShellTaskStore {
 		return records;
 	}
 
-	/**
-	 * BRD-049 R1：全部在途任务（无终态 outcome）——/tasks 管理员聚合用（跨主体，
-	 * 仅单聊管理员宿主命令消费；模型侧无此入口）。只读现读，不新增状态存储。
-	 */
+	/** 重启时保留仍有有效审批卡的等待步骤，其余在途记录只标记待核对。 */
+	startTracking(isWaiting: (record: ShellTaskRecord) => boolean, onInterrupted: (record: ShellTaskRecord) => void,
+		onHistorical?: (record: ShellTaskRecord) => void): void {
+		this.activeFiles = new Set();
+		for (const record of this.scanInFlight(onHistorical)) {
+			if (isWaiting(record)) this.activeFiles.add(taskFile(this.stateDir, record.id));
+			else {
+				record.outcome = "terminated";
+				record.outcomeAt = this.now();
+				record.outcomeNote = "进程中断，执行结果未知，请先核对现场。";
+				this.save(record);
+				onInterrupted(record);
+			}
+		}
+	}
+
 	listInFlight(): ShellTaskRecord[] {
+		if (!this.activeFiles) return this.scanInFlight();
+		const records: ShellTaskRecord[] = [];
+		for (const file of this.activeFiles) {
+			try {
+				const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+				if (isRecord(parsed) && parsed.outcome === undefined) {
+					records.push(parsed);
+					continue;
+				}
+			} catch { /* 损坏记录跳过 */ }
+			this.activeFiles.delete(file);
+		}
+		return records.sort((a, b) => b.createdAt - a.createdAt);
+	}
+
+	private scanInFlight(onHistorical?: (record: ShellTaskRecord) => void): ShellTaskRecord[] {
 		const dir = path.join(this.stateDir, "shell-tasks");
 		let entries: string[];
 		try { entries = fs.readdirSync(dir); } catch { return []; }
@@ -168,7 +197,10 @@ export class ShellTaskStore {
 			if (!entry.endsWith(".json")) continue;
 			try {
 				const parsed: unknown = JSON.parse(fs.readFileSync(path.join(dir, entry), "utf8"));
-				if (isRecord(parsed) && parsed.outcome === undefined) records.push(parsed);
+				if (isRecord(parsed)) {
+					if (parsed.outcome === undefined) records.push(parsed);
+					else onHistorical?.(parsed);
+				}
 			} catch { /* 损坏记录跳过 */ }
 		}
 		return records;
@@ -186,6 +218,10 @@ export class ShellTaskStore {
 			const result = writeJsonDurable(taskFile(this.stateDir, record.id), bounded);
 			if (result.kind !== "committed") {
 				log.warn("[shell-task] record write failed:", result.kind === "failed" ? result.reason : result.reason);
+			} else if (this.activeFiles) {
+				const file = taskFile(this.stateDir, record.id);
+				if (record.outcome) this.activeFiles.delete(file);
+				else this.activeFiles.add(file);
 			}
 		}
 		// BRD-029：终态首次落盘时回调复盘桥（进程内去重——同终态重放不重复计数）。

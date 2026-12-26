@@ -24,14 +24,22 @@ import type { TaskWorkOrders } from "../chat/task-workorder.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
+import { redactText } from "../infra/redact.ts";
+import { scrubTaskText } from "./task-notify.ts";
 import { log } from "../infra/logger.ts";
 import type { HookPayload } from "./hooks.ts";
 import { parseSystemCommand, parseTrashCommand, renderTrashListReply, renderTrashRestoreReply, renderTrashSummaryReply, systemCommandReply, type OpsDeps } from "./ops.ts";
 import { listEntries, restoreEntry } from "../infra/trash.ts";
 import type { WorkflowScheduler } from "./workflow-scheduler.ts";
-import { parseTasksCommand, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
+import { parseTasksCommand, panelBoardSummary, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
+import { parseTodoCommand, renderTodoReply, TaskPanelStore } from "../chat/task-panel.ts";
+import { managedScopeRef } from "../chat/tool-assembly.ts";
 
 export interface InboundDeps {
+	changeWatch?: import("./change-watch.ts").ChangeWatch;
+	inboxStatus?: (chatKey: string) => import("./inbox-status.ts").InboxStatus;
+	orcaBridge?: import("./orca-bridge.ts").OrcaBridgeHandle | null;
+	healthReport?: () => string;
 	config: AppConfig;
 	runtime: { modelRuntime: ModelRuntime; model: BotModel };
 	client: WeComBotClient | null;
@@ -40,6 +48,8 @@ export interface InboundDeps {
 	approvalEnvelopes?: ApprovalEnvelopes;
 	/** BRD-034：问题答复路由（审批 handleText 之后拦截 /clarify 族与裸数字快捷答复）。 */
 	clarify?: ClarifyService;
+	/** BRD-051 R3：/steer 转向指令缓冲（stage-0 入队；/stop 清该会话、/clear 全清）。 */
+	steerBuffer?: import("../chat/steer-buffer.ts").SteerBuffer;
 	/** BRD-040 R2：实时在途 `/code` 任务表（运行期只读旁路 + /stop 中止后台任务）。 */
 	codingTracker?: ActiveCodingTracker;
 	/** BRD-049 R1：/tasks 宿主直答的五域只读聚合数据源。 */
@@ -75,6 +85,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify, codingTracker,
 		tasksStatus, workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
+		steerBuffer,
 	} = deps;
 
 	const refreshTrust = (m: { chatKey: string; isGroup: boolean; fromUserid: string }) => {
@@ -134,6 +145,20 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		const started = Date.now();
 		try {
 			refreshTrust(m);
+			if (/^\/watch(?:\s|$)/i.test(m.text.trim())) {
+				return await deps.changeWatch?.handleText(m) ?? "变化订阅未接入。";
+			}
+			if (/^\/health$/i.test(m.text.trim())) {
+				if (m.isGroup || trustFor(m, config) !== "admin") return `${ICON.warn} /health 仅单聊管理员可用。`;
+				return deps.healthReport?.() ?? "健康监控未接入。";
+			}
+			const action = /^\/orca\s+(reply|allow|deny)\b(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/i.exec(m.text.trim());
+			if (action || /^\/inbox$/i.test(m.text.trim())) {
+				if (m.isGroup || trustFor(m, config) !== "admin") return "仅单聊管理员可用。";
+				if (!action) return deps.inboxStatus?.(m.chatKey).render() ?? "收件箱未接入。";
+				if (!action[2]) return "请从 /inbox 复制事项编号。";
+				return deps.orcaBridge?.respond?.(m.chatKey, action[1]!.toLowerCase(), action[2], action[3] ?? "") ?? "Orca 桥未启用。";
+			}
 			const approvalReply = await approvalGate?.handleText(m, m.text);
 			if (approvalReply != null) return approvalReply;
 			// BRD-034：问题答复路由（审批先行——裸数字到此处即审批未认领；并存时澄清不猜数字）。
@@ -153,8 +178,28 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				for (const active of codingTracker?.listByChat(m.chatKey) ?? []) {
 					if (codingTracker?.abort(active.taskId, m.chatKey)) stoppedBgCoding = true;
 				}
+				// BRD-051 R3：/stop 即作废未消费转向指令（生命周期不越过任务生命周期）。
+				steerBuffer?.drain(m.chatKey);
 				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs || stoppedBgCoding) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
 				return `${ICON.info} 当前没有正在处理的任务。`;
+			}
+
+			// BRD-051 R3：/steer 中途转向 stage-0 宿主直答（管理员单聊；忙时入槽，编码检查点消费）。
+			if (/^\/steer(?:\s|$)/i.test(m.text.trim())) {
+				if (m.isGroup || trustFor(m, config) !== "admin") return `${ICON.warn} /steer 仅单聊管理员可用。`;
+				const steerText = m.text.trim().replace(/^\/steer\s*/i, "").trim();
+				if (!steerText) return `用法：/steer <补充/纠偏指令>（≤500 字；在途编码任务的工具返回/验证修复边界消费一次）`;
+				const active = codingTracker?.listByChat(m.chatKey) ?? [];
+				if (!active.length) return `${ICON.info} 当前无在途编码任务，请直接发送消息即可（转向指令不入槽，防残留污染下一轮）。`;
+				const external = [...new Set(active.filter((t) => t.engine !== "pi").map((t) => t.engine ?? "external"))];
+				if (external.length >= active.length) {
+					return `${ICON.info} 当前在途任务运行在外部引擎 ${external.join("/")}，不支持轮内注入；可发 /stop 中止重派，或对 Orca 任务用 orca_exec 发邮件追补。`;
+				}
+				if (!steerBuffer) return `${ICON.warn} 转向缓冲未接入（服务形态缺依赖）。`;
+				const redacted = scrubTaskText(redactText(steerText), config.stateDir);
+				const pushed = steerBuffer.push(m.chatKey, redacted);
+				if (!pushed.ok) return `${ICON.warn} ${pushed.reason}`;
+				return `${ICON.ok} 已记录转向指令（${steerBuffer.pending(m.chatKey)} 条未消费），将在工具返回/验证修复边界注入执行（如需立即强停请发 /stop）。`;
 			}
 
 			// BRD-040 R2：`/code status` 与 `/status` 只读监控旁路（绕过 router 队列与 workspace 锁）。
@@ -193,6 +238,8 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					resolveCodingSandbox(config).authority.clearTemporary();
 					await draining;
 					router.clearNotes();
+					// BRD-051 R3：/clear 全量清空转向指令（绝不残留）。
+					steerBuffer?.clearAll();
 					approvalEnvelopes?.voidAll();
 					memoryCandidates.invalidateAll();
 					memoryAdmins.clear();
@@ -257,6 +304,24 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					}
 				}
 			}
+			// BRD-051 R4：/todo 宿主直答（仅单聊管理员——/trash 同款 admins 判定）：私有任务
+			// 看板查看与快捷销项；store 与模型侧 task_panel 同 ownerScope 同一状态机（非法流转
+			// 诚实回执）；忙时同样直答（看板正是要看的东西）。
+			{
+				const todoCommand = parseTodoCommand(m.text);
+				if (todoCommand) {
+					if (m.isGroup) return `${ICON.warn} /todo 仅单聊管理员可用。`;
+					const todoAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					if (!todoAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看任务看板。`;
+					const botId = m.chatKey.includes(":") ? m.chatKey.slice(0, m.chatKey.indexOf(":")) : "minipibot";
+					const todoStore = new TaskPanelStore({
+						config,
+						chatKey: m.chatKey,
+						ownerScope: managedScopeRef(config.stateDir, { botId, subject: m.fromUserid, entry: "wecom", chatKey: m.chatKey }),
+					});
+					return renderTodoReply(todoStore, todoCommand);
+				}
+			}
 			// BRD-049 R1：/tasks 宿主直答（不经模型；仅单聊管理员——与 /trash 同款 admins
 			// 判定 = env ∪ pairings.json）。五域只读聚合：本机编码 / shell_task / orca /
 			// workflow / 定时任务；`/tasks <域>` 下钻单域详情。渲染单点在 tasks-status.ts
@@ -271,7 +336,11 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					if (!tasksStatus) return `${ICON.warn} 当前服务形态未接入任务聚合（/tasks 不可用）。`;
 					if (tasksCommand.kind === "help") return `${ICON.info} ${TASKS_USAGE}`;
 					if (tasksCommand.kind === "domain") return renderTasksDomain(tasksStatus, tasksCommand.domain);
-					return renderTasksOverview(tasksStatus);
+					if (tasksCommand.kind === "history") {
+						return tasksStatus.history?.render(m.chatKey, tasksCommand.mode, tasksCommand.arg, tasksStatus.workflowRuns?.()) ?? "任务历史未接入。";
+					}
+					// BRD-051 R4：底部附本会话看板摘要行（空看板零噪音——panelBoardSummary 返回 undefined）。
+					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count, panelBoardSummary(config.stateDir, m.chatKey));
 				}
 			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。

@@ -182,6 +182,11 @@ export class ChatRouter {
 		return this.slots.get(key)?.running ?? false;
 	}
 
+	async pendingExperienceCount(key: string): Promise<number> {
+		const resource = await this.slots.get(key)?.ready;
+		return resource?.coding?.experience?.pendingCount?.() ?? 0;
+	}
+
 	/**
 	 * 宿主通知（R1，BRD-001：审批结局等）：入队后随下一轮普通 LLM 消息注入模型上下文
 	 * （命令轮不消耗，留待下一普通轮）。每 key 最多保留 4 条、单条截断 1500 字符，

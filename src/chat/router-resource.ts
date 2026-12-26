@@ -26,6 +26,8 @@ export interface CodingPiHooks {
 	signal?: AbortSignal;
 	onDelta?: (delta: string) => void;
 	onProgress?: ProgressSink;
+	/** BRD-051 R2②：显式交互模式（/code --clarify）——子会话注入 ask_user。 */
+	clarify?: boolean;
 }
 export interface CodingAccess {
 	workspace: CodingWorkspace;
@@ -37,13 +39,14 @@ export interface CodingAccess {
 	/** BRD-003 R2 方案 A：/code pi 不经主会话 LLM，宿主直接委派 pi_code_agent 子会话。 */
 	runPi?: (task: string, hooks?: CodingPiHooks) => Promise<string>;
 	/** BRD-040 R7：/code --bg 后台异步启动（秒回任务卡，完成后经 pushMarkdown 主动推达）。 */
-	runBackground?: (engine: string, task: string, opts?: { spec?: boolean }) => Promise<string>;
+	runBackground?: (engine: string, task: string, opts?: { spec?: boolean; /** BRD-051 R2②：显式交互模式（pi 引擎）。 */ clarify?: boolean }) => Promise<string>;
 	/** BRD-026：独立代码评审（/review 直答与 code_review 工具共用；只读子会话 + 宿主采集差异）。 */
 	review?: (target: string, hooks?: CodingPiHooks) => Promise<string>;
 	/** BRD-025 编码任务持久化宿主命令（status/diff/checkpoints/resume/cancel/rollback 单点分派）。 */
 	taskCommand?: (sub: string, arg: string, flags?: { confirm?: boolean; yes?: boolean }) => Promise<string>;
 	/** BRD-027 编码经验（/experience 直答：候选确认 + 已接受条目维护；项目×主体隔离，root 由装配闭包解析）。 */
 	experience?: {
+		pendingCount?: () => number;
 		overview(chatKey: string): string;
 		accept(chatKey: string, idOrIndex: string, editedText?: string): string;
 		reject(chatKey: string, idOrIndex: string): string;

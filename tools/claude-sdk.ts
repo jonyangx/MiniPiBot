@@ -16,7 +16,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { log } from "../src/infra/logger.ts";
 import { CLAUDE_AGENT_SDK_PACKAGE } from "../src/infra/sdk.ts";
-import { classifyCommand } from "./bash.ts";
+import { classifyCommand, matchesReadOnly, matchesHardDeny, matchesSensitive } from "./bash.ts";
+import { classifyScript } from "./script-shell.ts";
+import { assessRisk, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, isReadonlyScript } from "./risk.ts";
 
 export type ClaudeSdkModule = typeof import("@anthropic-ai/claude-agent-sdk");
 export type ClaudeCanUseTool = import("@anthropic-ai/claude-agent-sdk").CanUseTool;
@@ -362,6 +364,7 @@ export function formatAskOutcome(outcome: ClaudeAskOutcome): string {
 // ---- canUseTool 门禁缝（R4，默认关）----
 
 export interface ClaudeSdkGateConfig {
+	autoAllow?: (command: string) => boolean;
 	allowlist: string[];
 	sensitivePatterns?: string[];
 	hardDeny?: string[];
@@ -381,17 +384,21 @@ export function createClaudeSdkCanUseTool(config: ClaudeSdkGateConfig): ClaudeCa
 		if (toolName !== "Bash") return { behavior: "allow" };
 		const command = typeof input?.command === "string" ? input.command : "";
 		if (!command.trim()) return deny("Bash 命令为空，拒绝执行");
-		const verdict = classifyCommand(command, {
-			allowlist: config.allowlist,
-			sensitivePatterns: config.sensitivePatterns,
-			hardDeny: config.hardDeny,
-			// 白名单外不直接拒——转 reviewer / fail-closed（BRD-022 R4 链序）。
-			needsApproval: true,
-		});
-		if (verdict === "reject") return deny("命令含 shell 元字符或越权路径，任何配置不可放行");
-		if (verdict === "reject-harddeny") return deny("命令命中硬拒清单，不可经门禁放行");
-		if (verdict === "reject-sensitive") return deny("命令命中敏感目标，不可经门禁放行");
-		if (verdict === "run") return { behavior: "allow" };
+		const segments = parseCommandSegments(command);
+		if (command.length > MAX_APPROVAL_COMMAND_CHARS || command.includes("\0") || !segments.length ||
+			segments.some(s => !s.exec || s.hasSubshell || /(?:^|[\\/ ])\.\.(?:[\\/ ]|$)/.test(s.raw))) {
+			return deny("命令过长、含子 shell 或越权路径，拒绝执行");
+		}
+		if (classifyScript(command, config) !== "run" || segments.some(s =>
+			matchesHardDeny([s.exec, ...s.tokens, ...s.flags].join(" "), config.hardDeny ?? []) || matchesSensitive(s.raw, config.sensitivePatterns ?? []))) {
+			return deny("命令命中敏感目标或硬拒清单，不可经门禁放行");
+		}
+		if (!requiresIndividualApproval(assessRisk(segments))) {
+			const plain = !/[$\\*?{}<>]/.test(command) && !segments.some(s => s.redirects.length);
+			if (plain && (segments.every(s => classifyCommand(s.raw, config) === "run") ||
+				isReadonlyScript(command, segment => matchesReadOnly(segment)))) return { behavior: "allow" };
+			if (plain && config.autoAllow?.(command)) return { behavior: "allow" };
+		}
 		if (!config.reviewer) {
 			return deny("白名单外命令且门禁模式无审查员可用（fail-closed 拒绝）。请改用更安全的等价命令，或由运营者调整白名单/关闭 MINIPIBOT_CLAUDE_GATE。");
 		}

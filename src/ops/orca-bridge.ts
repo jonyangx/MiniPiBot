@@ -21,11 +21,14 @@
  * - 数据根显式化：`orca.userDataPath` → 子进程 env ORCA_USER_DATA_PATH（无头 serve
  *   的独立 profile；bash 工具 argv 直跑无法用 `VAR=x cmd` 前缀，必须宿主注入）。
  */
+import { createHash, randomUUID } from "node:crypto";
+import { ToolAuditStore } from "../infra/tool-audit.ts";
+import { matchesSensitive, matchesHardDeny } from "../../tools/bash.ts";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { log } from "../infra/logger.ts";
-import { redactText } from "../infra/redact.ts";
+import { redactText, scopeRefOf } from "../infra/redact.ts";
 import { spawnSpec, restrictToOwner } from "../infra/platform.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { channelTag, ICON } from "../chat/ui.ts";
@@ -85,7 +88,12 @@ export interface OrcaMailRow {
 	payload?: Record<string, unknown> | string;
 }
 
+export function orcaActionId(id: string): string {
+	return createHash("sha256").update(id).digest("hex").slice(0, 8);
+}
+
 export interface OrcaBridgeHandle {
+	respond?(chatKey: string, verb: string, id: string, body: string): Promise<string>;
 	stop(): void;
 	/** 手动触发一轮（测试/诊断用——立即执行，无去抖）。 */
 	tickNow(): Promise<void>;
@@ -318,15 +326,18 @@ function cardHead(row: OrcaMailRow): { icon: string; label: string } {
 function replyHint(row: OrcaMailRow): string {
 	const type = (row.type ?? "").toLowerCase();
 	const id = row.id;
+	const short = orcaActionId(id);
 	if (type.includes("ask") || type.includes("question")) {
-		return `答复：在对话中直接回复内容，或让 bot 执行「orca-ide orchestration reply --id ${id} --body 答复」`;
+		return `答复：/orca reply ${short} <答复>，或让 bot 执行「orca-ide orchestration reply --id ${id} --body 答复」`;
 	}
 	if (type.includes("escalat")) {
 		const payload = parseMailPayload(row.payload) ?? {};
 		const dispatch = typeof payload.dispatchId === "string" ? payload.dispatchId : "";
 		const prompt = typeof payload.approvalId === "string" ? payload.approvalId : typeof payload.promptId === "string" ? payload.promptId : "";
+		const gate = pickStr(payload, ["gateId", "gate_id"]);
+		if (gate) return `允许 /orca allow ${short}` + (dispatch && prompt ? ` · 拒绝 /orca deny ${short}` : "");
 		if (dispatch && prompt) {
-			return `拒绝：「orca-ide orchestration deny --dispatch ${dispatch} --prompt ${prompt} --reason 理由」；允许请在对话中说明`;
+			return `拒绝 /orca deny ${short} 或「orca-ide orchestration deny --dispatch ${dispatch} --prompt ${prompt} --reason 理由」；允许请在对话中说明`;
 		}
 		return `处理：回复本消息说明意图，bot 会以「orchestration reply --id ${id}」转达`;
 	}
@@ -544,6 +555,53 @@ export function startOrcaBridge(opts: {
 	const burstTimers = new Set<ReturnType<typeof setTimeout>>();
 	/** 差分发现的终态等待队列（内存态；等邮箱 worker_done 全卡让路，PENDING_SETTLE_TICKS 后兜底简卡）。 */
 	const pending = new Map<string, OrcaPendingSettle>();
+	const responding = new Set<string>();
+	const audit = new ToolAuditStore({ stateDir });
+	async function respond(chatKey: string, verb: string, id: string, body: string): Promise<string> {
+		const matches = state.pendingAsks?.filter(a => orcaActionId(a.msgId) === id || a.msgId === id) ?? [];
+		const ask = matches[0];
+		if (matches.length !== 1 || !ask || (ask.originChatKey && ask.originChatKey !== chatKey)) return "未找到唯一待答事项，请查看 /inbox。";
+		if (responding.has(ask.msgId)) return "该事项正在处理。";
+		if (body.length > 2000 || /[\0\r\n]/.test(body) || matchesSensitive(body, opts.config.sensitivePatterns) || matchesHardDeny(body, opts.config.shellHardDeny)) return "答复含敏感内容、禁止命令或无效字符。";
+		if (verb === "reply" && !body) return "请填写答复内容。";
+		responding.add(ask.msgId);
+		try {
+			const handle = opts.config.orca.bridgeTerminalHandle ?? readBridgeTerminalHandle(stateDir);
+			if (!handle || stopped) return "桥句柄不可用，请查 /orca status。";
+			const inbox = await run(["orchestration", "inbox", "--json", "--full", "--limit", "200"]);
+			const row = inbox.ok ? extractMessages(inbox.json).find(r => r.id === ask.msgId && !r.handled && !rowRecipient(r).startsWith("dispatch:")) : undefined;
+			if (!row || !isActionMail(row) || !state.pendingAsks?.includes(ask) || stopped) return "事项已处理或无法核实，请查 /orca status。";
+			const payload = parseMailPayload(row.payload) ?? {};
+			const gate = pickStr(payload, ["gateId", "gate_id"]);
+			const dispatch = payloadDispatchId(row);
+			const prompt = pickStr(payload, ["approvalId", "promptId", "approval_id", "prompt_id"]);
+			const escalation = /escalat/i.test(row.type ?? "");
+			const args = verb === "reply" && !escalation ? ["reply", "--id", row.id, "--body", body]
+				: verb === "allow" && escalation && gate ? ["gate-resolve", "--id", gate, "--resolution", body || "允许本次"]
+				: verb === "deny" && escalation && dispatch && prompt ? ["deny", "--dispatch", dispatch, "--prompt", prompt, "--reason", body || "用户拒绝"] : undefined;
+			if (!args) return "此事项缺少对应操作所需的标识，请查 /orca status。";
+			if (args.some(a => matchesSensitive(a, opts.config.sensitivePatterns) || matchesHardDeny(a, opts.config.shellHardDeny))) return "操作参数命中限制。";
+			const ref = (value: string) => scopeRefOf(stateDir, [value]);
+			const event = { callId: randomUUID(), approvalId: null, at: Date.now(), botRef: ref(opts.config.wecom.botId),
+				subjectRef: ref(chatKey), entry: "wecom", sessionRef: ref(chatKey), taskRef: ref(row.id),
+				toolId: "minipibot/orca_exec", verb: args[0]!, decision: "approved", backend: "orca", executionStarted: false };
+			for (const kind of ["requested", "approval_decided", "started"] as const) {
+				if (audit.appendDurable({ ...event, kind }).kind !== "committed") return "审计不可用，操作未发起。";
+			}
+			const result = await run(["orchestration", ...args, "--from", handle, "--json"]);
+			const saved = audit.appendDurable({ ...event, kind: "settled", executionStarted: true, status: result.ok ? "succeeded" : "failed" });
+			if (!result.ok) return "Orca 操作未确认，请先核对现场。";
+			state.pendingAsks = state.pendingAsks.filter(a => a.msgId !== ask.msgId);
+			writeState(stateDir, state);
+			const summary = `[orca] ${id} 已处理（${verb}）`;
+			opts.onCardPushed?.({ chatKey, msgId: ask.msgId, kind: verb, summary });
+			return summary + (saved.kind === "committed" ? "" : "，终态审计待核对");
+		} catch {
+			return "Orca 操作结果待核对，请查 /orca status。";
+		} finally {
+			responding.delete(ask.msgId);
+		}
+	}
 	/** taskId→title 缓存（task-list 补全，省调用；有界 FIFO）。 */
 	const titleCache = new Map<string, string>();
 	const ensureDiag = (): OrcaBridgeDiag => state.diag ?? (state.diag = {});
@@ -593,6 +651,7 @@ export function startOrcaBridge(opts: {
 		const list = state.pendingAsks ?? (state.pendingAsks = []);
 		const existing = list.findIndex((a) => a.msgId === ask.msgId);
 		if (existing >= 0) list.splice(existing, 1);
+		ask.originChatKey = resolveTarget(dispatchId).chatKey;
 		list.push(ask);
 		while (list.length > PENDING_ASKS_CAP) list.shift();
 		const { chatKey } = resolveTarget(dispatchId);
@@ -825,6 +884,7 @@ export function startOrcaBridge(opts: {
 							const list = state.pendingAsks ?? (state.pendingAsks = []);
 							const existing = list.findIndex((a) => a.msgId === askEvt!.msgId);
 							if (existing >= 0) list.splice(existing, 1);
+							askEvt.originChatKey = resolveTarget(d).chatKey;
 							list.push(askEvt);
 							while (list.length > PENDING_ASKS_CAP) list.shift();
 						}
@@ -929,6 +989,7 @@ export function startOrcaBridge(opts: {
 			for (const bt of burstTimers) clearTimeout(bt);
 			burstTimers.clear();
 		},
+		respond,
 		tickNow(): Promise<void> {
 			// BRD-043 R7①：读时对账入口（tick 完成后按跟踪态重排间隔）。
 			const p = tick();

@@ -1,4 +1,5 @@
 import { readableError } from "../infra/error-message.ts";
+import { computeLineDiff } from "./line-diff.ts";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -102,6 +103,10 @@ export class SkillEvolution {
 		return accepted ? `${ICON.ok} 已记录最近一次任务的反馈。` : `${ICON.info} 当前没有可反馈的执行，或该次执行已提交反馈。`;
 	}
 
+	reviewCount(chatKey: string) {
+		return this.versions.reviewCount(chatKey, Date.now() - REVIEW_AFTER);
+	}
+
 	private async list(chatKey: string): Promise<string> {
 		const versions = await this.versions.list(chatKey);
 		return versions.length ? versions.map((v) => `- ${v.name} ${v.version} · ${v.scope === "chat" ? "本单聊" : "全局"} · ${v.title}`).join("\n") : `${ICON.info} 当前没有已启用的版本化 Skill。`;
@@ -158,7 +163,7 @@ export class SkillEvolution {
 		const lines = [`${pending.name} ${pending.version} · ${pending.scope === "chat" ? "本单聊私有" : "全局候选"}`];
 		if (pending.evidence) lines.push("", `证据来源：${oneLine(pending.evidence, 400)}`);
 		if (active && active.version !== pending.version) {
-			const diff = lineDiff(active.draft, pending.draft);
+			const diff = computeLineDiff(active.draft, pending.draft);
 			lines.push("", `与当前生效版本 ${active.version} 的差异：`, ...(diff.length ? diff : ["（正文无差异）"]));
 		}
 		lines.push("", pending.draft, "", `验收规则：${JSON.stringify(pending.checks ?? [])}`,
@@ -457,53 +462,6 @@ function clampBytes(text: string, maxBytes: number): string {
 	return text.slice(0, end);
 }
 
-const DIFF_LIMIT = 400;
-const DIFF_OUTPUT_LIMIT = 60;
-
-/** 展示用行级差异（LCS，输入超限截断）：变更两侧保留最多 2 行上下文，超出 DIFF_OUTPUT_LIMIT 截断。 */
-function lineDiff(before: string, after: string): string[] {
-	if (before === after) return [];
-	const a = before.split("\n");
-	const b = after.split("\n");
-	const clipped = a.length > DIFF_LIMIT || b.length > DIFF_LIMIT;
-	const rows = Math.min(a.length, DIFF_LIMIT);
-	const cols = Math.min(b.length, DIFF_LIMIT);
-	// LCS 表按行存储；差分仅用于展示，不影响执行语义。
-	const table = new Uint32Array((rows + 1) * (cols + 1));
-	for (let i = rows - 1; i >= 0; i--) {
-		for (let j = cols - 1; j >= 0; j--) {
-			// 不变量：三个索引均由 rows/cols 界内循环变量推出，恒落在 (rows+1)*(cols+1) 表内；
-			// ?? 0 与零初始化 LCS 表的空格语义一致（不可达兜底）。
-			const below = table[(i + 1) * (cols + 1) + j] ?? 0;
-			const right = table[i * (cols + 1) + j + 1] ?? 0;
-			const diag = table[(i + 1) * (cols + 1) + j + 1] ?? 0;
-			table[i * (cols + 1) + j] = a[i] === b[j] ? diag + 1 : Math.max(below, right);
-		}
-	}
-	const ops: string[] = [];
-	let i = 0;
-	let j = 0;
-	while (i < rows && j < cols) {
-		if (a[i] === b[j]) { ops.push(`  ${a[i]}`); i++; j++; }
-		// 同上：两索引恒在表内；?? 0 仅为类型面兜底（不可达分支）。
-		else if ((table[(i + 1) * (cols + 1) + j] ?? 0) >= (table[i * (cols + 1) + j + 1] ?? 0)) { ops.push(`- ${a[i]}`); i++; }
-		else { ops.push(`+ ${b[j]}`); j++; }
-	}
-	while (i < rows) { ops.push(`- ${a[i]!}`); i++; }
-	while (j < cols) { ops.push(`+ ${b[j]!}`); j++; }
-	const out: string[] = [];
-	let context: string[] = [];
-	for (const op of ops) {
-		if (op.startsWith("  ")) { context.push(op); if (context.length > 2) context.shift(); continue; }
-		if (context.length && out.length) out.push("  …");
-		out.push(...context);
-		context = [];
-		out.push(op);
-		if (out.length >= DIFF_OUTPUT_LIMIT) return [...out.slice(0, DIFF_OUTPUT_LIMIT), "…（差异展示截断）"];
-	}
-	if (clipped) out.push("…（超长草稿，差异仅覆盖前 400 行）");
-	return out;
-}
 function withFailureRunId(error: unknown, id?: string): unknown {
 	if (!id || !(error instanceof Error)) return error;
 	return new TaskResultError(failureOf(error), withRunId(error.message, id), error instanceof TaskResultError ? error.partialOutput : undefined);

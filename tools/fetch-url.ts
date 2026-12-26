@@ -98,8 +98,8 @@ async function resolveTarget(raw: string, resolver: HostResolver, signal: AbortS
 	return { url, address: addresses.find(({ address }) => isIP(address) === 4)?.address ?? first.address };
 }
 
-export async function validateUrlTarget(raw: string, resolver = defaultResolver): Promise<URL> {
-	return (await resolveTarget(raw, resolver, AbortSignal.timeout(30_000))).url;
+export async function validateUrlTarget(raw: string, resolver = defaultResolver, fallback?: HostResolver, signal?: AbortSignal): Promise<URL> {
+	return (await resolveTarget(raw, resolver, signal ?? AbortSignal.timeout(30_000), fallback)).url;
 }
 
 function decodeEntities(text: string): string {
@@ -221,6 +221,12 @@ async function withPublicResponse<T>(raw: string, opts: FetchUrlOptions, signal:
 			return await consume(response, url);
 		} finally { void response.body?.cancel().catch(() => {}); }
 	}
+}
+
+/** 公网存活检查沿用 DNS 绑定和逐跳校验。2xx 空响应与二进制响应也可以作为健康信号。 */
+export async function probePublicStatus(raw: string, opts: FetchUrlOptions, signal: AbortSignal): Promise<number> {
+	const bounded = AbortSignal.any([signal, AbortSignal.timeout(opts.timeoutMs ?? 30_000)]);
+	return withPublicResponse(raw, opts, bounded, async response => response.status);
 }
 
 async function fetchText(raw: string, limit: number, opts: FetchUrlOptions, signal: AbortSignal): Promise<string> {

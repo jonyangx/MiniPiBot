@@ -18,6 +18,18 @@ import { log } from "../infra/logger.ts";
  *   进入信封自动放行；
  * - 每次信封放行写审计日志并计数（R9 envelopeHits）；
  * - `/stop` 或 `/deny plan` 立即作废；`/status` 可见。
+ *
+ * BRD-050 R4 任务绑定生命周期（todos P1「审批减负」）：
+ * - 绑定机制 = 会话级任务活跃探针（taskActive，late-bound——serve 装配序中 ApprovalEnvelopes
+ *   早于 codingTracker，经闭包持引用注入），不绑死单个 taskId（工作单跨阶段 taskId 轮换
+ *   不至于把信封杀在阶段边界）；
+ * - 命中时任务活跃 → TTL 顺延 30min；绝对总寿命自注册起 ≤MAX_ENVELOPE_LIFETIME_MS（4h）硬封顶；
+ * - 命中时任务不活跃 → 信封立即焚毁（终态自愈即焚，fail-closed——即使 end() 调用被异常
+ *   路径跳过或计划批准迟到于任务结算，下一次命中尝试也会回收，绝不留悬空自动放行面）；
+ * - 命中次数达 MAX_ENVELOPE_HITS（50）→ 信封失效回退逐条审批（防「一次批准」漂移为
+ *   无界自动放行面）；D5 拍板：两项上限常量先行，不进 config.json；
+ * - 终态即焚的确定性入口 = 委派 finally 的 envelopes.end(chatKey)（pi 包装与 bg 路径）；
+ *   /stop 即刻撤销 = void/voidAll（serve-inbound 已接线）。
  */
 
 export interface TaskPlan {
@@ -59,6 +71,15 @@ export interface ApprovalEnvelopesOptions {
 	now?: () => number;
 	/** 信封有效期 ms（默认 30 分钟）。 */
 	ttlMs?: number;
+	/**
+	 * BRD-050 R4：任务活跃探针（late-bound；serve 注入 `() => tracker.listByChat(chatKey).length > 0`）。
+	 * 语义 = 该 chat 会话当前有在途编码任务：
+	 * - 命中时活跃 → TTL 顺延（总寿命封顶 MAX_ENVELOPE_LIFETIME_MS）；
+	 * - 命中时不活跃 → 信封立即焚毁（终态自愈即焚，fail-closed）；
+	 * - 未注入（终端/单测）→ 行为与现状一致（仅 TTL）。
+	 * orca 信封不使用本探针（worker 域与编码注册表不同域，语义不同——仅命中上限护栏生效）。
+	 */
+	taskActive?: (chatKey: string) => boolean;
 }
 
 const DEFAULT_TTL_MS = 30 * 60_000;
@@ -66,16 +87,33 @@ const MAX_FAMILIES = 12;
 const MAX_PREFIXES = 12;
 const MAX_PATH_TOKENS = 16;
 
+/** BRD-050 R4（D5 拍板：常量先行，不进 config.json）：单信封自动放行命中上限——
+ *  第 51 次命中尝试时信封失效回退逐条审批（防「一次批准」漂移为无界自动放行面）。 */
+export const MAX_ENVELOPE_HITS = 50;
+/** BRD-050 R4：信封绝对总寿命硬封顶——活跃续期只顺延 TTL，自注册时刻起总寿命 ≤4h。 */
+export const MAX_ENVELOPE_LIFETIME_MS = 4 * 60 * 60_000;
+/** 焚毁/达上限说明在 /status describe 的展示窗口。 */
+const BURN_NOTE_TTL_MS = 10 * 60_000;
+
 export class ApprovalEnvelopes {
 	private readonly now: () => number;
 	private readonly ttlMs: number;
+	private readonly taskActive: ((chatKey: string) => boolean) | undefined;
 	private readonly envelopes = new Map<string, TaskEnvelope>();
 	/** BRD-043 R6：chatKey → orca 派发信封（与 bash 信封并存——同一 chatKey 两类信封独立生效）。 */
 	private readonly orcaEnvelopes = new Map<string, OrcaTaskEnvelope>();
+	/** BRD-050 R4：焚毁/达上限说明（chatKey → 提示；describe 在窗口内展示一次）。 */
+	private readonly burnNotes = new Map<string, { note: string; at: number }>();
 
 	constructor(opts: ApprovalEnvelopesOptions = {}) {
 		this.now = opts.now ?? Date.now;
 		this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+		this.taskActive = opts.taskActive;
+	}
+
+	/** R4：焚毁说明落账（新信封注册时清旧说明）。 */
+	private noteBurn(chatKey: string, note: string): void {
+		this.burnNotes.set(chatKey, { note, at: this.now() });
 	}
 
 	/**
@@ -100,19 +138,22 @@ export class ApprovalEnvelopes {
 			try { real = fs.realpathSync(abs); } catch { real = path.normalize(abs); }
 			if (!prefixes.includes(real)) prefixes.push(real);
 		}
+		// R4：总寿命自注册时刻起封顶（防御性——注册 TTL 恒 ≤4h，续期路径才是真正的边界）。
+		const createdAt = this.now();
 		const envelope: TaskEnvelope = {
-			id: `env-${this.now().toString(36)}`,
+			id: `env-${createdAt.toString(36)}`,
 			chatKey,
 			goal: plan.goal.slice(0, 200),
 			families: [...families],
 			pathPrefixes: prefixes,
 			workspaceRoot,
 			verificationCommands: plan.verificationCommands?.slice(),
-			createdAt: this.now(),
-			expires: this.now() + this.ttlMs,
+			createdAt,
+			expires: createdAt + Math.min(this.ttlMs, MAX_ENVELOPE_LIFETIME_MS),
 			hits: 0,
 		};
 		this.envelopes.set(chatKey, envelope);
+		this.burnNotes.delete(chatKey);
 		log.info("[approval-envelope] registered", { chatKey, goal: envelope.goal, families: envelope.families, prefixes: envelope.pathPrefixes });
 		return envelope;
 	}
@@ -128,7 +169,24 @@ export class ApprovalEnvelopes {
 	 */
 	allows(chatKey: string, command: string, cwd: string, risk: RiskAssessment): TaskEnvelope | undefined {
 		const envelope = this.envelopes.get(chatKey);
-		if (!envelope || envelope.expires <= this.now()) return undefined;
+		if (!envelope) return undefined;
+		// BRD-050 R4：任务绑定生命周期判定先于过期判定——任务活跃 = 信封随任务活着，
+		// 静默 >TTL 的长任务不因「中途无命中撞过期早退」而丢信封（续期在命中结算时落定）。
+		const probe = this.taskActive?.(chatKey);
+		if (probe === false) {
+			// 会话无在途编码任务：终态已到而 end() 未达（异常路径/迟到批准）→ 即焚（fail-closed 自愈）。
+			this.envelopes.delete(chatKey);
+			this.noteBurn(chatKey, `任务信封「${envelope.goal}」已随任务结束焚毁，自动放行终止。`);
+			log.info("[approval-envelope] burned (task inactive)", { chatKey, goal: envelope.goal, hits: envelope.hits });
+			return undefined;
+		}
+		if (probe === true) {
+			// 绝对总寿命硬封顶（自注册起 ≤4h，与活跃与否无关）。
+			if (this.now() >= envelope.createdAt + MAX_ENVELOPE_LIFETIME_MS) return undefined;
+		} else if (envelope.expires <= this.now()) {
+			// 未注入探针：现状行为（仅 TTL）。
+			return undefined;
+		}
 		if (requiresIndividualApproval(risk) || risk.risk === "high") return undefined;
 		if (path.resolve(cwd) !== path.resolve(envelope.workspaceRoot)) return undefined;
 		const segments = parseCommandSegments(command);
@@ -171,6 +229,19 @@ export class ApprovalEnvelopes {
 				if (!pathAllowed(token)) return undefined;
 			}
 		}
+		// BRD-050 R4：命中上限（达上限失效回退逐条审批）。
+		if (envelope.hits >= MAX_ENVELOPE_HITS) {
+			this.envelopes.delete(chatKey);
+			this.noteBurn(chatKey, `任务信封「${envelope.goal}」已达 ${MAX_ENVELOPE_HITS} 次自动放行上限，已失效；后续命令恢复逐条审批。`);
+			log.warn("[approval-envelope] hit cap reached — envelope burned", { chatKey, goal: envelope.goal, hits: envelope.hits });
+			return undefined;
+		}
+		// BRD-050 R4：命中顺延（任务活跃；绝对总寿命封顶）——命中结算时点落定，先校验后顺延
+		//（校验失败的探测命令不续命）。
+		if (probe === true) {
+			const renewed = Math.min(this.now() + this.ttlMs, envelope.createdAt + MAX_ENVELOPE_LIFETIME_MS);
+			if (renewed > envelope.expires) envelope.expires = renewed;
+		}
 		envelope.hits++;
 		log.info("[approval-envelope] auto-allow", { chatKey, command: command.slice(0, 120), segments: segments.length, hits: envelope.hits });
 		return envelope;
@@ -182,16 +253,19 @@ export class ApprovalEnvelopes {
 	registerOrca(chatKey: string, plan: { goal: string; families: string[] }): OrcaTaskEnvelope | undefined {
 		const families = [...new Set(plan.families.filter((f) => ORCA_ENVELOPE_FAMILIES.has(f)))].slice(0, MAX_FAMILIES);
 		if (!families.length) return undefined;
+		// R4：命中上限对 bash 信封同护栏（总寿命防御性封顶；orca 无活跃探针——worker 域不同）。
+		const createdAt = this.now();
 		const envelope: OrcaTaskEnvelope = {
-			id: `orcaenv-${this.now().toString(36)}`,
+			id: `orcaenv-${createdAt.toString(36)}`,
 			chatKey,
 			goal: plan.goal.slice(0, 200),
 			families,
-			createdAt: this.now(),
-			expires: this.now() + this.ttlMs,
+			createdAt,
+			expires: createdAt + Math.min(this.ttlMs, MAX_ENVELOPE_LIFETIME_MS),
 			hits: 0,
 		};
 		this.orcaEnvelopes.set(chatKey, envelope);
+		this.burnNotes.delete(chatKey);
 		log.info("[approval-envelope] orca registered", { chatKey, goal: envelope.goal, families: envelope.families });
 		return envelope;
 	}
@@ -208,6 +282,13 @@ export class ApprovalEnvelopes {
 		if (!envelope || envelope.expires <= this.now()) return undefined;
 		if (!ORCA_ENVELOPE_FAMILIES.has(subcommand)) return undefined;
 		if (!envelope.families.includes(subcommand)) return undefined;
+		// BRD-050 R4：命中上限同护栏（达上限失效回退逐条审批）。
+		if (envelope.hits >= MAX_ENVELOPE_HITS) {
+			this.orcaEnvelopes.delete(chatKey);
+			this.noteBurn(chatKey, `Orca 派发信封「${envelope.goal}」已达 ${MAX_ENVELOPE_HITS} 次自动放行上限，已失效；后续 orca 变更恢复逐条审批。`);
+			log.warn("[approval-envelope] orca hit cap reached — envelope burned", { chatKey, goal: envelope.goal, hits: envelope.hits });
+			return undefined;
+		}
 		envelope.hits++;
 		log.info("[approval-envelope] orca auto-allow", { chatKey, subcommand, hits: envelope.hits });
 		return envelope;
@@ -227,11 +308,24 @@ export class ApprovalEnvelopes {
 		return had;
 	}
 
-	/** 活信封（/status 展示）。 */
+	/**
+	 * 活信封（/status 展示与 approvedChecksFor 消费）——探针感知与 allows 同口径：
+	 * 任务活跃期内视为生效（真实边界 = 绝对总寿命 4h），不因静默期 TTL 过点误报失效。
+	 */
 	active(chatKey: string): TaskEnvelope | undefined {
 		const envelope = this.envelopes.get(chatKey);
-		if (!envelope || envelope.expires <= this.now()) return undefined;
-		return envelope;
+		if (!envelope) return undefined;
+		const probe = this.taskActive?.(chatKey);
+		if (probe === false) return undefined;
+		if (probe === true) return this.now() < envelope.createdAt + MAX_ENVELOPE_LIFETIME_MS ? envelope : undefined;
+		return envelope.expires > this.now() ? envelope : undefined;
+	}
+
+	/** R4：有效失效时刻（探针活跃 = min(now+TTL, createdAt+4h)；否则 expires）——describe 展示用。 */
+	private effectiveExpiry(chatKey: string, envelope: TaskEnvelope): number {
+		return this.taskActive?.(chatKey)
+			? Math.min(this.now() + this.ttlMs, envelope.createdAt + MAX_ENVELOPE_LIFETIME_MS)
+			: envelope.expires;
 	}
 
 	/** 任务结束（委派完成/失败）即失效。 */
@@ -252,13 +346,19 @@ export class ApprovalEnvelopes {
 		const parts: string[] = [];
 		const envelope = this.active(chatKey);
 		if (envelope) {
-			const remaining = Math.max(0, Math.round((envelope.expires - this.now()) / 1000));
+			const remaining = Math.max(0, Math.round((this.effectiveExpiry(chatKey, envelope) - this.now()) / 1000));
 			parts.push(`任务信封「${envelope.goal}」生效中（族：${envelope.families.join("、")}；命中 ${envelope.hits} 次；${remaining} 秒后失效）`);
 		}
 		const orca = this.activeOrca(chatKey);
 		if (orca) {
 			const remaining = Math.max(0, Math.round((orca.expires - this.now()) / 1000));
 			parts.push(`Orca 派发信封「${orca.goal}」生效中（族：${orca.families.join("、")}；命中 ${orca.hits} 次；${remaining} 秒后失效）`);
+		}
+		// BRD-050 R4：焚毁/达上限说明展示窗口（10min 内可见一次；过窗惰性清理）。
+		const burn = this.burnNotes.get(chatKey);
+		if (burn) {
+			if (this.now() - burn.at < BURN_NOTE_TTL_MS) parts.push(burn.note);
+			else this.burnNotes.delete(chatKey);
 		}
 		return parts.length ? parts.join("\n") : undefined;
 	}

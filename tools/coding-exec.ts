@@ -204,7 +204,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 				break;
 			case "denied":
 				emit(`DENIED: 用户取消了该命令的审批（/deny），未执行。可改用更安全的等价方案，或向用户说明后换方案。`);
-				return { exitCode: 1, terminal: "denied_user", reason: "用户拒绝了该命令的审批（/deny），未执行。" };
+				return { exitCode: 1, terminal: "denied_user", reason: `用户拒绝了该命令的审批（/deny），未执行。${outcome.reason ?? ""}` };
 			case "expired":
 				emit(`DENIED: 审批等待超时自动取消，未执行。请告知用户该步骤未获批准，改用只读方案或等用户确认后重试。`);
 				return { exitCode: 1, terminal: "denied_user", reason: "审批等待超时自动取消，未执行（该命令未获批准）。" };

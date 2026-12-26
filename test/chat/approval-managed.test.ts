@@ -139,7 +139,7 @@ test("§3.1 并存 旧→新（command→managed）：①迟到裸 approve 多�
 	const bare = (await fx.box.handleText(meta, "/approve")) ?? "";
 	assert.match(bare, /当前有 2 项待批/);
 	assert.match(bare, /managed_action_b/, "清单含受管项摘要");
-	assert.match(bare, /受管操作只认显式审批 ID/, "附显式 ID 指引");
+	assert.match(bare, /受管操作须显式带编号或审批 ID/, "附显式 ID 指引");
 	assert.equal(executionsB, 0);
 	// ②（O-1）：quote 卡 A 正文再发裸 /approve —— 与 ① 同判（quote 正文与新 msgid 不作归属证据）
 	const quote = (await fx.box.handleText(meta, `${cardA.slice(0, 60)}\n/approve`)) ?? "";
@@ -165,7 +165,7 @@ test("§3.1 并存 新→旧（managed→script）：①迟到裸 approve 多待
 	// ①迟到裸 /approve：多待批 → 带编号清单（受管项附显式 ID 指引），不结算
 	const listing = (await fx.box.handleText(meta, "/approve")) ?? "";
 	assert.match(listing, /当前有 2 项待批/);
-	assert.match(listing, /受管操作只认显式审批 ID/);
+	assert.match(listing, /受管操作须显式带编号或审批 ID/);
 	assert.equal(executionsA, 0);
 	assert.equal(fx.calls.filter((cmd) => cmd === "echo hi").length, 0, "①不结算");
 	// ②A 显式 ID：受管执行恰 1

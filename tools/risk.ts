@@ -581,6 +581,37 @@ export async function impactPreview(command: string, cwd: string, deps: ImpactDe
 	}
 }
 
+/**
+ * BRD-050 R3：脚本级语义风险预览（kind === "script" 审批卡）——纯静态分析，不执行脚本。
+ * - 逐行（跳过空行/注释行）parseCommandSegments 聚合 assessRisk 取最高档；
+ * - 删除/移动行复用 impactPreview（trash 可恢复性标注与命令卡同源单点）逐行汇总（≤3 行）；
+ * - 含动态变量拼接（$var/${..}/反引号/$( )）无法静态展开 → 诚实标注「含动态路径」
+ *   （fail-closed：不因解析不出目标而虚报低风险）。
+ * opts.preview=false（非本地后端）跳过逐行影响预览（保留风险档与动态路径标注）。
+ */
+export async function assessScriptRisk(
+	script: string, cwd: string, deps: ImpactDeps = {}, opts: { preview?: boolean } = {},
+): Promise<{ risk: RiskAssessment; impact?: string }> {
+	const lines = script.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+	const risk = assessRisk(lines.flatMap((line) => parseCommandSegments(line)));
+	if (risk.risk === "low") return { risk, impact: undefined };
+	const preview = opts.preview !== false;
+	const impacts: string[] = [];
+	for (const line of lines) {
+		if (impacts.length >= 3) break;
+		const exec = parseCommandSegments(line)[0]?.exec;
+		if (!exec || (!DELETE_PROGRAMS.has(exec) && exec !== "mv" && exec !== "cp")) continue;
+		try {
+			const text = preview ? await impactPreview(line, cwd, deps) : undefined;
+			if (text) impacts.push(text);
+		} catch { /* 单行预览失败不阻断整体（动态行已另行标注） */ }
+	}
+	const parts: string[] = [];
+	if (impacts.length) parts.push(impacts.join("；"));
+	if (/\$[\w{(]|`/.test(script)) parts.push("含动态路径（变量/子命令拼接），静态预览不完整，请核对脚本正文");
+	return { risk, impact: parts.length ? parts.join("；") : undefined };
+}
+
 /** 删除类判定（自动放行的硬排除：信封/规则永不覆盖删除类）。 */
 export function isDeletionClass(risk: RiskAssessment): boolean {
 	return risk.destructive === true || risk.category === "delete";

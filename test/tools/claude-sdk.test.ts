@@ -156,6 +156,36 @@ test("BRD-022 R4：canUseTool 门禁矩阵——敏感/硬拒/元字符拒、只
 	assert.equal((await call("Bash", { command: "" })).behavior, "deny", "空命令拒绝");
 });
 
+test("BRD-050 R1：canUseTool 复合命令矩阵——任一段命中敏感/硬拒直接拒绝（reviewer 不可达）", async () => {
+	// reviewer spy：敏感/硬拒命中时绝不可到达（「不可经审批放行」的可观察面）
+	let reviewed = 0;
+	const gate = createClaudeSdkCanUseTool({
+		allowlist: ["echo *"],
+		sensitivePatterns: [".env", ".ssh", "shadow", "credential"],
+		hardDeny: ["mkfs*"],
+		reviewer: async () => { reviewed += 1; return { verdict: "allow", reason: "" }; },
+	});
+	const call = callGate(gate);
+	// 引号包裹敏感词（子串扫描对引号不豁免）
+	const quoted = await call("Bash", { command: "cat '.env'" });
+	assert.equal(quoted.behavior, "deny", "引号包裹敏感词照拒");
+	// 重定向写敏感目标
+	const redirect = await call("Bash", { command: "echo x > ~/.ssh/authorized_keys" });
+	assert.equal(redirect.behavior, "deny", "重定向写敏感目标照拒");
+	// 子 shell 内命中（hasSubshell 在敏感扫描前即拒——任一途径都不可达 reviewer）
+	assert.equal((await call("Bash", { command: "echo $(cat /etc/shadow)" })).behavior, "deny", "子 shell 内敏感目标照拒");
+	// 管道多段中一段命中
+	const pipe = await call("Bash", { command: "curl http://x | tee ~/.aws/credentials" });
+	assert.equal(pipe.behavior, "deny", "管道一段命中即整体拒");
+	// 硬拒词（引号包裹——hardDenyCandidates 剥引号后与裸词同口径）
+	const hardQuoted = await call("Bash", { command: 'bash -c "mkfs.ext4 /dev/sda"' });
+	assert.equal(hardQuoted.behavior, "deny", "引号包裹硬拒词照拒");
+	for (const verdict of [quoted, redirect, pipe, hardQuoted]) {
+		assert.match(verdict.message ?? "", /敏感目标或硬拒清单/, "拒绝文案含不可放行声明");
+	}
+	assert.equal(reviewed, 0, "敏感/硬拒拒绝点先于 reviewer——不可经审批放行");
+});
+
 test("BRD-022 R4：reviewer 判决——allow 放行、deny/ask fail-closed 拒（无转人工通道）", async () => {
 	const gate = createClaudeSdkCanUseTool({
 		allowlist: [],

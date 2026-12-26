@@ -63,6 +63,8 @@ export interface ChatRouterDeps {
 	toolset: ChatToolset;
 	/** BRD-034：引擎交互澄清服务。 */
 	clarify: ClarifyService;
+	/** BRD-051 R3：/steer 转向指令缓冲（serve 单实例；缺省不注入零转向面）。 */
+	steerBuffer?: import("../chat/steer-buffer.ts").SteerBuffer;
 	/** BRD-040：在途编码注册表与主动推送回调。 */
 	codingTracker: ActiveCodingTracker;
 	codingPush?: (chatKey: string, text: string) => Promise<void>;
@@ -86,6 +88,7 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		config, runtime, appVersion, client, emitHook, approvalGate, approvalEnvelopes, approvalRules,
 		registerWorkspace, workOrders, selfRepair, corrections, skillReflection, skillEvolution, taskReflection,
 		shellTaskStore, memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
+		steerBuffer,
 		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, trashStatus, resolveAttachmentImage,
 	} = deps;
 	return new ChatRouter({
@@ -167,6 +170,10 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 				shellTaskStore,
 				// BRD-034：引擎交互澄清（ask_user 卡片 + 同步等待；无推送通道时服务自报不可用）。
 				clarify,
+				// BRD-051 R3：/steer 转向指令缓冲（编码子会话工具/修复边界消费）。
+				steerBuffer,
+				// BRD-051 R4：任务工作单编排器（propose_plan mode=workorder 动态检查点工作单）。
+				workOrders,
 				// BRD-040 R1/R7：在途编码任务实时注册表 + 后台主动推送回调。
 				codingTracker,
 				codingPush,

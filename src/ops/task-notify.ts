@@ -3,19 +3,21 @@
  *
  * - 各任务域终态结算点（编码宿主验收 / shell_task 单终态写入 / workflow 运行终态 /
  *   后台作业退出）在「会话回注恒有」之外追加可选推送；宿主固定文案，不经模型。
- * - `task.notifyEnabled` 缺省 false（fail-closed opt-in；off = 现状逐字节一致零推送）。
+ * - `task.notifyEnabled` 缺省 false。关闭时仅保留本地摘要，零推送。
  * - 推送目标：发起单聊（originChatKey 的 :u: 用户）→ task.notifyChatid → wecom.notifyChatid
  *   （仿 orca.bridgeNotifyChatid 回落先例）。
  * - 双通道去重：同一终态只推一次（进程内 key 去重，有界 FIFO；终态单写点先落定者胜
  *   + 本层幂等双保险，复用 BRD-029 onTerminal「同终态重放只计一次」模式）。
  * - 推送失败不阻塞终态结算、不重试轰炸（单次尝试 + warn 日志；去重键在尝试前标 seen——
- *   同一终态绝不再推第二次，失败也不重试，克制口径同桥「失败不标 seen」的意图）。
+ *   同一终态绝不再推第二次，失败可从 /tasks missed 查回）。
  * - 脱敏纪律：label/keyline 由调用方提供已脱敏摘要（终态徽章 + 目标标签 + 关键数值
  *   一行 + 续查指引）；本层不承载命令原文/脚本/完整输出/临时路径。
  */
 import { log } from "../infra/logger.ts";
 import type { AppConfig } from "../config/config.ts";
 import { ICON } from "../chat/ui.ts";
+import { TaskHistory } from "./task-history.ts";
+import { redactText } from "../infra/redact.ts";
 
 /** 进程内去重键上限（超限按插入序淘汰最旧；与 approval-stats 同款有界账本形态）。 */
 const DEDUP_CAP = 512;
@@ -23,6 +25,7 @@ const DEDUP_CAP = 512;
 export type TaskNotifyDomain = "coding" | "shell" | "workflow" | "job";
 
 export interface TaskNotifyEvent {
+	failed?: boolean;
 	domain: TaskNotifyDomain;
 	/** 去重键（同一终态只推一次；通常 = 记录 id + 终态值）。 */
 	key: string;
@@ -65,31 +68,42 @@ export function scrubTaskText(text: string, stateDir?: string): string {
 
 /** 终态离线推送服务（进程级单例注入各域终态结算点；fail-open——任何异常不外抛）。 */
 export class TaskNotify {
+	readonly history: TaskHistory;
 	private readonly deps: TaskNotifyDeps;
 	private readonly seen = new Set<string>();
 	private readonly order: string[] = [];
 
 	constructor(deps: TaskNotifyDeps) {
 		this.deps = deps;
+		this.history = new TaskHistory(deps.config.stateDir, text => this.clean(text));
 	}
 
-	/** R2 关闭态零推送（off = 现状逐字节一致）；开启后按目标链解析推送，失败仅日志。 */
+	private clean(text: string): string {
+		return scrubTaskText(redactText(text), this.deps.config.stateDir);
+	}
+
+	/** 推送开关仅控制投递，关闭时仍可主动查阅结果。 */
 	async notify(evt: TaskNotifyEvent): Promise<void> {
 		try {
-			if (!this.deps.config.task.notifyEnabled) return;
-			if (this.seen.has(evt.key)) return;
-			this.markSeen(evt.key);
+			const enabled = this.deps.config.task.notifyEnabled;
+			if (enabled && this.seen.has(evt.key)) return;
 			const dest = this.resolveTarget(evt);
+			const id = evt.key.split(":")[1] ?? evt.key;
+			this.history.record(evt.originChatKey, {
+				id, domain: evt.domain, label: evt.label, result: evt.keyline, failed: evt.failed ?? false,
+			}, !enabled ? "disabled" : dest && this.deps.push ? "sending" : "not_sent");
+			if (!enabled) return;
+			this.markSeen(evt.key);
 			if (!dest || !this.deps.push) {
 				log.info("[task-notify] 无推送目标或通道，跳过（终态已结算）", { domain: evt.domain, key: evt.key.slice(0, 48) });
 				return;
 			}
-			const text = `${scrubTaskText(evt.badge, this.deps.config.stateDir)} ${scrubTaskText(evt.label, this.deps.config.stateDir)}\n${scrubTaskText(evt.keyline, this.deps.config.stateDir)}\n续查：/tasks（只读聚合全部在途任务）`;
+			const text = `${this.clean(evt.badge)} ${this.clean(evt.label)}\n${this.clean(evt.keyline)}\n续查：/tasks show ${id}`;
 			try {
 				await this.deps.push(dest, text);
+				this.history.settle(evt.originChatKey, id, "delivered");
 			} catch (err) {
-				// 推送失败不阻塞终态结算、不重试轰炸（与桥「失败不标 seen」同口径的克制：
-				// 同终态再次触发仍可送达，但绝不主动重试）。
+				this.history.settle(evt.originChatKey, id, "failed");
 				log.warn("[task-notify] 终态推送失败（不阻塞结算）:", (err as Error).message);
 			}
 		} catch (err) {

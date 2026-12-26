@@ -3,7 +3,8 @@ import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { sameExecutionSnapshot, snapshotInvalidReason, type ExecutionSnapshot } from "../../tools/coding-backend.ts";
-import { assessRisk, captureVerdict, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
+import { assessRisk, assessScriptRisk, captureVerdict, impactPreview, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval, requiresIndividualForPending } from "../../tools/risk.ts";
+import { lineChangeStats } from "./line-diff.ts";
 import type { TrashCtx } from "../infra/trash.ts";
 import { log } from "../infra/logger.ts";
 import { ICON, RISK } from "./ui.ts";
@@ -40,10 +41,13 @@ import {
 	type WaitOutcome,
 } from "./approval-cards.ts";
 import { ApprovalStore, isRecoverableApproval } from "./approval-store.ts";
+import { redactText } from "../infra/redact.ts";
+import { scrubTaskText } from "../ops/task-notify.ts";
 import { WaiterTracker } from "./approval-waiter.ts";
 import { executePending, maybeSuggestRule, runScriptRepair } from "./approval-exec.ts";
 
 interface ApprovalRequest {
+	authorizationOnly?: boolean;
 	kind?: PendingKind; goal?: string; why?: string; mode?: "ro" | "rw"; card?: string; ttlMs?: number;
 	snapshot?: ExecutionSnapshot; verdict?: "allow" | "deny" | "ask";
 	plan?: WorkspaceTaskPlan;
@@ -68,6 +72,22 @@ function trashPreviewDeps(trash: TrashCtx | undefined): { verdict: (absPath: str
 		verdict: (absPath) => captureVerdict(absPath, { roots, enabled: true, retentionDays: config.retentionDays, stateDir }),
 		retentionDays: config.retentionDays,
 	};
+}
+
+/**
+ * BRD-050 R3：脚本修订增量描述（superseded 卡）——同一 chatKey 新脚本替换未结算旧脚本时，
+ * 让用户看清「改了什么」而不必逐行对比两版脚本：
+ * - 变更行 ≤20 行且变更占比 ≤50% → 内联行级 diff（-/+ 行，computeLineDiff 同源 skill-evolution）；
+ * - 否则只给变更行数（完整脚本恒在卡内保留，绝不摘要省略正文）。
+ */
+function describeScriptRevision(before: string, after: string): string {
+	const stats = lineChangeStats(before, after);
+	const changed = stats.removed + stats.added;
+	const total = stats.unchanged + changed;
+	if (changed > 20 || (total > 0 && changed / total > 0.5)) {
+		return `\n\n${ICON.note} 修订规模：新增 ${stats.added} 行 / 删除 ${stats.removed} 行，请审阅下方完整脚本。`;
+	}
+	return `\n\n${ICON.note} 修订增量（+${stats.added} 行 / -${stats.removed} 行）：\n${stats.ops.join("\n")}`;
 }
 
 
@@ -145,7 +165,7 @@ export class ApprovalGate {
 	private claim(pendings: PendingCommand[]): boolean {
 		for (const pending of pendings) {
 			this.removePending(pending);
-			if (pending.kind !== "managed") this.claimed.add(pending);
+			if (pending.kind !== "managed" && !pending.authorizationOnly) this.claimed.add(pending);
 		}
 		if (this.persistPendings() || pendings.every((pending) => pending.kind === "managed")) return true;
 		for (const pending of pendings) {
@@ -155,13 +175,13 @@ export class ApprovalGate {
 		return false;
 	}
 
-	private emit(chatKey: string, kind: ApprovalOutcomeEvent["kind"], pending: PendingCommand, result?: string, execution?: ExecutedReply): void {
+	private emit(chatKey: string, kind: ApprovalOutcomeEvent["kind"], pending: PendingCommand, result?: string, execution?: ExecutedReply, denyReason?: string): void {
 		this.store.recordHistory(chatKey, kind, pending.command);
 		this.store.rememberSettledId(chatKey, pending.approvalId, kind);
 		if (pending.quiet) return;
 		try {
 			this.options.onOutcome?.({
-				chatKey, kind, pendingKind: pending.kind,
+				chatKey, kind, pendingKind: pending.kind, denyReason,
 				command: pending.command.slice(0, 160), result: result?.slice(0, 1500),
 				exitCode: execution?.exitCode, terminal: execution?.terminal,
 			});
@@ -193,7 +213,7 @@ export class ApprovalGate {
 		if (this.summaryTimers.has(chatKey)) return;
 		const timer = setTimeout(() => {
 			this.summaryTimers.delete(chatKey);
-			const commands = this.pendingsOf(chatKey).filter((p) => p.kind === "command" && p.expires > this.now());
+			const commands = this.pendingsOf(chatKey).filter((p) => p.kind === "command" && !p.authorizationOnly && p.expires > this.now());
 			if (!commands.some((p) => p.pushedAt === undefined)) return;
 			const remaining = this.options.telemetry?.nextCardDelay?.(chatKey) ?? 0;
 			if (remaining > 0) {
@@ -237,6 +257,18 @@ export class ApprovalGate {
 		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
 	}
 
+	/**
+	 * BRD-050 R3：脚本卡语义风险预览——tools/risk.ts assessScriptRisk 单点
+	 * （逐行静态聚合最高档 + 删除/移动行影响预览 + 动态路径诚实标注）。
+	 * 非本地后端不逐行展开影响预览（cwd 语义不适用），保留风险档与动态标注。
+	 */
+	private async assessScriptPendingRisk(script: string, snapshot?: ExecutionSnapshot): Promise<{ risk: PendingCommand["risk"]; impact?: string }> {
+		const local = !snapshot || snapshot.backend === "local";
+		const trashDeps = trashPreviewDeps(this.options.trash);
+		const { risk, impact } = await assessScriptRisk(script, snapshot?.cwd ?? this.options.stateDir, trashDeps ? { trashVerdict: trashDeps.verdict, trashRetentionDays: trashDeps.retentionDays } : undefined, { preview: local });
+		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
+	}
+
 	/** R8.3：重启恢复（serve 启动时调用一次）。 */
 	restorePersisted(): ReturnType<ApprovalStore["restorePendings"]> {
 		const result = this.store.restorePendings(this.seqCounters, (p) => this.insertPending(p));
@@ -246,6 +278,20 @@ export class ApprovalGate {
 	}
 
 	/* ---------------- 请求入口 ---------------- */
+
+	hasPendingCommand(chatKey: string, command: string): boolean {
+		return this.pendingsOf(chatKey).some(p => p.expires > this.now() && !p.authorizationOnly && p.command === command);
+	}
+
+	pendingActions(chatKey: string) {
+		const now = this.now();
+		return this.pendingsOf(chatKey).filter(p => p.expires > now).map(p => ({
+			seq: p.seq, kind: p.kind, expires: p.expires, risk: p.risk?.risk,
+			// 2026-12-26 修复「先截断后脱敏」：长 tmpdir 路径在 slice 处被切掉 /tmp/ 标记后，
+			// 下游 scrub 不命中、路径片段以原文进卡面/收件箱摘要——先脱敏再截断（BRD-051 §4 红线）。
+			title: scrubTaskText(redactText(p.goal ?? p.command), this.options.stateDir).slice(0, 80),
+		}));
+	}
 
 	async request(meta: ApprovalMessage, command: string, opts?: ApprovalRequest): Promise<string | null> {
 		return this.submit(meta, command, opts);
@@ -262,7 +308,7 @@ export class ApprovalGate {
 		}
 		if (kind === "mount") {
 			if (this.options.mountGranted?.(normalized, meta.chatKey, opts?.mountWorkspaceRoot, opts?.mode)) return null;
-		} else if (!requiresIndividualForPending(kind, normalized)
+		} else if (!opts?.authorizationOnly && !requiresIndividualForPending(kind, normalized)
 			&& this.store.scopeGranted(meta.chatKey, kind, normalized, opts?.snapshot)) return null;
 
 		await this.sweep();
@@ -270,8 +316,10 @@ export class ApprovalGate {
 		// 先完成异步风险评估，再做去重/淘汰/入队，防止并发请求跨 await 竞态写入重复项。
 		let risk: PendingCommand["risk"];
 		let impact: string | undefined;
-		if (kind === "command") {
-			({ risk, impact } = await this.assessPendingRisk(normalized, opts?.snapshot));
+		if ((kind === "command" || kind === "script") && !opts?.authorizationOnly) {
+			({ risk, impact } = kind === "script"
+				? await this.assessScriptPendingRisk(normalized, opts?.snapshot)
+				: await this.assessPendingRisk(normalized, opts?.snapshot));
 		}
 
 		if (this.closing) return `${ICON.warn} 审批服务正在关闭，请重试。`;
@@ -286,12 +334,17 @@ export class ApprovalGate {
 				this.settleWithoutRun(existing, "superseded");
 				const oldLabel = existing.kind === "script" ? "脚本" : existing.kind === "task" ? "任务工作单" : existing.kind === "repair" ? "自修发布" : "任务计划";
 				supersededNote = `${ICON.note} 注意：此审批卡已替换你之前的待批请求（${oldLabel} #${existing.seq}），旧请求不会执行。`;
+				// BRD-050 R3：脚本修订增量——让用户看到「改了什么」，不必对比两版全文。
+				if (kind === "script" && existing.command !== normalized) {
+					supersededNote += describeScriptRevision(existing.command, normalized);
+				}
 			}
 		} else {
 			const duplicate = kind === "managed"
 				? this.pendingsOf(meta.chatKey).find((p) => p.kind === "managed" && !!opts?.approvalId && p.approvalId === opts.approvalId)
 				: this.pendingsOf(meta.chatKey).find((p) => p.kind === kind && p.command === normalized && p.mode === opts?.mode
-					&& p.mountWorkspaceRoot === opts?.mountWorkspaceRoot && sameExecutionSnapshot(p.snapshot, opts?.snapshot));
+					&& p.authorizationOnly === opts?.authorizationOnly && p.mountWorkspaceRoot === opts?.mountWorkspaceRoot && sameExecutionSnapshot(p.snapshot, opts?.snapshot));
+			if (duplicate && opts?.authorizationOnly) return "相同授权正在等待确认。";
 			if (duplicate) {
 				duplicate.expires = now + ttlMs;
 				onPending?.(duplicate);
@@ -316,7 +369,7 @@ export class ApprovalGate {
 			command: normalized, kind, mode: opts?.mode, mountWorkspaceRoot: opts?.mountWorkspaceRoot,
 			expires: now + ttlMs, createdAt: now, ttlMs,
 			goal: opts?.goal, extensions: 0,
-			risk, impact, snapshot: opts?.snapshot, verdict: opts?.verdict,
+			risk, impact, authorizationOnly: opts?.authorizationOnly, snapshot: opts?.snapshot, verdict: opts?.verdict,
 			plan: opts?.plan,
 			approvalId: opts?.approvalId ?? randomUUID(),
 			executeManaged: opts?.executeManaged,
@@ -334,7 +387,7 @@ export class ApprovalGate {
 		if (supersededNote || evictedNote) supersededNote = [supersededNote, evictedNote].filter(Boolean).join("\n");
 		const sandboxNote = this.options.sandboxNote?.();
 		if (this.options.push) {
-			if (kind === "command" && !opts?.card) {
+			if (kind === "command" && !opts?.card && !opts?.authorizationOnly) {
 				const rateDelay = this.options.telemetry?.nextCardDelay?.(meta.chatKey) ?? 0;
 				const mergeWindow = existing.some((p) => p.kind === "command" && p.pushedAt !== undefined && now - p.pushedAt < SUMMARY_MERGE_WINDOW_MS);
 				if (rateDelay > 0 || mergeWindow || this.summaryTimers.has(meta.chatKey)) {
@@ -355,12 +408,13 @@ export class ApprovalGate {
 
 	/** BRD-014 R2：同步等待（in-turn wait）。 */
 	async requestAndWait(meta: ApprovalMessage, command: string, opts?: {
-		why?: string; snapshot?: ExecutionSnapshot; signal?: AbortSignal;
+		why?: string; snapshot?: ExecutionSnapshot; signal?: AbortSignal; authorizationOnly?: boolean;
 		suspend?: () => void; resume?: () => void;
 	}): Promise<WaitOutcome> {
 		if (opts?.signal?.aborted) return { status: "aborted" };
+		if (opts?.authorizationOnly && !this.options.push) return { status: "fallback", receipt: "无审批通道" };
 		let waiting: Promise<WaitOutcome> | undefined;
-		const cardText = await this.submit(meta, command, { why: opts?.why, snapshot: opts?.snapshot }, (pending) => {
+		const cardText = await this.submit(meta, command, { why: opts?.why, snapshot: opts?.snapshot, authorizationOnly: opts?.authorizationOnly }, (pending) => {
 			waiting = this.waiters.attach(pending, {
 				signal: opts?.signal,
 				suspend: opts?.suspend,
@@ -372,8 +426,10 @@ export class ApprovalGate {
 				},
 				onExpire: () => this.settleExpired(pending),
 			});
+			if (!waiting && opts?.authorizationOnly) this.removePending(pending);
 		});
 		if (waiting) return waiting;
+		if (opts?.authorizationOnly) return { status: "fallback", receipt: cardText };
 		if (opts?.signal?.aborted) return { status: "aborted" };
 		return cardText === null ? { status: "granted" } : { status: "fallback", receipt: cardText };
 	}
@@ -409,6 +465,7 @@ export class ApprovalGate {
 		const card = [
 			`${ICON.warn} ${context?.title ?? "脚本单次执行"}（#${pending.seq}）`,
 			formatApprovalCommand(pending.command),
+			`/approve ${pending.seq} · /deny ${pending.seq}`,
 			...(context?.checks ? [`验收规则\n${JSON.stringify(context.checks)}`] : []),
 			"本次会在宿主执行完整脚本。脚本可能读写文件、启动进程或访问网络，请核对内容和影响。",
 			`批准本次 /approve ${approvalId}\n拒绝 /deny ${approvalId}\n${Math.round(ttlMs / 1000)} 秒内有效。`,
@@ -429,8 +486,9 @@ export class ApprovalGate {
 	async handleText(meta: ApprovalMessage, text: string): Promise<string | null> {
 		const lines = text.trim().split("\n").map((line) => line.trim()).filter(Boolean);
 		const lastLine = lines[lines.length - 1] ?? "";
-		const input = /^\/(approve|deny|approvals|undo)\b/i.test(lastLine) ? lastLine : text.trim();
+		const input = /^(?:\/deny\b|0\s)/i.test(text.trim()) ? text.trim() : /^\/(approve|deny|approvals|undo)\b/i.test(lastLine) ? lastLine : text.trim();
 		if (!this.options.isAllowed(meta)) return null;
+		if (/^0\s+\S/.test(input) && this.pendingCount(meta.chatKey)) return this.handleDeny(meta, input.slice(1).trim(), true);
 		if (/^[120]$/.test(input)) {
 			const list = this.pendingsOf(meta.chatKey);
 			if (!list.length) return null;
@@ -468,40 +526,36 @@ export class ApprovalGate {
 			const t = token.toLowerCase();
 			if (t === "session") { scope = "session"; continue; }
 			if (t === "always") { scope = "always"; continue; }
-			if (/^\d+$/.test(t)) { number = Number(t); continue; }
-			if (APPROVAL_ID_RE.test(t)) { approvalId = t; continue; }
+			if (/^\d+$/.test(t) && number === undefined) { number = Number(t); continue; }
+			if (APPROVAL_ID_RE.test(t) && !approvalId) { approvalId = t; continue; }
 			return `${ICON.info} 用法：/approve [编号] [session|always]、/approve <审批 ID>、/approve all、/approve later [30m]、/approve rule。`;
 		}
+		if (approvalId && number !== undefined) return "请只指定一个审批编号或 ID。";
 		if (approvalId) return this.decideById(meta, approvalId, scope, false);
 		const list = this.pendingsOf(meta.chatKey);
 		if (number !== undefined) {
 			const pending = list.find((p) => p.seq === number);
-			return pending ? this.decideSingle(meta, pending, scope) : this.missReply(meta.chatKey, number);
+			return pending ? this.decideSingle(meta, pending, scope, true) : this.missReply(meta.chatKey, number);
 		}
 		if (list.length === 1) return this.decideSingle(meta, list[0]!, scope);
 		if (!list.length) return this.missReply(meta.chatKey);
 		const lines = list.map((p) => `#${p.seq} ${p.risk?.risk === "high" ? RISK.high : p.risk?.risk === "medium" ? RISK.medium : RISK.low} \`${p.command.replaceAll("`", "'").slice(0, 100)}\`${p.kind === "managed" && p.approvalId ? `（需 /approve ${p.approvalId}）` : ""}`).join("\n");
-		const managedNote = list.some((p) => p.kind === "managed") ? "\n受管操作只认显式审批 ID（裸 /approve 与编号均不结算）。" : "";
+		const managedNote = list.some((p) => p.kind === "managed") ? "\n受管操作须显式带编号或审批 ID。" : "";
 		return `${ICON.info} 当前有 ${list.length} 项待批：\n${lines}\n请带编号回复（如 /approve ${list[0]!.seq}），或 /approve all（批量批准，不含高风险项）、/deny all（全部取消）。${managedNote}`;
 	}
 
-	private async handleDeny(meta: ApprovalMessage, args: string): Promise<string | null> {
-		const tokens = args.split(/\s+/).filter(Boolean);
-		if (tokens[0]?.toLowerCase() === "all") return this.denyAll(meta);
-		let number: number | undefined;
-		let approvalId: string | undefined;
-		for (const token of tokens) {
-			if (/^\d+$/.test(token)) { number = Number(token); continue; }
-			if (APPROVAL_ID_RE.test(token.toLowerCase())) { approvalId = token.toLowerCase(); continue; }
-			return `${ICON.info} 用法：/deny [编号]、/deny <审批 ID>、/deny all。`;
-		}
-		if (approvalId) return this.decideById(meta, approvalId, "once", true);
+	private async handleDeny(meta: ApprovalMessage, args: string, opinionOnly = false): Promise<string | null> {
+		const match = opinionOnly ? null : /^(all|\d+|[a-f0-9-]{36})(?:\s+|$)/i.exec(args);
+		const target = match?.[1]?.toLowerCase();
+		const reason = redactText(args.slice(match?.[0].length ?? 0).trim()).slice(0, 500) || undefined;
+		if (target === "all") return this.denyAll(meta, reason);
 		const list = this.pendingsOf(meta.chatKey);
-		if (number !== undefined) {
-			const pending = list.find((p) => p.seq === number);
-			return pending ? this.decideDeny(meta, pending) : this.missReply(meta.chatKey, number);
+		if (target) {
+			const pending = list.find((p) => String(p.seq) === target || p.approvalId?.toLowerCase() === target);
+			if (pending) return this.decideDeny(meta, pending, true, reason);
+			return APPROVAL_ID_RE.test(target) ? this.store.settledIdReply(meta.chatKey, target) : this.missReply(meta.chatKey, Number(target));
 		}
-		if (list.length === 1) return this.decideDeny(meta, list[0]!);
+		if (list.length === 1) return this.decideDeny(meta, list[0]!, false, reason);
 		if (!list.length) {
 			if (this.options.rules?.dismissSuggestion(meta.chatKey)) {
 				return `${ICON.ok} 已忽略规则建议；同族命令将继续逐条审批。`;
@@ -518,11 +572,12 @@ export class ApprovalGate {
 	}
 
 	private async decideSingle(meta: ApprovalMessage, pending: PendingCommand, scope: "once" | "session" | "always", viaId = false): Promise<string> {
+		if (pending.authorizationOnly && scope !== "once") return "此授权仅支持本次执行。";
 		if (pending.kind === "managed" && !viaId) return renderManagedQuery(pending, this.now());
 		if (pending.test && (!viaId || scope !== "once")) {
 			return `${ICON.info} 此脚本仅支持凭卡片 ID 批准本次。请使用 /approve ${pending.approvalId}。`;
 		}
-		if (pending.kind === "command" && pending.pushedAt === undefined && this.summaryTimers.has(meta.chatKey)) {
+		if (!pending.authorizationOnly && pending.kind === "command" && pending.pushedAt === undefined && this.summaryTimers.has(meta.chatKey)) {
 			return `${ICON.info} #${pending.seq} 正在等待汇总卡。请查看卡片后再批准。`;
 		}
 		if (this.now() >= pending.expires) {
@@ -569,6 +624,11 @@ export class ApprovalGate {
 		}
 		if (!this.claim([pending])) return `${ICON.warn} 审批认领未能持久化，操作未启动。可在存储恢复后重新批准。`;
 		this.waiters.disarmBeforeExec(pending);
+		if (pending.authorizationOnly) {
+			this.waiters.settle(pending, { status: "granted" });
+			this.emit(meta.chatKey, "approved_only", pending);
+			return `${ICON.ok} 已授权 #${pending.seq}，由编码引擎执行。`;
+		}
 		if (scope === "always" && (pending.kind === "command" || pending.kind === "script")) {
 			try { this.store.addAlways(pending.command); }
 			catch (err) {
@@ -588,15 +648,15 @@ export class ApprovalGate {
 		return `${reply}${suggestNote ?? ""}${blindNote}`;
 	}
 
-	private async decideDeny(meta: ApprovalMessage, pending: PendingCommand, viaId = false): Promise<string> {
-		if (pending.kind === "managed" && !viaId) return renderManagedQuery(pending, this.now(), true);
-		if (pending.test && !viaId) return `${ICON.info} 请使用卡片上的 /deny ${pending.approvalId} 拒绝此脚本。`;
+	private async decideDeny(meta: ApprovalMessage, pending: PendingCommand, viaId = false, reason?: string): Promise<string> {
+		if (pending.kind === "managed" && !viaId && !reason) return renderManagedQuery(pending, this.now(), true);
+		if (pending.test && !viaId && !reason) return `${ICON.info} 请使用卡片上的 /deny ${pending.approvalId} 拒绝此脚本。`;
 		this.removePending(pending);
 		if (isRecoverableApproval(pending) && !this.persistPendings()) {
 			this.insertPending(pending);
 			return `${ICON.warn} 取消未能持久化，请在存储恢复后重试。`;
 		}
-		this.settleWithoutRun(pending, "denied");
+		this.settleWithoutRun(pending, "denied", reason);
 		this.options.telemetry?.recordDecision("denied", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 		maybeSuggestRule(this.options, meta.chatKey, pending, false);
 		return `${ICON.ok} 已取消 #${pending.seq} 请求，未执行。`;
@@ -605,7 +665,7 @@ export class ApprovalGate {
 	private async approveAll(meta: ApprovalMessage): Promise<string> {
 		const list = this.pendingsOf(meta.chatKey);
 		if (!list.length) return this.missReply(meta.chatKey);
-		const eligible = list.filter((p) => p.kind === "command" && p.risk?.risk !== "high"
+		const eligible = list.filter((p) => p.kind === "command" && !p.authorizationOnly && p.risk?.risk !== "high"
 			&& !requiresIndividualApproval(assessRisk(parseCommandSegments(p.command)))
 			&& (!this.options.push || p.pushedAt !== undefined));
 		const eligibleSet = new Set(eligible);
@@ -642,7 +702,7 @@ export class ApprovalGate {
 		return `${ICON.ok} 已批量批准 ${eligible.length} 项：\n\n${receipts.join("\n\n").slice(0, 8000)}${skipNote}`;
 	}
 
-	private async denyAll(meta: ApprovalMessage): Promise<string> {
+	private async denyAll(meta: ApprovalMessage, reason?: string): Promise<string> {
 		const list = this.pendingsOf(meta.chatKey);
 		if (!list.length) return this.missReply(meta.chatKey);
 		for (const pending of list) this.removePending(pending);
@@ -651,7 +711,7 @@ export class ApprovalGate {
 			return `${ICON.warn} 批量取消未能持久化，请在存储恢复后重试。`;
 		}
 		for (const pending of list) {
-			this.settleWithoutRun(pending, "denied");
+			this.settleWithoutRun(pending, "denied", reason);
 			this.options.telemetry?.recordDecision("denied", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 		}
 		return `${ICON.ok} 已取消全部 ${list.length} 项待批请求，未执行。`;
@@ -748,9 +808,9 @@ export class ApprovalGate {
 
 	/* ---------------- 执行与结算 ---------------- */
 
-	private settleWithoutRun(pending: PendingCommand, kind: "superseded" | "expired" | "denied"): void {
+	private settleWithoutRun(pending: PendingCommand, kind: "superseded" | "expired" | "denied", reason?: string): void {
 		this.removePending(pending);
-		this.waiters.settle(pending, kind === "expired" ? { status: "expired" } : { status: "denied" });
+		this.waiters.settle(pending, kind === "expired" ? { status: "expired" } : { status: "denied", ...(reason ? { reason } : {}) });
 		if (pending.denyManaged) {
 			const deny = pending.denyManaged;
 			pending.denyManaged = undefined;
@@ -760,7 +820,7 @@ export class ApprovalGate {
 			this.emit(pending.chatKey, "expired", pending);
 			this.options.telemetry?.recordDecision("expired", pending.pushedAt !== undefined ? this.now() - pending.pushedAt : -1);
 		} else {
-			this.emit(pending.chatKey, kind, pending);
+			this.emit(pending.chatKey, kind, pending, undefined, undefined, reason);
 		}
 		this.persistPendings();
 	}

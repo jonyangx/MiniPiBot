@@ -147,7 +147,9 @@ export function matchesSensitive(command: string, patterns: string[], platform: 
 function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<string> {
 	const candidates = new Set<string>();
 	for (const w of command.trim().split(/\s+/)) {
-		const word = w.toLowerCase();
+		// 2026-12-26 实发缺口修复：shell 引号是语法不是词的一部分——剥首尾引号，使
+		// `bash -c "mkfs.ext4 …"` 的硬拒词与裸词同口径（此前带引号候选从全文扫描逃逸，可经审批放行）。
+		const word = w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "");
 		if (!word) continue;
 		candidates.add(word);
 		const base = platform === "windows" ? win32Basename(word) : word.split("/").pop();

@@ -430,7 +430,9 @@ export class MemoryCandidates {
 		const list = this.pendingList(chatKey);
 		if (/^\d+$/.test(idOrIndex)) {
 			const idx = Number.parseInt(idOrIndex, 10);
-			return idx >= 1 && idx <= list.length ? list[idx - 1] : undefined;
+			// 纯数字串优先按 1-based 序号；越界回退按 id 精确匹配（防历史/异常全数字 id 不可达）。
+			if (idx >= 1 && idx <= list.length) return list[idx - 1];
+			return list.find((c) => c.id === idOrIndex);
 		}
 		return list.find((c) => c.id === idOrIndex);
 	}
@@ -510,7 +512,9 @@ export class MemoryCandidates {
 		for (const text of texts) {
 			this.markSeen(chatKey, text, "pending");
 			const cand: MemoryCandidate = {
-				id: randomUUID().slice(0, 8),
+				// id 恒以字母开头（2026-12-26 实发：全数字 id 概率 (10/16)^8≈2.3%，被 resolvePending
+				// 误判为 1-based 序号越界 →「没有这条候选」负载 flake；架构消除——数字串语义只留给序号）。
+				id: `c${randomUUID().slice(0, 7)}`,
 				chatKey,
 				text,
 				source: input.slice(0, MAX_SOURCE_CHARS),

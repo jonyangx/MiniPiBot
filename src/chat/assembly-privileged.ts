@@ -83,6 +83,12 @@ export interface PrivilegedAssemblyOpts {
 	workflowManager?: { manage: (scope: { owner: string; botId: string; chatKey: string; isTerminal?: boolean }, input: unknown) => Promise<string> };
 	/** BRD-049 R2：编码终态离线推送事件（serve 接线 TaskNotify；缺省不注入零推送）。 */
 	codingNotify?: (evt: import("./coding-agent.ts").CodingTaskNotifyEvent) => void;
+	/** BRD-051 R2②：交互澄清服务（显式交互模式注入 ask_user；缺省不注入零变化）。 */
+	clarify?: Pick<import("./clarify.ts").ClarifyService, "ask" | "isAvailable">;
+	/** BRD-051 R3：/steer 转向指令缓冲（serve 注入单实例；缺省不注入零转向面）。 */
+	steerBuffer?: import("./steer-buffer.ts").SteerBuffer;
+	/** BRD-051 R4：任务工作单编排器（serve 注入；propose_plan mode=workorder 出整单卡。缺省不注入 = 动态工作单不可用）。 */
+	workOrders?: import("./task-workorder.ts").TaskWorkOrders;
 }
 
 /** assemblePrivilegedTools 的窄依赖接口：调用点在 createChatResource 原注入块位置。 */
@@ -215,6 +221,9 @@ export function createProposeOrcaPlanTool(opts: {
 export function createProposePlanTool(opts: {
 	workspaceRoot: () => string;
 	requestApproval: (plan: WorkspaceTaskPlan) => Promise<string | null>;
+	/** BRD-051 R4：动态检查点工作单入口（mode=workorder）——宿主 TaskWorkOrders 生成整单审批卡；
+	 *  未注入（未启用工作单/审批模式）时 workorder 请求诚实回执不可用。 */
+	requestWorkOrder?: (plan: { goal: string; stages: Array<{ instruction: string; humanCheckpoint?: boolean }> }) => Promise<string>;
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -224,26 +233,57 @@ export function createProposePlanTool(opts: {
 			expectedCommands: { type: "array", items: { type: "string" }, description: "Command families expected to run (e.g. 'npm test', 'npm run build', 'git commit'). Delete/network commands are rejected." },
 			verificationCommands: { type: "array", maxItems: 8, items: { type: "string", maxLength: 240 }, description: "Exact checks the host will run for delivery after approval. Omit to keep configured checks." },
 			paths: { type: "array", items: { type: "string" }, description: "Path prefixes the task will write to (workspace-relative, e.g. 'src/', 'tests/')." },
+			mode: { type: "string", enum: ["plan", "workorder"], description: "'plan' (default): command-family envelope. 'workorder': staged work order — each step becomes a host-orchestrated phase (no SKILL.md install needed); use when the user wants step-by-step execution with pauses for confirmation." },
+			humanCheckpoints: { type: "array", items: { type: "integer", minimum: 1 }, description: "workorder mode only: 1-based step numbers that pause after completion for user confirmation (e.g. [1] pauses after step 1)." },
 		},
-		required: ["goal", "steps", "expectedCommands", "paths"],
+		required: ["goal", "steps"],
 		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
 	} as never;
 	const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
 	return {
 		name: "propose_plan",
-		label: "Propose a task plan for approval",
-		description: "Propose a multi-step task plan (goal, steps, expected command families, path scope) for user approval before starting. On approval, commands inside the plan envelope (command family + path prefix + workspace) run without per-command approval cards; delete/network commands are never auto-approved. Use before tasks that will run several side-effecting commands.",
+		label: "Propose a task plan or staged work order for approval",
+		description: "Two modes. mode='plan' (default): propose a multi-step task plan (goal, steps, expected command families, path scope) for user approval; commands inside the plan envelope run without per-command approval cards; delete/network commands are never auto-approved. mode='workorder': propose a staged work order (goal + steps, optional humanCheckpoints) — the host orchestrates phase-by-phase without any installed SKILL.md; phases marked as human checkpoints pause after completion for user confirmation. Use workorder mode when the user wants step-by-step execution with pauses, or for ad-hoc multi-phase tasks.",
 		promptGuidelines: [
 			"多步编码任务开始前（预计会执行多条有副作用的命令）先调用 propose_plan 提出计划：goal 一句话、steps 有序步骤、expectedCommands 列命令族（如 npm test / npm run build / git commit）、paths 列写入路径范围。",
-			"计划获批后，信封内的命令自动放行；信封外或删除/网络类命令仍会逐条出审批卡。计划被拒时直接询问用户意见，不要重复提交相同计划。",
+			"用户要求「分步执行、每步停下让我确认」或即兴多阶段任务（无已装 skill）时用 mode=\"workorder\"：steps 即阶段清单（≤10），humanCheckpoints 列需要人工确认的阶段序号（1-based）；批准后宿主逐阶段编排，检查点阶段完成后自动暂停推送结论。",
+			"计划获批后，信封内的命令自动放行；信封外或删除/网络类命令仍会逐条出审批卡。工作单获批后宿主自主逐阶段执行。计划被拒时直接询问用户意见，不要重复提交相同计划。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown) {
 			const p = (params && typeof params === "object" ? params : {}) as {
 				goal?: unknown; steps?: unknown; expectedCommands?: unknown; verificationCommands?: unknown; paths?: unknown;
+				mode?: unknown; humanCheckpoints?: unknown;
 			};
 			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
 			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
+			const mode = p.mode === "workorder" ? "workorder" : "plan";
+			// BRD-051 R4：workorder 模式——宿主校验 fail-closed（阶段 ≤10、检查点序号界内），出整单审批卡。
+			if (mode === "workorder") {
+				if (!goal) return textResult("REJECTED: 动态工作单需要 goal（目标）。");
+				if (!steps.length) return textResult("REJECTED: 动态工作单需要 steps（阶段清单，1-10 个）。");
+				const rawCheckpoints = Array.isArray(p.humanCheckpoints) ? p.humanCheckpoints : [];
+				const checkpoints = new Set<number>();
+				for (const item of rawCheckpoints) {
+					const n = typeof item === "number" ? Math.trunc(item) : Number.NaN;
+					if (!Number.isInteger(n) || n < 1 || n > steps.length) {
+						return textResult(`REJECTED: humanCheckpoints 必须是 1 到 ${steps.length} 的阶段序号（收到 ${JSON.stringify(item)}）。`);
+					}
+					checkpoints.add(n);
+				}
+				if (!opts.requestWorkOrder) {
+					return textResult("动态工作单当前不可用（未接入工作单编排）——请改用普通逐步执行，或让用户 /task run --skill。");
+				}
+				try {
+					await opts.requestWorkOrder({
+						goal,
+						stages: steps.map((instruction, i) => ({ instruction, ...(checkpoints.has(i + 1) ? { humanCheckpoint: true } : {}) })),
+					});
+					return textResult(`动态工作单卡已直接发送给用户等待批准。批准后宿主逐阶段执行（检查点阶段完成后自动暂停推送结论）；等待期间不要重复提交，也不要开始执行有副作用的命令。`);
+				} catch (error) {
+					return textResult(`工作单提交失败：${readableError(error).slice(0, 160)}`);
+				}
+			}
 			const expectedCommands = Array.isArray(p.expectedCommands) ? p.expectedCommands.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10) : [];
 			const checks = p.verificationCommands;
 			if (checks !== undefined && (!Array.isArray(checks) || !checks.length || checks.length > 8
@@ -436,6 +476,10 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			...(opts.codingTracker ? { tracker: opts.codingTracker } : {}),
 			// BRD-049 R2：编码终态离线推送（serve 注入 TaskNotify 桥；缺省不注入零推送）。
 			...(opts.codingNotify ? { notify: opts.codingNotify } : {}),
+			// BRD-051 R2②：显式交互模式（--clarify/allowClarify）注入 ask_user 的服务缝（缺省不注入零变化）。
+			...(opts.clarify ? { clarify: opts.clarify } : {}),
+			// BRD-051 R3：/steer 转向指令消费缝（chatKey 绑定；缺省不注入零注入）。
+			...(opts.steerBuffer ? { steer: { consume: () => opts.steerBuffer!.consume(opts.key), drain: () => opts.steerBuffer!.drain(opts.key) } } : {}),
 		};
 		if (workspace && !codingAllowed) log.warn("[assembly] coding face disabled:", codingFace.reason ?? "");
 		// BRD-004 R3：沙箱动态授权工具——沙箱激活 + 审批模式管理员/终端 workspace 会话注入
@@ -496,10 +540,14 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			tools.push(createCodingResumeTool(codingDeps));
 			// BRD-014 R4：意图级/计划级批准入口——模型多步任务开始前提出计划，
 			// 批准后注册任务信封（命令族+路径范围+工作区；删除类/网络外发类永不入信封）。
-			if (approvalGate && config.approvalMode === "admin" && (opts.envelopes || opts.rules)) {
+			// BRD-051 R4：mode=workorder 动态检查点工作单（免预装 SKILL.md）经同一工具入口。
+			if (approvalGate && config.approvalMode === "admin" && (opts.envelopes || opts.rules || opts.workOrders)) {
 				tools.push(createProposePlanTool({
 					workspaceRoot: () => workspace.root(),
 					requestApproval: (plan) => approvalGate.request(gateMeta, plan.goal, { kind: "plan", plan }),
+					requestWorkOrder: opts.workOrders
+						? (plan) => opts.workOrders!.startPlanRequest(opts.key, opts.meta.fromUserid, plan)
+						: undefined,
 				}));
 				// BRD-043 R6：orca 派发计划信封入口（worker-start/reply/gate-resolve 族一张卡覆盖计划内派发）。
 				if (opts.envelopes) {

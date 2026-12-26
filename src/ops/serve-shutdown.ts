@@ -23,6 +23,7 @@ import type { WorkflowManager } from "./cronjob-manage.ts";
 import { clearPidFile, readPidEntry } from "./service.ts";
 
 export interface ShutdownDeps {
+	changeWatch?: import("./change-watch.ts").ChangeWatch;
 	config: AppConfig;
 	/** 关停旗归 serveMain 持有（restart / inbound isStopping / 候选确认同读此旗）。 */
 	isStopping: () => boolean;
@@ -118,6 +119,8 @@ export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: numbe
 		track("self-repair", selfRepair?.close());
 		track("workflows", workflows?.close());
 		track("workflow-manager", workflowManager.close());
+		const watchShutdown = deps.changeWatch?.close();
+		track("watch", watchShutdown);
 		// BRD-030：先中止在途修订分析，再等待其结算——关停等待不丢尾巴。
 		track("skill-evolution", skillEvolution.close());
 		track("jobs-in-flight", Promise.all([...jobsInFlight].map((p) => p.catch(() => {}))));
@@ -133,6 +136,7 @@ export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: numbe
 			selfRepair?.close(),
 			workflows?.close(),
 			workflowManager.close(),
+			watchShutdown,
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
 			...[...jobsInFlight].map((p) => p.catch(() => {})),
 		]).then((settled) => {

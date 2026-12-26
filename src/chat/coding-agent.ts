@@ -14,9 +14,11 @@ import { PROJECT_TOOL_NAMES } from "../../tools/project-inspection.ts";
 import { WorkspaceStateManager } from "../../tools/workspace-state.ts";
 import { CHANGE_STATE_LABEL, CodingTaskStore, computeResumeSurface, createTaskBridge, gitHeadOf, type CodingTaskRecord } from "./coding-task-store.ts";
 import { experiencesPrompt } from "./coding-experience.ts";
-import { WORKER_CHARTER, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "./worker-charter.ts";
+import { workerCharter, CODING_DISCIPLINE_RULES, ANTI_SHORTCUT_CLAUSE } from "./worker-charter.ts";
+import { suspendTurnTimeouts } from "../agent/session.ts";
 import type { DeliveryResult } from "./coding-delivery.ts";
 import type { VerifyCheckSpec } from "./project-verify.ts";
+import { resolveVerifyChecks } from "./project-verify.ts";
 import type { ProgressSink } from "./progress.ts";
 import { channelTag, ICON } from "./ui.ts";
 import { emitDiagnostic } from "../infra/diagnostics.ts";
@@ -103,6 +105,10 @@ export interface PiCodingAgentDeps {
 	tracker?: import("./coding-tracker.ts").ActiveCodingTracker;
 	/** BRD-049 R2：编码终态离线推送事件（宿主注入；终态单写点触发恰一次，fail-open）。 */
 	notify?: (evt: CodingTaskNotifyEvent) => void;
+	/** BRD-051 R2②：交互澄清服务（显式交互模式注入 ask_user；undefined = 无通道，工具不注入）。 */
+	clarify?: Pick<import("./clarify.ts").ClarifyService, "ask" | "isAvailable">;
+	/** BRD-051 R3：/steer 转向指令消费缝（chatKey 绑定闭包；undefined = 无转向面，零注入）。 */
+	steer?: { consume(): string | undefined; drain(): string[] };
 }
 
 /** BRD-049 R2：编码终态离线推送事件（label/keyline 已脱敏摘要；key 同终态只推一次）。 */
@@ -196,6 +202,8 @@ export interface PiCodingAgentRunOptions {
 	record?: CodingTaskRecord;
 	/** BRD-040 R4：内部已登记任务 ID（由 delivery/external 透传，供进度事件更新 tracker）。 */
 	trackedId?: string;
+	/** BRD-051 R2②：显式交互模式——子会话注入 ask_user（缺省 false，零回归）。 */
+	allowClarify?: boolean;
 }
 
 /**
@@ -248,6 +256,78 @@ export async function runPiCodingTurn(
 				return tool.execute(...args);
 			},
 		})) : selected;
+		// BRD-051 R2②：显式交互模式（--clarify / allowClarify）注入 ask_user——直连同一 ClarifyService；
+		// 同步等待期间经 suspendTurnTimeouts 挂起主/子会话轮超时（沿 modelWorkContext 深栈生效，
+		// 与 shell-task 审批等待同机制）。默认/只读/无通道委派保持原工具集（零回归）。
+		const interactive = opts.allowClarify === true && !opts.readOnly && deps.clarify?.isAvailable() === true;
+		if (interactive) {
+			customTools.push({
+				name: "ask_user",
+				label: "Ask the initiator a question",
+				description: "向发起方同步提问（仅限需求目标歧义或不可逆架构取舍；工作区可读事实严禁提问，先查再问）。每轮额度有限；槽满或额度用尽时返回回退提示——标注假设继续或收尾。",
+				parameters: {
+					type: "object",
+					properties: {
+						question: { type: "string", description: "问题本体（≤500 字，先陈述已知与假设）" },
+						choices: { type: "array", items: { type: "string" }, description: "可选答案（≤8 项；留空则用户自由答复）" },
+						context: { type: "string", description: "问题背景（可选）" },
+					},
+					required: ["question"],
+					additionalProperties: false,
+				},
+				async execute(_id, rawInput) {
+					const input = (rawInput ?? {}) as { question?: unknown; choices?: unknown; context?: unknown };
+					const question = typeof input.question === "string" ? input.question.trim() : "";
+					if (!question || question.length > 500) return textResult("ask_user 被拒：question 必填且 ≤500 字。");
+					const choices = Array.isArray(input.choices)
+						? input.choices.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim()).slice(0, 8)
+						: [];
+					let resumeTimeouts: (() => void) | undefined;
+					const outcome = await deps.clarify!.ask(
+						{
+							chatKey: deps.chatKey ?? "",
+							runId: record?.id ?? opts.trackedId ?? `pi-${Date.now().toString(36)}`,
+							signal: opts.signal,
+							timeoutPause: {
+								suspend: () => { resumeTimeouts = suspendTurnTimeouts(); },
+								resume: () => { resumeTimeouts?.(); },
+							},
+						},
+						{ question, choices, context: typeof input.context === "string" ? input.context : undefined },
+					);
+					if (outcome.status === "answered") {
+						const answer = outcome.isFreeText || !outcome.label
+							? `「${outcome.text}」`
+							: `方案 ${outcome.choice}${outcome.label ? `：${outcome.label}` : ""}`;
+						return textResult(`用户答复：${answer}`);
+					}
+					if (outcome.status === "unconfirmed") {
+						return textResult(outcome.reason === "timeout"
+							? "问题超时未获确认——不得臆测答复内容；标注假设继续推进，并把该假设列入结果。"
+							: "问题已被取消——不得臆测答复内容；标注假设继续推进，并把该假设列入结果。");
+					}
+					if (outcome.status === "aborted") return textResult("任务已被用户中止，停止后续步骤。");
+					return textResult("提问通道暂不可用（等待槽满或额度用尽）——按既有假设继续推进或直接收尾，并在结果中列出假设。");
+				},
+			});
+		}
+		// BRD-051 R3 检查点 A（子会话工具边界）：任意工具结果返回给模型前消费一条 /steer 转向指令，
+		// 以宿主通知追加在结果文本尾部——同一子会话内即时转向，不断点不重跑（一次消费即出队）。
+		const sessionTools: typeof customTools = deps.steer
+			? customTools.map((tool) => ({
+				...tool,
+				execute: async (...args: Parameters<ToolDefinition["execute"]>) => {
+					const result = await tool.execute(...args);
+					const steer = deps.steer!.consume();
+					if (!steer) return result;
+					const content = (result as { content?: Array<{ type: string; text?: string }> }).content;
+					const first = Array.isArray(content) ? content.find((block) => block.type === "text") : undefined;
+					if (first?.text == null) return result;
+					first.text += `\n\n【宿主通知 · 用户中途转向要求】${steer}\n（请立即按此调整后续步骤）`;
+					return result;
+				},
+			}))
+			: customTools;
 		const session = await (opts.createSession ?? createBotSession)({
 			config,
 			modelRuntime: deps.runtime.modelRuntime,
@@ -262,7 +342,7 @@ export async function runPiCodingTurn(
 			// P1（token 效率）：编码子会话挂载 codemode——多工具并发编排 + 沙盒内过滤大输出，
 			// 几十轮工具调用场景省 token/请求数最明显（readOnly 时沙盒只能调 readOnly 工具集）。
 			codemode: config.codemodeEnabled,
-			customTools,
+			customTools: sessionTools,
 			discovery: {
 				deferredNames: () => customTools.filter((tool) => tool.exposure === "deferred").map((tool) => tool.name),
 				activeNames: () => customTools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name),
@@ -270,8 +350,9 @@ export async function runPiCodingTurn(
 			},
 			// 方案一：任务引用已安装 skill 时，宿主把 SKILL.md 流程正文注入委派提示（严格按 ease skill 走流程）。
 			// BRD-035 R1/R2/R5：宪法块与纪律在提示最前（稳定前缀）；三者均 import 自 worker-charter 单点。
+			// BRD-051 R2②：显式交互模式经 workerCharter 单点把「不反问发起方」替换为受控提问条款。
 			extraPrompt: [
-				WORKER_CHARTER,
+				workerCharter({ allowClarify: interactive }),
 				CODING_DISCIPLINE_RULES,
 				`## 验证器改动披露（宿主注入）\n- ${ANTI_SHORTCUT_CLAUSE}`,
 				CODING_AGENT_PROMPT,
@@ -409,8 +490,13 @@ async function resumeGate(
 	store.settle(record, opts.root);
 	const surface = computeResumeSurface(record, opts.root);
 	if (record.changes.length && surface.confirmedSteps === 0 && surface.intact === 0) {
+		// BRD-051 续跑与回退：漂移时列出冲突文件（≤5 个，有界）与确认范围，不只给计数。
+		const drifted = surface.entries
+			.filter((entry) => entry.state === "conflict" || entry.state === "missing" || entry.state === "reverted");
+		const driftLabel = drifted.slice(0, 5).map((entry) => `${entry.path}（${CHANGE_STATE_LABEL[entry.state]}）`).join("、")
+			+ (drifted.length > 5 ? ` 等 ${drifted.length} 个` : "");
 		return { blocked: blockResume(store, record, "conflict",
-			`没有任何已确认的变更可续跑（${surface.conflict} 冲突 / ${surface.missing} 缺失 / ${surface.reverted} 已还原）。下一步：/code diff ${record.id} 逐文件核对；或 /code rollback ${record.id} <检查点> 回退；或 /code cancel ${record.id} 结束任务。`) };
+			`没有任何已确认的变更可续跑（${surface.conflict} 冲突 / ${surface.missing} 缺失 / ${surface.reverted} 已还原）。漂移文件：${driftLabel || "（无明细）"}。确认范围：先 /code diff ${record.id} 逐文件核对现场，再决定 /code rollback ${record.id} <检查点> 回退、或 /code cancel ${record.id} 结束任务。`) };
 	}
 	return { surface };
 }
@@ -454,7 +540,11 @@ export async function resumeCodingTask(
 	return await deps.workspace.run(async (root) => {
 		const record = taskId ? store.load(taskId, deps.chatKey!) : store.latestResumeable(deps.chatKey!);
 		if (!record) return UNIFORM_TASK_MISS;
-		if (record.trackMode === "lite") return `${ICON.info} 任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无检查点边界，不支持 /code resume；请直接重新发起 /code --engine ${record.engine ?? "claude"}。`;
+		// BRD-051 续跑与回退：lite 记录提供现场核对指引（git status / diff vs 基线），禁止套用 Pi 检查点。
+		if (record.trackMode === "lite") {
+			const diffHint = record.baseline.gitHead ? `；git diff --stat ${record.baseline.gitHead.slice(0, 8)}（vs 任务基线）` : "（任务无 git 基线，请自行比对现场）";
+			return `${ICON.info} 任务 ${record.id}（${channelTag(record.engine ?? "external")}）为外部引擎 lite 记录，无检查点边界，不支持 /code resume；请先现场核对：git status${diffHint}，确认现场后直接重新发起 /code --engine ${record.engine ?? "claude"}（不套用 Pi 检查点）。`;
+		}
 		if (record.status === "completed") return `${ICON.info} 任务 ${record.id}（${record.title}）已完成，无需续跑。`;
 		if (record.status === "cancelled") return `${ICON.info} 任务 ${record.id}（${record.title}）已取消。`;
 		const gate = await resumeGate(store, record, { root, confirm: opts.confirm, authorize: deps.authorize });
@@ -463,17 +553,96 @@ export async function resumeCodingTask(
 		if (validatorsChanged && !opts.approveValidatorChange) {
 			return `${ICON.warn} 宿主检测到验收范围变化。请先审阅相关测试和验证配置，再由管理员发送 /code resume ${record.id} --confirm 确认当前范围。`;
 		}
+		// BRD-051 续跑与回退：验证配置对账——记录绑定的验收命令集与当前解析结果不一致时，
+		// 列出确认范围并要求 --confirm（fail-closed；与 validatorsChanged 同通道，模型工具不能代批）。
+		if (record.acceptance?.setDigest && !opts.approveValidatorChange) {
+			const selection = resolveVerifyChecks({ config: deps.config, workspaceRoot: root, approvedChecks: deps.approvedChecksFor?.(root) });
+			if (selection.checks.length && selection.setDigest !== record.acceptance.setDigest) {
+				const scope = `当前范围（${selection.source === "config" ? "config" : "已批准方案"}，共 ${selection.checks.length} 项）：${selection.checks.slice(0, 4).map((check) => `\`${check.cmd}\``).join("；")}${selection.checks.length > 4 ? "…" : ""}`;
+				return `${ICON.warn} 验证配置已变化（任务 ${record.id} 此前绑定旧验收命令集）。${scope}。审阅相关测试和验证配置后，用 /code resume ${record.id} --confirm 确认按新范围继续。`;
+			}
+		}
 		store.clearResumeBlock(record);
 		const prompt = buildResumePrompt(record, gate.surface);
 		const { runPiCodingDelivery } = await import("./coding-delivery.ts");
+		// BRD-051 续跑与回退：--confirm（approveValidatorChange）即显式确认当前验收范围——
+		// 传 validatorsConfirmedAt 让交付链 232 行的同源 digest 守卫放行（一次确认即可续跑，
+		// 不再要求连续两次 --confirm）。
 		const run = await runPiCodingDelivery({ ...deps, workspace: { root: () => root, run: (action) => action(root) } }, prompt, {
-			...opts, record, validatorsConfirmedAt: validatorsChanged ? Date.now() : undefined,
+			...opts, record, validatorsConfirmedAt: (validatorsChanged || opts.approveValidatorChange === true) ? Date.now() : undefined,
 		});
 		return `${ICON.agent} ${channelTag("pi")} 续跑任务 ${record.id}（${record.title}）\n\n${run.text}`;
 	});
 }
 
 /* ---------------- 状态/差异/检查点渲染（宿主命令共用；零数据由调用方保证） ---------------- */
+
+/** BRD-051 任务定位：本会话待批审批摘要（chat 级编号；审批不绑定单个任务，仅现场提示）。 */
+export interface CodingPendingApproval { seq: number; kind: string; title?: string }
+
+function clipTitle(text: string, max: number): string {
+	const clean = text.replace(/\s+/g, " ").trim();
+	return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
+}
+
+/**
+ * 下一条可执行命令（任务定位单点；/code list 与 /code status 共用）。
+ * 状态 → 收尾/续跑入口的确定性映射（lite 记录不支持续跑，指向重新发起）。
+ */
+export function nextCodingCommand(record: CodingTaskRecord): string {
+	switch (record.status) {
+		case "running":
+			return `/code status ${record.id} 看实时进度；/code cancel ${record.id} 中止`;
+		case "paused":
+		case "failed": {
+			// BRD-051 续跑与回退：lite 记录无检查点边界——现场核对指引 + 重新发起（禁止套用 Pi 检查点）。
+			if (record.trackMode === "lite") {
+				const diffHint = record.baseline.gitHead ? ` + git diff --stat ${record.baseline.gitHead.slice(0, 8)}` : "";
+				return `现场核对（git status${diffHint}）后重新发起 /code --engine ${record.engine ?? "claude"} <任务描述>`;
+			}
+			const needsConfirm = record.unverifiedRuntime
+				|| (record.acceptance?.validatorsChanged === true && !record.acceptance.validatorsConfirmedAt);
+			return `/code resume ${record.id}${needsConfirm ? " --confirm" : ""}（先核对现场）`;
+		}
+		case "completed":
+			return record.acceptance?.status === "verified"
+				? `/code diff ${record.id} 查看变更对账`
+				: `/code verify ${record.id} 执行宿主验证`;
+		case "cancelled":
+			return "重新发起 /code <任务描述>";
+	}
+}
+
+/**
+ * /code list（BRD-051 任务定位）：本会话编码任务清单——状态/引擎/最近动作/验证结果/下一步。
+ * 纯 store 读取（不触工作区磁盘），忙时（在途委派持锁）也即时可查。
+ */
+export function renderCodingTaskList(store: CodingTaskStore, chatKey: string, opts?: { pending?: CodingPendingApproval[] }): string {
+	const all = store.list(chatKey);
+	if (!all.length) return "暂无编码任务记录（发起：/code <任务描述>；后台异步加 --bg）。";
+	const shown = all.slice(0, 8);
+	const statusLabel: Record<CodingTaskRecord["status"], string> = {
+		running: "进行中", paused: "已暂停", completed: "已完成", failed: "失败", cancelled: "已取消",
+	};
+	const lines = [`编码任务（本会话 ${all.length} 条${all.length > shown.length ? `，显示最近 ${shown.length} 条` : ""}）：`];
+	for (const record of shown) {
+		// 验证列以宿主验收（acceptance）为唯一口径；verification 自由文本不构成判定。
+		const verifyLabel = record.acceptance
+			? record.acceptance.status === "verified" ? "已验证" : `验收 ${record.acceptance.status}`
+			: "未验证";
+		const parts = [
+			record.id,
+			`${statusLabel[record.status]}${record.engine ? ` · ${channelTag(record.engine)}` : ""}`,
+			clipTitle(record.title, 40),
+			`验证：${verifyLabel}`,
+			`下一步：${nextCodingCommand(record)}`,
+			`数据截至 ${new Date(record.updatedAt || record.createdAt).toLocaleString()}`,
+		];
+		lines.push(`• ${parts.join(" · ")}`);
+	}
+	if (opts?.pending?.length) lines.push(`待批审批（本会话）：${opts.pending.map((p) => `#${p.seq}`).join("、")} —— /approve <编号> 处理`);
+	return lines.join("\n");
+}
 
 const TASK_ID_RE = /^ct-[0-9a-z]+-[0-9a-f]+$/i;
 
@@ -485,7 +654,7 @@ export function resolveCodingTaskArg(store: CodingTaskStore, chatKey: string, ar
 	return { record: store.load(id, chatKey) };
 }
 
-export function renderCodingTaskStatus(record: CodingTaskRecord, root?: string): string {
+export function renderCodingTaskStatus(record: CodingTaskRecord, root?: string, pending?: CodingPendingApproval[]): string {
 	const surface = root ? computeResumeSurface(record, root) : undefined;
 	const statusLabel: Record<CodingTaskRecord["status"], string> = {
 		running: "进行中", paused: "已暂停（可续跑）", completed: "已完成", failed: "失败（可续跑）", cancelled: "已取消",
@@ -497,6 +666,7 @@ export function renderCodingTaskStatus(record: CodingTaskRecord, root?: string):
 		`基线：${record.baseline.gitHead ? `HEAD ${record.baseline.gitHead.slice(0, 12)}` : "非 git"}（${new Date(record.baseline.capturedAt).toLocaleString()}）`,
 	];
 	if (record.trackMode === "lite") {
+		if (record.status === "paused" || record.status === "failed") lines[0] = `任务 ${record.id}（${record.status === "failed" ? "失败" : "已暂停"}）· ${channelTag(record.engine ?? "external")}`;
 		lines.push(`跟踪模式：lite（外部引擎仅记录运行元数据${record.lastPhase ? `，最后阶段：${record.lastPhase}` : ""}；差异与回退请用 git 查看）`);
 	} else if (surface) {
 		lines.push(`变更面：${surface.intact} 已确认 / ${surface.conflict} 冲突 / ${surface.reverted} 已还原 / ${surface.missing} 缺失（${surface.inferredWritten} 中断推断已写、${surface.unwritten} 未写）`);
@@ -504,9 +674,19 @@ export function renderCodingTaskStatus(record: CodingTaskRecord, root?: string):
 	} else {
 		lines.push(`步骤：${record.steps.length} 条；变更：${record.changes.length} 个文件；检查点引用：${record.checkpoints.length} 个`);
 	}
+	// BRD-051 任务定位：最近动作（full = 最后一步描述与判定；lite 的最后阶段已在跟踪模式行）。
+	const lastStep = record.steps.at(-1);
+	if (record.trackMode !== "lite" && lastStep) {
+		const stepVerdict = lastStep.status === "confirmed" ? "已确认" : lastStep.status === "unknown" ? "待对账" : "受阻";
+		lines.push(`最近动作：步骤 ${lastStep.index}：${clipTitle(lastStep.description, 60)}（${stepVerdict}，${new Date(lastStep.at).toLocaleString()}）`);
+	}
 	if (record.resumeBlock) lines.push(`续跑受阻：${record.resumeBlock.reason}`);
-	if (record.acceptance && record.verification) lines.push(record.verification);
+	if (record.verification) lines.push(record.verification);
+	else if (record.trackMode === "lite" && record.status === "completed") lines.push("外部引擎已结束，宿主未验证。");
+	// BRD-051 任务定位：下一条可执行命令（单点 nextCodingCommand——含未验证完成任务的 /code verify 引导）。
+	lines.push(`下一步：${nextCodingCommand(record)}`);
 	if (record.acceptance?.validatorsConfirmedAt) lines.push("验收基线已经管理员确认。");
+	if (pending?.length) lines.push(`待批审批（本会话）：${pending.map((p) => `#${p.seq}`).join("、")} —— /approve <编号> 处理`);
 	if (record.remaining) lines.push(`剩余工作：${record.remaining}`);
 	if (record.unverifiedRuntime) lines.push(`${ICON.warn} 上次中止时在途命令结果未知（/code resume --confirm 确认后继续）。`);
 	return lines.join("\n");

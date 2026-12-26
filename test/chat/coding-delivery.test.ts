@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fakeConfig } from "../helpers.ts";
-import { runPiCodingDelivery, type DeliveryOptions } from "../../src/chat/coding-delivery.ts";
+import { externalVerifyOffer, piDeliveryVerdict, runPiCodingDelivery, type DeliveryOptions } from "../../src/chat/coding-delivery.ts";
 import type { PiCodingAgentDeps } from "../../src/chat/coding-agent.ts";
 import type { VerifyCheckSpec, VerifyReport } from "../../src/chat/project-verify.ts";
 import type { CheckEvidence, CheckTerminal } from "../../src/chat/verify-acceptance.ts";
@@ -245,4 +245,75 @@ describe("runPiCodingDelivery", () => {
 		assert.equal(fs.readFileSync(testFile, "utf8"), "assert.ok(true);");
 	});
 
+});
+
+// ---------------- BRD-051 R2③：后台终态判定 + 外部引擎宿主验证确认卡 ----------------
+
+describe("piDeliveryVerdict（后台头行验收语义细分）", () => {
+	const base = { status: "ok" as const, acceptance: "verified" as const };
+
+	it("已验证或无验证范围（source=none）→ ok；其余不冒充完成", () => {
+		assert.deepEqual(piDeliveryVerdict(base), { verdict: "ok" });
+		assert.deepEqual(piDeliveryVerdict({ ...base, acceptance: "unverified", verify: { source: "none", checks: [] } as never }), { verdict: "ok" });
+	});
+
+	it("验证失败 → failed + 失败项数原因", () => {
+		const outcome = piDeliveryVerdict({ ...base, acceptance: "verification_failed", verify: report("verification_failed", [
+			checkEvidence("pass"), checkEvidence("exec_failed", { exitCode: 1 }), checkEvidence("exec_failed", { exitCode: 2 }),
+		]) });
+		assert.equal(outcome.verdict, "failed");
+		assert.match(outcome.note ?? "", /宿主验证未通过（失败 2 项）/);
+	});
+
+	it("范围篡改暂停（scope_tampered 且无验证报告）→ 暂停待确认指引", () => {
+		const outcome = piDeliveryVerdict({ ...base, acceptance: "verification_failed", stopReason: "scope_tampered" });
+		assert.equal(outcome.verdict, "failed");
+		assert.match(outcome.note ?? "", /验收范围已变化，已暂停待确认/);
+		assert.match(outcome.note ?? "", /--confirm/);
+	});
+
+	it("阻塞 → 未获批准；无结论 → 验收状态注记", () => {
+		const blocked = piDeliveryVerdict({ ...base, acceptance: "blocked" });
+		assert.equal(blocked.verdict, "failed");
+		assert.match(blocked.note ?? "", /未获批准/);
+		const inconclusive = piDeliveryVerdict({ ...base, acceptance: "unverified", verify: report("unverified", [checkEvidence("not_run")]) });
+		assert.equal(inconclusive.verdict, "failed");
+		assert.match(inconclusive.note ?? "", /验收状态 unverified/);
+	});
+
+	it("会话终态优先：cancelled/timed_out 不加验收注记", () => {
+		assert.deepEqual(piDeliveryVerdict({ ...base, status: "cancelled", acceptance: "verification_failed" }), { verdict: "cancelled" });
+		assert.deepEqual(piDeliveryVerdict({ ...base, status: "timed_out", acceptance: "verification_failed" }), { verdict: "timed_out" });
+	});
+});
+
+describe("externalVerifyOffer（外部引擎宿主验证确认卡）", () => {
+	// fakeConfig 缺省 verify.checks 为空 → 无检查集不出卡。
+	const EMPTY_CONFIG = fakeConfig(path.join(os.tmpdir(), "delivery-empty-" + process.pid));
+
+	it("无检查集 → 空串不出卡（回执维持现状）", async () => {
+		const offer = await externalVerifyOffer(EMPTY_CONFIG, dir, "ct-x", { gitHead: undefined });
+		assert.equal(offer, "");
+	});
+
+	it("有检查集 → 范围（来源+条数+命令）与基线、/code verify 指引", async () => {
+		const approved = [
+			{ id: "check-1", cmd: "npm test", scope: "test" as const, timeoutMs: 10_000 },
+			{ id: "check-2", cmd: "npm run lint", scope: "custom" as const, timeoutMs: 10_000 },
+		];
+		const offer = await externalVerifyOffer(CONFIG, dir, "ct-1", { gitHead: "abcdef1234567890" }, () => approved);
+		assert.match(offer, /宿主验证（可选）· 建议范围（已批准方案）2 项：npm test；npm run lint/);
+		assert.match(offer, /基线 HEAD abcdef12/);
+		assert.match(offer, /\/code verify ct-1 执行宿主验证/);
+		assert.match(offer, /--confirm/);
+		// 无 git 基线明示，不静默留空。
+		const noGit = await externalVerifyOffer(CONFIG, dir, "ct-2", undefined, () => approved);
+		assert.match(noGit, /基线 HEAD 无 git 基线/);
+	});
+
+	it("检查超 3 项截断命令清单但披露总条数", async () => {
+		const approved = ["a", "b", "c", "d"].map((cmd, i) => ({ id: `check-${i + 1}`, cmd, scope: "custom" as const, timeoutMs: 10_000 }));
+		const offer = await externalVerifyOffer(CONFIG, dir, "ct-3", undefined, () => approved);
+		assert.match(offer, /4 项：a；b；c…/);
+	});
 });

@@ -37,6 +37,7 @@ export const ICON = {
 	hello: "👋", // 欢迎
 	deny: "🚫", // 拒绝 / 无权限
 	stop: "🛑", // 停止任务
+	alert: "⚡", // 待人裁决 / 阻塞提醒（/tasks 顶部、/inbox 阻塞区）
 	// —— BRD-019 R2 收口新增（语义此前散落内联）——
 	retry: "🔄", // 重试 / 重新加载（会话生效等）
 	folder: "📁", // 目录 / 路径范围
@@ -58,6 +59,8 @@ export const ICON = {
 	// —— BRD-037 Orca 编排桥新增 ——
 	notify: "🔔", // 通用通知（Orca 邮箱事件等）
 	mailbox: "📬", // 邮箱 / 多条消息聚合
+	// —— BRD-051 R4 动态检查点工作单新增 ——
+	checkpoint: "🔁", // 人工检查点（完成后暂停等确认）
 } as const;
 
 export type IconName = keyof typeof ICON;
