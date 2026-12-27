@@ -44,7 +44,6 @@ export class SkillEvolution {
 	private reviewWorkflow?: (chatKey: string, candidate: NonNullable<Awaited<ReturnType<TaskPerformance["candidate"]>>>) => Promise<boolean>;
 	private reviewDay?: string;
 	private reviewing = false;
-	private dailyDone = false;
 	private active = new Map<string, Promise<void>>();
 
 	constructor(options: SkillEvolution["options"]) {
@@ -428,11 +427,9 @@ export class SkillEvolution {
 		].join("\n");
 	}
 
-	/** 低峰期每日一次；复盘推进检查点后才清理过期 trace 分卷。 */
+	/** 低峰期每日一次；跨天依赖 reviewDaily 内 reviewDay === today 检查，常驻服务次日照常触发。 */
 	async maybeDailyReview(hour = 4, timezone = "Asia/Shanghai"): Promise<void> {
-		if (this.dailyDone) return;
-		try { await this.reviewDaily(hour, timezone); }
-		finally { if (this.reviewDay) this.dailyDone = true; }
+		await this.reviewDaily(hour, timezone);
 	}
 
 	/** 关停：先中止在途分析（中止后不再产出修订/通知），再等待在途修订工作结算——关停等待不丢尾巴。 */

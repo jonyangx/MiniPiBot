@@ -157,7 +157,10 @@ const codeCommand: BotCommand = {
 		if ((spec || clarify) && !ctx.coding.clarifyAvailable?.()) {
 			return `${ICON.warn} 交互模式需要确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
 		}
-		if (bgFlag && ctx.coding.runBackground) {
+		if (bgFlag) {
+			if (!ctx.coding.runBackground) {
+				return `${ICON.warn} 当前会话形态不支持 --bg 后台模式（需要主动推送通道），请去掉 --bg 在前台运行。`;
+			}
 			try {
 				return await ctx.coding.runBackground(engine, task, { spec, clarify });
 			} catch (error) {

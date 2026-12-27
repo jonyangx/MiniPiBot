@@ -115,6 +115,12 @@ const { session } = await createAgentSession();
 - SDK 内置认证/心跳/指数退避重连；debug 日志会打印完整消息帧，注入静音 logger。瞬断只记日志交 SDK 重连；**终态才退出进程**交 systemd Restart：`WS_AUTH_FAILURE_EXHAUSTED` / `WS_RECONNECT_EXHAUSTED` / 被新连接踢下线。
 - **新 bot 配对**（`src/config/pairing.ts`）：单聊发「配对」→ 6 位配对码（10min）→ 运营者执行 `minipibot admin pair <code>` 写入 pairings.json；配对后下一条消息自动升级管理员（回收空闲会话重建，免 /new）。
 
+### 通道·ease 桥（BRD-052，`src/ops/ease-bridge.ts`，默认关）
+
+- **用途**：ease-cli/OmniSight 任务事件反向通知——仿 orca 桥「确定性判定、零模型参与发现」。**能力门控分期**：`monitor` 档（现已可用）轮询 `status --json`（结构化 `{server,state,message}`）——`healthy` 静默运行／`recovering`（服务可达但未登录）推「需要 /login」提醒卡（同一失效期一次、持久化 `loginNotified`、healthy 复位；推送失败重试 3 次封顶防毒丸）／`unreachable` 与未知状态静默待恢复不猜；`events` 档（问题卡/终态差量推送）由能力探针门控——每 10 tick 现读 `agent-context --json`（schema_version + `session messages` 是否有 `--since` 游标），EM-084 P0 落地出包后**无需重启自动升级**，探针未命中前 diag 明示 `eventsMode: legacy`，绝不 LLM 读流水猜事件。
+- **配置**：`ease.bridgeEnabled/bridgePollMs(60s)/bridgeActivePollMs(15s)/bridgeNotifyChatid/bin`（env `MINIPIBOT_EASE_BRIDGE*` / `MINIPIBOT_EASE_BIN` 同义；缺省回落 `WECOM_NOTIFY_CHATID`；off = 零启动零推送）；状态 `<stateDir>/ease-bridge.json`（0600 原子写；sessions 手工登记面 + capability + diag）。CLI 解析 `src/ops/ease-cli-resolve.ts`（`MINIPIBOT_EASE_BIN`/`EASE_CLI_BIN` → PATH → 安装位置，与 skill 侧 cli.py 同口径）。
+- **架构合并（BRD-052）**：桥骨架机械件（CLI 子进程截断捕获、字节分片、markdown 降级、轮询器单 timer 变频/重入/读时对账、有界 seen、状态文件读写）单点 `src/ops/bridge-runtime.ts`——orca-bridge 已切换复用（公开 API 零改动），ease-bridge 同源；**timer 与状态文件两桥各自独立**（两编排域生命周期不同，合并 timer 属过度设计）。
+
 ### 通道·Orca 编排桥（BRD-037，`src/ops/orca-bridge.ts`，默认关）
 
 - **用途**：bot 经 orca-ide CLI 委派 Orca 跑 agent 任务后，Orca 邮箱事件（澄清 ask / 权限升级 escalation / worker 完成）由桥轮询并推送企微（`orca.bridgeNotifyChatid`，缺省回落 `WECOM_NOTIFY_CHATID`）；答复由会话内模型执行 `orchestration reply/gate-resolve/deny`（编排知识在 `skills/orca` SKILL.md）。
@@ -422,6 +428,10 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_ORCA_BRIDGE_POLL_MS` | `60000` | Orca 桥轮询间隔（15000..3600000；config.json `orca.bridgePollMs`） |
 | `MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS` | `15000` | BRD-043 R7② 在途短档轮询（跟踪表非空时生效、清空回落；5000..60000；config.json `orca.bridgeActivePollMs`，需重启） |
 | `MINIPIBOT_ORCA_PREFLIGHT` | `0` | BRD-043 R4 orca 派发前轻量可行性预评估（config.json `orca.preflight` 同义；热键 60s 重读） |
+| `MINIPIBOT_EASE_BRIDGE` | `0` | BRD-052 ease 桥开关（config.json `ease.bridgeEnabled` 同义；需重启；off=零启动零推送） |
+| `MINIPIBOT_EASE_BRIDGE_POLL_MS` / `_ACTIVE_POLL_MS` | `60000` / `15000` | ease 桥轮询间隔（15000..3600000）/ 事件档短档（5000..60000；cursorMode+跟踪会话非空时生效）（config.json `ease.bridgePollMs`/`bridgeActivePollMs` 同义，需重启） |
+| `MINIPIBOT_EASE_BRIDGE_NOTIFY` | 空 | ease 桥推送目标（config.json `ease.bridgeNotifyChatid` 同义；缺省回落 `WECOM_NOTIFY_CHATID`） |
+| `MINIPIBOT_EASE_BIN` | 空 | ease-cli 路径（config.json `ease.bin` 同义；缺省 PATH `ease-cli` → 安装位置回退，`EASE_CLI_BIN` 同名兼容） |
 | `MINIPIBOT_APPROVAL_READONLY_AUTO` | `0` | BRD-043 R5 只读脚本确定性自动放行（config.json `approval.readonlyAuto` 同义；热键 60s 重读；敏感/硬拒先行不变） |
 | `MINIPIBOT_TRASH_ENABLED` | `0` | BRD-045 删除可逆化开关（config.json `delete.trash.enabled` 同义；门禁面语义，需重启；off=现状逐字节一致） |
 | `MINIPIBOT_TRASH_RETENTION_DAYS` | `7` | trash 保留天数（0..365；0=不启用 trash 语义；config.json `delete.trash.retentionDays` 同义） |

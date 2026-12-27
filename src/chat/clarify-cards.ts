@@ -14,6 +14,8 @@ export interface ClarifyCardInfo {
 	choices: string[];
 	/** 受限背景（任务标题/阶段/文档指针），可空。 */
 	context?: string;
+	/** 发起提问的引擎标识（缺省 "claude"）。 */
+	engine?: "claude" | "pi";
 	expiresAt: number;
 }
 
@@ -32,7 +34,7 @@ function remainLabel(expiresAt: number, now: number): string {
 /** 渲染问题卡（markdown 文本；与审批卡同族形态）。 */
 export function renderClarifyCard(info: ClarifyCardInfo, now = Date.now()): string {
 	const lines: string[] = [];
-	lines.push(`${ICON.question} ${channelTag("claude")} 编码任务问题 · ${clarifyShortId(info.id)}`);
+	lines.push(`${ICON.question} ${channelTag(info.engine ?? "claude")} 编码任务问题 · ${clarifyShortId(info.id)}`);
 	if (info.context?.trim()) lines.push(`背景：${info.context.trim()}`);
 	lines.push("");
 	lines.push(info.question.trim());

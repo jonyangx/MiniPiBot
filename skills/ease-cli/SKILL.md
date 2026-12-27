@@ -1,0 +1,117 @@
+---
+name: ease-cli
+description: Ease 平台命令行工具 ease-cli（0.9.0）：OmniSight 项目需求/会话查询（task/session/project/dpms）、Lynes 本机会话（chat 族）、平台仓库查询（repo）、Gitee Issue 派发（issue）。当用户提到 ease-cli、EaseFlow/OmniSight 任务、Lynes 平台协同、查询项目需求或任务进度、创建任务、派发 Gitee Issue 时使用。命令面摘自 ease-cli agent-context（0.9.0）；聊天内只读查询经固化入口 run_adopted_skill（scripts/cli.py）免审批直达，变更类走 bash 审批链；权威契约以 agent-context 与各命令 --help 为准。
+---
+
+# ease-cli（Ease 平台 CLI 0.9.0）
+
+Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派工、会话（session/project）查询、DPMS 编号查会话、Lynes 本机会话（chat 族）、平台仓库查询（repo）、Gitee Issue（issue）。**0.9.0 相对 0.2.2 是命令面重构**：`team list` 废除（改 `project list/members`）、task/session 查询统一 `--session-id` 传参、`--wait` 内置轮询废除、`task pause/resume/terminate` 缺陷已修复（改 pause/resume/cancel/retry，`--task-id` 显式传参）。
+
+## 连接模型（勿混用）
+
+- **平台域（task/session/project/repo/issue/status/whoami/dpms）→「服务端」**：解析顺序 env `EASE_SERVER` → `~/.ease/config.json` → 默认 `http://127.0.0.1:13521`。连接本机无需 API Key；**task/session/project 查询需登录态**——未登录报「尚未登录：请先执行 ease-cli /login」。登录是一次性凭据动作：聊天内让管理员走 bash 审批卡执行 `ease-cli /login`（serve 扫码，登录态持久），登录一次后查询免审批直达。
+- **chat 族 → Lynes 桌面 harness 网关**：自动发现读 `~/.config/ease-lynes{,-dev}/harness/ease-cli.json|omnisight-cli.json`；发现文件缺失报「未发现 Lynes」。连接检查用 `ease-cli chat status`（固化入口 `chat-status` 直达）。
+- 全局选项：`-V, --version`；`-o, --output table|json`（部分命令）；`-h, --help`。
+
+## 操作纪律
+
+1. **调用命令前先跑 `status`**（就绪探针）：healthy 才继续；recovering 等待后重试；unreachable 先检查服务端是否启动（默认 13521）。
+2. **列表只取三要素（用户定则）**：固化入口 `task-list` 默认只输出「序号 | 标题 | 状态」行——**不要在聊天里贴全量 JSON 或逐条详情**；要详情用 `task-detail <序号>` / `session-get <序号>` **另查**（用户显式要详情再发一次，不随列表附送）。
+3. **先查后答**：回答任何任务状态前先查（task-list/task-detail/session-get），勿凭会话记忆作答。
+4. **建任务/派工 = `task create`**（自然语言 `--content`，`--project` 限定项目；`--repo` 已废除）——变更类，聊天内走审批卡；`--dry-run` 只预览。
+5. **权威来源是 CLI 自身**：本文档摘自 0.9.0 的 `agent-context`，可能滞后——未收录的命令/flag 先 `ease-cli <命令> --help` 探查；机器可读全量契约 `ease-cli agent-context`。
+
+## 任务查询（固化入口，聊天内免审批）
+
+`/skill solidify ease-cli` 固化后，聊天内**只读查询**经固定入口 `scripts/cli.py` 免审批直达——`run_adopted_skill` 把子命令与参数放 `args` 数组逐项直传（python 入口 argv 直跑，不经 shell）：
+
+| args 形态 | 等价 ease-cli 命令（只读） |
+|---|---|
+| `["status"]`（或 `["status","--json"]`） | `ease-cli status`（就绪探针） |
+| `["whoami"]` | `ease-cli whoami` |
+| `["chat-status"]` | `ease-cli chat status`（Lynes 连接检查） |
+| `["project-list","--project","<名>"]` | `ease-cli project list` |
+| `["session-list"]` | `ease-cli session list`（会话编号、项目和标题——序号来源） |
+| `["session-get","<id>"]` | `ease-cli session get --session-id <id>`（详情/进度/问题卡） |
+| `["session-messages","<id>","--limit","20"]` | `ease-cli session messages --session-id <id>` |
+| `["task-list"]` | `ease-cli task list --json` → **默认裁剪为「序号 \| 标题 \| 状态」行**；`--full` 原始 JSON |
+| `["task-detail","<id>"]` | `ease-cli task detail --session-id <id>` |
+| `["task-progress","<id>"]` | `ease-cli task progress --session-id <id>` |
+| `["task-messages","<id>","--limit","20"]` | `ease-cli task messages --session-id <id>` |
+| `["repo-find","<系统名>"]` | `ease-cli repo find --system <名>` |
+| `["issue-recent","--assignee","<名>","--days","14"]` | `ease-cli issue recent …` |
+| `["dpms","<编号>","--plan"]` | `ease-cli dpms <编号>`（发布计划口径） |
+| `["help"]` | 固定入口用法 |
+
+- **登录前置**：task/session/project 查询未登录时 ease-cli 报「尚未登录」——这是唯一需要先走审批的查询前置；把该报错转告用户并引导审批 `/login`，**不要**改用其它工具绕行。
+- **盯守纪律（0.9.0 无内置轮询）**：`--wait` 已废除——盯守改为窗口间多次查询（`session-messages`/`task-messages` `--limit` 分页读），窗口间向用户汇报现状，勿自写无界轮询。
+- **边界（刻意收窄，勿放宽）**：固化入口只派发只读查询——命令词钉死在派发表，用户参数只填值位。`task create/answer/pause/resume/cancel/retry`、`session send/answer`、`chat session send`、`chat workspace switch/mkdir`、`chat question answer`、`issue create`、`init`、`/login`/`/logout`、`choose`、`ask` 一律不可达，聊天内走 bash 审批链出卡（终端直跑不受限）。
+- 二进制解析：`EASE_CLI_BIN` → PATH `ease-cli` → 回退候选（`EASE_CLI_FALLBACK` 覆盖缺省清单；死链逐个跳过）。
+- **不要为这些查询手写 `run_shell_script` 包装脚本**——固化入口存在时，纯包装会被宿主自动改道回 `run_adopted_skill`。
+- ease-cli 升级命令面变化后重钉：`/skill solidify ease-cli <SHA-256> --refresh`；SKILL.md/references 文档更新不触发指纹漂移（`.md` 是整包指纹排除项）。
+
+## 命令参考（0.9.0 agent-context 全量）
+
+### 配置与探活（只读）
+
+| 命令 | 说明 |
+|---|---|
+| `status` | 本机实例就绪探针：healthy / recovering / unreachable；`--json` |
+| `whoami` | 查看当前配置与连接状态 |
+| `agent-context` | 机器可读命令契约（schema_version 1 + 全量命令/参数）；默认即 JSON |
+| `init` | `--server <url>` 一键配置服务端地址（默认 http://127.0.0.1:13521）。**变更类** |
+| `/login` `/logout` | serve 扫码登录（优先复用登录态免扫码）/ 退出并清除关联账号。**凭据类，走审批** |
+
+### project / session（查询只读；send/answer 变更）
+
+| 命令 | 参数与语义 |
+|---|---|
+| `project list` | 列出项目、目录和会话数；`--json`、`--project <名>`、`--workspace <路径>` |
+| `project members` | 查看项目可用成员；同上 flags |
+| `project sessions` | 查看项目会话；同上 flags |
+| `session list` | 查看会话编号、项目和标题；`--json`、`--project`、`--workspace` |
+| `session get <session_id>` | 会话详情、进度和问题卡；`--json`、`--session-id` |
+| `session messages <session_id>` | 会话消息；`--json`、`--session-id`、`--limit` |
+| `session find` | 按 DPMS 编号查历史会话（只读）；`--json`、`--project` |
+| `session send` / `session answer` | 原会话补充需求 / 回答问题卡。**变更类，走审批** |
+| `dpms <编号>` | 按系统需求/发布计划编号查询会话；`--plan`（发布计划口径）、`--json` |
+
+### task（OmniSight 项目需求；list/detail/progress/messages 只读，其余变更）
+
+| 命令 | 参数与语义 |
+|---|---|
+| `task list` | 查看项目需求；`--session-id`、`--project`、`--workspace`、组级 `--json` |
+| `task detail <session_id>` | 查询需求详情；`--session-id`、组级 `--json` |
+| `task progress <session_id>` | 查询需求进度；`--session-id` |
+| `task messages <session_id>` | 读取指定会话的消息；`--session-id`、`--limit` |
+| `task create` | 自然语言新建会话/派工：`--project`、`--content`、`--agent <id>`、`--dry-run`、`--task-id`、`--client-request-id`。**变更类** |
+| `task answer` | 按问题卡 `--key`/`--digest` 回答 `--answer`。**变更类** |
+| `task pause`/`resume`/`cancel`/`retry` | `--session-id`、`--task-id`、`--revision`。**变更类**（0.2.2 的 task_id 缺陷已修复） |
+
+### chat（Lynes 本机会话；status/查询只读，send/switch/mkdir 变更）
+
+| 族 | 命令 |
+|---|---|
+| `chat status` | 连接检查（harness 凭据自动发现是否就绪） |
+| `chat agent list --ready-only` / `chat agent connectors` | 成员/连接器查询 |
+| `chat session get` / `chat session history --limit` | 会话查询 |
+| `chat tasks list --task-id` / `chat tasks get` | Lynes 任务查询（`--session-id` 只查原会话） |
+| `chat workspace git --path` / `chat workspace branches --path` | 工作区 git 查询 |
+| `chat session send` / `chat workspace switch`/`mkdir` / `chat question answer` | **变更类，走审批** |
+
+### repo / issue
+
+- `repo find --system <name>`（模糊匹配，如 omnisight）——按系统名查仓库 git 地址。
+- `issue recent --assignee <名> --days <n>`（默认 7）——查询近期已派发到 EaseFlow 的 Issue。
+- `issue create`（`--title` 必填；`--project <名>` 或 `--project-id <编号>` 二选一；`--desc`/`--branch`/`--issue-type`/`--work-order-no`/`--system-name`/`--system-version`/`--tag`）、`issue retry-easeflow <issue_id>`——**变更类，走审批**。
+
+## 输出与 JSON
+
+- 需要结构化输出时优先用命令自带 `--json`；固化入口 `task-list` 默认已裁剪为三要素行（`--full` 取原始 JSON）。
+- 全局 `-o json` 并非所有命令都生效——解析失败别硬猜字段，改用 `--json` 或 `agent-context`。
+
+## 已知边界
+
+- 终态任务不可再 pause/resume/cancel/retry；问题卡用 answer 恢复，不要用 cancel 兜底。
+- 0.2.2 的「`--repo` 创建后无法补绑」「team list 选 group_id」流程已随 0.9.0 命令面废除——建任务现在走 `--project`。
+- ease-cli 二进制随 ease-lynes 桌面应用升级（`/usr/local/bin/ease-cli` → `/opt/ease-lynes/resources/ease-cli/`）；升级后命令面可能再变，以 agent-context 为准并重跑 solidify。

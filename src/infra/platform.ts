@@ -1035,7 +1035,11 @@ export interface ProcessIdentityDeps {
 }
 
 function psLstart(pid: number): string | null {
-	const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 3000 });
+	const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], {
+		encoding: "utf8",
+		timeout: 3000,
+		env: { ...process.env, LC_ALL: "C" },
+	});
 	const out = (res.stdout ?? "").trim();
 	return (res.status === 0 && out) ? out : null;
 }

@@ -109,6 +109,8 @@ export interface TrashCtx {
 	stateDir: string;
 	/** loadConfig 产出的 delete.trash 段（fail-closed 已验证；模块只读消费） */
 	config: TrashConfig;
+	/** serve 装配开启：审批快照存在 workspaceRoot 时自动纳入有效安全根（单测手动构造默认不扩展）。 */
+	includeWorkspaceRoot?: boolean;
 }
 
 /**
@@ -584,22 +586,40 @@ export async function restoreEntry(ctx: TrashCtx, entryId: string): Promise<Rest
 				fs.symlinkSync(linkText, target.originalPath);
 				rollbacks.push(() => { try { fs.unlinkSync(target.originalPath); } catch { /* 回收失败仅诊断 */ } });
 			} else if (target.kind === "content-snapshot") {
-				// EXDEV 快照：copy → chmod → 原子替换（approval-undo.undo 同款三步，保权限零覆盖窗口）
-				const tmpPath = path.join(path.dirname(target.originalPath), `.${path.basename(target.originalPath)}.mpb-restore-${randomBytes(4).toString("hex")}`);
-				fs.copyFileSync(payloadPath, tmpPath);
-				if (target.mode !== undefined) fs.chmodSync(tmpPath, target.mode);
-				atomicReplace(tmpPath, target.originalPath);
-				rollbacks.push(() => { try { fs.rmSync(target.originalPath, { force: true }); } catch { /* 回收失败仅诊断 */ } });
+				// EXDEV 快照：文件走 copy → chmod → 原子替换；目录走递归 cpSync（防 copyFileSync EISDIR）。
+				const isDir = fs.lstatSync(payloadPath).isDirectory();
+				if (isDir) {
+					fs.cpSync(payloadPath, target.originalPath, { recursive: true, verbatimSymlinks: true });
+					if (target.mode !== undefined) fs.chmodSync(target.originalPath, target.mode);
+					rollbacks.push(() => { try { fs.rmSync(target.originalPath, { recursive: true, force: true }); } catch { /* 回收失败仅诊断 */ } });
+				} else {
+					const tmpPath = path.join(path.dirname(target.originalPath), `.${path.basename(target.originalPath)}.mpb-restore-${randomBytes(4).toString("hex")}`);
+					fs.copyFileSync(payloadPath, tmpPath);
+					if (target.mode !== undefined) fs.chmodSync(tmpPath, target.mode);
+					atomicReplace(tmpPath, target.originalPath);
+					rollbacks.push(() => { try { fs.rmSync(target.originalPath, { force: true }); } catch { /* 回收失败仅诊断 */ } });
+				}
 			} else {
-				// file / directory：rename 直还（restore 期 EXDEV → copy 回退，payload 保留供重试回收）
+				// file / directory：rename 直还（restore 期 EXDEV → 目录 cpSync / 文件 copyFileSync，payload 保留供重试回收）
+				let copied = false;
 				try {
 					fs.renameSync(payloadPath, target.originalPath);
 				} catch (err) {
 					if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
-					fs.copyFileSync(payloadPath, target.originalPath);
+					copied = true;
+					if (target.kind === "directory" || fs.lstatSync(payloadPath).isDirectory()) {
+						fs.cpSync(payloadPath, target.originalPath, { recursive: true, verbatimSymlinks: true });
+					} else {
+						fs.copyFileSync(payloadPath, target.originalPath);
+					}
 				}
 				if (target.mode !== undefined) fs.chmodSync(target.originalPath, target.mode);
-				rollbacks.push(() => { try { fs.renameSync(target.originalPath, payloadPath); } catch { /* 回收失败仅诊断 */ } });
+				rollbacks.push(() => {
+					try {
+						if (copied) fs.rmSync(target.originalPath, { recursive: true, force: true });
+						else fs.renameSync(target.originalPath, payloadPath);
+					} catch { /* 回收失败仅诊断 */ }
+				});
 			}
 			restored.push({ originalPath: target.originalPath });
 		}

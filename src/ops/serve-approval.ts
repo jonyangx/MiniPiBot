@@ -1,6 +1,7 @@
 import { approvedVerifyChecks } from "../chat/project-verify.ts";
 import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
+import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createOneShotAsk, type BotModel } from "../agent/session.ts";
 import type { WeComBotClient } from "../channel/wecom.ts";
@@ -108,8 +109,13 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 	// （执行链判 undefined 直接跳过入桶）。BR-005：off = 现状逐字节一致。
 	// BR-019：此处读 loadConfig 产物，进程生命周期内不变（配置需重启生效）。
 	// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
+	const builtinTrashRoots = [
+		path.join(config.stateDir, "tmp", "coding"),
+		...(config.orca.userDataPath ? [config.orca.userDataPath] : []),
+		...(config.delete.trash.roots ?? []),
+	].filter((r, i, arr) => Boolean(r) && arr.indexOf(r) === i);
 	const trashCtx: TrashCtx | undefined = config.delete.trash.enabled && config.delete.trash.retentionDays > 0
-		? { stateDir: config.stateDir, config: config.delete.trash }
+		? { stateDir: config.stateDir, config: { ...config.delete.trash, roots: builtinTrashRoots }, includeWorkspaceRoot: true }
 		: undefined;
 	const approvalUndo = adminApproval ? new ApprovalUndoStore({ stateDir: config.stateDir, trash: trashCtx }) : undefined;
 
@@ -221,7 +227,10 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 			executeRepair: async (repairId) => getSelfRepair()?.executeTask(repairId) ?? `${ICON.warn} 自修流水线未启用。`,
 			mountGranted: (host, chatKey, workspaceRoot, mode) => sandbox.authority.isGranted(host, workspaceRoot ? { chatKey, workspaceRoot } : undefined, mode),
 			executeMount: async (mount) => {
-				if (!sandbox.active || !mount.workspaceRoot || workspaceRegistry.get(mount.chatKey)?.root() !== mount.workspaceRoot) {
+				// 重启恢复后 workspaceRegistry 尚未重建（undefined）时，只要原工作区目录仍在磁盘即允许授权
+				//（与 command 快照 snapshotInvalidReason 同口径）；仅当当前已切到其他工作区或目录消失时拒绝。
+				const currentRoot = workspaceRegistry.get(mount.chatKey)?.root();
+				if (!sandbox.active || !mount.workspaceRoot || (currentRoot !== undefined && currentRoot !== mount.workspaceRoot) || !fs.existsSync(mount.workspaceRoot)) {
 					throw new Error("沙箱或原工作区已变化，请重新申请挂载。");
 				}
 				const access = { chatKey: mount.chatKey, workspaceRoot: mount.workspaceRoot };

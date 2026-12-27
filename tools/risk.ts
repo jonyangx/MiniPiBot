@@ -599,12 +599,14 @@ export async function assessScriptRisk(
 	const impacts: string[] = [];
 	for (const line of lines) {
 		if (impacts.length >= 3) break;
-		const exec = parseCommandSegments(line)[0]?.exec;
-		if (!exec || (!DELETE_PROGRAMS.has(exec) && exec !== "mv" && exec !== "cp")) continue;
-		try {
-			const text = preview ? await impactPreview(line, cwd, deps) : undefined;
-			if (text) impacts.push(text);
-		} catch { /* 单行预览失败不阻断整体（动态行已另行标注） */ }
+		for (const seg of parseCommandSegments(line)) {
+			if (impacts.length >= 3) break;
+			if (!seg.exec || (!DELETE_PROGRAMS.has(seg.exec) && seg.exec !== "mv" && seg.exec !== "cp")) continue;
+			try {
+				const text = preview ? await impactPreview(seg.raw, cwd, deps) : undefined;
+				if (text) impacts.push(text);
+			} catch { /* 单段预览失败不阻断整体（动态行已另行标注） */ }
+		}
 	}
 	const parts: string[] = [];
 	if (impacts.length) parts.push(impacts.join("；"));
@@ -893,7 +895,11 @@ export function requiresIndividualApproval(risk: RiskAssessment): boolean {
  * 本就不参与 scope 放行，恒 false 保持原行为。
  */
 export function requiresIndividualForPending(kind: string, normalized: string): boolean {
-	if (kind === "script") return scriptTouchesGateCarrier(normalized);
+	if (kind === "script") {
+		if (scriptTouchesGateCarrier(normalized)) return true;
+		const lines = normalizeScriptNewlines(normalized).split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+		return requiresIndividualApproval(assessRisk(lines.flatMap((line) => parseCommandSegments(line))));
+	}
 	if (kind === "command") return requiresIndividualApproval(assessRisk(parseCommandSegments(normalized)));
 	return false;
 }

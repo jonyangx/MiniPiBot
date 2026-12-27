@@ -343,7 +343,8 @@ const MASK_SCAN_CACHE_CAP = 128;
  * 缓存，下次照常重扫复现原错误。
  */
 interface MaskScanCacheEntry {
-	mtimeMs: number;
+	/** 扫描过的所有目录（含顶层与子目录）的 mtimeMs：任一子目录新增/修改敏感文件即失效重扫。 */
+	dirMtimes: Array<{ path: string; mtimeMs: number }>;
 	/** 本次扫描读到的条目数（跨挂载累计上限的对账口径）。 */
 	entries: number;
 	/** 第 4 层待追加的 argv 片段（["--tmpfs", target] / ["--ro-bind", "/dev/null", target]）。 */
@@ -431,20 +432,25 @@ export function bwrapInvocation(req: BwrapRequest): { program: string; args: str
 	let inspected = 0;
 	for (const mount of req.mounts) {
 		const cacheKey = maskScanCacheKey(mount, req.maskPatterns);
-		const mtimeMs = statMtimeMsSafe(mount.host);
-		const cached = mtimeMs === undefined ? undefined : maskScanCache.get(cacheKey);
-		if (cached && cached.mtimeMs === mtimeMs) {
+		const cached = maskScanCache.get(cacheKey);
+		if (cached && cached.dirMtimes.length > 0 && cached.dirMtimes.every((d) => statMtimeMsSafe(d.path) === d.mtimeMs)) {
 			inspected += cached.entries;
 			if (inspected > MASK_SCAN_ENTRY_LIMIT) throw new Error("授权目录包含过多条目，请缩小挂载范围。");
 			for (const fragment of cached.fragments) args.push(...fragment);
 			continue;
 		}
 		const fragments: string[][] = [];
+		const dirMtimes: Array<{ path: string; mtimeMs: number }> = [];
+		let cacheable = true;
 		let entries = 0;
 		const directories = [""];
 		while (directories.length) {
 			const relative = directories.pop()!;
-			const dir = fs.opendirSync(path.join(mount.host, relative));
+			const absDir = path.join(mount.host, relative);
+			const dirMtime = statMtimeMsSafe(absDir);
+			if (dirMtime === undefined) cacheable = false;
+			else dirMtimes.push({ path: absDir, mtimeMs: dirMtime });
+			const dir = fs.opendirSync(absDir);
 			try {
 				for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
 					entries += 1;
@@ -462,10 +468,10 @@ export function bwrapInvocation(req: BwrapRequest): { program: string; args: str
 				}
 			} finally { dir.closeSync(); }
 		}
-		if (mtimeMs !== undefined) {
+		if (cacheable && dirMtimes.length > 0) {
 			// 完整扫描成功才入缓存；重插保序（LRU 语义的驱逐基线）。
 			maskScanCache.delete(cacheKey);
-			maskScanCache.set(cacheKey, { mtimeMs, entries, fragments });
+			maskScanCache.set(cacheKey, { dirMtimes, entries, fragments });
 			while (maskScanCache.size > MASK_SCAN_CACHE_CAP) {
 				const oldest = maskScanCache.keys().next();
 				if (oldest.done) break;

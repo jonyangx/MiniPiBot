@@ -287,6 +287,7 @@ export async function runPiCodingTurn(
 						{
 							chatKey: deps.chatKey ?? "",
 							runId: record?.id ?? opts.trackedId ?? `pi-${Date.now().toString(36)}`,
+							engine: "pi",
 							signal: opts.signal,
 							timeoutPause: {
 								suspend: () => { resumeTimeouts = suspendTurnTimeouts(); },
@@ -318,12 +319,14 @@ export async function runPiCodingTurn(
 				...tool,
 				execute: async (...args: Parameters<ToolDefinition["execute"]>) => {
 					const result = await tool.execute(...args);
+					const content = (result as { content?: Array<{ type: string; text?: string }> }).content;
+					if (!Array.isArray(content)) return result;
 					const steer = deps.steer!.consume();
 					if (!steer) return result;
-					const content = (result as { content?: Array<{ type: string; text?: string }> }).content;
-					const first = Array.isArray(content) ? content.find((block) => block.type === "text") : undefined;
-					if (first?.text == null) return result;
-					first.text += `\n\n【宿主通知 · 用户中途转向要求】${steer}\n（请立即按此调整后续步骤）`;
+					const note = `【宿主通知 · 用户中途转向要求】${steer}\n（请立即按此调整后续步骤）`;
+					const first = content.find((block) => block.type === "text" && typeof block.text === "string");
+					if (first?.text != null) first.text += `\n\n${note}`;
+					else content.push({ type: "text", text: note });
 					return result;
 				},
 			}))

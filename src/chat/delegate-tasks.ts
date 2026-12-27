@@ -51,7 +51,8 @@ export interface DelegateRecord {
 interface DelegateSlot {
 	record: DelegateRecord;
 	task: string;
-	signal?: AbortSignal;
+	controller: AbortController;
+	signal: AbortSignal;
 	run: () => Promise<string>;
 }
 
@@ -178,10 +179,13 @@ export class DelegateRegistry {
 			createdAt: this.now(),
 			workspace: input.task.slice(0, 120).replaceAll(/\s+/g, " "),
 		};
+		const controller = new AbortController();
+		const signal = input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal;
 		const slot: DelegateSlot = {
 			record,
 			task: input.task,
-			signal: input.signal,
+			controller,
+			signal,
 			run: async () => {
 				if (this.options.runOverride) return this.options.runOverride(slot.task, slot.signal);
 				const agent = this.options.agent;
@@ -197,6 +201,24 @@ export class DelegateRegistry {
 				return `[验收 ${delivery.acceptance}·${delegateVerdictOf(delivery.acceptance)}] ${delivery.text}`;
 			},
 		};
+		const onQueuedAbort = () => {
+			if (slot.record.status === "queued" && this.slots.has(taskId)) {
+				slot.record.status = "cancelled";
+				slot.record.endedAt = this.now();
+				slot.record.reasonCode = "cancelled";
+				this.slots.delete(taskId);
+				this.persistFor(slot.record.chatKey);
+			}
+		};
+		if (signal.aborted) {
+			slot.record.status = "cancelled";
+			slot.record.endedAt = this.now();
+			slot.record.reasonCode = "cancelled";
+			this.records.set(taskId, record);
+			this.persistFor(input.chatKey);
+			return { taskId, queued: false, ahead: 0 };
+		}
+		signal.addEventListener("abort", onQueuedAbort, { once: true });
 		this.slots.set(taskId, slot);
 		this.records.set(taskId, record);
 		if (running < this.options.config.maxParallelSubtasks) {
@@ -242,19 +264,22 @@ export class DelegateRegistry {
 		return this.terminalReply(taskId, "stop");
 	}
 
-	/** 父信号 abort → 整树终止（全部执行槽归 0，AC-6）。 */
+	/** 父信号 abort 或 /stop → 整树终止（真正 abort 在途子任务 + 全部执行槽归 0，AC-6）。 */
 	cancelTree(reason = "cancelled"): number {
 		let cancelled = 0;
+		const chatKeys = new Set<string>();
 		for (const [taskId, slot] of [...this.slots.entries()]) {
 			if (slot.record.status === "running" || slot.record.status === "queued") {
 				slot.record.status = "cancelled";
 				slot.record.endedAt = this.now();
 				slot.record.reasonCode = reason;
+				slot.controller.abort(reason);
+				chatKeys.add(slot.record.chatKey);
 				cancelled += 1;
 			}
 			this.slots.delete(taskId);
 		}
-		this.persistFor(this.records.get([...this.records.keys()][0] ?? "")?.chatKey ?? "");
+		for (const key of chatKeys) this.persistFor(key);
 		return cancelled;
 	}
 

@@ -69,6 +69,7 @@ function makeFixture(t: TestContext): RestartFixture {
 function processIdentity(pid: number): string {
 	const entry = spawnSync("ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart=", "-o", "comm="], {
 		encoding: "utf8",
+		env: { ...process.env, LC_ALL: "C" },
 	}).stdout ?? "";
 	const trimmed = entry.trim();
 	const sp = trimmed.indexOf(" ");

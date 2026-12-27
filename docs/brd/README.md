@@ -67,6 +67,7 @@
 | [049](049-unified-task-lifecycle-monitoring.md) | 统一任务生命周期监控与反馈（在途任务统一视图 / 终态离线推送双通道 / pi 委派进度缝 / 本机卡住检测） | 草案（P0 可排期） | 来源为 Claude Code 任务模型对照反思；R1 `/tasks` 五域聚合（拾起 028 R8 面板）+ R2 终态「会话回注恒有 + 可选离线推送」双通道（P0）；R3 pi 委派进度缝（宿主心跳保底 + SDK 事件流待上机评估）+ R4 本机卡住检测（复用 038 心跳模式，不代杀）（P1）；D1 已拍板（全收两期）；mid-turn 打断有意不做（§4 边界） |
 | [050](050-approval-protocol-convergence.md) | 审批协议收口与语义化反馈（四通道确认统一 / 带意见打回 / 脚本风险与修订 Diff / 任务绑定信封） | 草案 | Owner 架构反思（审批篇）：R1 Claude `canUseTool` 旁路双缺陷修复（`choice===0` 错位 + 元字符误拒）并回归 `ApprovalGate`、`managed`/试跑短编号寻址、Orca 行动卡宿主快捷批复（P0）；R2 `/deny [编号] <意见>` 带反馈打回（P0）；R3 脚本风险预览与 `superseded` LCS 增量 Diff（P1）；R4 信封任务生命周期绑定与 `maxHits` 护栏（P1）；D0–D5 待拍板 |
 | [051](051-hitl-task-collaboration.md) | 人机协同任务处理增强（待人裁决统一收件箱 / 跨引擎同步澄清与延期 / 检查点软转向 / 动态检查点工作单） | 草案 | Owner 架构反思（协同篇）：R1 `/inbox` 待人裁决统一收件箱 + `/tasks` 阻塞置顶（P0）；R2 `/clarify later` 延期（P0）+ `pi_code_agent`/工作单可选同步 `ask_user`（P1）；R3 `/steer` 四检查点软转向（P1）；R4 动态检查点工作单 + `/todo` 看板联动终态转 `review`（P1）；R5 主动推送分级与免打扰静默窗（P2，可并入收口 036）；D0–D5 待拍板 |
+| [052](052-ease-bridge.md) | ease 桥（ease-cli 反向通知——任务事件差量轮询与企微推送） | 草案（P0 可排期；硬依赖 ease-mono EM-084 P0） | 来源为 ease-cli 固化入口实装反思（2026-12-27，orca 桥六要素对标）；P0 桥本体 = 轮询器 + 游标差量 + 确定性事件分类推送（问题卡高优/终态/登录态分型提醒）+ ease-bridge.json 持久化 + 变频轮询；P1 = ease_exec 受管工具 + 任务跟踪通道（038 照抄）+ answer 族答复信封（043 R6 同款）+ doctor ease 体检组 + /tasks ease 域 + EM-084 落地前过渡路径（定时任务+白名单 bash 单向推送）；发现判定零模型、答复恒经审批；`ease.*` 配置仿 `orca.*` 先例。**编号注记：原拟 050，与并行会话档（050/051 均被占用）碰撞，按顺延纪律取 052** |
 
 ## 编号与文件约定
 

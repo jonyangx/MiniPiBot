@@ -8,8 +8,13 @@ import { restrictToOwner, safeOpenNoFollow, syncDirIfSupported } from "../infra/
 const ROOT_FILES = new Set([
 	"config.json", "pairings.json", "jobs.json", "jobs.yaml", "scheduled-workflows.json",
 	"skill-versions.json", "skill-proposals.json", "projects.json", "watches.json", "task-history.json",
+	"SOUL.md", "hooks.json", "workspaces.json", "sandbox.json", "commitments.json", "evolution.jsonl",
+	"orca-bridge.json", "health.json", "task-performance.json", "task-reflection.json", "approval-stats.json",
 ]);
-const ROOT_DIRS = new Set(["skills", "memories", "coding-experiences", "sessions"]);
+const ROOT_DIRS = new Set([
+	"skills", "memories", "coding-experiences", "sessions",
+	"corrections", "panel", "tasks", "coding-tasks", "shell-tasks",
+]);
 const CREDENTIALS = [".pi/auth.json", "models.json"];
 const VAULT = "credentials.enc";
 const ID = /^\d{13}-[a-f0-9]{12}$/;

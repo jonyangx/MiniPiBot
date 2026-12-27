@@ -193,9 +193,10 @@ export class ToolCatalog {
 	}
 }
 
-/** config.json tools.groups 现读（非法值忽略按缺省）。 */
-export function readGroupsFromConfig(): Record<string, string> {
-	const section = readRuntimeSection<{ groups?: unknown }>(process.env.MINIPIBOT_STATE_DIR ?? "", "tools", {});
+/** config.json tools.groups 现读（非法值忽略按缺省；优先显式 stateDir，避免默认部署未设 env 时读错目录）。 */
+export function readGroupsFromConfig(stateDir?: string): Record<string, string> {
+	const dir = stateDir || process.env.MINIPIBOT_STATE_DIR || "";
+	const section = readRuntimeSection<{ groups?: unknown }>(dir, "tools", {});
 	const groups = section?.groups;
 	if (!groups || typeof groups !== "object" || Array.isArray(groups)) return {};
 	const out: Record<string, string> = {};
@@ -211,14 +212,14 @@ export function readGroupsFromConfig(): Record<string, string> {
  * 进程级默认目录（宿主条目注册单点）。
  * buildChatToolset 注册受管元数据；claude_code 仅 factory_only。
  */
-export function defaultToolCatalog(): ToolCatalog {
-	const catalog = new ToolCatalog();
+export function defaultToolCatalog(stateDir?: string): ToolCatalog {
+	const catalog = new ToolCatalog({ readGroups: () => readGroupsFromConfig(stateDir) });
 	// claude_code：工厂存在可诊断，模型可见数 0（AC-4）。
 	catalog.registerFactoryOnly("minipibot/claude_code", "claude_code", "agents", "外部 Claude CLI 委派工厂（本装配未启用；/code claude 走宿主入口）");
 	return catalog;
 }
 
 /** 进程级共享目录实例（宿主条目注册单点；测试可注入新实例）。 */
-export function sharedToolCatalog(): ToolCatalog {
-	return defaultToolCatalog();
+export function sharedToolCatalog(stateDir?: string): ToolCatalog {
+	return defaultToolCatalog(stateDir);
 }

@@ -534,7 +534,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 			}
 			// BRD-043 R5：声明式只读脚本确定性自动放行（敏感/硬拒已先拒；只读判定 fail-closed——
 			// 任一段不满足即跳过本层维持完整审批链）。审计 readonly-autoallow（判据 = 确定性只读）。
-			if (opts.readonlyAuto?.() && isReadonlyScript(script, (command) => matchesReadOnly(command))) {
+			if (opts.readonlyAuto?.() && isReadonlyScript(script, (command) => matchesReadOnly(command, classifierPlatform()))) {
 				log.warn("[script] readonly-autoallow", { lines: normalizeScriptNewlines(script).split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).length });
 				return textResult(await runShellScript(opts, script));
 			}
@@ -670,6 +670,12 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 				return textResult(
 					"REJECTED: 该 skill 的固定脚本是 shell 方言内容，不支持参数透传（拼接注入面拒绝）。CLI 型 skill 请迁移为 scripts/ python 入口形态；确需带参 shell 命令用 run_shell_script 走显式审批。",
 				);
+			}
+			// BRD-042 R1：shell 入口与 python 入口同口径校验固化声明的 requires-env 键。
+			const shellEnvKeys = !pythonTarget && record && typeof record !== "string" ? (record.envKeys ?? []) : [];
+			const missingShellEnv = shellEnvKeys.filter((key) => process.env[key] === undefined);
+			if (missingShellEnv.length) {
+				return textResult(`DENIED: 固化技能声明所需 env 键 ${missingShellEnv.join("、")} 未配置——运营者将值写入 <stateDir>/.env 后重启服务生效；或 /skill solidify --refresh 重新登记。`);
 			}
 			const result = pythonTarget
 				? await executePythonSkillScript(opts, pythonTarget, signal, argv)

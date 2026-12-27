@@ -91,6 +91,32 @@ export interface PrivilegedAssemblyOpts {
 	workOrders?: import("./task-workorder.ts").TaskWorkOrders;
 }
 
+/** BRD-027：进程级编码经验协调器注册表（按 stateDir 隔离——会话 15min TTL 回收或 /new 不丢失 24h 待确认候选与冷却账本）。 */
+const experienceCoordinators = new Map<string, CodingExperienceCoordinator>();
+
+function sharedExperienceCoordinator(
+	config: AppConfig,
+	runtime: { modelRuntime: ModelRuntime; model: BotModel },
+	store: CodingExperienceStore,
+	notify?: (chatKey: string, text: string) => Promise<void> | void,
+): CodingExperienceCoordinator {
+	let coord = experienceCoordinators.get(config.stateDir);
+	if (!coord) {
+		coord = new CodingExperienceCoordinator({
+			config,
+			ask: createOneShotAsk(config, runtime),
+			persist: (projectRoot, chatKey, entry) => store.add(projectRoot, chatKey, entry),
+			notify,
+		});
+		if (experienceCoordinators.size >= 16) {
+			const oldest = experienceCoordinators.keys().next().value;
+			if (oldest !== undefined) experienceCoordinators.delete(oldest);
+		}
+		experienceCoordinators.set(config.stateDir, coord);
+	}
+	return coord;
+}
+
 /** assemblePrivilegedTools 的窄依赖接口：调用点在 createChatResource 原注入块位置。 */
 export interface PrivilegedAssemblyDeps {
 	config: AppConfig;
@@ -275,10 +301,13 @@ export function createProposePlanTool(opts: {
 					return textResult("动态工作单当前不可用（未接入工作单编排）——请改用普通逐步执行，或让用户 /task run --skill。");
 				}
 				try {
-					await opts.requestWorkOrder({
+					const reply = await opts.requestWorkOrder({
 						goal,
 						stages: steps.map((instruction, i) => ({ instruction, ...(checkpoints.has(i + 1) ? { humanCheckpoint: true } : {}) })),
 					});
+					if (!reply.includes("/approve") && !reply.includes("审批")) {
+						return textResult(reply);
+					}
 					return textResult(`动态工作单卡已直接发送给用户等待批准。批准后宿主逐阶段执行（检查点阶段完成后自动暂停推送结论）；等待期间不要重复提交，也不要开始执行有副作用的命令。`);
 				} catch (error) {
 					return textResult(`工作单提交失败：${readableError(error).slice(0, 160)}`);
@@ -460,12 +489,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		// BRD-027：编码经验学习（默认关）。协调器持有候选确认状态与提取节奏；store 承接已接受条目。
 		const experienceStore = workspace && codingAllowed && opts.key ? new CodingExperienceStore(config) : undefined;
 		const experienceCoordinator = workspace && codingAllowed && opts.key && config.codingExperience.enabled
-			? new CodingExperienceCoordinator({
-				config,
-				ask: createOneShotAsk(config, runtime),
-				persist: (projectRoot, chatKey, entry) => experienceStore!.add(projectRoot, chatKey, entry),
-				notify: opts.experienceNotify,
-			})
+			? sharedExperienceCoordinator(config, runtime, experienceStore!, opts.experienceNotify)
 			: undefined;
 		const codingDeps = workspace && {
 			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key, approvedChecksFor,
@@ -575,8 +599,9 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		}
 		// BRD-008 B（R07）：有界委派 + 私有任务面板（管理员单聊/终端操作员；冻结矩阵——
 		// 普通单聊/群聊/定时/子会话不注入：越权 0 执行的结构性保证）。
+		let delegateRegistry: DelegateRegistry | undefined;
 		if (privileged && codingDeps && codingAllowed) {
-			const delegateRegistry = new DelegateRegistry({
+			delegateRegistry = new DelegateRegistry({
 				config,
 				agent: codingDeps,
 			});
@@ -786,6 +811,6 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),
 			}
 			: undefined;
-		return { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions };
+		return { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions };
 	}
 }

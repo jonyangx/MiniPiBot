@@ -317,7 +317,8 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	tools: { codemode: BOOL },
 	tmp: { cleanup: BOOL, days: POSITIVE_INT, hour: INT_IN(0, 23), maxTotalMiB: INT_IN(0, 1048576) },
 	limits: { toolCallLimit: POSITIVE_INT, toolResultMaxChars: POSITIVE_INT },
-	reflection: { enabled: BOOL, turns: POSITIVE_INT, toolCalls: POSITIVE_INT, traceCooldownMin: INT_IN(0, 1440), dailyProposals: INT_IN(0, 50), skipCooldownHours: INT_IN(0, 720) },
+	reflection: { enabled: BOOL, turns: POSITIVE_INT, toolCalls: POSITIVE_INT, traceCooldownMin: INT_IN(0, 1440), dailyProposals: INT_IN(0, 50), skipCooldownHours: INT_IN(0, 720), taskReflection: BOOL },
+	review: { afterCoding: BOOL },
 	selfRepair: {
 		enabled: BOOL, timeoutMs: POSITIVE_INT, bootTimeoutS: INT_IN(10, 300), reviewTtlMs: POSITIVE_INT,
 		dailyQuota: POSITIVE_INT, cooldownDays: POSITIVE_INT, maxPerFingerprint: POSITIVE_INT, verifyTimeoutS: INT_IN(10, 600),

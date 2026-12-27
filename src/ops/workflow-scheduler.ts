@@ -2,6 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { readConfigObject, writeJsonAtomic } from "../config/config-files.ts";
+import { acquireExclusiveLock } from "../infra/tool-audit.ts";
 import type { ChatMeta } from "../chat/router.ts";
 import { ICON } from "../chat/ui.ts";
 import { log } from "../infra/logger.ts";
@@ -186,6 +187,8 @@ function advanceJob(job: Job, now: number): { occurrence: number; nextAt: number
 export class WorkflowScheduler {
 	private readonly options: Options;
 	private readonly file: string;
+	private readonly lockFile: string;
+	private readonly lockInstance = `ws-${process.pid}-${randomUUID().slice(0, 8)}`;
 	private readonly drafts = new Map<string, Draft>();
 	private readonly controller = new AbortController();
 	private jobs: Job[];
@@ -194,6 +197,7 @@ export class WorkflowScheduler {
 	constructor(options: Options) {
 		this.options = options;
 		this.file = path.join(options.stateDir, "scheduled-workflows.json");
+		this.lockFile = path.join(options.stateDir, "scheduled-workflows.json.lock");
 		const jobs = readConfigObject(this.file)?.jobs ?? [];
 		if (!Array.isArray(jobs) || jobs.length > MAX_TASKS || !jobs.every(isJob)) throw new Error("scheduled-workflows.json 含无效的任务配置。");
 		this.jobs = jobs;
@@ -202,11 +206,16 @@ export class WorkflowScheduler {
 	private now(): number { return (this.options.now ?? Date.now)(); }
 
 	private persist(jobs: Job[]): void {
-		// 合并保留 scheduled-workflows.json 的 v2 字段（schemaVersion / managedJobs / runs），
-		// 防止 WorkflowScheduler 落盘覆盖 WorkflowManager 管理的任务与运行历史。
-		const existing = readConfigObject(this.file) ?? {};
-		writeJsonAtomic(this.file, { ...existing, jobs });
-		this.jobs = jobs;
+		// 与 WorkflowRunStore 共用 scheduled-workflows.json.lock 独占锁，防止与 WorkflowManager
+		// 并发写盘互相覆盖；合并保留 v2 字段（schemaVersion / managedJobs / runs）。
+		const release = acquireExclusiveLock(this.lockFile, this.lockInstance);
+		try {
+			const existing = readConfigObject(this.file) ?? {};
+			writeJsonAtomic(this.file, { ...existing, jobs });
+			this.jobs = jobs;
+		} finally {
+			release?.();
+		}
 	}
 
 	private allowed(owner: string): boolean {
@@ -217,9 +226,11 @@ export class WorkflowScheduler {
 	async handleText(message: Message, text: string): Promise<string | null> {
 		const input = text.trim();
 		const command = /^\/schedule(?:\s+(.*))?$/is.exec(input);
+		if (!command && input.length > MAX_TEXT) return null;
 		const natural = CADENCE.test(input.replace(INTRO, ""));
-		const explicit = /^定时(?:任务|推送|提醒)?/.test(input) || /^[\s\S]{0,30}(?:帮我|请|提醒我)[\s\S]{0,20}每(?:天|日|晚|周|隔|星期)/u.test(input);
-		if (!command && !explicit && (!natural || (input.length <= MAX_TEXT && !parseScheduleRequest(input)))) return null;
+		const explicit = /^定时(?:任务|推送|提醒|\s*每(?:天|日|晚|周|隔|星期))/.test(input)
+			|| /^[\s\S]{0,30}(?:帮我|请|提醒我)[\s\S]{0,20}每(?:天|日|晚|周|隔|星期)/u.test(input);
+		if (!command && !explicit && (!natural || !parseScheduleRequest(input))) return null;
 		if (message.isGroup || !this.options.isAllowed(message)) return `${ICON.deny} 请在管理员单聊中设置定时任务。`;
 		if (this.controller.signal.aborted) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 		const args = command?.[1]?.trim();

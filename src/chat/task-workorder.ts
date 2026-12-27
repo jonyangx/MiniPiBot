@@ -184,6 +184,14 @@ export class TaskWorkOrders {
 	}
 
 	/** 任意会话的活动工作单（BRD-012 构建互斥；内存态即可——编排是本进程的事）。 */
+	/** 该会话是否有正在运行的工作单（供 ApprovalEnvelopes 任务活跃探针判定）。 */
+	hasRunning(chatKey: string): boolean {
+		for (const order of this.records.values()) {
+			if (order.chatKey === chatKey && order.status === "running") return true;
+		}
+		return false;
+	}
+
 	private activeForAnyChat(): WorkOrderRecord | undefined {
 		return [...this.records.values()].find((order) =>
 			order.status === "pending-approval" || order.status === "running" || order.status === "paused");
@@ -641,6 +649,9 @@ export class TaskWorkOrders {
 		this.records.set(order.id, order);
 		const reply = this.start(order.id);
 		if (this.records.get(order.id)?.status === "running") {
+			if (order.currentPhase >= order.phases.length) {
+				return `${ICON.ok} 正在结算工作单 ${order.id}（全部 ${order.phases.length} 个阶段已完成）。`;
+			}
 			return `${ICON.ok} 已从阶段 ${order.currentPhase + 1}/${order.phases.length} 继续工作单 ${order.id}（原状态：${statusLabel(previous)}）。`;
 		}
 		return reply;

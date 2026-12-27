@@ -287,7 +287,7 @@ export async function createChatResource(
 		const approvalGate = opts.approvalGate;
 		// privileged 管理面工具族装配切出至 assembly-privileged.ts（tools 数组按引用原地变更，
 		// 注入顺序与切出前逐字节一致）；trustFor/chatToolsFor 档位判断单点仍在本文件。
-		const { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions } = assemblePrivilegedTools({ config, runtime, opts, privileged, approvalGate, tools, workspace });
+		const { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions } = assemblePrivilegedTools({ config, runtime, opts, privileged, approvalGate, tools, workspace });
 		const externalApproval = {
 			approval: opts.trust === "operator" && opts.externalApprovalGate
 				? { gate: opts.externalApprovalGate, chatKey: opts.key, fromUserid: opts.meta.fromUserid }
@@ -434,6 +434,7 @@ export async function createChatResource(
 						} finally {
 							hooks?.signal?.removeEventListener("abort", onOuterAbort);
 							tracker?.end(trackedId);
+							opts.envelopes?.end(opts.key);
 						}
 					}),
 					clarifyAvailable: () => Boolean(opts.clarify?.isAvailable()),
@@ -472,6 +473,7 @@ export async function createChatResource(
 						} finally {
 							hooks?.signal?.removeEventListener("abort", onOuterAbort);
 							if (tracker && trackedId) tracker.end(trackedId);
+							opts.envelopes?.end(opts.key);
 						}
 					},
 					// BRD-040 R7：/code --bg 后台异步模式（秒回任务卡、释放主队列、终态主动推达）。
@@ -607,6 +609,8 @@ export async function createChatResource(
 					} : undefined,
 				} : undefined,
 				detach,
+				shutdown: delegateRegistry ? () => { delegateRegistry.cancelTree("shutdown"); } : undefined,
+				stopDelegates: delegateRegistry ? () => delegateRegistry.cancelTree("stopped") : undefined,
 				pollExternalMemory: opts.meta.isGroup || memory ? undefined : () => Date.now() >= retryMemoryAt,
 				memoryAdmin: memory ? () => memory.admin() : undefined,
 				memoryRouterStatus: memoryRouter?.status,

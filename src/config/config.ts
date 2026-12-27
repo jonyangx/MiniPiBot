@@ -346,6 +346,17 @@ export interface AppConfig {
 		/** 无头 serve 的 Orca 数据根（ORCA_USER_DATA_PATH；空 = 默认 profile）。 */
 		userDataPath?: string;
 	};
+	/** BRD-052：ease 桥（默认关）——ease-cli/OmniSight 任务事件反向通知（能力门控分期）。 */
+	ease: {
+		bridgeEnabled: boolean;
+		bridgePollMs: number;
+		/** 事件通道激活（EM-084 P0 cursor 契约落地且跟踪会话非空）时的短档轮询间隔（需重启）。 */
+		bridgeActivePollMs: number;
+		/** 推送目标 chatid/userid（缺省回落 wecom.notifyChatid）。 */
+		bridgeNotifyChatid?: string;
+		/** ease-cli（PATH 名或绝对路径；缺省 ease-cli）。 */
+		bin: string;
+	};
 	/** BRD-049：统一任务生命周期监控与反馈（R2 终态离线推送 / R3 委派心跳 / R4 卡住检测）。 */
 	task: {
 		/** R2 终态离线推送总开关（缺省 false——fail-closed opt-in；off = 现状逐字节一致）。 */
@@ -989,6 +1000,14 @@ export function loadConfig(): AppConfig {
 			// BRD-043 R7②：在途短档轮询（跟踪表非空时生效，清空回落 bridgePollMs；需重启）。
 			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS", "orca", "bridgeActivePollMs", 15_000, 5_000, 60_000),
 			userDataPath: layeredString("MINIPIBOT_ORCA_USER_DATA_PATH", "orca", "userDataPath"),
+		},
+		// BRD-052：ease 桥（ease.* 需重启——monitor 档轮询 status 探针；事件档待 EM-084 P0）。
+		ease: {
+			bridgeEnabled: layeredBool("MINIPIBOT_EASE_BRIDGE", "ease", "bridgeEnabled", false),
+			bridgePollMs: layeredIntInRange("MINIPIBOT_EASE_BRIDGE_POLL_MS", "ease", "bridgePollMs", 60_000, 15_000, 3_600_000),
+			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_EASE_BRIDGE_ACTIVE_POLL_MS", "ease", "bridgeActivePollMs", 15_000, 5_000, 60_000),
+			bridgeNotifyChatid: layeredString("MINIPIBOT_EASE_BRIDGE_NOTIFY", "ease", "bridgeNotifyChatid"),
+			bin: layeredString("MINIPIBOT_EASE_BIN", "ease", "bin") || "ease-cli",
 		},
 		// BRD-049：统一任务生命周期监控与反馈（task.* 需重启——门禁面语义，不进热键）。
 		// R2 推送默认关（fail-closed opt-in）；heartbeat/stall 为 R3/R4 节奏键。

@@ -1,9 +1,10 @@
 import { isFailoverModel, type BotRuntime } from "../agent/session.ts";
 import { configuredModelList, createChatResource, trustFor, type ChatToolset } from "../chat/assembly.ts";
 import type { ApprovalGate } from "../chat/approval.ts";
-import { correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
+import { commitmentCommand, correctionCommand, defaultCommands, evolutionCommand, pairingCommand, skillCommand } from "../chat/commands.ts";
 import type { ClarifyService } from "../chat/clarify.ts";
 import type { ActiveCodingTracker } from "../chat/coding-tracker.ts";
+import type { CommitmentTracker } from "../chat/commitments.ts";
 import type { CorrectionLearning } from "../chat/correction-learning.ts";
 import type { ApprovalEnvelopes } from "../chat/approval-envelope.ts";
 import type { ApprovalRules } from "../chat/approval-rules.ts";
@@ -51,6 +52,7 @@ export interface ChatRouterDeps {
 	selfRepair?: SelfRepairManager;
 	/** 会话学习/记忆族（serve 装配产物）。 */
 	corrections: CorrectionLearning;
+	commitments?: CommitmentTracker;
 	skillReflection: SkillReflection;
 	skillEvolution: SkillEvolution;
 	taskReflection: ShellTaskReflection;
@@ -86,7 +88,7 @@ export interface ChatRouterDeps {
 export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 	const {
 		config, runtime, appVersion, client, emitHook, approvalGate, approvalEnvelopes, approvalRules,
-		registerWorkspace, workOrders, selfRepair, corrections, skillReflection, skillEvolution, taskReflection,
+		registerWorkspace, workOrders, selfRepair, corrections, commitments, skillReflection, skillEvolution, taskReflection,
 		shellTaskStore, memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
 		steerBuffer,
 		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, trashStatus, resolveAttachmentImage,
@@ -112,7 +114,9 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		commands: [
 			...defaultCommands(), pairingCommand(config),
 			skillCommand(skillReflection, config, skillEvolution, approvalGate),
-			correctionCommand(corrections), evolutionCommand(config, taskReflectionExtras(taskReflection)),
+			correctionCommand(corrections),
+			...(commitments ? [commitmentCommand(commitments)] : []),
+			evolutionCommand(config, taskReflectionExtras(taskReflection)),
 			...(workOrders ? [workOrders.command()] : []), ...(selfRepair ? [selfRepair.command()] : []),
 		],
 		sessionMaxBytes: config.sessionMaxBytes,
@@ -123,7 +127,12 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		onTurnResult: (chatKey, input, reason, errorMessage) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason, errorMessage); },
 		onTurnUsage: (chatKey, usage, model) => sessionIndex.recordUsage(chatKey, usage, model),
 		sessionUsage: (chatKey) => sessionIndex.peek(chatKey),
-		onTurnAnswer: (chatKey, input, answer) => { memoryCandidates.observe(chatKey, input, answer, lastTrust.get(chatKey)); },
+		onTurnAnswer: (chatKey, input, answer) => {
+			// 群聊无记忆（"group"）；单聊无论工具档位（含普通单聊 trust="none"）均有私有记忆，不应被 NO_MEMORY_PERMISSIONS 拦截。
+			const trust = lastTrust.get(chatKey);
+			const memoryPerm = chatKey.includes(":g:") ? "group" : (trust === "none" ? "user" : trust);
+			memoryCandidates.observe(chatKey, input, answer, memoryPerm);
+		},
 		pendingNotice: (key) => approvalGate?.describePending(key),
 		platformLine: () => platformLine(config),
 		sandboxStatus: () => sandboxStatusLine(config),
@@ -181,6 +190,7 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 				codingNotify: taskNotify ? (evt) => void taskNotify.notify({ domain: "coding", ...evt }) : undefined,
 				// BRD-029 R1：企微会话注入纠错学习（correctionsPrompt 随会话系统提示生效）。
 				correctionLearning: corrections,
+				commitments,
 				authorize: () => trust === "admin" ? trustFor(meta, config) === "admin" : trustFor(meta, config) !== "none",
 				envelopes: approvalEnvelopes,
 				rules: approvalRules,

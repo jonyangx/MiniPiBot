@@ -33,6 +33,8 @@ export interface ShutdownDeps {
 	scheduler: Scheduler;
 	sweeper: ReturnType<typeof setInterval>;
 	orcaBridge: OrcaBridgeHandle | null;
+	/** BRD-052：ease 桥（monitor 档先行）。 */
+	easeBridge?: { stop(): void } | null;
 	codingWatcher?: CodingWatcherHandle;
 	codingTracker: ActiveCodingTracker;
 	controlChannel?: ControlChannel;
@@ -62,7 +64,7 @@ export interface ShutdownDeps {
  */
 export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: number) => void {
 	const {
-		config, isStopping, beginStopping, resolveChannelReady, scheduler, sweeper, orcaBridge,
+		config, isStopping, beginStopping, resolveChannelReady, scheduler, sweeper, orcaBridge, easeBridge,
 		codingWatcher, codingTracker, controlChannel, approvalGate, approvalStats, workOrders,
 		router, memoryCandidates, skillReflection, opsInFlight, client, inbox, gatewayHandle,
 		selfRepair, workflows, workflowManager, skillEvolution, jobsInFlight, sessionIndex,
@@ -84,6 +86,7 @@ export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: numbe
 		shutdownCodingJobs(config);
 		clearInterval(sweeper);
 		orcaBridge?.stop();
+		easeBridge?.stop();
 		codingWatcher?.stop();
 		for (const active of codingTracker.listAll()) {
 			codingTracker.abort(active.taskId, active.chatKey);
@@ -108,37 +111,48 @@ export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: numbe
 			pending.set(name, promise);
 			promise.then(() => { if (pending.get(name) === promise) pending.delete(name); }, () => { if (pending.get(name) === promise) pending.delete(name); });
 		};
-		track("chat/router+memory", chatShutdown);
-		track("session-index", chatShutdown.then(() => sessionIndex.flush()));
-		// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
-		track("inbox", inbox?.close());
-		track("gateway", gatewayHandle?.close());
-		track("approval", approvalShutdown);
-		track("approval-stats", approvalStats?.close());
-		track("work-orders", workOrders?.close());
-		track("self-repair", selfRepair?.close());
-		track("workflows", workflows?.close());
-		track("workflow-manager", workflowManager.close());
+		// 关停组件单次调用后同时登记于看门狗与 Promise.allSettled（防重复调用 close/flush 及漏等）。
+		const sessionIndexFlush = chatShutdown.then(() => sessionIndex.flush()).catch(() => {});
+		const inboxClose = inbox?.close();
+		const gatewayClose = gatewayHandle?.close();
+		const approvalStatsClose = approvalStats?.close();
+		const workOrdersClose = workOrders?.close();
+		const selfRepairClose = selfRepair?.close();
+		const workflowsClose = workflows?.close();
+		const workflowManagerClose = workflowManager.close();
 		const watchShutdown = deps.changeWatch?.close();
-		track("watch", watchShutdown);
 		// BRD-030：先中止在途修订分析，再等待其结算——关停等待不丢尾巴。
-		track("skill-evolution", skillEvolution.close());
-		track("jobs-in-flight", Promise.all([...jobsInFlight].map((p) => p.catch(() => {}))));
+		const skillEvolutionClose = skillEvolution.close();
+		const jobsDone = Promise.all([...jobsInFlight].map((p) => p.catch(() => {})));
+		track("chat/router+memory", chatShutdown);
+		// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
+		track("session-index", sessionIndexFlush);
+		track("inbox", inboxClose);
+		track("gateway", gatewayClose);
+		track("approval", approvalShutdown);
+		track("approval-stats", approvalStatsClose);
+		track("work-orders", workOrdersClose);
+		track("self-repair", selfRepairClose);
+		track("workflows", workflowsClose);
+		track("workflow-manager", workflowManagerClose);
+		track("watch", watchShutdown);
+		track("skill-evolution", skillEvolutionClose);
+		track("jobs-in-flight", jobsDone);
 		void Promise.allSettled([
 			chatShutdown,
-			// BRD-017 R2：会话索引关停兜底 flush——等会话全部 dispose 后把最后几轮 usage 落盘。
-			chatShutdown.then(() => sessionIndex.flush()).catch(() => {}),
-			inbox?.close(),
-			gatewayHandle?.close(),
+			sessionIndexFlush,
+			inboxClose,
+			gatewayClose,
 			approvalShutdown,
-			approvalStats?.close(),
-			workOrders?.close(),
-			selfRepair?.close(),
-			workflows?.close(),
-			workflowManager.close(),
+			approvalStatsClose,
+			workOrdersClose,
+			selfRepairClose,
+			workflowsClose,
+			workflowManagerClose,
 			watchShutdown,
+			skillEvolutionClose,
 			// 任务失败（如关停后 pushMarkdown 必败）不应把优雅退出变成 exit(1)+unclean。
-			...[...jobsInFlight].map((p) => p.catch(() => {})),
+			jobsDone,
 		]).then((settled) => {
 			clearTimeout(shutdownWatchdog);
 			const failure = settled.find((result) => result.status === "rejected");

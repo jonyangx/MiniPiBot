@@ -531,8 +531,8 @@ export async function runOrcaCleanup(
 		const doc = JSON.parse(detect.stdout) as { result?: { worker?: { workerState?: unknown; state?: unknown } } };
 		workerState = String(doc?.result?.worker?.workerState ?? doc?.result?.worker?.state ?? "").toLowerCase();
 	} catch { /* 形态宽容：解析失败按未知态处理（fail-closed 拒绝清理） */ }
-	if (workerState && !ZOMBIE_STATES.has(workerState)) {
-		return `拒绝清理：目标 worker 当前状态为 "${workerState}"（非 failed/异常终态）——仅僵死 worker 可一键清理，防误杀在途任务。在途任务用 /orca status 观察；确需停止请单独提交 worker-stop 走常规审批。`;
+	if (!workerState || !ZOMBIE_STATES.has(workerState)) {
+		return `拒绝清理：目标 worker 当前状态为 "${workerState || "未知"}"（非 failed/异常终态）——仅僵死 worker 可一键清理，防误杀在途任务。在途任务用 /orca status 观察；确需停止请单独提交 worker-stop 走常规审批。`;
 	}
 	// ---- ② 宏卡提交（一张卡覆盖全部序列；执行在批准后的 executeManaged/runOrcaCleanupSteps）----
 	if (!opts.approval) {
@@ -570,14 +570,12 @@ export async function runOrcaCleanupSteps(
 		const res = await run(args, 60_000);
 		const ok = res.ok;
 		log.info("[orca-cleanup] 宏步骤执行", { step: label, dispatchId, ok, exitCode: res.exitCode });
-		(executed.length < 20 ? executed : failed).push(`${label}：${ok ? "成功" : `失败（${res.error ?? ((res.stderr || res.stdout).trim().slice(0, 120) || `exit ${res.exitCode}`)}）`}`);
+		if (ok) executed.push(`${label}：成功`);
+		else failed.push(`${label}：失败（${res.error ?? ((res.stderr || res.stdout).trim().slice(0, 120) || `exit ${res.exitCode}`)}）`);
 		return ok;
 	};
-	// abandon → stop →（PTY 残留时）terminal close。
-	if (!await runStep("worker-abandon", ["orchestration", "worker-abandon", "--dispatch", dispatchId])) {
-		// abandon 失败：仍试 stop（不同语义层——abandon 是编排侧、stop 是进程侧）。
-		failed.push(executed.pop()!);
-	}
+	// abandon → stop →（PTY 残留时）terminal close（abandon 失败仍试 stop：编排侧与进程侧不同语义层）。
+	await runStep("worker-abandon", ["orchestration", "worker-abandon", "--dispatch", dispatchId]);
 	await runStep("worker-stop", ["orchestration", "worker-stop", "--dispatch", dispatchId]);
 	// terminal close：查 worker-list 残留行取终端句柄（缺失跳过——无法定位 PTY）。
 	let closedPty = "";

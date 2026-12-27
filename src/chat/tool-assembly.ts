@@ -61,7 +61,7 @@ export function toolAssemblyFor(config: AppConfig): {
 				store: new SkillVersionStore(config.stateDir),
 				install: (skill, source, authorize) => installSkillPackage(config, skill, source, authorize),
 			}),
-			catalog: sharedToolCatalog(),
+			catalog: sharedToolCatalog(config.stateDir),
 		};
 		instances.set(config.stateDir, assembled);
 	}

@@ -14,7 +14,7 @@
     "build": "tsc --noEmit",
     "build:strict": "tsc -p tsconfig.no-uia.json",
     "lint": "eslint .",
-    "test": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test test/",
+    "test": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test \"test/**/*.test.ts\"",
     "test:e2e": "node --import \"data:text/javascript,process.env.MINIPIBOT_TEST_SDK='1'\" --experimental-strip-types --test \"test/e2e*.test.ts\"",
     "test:mutation": "node scripts/test-mutation.mjs",
     "start": "node --experimental-strip-types src/index.ts",

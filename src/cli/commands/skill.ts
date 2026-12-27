@@ -76,15 +76,20 @@ async function runSkill(ctx: CliContext): Promise<number> {
 		if (verb === "versions" || verb === "rollback") {
 			const { SkillVersionStore } = await import("../../chat/skill-versions.ts");
 			const store = new SkillVersionStore(config.stateDir);
+			const tail = ctx.args.slice(1);
+			const scopeIdx = tail.indexOf("--scope");
+			const scopeKey = scopeIdx >= 0 && tail[scopeIdx + 1] ? tail[scopeIdx + 1]! : "local";
+			const positional = tail.filter((arg, i) => arg !== "--scope" && (scopeIdx < 0 || i !== scopeIdx + 1));
+			const targetName = positional[0];
 			if (verb === "versions") {
-				const items = await store.list("local");
-				const filtered = name ? items.filter((v) => v.name === name) : items;
+				const items = await store.list(scopeKey);
+				const filtered = targetName ? items.filter((v) => v.name === targetName) : items;
 				const rows = filtered.map((v) => ({ name: v.name, version: v.version, scope: v.scope, createdAt: new Date(v.createdAt).toISOString(), summary: v.summary }));
-				return out.json(rows, rows.length ? rows.map((r) => `${r.name}  ${r.version.slice(0, 8)}  ${r.createdAt}  ${r.summary}`).join("\n") : "（版本库为空——/skill adopt 与聊天侧版本管理写入）");
+				return out.json(rows, rows.length ? rows.map((r) => `${r.name}  ${r.version.slice(0, 8)}  ${r.createdAt}  ${r.summary}`).join("\n") : "（版本库为空——/skill adopt 与聊天侧版本管理写入；可用 --scope <chatKey> 指定会话）");
 			}
-			if (!name) throw new Error("用法: minipibot skill rollback <name>");
-			const rolled = await store.rollback("local", name);
-			return out.json({ rolled: { name: rolled.name, version: rolled.version } }, `已回滚 ${name} → ${rolled.version.slice(0, 8)}（${rolled.summary}）。`);
+			if (!targetName) throw new Error("用法: minipibot skill rollback <name> [--scope <chatKey>]");
+			const rolled = await store.rollback(scopeKey, targetName);
+			return out.json({ rolled: { name: rolled.name, version: rolled.version } }, `已回滚 ${targetName} → ${rolled.version.slice(0, 8)}（${rolled.summary}）。`);
 		}
 		throw new Error(`未知 skill 子命令: ${verb}（list | install | show | remove | versions | rollback）`);
 	} catch (err) {

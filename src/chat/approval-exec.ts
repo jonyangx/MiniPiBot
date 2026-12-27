@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { MAX_SCRIPT_CHARS, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { snapshotInvalidReason } from "../../tools/coding-backend.ts";
-import { assessRisk, captureVerdict, parseCommandSegments, parseLiteralDeletionTargets, requiresIndividualApproval } from "../../tools/risk.ts";
+import { assessRisk, assessScriptRisk, captureVerdict, parseCommandSegments, parseLiteralDeletionTargets, requiresIndividualApproval } from "../../tools/risk.ts";
+import { lineChangeStats } from "./line-diff.ts";
 import { familyKey } from "./approval-stats.ts";
 import { snapshotAsTrashEntry, type TrashCtx } from "../infra/trash.ts";
 import { log } from "../infra/logger.ts";
@@ -21,7 +22,7 @@ import {
 export function snapshotForUndo(options: ApprovalGateOptions, pending: PendingCommand): string | undefined {
 	const undo = options.undo;
 	const snapshot = pending.snapshot;
-	if (!undo || !snapshot || snapshot.backend !== "local") return undefined;
+	if (!undo || !snapshot || (snapshot.backend !== "local" && snapshot.backend !== "sandbox")) return undefined;
 	const command = pending.command.trim();
 	if (!/^[\w.\/ -]+$/.test(command)) return undefined;
 	const [program, ...args] = command.split(/ +/);
@@ -73,14 +74,18 @@ export function snapshotForUndo(options: ApprovalGateOptions, pending: PendingCo
  */
 function trashCaptureIntercept(options: ApprovalGateOptions, pending: PendingCommand, cwd: string): ExecutedReply | undefined {
 	const trash: TrashCtx | undefined = options.trash;
-	if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0) || !(trash.config.roots?.length)) return undefined;
+	if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0)) return undefined;
+	const baseRoots = trash.config.roots ?? [];
+	const wsRoot = pending.snapshot?.workspaceRoot;
+	const roots = trash.includeWorkspaceRoot && wsRoot && !baseRoots.includes(wsRoot) ? [...baseRoots, wsRoot] : baseRoots;
+	if (!roots.length) return undefined;
 	if (pending.kind !== "command") return undefined;
-	if (pending.snapshot && pending.snapshot.backend !== "local") return undefined;
+	if (pending.snapshot && pending.snapshot.backend !== "local" && pending.snapshot.backend !== "sandbox") return undefined;
 	const targets = parseLiteralDeletionTargets(pending.command, cwd);
 	if (!targets?.length) return undefined;
 	let verdicts: string[];
 	try {
-		verdicts = targets.map((t) => captureVerdict(t, { roots: trash.config.roots!, enabled: true, retentionDays: trash.config.retentionDays, stateDir: trash.stateDir }));
+		verdicts = targets.map((t) => captureVerdict(t, { roots, enabled: true, retentionDays: trash.config.retentionDays, stateDir: trash.stateDir }));
 	} catch (err) {
 		log.warn("[trash] verdict recompute failed, skip capture:", (err as Error).message);
 		return undefined;
@@ -240,7 +245,7 @@ export async function runScriptRepair(
 	failure: ShellScriptResult,
 	hooks: {
 		sweep: () => Promise<void>;
-		enqueueRevised: (revised: string, nextRepairs: number) => string | undefined;
+		enqueueRevised: (revised: string, nextRepairs: number, assessed: { risk: PendingCommand["risk"]; impact?: string }) => string | undefined;
 	},
 ): Promise<string> {
 	const repair = options.repairScript;
@@ -252,12 +257,23 @@ export async function runScriptRepair(
 		const diagnostic = `${failure.text}\n\n${ICON.info} 诊断：${diagnosis}`;
 		const revised = script?.trim();
 		if (!revised || revised === pending.command || revised.length > MAX_SCRIPT_CHARS) return diagnostic;
+		const local = !pending.snapshot || pending.snapshot.backend === "local" || pending.snapshot.backend === "sandbox";
+		const { risk: fullRisk, impact } = await assessScriptRisk(revised, pending.snapshot?.cwd ?? options.stateDir, undefined, { preview: local });
+		const assessed = { risk: { risk: fullRisk.risk, reversible: fullRisk.reversible } as PendingCommand["risk"], impact };
+		const stats = lineChangeStats(pending.command, revised);
+		const changed = stats.removed + stats.added;
+		const total = stats.unchanged + changed;
+		const diffNote = changed > 0
+			? (changed > 20 || (total > 0 && changed / total > 0.5)
+				? `${ICON.note} 修订规模：新增 ${stats.added} 行 / 删除 ${stats.removed} 行，请审阅下方完整脚本。`
+				: `${ICON.note} 修订增量（+${stats.added} 行 / -${stats.removed} 行）：\n${stats.ops.join("\n")}`)
+			: undefined;
 		await hooks.sweep();
 		if (!options.isAllowed(meta)) {
 			return `${diagnostic}\n暂时无法提交修订脚本，请先处理待批事项或确认当前权限。`;
 		}
-		const pendingNote = hooks.enqueueRevised(revised, attempts + 1) ?? "";
-		return `${diagnostic}\n\n${scriptApprovalCard(revised, true)}${pendingNote ? `\n\n${pendingNote}` : ""}`;
+		const pendingNote = hooks.enqueueRevised(revised, attempts + 1, assessed) ?? "";
+		return `${diagnostic}\n\n${scriptApprovalCard(revised, true, undefined, options.pendingTtlMs, diffNote, undefined, assessed.risk, assessed.impact)}${pendingNote ? `\n\n${pendingNote}` : ""}`;
 	} catch (error) {
 		log.warn("[approval] 脚本诊断失败:", error);
 		return `${failure.text}\n\n${ICON.warn} 自动诊断暂不可用，请根据错误信息确认执行环境。`;

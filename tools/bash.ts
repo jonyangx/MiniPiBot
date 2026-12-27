@@ -146,7 +146,8 @@ export function matchesSensitive(command: string, patterns: string[], platform: 
 /** 硬拒候选集（argv 全词 + basename）单点构造——matchesHardDeny 与 describeHardDenyHit 共用，勿复制。 */
 function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<string> {
 	const candidates = new Set<string>();
-	for (const w of command.trim().split(/\s+/)) {
+	// 按空白与 shell 分隔符/子 shell 符切词（防脚本/编码通道中 `echo;reboot`、`$(shutdown)` 等粘连绕过）。
+	for (const w of command.trim().split(/[\s;|&()$`]+/)) {
 		// 2026-12-26 实发缺口修复：shell 引号是语法不是词的一部分——剥首尾引号，使
 		// `bash -c "mkfs.ext4 …"` 的硬拒词与裸词同口径（此前带引号候选从全文扫描逃逸，可经审批放行）。
 		const word = w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "");
@@ -158,27 +159,58 @@ function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<
 	return candidates;
 }
 
+/**
+ * 多词硬拒模式（如 macOS `diskutil erase*` / `diskutil apfs delete*`）匹配：
+ * 按命令段切分并规整 token（剥引号 + 首词取 basename），在每段任意起始位置滑动窗口匹配多词序列
+ * （支持 `sudo /usr/sbin/diskutil eraseDisk …` 等包装前缀；末尾 `*` 为末词前缀通配）。
+ */
+function matchMultiWordHardDeny(command: string, pat: string, platform: ClassifierPlatform): string | undefined {
+	const patWords = pat.split(/\s+/).filter(Boolean);
+	if (patWords.length < 2) return undefined;
+	const lastPat = patWords[patWords.length - 1]!;
+	const wildcard = lastPat.endsWith("*");
+	const lastPrefix = wildcard ? lastPat.slice(0, -1) : lastPat;
+	const segments = command.split(/[;\n|&()`]+/);
+	for (const seg of segments) {
+		const rawTokens = seg.trim().split(/\s+/).map((w) => w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "")).filter(Boolean);
+		if (rawTokens.length < patWords.length) continue;
+		const normTokens = rawTokens.map((tok) => (platform === "windows" ? win32Basename(tok) : tok.split("/").pop()) || tok);
+		for (let i = 0; i <= normTokens.length - patWords.length; i++) {
+			let ok = true;
+			for (let j = 0; j < patWords.length - 1; j++) {
+				if (normTokens[i + j] !== patWords[j] && rawTokens[i + j] !== patWords[j]) { ok = false; break; }
+			}
+			if (!ok) continue;
+			const tail = normTokens[i + patWords.length - 1]!;
+			const rawTail = rawTokens[i + patWords.length - 1]!;
+			const tailMatch = wildcard
+				? tail.startsWith(lastPrefix) || rawTail.startsWith(lastPrefix)
+				: tail === lastPrefix || rawTail === lastPrefix;
+			if (tailMatch) return rawTokens.slice(i, i + patWords.length).join(" ");
+		}
+	}
+	return undefined;
+}
+
 export function matchesHardDeny(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
-	const candidates = hardDenyCandidates(command, platform);
-	if (candidates.size === 0) return false;
-	return patterns.some((p) => {
-		const pat = p.trim().toLowerCase();
-		if (!pat) return false;
-		return pat.endsWith("*")
-			? [...candidates].some((c) => c.startsWith(pat.slice(0, -1)))
-			: candidates.has(pat);
-	});
+	return describeHardDenyHit(command, patterns, platform) !== undefined;
 }
 
 /**
  * B2（2026-12-22 运行编号 6ceab423 实发）：硬拒命中的判据披露——首个命中 pattern 命中的
- * argv 全词/basename。候选集构造与 matchesHardDeny 完全同源：返回非 undefined ⟺ matchesHardDeny 为 true。
+ * argv 全词/basename 或多词短语。候选集构造与 matchesHardDeny 完全同源：返回非 undefined ⟺ matchesHardDeny 为 true。
  */
 export function describeHardDenyHit(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): { word: string } | undefined {
 	const candidates = hardDenyCandidates(command, platform);
+	if (candidates.size === 0) return undefined;
 	for (const p of patterns) {
 		const pat = p.trim().toLowerCase();
 		if (!pat) continue;
+		if (/\s/.test(pat)) {
+			const hit = matchMultiWordHardDeny(command, pat, platform);
+			if (hit) return { word: hit };
+			continue;
+		}
 		for (const c of candidates) {
 			if (pat.endsWith("*") ? c.startsWith(pat.slice(0, -1)) : c === pat) return { word: c };
 		}
@@ -212,7 +244,7 @@ const READ_ONLY_SIMPLE = new Set([
 	"pidof", "pgrep", "vmstat", "iostat", "lsof", "ss", "netstat",
 	"which", "whereis", "locale",
 	"echo", "printf", "seq", "sleep", "true", "false",
-	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
+	"grep", "egrep", "fgrep", "zgrep", "diff", "cmp",
 	// BRD-043 R5：jq 纯过滤（stdin→stdout 变换，无副作用形态）——与 matchesReadOnly 同源同口径扩展。
 	"jq",
 	"md5sum", "sha1sum", "sha256sum", "cksum", "basename", "dirname", "readlink", "realpath",
@@ -232,6 +264,8 @@ const READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
 		["--rotate", "--flush", "--sync", "--signal", "--relinquish-var"].includes(tok) || tok.startsWith("--vacuum"))],
 	// dmesg 清内核环缓冲/改控制台日志级：-c/--read-clear/--console-level
 	["dmesg", (tokens) => !tokens.some((tok) => tok === "-c" || tok === "--read-clear" || tok.startsWith("--console-level"))],
+	// rg --pre / --pre-glob 可拉起外部预处理器执行任意命令，命中即非只读
+	["rg", (tokens) => !tokens.some((tok) => tok === "--pre" || tok.startsWith("--pre=") || tok === "--pre-glob" || tok.startsWith("--pre-glob="))],
 ]);
 
 /* BRD-013 R3：Windows 平台专属只读清单（∪ 通用清单，只增不减）。 */
@@ -266,7 +300,12 @@ export function matchesReadOnly(command: string, platform: ClassifierPlatform = 
 	const guard = READ_ONLY_TOKEN_GUARDS.get(head);
 	if (guard) return guard(argv.slice(1));
 	const subs = READ_ONLY_SUBCOMMANDS.get(head);
-	return subs !== undefined && subs.has((argv[1] ?? "").toLowerCase());
+	if (subs === undefined || !subs.has((argv[1] ?? "").toLowerCase())) return false;
+	// git diff --output=<file> 可写盘、--ext-diff 可执行外部 diff 程序，均非只读。
+	if (head === "git" && (argv[1] ?? "").toLowerCase() === "diff") {
+		if (argv.slice(2).some((tok) => tok === "--output" || tok.startsWith("--output=") || tok === "--ext-diff")) return false;
+	}
+	return true;
 }
 
 /** 位置参数路径形态归一：./ 前缀与尾部 / 不改变语义（/tmp/ ≡ /tmp ≡ ./tmp）。 */

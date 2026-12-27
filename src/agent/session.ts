@@ -176,10 +176,12 @@ export function registerFailoverModel(
 	}
 	const contextWindows = [primary.contextWindow, fallback.contextWindow].filter((n): n is number => typeof n === "number" && n > 0);
 	const maxTokensList = [primary.maxTokens, fallback.maxTokens].filter((n): n is number => typeof n === "number" && n > 0);
+	const supportsImage = Boolean(primary.input?.includes("image") && fallback.input?.includes("image"));
 	modelRuntime.registerVirtualModel({
 		provider: FAILOVER_PROVIDER,
 		id: FAILOVER_ID,
 		name: "Failover",
+		input: supportsImage ? ["text", "image"] : ["text"],
 		thinkingLevels: THINKING_LEVELS,
 		...(contextWindows.length ? { contextWindow: Math.min(...contextWindows) } : {}),
 		...(maxTokensList.length ? { maxTokens: Math.min(...maxTokensList) } : {}),
@@ -343,7 +345,11 @@ export async function createBotSession(opts: {
 	const sdk = await loadSdk(config.stateDir);
 	// BRD-008 §4.1：发现工厂仅在有 deferred 候选时挂载（SDK createToolSearchExtension + 宿主受限 API）。
 	const discoveryHandle = opts.discovery
-		? createDiscoveryFactory({ ...opts.discovery, createToolSearchExtension: () => sdk.createToolSearchExtension() })
+		? createDiscoveryFactory({
+			...opts.discovery,
+			extraActiveNames: opts.codemode ? ["codemode"] : [],
+			createToolSearchExtension: () => sdk.createToolSearchExtension(),
+		})
 		: undefined;
 	// BRD-008 B（FR-5 / BUG-TAE-1）：02 §4.5 挂载门——SDK createMcpExtension 独占传输生命周期
 	//（连接/命名/曝光声明/重连/停机回收），与宿主守卫工厂（opts.mcp.factory）同批挂载。

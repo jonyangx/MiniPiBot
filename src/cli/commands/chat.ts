@@ -42,7 +42,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { MemoryHistory } = await import("../../chat/memory-history.ts");
 	const { MemoryCandidates } = await import("../../chat/memory-candidates.ts");
 	const { createMemoryAdmin } = await import("../../chat/memory-admin.ts");
-	const { createBotRuntime, createOneShotAsk } = await import("../../agent/session.ts");
+	const { createBotRuntime, createOneShotAsk, isFailoverModel } = await import("../../agent/session.ts");
 	const { parseSystemCommand, readAppVersion, systemCommandReply } = await import("../../ops/ops.ts");
 	const { ChatRouter } = await import("../../chat/router.ts");
 	const { defaultCommands, skillCommand, correctionCommand, commitmentCommand, evolutionCommand } = await import("../../chat/commands.ts");
@@ -161,8 +161,15 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		onTurnResult: (key, input, reason) => { if (reason !== "ok") recordFailure(config, key, input, reason); },
 		onTurnAnswer: (key, input, answer) => { memoryCandidates.observe(key, input, answer); },
 		timeoutMs: config.turnTimeoutMs,
+		codingTimeoutMs: config.codingTimeoutMs,
 		modelRuntime,
-		configuredModels: () => configuredModelList(config),
+		configuredModels: () => {
+			const list = configuredModelList(config);
+			if (isFailoverModel(model) && !list.some((m) => m.provider === model.provider && m.id === model.id)) {
+				list.push({ provider: model.provider, id: model.id });
+			}
+			return list;
+		},
 		// /status Model 行：failover 虚拟模型的主/回退展示名（注册点解析；未注册不注入）。
 		statusModels: failover ? () => failover : undefined,
 		sessionMaxBytes: config.sessionMaxBytes,
@@ -210,6 +217,9 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 		chatKey,
 		meta: { isGroup: false, fromUserid: username },
 		gate: async (text) => {
+			if (text.trim().toLowerCase() === "/stop") {
+				return router.stop(chatKey) ? "已发送停止指令，正在结束当前处理。" : "当前没有正在处理的任务。";
+			}
 			if (/^\/inbox$/i.test(text.trim())) return inboxStatus({ config, chatKey, approvalGate, clarify, memoryCandidates, skillEvolution, router }).render();
 			const approval = await approvalGate.handleText({ chatKey, isGroup: false, fromUserid: username }, text);
 			if (approval !== null) return approval;
@@ -227,6 +237,9 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 			+ `直接输入消息；/exit（或 Ctrl+C/D）退出。`,
 		);
 	} finally {
+		clearInterval(sweeper);
+		await router.disposeAll();
+		await memoryCandidates.idle();
 		await approvalGate.close();
 		shutdownCodingJobs(config);
 		await terminalWorkflowManager?.close();
@@ -235,6 +248,7 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	}
 	await skillReflection.waitForBuilds();
 	log.info("[cli] terminal chat ended");
+	log.close();
 	return 0;
 }
 

@@ -245,14 +245,26 @@ export function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 
 /* ---------------- config.json 运营配置（R4.4；自 setup-cli.ts 迁入） ---------------- */
 
-/** 可设置的运营键白名单（点路径 → 段.键）；未知键拒绝（防误写运行段）。 */
+/** 可设置的运营键白名单（点路径 → 段.键 / 段.子段.键）；未知键拒绝（防误写运行段）。 */
 export const SETTABLE_KEYS = new Set([
 	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects", "approval.resume",
+	"approval.readonlyAuto", "approval.pendingMax", "approval.waitLimit", "approval.cardRatePerMin",
 	"bash.allowlist",
-	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax", "session.retentionDays",
+	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax", "session.retentionDays", "session.compactionReserveTokens",
+	"tools.codemode",
 	"tmp.cleanup", "tmp.days", "tmp.hour", "tmp.maxTotalMiB",
 	"limits.toolCallLimit", "limits.toolResultMaxChars",
-	"reflection.enabled", "reflection.turns",
+	"reflection.enabled", "reflection.turns", "reflection.toolCalls", "reflection.traceCooldownMin",
+	"reflection.dailyProposals", "reflection.skipCooldownHours", "reflection.taskReflection",
+	"review.afterCoding",
+	"update.preserveDevDependencies",
+	"memory.router", "memory.routerModel",
+	"codingTasks.retentionDays", "codingTasks.maxPerChat",
+	"codingExperience.enabled", "codingExperience.retentionDays", "codingExperience.maxPerProject",
+	"orca.bridgeEnabled", "orca.bin", "orca.userDataPath", "orca.bridgePollMs",
+	"orca.bridgeActivePollMs", "orca.bridgeNotifyChatid", "orca.bridgeTerminalHandle", "orca.preflight",
+	"task.notifyEnabled", "task.notifyChatid", "task.heartbeatMinutes", "task.stallMinutes",
+	"delete.trash.enabled", "delete.trash.retentionDays", "delete.trash.maxTotalMiB", "delete.trash.roots",
 	"selfRepair.enabled", "selfRepair.timeoutMs", "selfRepair.bootTimeoutS",
 	"selfRepair.reviewTtlMs", "selfRepair.dailyQuota", "selfRepair.cooldownDays",
 	"selfRepair.maxPerFingerprint", "selfRepair.verifyTimeoutS", "selfRepair.strictProtectedDeny",
@@ -267,7 +279,7 @@ export const SETTABLE_KEYS = new Set([
 	"gateway.skills", "gateway.a2aSkills", "gateway.mcpSkills", "gateway.allowedOrigins", "gateway.exposePrompts",
 ]);
 
-export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, tmp.maxTotalMiB, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns";
+export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, tmp.maxTotalMiB, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns, reflection.toolCalls, reflection.traceCooldownMin, reflection.dailyProposals, reflection.skipCooldownHours, approval.resume, approval.readonlyAuto, orca.preflight";
 
 export function parseConfigValue(raw: string): unknown {
 	const text = raw.trim();
@@ -286,25 +298,45 @@ export function setConfigKey(config: AppConfig, dotted: string, value: unknown):
 	if (!SETTABLE_KEYS.has(dotted)) {
 		throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
 	}
-	const [section, key] = dotted.split(".");
-	// 防御守卫：SETTABLE_KEYS 全部为 section.key 两段点号形态，split 必产两段，此处不可达；错误形态与上方不可设置路径一致。
-	if (section === undefined || key === undefined) throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
+	const parts = dotted.split(".");
+	const section = parts[0];
+	const rest = parts.slice(1);
+	if (!section || !rest.length) throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
 	updateRuntimeSection(config.stateDir, section, (current) => {
-		const base = current && typeof current === "object" && !Array.isArray(current) ? current : {};
-		return { ...base, [key]: value };
+		const base = current && typeof current === "object" && !Array.isArray(current) ? { ...(current as Record<string, unknown>) } : {};
+		if (rest.length === 1) {
+			base[rest[0]!] = value;
+			return base;
+		}
+		const subKey = rest[0]!;
+		const leafKey = rest[1]!;
+		const existingSub = base[subKey];
+		const sub = existingSub && typeof existingSub === "object" && !Array.isArray(existingSub)
+			? { ...(existingSub as Record<string, unknown>) } : {};
+		sub[leafKey] = value;
+		base[subKey] = sub;
+		return base;
 	});
 	return { summary: `已设置 ${dotted} = ${JSON.stringify(value)}（写入 config.json；热键 60s 内生效，其余需重启）。` };
 }
 
 export function unsetConfigKey(config: AppConfig, dotted: string): SetupOutcome {
 	if (!SETTABLE_KEYS.has(dotted)) throw new Error(`不可操作的键：${dotted}`);
-	const [section, key] = dotted.split(".");
-	// 防御守卫：同 setConfigKey，SETTABLE_KEYS 保证两段点号形态，此处不可达。
-	if (section === undefined || key === undefined) throw new Error(`不可操作的键：${dotted}`);
+	const parts = dotted.split(".");
+	const section = parts[0];
+	const rest = parts.slice(1);
+	if (!section || !rest.length) throw new Error(`不可操作的键：${dotted}`);
 	return updateConfigJson(config.stateDir, (doc, save) => {
 		const current = doc[section] as Record<string, unknown> | undefined;
-		if (!current || !Object.hasOwn(current, key)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
-		delete current[key];
+		if (rest.length === 1) {
+			if (!current || !Object.hasOwn(current, rest[0]!)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
+			delete current[rest[0]!];
+			save();
+			return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
+		}
+		const sub = current?.[rest[0]!] as Record<string, unknown> | undefined;
+		if (!sub || !Object.hasOwn(sub, rest[1]!)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
+		delete sub[rest[1]!];
 		save();
 		return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
 	});

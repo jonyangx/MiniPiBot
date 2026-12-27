@@ -328,6 +328,7 @@ export class JobRegistry {
 			outPath,
 			outBytes: 0,
 			finalSettled: false,
+			internalCheck: Boolean(check),
 			child: undefined as ChildProcess | undefined,
 			outFd: undefined as number | undefined,
 			drain: undefined as NodeJS.Timeout | undefined,
@@ -464,7 +465,7 @@ export class JobRegistry {
 	}
 
 	/** 唯一终态 CAS：finalSettled 先落定者胜；释放进程句柄与输出 fd（槽数归 0）。 */
-	private settle(record: { finalSettled: boolean; status: JobStatus } & JobRecord & { child?: ChildProcess; chatKey: string; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout; tempFile?: string; failureReason?: string }, status: JobStatus, exitCode: number | null): void {
+	private settle(record: { finalSettled: boolean; status: JobStatus; internalCheck?: boolean } & JobRecord & { child?: ChildProcess; chatKey: string; outFd?: number; drain?: NodeJS.Timeout; timer?: NodeJS.Timeout; tempFile?: string; failureReason?: string }, status: JobStatus, exitCode: number | null): void {
 		if (record.finalSettled) return;
 		record.finalSettled = true;
 		record.status = status;
@@ -472,19 +473,22 @@ export class JobRegistry {
 		record.endedAt = this.now();
 		record.lastActivityAt = record.endedAt;
 		record.stdinOpen = false;
-		// BRD-049 R2：终态回调（先落定者胜 CAS 保证恰一次——同终态重放不重复触发）。
-		try {
-			this.onTerminal?.({
-				jobId: record.jobId,
-				status,
-				exitCode,
-				startedAt: record.startedAt,
-				endedAt: record.endedAt,
-				chatKey: record.chatKey,
-				commandDisplay: record.commandDisplay,
-			});
-		} catch (err) {
-			log.warn("[jobs] terminal callback failed:", (err as Error).message);
+		// BRD-049 R2：终态回调（先落定者胜 CAS 保证恰一次；runApprovedCheck 宿主内部验证作业跳过，
+		// 不污染 task-history 与 [job] 离线推送）。
+		if (!record.internalCheck) {
+			try {
+				this.onTerminal?.({
+					jobId: record.jobId,
+					status,
+					exitCode,
+					startedAt: record.startedAt,
+					endedAt: record.endedAt,
+					chatKey: record.chatKey,
+					commandDisplay: record.commandDisplay,
+				});
+			} catch (err) {
+				log.warn("[jobs] terminal callback failed:", (err as Error).message);
+			}
 		}
 		if (record.timer) clearTimeout(record.timer);
 		if (record.drain) clearTimeout(record.drain);

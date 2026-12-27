@@ -642,7 +642,8 @@ export function settleLinkedExecTasks(stateDir: string, chatKey: string, evt: Li
 	for (const task of doc.tasks) {
 		const linked = task.linkedExec;
 		if (!linked || linked.refId !== evt.refId || linked.domain !== evt.domain) continue;
-		if (linked.settledAt !== undefined) continue; // 重复事件只结算一次
+		// 重复事件只结算一次；但 paused/失败先落 blocked 后，同一任务续跑成功（ok=true → review）允许升级推进。
+		if (linked.settledAt !== undefined && !(linked.settledOutcome === "blocked" && to === "review")) continue;
 		if (task.status === "done" || task.status === "cancelled") continue; // 终态卡不推进
 		if (task.status !== to && !legal[task.status].includes(to)) {
 			if (!legal[task.status].includes("in_progress")) continue;
@@ -651,6 +652,7 @@ export function settleLinkedExecTasks(stateDir: string, chatKey: string, evt: Li
 		}
 		if (task.status !== to) task.status = to;
 		if (to === "blocked") task.blockReason = (evt.note ?? "关联执行未达成").slice(0, 200);
+		else task.blockReason = undefined;
 		linked.settledAt = now;
 		linked.settledOutcome = to;
 		task.revision += 1;

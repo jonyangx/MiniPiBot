@@ -30,6 +30,7 @@ import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createCodingTaskPruner } from "../chat/coding-task-store.ts";
 import { createCodingExperiencePruner } from "../chat/coding-experience.ts";
 import { createSessionPruner } from "./session-retention.ts";
+import { readMcpSection } from "../chat/mcp-assembly.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
 import { WorkflowScheduler, type WorkflowContext } from "./workflow-scheduler.ts";
@@ -76,6 +77,9 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 		run: workflowRun,
 		// BRD-049 R2：运行终态回调（透传 WorkflowRunStore.onTerminal；宿主挂离线推送）。
 		onRunTerminal,
+		// BRD-030 R6：与 WorkflowScheduler 同口径绑定 skill 版本 pin/unpin，避免归档/版本漂移。
+		pinSkill: evolution ? (chatKey, pin, workflowId) => evolution.versions.pin(chatKey, pin.name, pin.version, workflowId).then(() => undefined) : undefined,
+		unpinSkill: evolution ? (chatKey, pin, workflowId) => evolution.versions.unpin(chatKey, pin.name, pin.version, workflowId) : undefined,
 		requestEnableApproval: approvalGate && (async ({ draftId, revision, trialRunId, scope, approve }) => {
 			const chatKey = `${botId}:u:${scope.owner}`;
 			if (scope.botId !== botId || scope.chatKey !== chatKey) return `${ICON.deny} 只能在原单聊确认启用。`;
@@ -214,6 +218,7 @@ export function startSweeper(opts: {
 	inbox?: { sweep: () => Promise<void> | void };
 	approvalGate?: ApprovalGate;
 	memoryCandidates: MemoryCandidates;
+	commitments?: { sweep: () => Promise<boolean> };
 	postmortem: Postmortem;
 	workflows?: WorkflowScheduler;
 	selfRepair?: SelfRepairManager;
@@ -228,10 +233,18 @@ export function startSweeper(opts: {
 	/** BRD-030：Skill 版本修订分析（每日低峰一次；经 TaskPerformance 复核信号筛选候选；与 postmortem 同一低峰参数）。 */
 	skillEvolution?: { maybeDailyReview: (hour?: number, timezone?: string) => Promise<void> };
 }): ReturnType<typeof setInterval> {
-	const { config, router, client, inbox, approvalGate, memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager, sessionIndex, shellTaskStore, taskReflection, skillEvolution } = opts;
+	const { config, router, client, inbox, approvalGate, memoryCandidates, commitments, postmortem, workflows, selfRepair, selfReflection, workflowManager, sessionIndex, shellTaskStore, taskReflection, skillEvolution } = opts;
 	const tempCleaner = createTempCleaner(config);
 	const codingBackend = resolveCodingBackend(config);
 	const globalMemoryChanged = createGlobalMemoryWatch(config);
+	// OBSP-6：监控 config.json mcp 段结构变更（enabled / servers 增删改），60s sweeper 触发空闲会话 retire 重建。
+	let lastMcpFingerprint = JSON.stringify(readMcpSection(config.stateDir));
+	const mcpConfigChanged = (): boolean => {
+		const next = JSON.stringify(readMcpSection(config.stateDir));
+		if (next === lastMcpFingerprint) return false;
+		lastMcpFingerprint = next;
+		return true;
+	};
 	const sessionPruner = createSessionPruner(config, router);
 	// BRD-025 R6：编码任务记录保留期清理（与 session/tmp 同一低峰时刻，独立去重）。
 	const codingTaskPruner = createCodingTaskPruner(config);
@@ -247,16 +260,21 @@ export function startSweeper(opts: {
 			for (const job of registry.stalledJobs(stallMs)) {
 				if (stallNotifiedAt.get(job.jobId) === job.lastActivityAt) continue; // 同一次停滞期已提醒
 				stallNotifiedAt.set(job.jobId, job.lastActivityAt);
+				const quietElapsed = formatCodingElapsed(Math.max(0, Date.now() - job.lastActivityAt));
 				const text = [
 					`${ICON.warn} [job] 后台作业长时间无进展 · ${job.jobId}`,
-					`已连续 ${formatCodingElapsed(job.lastActivityAt - job.startedAt)} 无输出（阈值 ${Math.round(stallMs / 60_000)} 分钟）`,
+					`已连续 ${quietElapsed} 无输出（阈值 ${Math.round(stallMs / 60_000)} 分钟）`,
 					`处理：发送 /code status 核对，或 /stop 中止；提醒不自动终止作业`,
 				].join("\n");
 				if (client && job.chatKey.includes(":u:")) {
+					const markedAt = job.lastActivityAt;
 					void client.pushMarkdown(job.chatKey.slice(job.chatKey.indexOf(":u:") + 3), text)
-						.catch((err: unknown) => log.warn("[task-stall] 卡住提醒推送失败（下轮重试）:", (err as Error).message));
+						.catch((err: unknown) => {
+							if (stallNotifiedAt.get(job.jobId) === markedAt) stallNotifiedAt.delete(job.jobId);
+							log.warn("[task-stall] 卡住提醒推送失败（下轮重试）:", (err as Error).message);
+						});
 				} else {
-					log.info("[task-stall] stalled job", { jobId: job.jobId, quiet: formatCodingElapsed(job.lastActivityAt - job.startedAt) });
+					log.info("[task-stall] stalled job", { jobId: job.jobId, quiet: quietElapsed });
 				}
 			}
 			// 复位与回收：已结束/恢复活动的作业清除标记（恢复活动即复位——下一停滞期可再提醒）。
@@ -277,7 +295,8 @@ export function startSweeper(opts: {
 		router.sweep();
 		try {
 			const hotKeys = reloadHotConfig(config.stateDir, config);
-			const changed = hotKeys.length ? router.retireAllIdle() : 0;
+			const mcpChanged = mcpConfigChanged();
+			const changed = (hotKeys.length || mcpChanged) ? router.retireAllIdle() : 0;
 			const memoryChanged = globalMemoryChanged() ? router.retireAllIdle() : 0;
 			void router.refreshExternalMemory()
 				.then((n) => { if (n + changed + memoryChanged) log.info("[refresh] retired idle sessions", { hot: changed, global: memoryChanged, perScope: n }); })
@@ -286,6 +305,7 @@ export function startSweeper(opts: {
 		void Promise.resolve(inbox?.sweep()).catch((err: unknown) => log.warn("[inbox] sweep failed:", err));
 		void Promise.resolve(approvalGate?.sweep()).catch((err: unknown) => log.warn("[approval] sweep failed:", err));
 		memoryCandidates.sweep();
+		void Promise.resolve(commitments?.sweep()).catch((err: unknown) => log.warn("[commitment] sweep failed:", err));
 		void Promise.resolve(tempCleaner.maybeRun()).catch((err: unknown) => log.warn("[tmp-cleanup] run failed:", err));
 		void Promise.resolve(sessionPruner.maybeRun()).catch((err: unknown) => log.warn("[session-retention] run failed:", err));
 		void Promise.resolve(codingTaskPruner.maybeRun()).catch((err: unknown) => log.warn("[coding-tasks] retention run failed:", err));
