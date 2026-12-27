@@ -4,7 +4,7 @@ import { channelTag, ICON } from "./ui.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
-import { solidifyInstalledSkill } from "./skill-reflection.ts";
+import { diagnoseNoScriptEntry, solidifyInstalledSkill } from "./skill-reflection.ts";
 import { installSkill } from "./skill-install.ts";
 import { REVIEW_USAGE } from "./code-review.ts";
 import { appendOrcaLockHint } from "./coding-agent.ts";
@@ -424,7 +424,10 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 				try {
 					const outcome = solidifyInstalledSkill(config, name, { refresh, expectedHash: hashes[0], authorizedBy: ctx.key });
 					if (outcome.status === "missing") return `${ICON.warn} 未找到 skill「${name}」的 SKILL.md。`;
-					if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有可固化的固定脚本。`;
+					if (outcome.status === "no-script") {
+						const detail = diagnoseNoScriptEntry(config, name);
+						return `${ICON.info} skill「${name}」没有可固化的固定脚本。${detail ? `\n${detail}` : ""}`;
+					}
 					if (outcome.status === "preview") {
 						// BRD-042 R1：声明键 + 每键配置状态随预览披露（无声明键 → 零新增文案）。
 						const envLine = solidifyEnvPreviewLine(outcome.envKeys);

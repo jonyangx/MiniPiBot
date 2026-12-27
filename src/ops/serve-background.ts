@@ -3,7 +3,7 @@ import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createBotSession, createOneShotAsk, runTurn, type BotModel } from "../agent/session.ts";
 import type { WeComBotClient } from "../channel/wecom.ts";
 import type { ApprovalGate } from "../chat/approval.ts";
-import { SHELL_OUTPUT_REPORT_RULE, trustFor, type ChatToolset } from "../chat/assembly.ts";
+import { homeAnchorRule, SHELL_OUTPUT_REPORT_RULE, trustFor, type ChatToolset } from "../chat/assembly.ts";
 import type { MemoryCandidates } from "../chat/memory-candidates.ts";
 import type { Postmortem } from "../chat/postmortem.ts";
 import { createGlobalMemoryWatch } from "../chat/refresh.ts";
@@ -124,7 +124,7 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 		const work = (async () => {
 			const session = await createBotSession({
 				config, ...runtime,
-				loadExtensions: false, customTools: [toolset.bashTool], extraPrompt: SHELL_OUTPUT_REPORT_RULE,
+				loadExtensions: false, customTools: [toolset.bashTool], extraPrompt: [homeAnchorRule(config.stateDir, { hasScriptShell: false }), SHELL_OUTPUT_REPORT_RULE].join("\n\n"),
 			});
 			try {
 				const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });

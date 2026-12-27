@@ -9,7 +9,7 @@ import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-conf
 import type { AppConfig } from "../config/config.ts";
 import type { MemoryScope } from "./memory.ts";
 import { ICON, NUM } from "./ui.ts";
-import { findScriptPin, installedSkillInfos, SKILL_NAME_RE, type ChatReflectionState } from "./skill-script-trust.ts";
+import { ensureSolidifyExecChannel, findScriptPin, installedSkillInfos, resolveSkillScriptEntry, SKILL_NAME_RE, type ChatReflectionState, type SkillScriptEntry } from "./skill-script-trust.ts";
 import { log } from "../infra/logger.ts";
 import { normalizeScriptNewlines, scriptFileExt } from "../infra/platform.ts";
 import { classifierPlatform } from "../../tools/bash.ts";
@@ -76,6 +76,17 @@ const MAX_REQUEST_CHARS = 500;
 const MAX_ERROR_SAMPLES = 3;
 const MAX_ERROR_SAMPLE_CHARS = 300;
 
+/** 技能附带的可复用脚本上限与安全文件名（仅 scripts/ 单层小写 .py，与 pythonEntryUnderScripts 严格一致）。 */
+const MAX_PROPOSAL_SCRIPTS = 6;
+const SAFE_SCRIPT_FILENAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}\.py$/;
+const AD_HOC_SCRIPT_TRACE_THRESHOLD = 2;
+
+export interface SkillScriptFile {
+	/** 相对 scripts/ 的单层文件名（如 "cli.py" / "helper.py"）。 */
+	name: string;
+	content: string;
+}
+
 /**
  * 复杂轮次执行轨迹摘要（宿主确定性提取，喂给反思 LLM 的引用材料）：
  * 只统计「最后一轮」（transcript 里最后一条 user 消息之后）的 toolResult 消息——
@@ -90,6 +101,8 @@ export interface TurnTrace {
 	tools: Record<string, number>;
 	/** 失败采样：`toolName: 截断错误输出`（≤3 条 × ≤300 字符）。 */
 	errorSamples: string[];
+	/** 本轮临时脚本执行次数（run_shell_script，>0 时才写字段以兼容既有断言）。 */
+	adHocScripts?: number;
 }
 
 /** 从 transcript 提取最后一轮的工具执行轨迹摘要；该轮无工具调用返回 null。 */
@@ -100,12 +113,14 @@ export function lastTurnTrace(messages: AgentSession["messages"]): TurnTrace | n
 	}
 	if (lastUser < 0) return null;
 	const trace: TurnTrace = { calls: 0, errors: 0, tools: {}, errorSamples: [] };
+	let adHocScripts = 0;
 	for (let i = lastUser + 1; i < messages.length; i++) {
 		const m = messages[i] as { role?: string; toolName?: string; isError?: boolean; content?: unknown };
 		if (m?.role !== "toolResult") continue;
 		trace.calls++;
 		const name = typeof m.toolName === "string" && m.toolName ? m.toolName : "unknown";
 		trace.tools[name] = (trace.tools[name] ?? 0) + 1;
+		if (name === "run_shell_script") adHocScripts++;
 		if (m.isError !== true) continue;
 		trace.errors++;
 		if (trace.errorSamples.length >= MAX_ERROR_SAMPLES) continue;
@@ -115,6 +130,7 @@ export function lastTurnTrace(messages: AgentSession["messages"]): TurnTrace | n
 		const sample = text.replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_SAMPLE_CHARS);
 		if (sample) trace.errorSamples.push(`${name}: ${sample}`);
 	}
+	if (adHocScripts > 0) trace.adHocScripts = adHocScripts;
 	return trace.calls > 0 ? trace : null;
 }
 
@@ -193,6 +209,8 @@ export interface SkillProposal {
 	summary: string;
 	/** skill 正文草稿（Markdown，不含 frontmatter）。 */
 	draft: string;
+	/** 可选：待沉淀进 skills/<name>/scripts/ 的可复用脚本（优先 cli.py 支持 args 透传）。 */
+	scripts?: SkillScriptFile[];
 	checks?: unknown;
 }
 
@@ -254,7 +272,7 @@ export class SkillReflection {
 			if (event.type !== "agent_settled" || event.aborted) return;
 			const requests = recentRequests(session.messages);
 			const trace = lastTurnTrace(session.messages);
-			if (trace && trace.calls >= this.traceThreshold) {
+			if (trace && (trace.calls >= this.traceThreshold || (trace.adHocScripts ?? 0) >= AD_HOC_SCRIPT_TRACE_THRESHOLD)) {
 				void this.reflectTrace(chatKey, memory, trace, requests).catch((err: unknown) =>
 					log.warn("[skill-reflection] trace reflect failed:", err));
 				return;
@@ -377,9 +395,16 @@ export class SkillReflection {
 		const name = proposal.skillName;
 		const dir = this.skillsDirOf(name);
 		const root = path.dirname(dir);
-		const script = extractSkillScript(stripFrontmatter(proposal.draft)); // 已归一 CRLF
+		const scripts = proposal.scripts?.length ? proposal.scripts : undefined;
+		const scriptExt = scriptFileExt();
+		const pyEntry = scripts ? resolveSkillScriptEntry(() => false, () => scripts.map((s) => s.name)) : undefined;
+		const shellScript = pyEntry ? null : extractSkillScript(stripFrontmatter(proposal.draft)); // 已归一 CRLF
+		const scriptEntry: SkillScriptEntry | undefined = pyEntry ?? (shellScript ? { relative: `script.${scriptExt}`, kind: "shell" } : undefined);
+		const entryContent = pyEntry
+			? scripts?.find((s) => `scripts/${s.name}` === pyEntry.relative)?.content
+			: shellScript ?? undefined;
 		// 采纳 pin = 归一化文本哈希（normalizeScriptNewlines 幂等；读取侧双算兼容旧 raw pin）。
-		const scriptHash = script ? createHash("sha256").update(normalizeScriptNewlines(script)).digest("hex") : undefined;
+		const scriptHash = entryContent ? createHash("sha256").update(normalizeScriptNewlines(entryContent)).digest("hex") : undefined;
 		let staging: string | undefined;
 		let ownsDir = false;
 		let reply: string;
@@ -387,21 +412,35 @@ export class SkillReflection {
 			await fsp.mkdir(root, { recursive: true, mode: 0o700 });
 			staging = await fsp.mkdtemp(path.join(root, ".build-"));
 			await fsp.writeFile(path.join(staging, "SKILL.md"), this.renderSkillFile(proposal), { mode: 0o600, flag: "wx" });
-			if (script) await fsp.writeFile(path.join(staging, `script.${scriptFileExt()}`), script, { mode: 0o600, flag: "wx" });
+			if (scripts) {
+				const stagedScripts = path.join(staging, "scripts");
+				await fsp.mkdir(stagedScripts, { recursive: true, mode: 0o700 });
+				for (const item of scripts) {
+					await fsp.writeFile(path.join(stagedScripts, item.name), normalizeScriptNewlines(item.content), { mode: 0o600, flag: "wx" });
+				}
+			}
+			if (shellScript) {
+				await fsp.writeFile(path.join(staging, `script.${scriptExt}`), shellScript, { mode: 0o600, flag: "wx" });
+			}
 
 			// 独占目录避免覆盖已有 skill；发布文件与更新状态在同一个事件循环回调内完成。
 			fs.mkdirSync(dir, { mode: 0o700 });
 			ownsDir = true;
-			if (script) fs.renameSync(path.join(staging, `script.${scriptFileExt()}`), path.join(dir, `script.${scriptFileExt()}`));
+			if (scripts) fs.renameSync(path.join(staging, "scripts"), path.join(dir, "scripts"));
+			if (shellScript) fs.renameSync(path.join(staging, `script.${scriptExt}`), path.join(dir, `script.${scriptExt}`));
 			fs.renameSync(path.join(staging, "SKILL.md"), path.join(dir, "SKILL.md"));
+			if (scriptEntry) ensureSolidifyExecChannel(this.opts.config, name, scriptEntry, "adopted");
 			this.mutateState(chatKey, (state) => {
 				if (!state.adopted.some((item) => (typeof item === "string" ? item : item.name) === name)) {
 					state.adopted.push({ name, scriptHash });
 				}
 			});
 			this.pending.delete(chatKey);
+			const scriptSummary = scripts
+				? `，并沉淀 ${scripts.length} 个脚本至 skills/${name}/scripts/${scriptEntry ? `（入口 ${scriptEntry.relative}，采纳后经 run_adopted_skill 免审批执行；多文件建议再跑 /skill solidify ${name} 升格整包指纹钉）` : "（多脚本建议补充 scripts/cli.py 统一入口后固化）"}`
+				: shellScript ? "，并收录其固定脚本（采纳后免审批执行，哈希绑定防漂移）" : "（无固定脚本，仅供步骤指引）";
 			reply = [
-				`${ICON.ok} 已创建 skill「${name}」（skills/${name}/SKILL.md）${script ? "，并收录其固定脚本（采纳后免审批执行，哈希绑定防漂移）" : "（无固定脚本，仅供步骤指引）"}。`,
+				`${ICON.ok} 已创建 skill「${name}」（skills/${name}/SKILL.md）${scriptSummary}。`,
 				"新会话自动生效；发送 /new 立即加载。",
 			].join("\n");
 		} catch (err) {
@@ -537,7 +576,9 @@ export class SkillReflection {
 		// 固定脚本围栏方言按平台指引（win32 = cmd/powershell；POSIX = bash）——模型产出可被 extractSkillScript 识别的围栏。
 		const fenceLang = classifierPlatform() === "windows" ? "```cmd（或 ```powershell）" : "```bash";
 		const evidenceRule = trace
-			? "1. 本轮单次复杂任务即可作为沉淀依据（工具调用 " + trace.calls + " 次、失败 " + trace.errors + " 次）；若任务顺利无踩坑且不具复用性，返回空数组。"
+			? (trace.adHocScripts ?? 0) >= AD_HOC_SCRIPT_TRACE_THRESHOLD
+				? `1. 本轮执行了 ${trace.adHocScripts} 次临时脚本（run_shell_script），存在重复生成脚本浪费 token 的迹象；请提炼为可复用 skill 并在 scripts/ 下固化参数化脚本（优先 scripts/cli.py）。若确实是一次性运维操作且无复用价值，返回空数组。`
+				: "1. 本轮单次复杂任务即可作为沉淀依据（工具调用 " + trace.calls + " 次、失败 " + trace.errors + " 次）；若任务顺利无踩坑且不具复用性，返回空数组。"
 			: "1. 找出至少两次独立请求或有明确多次记录的同类任务；同一次请求与其记忆记录算一次。证据不足就返回空数组。";
 		// 已安装 skills（含用户主动安装的）注入：反思是补缺口，不是复制已有能力——同类任务换名/拆子步骤也不提案。
 		const installed = installedSkillInfos(this.opts.config);
@@ -563,13 +604,15 @@ export class SkillReflection {
 		lines.push(
 			"",
 			"分析要求（宁缺毋滥——提案频率已有每日上限，只为真正值得沉淀的模式付出一次提案）：",
-			"0. 先核对上面的「已安装 skills」：若某已有 skill 已经覆盖该任务（哪怕名字不同、只是查询对象/子命令不同），不要提案，直接返回空数组。已有 skill 的不足不是新 skill，而是对已有 skill 的使用。",
+			(trace?.adHocScripts ?? 0) >= AD_HOC_SCRIPT_TRACE_THRESHOLD
+				? "0. 先核对上面的「已安装 skills」：若某已有 skill 已覆盖该任务且仅因缺少 `scripts/cli.py` 才导致本轮反复写临时脚本，不要另起新 skill 名称，返回空数组并在建议中优先提示为该已有 skill 补 `scripts/cli.py` + `/skill solidify`。"
+				: "0. 先核对上面的「已安装 skills」：若某已有 skill 已经覆盖该任务（哪怕名字不同、只是查询对象/子命令不同），不要提案，直接返回空数组。已有 skill 的不足不是新 skill，而是对已有 skill 的使用。",
 			evidenceRule,
 			"2. 给出重复证据和可复用的最佳做法。提案与草稿只保留通用流程，省去账号、私有数据和凭据。",
 			"3. 为最值得沉淀的一个草拟 skill 正文（Markdown，不要 YAML frontmatter）：写清「何时使用」「执行步骤」「注意事项」，供后续会话照做。",
-			`4. 若该任务的固定流程可用一段 shell 脚本表达（如查询/汇总/转换类），用单个 ${fenceLang} 围栏在 draft 末尾给出完整可执行脚本——采纳后用户可免审批直接运行该脚本；破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本（采纳后也过不了安全扫描，无法执行）；否则只写步骤说明，不写围栏。`,
+			`4. 若该任务需要带参数/多子命令复用，优先在 JSON 的 \`scripts\` 数组里输出 \`{"name":"cli.py","content":"..."}\`（仅小写 \`.py\`，落盘 \`skills/<name>/scripts/cli.py\`，采纳后经 \`run_adopted_skill\` \`args\` 直传免审批执行，避免每轮重写临时脚本）；只有无参单步流程才用单个 ${fenceLang} 围栏写在 draft 末尾。脚本内 bot 状态目录路径用 \`os.environ.get("MINIPIBOT_STATE_DIR") or str(Path.home() / ".minipibot")\`。破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本；否则只写步骤说明。`,
 			"5. skillName 用小写 kebab-case（仅 a-z0-9-，≤40 字符），不得与已有 skills / 已采纳重名或近似（同主题换个名字也算重复）。",
-			"6. 严格只输出 JSON：{\"proposals\":[{\"skillName\":\"...\",\"title\":\"...\",\"evidence\":\"...\",\"summary\":\"...\",\"draft\":\"...\",\"checks\":[{\"kind\":\"contains\",\"text\":\"结果必须包含的文字\"}]}]}。无可靠的可检查条件时用空数组。",
+			"6. 严格只输出 JSON：{\"proposals\":[{\"skillName\":\"...\",\"title\":\"...\",\"evidence\":\"...\",\"summary\":\"...\",\"draft\":\"...\",\"scripts\":[{\"name\":\"cli.py\",\"content\":\"...\"}],\"checks\":[{\"kind\":\"contains\",\"text\":\"结果必须包含的文字\"}]}]}。无需 scripts/ 文件时省略 scripts；无可靠的可检查条件时 checks 用空数组。",
 		);
 		return lines.join("\n");
 	}
@@ -608,12 +651,24 @@ export class SkillReflection {
 			const summary = clampStr(p.summary);
 			const draft = clampStr(p.draft, MAX_DRAFT_CHARS);
 			if (!title || !evidence || !summary || !draft) continue;
-			return { skillName, title, evidence, summary, draft, ...(Array.isArray(p.checks) ? { checks: p.checks.slice(0, 12) } : {}) };
+			const scripts = parseProposalScripts(p.scripts);
+			return {
+				skillName, title, evidence, summary, draft,
+				...(scripts.length ? { scripts } : {}),
+				...(Array.isArray(p.checks) ? { checks: p.checks.slice(0, 12) } : {}),
+			};
 		}
 		return null;
 	}
 
 	private proposalText(p: SkillProposal): string {
+		const scriptsBlock = p.scripts?.length
+			? [
+				"",
+				"附带可复用脚本（采纳后写入 skills/" + p.skillName + "/scripts/，免每轮重写）：",
+				...p.scripts.map((s) => `### scripts/${s.name}\n\`\`\`${s.name.endsWith(".py") ? "python" : "bash"}\n${s.content}\n\`\`\``),
+			]
+			: [];
 		return [
 			`${ICON.memory} 反思发现可沉淀的任务模式：${p.title}`,
 			"",
@@ -623,6 +678,7 @@ export class SkillReflection {
 			"建议抽象为 skill「" + p.skillName + "」，草稿如下：",
 			"",
 			p.draft,
+			...scriptsBlock,
 			"",
 			"回复确认：",
 			`${NUM["1"]} /skill adopt —— 批准草稿，后台构建后通知你（Bot 的新会话可复用）`,
@@ -660,6 +716,25 @@ function clampStr(v: unknown, max = MAX_FIELD_CHARS): string {
 	return typeof v === "string" ? v.trim().slice(0, max) : "";
 }
 
+/** 解析并严格校验提案附带的 scripts/ 文件清单（仅单层安全文件名、去重、数量与大小封顶）。 */
+function parseProposalScripts(raw: unknown): SkillScriptFile[] {
+	if (!Array.isArray(raw)) return [];
+	const out: SkillScriptFile[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (out.length >= MAX_PROPOSAL_SCRIPTS) break;
+		if (!item || typeof item !== "object") continue;
+		const entry = item as { name?: unknown; content?: unknown };
+		const name = typeof entry.name === "string" ? entry.name.trim() : "";
+		if (!SAFE_SCRIPT_FILENAME_RE.test(name) || seen.has(name.toLowerCase())) continue;
+		const content = typeof entry.content === "string" ? normalizeScriptNewlines(entry.content).trim() : "";
+		if (!content || content.length > MAX_DRAFT_CHARS) continue;
+		seen.add(name.toLowerCase());
+		out.push({ name, content });
+	}
+	return out;
+}
+
 /** LLM 草稿若自带 frontmatter（虽已禁止），剥掉首块，避免与宿主构造的元数据叠加。 */
 /** 剥离 SKILL.md/草稿的 YAML frontmatter，返回正文（gateway 能力目录复用）。 */
 export function stripFrontmatter(draft: string): string {
@@ -676,8 +751,11 @@ export function stripFrontmatter(draft: string): string {
 /* ---------------- 固化与入口解析已切至 skill-script-trust.ts（依赖方向单向：本文件 → trust），此处转口 re-export 保持消费方 import 路径不变 ---------------- */
 
 export {
+	diagnoseNoScriptEntry,
+	ensureSolidifyExecChannel,
 	hasInstalledScriptEntry,
 	installedSkillInfos,
+	listSolidifiedSkills,
 	parseSkillEnvKeys,
 	parseSkillFrontmatter,
 	pythonEntryUnderScripts,

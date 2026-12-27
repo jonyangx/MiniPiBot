@@ -6,7 +6,7 @@ import type { ApprovalGate } from "./approval.ts";
 import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
-import { adoptedSkillsPrompt, type SkillReflection } from "./skill-reflection.ts";
+import { adoptedSkillsPrompt, listSolidifiedSkills, type SkillReflection } from "./skill-reflection.ts";
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
@@ -256,13 +256,40 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 	} finally { await session.dispose(); }
 }
 
-/** 能力自述（自我模型）：本会话实际注入的工具名×已装技能——认知与真实能力一致（新 skill 采纳后新会话自动更新）。 */
-function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
+/**
+ * bot $HOME 目录锚定规则（带执行工具的会话注入）：
+ * 宿主工具工作目录与 $HOME 均固定为 config.stateDir（默认 ~/.minipibot），明确告知模型
+ * 真实路径与常用子目录，杜绝盲目探测 /root、/opt、/srv、/data 等无关目录浪费 token。
+ * 注意：run_whitelisted_command 按 argv 直跑无 shell 展开、且拒绝 `$` 元字符，
+ * 因此必须引导模型在 bash 工具用相对路径或字面绝对路径，而在 run_shell_script 用 $HOME/…。
+ */
+export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolean } = {}): string {
+	const shellLabel = process.platform === "win32" ? "cmd/PowerShell" : "bash";
+	const scriptClause = opts.hasScriptShell === false
+		? ""
+		: `；\`run_shell_script\`（${shellLabel}）可直接用 \`$HOME/<指定目录>\``;
+	return [
+		"## 目录与 $HOME 约定",
+		`- 本机 bot 的 \`$HOME\` 固定为 \`${stateDir}\`（默认 \`~/.minipibot\`），命令默认工作目录就是 \`$HOME\`。`,
+		"- 任何文件/目录操作一律基于 `$HOME/<指定目录>`（常用：`skills/`、`tmp/`、`logs/`、`sessions/`、`bin/`），不要尝试探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录或全盘 `find /`；目标路径不存在时直接说明或询问用户。",
+		`- 工具路径写法：\`run_whitelisted_command\` 无 shell 展开且拦截 \`$\`，请用相对路径（如 \`skills/<name>\`）或字面路径 \`${stateDir}/<指定目录>\`（不要写 \`$HOME\` 或 \`~\`）${scriptClause}。`,
+	].join("\n");
+}
+
+/** 能力自述（自我模型）：本会话实际注入的工具名×已装技能×已固化免审批入口——认知与真实能力一致。 */
+function capabilityPrompt(config: AppConfig, trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
 	const names = tools.map((t) => t.name);
 	const memory = hasMemory ? (recall ? "；宿主按问题召回私有记忆（用 /memory 管理）" : "；跨会话记忆（memory_read）") : "";
 	const parts = [`能力自述：本会话实际可用：${names.length ? `工具 ${names.join("、")}` : "无执行/联网工具"}${memory}。`];
 	const skills = reflection?.listSkills() ?? [];
 	if (skills.length) parts.push(`已装技能：${skills.join("、")}。`);
+	if (names.includes("run_adopted_skill")) {
+		const solidified = listSolidifiedSkills(config);
+		if (solidified.length) {
+			const items = solidified.map((s) => `${s.name}（${s.entry.relative}${s.entry.kind === "python" ? "，支持 args" : "，无参"}）`);
+			parts.push(`已固化技能（免审批直调 run_adopted_skill，勿走审批包装）：${items.join("、")}。`);
+		}
+	}
 	if (trust === "none") parts.push("没有执行/联网工具——不得编造实时信息，也不得把脚本交给用户执行。");
 	return parts.join("");
 }
@@ -314,7 +341,7 @@ export async function createChatResource(
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script") }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
 				...tool,
 				execute: (...args) => {

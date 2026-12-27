@@ -675,3 +675,99 @@ test("R6 埋点契约：sensitive-rejected/harddeny-rejected/wrapper-redirected 
 	const redirected = pick("[script] wrapper-redirected").find((l) => l.includes('"skill":"weoa-todo"'));
 	assert.ok(redirected, "wrapper-redirected 已记录（含技能名）");
 });
+
+test("solidifiedWrapperHint: set -euo pipefail + cd 技能目录 + 相对入口 + 带引号参数 → redirect 精确提取 args", () => {
+	const resolve = (name: string) => (name === "weoa-todo" ? "solidified" as const : null);
+	const cdWrapped = [
+		"set -euo pipefail",
+		"export AAS_CLI_PASSPHRASE=dummy",
+		"cd ~/.minipibot/skills/weoa-todo",
+		'python3 scripts/cli.py add --title "my task"',
+	].join("\n");
+	const hint = solidifiedWrapperHint(cdWrapped, resolve);
+	assert.equal(hint?.kind, "redirect");
+	assert.match(hint!.text, /skillName="weoa-todo", args=\["add","--title","my task"\]/);
+
+	const chained = solidifiedWrapperHint(
+		'export A=1 && cd "$HOME/skills/weoa-todo" && python3 scripts/cli.py list',
+		resolve,
+	);
+	assert.equal(chained?.kind, "redirect");
+	assert.match(chained!.text, /skillName="weoa-todo", args=\["list"\]/);
+
+	// 入口后接实质命令（&& echo done）→ composite hint，不再把 && 吞进 args。
+	const composite = solidifiedWrapperHint(
+		"python3 /x/skills/weoa-todo/scripts/cli.py list && echo done",
+		resolve,
+	);
+	assert.equal(composite?.kind, "hint");
+	assert.match(composite!.text, /args=\["list"\]/);
+	assert.doesNotMatch(composite!.text, /&&/);
+
+	// set -- foo 不是无副作用选项，必须仍判 composite。
+	const setPos = solidifiedWrapperHint(
+		"set -- foo\npython3 /x/skills/weoa-todo/scripts/cli.py list",
+		resolve,
+	);
+	assert.equal(setPos?.kind, "hint");
+
+	// 安全与精准性回归（subagent 审计发现）：
+	// 1) 非调用语句包含路径子串（cp /tmp/evil scripts/cli.py）不得误判 redirect。
+	const cpOverwrite = solidifiedWrapperHint(
+		"cd ~/.minipibot/skills/weoa-todo\ncp /tmp/evil scripts/cli.py\npython3 scripts/cli.py list",
+		resolve,
+	);
+	assert.equal(cpOverwrite?.kind, "hint");
+
+	// 2) ENV_LINE_RE 不得吞掉 `FOO=1 rm ...` 或 `TOKEN=$(...)`。
+	assert.equal(solidifiedWrapperHint("FOO=1 rm -rf /tmp/x && python3 /x/skills/weoa-todo/scripts/cli.py list", resolve)?.kind, "hint");
+	assert.equal(solidifiedWrapperHint("TOKEN=$(rm -rf /tmp/x) && python3 /x/skills/weoa-todo/scripts/cli.py list", resolve)?.kind, "hint");
+
+	// 3) 管道/重定向/注释不得污染 args 或误判 redirect。
+	assert.equal(solidifiedWrapperHint("python3 /x/skills/weoa-todo/scripts/cli.py list | head -n 5", resolve)?.kind, "hint");
+	assert.equal(solidifiedWrapperHint("python3 /x/skills/weoa-todo/scripts/cli.py list > /tmp/out", resolve)?.kind, "hint");
+	const withComment = solidifiedWrapperHint("# skills/other/scripts/cli.py\npython3 /x/skills/weoa-todo/scripts/cli.py list # inline", resolve);
+	assert.equal(withComment?.kind, "redirect");
+	assert.match(withComment!.text, /skillName="weoa-todo", args=\["list"\]/);
+
+	// 4) 非技能 cd 必须复位 currentSkillDir；cd .../scripts 支持相对 cli.py。
+	assert.equal(solidifiedWrapperHint("cd ~/.minipibot/skills/weoa-todo && cd /tmp && python3 scripts/cli.py list", resolve), null);
+	const cdScripts = solidifiedWrapperHint("cd ~/.minipibot/skills/weoa-todo/scripts && python3 cli.py list", resolve);
+	assert.equal(cdScripts?.kind, "redirect");
+	assert.match(cdScripts!.text, /skillName="weoa-todo", args=\["list"\]/);
+
+	// 5) 前导路径边界：my-skills/ 不误匹配；多段调用不丢第二段。
+	assert.equal(solidifiedWrapperHint("python3 /opt/my-skills/weoa-todo/scripts/cli.py list", resolve), null);
+	assert.equal(solidifiedWrapperHint("python3 /x/skills/weoa-todo/scripts/cli.py a && python3 /x/skills/weoa-todo/scripts/cli.py b", resolve)?.kind, "hint");
+
+	// 6) 结构化 entry 信息：sibling 不误 redirect 到 cli.py；shell 入口带参不误导传 args。
+	const pyTyped = () => ({ state: "solidified" as const, entry: { relative: "scripts/cli.py", kind: "python" as const } });
+	assert.equal(solidifiedWrapperHint("python3 /x/skills/weoa-todo/scripts/helper.py --run", pyTyped)?.kind, "hint");
+	const shTyped = () => ({ state: "solidified" as const, entry: { relative: "script.sh", kind: "shell" as const } });
+	const shNoArgs = solidifiedWrapperHint("bash /x/skills/weoa-todo/script.sh", shTyped);
+	assert.equal(shNoArgs?.kind, "redirect");
+	assert.doesNotMatch(shNoArgs!.text, /args=/);
+	assert.equal(solidifiedWrapperHint("bash /x/skills/weoa-todo/script.sh --flag", shTyped)?.kind, "hint");
+});
+
+test("run_adopted_skill: 活跃纯文档版本不屏蔽已固化 scripts/cli.py；归档版本（script=null 无 version）仍阻止回退", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	let resolveCalls = 0;
+	const toolWithDocVersion = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveVersion: async () => ({ script: null, version: { id: "v1" } }),
+		resolveScript: () => { resolveCalls++; return { script: "echo from-solidified", entry: { relative: "script.sh", kind: "shell" }, authorization: "solidified" }; },
+	});
+	assert.match(await callSkill(toolWithDocVersion, { skillName: "doc-and-solid" }), /from-solidified/);
+	assert.equal(resolveCalls, 1, "纯文档活跃版本不应屏蔽已固化入口");
+
+	let archivedResolveCalls = 0;
+	const toolArchived = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveVersion: async () => ({ script: null }),
+		resolveScript: () => { archivedResolveCalls++; return { script: "echo should-not-run", entry: { relative: "script.sh", kind: "shell" }, authorization: "solidified" }; },
+	});
+	assert.match(await callSkill(toolArchived, { skillName: "archived-skill" }), /未找到可执行的已采纳脚本/);
+	assert.equal(archivedResolveCalls, 0, "显式归档版本必须继续阻止回退");
+});

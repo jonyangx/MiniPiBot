@@ -2,6 +2,8 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { launchValidatedCommand } from "./shell-launcher.ts";
 import { normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
 import { spillResult } from "../src/infra/spillover.ts";
+import { log } from "../src/infra/logger.ts";
+import type { SolidifiedWrapperHint } from "./script-shell.ts";
 
 /* ------------------------------------------------------------------ */
 /* BRD-013 R3：分类器平台化（默认 posix → 现路径行为逐字节不变）           */
@@ -442,6 +444,8 @@ export function createBashTool(opts: {
 	needsApprovalVerdict?: boolean;
 	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）；why = 审查理由（Hermes 式 Why it was flagged） */
 	onNeedsApproval?: (command: string, why?: string) => Promise<string | null>;
+	/** 已固化技能入口调用改道（#568 同族：防止模型经 run_whitelisted_command 直跑 skills/<name>/scripts/... 触发审批卡）。 */
+	wrapperHint?: (command: string) => SolidifiedWrapperHint | null;
 	/** 自动审查钩子（auto-reviewer）：白名单未命中且进入审批前先经 LLM 判决；
 	 * allow=本次放行 / deny=拒并给理由 / ask=转人工审批卡。审查失败时钩子自身应回 ask。 */
 	onMissReview?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
@@ -470,11 +474,13 @@ export function createBashTool(opts: {
 			? `${s.slice(0, maxOutputChars)}…(truncated, ${s.length} chars total)`
 			: s;
 
+	const baseHome = opts.cwd ?? opts.stateDir;
+	const homePathHint = baseHome ? `${baseHome}/<指定目录>` : "<stateDir>/<指定目录>";
 	return {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
 		description: `Run a shell command on this machine. Operator-allowlisted commands run directly; common read-only diagnostic commands (ls/cat/grep/ps/systemctl status/...) are always allowed without approval; anything else is rejected or requires the user's approval. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
-		promptGuidelines: ["只读诊断命令（ls/cat/grep/ps/systemctl status/git log 等）直接可用、无需审批；修改状态的命令需要用户审批——先想清楚最小必要命令再提交。", "修改文件或启动器前先读取原内容确认结构，不要凭猜测改动；不确定的参数或路径先向用户确认。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。", "命令输出仅供你分析：回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文、临时结果或中间文件。"],
+		promptGuidelines: ["只读诊断命令（ls/cat/grep/ps/systemctl status/git log 等）直接可用、无需审批；修改状态的命令需要用户审批——先想清楚最小必要命令再提交。", `工作目录固定为 bot \`$HOME\`（${baseHome ?? "默认 ~/.minipibot"}）；本工具无 shell 展开且拦截 \`$\`，请直接用相对路径（如 \`skills/<name>\`）或绝对路径 \`${homePathHint}\`，不要写 \`$HOME\` 或 \`~\`（\`~\` 不会被展开），不要探测无关系统目录。`, "已固化的 skill 固定脚本优先经 `run_adopted_skill` 执行（免审批），不要经本工具直跑 `skills/<name>/scripts/...`。", "修改文件或启动器前先读取原内容确认结构，不要凭猜测改动；不确定的参数或路径先向用户确认。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。", "命令输出仅供你分析：回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文、临时结果或中间文件。"],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();
@@ -493,14 +499,21 @@ export function createBashTool(opts: {
 				return textResult("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
 			}
 			if (verdict === "needs-approval") {
+				// 已固化技能入口调用改道（在敏感/硬拒/穿越检查之后、auto-reviewer/审批卡之前）：
+				// 避免模型走 run_whitelisted_command 直跑 skills/<name>/scripts/cli.py 触发无谓审批卡。
+				const hint = opts.wrapperHint?.(command);
+				if (hint?.kind === "redirect") {
+					log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+					return textResult(hint.text);
+				}
 				let allowed = false;
-				let reviewReason: string | undefined;
+				let reviewReason: string | undefined = hint?.kind === "hint" ? hint.text : undefined;
 				if (opts.onMissReview) {
 					// auto-reviewer：机器审查先于人工（allow 本次放行 / deny 拒并给理由 / ask 转人工）。
 					// 只是降噪层：元字符/硬拒/敏感在更早的分类器已拒，不经此层。
 					const review = await opts.onMissReview(command);
 					if (review.verdict === "allow") allowed = true;
-					if (review.verdict === "ask") reviewReason = review.reason;
+					if (review.verdict === "ask") reviewReason = [hint?.kind === "hint" ? hint.text : undefined, review.reason].filter(Boolean).join("\n") || undefined;
 					else if (review.verdict === "deny") {
 						return textResult(
 							`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或让用户确认后重试。`,
@@ -522,6 +535,20 @@ export function createBashTool(opts: {
 					);
 				}
 			} else if (verdict !== "run") {
+				const platform = classifierPlatform();
+				// 硬拒/敏感已先行返回；此处非父目录穿越且命中已固化技能包装时（如含引号/`$`），同样改道免审批引导。
+				if (!containsParentDir(command, platform)) {
+					const hint = opts.wrapperHint?.(command);
+					if (hint?.kind === "redirect") {
+						log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+						return textResult(hint.text);
+					}
+					if (hasShellMetachar(command, platform)) {
+						return textResult(
+							`REJECTED: 本工具按 argv 直跑，不支持 shell 元字符或变量展开（如 \`$\`、引号、\`&&\`、管道）。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`；确需 shell 语法请使用 run_shell_script。`,
+						);
+					}
+				}
 				return textResult(
 					`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`,
 				);

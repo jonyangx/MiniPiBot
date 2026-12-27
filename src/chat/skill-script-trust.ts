@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { readRuntimeSection } from "../config/runtime-config.ts";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import type { AppConfig } from "../config/config.ts";
-import { normalizeScriptNewlines, safeOpenNoFollow, scriptFileExt } from "../infra/platform.ts";
+import { atomicReplace, normalizeScriptNewlines, safeOpenNoFollow, scriptFileExt } from "../infra/platform.ts";
 import { MAX_SCRIPT_CHARS } from "../../tools/script-shell.ts";
 
 /** skill 名字：小写 kebab-case，≤40 字符（拒路径穿越/特殊字符）。 */
@@ -236,33 +236,111 @@ export interface SolidifyOutcome {
 	envKeys?: string[];
 }
 
-/** 固化执行通道（免审批）段落的幂等锚点：SKILL.md 含此标记即视为已写入，不再重复追加。 */
-const SOLIDIFY_EXEC_CHANNEL_MARKER = "<!-- minipibot-solidify:adopted-exec-channel -->";
+/** 固化/采纳执行通道（免审批）段落的锚点前缀：兼容旧锚点并携带入口与模式信息，入口迁移时可自动刷新。 */
+const SOLIDIFY_EXEC_CHANNEL_PREFIX = "<!-- minipibot-solidify:adopted-exec-channel";
+const SOLIDIFY_EXEC_CHANNEL_SECTION_RE = /\n*## 执行通道（免审批）[\s\S]*?<!-- minipibot-solidify:adopted-exec-channel(?::[^>]+)? -->\n*/;
+
+function solidifyExecChannelMarker(entry: SkillScriptEntry, mode: "solidified" | "adopted"): string {
+	return `${SOLIDIFY_EXEC_CHANNEL_PREFIX}:${entry.relative}:${entry.kind}:${mode} -->`;
+}
 
 /**
- * 固化执行通道（免审批）说明段落（/skill solidify 授权时自动追加到 SKILL.md）：
- * 固定脚本经宿主工具 run_adopted_skill 免审批直达（子命令与参数放 args 数组逐项直传），
- * 明确禁止 run_shell_script 包装执行——包装会重新触发审批卡。
- * 注意：SKILL.md 属整包指纹排除项（.md 文档类），本改写不撤销刚写入的 packageHash pin。
+ * 固化/采纳执行通道（免审批）说明段落：
+ * - 固定脚本经宿主工具 run_adopted_skill 免审批直达；python 入口支持 args 数组直传，
+ *   shell 入口不接受 args（避免误传被拒后回落审批卡）。明确禁止 run_shell_script 包装执行。
+ * - 区分 solidified（/skill solidify，整包指纹钉+正文敏感精确化）与 adopted（/skill adopt，建议再 solidify）。
+ * 注意：SKILL.md 属整包指纹排除项（.md 文档类），本改写不撤销 packageHash pin。
  */
-function solidifyExecChannelSection(name: string, entry: string): string {
+function solidifyExecChannelSection(name: string, entry: SkillScriptEntry, mode: "solidified" | "adopted"): string {
+	const callHint = entry.kind === "python"
+		? `子命令与参数放 \`args\` 数组逐项直传（如 \`{"skillName":"${name}","args":["子命令","--参数","值"]}\`）`
+		: `直接无参调用 \`{"skillName":"${name}"}\`（shell 入口不支持 \`args\` 透传；如需带参请迁移为 \`scripts/cli.py\`）`;
+	const originNote = mode === "solidified"
+		? `本 skill 已固化（\`/skill solidify\`），固定脚本入口 \`${entry.relative}\`。`
+		: `本 skill 已采纳（\`/skill adopt\`），固定脚本入口 \`${entry.relative}\`（多文件或含自有凭据引用时建议管理员执行 \`/skill solidify ${name}\` 升格整包指纹钉）。`;
 	return [
 		"",
 		"## 执行通道（免审批）",
 		"",
-		`本 skill 已固化（\`/skill solidify\`），固定脚本入口 \`${entry}\`。请用宿主工具 \`run_adopted_skill\` 执行该固定脚本，子命令与参数放 \`args\` 数组逐项直传（如 \`{"skillName":"${name}","args":["子命令","--参数","值"]}\`）。**不要**用 \`run_shell_script\` 包装执行——固化入口带参即可免审批直达，包装会重新触发审批卡。`,
+		`${originNote}请用宿主工具 \`run_adopted_skill\` 执行该固定脚本，${callHint}。**不要**用 \`run_shell_script\` 包装执行——固化入口即可免审批直达，包装会重新触发审批卡。`,
 		"",
-		SOLIDIFY_EXEC_CHANNEL_MARKER,
+		solidifyExecChannelMarker(entry, mode),
 	].join("\n");
 }
 
-/** 幂等地把执行通道说明追加到已固化 skill 的 SKILL.md（已有锚点则跳过，不重复插入）。 */
-function ensureSolidifyExecChannel(config: AppConfig, name: string, entry: SkillScriptEntry): void {
+/** 幂等地把执行通道说明写入/刷新到已固化或已采纳 skill 的 SKILL.md（入口或模式变更时自动更新，原子替换）。 */
+export function ensureSolidifyExecChannel(
+	config: AppConfig,
+	name: string,
+	entry: SkillScriptEntry,
+	mode: "solidified" | "adopted" = "solidified",
+): void {
 	const file = path.join(config.stateDir, "skills", name, "SKILL.md");
 	const text = fs.readFileSync(file, "utf8");
-	if (text.includes(SOLIDIFY_EXEC_CHANNEL_MARKER)) return;
-	const sep = text.endsWith("\n") ? "" : "\n";
-	fs.writeFileSync(file, text + sep + solidifyExecChannelSection(name, entry.relative) + "\n");
+	const targetMarker = solidifyExecChannelMarker(entry, mode);
+	if (text.includes(targetMarker)) return;
+	const nextSection = solidifyExecChannelSection(name, entry, mode);
+	const updated = SOLIDIFY_EXEC_CHANNEL_SECTION_RE.test(text)
+		? text.replace(SOLIDIFY_EXEC_CHANNEL_SECTION_RE, `\n${nextSection}\n`)
+		: `${text}${text.endsWith("\n") ? "" : "\n"}${nextSection}\n`;
+	const tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
+	fs.writeFileSync(tmpFile, updated, { mode: 0o600 });
+	try {
+		atomicReplace(tmpFile, file);
+	} finally {
+		try { fs.rmSync(tmpFile, { force: true }); } catch { /* 已替换 */ }
+	}
+}
+
+/**
+ * 列出全部当前可免审批执行的已固化/已采纳脚本技能（单源复用 resolveExecutableSkillScriptEntry）。
+ * 供会话能力自述（capabilityPrompt）注入，让模型首轮即知无需再摸 skill_view 或走审批包装。
+ */
+export function listSolidifiedSkills(config: AppConfig): Array<{ name: string; entry: SkillScriptEntry }> {
+	const dir = path.join(config.stateDir, "skills");
+	try {
+		const out: Array<{ name: string; entry: SkillScriptEntry }> = [];
+		for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+			if (!item.isDirectory() || !SKILL_NAME_RE.test(item.name)) continue;
+			const resolved = resolveExecutableSkillScriptEntry(config, item.name);
+			if (resolved) out.push({ name: item.name, entry: resolved.entry });
+		}
+		return out.sort((a, b) => a.name.localeCompare(b.name));
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * 诊断 `scripts/` 目录存在却无法识别唯一固定入口的原因（供 /skill solidify no-script 提示）。
+ */
+export function diagnoseNoScriptEntry(config: AppConfig, name: string): string | undefined {
+	if (!SKILL_NAME_RE.test(name)) return undefined;
+	const scriptsDir = path.join(config.stateDir, "skills", name, "scripts");
+	try {
+		const items = fs.readdirSync(scriptsDir, { withFileTypes: true })
+			.filter((item) => item.isFile())
+			.map((item) => item.name)
+			.sort();
+		if (!items.length) return undefined;
+		const pys = items.filter((f) => f.endsWith(".py"));
+		const candidate = pys.includes("cli.py") ? "cli.py" : pys.length === 1 ? pys[0] : undefined;
+		if (candidate) {
+			try {
+				const raw = fs.readFileSync(path.join(scriptsDir, candidate), "utf8");
+				if (!raw.trim()) return `scripts/${candidate} 为空，无法固化。`;
+				if (raw.length > MAX_SCRIPT_CHARS) {
+					return `scripts/${candidate} 超过长度上限（${raw.length} > ${MAX_SCRIPT_CHARS} 字符），请拆分模块到同级 .py 后再 /skill solidify ${name}。`;
+				}
+			} catch { /* 读取失败退回通用提示 */ }
+		}
+		if (pys.length > 1) {
+			return `scripts/ 下存在多个 .py 文件（${pys.slice(0, 6).join("、")}），未发现唯一入口；请新增 scripts/cli.py 作为统一派发入口后再 /skill solidify ${name}。`;
+		}
+		return `scripts/ 下未找到可固化入口（${items.slice(0, 6).join("、")}）；固定入口仅认根目录 script.sh（或平台方言 script.<ext>）、scripts/cli.py 或 scripts/ 下唯一 .py 文件。`;
+	} catch {
+		return undefined;
+	}
 }
 
 export function solidifyInstalledSkill(

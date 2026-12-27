@@ -600,3 +600,59 @@ test("低于阈值的复杂轮不触发轨迹反思，按轮数节奏计数", as
 /** TurnTrace 形状导出锚（接口演进防漂移）。 */
 const _traceShape: TurnTrace = { calls: 1, errors: 0, tools: { bash: 1 }, errorSamples: [] };
 void _traceShape;
+
+test("adHocScripts 追踪：单轮 ≥2 次 run_shell_script 即触发反思；提案 scripts/ 沉淀 cli.py 且过滤不安全文件名", async (t) => {
+	const prompts: string[] = [];
+	const { dir, config, reflection, notified } = setup({
+		toolCalls: 15,
+		turns: 20,
+		ask: async (prompt) => {
+			prompts.push(prompt);
+			return JSON.stringify({
+				proposals: [{
+					skillName: "log-summary",
+					title: "日志摘要工具",
+					evidence: "本轮连续编写了 2 次临时脚本统计日志",
+					summary: "用参数化 cli.py 汇总日志",
+					draft: "## 何时使用\n汇总日志时。",
+					scripts: [
+						{ name: "cli.py", content: "import sys\nprint('summary', sys.argv[1:])\n" },
+						{ name: "../escape.py", content: "bad" },
+						{ name: "sub/bad.py", content: "bad" },
+						{ name: "run.sh", content: "echo bad" },
+						{ name: "CLI.py", content: "print('bad-case')" },
+					],
+				}],
+			});
+		},
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const trace = lastTurnTrace(toolTurnMessages([{ name: "run_shell_script" }, { name: "run_shell_script" }]))!;
+	assert.equal(trace.adHocScripts, 2);
+	const { session, fire } = fakeSession(toolTurnMessages([{ name: "run_shell_script" }, { name: "run_shell_script" }]));
+	const detach = reflection.attach(session, "k", memory);
+	fire();
+	await flush();
+	await flush();
+	assert.equal(prompts.length, 1, "2 次 run_shell_script 即使总调用数低于阈值也触发轨迹反思");
+	assert.match(prompts[0]!, /2 次临时脚本/);
+	assert.match(prompts[0]!, /cli\.py/);
+	assert.equal(notified.length, 1);
+	assert.match(notified[0]!.text, /### scripts\/cli\.py/);
+	assert.doesNotMatch(notified[0]!.text, /escape\.py|sub\/bad\.py|run\.sh|CLI\.py/);
+
+	reflection.adopt("k");
+	await reflection.waitForBuilds();
+	const cliPath = path.join(dir, "skills", "log-summary", "scripts", "cli.py");
+	assert.ok(existsSync(cliPath), "cli.py 应落盘到 skills/<name>/scripts/cli.py");
+	assert.equal(existsSync(path.join(dir, "skills", "log-summary", "scripts", "escape.py")), false);
+	const md = readFileSync(path.join(dir, "skills", "log-summary", "SKILL.md"), "utf8");
+	assert.match(md, /执行通道（免审批）/);
+	assert.match(md, /已采纳（`\/skill adopt`）/);
+	assert.match(md, /固定脚本入口 `scripts\/cli\.py`/);
+	const { resolveExecutableSkillScriptEntry } = await import("../../src/chat/skill-reflection.ts");
+	const entry = resolveExecutableSkillScriptEntry(config, "log-summary");
+	assert.equal(entry?.entry.relative, "scripts/cli.py");
+	assert.equal(entry?.entry.kind, "python");
+	detach();
+});

@@ -382,6 +382,11 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			else tools.push(gated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
+			const skillWrapperHint = (script: string) => solidifiedWrapperHint(script, (name) => {
+				const resolved = resolveExecutableSkillScriptEntry(config, name);
+				if (resolved) return { state: "solidified", entry: resolved.entry };
+				return hasInstalledScriptEntry(config, name) ? "installed" : null;
+			});
 			if (index >= 0) tools[index] = createBashTool({
 				get allowlist() { return config.bashAllowlist; },
 				cwd: config.stateDir,
@@ -391,6 +396,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				resultMaxChars: config.toolResultMaxChars,
 				needsApprovalVerdict: true,
 				authorize: opts.authorize,
+				wrapperHint: skillWrapperHint,
 				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
 				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
 				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
@@ -406,9 +412,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				hardDeny: config.shellHardDeny,
 				// #568 改道（2026-12-22）：固化纯包装 → 直接引导 run_adopted_skill 免审批；
 				// 复合/未固化 → hint 经 why 落卡「标记原因」（scriptApprovalCard 渲染，goal 不受污染）。
-				wrapperHint: (script) => solidifiedWrapperHint(script, (name) =>
-					resolveExecutableSkillScriptEntry(config, name) ? "solidified"
-						: hasInstalledScriptEntry(config, name) ? "installed" : null),
+				wrapperHint: skillWrapperHint,
 				// BRD-043 R5：只读脚本确定性自动放行（config.approvalReadonlyAuto 热键 getter 现读；
 				// 缺省关——开关关闭时行为与现状逐字节一致）。
 				readonlyAuto: () => config.approvalReadonlyAuto,

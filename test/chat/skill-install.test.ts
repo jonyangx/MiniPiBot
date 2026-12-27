@@ -551,3 +551,54 @@ test("暂存收敛：暂存目录在 <stateDir>/tmp/skill-install-* 下——成
 	assert.deepEqual((await readdir(path.join(state, "skills"))).sort(), ["test-skill"], "失败后 skills/ 仍无残留");
 	assert.deepEqual((await readdir(path.join(state, "tmp"))).filter((n) => n.startsWith("skill-install-")), []);
 });
+
+test("solidify shell 入口文案明确无参调用；多 .py 无 cli.py 给出明确诊断；listSolidifiedSkills 与 homeAnchorRule 准确", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	await makeSource(source);
+	await writeFile(path.join(source, "script.sh"), "echo v1\n");
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /装好了/);
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin" } as never;
+	const { diagnoseNoScriptEntry, listSolidifiedSkills, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	const { homeAnchorRule } = await import("../../src/chat/assembly.ts");
+	const preview = solidifyInstalledSkill(config, "test-skill");
+	assert.match(await command.execute(ctx, `/skill solidify test-skill ${preview.scriptHash}`), /已授权/);
+	const md = await readFile(path.join(state, "skills", "test-skill", "SKILL.md"), "utf8");
+	assert.match(md, /直接无参调用 `\{"skillName":"test-skill"\}`/);
+	assert.doesNotMatch(md, /"args":\["子命令"/, "shell 入口不得误导模型传 args");
+	assert.deepEqual(listSolidifiedSkills(config), [{ name: "test-skill", entry: { relative: "script.sh", kind: "shell" } }]);
+
+	// 多 .py 无 cli.py：solidify 给出可操作原因而不是笼统的没有可固化。
+	const multiDir = path.join(state, "skills", "multi-py", "scripts");
+	await mkdir(multiDir, { recursive: true });
+	await writeFile(path.join(state, "skills", "multi-py", "SKILL.md"), SKILL_MD("multi-py"));
+	await writeFile(path.join(multiDir, "a.py"), "print(1)\n");
+	await writeFile(path.join(multiDir, "b.py"), "print(2)\n");
+	const noScriptReply = await command.execute(ctx, "/skill solidify multi-py");
+	assert.match(noScriptReply, /scripts\/cli\.py/);
+	assert.match(diagnoseNoScriptEntry(config, "multi-py") ?? "", /多个 \.py 文件/);
+
+	// 空 cli.py 与超长 cli.py 均给出明确原因，不误报「仅认 cli.py」。
+	const emptyDir = path.join(state, "skills", "empty-py", "scripts");
+	await mkdir(emptyDir, { recursive: true });
+	await writeFile(path.join(state, "skills", "empty-py", "SKILL.md"), SKILL_MD("empty-py"));
+	await writeFile(path.join(emptyDir, "cli.py"), "   \n");
+	assert.match(diagnoseNoScriptEntry(config, "empty-py") ?? "", /为空/);
+
+	// 入口迁移（shell -> python）后 ensureSolidifyExecChannel 刷新段落而非残留旧文案。
+	const { ensureSolidifyExecChannel } = await import("../../src/chat/skill-reflection.ts");
+	ensureSolidifyExecChannel(config, "test-skill", { relative: "scripts/cli.py", kind: "python" }, "solidified");
+	const refreshed = await readFile(path.join(state, "skills", "test-skill", "SKILL.md"), "utf8");
+	assert.match(refreshed, /固定脚本入口 `scripts\/cli\.py`/);
+	assert.equal(refreshed.match(/执行通道（免审批）/g)?.length, 1);
+
+	// homeAnchorRule：明确 stateDir 为 $HOME，all-users/cron 不提 run_shell_script。
+	const rule = homeAnchorRule(state);
+	assert.ok(rule.includes(state));
+	assert.match(rule, /\$HOME/);
+	assert.match(rule, /不要写 `\$HOME` 或 `~`/);
+	assert.doesNotMatch(homeAnchorRule(state, { hasScriptShell: false }), /run_shell_script/);
+});
