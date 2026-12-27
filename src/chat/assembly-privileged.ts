@@ -43,6 +43,7 @@ import { approvedVerifyChecks } from "./project-verify.ts";
 import { buildManagedTools, managedScopeRef, toolAssemblyFor } from "./tool-assembly.ts";
 import { createMcpGuard, readMcpSection } from "./mcp-assembly.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
+import { wrapWithExecutionGuard } from "../agent/tool-discovery.ts";
 import { createDelegateTaskTool, DelegateRegistry } from "./delegate-tasks.ts";
 import { createTaskPanelTool, TaskPanelStore } from "./task-panel.ts";
 import { createBrowserTools } from "../../tools/browser.ts";
@@ -676,23 +677,37 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			};
 			// P2（2026-12，token 效率）：六族低频重 schema 工具转 deferred——注册但默认不声明，
 			// tool_search 检索激活后同会话可用（激活一次整会话有效；activeNames 按 exposure 过滤，
-			// 名单经 deferredCapabilityNames 进 discovery 的激活白名单）。
+			// 名单经 deferredCapabilityNames 进 discovery 的激活白名单）；同时包实时执行守卫，
+			// 配置/组开关/授权变更后即便经旧引用或 ctx.executeTool 到达也 0 后端执行。
+			const cCatalogScope = {
+				entry: opts.trust === "operator" ? "terminal" as const : "wecom" as const,
+				subject: opts.meta.fromUserid,
+				botId,
+				trust: opts.trust,
+			};
+			const capabilityGuard = (name: string): boolean => {
+				if (opts.authorize?.() === false) return false;
+				const catalog = toolAssemblyFor(config).catalog;
+				const entry = catalog.get(`minipibot/${name}`);
+				if (!entry) return true;
+				return catalog.visible(cCatalogScope).some((candidate) => candidate.name === name);
+			};
+			const deferCapability = (tool: ToolDefinition): ToolDefinition => {
+				deferredCapabilityNames.push(tool.name);
+				return { ...wrapWithExecutionGuard(tool, capabilityGuard), exposure: "deferred" as const };
+			};
 			// browser 组（readiness 门：enabled + endpoint + tokenEnv）。
 			if (browserReadiness(readBrowserConfig(config.stateDir)).ready) {
 				const browserTools = createBrowserTools({
 					...cDeps,
 					adapter: undefined, // ControlledBrowserAdapter 缺省（真实端点适配待环境签收）
 					sensitivePatterns: config.sensitivePatterns,
-				}).map((tool) => {
-					deferredCapabilityNames.push(tool.name);
-					return { ...tool, exposure: "deferred" as const };
-				});
+				}).map((tool) => deferCapability(tool));
 				tools.push(...browserTools);
 			}
 			// desktop（readiness 门：enabled + endpoint）。
 			if (desktopReadiness(readDesktopConfig(config.stateDir)).ready) {
-				tools.push({ ...createDesktopTool(cDeps), exposure: "deferred" });
-				deferredCapabilityNames.push("desktop");
+				tools.push(deferCapability(createDesktopTool(cDeps)));
 			}
 			// media（readiness 门：enabled + provider）。openai-images provider 按 models.imageGen
 			// 角色键解析注册（多模型自适应切换）；provider 缺省经 effectiveMediaConfig 指向它。
@@ -703,19 +718,17 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			if (imagesProvider) mediaProviders[imagesProvider.id] = imagesProvider;
 			const mediaConfig = effectiveMediaConfig(config);
 			if (mediaReadiness(mediaConfig, mediaProviders).ready) {
-				tools.push({ ...createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) }), exposure: "deferred" });
-				deferredCapabilityNames.push("media");
+				tools.push(deferCapability(createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) })));
 			}
 			// connectors（readiness 门：servers 非空）。
 			if (connectorsReadiness(readConnectorsSection(config.stateDir)).ready) {
-				tools.push({ ...createConnectorsTool(cDeps), exposure: "deferred" });
-				deferredCapabilityNames.push("connectors");
+				tools.push(deferCapability(createConnectorsTool(cDeps)));
 			}
-			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界）。
+			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界；P2 归入六族 deferred）。
 			const platformConfig = readPlatformConfig(config.stateDir);
 			if (config.a2aAgents.length > 0) {
 				const msgRegistry = new MessageAgentRegistry();
-				tools.push(createMessageAgentTool({
+				tools.push(deferCapability(createMessageAgentTool({
 					stateDir: config.stateDir,
 					scope: cScope,
 					invocation: cInvocation,
@@ -728,7 +741,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 						if (!agent) throw new Error(`agent「${target}」不在 A2A 白名单`);
 						return await sendA2aMessage(agent, message, signal, platformConfig.messageAgentTimeoutMs);
 					},
-				}));
+				})));
 			}
 		}
 		// BRD-008 A：受管工具集（privileged 会话；tool_result_read/session_search/skills_list/
@@ -801,13 +814,30 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		}
 		// 发现工厂的活动集合收窄基线：全部声明工具（既有 direct + 受管 direct + MCP direct 观察）——
 		// setActiveToolsByName 是整集替换，活动名单必须覆盖会话实际持有的全部声明工具。
-		// deferredNames 扩展 MCP deferred 观察名；激活请求里的 mcp__ 名经守卫谓词实时判定（R5）。
+		// deferredNames 扩展六族 deferred（按实时目录资格过滤）与 MCP deferred 观察名；激活请求里的 mcp__ 名经守卫谓词实时判定（R5）。
+		const discoveryScope = {
+			entry: opts.trust === "operator" ? "terminal" as const : "wecom" as const,
+			subject: opts.meta.fromUserid,
+			botId,
+			trust: opts.trust,
+		};
+		const capabilityVisible = (name: string): boolean => {
+			if (opts.authorize?.() === false) return false;
+			const catalog = toolAssemblyFor(config).catalog;
+			const entry = catalog.get(`minipibot/${name}`);
+			if (!entry) return true;
+			return catalog.visible(discoveryScope).some((candidate) => candidate.name === name);
+		};
 		const discoveryOptions = managed?.discovery
 			? {
 				...managed.discovery,
 				activeNames: () => [...tools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name), ...(mcpHandle?.activeToolNames() ?? [])],
-				// P2：六族 deferred 名单并入激活白名单（browser/desktop/media/connectors 检索激活放行）。
-				deferredNames: () => [...managed.discovery!.deferredNames(), ...deferredCapabilityNames, ...(mcpHandle?.deferredToolNames() ?? [])],
+				// P2：六族 deferred 名单按实时资格并入激活白名单（browser/desktop/media/connectors/message_agent 检索激活放行）。
+				deferredNames: () => [
+					...managed.discovery!.deferredNames(),
+					...deferredCapabilityNames.filter((name) => capabilityVisible(name)),
+					...(mcpHandle?.deferredToolNames() ?? []),
+				],
 				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),
 			}
 			: undefined;

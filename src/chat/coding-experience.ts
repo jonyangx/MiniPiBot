@@ -529,7 +529,7 @@ export class CodingExperienceCoordinator {
 					const note = anchorDriftNote(classifyAnchorDrift(e.anchor, projectRoot));
 					return `${i + 1}. [${CATEGORY_LABEL[e.category]}] ${e.text}${note}\n   来源：${e.source} · 验证于 ${e.verifiedAt.slice(0, 10)}`;
 				}),
-				"维护：/experience forget <序号> 删除 · 直接发「修正经验 <序号> <内容>」也可更新");
+				"维护：/experience update <序号> <修改内容> 修正 · /experience forget <序号> 删除");
 		}
 		return lines.join("\n");
 	}

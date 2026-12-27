@@ -233,7 +233,7 @@ const reviewCommand: BotCommand = {
  * 无参 = 候选与已接受条目分别呈现；accept <序号> [修改内容] 接受（可修正）；reject 拒绝；
  * forget 删除已接受条目。项目×主体隔离（root = 当前工作区，主体 = chatKey）。
  */
-const EXPERIENCE_USAGE = "用法：/experience [list] · /experience accept <序号> [修改内容] · /experience reject <序号> · /experience forget <序号>";
+const EXPERIENCE_USAGE = "用法：/experience [list] · /experience accept <序号> [修改内容] · /experience reject <序号> · /experience update <序号> <修改内容> · /experience forget <序号>";
 const experienceCommand: BotCommand = {
 	matches: (text) => /^\/experience(?:\s|$)/.test(text.trim()),
 	barrier: true,
@@ -246,6 +246,8 @@ const experienceCommand: BotCommand = {
 		if (accept) return access.accept(ctx.key, accept[1]!, accept[2]?.trim() || undefined);
 		const reject = /^reject\s+(\S+)$/i.exec(arg);
 		if (reject) return access.reject(ctx.key, reject[1]!);
+		const update = /^update\s+(\S+)\s+([\s\S]+)$/i.exec(arg);
+		if (update && access.update) return access.update(ctx.key, update[1]!, update[2]!.trim());
 		const forget = /^(?:forget|delete)\s+(\S+)$/i.exec(arg);
 		if (forget) return access.forget(ctx.key, forget[1]!);
 		if (arg && arg !== "list" && arg !== "-h" && arg !== "--help") return EXPERIENCE_USAGE;

@@ -146,6 +146,7 @@ function statusLines(ctx: CliContext): string[] {
 		`视觉模型 models.vision: ${config.visionModel ?? "（未设置）"}`,
 		`图片生成 models.imageGen: ${config.imageGenModel ?? "（未设置）"}`,
 		`故障转移 models.fallback: ${config.fallbackModel ?? "（未设置）"}`,
+		`代码评审 models.review: ${config.reviewModel ?? "（未设置）"}`,
 		`图片生成计费门 media.enabled: ${mediaEnabled ? "true" : "false"}`,
 		`生效列表（/models 可见）: ${enabled.length ? enabled.join("、") : "（未显式启用——回退整个 models.json 目录）"}`,
 	];

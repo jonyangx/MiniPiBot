@@ -266,19 +266,25 @@ function sha256FileSync(p: string): string {
 	return hash.digest("hex");
 }
 
-/** 回滚账目：payload 载荷 → 原位的处置方式（move-back = rename 已搬目标搬回；discard = 源端仍在，仅弃副本）。 */
+/** 回滚账目：payload 载荷 → 原位的处置方式（move-back = rename 搬回；restore-symlink = 重建原链接；discard = 源端仍在，仅弃副本）。 */
 interface MovedTarget {
 	payloadPath: string;
 	originalPath: string;
-	kind: "move-back" | "discard";
+	kind: "move-back" | "restore-symlink" | "discard";
+	linkTarget?: string;
 }
 
-/** 尽力回滚：已搬目标逆序搬回/弃置（失败仅诊断，绝不静默成功），随后整条移除条目目录。 */
+/** 尽力回滚：已搬目标逆序搬回/重建链接/弃置（失败仅诊断，绝不静默成功），随后整条移除条目目录。 */
 function rollbackEntryDir(entryDir: string, moved: MovedTarget[]): void {
 	for (const m of [...moved].reverse()) {
 		try {
 			if (m.kind === "move-back") fs.renameSync(m.payloadPath, m.originalPath);
-			else fs.rmSync(m.payloadPath, { force: true });
+			else if (m.kind === "restore-symlink" && m.linkTarget !== undefined) {
+				if (fs.lstatSync(m.originalPath, { throwIfNoEntry: false }) === undefined) {
+					fs.symlinkSync(m.linkTarget, m.originalPath);
+				}
+				fs.rmSync(m.payloadPath, { force: true });
+			} else fs.rmSync(m.payloadPath, { force: true });
 		} catch (err) {
 			log.warn(`[trash] 回滚失败（目标可能残留在 payload）: ${m.originalPath} · ${(err as Error).message}`);
 		}
@@ -303,7 +309,7 @@ function captureTargetIntoEntry(targetAbsPath: string, entryDir: string, relInsi
 		fs.unlinkSync(targetAbsPath);
 		return {
 			target: { originalPath: targetAbsPath, kind: "symlink", size: st.size, mode: st.mode & 0o777, relInside: `${relInside}.link`, sha256: hashFile(payloadPath) },
-			moved: { payloadPath, originalPath: targetAbsPath, kind: "discard" }, // 本体（文本）已在 payload；源端链接已 unlink——失败须搬回文本
+			moved: { payloadPath, originalPath: targetAbsPath, kind: "restore-symlink", linkTarget },
 		};
 	}
 	const payloadPath = path.join(entryDir, "payload", relInside);
@@ -445,14 +451,22 @@ export function snapshotAsTrashEntry(paths: string[], meta: { subject: string; o
 	try {
 		fs.mkdirSync(path.join(entryDir, "payload"), { recursive: true, mode: 0o700 });
 		let bytes = 0;
+		const usedRel = new Set<string>();
 		for (const p of paths) {
-			// relInside 先行计算并作为载荷落位单源（manifest 与 payload 结构一致——恢复按 relInside 围栏）
+			// relInside 先行计算并作为载荷落位单源（manifest 与 payload 结构一致——恢复按 relInside 围栏；
+			// 无 workspaceRoot 时多目标同名不同目录通过序号前缀防载荷覆盖）。
 			const realRoot = meta.workspaceRoot ? safeRealRoot(meta.workspaceRoot) : undefined;
 			let relInside = path.basename(p);
 			if (realRoot) {
 				const rel = path.relative(realRoot, path.resolve(p));
 				if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) relInside = rel;
 			}
+			if (usedRel.has(relInside)) {
+				let seq = 1;
+				while (usedRel.has(`${seq}-${relInside}`)) seq += 1;
+				relInside = `${seq}-${relInside}`;
+			}
+			usedRel.add(relInside);
 			const { target, moved: m } = captureTargetIntoEntry(p, entryDir, relInside, opts);
 			targets.push({ ...target, workspaceRoot: meta.workspaceRoot });
 			moved.push(m);
@@ -476,12 +490,20 @@ export function snapshotAsTrashEntry(paths: string[], meta: { subject: string; o
 	} catch (err) {
 		// BR-011 A1：已成功条目逆序搬回（move-back 语义；copy 语义载荷弃置——源端本就未动或须搬回）
 		for (const m of [...moved].reverse()) {
-			if (m.kind === "discard") {
+			if (m.kind === "restore-symlink" && m.linkTarget !== undefined) {
+				try {
+					if (fs.lstatSync(m.originalPath, { throwIfNoEntry: false }) === undefined) {
+						fs.symlinkSync(m.linkTarget, m.originalPath);
+					}
+					fs.rmSync(m.payloadPath, { force: true });
+				} catch (rollErr) {
+					log.warn(`[trash] 快照符号链接回滚失败: ${m.originalPath} · ${(rollErr as Error).message}`);
+				}
+			} else if (m.kind === "discard") {
 				// 源端已被 unlink 的快照载荷按 move-back 处理（源端不在 = 载荷搬回原位）
 				const srcGone = fs.statSync(m.originalPath, { throwIfNoEntry: false }) === undefined;
 				try {
-					if (srcGone && fs.statSync(m.payloadPath, { throwIfNoEntry: false })?.isDirectory()) fs.renameSync(m.payloadPath, m.originalPath);
-					else if (srcGone) fs.renameSync(m.payloadPath, m.originalPath);
+					if (srcGone) fs.renameSync(m.payloadPath, m.originalPath);
 					else fs.rmSync(m.payloadPath, { force: true });
 				} catch (rollErr) {
 					log.warn(`[trash] 快照回滚失败: ${m.originalPath} · ${(rollErr as Error).message}`);

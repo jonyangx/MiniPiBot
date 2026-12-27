@@ -112,14 +112,14 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 				} },
 			{ id: "minipibot/delegate_task", name: "delegate_task", group: "agents", exposure: "direct", summary: "有界子任务委派（spawn/list/steer/stop/continue）" },
 			{ id: "minipibot/task_panel", name: "task_panel", group: "interaction", exposure: "direct", summary: "私有任务面板（生命周期/评审/附件/周期到期动作）" },
-			// ---- BRD-008 C 批（readiness 门缺省 disabled → 目录 missing_dependency 缺省面）----
-			{ id: "minipibot/browser", name: "browser", group: "coding", exposure: "direct", summary: "远端浏览器（导航/交互/截图/上传下载）",
+			// ---- BRD-008 C 批（readiness 门缺省 disabled → 目录 missing_dependency 缺省面；P2 统一 deferred）----
+			{ id: "minipibot/browser", name: "browser", group: "coding", exposure: "deferred", summary: "远端浏览器（导航/交互/截图/上传下载）",
 				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: browserReadiness(readBrowserConfig(config.stateDir)).reason, missingDependency: "browser.enabled=true + endpoint" } },
-			{ id: "minipibot/browser_vault", name: "browser_vault", group: "coding", exposure: "direct", summary: "浏览器凭据按引用管理",
+			{ id: "minipibot/browser_vault", name: "browser_vault", group: "coding", exposure: "deferred", summary: "浏览器凭据按引用管理",
 				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: "browser 未启用" } },
-			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "direct", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
+			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "deferred", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
 				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
-			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（图片生成/编辑/换背景/视觉/语音——计费缺省 disabled 三 0）",
+			{ id: "minipibot/media", name: "media", group: "operations", exposure: "deferred", summary: "媒体（图片生成/编辑/换背景/视觉/语音——计费缺省 disabled 三 0）",
 				check: () => {
 					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
 					const images = resolveImagesMediaProvider(config);
@@ -127,9 +127,9 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 					const cfg = effectiveMediaConfig(config);
 					return mediaReadiness(cfg, providers).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: mediaReadiness(cfg, providers).reason, missingDependency: "media.enabled=true" };
 				} },
-			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "direct", summary: "连接器（服务目录+主体授权层—— grants 分账）",
+			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "deferred", summary: "连接器（服务目录+主体授权层—— grants 分账）",
 				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
-			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "direct", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
+			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "deferred", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
 			// BRD-037 根治层：orca-ide CLI 受管入口（数据根/桥句柄/引号宿主化；--wait 拒收）。
 			{ id: "minipibot/orca_exec", name: "orca_exec", group: "agents", exposure: "direct", summary: "Orca 编排 CLI（自动注入数据根与桥句柄；查询直跑/编排变更 privileged）" },
 		]);
@@ -605,6 +605,7 @@ export async function createChatResource(
 						overview: (chatKey) => experienceCoordinator.renderOverview(chatKey, workspace.root(), experienceStore),
 						accept: (chatKey, idOrIndex, editedText) => experienceCoordinator.accept(chatKey, idOrIndex, editedText),
 						reject: (chatKey, idOrIndex) => experienceCoordinator.reject(chatKey, idOrIndex),
+						update: (chatKey, idOrIndex, editedText) => experienceStore.update(workspace.root(), chatKey, idOrIndex, editedText),
 						forget: (chatKey, idOrIndex) => experienceStore.remove(workspace.root(), chatKey, idOrIndex),
 					} : undefined,
 				} : undefined,
@@ -739,10 +740,19 @@ async function dispatchCodingTaskCommand(
 					gate: deps.bashGate, chatKey, authorize: deps.authorize, budgetMs: deps.config.codingTimeoutMs,
 				}, selection);
 				const summary = renderVerifyReceiptSummary({ acceptance: report.acceptance, verify: report });
+				const nextStatus = report.acceptance === "verified" && (record.status === "paused" || record.status === "failed")
+					? "completed" : record.status;
 				store.finish(record, {
-					status: record.status,
+					status: nextStatus,
 					verification: summary,
-					acceptance: { status: report.acceptance, callId: report.callId, setDigest: selection.setDigest, digest: report.digest, checksRequired: true },
+					acceptance: {
+						status: report.acceptance,
+						callId: report.callId,
+						setDigest: selection.setDigest,
+						digest: report.digest,
+						checksRequired: true,
+						...(flags.confirm ? { validatorsConfirmedAt: Date.now() } : record.acceptance?.validatorsConfirmedAt ? { validatorsConfirmedAt: record.acceptance.validatorsConfirmedAt } : {}),
+					},
 				});
 				return `${scopeLine}\n\n${summary}`;
 			});

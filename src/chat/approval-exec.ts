@@ -186,7 +186,7 @@ export async function executePending(
 					raw = trashReply ?? await options.executeCoding(command, pending.snapshot, pending.waiter?.signal, pending.chatKey);
 				} finally {
 					// A command can change files before returning an error or being interrupted.
-					if (undoId && !options.undo?.complete(undoId)) undoId = undefined;
+					if (undoId && !options.undo?.complete(undoId, { alreadyTrashed: Boolean(trashReply && trashReply.exitCode === 0) })) undoId = undefined;
 				}
 			}
 		} else {

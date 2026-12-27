@@ -50,6 +50,7 @@ export interface CodingAccess {
 		overview(chatKey: string): string;
 		accept(chatKey: string, idOrIndex: string, editedText?: string): string;
 		reject(chatKey: string, idOrIndex: string): string;
+		update?(chatKey: string, idOrIndex: string, editedText: string): string;
 		forget(chatKey: string, idOrIndex: string): string;
 	};
 }

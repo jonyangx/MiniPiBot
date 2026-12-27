@@ -475,7 +475,9 @@ export function startOrcaBridge(opts: {
 			if (!handle || stopped) return "桥句柄不可用，请查 /orca status。";
 			const inbox = await run(["orchestration", "inbox", "--json", "--full", "--limit", "200"]);
 			const row = inbox.ok ? extractMessages(inbox.json).find(r => r.id === ask.msgId && !r.handled && !rowRecipient(r).startsWith("dispatch:")) : undefined;
-			if (!row || !isActionMail(row) || !state.pendingAsks?.includes(ask) || stopped) return "事项已处理或无法核实，请查 /orca status。";
+			if (!row || !isActionMail(row) || !state.pendingAsks?.includes(ask) || stopped) {
+				return "事项已处理或无法核实，请查 /orca status。";
+			}
 			const payload = parseMailPayload(row.payload) ?? {};
 			const gate = pickStr(payload, ["gateId", "gate_id"]);
 			const dispatch = payloadDispatchId(row);
