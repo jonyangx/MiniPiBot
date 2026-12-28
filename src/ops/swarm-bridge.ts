@@ -34,6 +34,7 @@ import { scrubTaskText } from "./task-notify.ts";
 const STATE_FILE = "swarm-bridge.json";
 const MAX_LEDGER_ENTRIES = 256;
 const MAX_OUTPUT_BYTES = 20_000;
+const DEFAULT_ARTIFACT_THRESHOLD_BYTES = 64 * 1024;
 const TASK_PAYLOAD_SCHEMA = "botswarm.task/v1";
 const SWARM_PROTOCOL_VERSION = "2.1";
 const INITIAL_RECONNECT_MS = 1_000;
@@ -67,6 +68,15 @@ export interface SwarmTaskPayload {
 	approvalPolicy?: "deny" | "local-admin-only";
 }
 
+export interface SwarmAckUsage {
+	provider?: string;
+	model?: string;
+	tokens?: number;
+	costUsd?: number;
+	elapsedMs?: number;
+	billingSource?: "provider" | "estimated";
+}
+
 export interface SwarmCachedAck {
 	output: string;
 	outcome: string;
@@ -74,6 +84,8 @@ export interface SwarmCachedAck {
 	idempotencyKey?: string;
 	correlationId?: string;
 	consensus?: { agree: boolean; note?: string };
+	evidence?: string[];
+	usage?: SwarmAckUsage;
 }
 
 export interface SwarmLedgerEntry {
@@ -253,12 +265,40 @@ export function readSwarmBridgeState(stateDir: string): SwarmBridgeState {
 	return { version: 1, ledger: ledger.slice(-MAX_LEDGER_ENTRIES) };
 }
 
+export interface SwarmApprovalRequest {
+	namespace: string;
+	messageId: string;
+	taskId?: string;
+	approvalRef: string;
+	mode: string;
+	skill?: string;
+	summary: string;
+	signal: AbortSignal;
+}
+
+export interface SwarmArtifactUploadRequest {
+	namespace: string;
+	name: string;
+	content: string;
+	sha256: string;
+	token: string;
+	wsUrl: string;
+}
+
 export interface StartSwarmBridgeOptions {
 	config: AppConfig;
 	appVersion: string;
 	scriptGuards: Pick<ShellScriptOptions, "sensitivePatterns" | "hardDeny">;
 	/** 无工具、无记忆、不继承管理员会话的一次性 LLM 提问函数。 */
 	oneShot: (prompt: string, signal?: AbortSignal) => Promise<string>;
+	/** BRD-053 R5 (M2)：本地管理员审批桥接（禁止接受 hub 远程代批指令）。 */
+	requestApproval?: (req: SwarmApprovalRequest) => Promise<"approved" | "denied" | "timeout">;
+	/** BRD-053 R7 (M2)：大输出工件上传阈值（默认 64KiB）。 */
+	artifactThresholdBytes?: number;
+	/** 可选测试注入：自定义工件上传实现（默认走 fetch POST /api/namespaces/:ns/artifacts）。 */
+	uploadArtifact?: (req: SwarmArtifactUploadRequest) => Promise<{ id: string; sha256: string }>;
+	/** BRD-053 R7 (M2)：本地用量采集回调（可接入 SessionIndexStore / 监控）。 */
+	onUsage?: (entry: { namespace: string; messageId: string; taskId?: string; correlationId?: string; usage: SwarmAckUsage }) => void;
 	/** 可选测试注入：自定义 WebSocket 构造函数。 */
 	wsFactory?: (url: string) => SwarmSocketLike;
 	/** 可选测试注入：覆盖 python/shell 脚本执行器。 */
@@ -268,6 +308,40 @@ export interface StartSwarmBridgeOptions {
 	verifyPin?: typeof verifySwarmTofuPin;
 	/** 可选测试注入：覆盖初始重连退避。 */
 	initialReconnectMs?: number;
+}
+
+/** 将 ws(s)://... 网关地址派生为 http(s)://origin 基址。 */
+export function swarmHttpBaseUrl(wsUrl: string): string {
+	const parsed = new URL(wsUrl);
+	const proto = parsed.protocol === "wss:" ? "https:" : "http:";
+	return `${proto}//${parsed.host}`;
+}
+
+/** BRD-053 R7 (M2)：默认工件上传实现（Node 内置 fetch + sha256 双向核对）。 */
+export async function defaultUploadSwarmArtifact(req: SwarmArtifactUploadRequest): Promise<{ id: string; sha256: string }> {
+	const base = swarmHttpBaseUrl(req.wsUrl);
+	const url = `${base}/api/namespaces/${encodeURIComponent(req.namespace)}/artifacts`;
+	const res = await fetch(url, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: `Bearer ${req.token}`,
+		},
+		body: JSON.stringify({
+			name: req.name,
+			content: req.content,
+			mimeType: "text/plain; charset=utf-8",
+			encoding: "utf8",
+		}),
+		signal: AbortSignal.timeout(30_000),
+	});
+	if (!res.ok) throw new Error(`artifact upload HTTP ${res.status}`);
+	const data = await res.json() as { id?: unknown; sha256?: unknown };
+	if (typeof data.id !== "string" || !data.id) throw new Error("artifact response missing id");
+	if (typeof data.sha256 !== "string" || data.sha256 !== req.sha256) {
+		throw new Error(`artifact sha256 mismatch (local=${req.sha256.slice(0, 12)}, remote=${String(data.sha256 ?? "").slice(0, 12)})`);
+	}
+	return { id: data.id, sha256: data.sha256 };
 }
 
 export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHandle | null {
@@ -324,6 +398,8 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 	};
 	const runPython = opts.runPython ?? executePythonSkillScript;
 	const runShell = opts.runShell ?? executeShellScript;
+	const uploadArtifact = opts.uploadArtifact ?? defaultUploadSwarmArtifact;
+	const artifactThresholdBytes = opts.artifactThresholdBytes ?? DEFAULT_ARTIFACT_THRESHOLD_BYTES;
 	const wsFactory = opts.wsFactory ?? ((url: string) => new WebSocket(url) as unknown as SwarmSocketLike);
 	const verifyPin = opts.verifyPin ?? verifySwarmTofuPin;
 
@@ -359,15 +435,18 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 		...(ack.idempotencyKey ? { idempotencyKey: ack.idempotencyKey } : {}),
 		...(ack.correlationId ? { correlationId: ack.correlationId } : {}),
 		...(ack.consensus ? { consensus: ack.consensus } : {}),
+		...(ack.evidence?.length ? { evidence: ack.evidence } : {}),
+		...(ack.usage ? { usage: ack.usage } : {}),
 	});
 
-	const sendProgress = (namespace: string, messageId: string, phase: "accepted" | "running" | "waiting_approval" | "waiting_clarify" | "verifying", extra: { taskId?: string; summary?: string; elapsedMs?: number } = {}): boolean => sendJson({
+	const sendProgress = (namespace: string, messageId: string, phase: "accepted" | "running" | "waiting_approval" | "waiting_clarify" | "verifying", extra: { taskId?: string; summary?: string; approvalRef?: string; elapsedMs?: number } = {}): boolean => sendJson({
 		type: "progress",
 		namespace,
 		messageId,
 		phase,
 		...(extra.taskId ? { taskId: extra.taskId } : {}),
 		...(extra.summary ? { summary: sanitizeOutput(extra.summary).slice(0, 300) } : {}),
+		...(extra.approvalRef ? { approvalRef: extra.approvalRef.slice(0, 128) } : {}),
 		...(extra.elapsedMs !== undefined ? { elapsedMs: extra.elapsedMs } : {}),
 	});
 
@@ -397,11 +476,59 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 	const finishRun = (entry: SwarmLedgerEntry, ack: SwarmCachedAck): void => {
 		entry.status = "done";
 		entry.finishedAt = Date.now();
-		entry.ack = { ...ack, output: sanitizeOutput(ack.output) };
+		const elapsedMs = Math.max(0, entry.finishedAt - entry.startedAt);
+		const usage: SwarmAckUsage = ack.usage
+			? { ...ack.usage, elapsedMs: ack.usage.elapsedMs ?? elapsedMs }
+			: {
+				elapsedMs,
+				provider: opts.config.modelProvider,
+				model: opts.config.modelId,
+				billingSource: "estimated",
+			};
+		entry.ack = { ...ack, output: sanitizeOutput(ack.output), usage };
 		ledgerMap.set(entry.key, entry);
 		persistState();
 		activeRuns.delete(entry.key);
+		if (opts.onUsage) {
+			try {
+				opts.onUsage({
+					namespace: entry.namespace,
+					messageId: entry.messageId,
+					...(entry.taskId ? { taskId: entry.taskId } : {}),
+					...(ack.correlationId ? { correlationId: ack.correlationId } : {}),
+					usage,
+				});
+			} catch { /* fail-open */ }
+		}
 		sendAck(entry.namespace, entry.messageId, entry.ack);
+	};
+
+	/** BRD-053 R7 (M2)：脱敏后若超阈值则上传为 artifact（含 sha256 双向核对），ack 仅携带 evidence id 与摘要。 */
+	const prepareOutputAndEvidence = async (namespace: string, messageId: string, rawOutput: string): Promise<{ output: string; evidence?: string[] }> => {
+		const sanitizedFull = scrubTaskText(redactText(rawOutput || "(no output)"));
+		if (Buffer.byteLength(sanitizedFull, "utf8") <= artifactThresholdBytes) {
+			return { output: clipUtf8(sanitizedFull, MAX_OUTPUT_BYTES) };
+		}
+		const sha256 = createHash("sha256").update(sanitizedFull, "utf8").digest("hex");
+		const name = `swarm-${messageId.slice(0, 12)}.txt`;
+		try {
+			const uploaded = await uploadArtifact({
+				namespace,
+				name,
+				content: sanitizedFull,
+				sha256,
+				token: cfg.token,
+				wsUrl: cfg.url,
+			});
+			const preview = clipUtf8(sanitizedFull, Math.min(4_000, MAX_OUTPUT_BYTES));
+			return {
+				output: `${preview}\n\n[完整输出已上传为工件 ${uploaded.id}，sha256:${uploaded.sha256.slice(0, 12)}]`,
+				evidence: [uploaded.id],
+			};
+		} catch (err) {
+			log.warn("[swarm-bridge] 工件上传失败，降级为截断摘要:", (err as Error).message);
+			return { output: `${clipUtf8(sanitizedFull, MAX_OUTPUT_BYTES - 64)}\n[artifact upload failed]` };
+		}
 	};
 
 	const executeTask = async (
@@ -421,6 +548,41 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 		}
 		if (payload?.mode === "readonly-diag" && cfg.trustMode === "solidified-only") {
 			return { output: "策略拒绝：当前节点 trustMode=solidified-only，未开放 readonly-diag", outcome: "rejected_policy", errorCode: "rejected_policy", ...baseMeta };
+		}
+
+		// BRD-053 R5 (M2)：需要本地管理员审批的任务走 waiting_approval 挂起，绝不接受远程代批。
+		const needsLocalApproval = payload?.approvalPolicy === "local-admin-only"
+			|| (cfg.trustMode === "local-admin-approval" && payload?.mode === "readonly-diag");
+		if (needsLocalApproval) {
+			if (cfg.trustMode !== "local-admin-approval" || !opts.requestApproval) {
+				return { output: "策略拒绝：当前节点未启用 local-admin-approval 本地审批桥", outcome: "rejected_policy", errorCode: "rejected_policy", ...baseMeta };
+			}
+			const approvalRef = `sw-${record.id.slice(0, 12)}`;
+			sendProgress(record.namespace, record.id, "waiting_approval", {
+				taskId: payload?.taskId ?? record.taskId,
+				approvalRef,
+				summary: "等待执行节点本地管理员审批",
+			});
+			const verdict = await opts.requestApproval({
+				namespace: record.namespace,
+				messageId: record.id,
+				taskId: payload?.taskId ?? record.taskId,
+				approvalRef,
+				mode: payload?.mode ?? "prompt",
+				...(payload?.skill ? { skill: payload.skill } : {}),
+				summary: sanitizeOutput(payload?.originText ?? payload?.instruction ?? record.input ?? "").slice(0, 400),
+				signal,
+			});
+			if (signal.aborted) {
+				return { output: "任务在等待本地审批期间被取消", outcome: "cancelled", errorCode: "cancelled", ...baseMeta };
+			}
+			if (verdict === "denied") {
+				return { output: "本地管理员已拒绝该跨节点任务", outcome: "rejected_policy", errorCode: "rejected_policy", ...baseMeta };
+			}
+			if (verdict === "timeout") {
+				return { output: "等待本地管理员审批超时", outcome: "timeout", errorCode: "timeout", ...baseMeta };
+			}
+			sendProgress(record.namespace, record.id, "running", { taskId: payload?.taskId ?? record.taskId, summary: "本地审批通过，开始执行" });
 		}
 
 		if (payload?.mode === "skill-exec") {
@@ -453,7 +615,10 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 					}
 					res = await runShell(scriptOpts, cap.script ?? "", signal);
 				}
-				if (res.status === "ok") return { output: res.text, outcome: "ok", errorCode: "ok", ...baseMeta };
+				if (res.status === "ok") {
+					const packed = await prepareOutputAndEvidence(record.namespace, record.id, res.text);
+					return { output: packed.output, ...(packed.evidence ? { evidence: packed.evidence } : {}), outcome: "ok", errorCode: "ok", ...baseMeta };
+				}
 				if (res.status === "cancelled") return { output: res.text, outcome: "cancelled", errorCode: "cancelled", ...baseMeta };
 				if (res.status === "timeout") return { output: res.text, outcome: "timeout", errorCode: "timeout", ...baseMeta };
 				if (res.status === "rejected") return { output: res.text, outcome: "rejected_policy", errorCode: "rejected_policy", ...baseMeta };
@@ -467,7 +632,8 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 				...(payload.originText ? [wrapUntrusted("用户原话", payload.originText)] : []),
 			].join("\n\n");
 			const text = await opts.oneShot(prompt, signal);
-			return { output: text, outcome: "ok", errorCode: "ok", ...baseMeta };
+			const packed = await prepareOutputAndEvidence(record.namespace, record.id, text);
+			return { output: packed.output, ...(packed.evidence ? { evidence: packed.evidence } : {}), outcome: "ok", errorCode: "ok", ...baseMeta };
 		}
 
 		// prompt / readonly-diag / legacy 纯文本 @mention：一律无工具、无记忆、不可信数据边界
@@ -479,7 +645,8 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 			...(!payload?.instruction && record.input ? [wrapUntrusted("来信内容", record.input)] : []),
 		].join("\n\n");
 		const text = await opts.oneShot(prompt, signal);
-		return { output: text, outcome: "ok", errorCode: "ok", ...baseMeta };
+		const packed = await prepareOutputAndEvidence(record.namespace, record.id, text);
+		return { output: packed.output, ...(packed.evidence ? { evidence: packed.evidence } : {}), outcome: "ok", errorCode: "ok", ...baseMeta };
 	};
 
 	const handleMessageRecord = (rawRecord: unknown): void => {

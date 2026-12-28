@@ -418,11 +418,37 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	else if (config.ease.bridgeEnabled && !easeNotifyChatid) log.warn("[ease-bridge] 未配置推送目标（ease.bridgeNotifyChatid / WECOM_NOTIFY_CHATID），提醒卡无法送达");
 
 	// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；独立于企微通道，受限执行上下文无工具无记忆）。
+	// M2：local-admin-approval 模式下经本地企微审批门控（authorizationOnly），绝不接收 hub 远程代批。
+	const swarmApprovalUser = config.wecom.notifyChatid.trim();
 	const swarmBridge = startSwarmBridge({
 		config,
 		appVersion,
 		scriptGuards,
 		oneShot: createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs, workload: "background" }),
+		requestApproval: config.swarm.trustMode === "local-admin-approval" && client && approvalGate && swarmApprovalUser && config.wecom.botId
+			? async (req) => {
+				const chatKey = `${config.wecom.botId}:u:${swarmApprovalUser}`;
+				const outcome = await approvalGate.requestAndWait(
+					{ chatKey, fromUserid: swarmApprovalUser, isGroup: false },
+					`swarm:${req.namespace} mode=${req.mode}${req.skill ? ` skill=${req.skill}` : ""} ref=${req.approvalRef}`,
+					{
+						why: `来自 bot-swarm-dsh 的跨节点任务请求（${req.namespace}/${req.taskId ?? req.messageId}）：${req.summary}`,
+						authorizationOnly: true,
+						signal: req.signal,
+					},
+				);
+				if (outcome.status === "granted" || outcome.status === "approved") return "approved";
+				if (outcome.status === "expired") return "timeout";
+				return "denied";
+			}
+			: undefined,
+		onUsage: (entry) => {
+			sessionIndex.recordUsage(
+				`swarm:${config.swarm.botName}:${entry.namespace}`,
+				{ tokens: entry.usage.tokens ?? 0, cost: entry.usage.costUsd ?? 0 },
+				entry.usage.model,
+			);
+		},
 	});
 
 	// BRD-040 R1 + R6：`/code` 实时在途注册表 + 按需心跳/静默监控（无在途零 timer）。

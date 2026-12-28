@@ -367,3 +367,192 @@ test("BRD-053 M1 bridge: startup recovery marks running entry interrupted with n
 		fs.rmSync(stateDir, { recursive: true, force: true });
 	}
 });
+
+test("BRD-053 M2 bridge: local-admin-approval waiting_approval, denied, timeout, and cancel during wait", async () => {
+	const stateDir = makeTempStateDir("mpb-swarm-apr-");
+	try {
+		let fake!: FakeSocket;
+		let verdictQueue: Array<"approved" | "denied" | "timeout" | "block"> = ["approved", "denied", "timeout", "block"];
+		let oneShotCalls = 0;
+		const cfg = withEnv({
+			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_SWARM_ENABLED: "1",
+			MINIPIBOT_SWARM_URL: "ws://127.0.0.1:24555/ws",
+			MINIPIBOT_SWARM_BOT_NAME: "pi-1",
+			MINIPIBOT_SWARM_TOKEN: "tok-1",
+			MINIPIBOT_SWARM_TRUST_MODE: "local-admin-approval",
+			MINIPIBOT_SWARM_MAX_CONCURRENT: "1",
+		}, () => loadConfig());
+
+		const handle = startSwarmBridge({
+			config: cfg,
+			appVersion: "1.1.5",
+			scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+			wsFactory: () => {
+				fake = new FakeSocket();
+				return fake;
+			},
+			requestApproval: async (req) => {
+				const next = verdictQueue.shift() ?? "denied";
+				if (next === "block") {
+					await new Promise<void>((_, reject) => req.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+				}
+				return next as "approved" | "denied" | "timeout";
+			},
+			oneShot: async () => {
+				oneShotCalls += 1;
+				return "diag ok";
+			},
+		});
+		assert.ok(handle);
+		fake.emitOpen();
+		fake.emitJson({ type: "welcome", bot: "pi-1", namespaces: ["ops"], serverTime: Date.now(), protocolVersion: "2.1" });
+
+		// 1) Approved path emits waiting_approval -> running -> ok
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-ok",
+				namespace: "ops",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-ok", attemptId: "a-1", idempotencyKey: "k-ok", mode: "readonly-diag", instruction: "check" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-ok"), "m-ok ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-ok")?.errorCode, "ok");
+		assert.ok(fake.sent.some((m) => m.type === "progress" && m.messageId === "m-ok" && m.phase === "waiting_approval"));
+		assert.ok(fake.sent.some((m) => m.type === "progress" && m.messageId === "m-ok" && m.phase === "running"));
+		assert.equal(oneShotCalls, 1);
+
+		// 2) Denied -> rejected_policy (0 model calls)
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-deny",
+				namespace: "ops",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-d", attemptId: "a-1", idempotencyKey: "k-d", mode: "readonly-diag", instruction: "check" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-deny"), "m-deny ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-deny")?.errorCode, "rejected_policy");
+		assert.equal(oneShotCalls, 1);
+
+		// 3) Timeout -> timeout (0 model calls)
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-to",
+				namespace: "ops",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-to", attemptId: "a-1", idempotencyKey: "k-to", mode: "readonly-diag", instruction: "check" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-to"), "m-to ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-to")?.errorCode, "timeout");
+		assert.equal(oneShotCalls, 1);
+
+		// 4) Cancel while waiting_approval -> cancelled (0 model calls)
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-can",
+				namespace: "ops",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-c", attemptId: "a-1", idempotencyKey: "k-c", mode: "readonly-diag", instruction: "check" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "progress" && m.messageId === "m-can" && m.phase === "waiting_approval"), "m-can waiting");
+		fake.emitJson({ type: "cancel", namespace: "ops", messageId: "m-can", taskId: "t-c", reason: "hub cancel" });
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-can"), "m-can ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-can")?.errorCode, "cancelled");
+		assert.equal(oneShotCalls, 1);
+
+		handle.stop();
+	} finally {
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-053 M2 bridge: large output uploads redacted artifact with sha256, attaches evidence, reports usage, and falls back on error", async () => {
+	const stateDir = makeTempStateDir("mpb-swarm-art-");
+	try {
+		let fake!: FakeSocket;
+		let uploadedPayload = "";
+		let uploadedSha = "";
+		let failNextUpload = false;
+		const usageEvents: Array<{ messageId: string; elapsedMs?: number }> = [];
+		const secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+		const cfg = withEnv({
+			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_SWARM_ENABLED: "1",
+			MINIPIBOT_SWARM_URL: "ws://127.0.0.1:24555/ws",
+			MINIPIBOT_SWARM_BOT_NAME: "pi-1",
+			MINIPIBOT_SWARM_TOKEN: "tok-1",
+		}, () => loadConfig());
+
+		const handle = startSwarmBridge({
+			config: cfg,
+			appVersion: "1.1.5",
+			scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+			artifactThresholdBytes: 1024,
+			wsFactory: () => {
+				fake = new FakeSocket();
+				return fake;
+			},
+			uploadArtifact: async (req) => {
+				if (failNextUpload) throw new Error("hub 503");
+				uploadedPayload = req.content;
+				uploadedSha = req.sha256;
+				return { id: "art-uuid-1", sha256: req.sha256 };
+			},
+			onUsage: (e) => {
+				usageEvents.push({ messageId: e.messageId, elapsedMs: e.usage.elapsedMs });
+			},
+			oneShot: async () => `token=${secret}\n${"L".repeat(2048)}`,
+		});
+		assert.ok(handle);
+		fake.emitOpen();
+		fake.emitJson({ type: "welcome", bot: "pi-1", namespaces: ["ops"], serverTime: Date.now(), protocolVersion: "2.1" });
+
+		// 1) Upload succeeds, secret redacted from BOTH artifact and inline ack
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-big",
+				namespace: "ops",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-big", attemptId: "a-1", idempotencyKey: "k-big", correlationId: "corr-1", mode: "prompt", instruction: "dump" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-big"), "m-big ack");
+		const bigAck = fake.sent.find((m) => m.type === "ack" && m.messageId === "m-big")!;
+		assert.deepEqual(bigAck.evidence, ["art-uuid-1"]);
+		assert.ok(!String(bigAck.output).includes(secret), "secret leaked into ack.output");
+		assert.ok(!uploadedPayload.includes(secret), "secret leaked into uploaded artifact");
+		assert.equal(uploadedSha, createHash("sha256").update(uploadedPayload, "utf8").digest("hex"));
+		assert.equal((bigAck.usage as { billingSource?: string })?.billingSource, "estimated");
+		assert.ok(usageEvents.some((u) => u.messageId === "m-big" && typeof u.elapsedMs === "number"));
+
+		// 2) Upload fails -> falls back to truncated inline output without throwing
+		failNextUpload = true;
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-big-fail",
+				namespace: "ops",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-bf", attemptId: "a-1", idempotencyKey: "k-bf", mode: "prompt", instruction: "dump" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-big-fail"), "m-big-fail ack");
+		const failAck = fake.sent.find((m) => m.type === "ack" && m.messageId === "m-big-fail")!;
+		assert.equal(failAck.errorCode, "ok");
+		assert.equal(failAck.evidence, undefined);
+		assert.match(String(failAck.output), /artifact upload failed/);
+
+		handle.stop();
+	} finally {
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	}
+});
