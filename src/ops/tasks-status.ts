@@ -22,22 +22,24 @@ import type { ShellTaskRecord } from "../chat/shell-task.ts";
 import { redactText } from "../infra/redact.ts";
 import { channelTag, ICON } from "../chat/ui.ts";
 import { readBridgeState } from "./orca-bridge.ts";
+import { readSwarmBridgeState, type SwarmBridgeStatus } from "./swarm-bridge.ts";
 import { scrubTaskText } from "./task-notify.ts";
 import type { OrcaTrackedTask } from "./orca-tracker.ts";
 
 /* ---------------- 类型 ---------------- */
 
-export type TaskDomain = "coding" | "shell" | "orca" | "workflow" | "jobs";
+export type TaskDomain = "coding" | "shell" | "orca" | "swarm" | "workflow" | "jobs";
 
 /** 各域数据源窄接口（serve 注入既有单点现读；测试注入 fake——纯函数聚合零副作用）。 */
 export interface TasksStatusDeps {
 	history?: import("./task-history.ts").TaskHistory;
 	workflowRuns?: () => import("./workflow-runs.ts").WorkflowRun[];
-	config: Pick<AppConfig, "stateDir" | "orca" | "wecom" | "task">;
+	config: Pick<AppConfig, "stateDir" | "orca" | "wecom" | "task"> & Partial<Pick<AppConfig, "swarm">>;
 	coding?: { listAll(): ActiveCodingTask[] };
 	/** 任务记录在途项（status running/paused 未结束）；与 tracker 去重后并入编码域。 */
 	codingRecords?: { listInFlight(): CodingTaskRecord[] };
 	shell?: { listInFlight(): ShellTaskRecord[] };
+	swarm?: { status(): SwarmBridgeStatus };
 	workflow?: { overview(): WorkflowTaskOverview };
 	jobs?: { status(): CronJobStatus[] };
 }
@@ -77,7 +79,7 @@ export function parseTasksCommand(text: string): { kind: "overview" } | { kind: 
 	if (!rest) return { kind: "overview" };
 	if (/^(recent|failed|missed|show)\b/.test(rest)) return { kind: "help" };
 	if (!/^[a-z]+$/.test(rest)) return null;
-	if (rest === "coding" || rest === "shell" || rest === "orca" || rest === "workflow" || rest === "jobs") {
+	if (rest === "coding" || rest === "shell" || rest === "orca" || rest === "swarm" || rest === "workflow" || rest === "jobs") {
 		return { kind: "domain", domain: rest };
 	}
 	return null;
@@ -105,20 +107,21 @@ const DOMAIN_BADGE: Record<TaskDomain, string> = {
 	coding: "编码",
 	shell: "shell",
 	orca: channelTag("orca"),
+	swarm: channelTag("swarm"),
 	workflow: "定时工作流",
 	jobs: "定时任务",
 };
 
-export const TASKS_USAGE = `用法：/tasks（五域在途总览）· /tasks <coding|shell|orca|workflow|jobs>（单域详情）
+export const TASKS_USAGE = `用法：/tasks（在途总览）· /tasks <coding|shell|orca|swarm|workflow|jobs>（单域详情）
 /tasks <recent|failed|missed> [页码] · /tasks show <任务ID>`;
 
-/* ---------------- 五域取数与渲染 ---------------- */
+/* ---------------- 六域取数与渲染 ---------------- */
 
-/** /tasks 无参：五域在途总览（五域区块恒展示 + 数据截至时刻；各域空态自行明示）。 */
+/** /tasks 无参：在途总览（各域区块恒展示 + 数据截至时刻；各域空态自行明示）。 */
 export function renderTasksOverview(deps: TasksStatusDeps, now = Date.now(), inboxCount = 0, panelLine?: string): string {
 	const lines: string[] = [`${ICON.status} 在途任务总览（数据截至 ${fmtAsOf(now)}）`];
 	if (inboxCount > 0) lines.push(`${ICON.alert} 当前有 ${inboxCount} 项待你裁决阻塞任务推进（发 /inbox 查看并处理）`);
-	for (const domain of ["coding", "shell", "orca", "workflow", "jobs"] as const) {
+	for (const domain of ["coding", "shell", "orca", "swarm", "workflow", "jobs"] as const) {
 		lines.push(`── ${DOMAIN_BADGE[domain]} ──`);
 		lines.push(renderDomainBlock(deps, domain, now));
 	}
@@ -171,6 +174,7 @@ function domainDesc(domain: TaskDomain): string {
 		case "coding": return "本机编码委派（/code）";
 		case "shell": return "Shell 运维任务（shell_task）";
 		case "orca": return "后台编排 worker";
+		case "swarm": return "bot-swarm-dsh 出站协同桥";
 		case "workflow": return "企微定时工作流";
 		case "jobs": return "本机定时任务（jobs.json）";
 	}
@@ -182,6 +186,7 @@ function renderDomainBlock(deps: TasksStatusDeps, domain: TaskDomain, now: numbe
 		case "coding": return renderCodingBlock(deps, now);
 		case "shell": return renderShellBlock(deps, now);
 		case "orca": return renderOrcaBlock(deps, now);
+		case "swarm": return renderSwarmBlock(deps, now);
 		case "workflow": return renderWorkflowBlock(deps, now);
 		case "jobs": return renderJobsBlock(deps, now);
 	}
@@ -251,6 +256,29 @@ function orcaRow(deps: TasksStatusDeps, t: OrcaTrackedTask, now: number, state: 
 		return fmtAsOf(best);
 	})();
 	return `• ${channelTag("orca", t.dispatchId.slice(0, 20))} ${labelOf(deps.config.stateDir, t.title ?? t.dispatchId.slice(0, 16), 40)} · 已运行 ${elapsedMin} 分钟 · 数据截至 ${asOf}`;
+}
+
+/* ---------------- swarm 域（BRD-053 R8） ---------------- */
+
+function renderSwarmBlock(deps: TasksStatusDeps, now: number): string {
+	if (!deps.config.swarm?.enabled) return `${ICON.info} 桥未启用（设 swarm.enabled=true 或 MINIPIBOT_SWARM_ENABLED=1 开启）。`;
+	const live = deps.swarm?.status();
+	if (live) {
+		const conn = live.connected ? "已连接" : "未连接";
+		const parts = [
+			`${channelTag("swarm")} ${deps.config.swarm.botName || "edge"} · ${conn}`,
+			`在途 ${live.inFlight}`,
+			`账本 ${live.ledgerSize}`,
+		];
+		if (live.pendingInterrupted > 0) parts.push(`待上报中断 ${live.pendingInterrupted}`);
+		if (live.lastError) parts.push(`最近错误：${labelOf(deps.config.stateDir, live.lastError, 48)}`);
+		const asOf = live.lastConnectedAt ? fmtAsOf(Date.parse(live.lastConnectedAt)) : fmtAsOf(now);
+		return `• ${parts.join(" · ")} · 数据截至 ${asOf}`;
+	}
+	const state = readSwarmBridgeState(deps.config.stateDir);
+	const running = state.ledger.filter((e) => e.status === "running").length;
+	const interrupted = state.ledger.filter((e) => e.status === "interrupted").length;
+	return `• ${channelTag("swarm")} ${deps.config.swarm.botName || "edge"} · 离线快照 · 账本 ${state.ledger.length}（running=${running}, interrupted=${interrupted}） · 数据截至 ${fmtAsOf(now)}`;
 }
 
 /* ---------------- workflow 域 ---------------- */

@@ -38,6 +38,7 @@ const LOADERS = {
 	skill: (): Promise<LoadedModule> => import("./commands/skill.ts"),
 	memory: (): Promise<LoadedModule> => import("./commands/memory.ts"),
 	gateway: (): Promise<LoadedModule> => import("./commands/gateway.ts"),
+	swarm: (): Promise<LoadedModule> => import("./commands/swarm.ts"),
 } as const;
 
 type LoaderKey = keyof typeof LOADERS;
@@ -95,6 +96,7 @@ export const COMMANDS: CliCommand[] = [
 	lazy("evolution", { name: "evolution", summary: "进化账本审计与回滚（BRD-012 同源 evolution.jsonl）", usage: "evolution [list [--limit N] | forget <id>]" }),
 	lazy("evolution", { name: "reflect", summary: "自修反思挂载点（status/list/show 只读；编排动作指引服务侧）", usage: "reflect [status | list | show <id>]" }),
 	lazy("gateway", { name: "gateway", summary: "对外服务网关：status（监听/名单/接入示例）· mcp-stdio（stdio↔loopback 转发薄壳）", usage: "gateway [status | mcp-stdio [--port <端口>] [--token <env 名>]]" }),
+	lazy("swarm", { name: "swarm", summary: "bot-swarm-dsh 出站协同桥状态与连通测试（BRD-053）", usage: "swarm <status|test> [--json]", options: [{ name: "--json", boolean: true, description: "输出结构化 JSON" }] }),
 	lazy("doctor", { name: "doctor", summary: "体检：环境/配置/服务/磁盘/日志/平台逐项诊断并给建议", usage: "[--fix] [--json]" }),
 	lazy("pi", { name: "pi", summary: "私有 Pi 运行时管理（SDK 与扩展安装/切换/卸载）", usage: "pi [list | install [npm:<包>|<本地.tgz|目录>...] | remove <包名>... | update [--extensions] | uninstall]" }),
 ];

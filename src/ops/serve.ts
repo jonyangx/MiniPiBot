@@ -587,6 +587,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		history: taskNotify.history,
 		workflowRuns: () => workflowManager.runStore.listRuns(),
 		shell: shellTaskStore,
+		...(swarmBridge ? { swarm: swarmBridge } : {}),
 		workflow: workflowManager,
 		jobs: scheduler,
 	};
