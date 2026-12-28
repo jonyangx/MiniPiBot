@@ -7,7 +7,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { CapabilityCatalog, createFileSkillResolver, fileSkillDescription } from "../../src/gateway/catalog.ts";
+import { CapabilityCatalog, createFileSkillResolver, exportSwarmCapabilities, fileSkillDescription, resolveCapabilityOutcome } from "../../src/gateway/catalog.ts";
+import { solidifyInstalledSkill } from "../../src/chat/skill-reflection.ts";
 import { fakeConfig } from "../helpers.ts";
 
 function calls() {
@@ -92,4 +93,49 @@ test("R3：变更感知——名单内 skill 更新后免重启生效（每次 r
 	assert.equal(catalog.resolve("digest")?.body, "新正文（更新后）", "免重启生效");
 	// 名单变更仍受配置边界控制（catalog 名单构造后固定）
 	assert.deepEqual(catalog.list(), ["digest"]);
+});
+
+test("BRD-053 R1：catalog 对齐 solidified 信任源、漂移返回 drift_detected、导出 Swarm 能力清单", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-cat-sol-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	const skillDir = path.join(dir, "skills", "ease-cli");
+	mkdirSync(path.join(skillDir, "scripts"), { recursive: true });
+	writeFileSync(
+		path.join(skillDir, "SKILL.md"),
+		"---\nname: ease-cli\ndescription: Ease 只读查询\ncli-bin: ease-cli\n---\n\n正文\n",
+	);
+	writeFileSync(path.join(skillDir, "scripts", "cli.py"), "print('ok')\n");
+	writeFileSync(path.join(skillDir, "scripts", "helper.py"), "X = 1\n");
+
+	// 固化并验证解析 + 导出能力快照。
+	const preview = solidifyInstalledSkill(config, "ease-cli");
+	assert.equal(preview.status, "preview");
+	const done = solidifyInstalledSkill(config, "ease-cli", { expectedHash: preview.scriptHash, authorizedBy: "bot:u:admin" });
+	assert.equal(done.status, "solidified");
+
+	const resolved = createFileSkillResolver(config)("ease-cli");
+	assert.equal(resolved?.kind, "script");
+	assert.equal(resolved?.authorization, "solidified");
+	assert.equal(resolved?.entry?.kind, "python");
+	assert.equal(resolved?.entry?.relative, "scripts/cli.py");
+
+	const snap = exportSwarmCapabilities(config, { skills: ["ease-cli", "missing"], agentVersion: "1.1.5", maxConcurrent: 2 });
+	assert.equal(snap.agentKind, "minipibot");
+	assert.equal(snap.maxConcurrent, 2);
+	assert.equal(snap.trustMode, "solidified-only");
+	assert.equal(snap.skills.length, 1);
+	assert.equal(snap.skills[0]?.argsSupported, true);
+	assert.deepEqual(snap.skills[0]?.cliBins, ["ease-cli"]);
+	assert.ok(snap.skills[0]?.packageHash);
+
+	// 名单外返回 rejected_policy；sibling 漂移返回 drift_detected 且绝不降级 prompt。
+	assert.equal(resolveCapabilityOutcome(config, [], "ease-cli").ok, false);
+	const denied = resolveCapabilityOutcome(config, [], "ease-cli");
+	assert.equal(!denied.ok && denied.errorCode, "rejected_policy");
+
+	writeFileSync(path.join(skillDir, "scripts", "helper.py"), "X = 2\n");
+	assert.equal(createFileSkillResolver(config)("ease-cli"), null, "整包指纹漂移绝不降级 prompt");
+	const drifted = resolveCapabilityOutcome(config, ["ease-cli"], "ease-cli");
+	assert.equal(!drifted.ok && drifted.errorCode, "drift_detected");
 });

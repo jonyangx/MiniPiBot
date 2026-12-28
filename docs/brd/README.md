@@ -68,6 +68,7 @@
 | [050](050-approval-protocol-convergence.md) | 审批协议收口与语义化反馈（四通道确认统一 / 带意见打回 / 脚本风险与修订 Diff / 任务绑定信封） | 草案 | Owner 架构反思（审批篇）：R1 Claude `canUseTool` 旁路双缺陷修复（`choice===0` 错位 + 元字符误拒）并回归 `ApprovalGate`、`managed`/试跑短编号寻址、Orca 行动卡宿主快捷批复（P0）；R2 `/deny [编号] <意见>` 带反馈打回（P0）；R3 脚本风险预览与 `superseded` LCS 增量 Diff（P1）；R4 信封任务生命周期绑定与 `maxHits` 护栏（P1）；D0–D5 待拍板 |
 | [051](051-hitl-task-collaboration.md) | 人机协同任务处理增强（待人裁决统一收件箱 / 跨引擎同步澄清与延期 / 检查点软转向 / 动态检查点工作单） | 草案 | Owner 架构反思（协同篇）：R1 `/inbox` 待人裁决统一收件箱 + `/tasks` 阻塞置顶（P0）；R2 `/clarify later` 延期（P0）+ `pi_code_agent`/工作单可选同步 `ask_user`（P1）；R3 `/steer` 四检查点软转向（P1）；R4 动态检查点工作单 + `/todo` 看板联动终态转 `review`（P1）；R5 主动推送分级与免打扰静默窗（P2，可并入收口 036）；D0–D5 待拍板 |
 | [052](052-ease-bridge.md) | ease 桥（ease-cli 反向通知——任务事件差量轮询与企微推送） | 草案（P0 可排期；硬依赖 ease-mono EM-084 P0） | 来源为 ease-cli 固化入口实装反思（2026-12-27，orca 桥六要素对标）；P0 桥本体 = 轮询器 + 游标差量 + 确定性事件分类推送（问题卡高优/终态/登录态分型提醒）+ ease-bridge.json 持久化 + 变频轮询；P1 = ease_exec 受管工具 + 任务跟踪通道（038 照抄）+ answer 族答复信封（043 R6 同款）+ doctor ease 体检组 + /tasks ease 域 + EM-084 落地前过渡路径（定时任务+白名单 bash 单向推送）；发现判定零模型、答复恒经审批；`ease.*` 配置仿 `orca.*` 先例。**编号注记：原拟 050，与并行会话档（050/051 均被占用）碰撞，按顺延纪律取 052** |
+| [053](053-bot-swarm-dsh-integration.md) | bot-swarm-dsh 多节点协同接入（出站 Swarm 桥、能力目录统一与审批桥接） | 草案（P0/P1 可排期） | 与 `bot-swarm-dsh` BRD-003 姊妹档：纯出站 WSS 对接 `/ws`（免公网 IP/零重依赖）、`CapabilityCatalog` 对齐 `solidified`+`args`、持久化幂等与 `interrupted` 禁重放、`trustMode=solidified-only` 信任隔离、本地企微 `waiting_approval` 审批联动、双向 `cancel`/artifact/`usage`、`protocolVersion: "2.1"` 契约 |
 
 ## 编号与文件约定
 
@@ -75,5 +76,5 @@
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
 - **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
-- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **052**。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **054**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。
