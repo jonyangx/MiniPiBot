@@ -765,3 +765,39 @@ test("BRD-053 bridge: agent-session without wired executor fails closed with rej
 		fs.rmSync(stateDir, { recursive: true, force: true });
 	}
 });
+
+test("BRD-053 bridge: TOFU precheck dials IP-address wss targets (no SNI servername; 2026-12-28 实发「Setting the TLS ServerName to an IP address is not permitted」)", { skip: process.platform === "win32" ? "win32 无 openssl 生成自签证书" : false }, async () => {
+	// 真实历史错误复现：verifySwarmTofuPin 曾无条件 servername: host——host 为 IP 时
+	// Node tls.connect 直接抛错，预检永远失败（预检通过后 wsFactory 才有机会建连）。
+	// 修复后 IP 直连省略 servername，Node 以 host 做 IP SAN 校验。
+	const { execFileSync } = await import("node:child_process");
+	const tlsMod = await import("node:tls");
+	const { verifySwarmTofuPin } = await import("../../src/ops/swarm-bridge.ts");
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-tofu-ip-"));
+	try {
+		let key: string, cert: string;
+		try {
+			execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-keyout", path.join(tmp, "k.pem"), "-out", path.join(tmp, "c.pem"), "-days", "2", "-nodes", "-subj", "/CN=mpb-tofu-test", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore", timeout: 15_000 });
+		} catch {
+			return; // openssl 缺席（环境性）：跳过
+		}
+		key = fs.readFileSync(path.join(tmp, "k.pem"), "utf8");
+		cert = fs.readFileSync(path.join(tmp, "c.pem"), "utf8");
+		const server = tlsMod.createServer({ key, cert });
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const port = (server.address() as { port: number }).port;
+		try {
+			const pinFile = path.join(tmp, "pins.json");
+			const fp = await verifySwarmTofuPin({ url: `wss://127.0.0.1:${port}/ws`, pinFile, timeoutMs: 5000 });
+			// normalizeCertFingerprint 返回 `sha256:<hex>` 形态
+			assert.match(fp, /^sha256:[0-9a-f]{64}$/);
+			const pins = JSON.parse(fs.readFileSync(pinFile, "utf8"));
+			const stored = pins.pins[`127.0.0.1:${port}`].fingerprint;
+			assert.ok([fp, fp.replace(/^sha256:/, "")].includes(stored), `pin store fingerprint mismatch: ${stored}`);
+		} finally {
+			server.close();
+		}
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});

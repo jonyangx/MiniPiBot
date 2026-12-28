@@ -16,6 +16,7 @@
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import type { AppConfig } from "../config/config.ts";
@@ -203,10 +204,13 @@ export async function verifySwarmTofuPin(opts: { url: string; pinFile: string; c
 	const port = parsed.port ? Number(parsed.port) : 443;
 	const ca = opts.caFile && fs.existsSync(opts.caFile) ? fs.readFileSync(opts.caFile) : undefined;
 	const observed = await new Promise<string>((resolve, reject) => {
+		// servername 禁止 IP 地址（Node TLS 硬约束）——IP 直连必须省略 SNI，
+		// Node 会以 host 做 checkServerIdentity（IP SAN 匹配照常生效）。
+		const isIpHost = net.isIP(host) > 0;
 		const socket = tls.connect({
 			host,
 			port,
-			servername: host,
+			...(isIpHost ? {} : { servername: host }),
 			rejectUnauthorized: Boolean(ca),
 			...(ca ? { ca } : {}),
 		});
