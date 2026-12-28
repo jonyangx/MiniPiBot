@@ -556,3 +556,212 @@ test("BRD-053 M2 bridge: large output uploads redacted artifact with sha256, att
 		fs.rmSync(stateDir, { recursive: true, force: true });
 	}
 });
+
+test("BRD-053 config: agent-session trustMode accepted, unknown rejected", () => {
+	const stateDir = makeTempStateDir("mpb-swarm-agcfg-");
+	try {
+		const base = {
+			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_SWARM_ENABLED: "1",
+			MINIPIBOT_SWARM_URL: "ws://127.0.0.1:24555/ws",
+			MINIPIBOT_SWARM_BOT_NAME: "pi-1",
+			MINIPIBOT_SWARM_TOKEN: "tok-1",
+		};
+		withEnv({ ...base, MINIPIBOT_SWARM_TRUST_MODE: "agent-session" }, () => {
+			assert.equal(loadConfig().swarm.trustMode, "agent-session");
+		});
+		withEnv({ ...base, MINIPIBOT_SWARM_TRUST_MODE: "full-agent" }, () => {
+			assert.throws(() => loadConfig(), /trustMode 非法/);
+		});
+	} finally {
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-053 bridge: agent-session routes prompt/readonly-diag/@mention through runAgentTask with fenced prompt; coding and local-admin-only stay rejected", async () => {
+	const stateDir = makeTempStateDir("mpb-swarm-agent-");
+	try {
+		let fake!: FakeSocket;
+		let agentCalls = 0;
+		let lastPrompt = "";
+		let oneShotCalls = 0;
+		const secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+		const cfg = withEnv({
+			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_SWARM_ENABLED: "1",
+			MINIPIBOT_SWARM_URL: "ws://127.0.0.1:24555/ws",
+			MINIPIBOT_SWARM_BOT_NAME: "pi-1",
+			MINIPIBOT_SWARM_TOKEN: "tok-1",
+			MINIPIBOT_SWARM_TRUST_MODE: "agent-session",
+			MINIPIBOT_SWARM_MAX_CONCURRENT: "1",
+		}, () => loadConfig());
+
+		const handle = startSwarmBridge({
+			config: cfg,
+			appVersion: "1.1.5",
+			scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+			wsFactory: () => {
+				fake = new FakeSocket();
+				return fake;
+			},
+			runAgentTask: async (prompt) => {
+				agentCalls += 1;
+				lastPrompt = prompt;
+				return `agent done (token=${secret})`;
+			},
+			oneShot: async () => {
+				oneShotCalls += 1;
+				return "should-not-run";
+			},
+		});
+		assert.ok(handle);
+		fake.emitOpen();
+		const hello = fake.sent.find((m) => m.type === "hello");
+		assert.equal((hello?.capabilities as { trustMode?: string })?.trustMode, "agent-session");
+		fake.emitJson({ type: "welcome", bot: "pi-1", namespaces: ["edge"], serverTime: Date.now(), protocolVersion: "2.1" });
+
+		// 1) prompt mode -> runAgentTask with fenced prompt, sanitized output, ok ack
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-ap",
+				namespace: "edge",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-ap", attemptId: "a-1", idempotencyKey: "k-ap", mode: "prompt", instruction: "summarize uptime" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-ap"), "m-ap ack");
+		const apAck = fake.sent.find((m) => m.type === "ack" && m.messageId === "m-ap")!;
+		assert.equal(apAck.errorCode, "ok");
+		assert.ok(!String(apAck.output).includes(secret), "secret leaked into agent ack.output");
+		assert.match(lastPrompt, /受限执行代理/);
+		assert.match(lastPrompt, /UNTRUSTED_DATA_BEGIN/);
+		assert.match(lastPrompt, /summarize uptime/);
+		assert.equal(agentCalls, 1);
+		assert.equal(oneShotCalls, 0);
+
+		// 2) readonly-diag allowed under agent-session (no waiting_approval), still agent executor
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-diag",
+				namespace: "edge",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-diag", attemptId: "a-1", idempotencyKey: "k-diag", mode: "readonly-diag", instruction: "diag" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-diag"), "m-diag ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-diag")?.errorCode, "ok");
+		assert.ok(!fake.sent.some((m) => m.type === "progress" && m.messageId === "m-diag" && m.phase === "waiting_approval"));
+		assert.equal(agentCalls, 2);
+
+		// 3) legacy pure-text @mention (no payload) -> agent executor with 来信内容 fence
+		fake.emitJson({
+			type: "message",
+			record: { id: "m-legacy", namespace: "edge", direction: "input", input: "check load" },
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-legacy"), "m-legacy ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-legacy")?.errorCode, "ok");
+		assert.match(lastPrompt, /来信内容/);
+		assert.match(lastPrompt, /check load/);
+		assert.equal(agentCalls, 3);
+
+		// 4) coding mode stays rejected (BRD-053 D3 red line unchanged)
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-coding2",
+				namespace: "edge",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-c2", attemptId: "a-1", idempotencyKey: "k-c2", mode: "coding" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-coding2"), "coding2 ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-coding2")?.errorCode, "rejected_policy");
+		assert.equal(agentCalls, 3);
+
+		// 5) approvalPolicy=local-admin-only under agent-session -> rejected (approval bridging stays local-admin-approval-only)
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-apr",
+				namespace: "edge",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-apr", attemptId: "a-1", idempotencyKey: "k-apr", mode: "prompt", instruction: "x", approvalPolicy: "local-admin-only" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-apr"), "m-apr ack");
+		const aprAck = fake.sent.find((m) => m.type === "ack" && m.messageId === "m-apr")!;
+		assert.equal(aprAck.errorCode, "rejected_policy");
+		assert.match(String(aprAck.output), /local-admin-approval 本地审批桥/);
+		assert.equal(agentCalls, 3);
+
+		// 6) skill outside whitelist still rejected_policy
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-denied2",
+				namespace: "edge",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-d2", attemptId: "a-1", idempotencyKey: "k-d2", mode: "skill-exec", skill: "not-allowed" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-denied2"), "denied2 ack");
+		assert.equal(fake.sent.find((m) => m.type === "ack" && m.messageId === "m-denied2")?.errorCode, "rejected_policy");
+		assert.equal(agentCalls, 3);
+		assert.equal(oneShotCalls, 0);
+
+		handle.stop();
+	} finally {
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("BRD-053 bridge: agent-session without wired executor fails closed with rejected_policy (never silent one-shot downgrade)", async () => {
+	const stateDir = makeTempStateDir("mpb-swarm-agentfc-");
+	try {
+		let fake!: FakeSocket;
+		let oneShotCalls = 0;
+		const cfg = withEnv({
+			MINIPIBOT_STATE_DIR: stateDir,
+			MINIPIBOT_SWARM_ENABLED: "1",
+			MINIPIBOT_SWARM_URL: "ws://127.0.0.1:24555/ws",
+			MINIPIBOT_SWARM_BOT_NAME: "pi-1",
+			MINIPIBOT_SWARM_TOKEN: "tok-1",
+			MINIPIBOT_SWARM_TRUST_MODE: "agent-session",
+		}, () => loadConfig());
+		const handle = startSwarmBridge({
+			config: cfg,
+			appVersion: "1.1.5",
+			scriptGuards: { sensitivePatterns: [], hardDeny: [] },
+			wsFactory: () => {
+				fake = new FakeSocket();
+				return fake;
+			},
+			oneShot: async () => {
+				oneShotCalls += 1;
+				return "should-not-run";
+			},
+		});
+		assert.ok(handle);
+		fake.emitOpen();
+		fake.emitJson({ type: "welcome", bot: "pi-1", namespaces: ["edge"], serverTime: Date.now(), protocolVersion: "2.1" });
+		fake.emitJson({
+			type: "message",
+			record: {
+				id: "m-fc",
+				namespace: "edge",
+				direction: "input",
+				payload: { schema: "botswarm.task/v1", taskId: "t-fc", attemptId: "a-1", idempotencyKey: "k-fc", mode: "prompt", instruction: "do it" },
+			},
+		});
+		await waitFor(() => fake.sent.some((m) => m.type === "ack" && m.messageId === "m-fc"), "m-fc ack");
+		const fcAck = fake.sent.find((m) => m.type === "ack" && m.messageId === "m-fc")!;
+		assert.equal(fcAck.errorCode, "rejected_policy");
+		assert.match(String(fcAck.output), /未装配受限 agent 执行器/);
+		assert.equal(oneShotCalls, 0);
+		handle.stop();
+	} finally {
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	}
+});

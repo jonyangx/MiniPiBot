@@ -100,7 +100,7 @@ function setupModel(config: AppConfig, rest: string[], mode: string): SetupOutco
 	if (mode === "--set") {
 		const [provider, modelId] = rest.filter((s) => !s.startsWith("--"));
 		if (!provider || !modelId) throw new Error("用法: minipibot model set <provider> <modelId> [--base-url URL] [--api-key KEY]（旧语法 setup --set 同义）");
-		const result = setModel(target, path.join(config.stateDir, "env"), provider, modelId, {
+		const result = setModel(target, path.join(config.stateDir, ".env"), provider, modelId, {
 			baseUrl: flagValue(rest, "--base-url") || undefined,
 			apiKey: flagValue(rest, "--api-key") || undefined,
 		});
@@ -217,7 +217,7 @@ function setupHook(config: AppConfig, rest: string[]): SetupOutcome {
 export function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 	const [channel, ...args] = rest;
 	if (!channel) throw new Error(`用法: minipibot channel <${SUPPORTED_CHANNELS.join("|")}> [pair <配对码> | --bot-id ID | --secret SECRET | --notify-chatid ID | --enable | --disable]`);
-	const envFile = path.join(config.stateDir, "env");
+	const envFile = path.join(config.stateDir, ".env");
 	const channelsPath = path.join(config.stateDir, "channels.json");
 	// 配对子命令：channel wecom pair <code> —— 配对码命中后绑定发起配对请求的 userid 为管理员。
 	if (args[0] === "pair") {

@@ -29,6 +29,16 @@ export async function swarmDoctorChecks(config: AppConfig, opts: SwarmDoctorOpti
 
 	const checks: DoctorCheck[] = [];
 
+	// 0) 信任档提示（agent-session 档明示工具面边界）
+	if (cfg.trustMode === "agent-session") {
+		checks.push({
+			id: "swarm-trust",
+			label: "Swarm 信任档",
+			status: "info",
+			detail: "agent-session：远端任务经 Claude Agent SDK 会话（工具/权限按 ~/.claude/settings.json，无 memory/无管理员面/无编码委派）",
+		});
+	}
+
 	// 1) URL
 	let httpBase = "";
 	try {

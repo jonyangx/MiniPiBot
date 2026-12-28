@@ -1,18 +1,27 @@
 /**
  * mcp-stdio 转发薄壳 e2e（BRD-015 R5.4/D3）：
- * 真实 Gateway MCP 端口 + `bin/minipibot.js gateway mcp-stdio` 子进程端到端连通
+ * 真实 Gateway MCP 端口 + `dist/minipibot gateway mcp-stdio` 子进程端到端连通
  * （initialize → tools/list → tools/call 经 stdin/stdout 行协议往返）；
  * 桥接子进程不加载 Pi SDK（RSS 低开销验证——薄壳仅 node:http/fetch）；
  * 常驻端口未启动时返回清晰 JSON-RPC error。
+ * dist/minipibot 是 gitignore 的构建产物——未构建时 spawn 面用例跳过（先跑 npm run build:bin）。
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createGateway } from "../../src/gateway/index.ts";
 import { CapabilityCatalog } from "../../src/gateway/catalog.ts";
 import { GatewayConcurrency } from "../../src/gateway/concurrency.ts";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const DIST_BIN = path.join(repoRoot, "dist", "minipibot");
+const HAS_DIST = existsSync(DIST_BIN);
+const SKIP_NO_DIST = HAS_DIST ? false : "dist/minipibot 未构建（先跑 npm run build:bin）";
 
 function freePort(): Promise<number> {
 	return new Promise((resolve, reject) => {
@@ -31,9 +40,9 @@ interface Bridge {
 	close(): Promise<number | null>;
 }
 
-/** 拉起 bin 入口的桥接子进程（产品路径），stdin 逐行写、stdout 逐行收。 */
+/** 拉起 dist/minipibot 入口的桥接子进程（产品路径），stdin 逐行写、stdout 逐行收。 */
 function startBridge(port: number, token: string): Bridge {
-	const child = spawn(process.execPath, ["bin/minipibot.js", "gateway", "mcp-stdio"], {
+	const child = spawn(process.execPath, [DIST_BIN, "gateway", "mcp-stdio"], {
 		cwd: process.cwd(),
 		env: { ...process.env, MINIPIBOT_MCP_SERVER_PORT: String(port), ...(token ? { MINIPIBOT_MCP_SERVER_TOKEN: token } : {}) },
 		stdio: ["pipe", "pipe", "pipe"],
@@ -92,7 +101,7 @@ const initialize = {
 	params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "stdio-client", version: "0" } },
 };
 
-test("mcp-stdio：bin 入口端到端（initialize → tools/list → tools/call）+ RSS 薄壳验证", async (t) => {
+test("mcp-stdio：dist 入口端到端（initialize → tools/list → tools/call）+ RSS 薄壳验证", { skip: SKIP_NO_DIST }, async (t) => {
 	const mcpPort = await freePort();
 	const catalog = new CapabilityCatalog({
 		skills: ["health"],
@@ -129,7 +138,7 @@ test("mcp-stdio：bin 入口端到端（initialize → tools/list → tools/call
 	assert.ok(rssKb / 1024 < 120, `mcp-stdio 薄壳 RSS ${(rssKb / 1024).toFixed(1)}MB 应 <120MB（不加载 Pi SDK）`);
 });
 
-test("mcp-stdio：常驻 MCP 端口未启动 → 清晰 JSON-RPC error（不悬挂）", async (t) => {
+test("mcp-stdio：常驻 MCP 端口未启动 → 清晰 JSON-RPC error（不悬挂）", { skip: SKIP_NO_DIST }, async (t) => {
 	const deadPort = await freePort(); // 端口空闲 = 无常驻服务
 	const bridge = startBridge(deadPort, "");
 	t.after(() => bridge.close());
@@ -177,7 +186,7 @@ test("BRD-021 R2：negotiatedVersionFrom 纯函数矩阵", async (t) => {
 	assert.equal(negotiatedVersionFrom(""), null);
 });
 
-test("BRD-021 R2：协商版本跟踪 e2e——首请求无版本头，协商后头 = 服务端响应的 protocolVersion", async (t) => {
+test("BRD-021 R2：协商版本跟踪 e2e——首请求无版本头，协商后头 = 服务端响应的 protocolVersion", { skip: SKIP_NO_DIST }, async (t) => {
 	const seen: Array<string | undefined> = [];
 	const srv = http.createServer((req, res) => {
 		let body = "";

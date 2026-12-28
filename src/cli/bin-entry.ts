@@ -1,6 +1,7 @@
 /**
- * 二进制构建入口：直接调用 CLI main，无 import.meta.url 守卫。
- * 仅用于打包，不参与正常运行（正常入口 bin/minipibot.js 保留守卫）。
+ * 二进制构建入口（dist/minipibot——npm bin 与服务部署的统一入口；bin/minipibot.js
+ * shim 已移除，旧 Node ≥22.19 要求由 package.json engines + 构建输出承担，bundle
+ * 内无法保证旧 Node 可解析的守卫语法）。直接调用 CLI main，无 import.meta.url 守卫。
  * 产物自声明部署路径：index.ts 模块作用域守卫以 MINIPIBOT_COMPILED_EXECUTABLE
  * 区分「已被入口驱动」，bundle 内 import.meta.url === argv[1]（包文件本身），
  * 必须先设 env 再动态 import，否则守卫触发导致 main 双跑。

@@ -158,7 +158,7 @@ export interface SwarmNodeCapabilities {
 	agentVersion: string;
 	platform: string;
 	maxConcurrent: number;
-	trustMode: "solidified-only" | "readonly-plus-solidified" | "local-admin-approval";
+	trustMode: "solidified-only" | "readonly-plus-solidified" | "local-admin-approval" | "agent-session";
 	modes: Array<"skill-exec" | "prompt" | "readonly-diag">;
 	skills: SwarmSkillCapability[];
 }

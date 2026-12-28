@@ -85,7 +85,7 @@ function createHarness(t: TestContext): Harness {
 		readModelsJson: () => JSON.parse(fs.readFileSync(modelsPath, "utf8")),
 		readEnv: () => {
 			const map = new Map<string, string>();
-			const envPath = path.join(stateDir, "env");
+			const envPath = path.join(stateDir, ".env");
 			if (!fs.existsSync(envPath)) return map;
 			for (const line of fs.readFileSync(envPath, "utf8").split("\n")) {
 				const eq = line.indexOf("=");

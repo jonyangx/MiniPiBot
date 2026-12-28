@@ -229,7 +229,7 @@ async function pickModel(p: Prompter, providerName: string, entry: ProviderEntry
 async function flowAddProvider(ctx: CliContext, p: Prompter): Promise<void> {
 	const config = ctx.config;
 	const modelsPath = config.modelsJsonPath;
-	const envFile = path.join(config.stateDir, "env");
+	const envFile = path.join(config.stateDir, ".env");
 	const name = await p.ask("provider 名称（字母/数字/_ . -，如 ollama / minimax / my-proxy）", { validate: validateProviderName });
 	if (name === null) return;
 	if (readModelsJson(modelsPath)?.providers[name]) {
@@ -254,7 +254,7 @@ async function flowAddProvider(ctx: CliContext, p: Prompter): Promise<void> {
 	for (const s of specs) enableModel(config.stateDir, name, s.id);
 	p.line(`   已启用进生效列表（config.json models.enabled）: ${specs.map((s) => `${name}/${s.id}`).join("、")}`);
 
-	// 跟问 1：默认模型（setModel 写 env）。
+	// 跟问 1：默认模型（setModel 写 .env）。
 	const ids = specs.map((s) => s.id);
 	if (await p.confirm(`把 ${name} 下的模型设为默认模型?`, true) === true) {
 		const idx = await p.choose("选择默认模型", ids);
@@ -311,7 +311,7 @@ async function flowAddModel(ctx: CliContext, p: Prompter): Promise<void> {
 		const ids = specs.map((s) => s.id);
 		const idx = await p.choose("选择默认模型", ids);
 		if (idx !== null) {
-			p.line(`${ICON.ok} ${setModel(config.modelsJsonPath, path.join(config.stateDir, "env"), picked.name, ids[idx]!).summary}`);
+			p.line(`${ICON.ok} ${setModel(config.modelsJsonPath, path.join(config.stateDir, ".env"), picked.name, ids[idx]!).summary}`);
 		}
 	}
 }
@@ -324,7 +324,7 @@ async function flowPickAndApply(ctx: CliContext, p: Prompter, role: "default" | 
 	const modelId = await pickModel(p, picked.name, picked.entry);
 	if (modelId === null) return;
 	if (role === "default") {
-		p.line(`${ICON.ok} ${setModel(config.modelsJsonPath, path.join(config.stateDir, "env"), picked.name, modelId).summary}`);
+		p.line(`${ICON.ok} ${setModel(config.modelsJsonPath, path.join(config.stateDir, ".env"), picked.name, modelId).summary}`);
 		enableModel(config.stateDir, picked.name, modelId);
 		p.line(`   已启用进生效列表（config.json models.enabled）: ${picked.name}/${modelId}`);
 		return;
@@ -385,7 +385,7 @@ export async function runSetupWizard(ctx: CliContext): Promise<number> {
 		}
 		write("向导结束。已保存的改动即时写入配置文件：");
 		write(`  models.json: ${ctx.config.modelsJsonPath}`);
-		write(`  env / config.json: ${path.join(ctx.config.stateDir, "env")}、${path.join(ctx.config.stateDir, "config.json")}`);
+		write(`  .env / config.json: ${path.join(ctx.config.stateDir, ".env")}、${path.join(ctx.config.stateDir, "config.json")}`);
 		write("重启服务（minipibot restart）或重新运行 minipibot chat 生效；体检: minipibot doctor");
 		return EXIT.ok;
 	} finally {

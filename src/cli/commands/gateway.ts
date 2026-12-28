@@ -1,7 +1,8 @@
 /**
  * BRD-016 R7：gateway 命令挂载（BRD-015）。
  * status —— 配置视图（gatewaySummary）；mcp-stdio —— 本机 stdio↔loopback MCP 转发薄壳
- * （动态加载，绝不触 Pi SDK/ModelRuntime；bin/minipibot.js 已最早分派直跑薄壳，此处兜底）。
+ * （动态加载，绝不触 Pi SDK/ModelRuntime；dist/minipibot 入口已最早分派直跑薄壳，
+ * 源码形态经本分支兜底）。
  */
 import { EXIT, type CliCommand } from "../framework.ts";
 import { Out } from "../output.ts";

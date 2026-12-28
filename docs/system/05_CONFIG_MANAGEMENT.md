@@ -11,12 +11,12 @@
 ## 配置来源与优先级
 
 <a id="run-env-priority"></a>
-**`observed`** 状态目录先由入口环境中的 MINIPIBOT_STATE_DIR 决定，缺省为 HOME 下的 .minipibot（HOME 缺失时基于当前目录）。常规配置按非空进程环境、状态目录 .env、状态目录 env、代码默认值取值。启动将 .env 填入未设置或为空的进程环境键，env 文件只由配置查找器读取，systemd 显式注入的键则属于进程环境。
+**`observed`** 状态目录先由入口环境中的 MINIPIBOT_STATE_DIR 决定，缺省为 HOME 下的 .minipibot（HOME 缺失时基于当前目录）。常规配置按非空进程环境、状态目录 .env、代码默认值取值。启动将 .env 填入未设置或为空的进程环境键（.env 是唯一 env 文件载体；旧的无点 env 文件启动时一次性并入 .env 并改名 env.bak 留回滚），systemd 显式注入的键则属于进程环境。
 
 来源: src/config/config.ts:63 (env) [查看源码](../../src/config/config.ts#L63)；来源: src/config/config.ts:121 (makeEnvLookup) [查看源码](../../src/config/config.ts#L121)
 
 <a id="run-wecom-priority"></a>
-**`observed`** 企微开关、机器人 ID、密钥和通知目标按字段解析。优先级为非空进程环境、已并入环境的 .env、channels.json、状态目录 env、默认值；channels.json 缺失时兼容旧 channels.yaml。通道密钥以 $ 开头时按整个后缀查询进程环境，解析为空时继续尝试较低优先级。
+**`observed`** 企微开关、机器人 ID、密钥和通知目标按字段解析。优先级为非空进程环境（已并入 .env）、channels.json、默认值；channels.json 缺失时兼容旧 channels.yaml。通道密钥以 $ 开头时按整个后缀查询进程环境，解析为空时继续尝试较低优先级。
 
 来源: src/config/config.ts:194 (mergeEnvFile) [查看源码](../../src/config/config.ts#L194)；来源: src/config/config.ts:255 (loadConfig) [查看源码](../../src/config/config.ts#L255)
 
@@ -54,12 +54,12 @@ flowchart LR
 ## 核心配置目录
 
 <a id="run-model-state-writers"></a>
-**`observed`** 模型 setup 命令维护模型目录，--set 把默认 provider/id 写入状态目录 env，--set 与 --add-model 同时写入 models.enabled.json。应用装配从有效启用项和默认模型生成会话可选列表，启用列表缺失或为空时使用模型目录中的条目。
+**`observed`** 模型 setup 命令维护模型目录，--set 把默认 provider/id 写入状态目录 .env，--set 与 --add-model 同时写入 models.enabled.json。应用装配从有效启用项和默认模型生成会话可选列表，启用列表缺失或为空时使用模型目录中的条目。
 
 来源: src/config/setup-cli.ts:79 (setupModel) [查看源码](../../src/config/setup-cli.ts#L79)；来源: src/config/setup.ts:150 (setModel) [查看源码](../../src/config/setup.ts#L150)；[关联条目](04_DATA_MODEL.md#run-model-state-writers)
 
 <a id="run-channel-state-writers"></a>
-**`observed`** setup channel wecom 更新 channels.json 指定字段并同步状态目录 env，密钥引用原样保存。共用 JSON 写入器以权限 0600 创建同目录临时文件后 rename；兼容读取器仅在 JSON 文件缺失时读取同名旧 YAML。两份配置按顺序分别写入。
+**`observed`** setup channel wecom 更新 channels.json 指定字段并同步状态目录 .env，密钥引用原样保存。共用 JSON 写入器以权限 0600 创建同目录临时文件后 rename；兼容读取器仅在 JSON 文件缺失时读取同名旧 YAML。两份配置按顺序分别写入。
 
 来源: src/config/setup-cli.ts:178 (setupChannel) [查看源码](../../src/config/setup-cli.ts#L178)；来源: src/config/setup.ts:438 (writeChannelsJson) [查看源码](../../src/config/setup.ts#L438)；[关联条目](04_DATA_MODEL.md#run-channel-state-writers)
 

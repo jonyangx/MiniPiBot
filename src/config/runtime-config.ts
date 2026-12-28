@@ -466,7 +466,7 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		namespaces: STR_ARRAY,
 		tlsPinFile: (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !v.includes(".."),
 		caFile: (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !v.includes(".."),
-		trustMode: (v) => v === "solidified-only" || v === "readonly-plus-solidified" || v === "local-admin-approval",
+		trustMode: (v) => v === "solidified-only" || v === "readonly-plus-solidified" || v === "local-admin-approval" || v === "agent-session",
 		maxConcurrent: INT_IN(1, 8),
 		skills: STR_ARRAY,
 		heartbeatMs: INT_IN(5_000, 60_000),

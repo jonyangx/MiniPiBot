@@ -372,7 +372,12 @@ export interface AppConfig {
 	swarm: SwarmConfig;
 }
 
-export type SwarmTrustMode = "solidified-only" | "readonly-plus-solidified" | "local-admin-approval";
+/**
+ * BRD-053 信任档。agent-session（2026-12-28 用户拍板新增）：远端消息经完整
+ * Claude Agent SDK 会话处理（工具/权限按 ~/.claude/settings.json，无 memory/
+ * 无管理员面/无编码委派）；其余档位维持原信任隔离（无工具 one-shot / 固化技能）。
+ */
+export type SwarmTrustMode = "solidified-only" | "readonly-plus-solidified" | "local-admin-approval" | "agent-session";
 
 export interface SwarmConfig {
 	enabled: boolean;
@@ -409,7 +414,7 @@ function env(name: string, fallback = ""): string {
 
 /**
  * 读取 dotenv 文件（KEY=VALUE，支持引号与行内注释）。
- * 用于 <stateDir>/.env（用户全局密钥）与 <stateDir>/env（systemd EnvironmentFile 兼容）。
+ * 用于 <stateDir>/.env（用户全局密钥/运营参数唯一 env 载体）。
  */
 function readEnvFileAt(p: string): Record<string, string> {
 	const out: Record<string, string> = {};
@@ -466,19 +471,47 @@ export function ensureGlobalHome(stateDir: string): void {
 	try { restrictToOwner(path.join(stateDir, "tmp"), { dir: true }); } catch { /* 收紧失败不致命 */ }
 }
 
-/** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */
+/** env 查找：真实环境变量 > <stateDir>/.env > fallback。 */
 function makeEnvLookup(stateDir: string) {
 	const dotenv = readEnvFileAt(path.join(stateDir, ".env"));
-	const fileEnv = readEnvFileAt(path.join(stateDir, "env"));
 	return (name: string, fallback = ""): string => {
 		const v = process.env[name];
 		if (v !== undefined && v !== "") return v;
 		const dv = dotenv[name];
 		if (dv !== undefined && dv !== "") return dv;
-		const fv = fileEnv[name];
-		if (fv !== undefined && fv !== "") return fv;
 		return fallback;
 	};
+}
+
+/**
+ * 一次性迁移：旧 <stateDir>/env（systemd EnvironmentFile 兼容双载体）并入 .env。
+ * 键已在 .env 中的跳过（.env 优先级更高，绝不覆盖）；旧文件改名 env.bak 留作回滚副本。
+ * 幂等：迁移后 env 不存在即 no-op；改名失败（权限等）旧文件残留无害——代码不再读取它。
+ */
+function migrateLegacyEnvFile(stateDir: string): void {
+	const legacyPath = path.join(stateDir, "env");
+	if (!fs.existsSync(legacyPath)) return;
+	const legacy = readEnvFileAt(legacyPath);
+	const dotenvPath = path.join(stateDir, ".env");
+	const dotenv = readEnvFileAt(dotenvPath);
+	const additions = Object.entries(legacy).filter(([k, v]) => dotenv[k] === undefined || dotenv[k] === "");
+	if (additions.length) {
+		try {
+			fs.appendFileSync(dotenvPath, [
+				"",
+				"# ---- 2026-12 由旧 <stateDir>/env 一次性迁入（env.bak 为迁移前副本） ----",
+				...additions.map(([k, v]) => `${k}=${v}`),
+				"",
+			].join("\n"), { mode: 0o600 });
+		} catch {
+			return; // 并入失败：保留旧文件，下次启动重试（读路径已不含 env，不阻塞启动）
+		}
+	}
+	try {
+		fs.renameSync(legacyPath, path.join(stateDir, "env.bak"));
+	} catch {
+		/* 改名失败不致命：代码已不读取 env 文件 */
+	}
 }
 
 /** 逗号分隔列表解析（trim + 去空）。 */
@@ -572,11 +605,13 @@ export function configuredStateDir(): string {
 export function loadConfig(): AppConfig {
 	const stateDir = configuredStateDir();
 	ensureGlobalHome(stateDir);
-	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
-	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则
-	// 按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
-	// 注意只并 .env：其文档优先级（真实环境变量 > .env > channels.json > state/env）中位于
-	// channels.json 之上；state/env 在其下，并入会破坏 wecom 配置优先级，仍走 envf/systemd。
+	// 旧 <stateDir>/env（systemd EnvironmentFile 兼容双载体）一次性并入 .env（幂等；env.bak 留回滚）。
+	migrateLegacyEnvFile(stateDir);
+	// <stateDir>/.env（唯一 env 载体：密钥/运营参数）并入 process.env（不覆盖已有值）：
+	// `<PROVIDER>_API_KEY` 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查
+	// process.env——不并入则按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
+	// 优先级：真实环境变量 > .env > channels.json > 默认（.env 位于 channels.json 之上，
+	// wecom pick 同口径；setChannel 双写两处保持值一致）。
 	const mergeEnvFile = (p: string): void => {
 		for (const [k, v] of Object.entries(readEnvFileAt(p))) {
 			if (process.env[k] === undefined || process.env[k] === "") process.env[k] = v;
@@ -1007,7 +1042,7 @@ export function loadConfig(): AppConfig {
 		maxParallelSubtasks: layeredIntInRange("MINIPIBOT_MAX_PARALLEL_SUBTASKS", "agents", "maxParallelSubtasks", 2, 1, 4),
 		// R06 FR-5 MCP 在途并发（server 级）。
 		wecom: (() => {
-			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
+			// 优先级：真实环境变量 > channels.json（$ENV 插值） > .env（启动已并入进程环境） > 默认
 			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
 			const pick = (k: string, fallback = ""): string => {
 				if (process.env[k]) return process.env[k];
@@ -1060,7 +1095,7 @@ export function loadConfig(): AppConfig {
 			const tlsPinFile = layeredString("MINIPIBOT_SWARM_TLS_PIN_FILE", "swarm", "tlsPinFile")?.trim();
 			const caFile = layeredString("MINIPIBOT_SWARM_CA_FILE", "swarm", "caFile")?.trim();
 			const rawTrust = layeredString("MINIPIBOT_SWARM_TRUST_MODE", "swarm", "trustMode") ?? "solidified-only";
-			if (rawTrust !== "solidified-only" && rawTrust !== "readonly-plus-solidified" && rawTrust !== "local-admin-approval") {
+			if (rawTrust !== "solidified-only" && rawTrust !== "readonly-plus-solidified" && rawTrust !== "local-admin-approval" && rawTrust !== "agent-session") {
 				throw new Error(`MINIPIBOT_SWARM_TRUST_MODE/swarm.trustMode 非法：${rawTrust}`);
 			}
 			const checkStateDirPath = (label: string, rawPath?: string): string | undefined => {

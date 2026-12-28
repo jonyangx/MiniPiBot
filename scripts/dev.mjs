@@ -15,10 +15,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-// F10（BRD-048）：信号转发/退出码映射收敛到 forward-signals.mjs 单一逻辑源（bin shim 同源）。
-// 与 shim 的有意差异：shim 在 child 被信号杀死后对自身 re-raise（生命周期复刻 CLI，父进程
-// 见信号死法）；dev 是开发便利 wrapper——以 signalExitCode 的 128+n 码正常退出，不 re-raise。
-// SIGHUP 143→129 / SIGBREAK 143→149 是 F10 的行为修正（对齐 128+n 全表，此前仅 130/143 两类）。
+// F10（BRD-048）：信号转发/退出码映射收敛到 forward-signals.mjs 单一逻辑源。
+// dev 是开发便利 wrapper——child 被信号杀死后以 signalExitCode 的 128+n 码正常退出，
+// 不 re-raise（与历史 bin shim 的 re-raise 语义差异；shim 已移除，产品入口 dist/minipibot
+// 由系统 Node 直接解释、无 wrapper 层）。SIGHUP 143→129 / SIGBREAK 143→149 是 F10 的
+// 行为修正（对齐 128+n 全表，此前仅 130/143 两类）。
 import { FORWARDED_SIGNALS, forwardSignals, signalExitCode } from "./forward-signals.mjs";
 
 const win32 = process.platform === "win32";
@@ -94,14 +95,15 @@ const needRuntime = ["chat", "ask", "run", "start"].includes(cliArgs[0])
 	|| (cliArgs[0] === "job" && cliArgs[1] === "run");
 if (needRuntime && !fs.existsSync(path.join(stateDir, "runtime", "current"))) {
 	console.log(`dev: ${stateDir} 缺 Pi 运行时，自动执行 pi install（每状态目录一次性）…`);
-	const installRes = spawnSync(process.execPath, [path.join(R, "bin", "minipibot.js"), "pi", "install"], {
+	const installRes = spawnSync(process.execPath, ["--experimental-strip-types", path.join(R, "src", "cli", "index.ts"), "pi", "install"], {
 		cwd: R, env, stdio: "inherit",
 	});
 	if ((installRes.status ?? 1) !== 0) process.exit(installRes.status ?? 1);
 }
 
-// 5) 启动（bin shim 按自身位置解析 src/ → 在 worktree 里跑即跑 worktree 代码）。
-const child = spawn(process.execPath, [path.join(R, "bin", "minipibot.js"), ...cliArgs], {
+// 5) 启动（源码入口按路径解析 → 在 worktree 里跑即跑 worktree 代码；bin/minipibot.js shim
+// 已移除——产品统一入口 dist/minipibot 是打包产物，dev 面绝不跑它，防止误跑陈旧 bundle）。
+const child = spawn(process.execPath, ["--experimental-strip-types", path.join(R, "src", "cli", "index.ts"), ...cliArgs], {
 	cwd: R, env, stdio: "inherit",
 });
 forwardSignals(child, FORWARDED_SIGNALS);

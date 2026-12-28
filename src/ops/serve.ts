@@ -29,6 +29,7 @@ import { startOrcaBridge } from "../ops/orca-bridge.ts";
 import { startEaseBridge, readEaseNotifyChatid } from "../ops/ease-bridge.ts";
 // BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；纯出站、零新依赖）。
 import { startSwarmBridge } from "../ops/swarm-bridge.ts";
+import { createSwarmAgentAsk } from "../ops/swarm-agent.ts";
 import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
@@ -419,12 +420,16 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；独立于企微通道，受限执行上下文无工具无记忆）。
 	// M2：local-admin-approval 模式下经本地企微审批门控（authorizationOnly），绝不接收 hub 远程代批。
+	// 2026-12-28：trustMode=agent-session 档注入 Claude Agent SDK 会话执行器（权限按
+	// ~/.claude/settings.json，见 src/ops/swarm-agent.ts；每任务一次性 query 即用即弃，
+	// 草稿 cwd 在 tmp，无 memory/无管理员面）。
 	const swarmApprovalUser = config.wecom.notifyChatid.trim();
 	const swarmBridge = startSwarmBridge({
 		config,
 		appVersion,
 		scriptGuards,
 		oneShot: createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs, workload: "background" }),
+		runAgentTask: createSwarmAgentAsk(config, { timeoutMs: config.gatewayRequestTimeoutMs }),
 		requestApproval: config.swarm.trustMode === "local-admin-approval" && client && approvalGate && swarmApprovalUser && config.wecom.botId
 			? async (req) => {
 				const chatKey = `${config.wecom.botId}:u:${swarmApprovalUser}`;
@@ -652,7 +657,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	}
 	// pid 文件自写（BRD-013 R2 同语义）：`run` 被外部直接后台拉起（不经 start/restart 的
 	// daemonize 层）时无人写 pid 文件，后续 stop/restart 误判“未在运行”、新实例与活实例
-	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接 spawn `node bin/minipibot run`）。
+	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接后台 spawn CLI 入口跑 `run`）。
 	// 控制通道绑定成功即单例凭据，此处补写自己的条目（与 daemonize 层写入同值幂等）；
 	// 关停最后一刻仅当条目仍是自己的才摘除（见 shutdown 内 removeOwnPidEntry）。
 	if (controlChannel) writePidFile(config, process.pid);

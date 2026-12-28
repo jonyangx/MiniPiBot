@@ -6,6 +6,9 @@
  * - 严格信任隔离：远端消息永不写 memory_*、永不触发 skill-reflection、永不继承管理员会话；
  *   默认执行面仅限已固化 `solidified` 技能（复用 resolveCapabilityOutcome + executePythonSkillScript
  *   + validateSkillArgShape）与无工具 one-shot prompt（不可信数据边界包裹）；
+ *   `trustMode: "agent-session"`（2026-12-28 拍板）例外放开完整 Claude Agent SDK 会话：
+ *   工具面与权限按用户 ~/.claude/settings.json（src/ops/swarm-agent.ts），memory/管理员面/
+ *   编码委派红线不变；
  * - 跨重启幂等账本：`<stateDir>/swarm-bridge.json`（0600 原子写，FIFO 有界 256）；
  *   重复投递零重执行，启动时未决 running 任务标 `interrupted` 上报且绝不自动重放副作用；
  * - 并发槽满立即回 `busy_deferred`，不阻塞 WS 帧 handler 防 hub 4003 slow consumer；
@@ -291,6 +294,12 @@ export interface StartSwarmBridgeOptions {
 	scriptGuards: Pick<ShellScriptOptions, "sensitivePatterns" | "hardDeny">;
 	/** 无工具、无记忆、不继承管理员会话的一次性 LLM 提问函数。 */
 	oneShot: (prompt: string, signal?: AbortSignal) => Promise<string>;
+	/**
+	 * BRD-053（2026-12-28）：`trustMode: "agent-session"` 档的 Claude Agent SDK 会话执行器
+	 * （权限按 ~/.claude/settings.json，无 memory/无管理员面）。缺省 undefined——该档位下
+	 * prompt/纯文本任务 fail-closed 拒绝（绝不静默降级为无工具 one-shot）。
+	 */
+	runAgentTask?: (prompt: string, signal?: AbortSignal) => Promise<string>;
 	/** BRD-053 R5 (M2)：本地管理员审批桥接（禁止接受 hub 远程代批指令）。 */
 	requestApproval?: (req: SwarmApprovalRequest) => Promise<"approved" | "denied" | "timeout">;
 	/** BRD-053 R7 (M2)：大输出工件上传阈值（默认 64KiB）。 */
@@ -636,14 +645,25 @@ export function startSwarmBridge(opts: StartSwarmBridgeOptions): SwarmBridgeHand
 			return { output: packed.output, ...(packed.evidence ? { evidence: packed.evidence } : {}), outcome: "ok", errorCode: "ok", ...baseMeta };
 		}
 
-		// prompt / readonly-diag / legacy 纯文本 @mention：一律无工具、无记忆、不可信数据边界
+		// prompt / readonly-diag / legacy 纯文本 @mention：不可信数据边界围栏；
+		// agent-session 档走 Claude Agent SDK 会话（权限按 ~/.claude/settings.json），其余档无工具 one-shot。
 		const prompt = [
-			"你是 MiniPiBot 边缘节点受限执行器（来自 bot-swarm-dsh 远端协同调用，无工具、无记忆、纯文本应答）。",
+			cfg.trustMode === "agent-session"
+				? "你是 MiniPiBot 边缘节点受限执行代理（来自 bot-swarm-dsh 远端协同调用），按能力边界声明处理任务。"
+				: "你是 MiniPiBot 边缘节点受限执行器（来自 bot-swarm-dsh 远端协同调用，无工具、无记忆、纯文本应答）。",
 			"禁止编造未执行的系统命令或声称已修改本地配置/记忆/代码。",
 			...(payload?.instruction ? [wrapUntrusted("任务指令", payload.instruction)] : []),
 			...(payload?.originText ? [wrapUntrusted("用户原话", payload.originText)] : []),
 			...(!payload?.instruction && record.input ? [wrapUntrusted("来信内容", record.input)] : []),
 		].join("\n\n");
+		if (cfg.trustMode === "agent-session") {
+			if (!opts.runAgentTask) {
+				return { output: "策略拒绝：节点 trustMode=agent-session 但未装配受限 agent 执行器", outcome: "rejected_policy", errorCode: "rejected_policy", ...baseMeta };
+			}
+			const agentText = await opts.runAgentTask(prompt, signal);
+			const packedAgent = await prepareOutputAndEvidence(record.namespace, record.id, agentText);
+			return { output: packedAgent.output, ...(packedAgent.evidence ? { evidence: packedAgent.evidence } : {}), outcome: "ok", errorCode: "ok", ...baseMeta };
+		}
 		const text = await opts.oneShot(prompt, signal);
 		const packed = await prepareOutputAndEvidence(record.namespace, record.id, text);
 		return { output: packed.output, ...(packed.evidence ? { evidence: packed.evidence } : {}), outcome: "ok", errorCode: "ok", ...baseMeta };

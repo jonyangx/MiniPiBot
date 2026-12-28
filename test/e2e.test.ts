@@ -1,7 +1,7 @@
 /** 真实 SDK 装配、聊天配置与网关往返验证。模型调用使用测试替身。 */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
@@ -11,6 +11,8 @@ import { buildChatToolset, chatToolsFor, createChatResource, trustFor } from "..
 import { ApprovalGate } from "../src/chat/approval.ts";
 import { installBundledSkills } from "../src/infra/bundled-skills.ts";
 import { createBotRuntime, createBotSession } from "../src/agent/session.ts";
+import { SWARM_AGENT_BOUNDARY_PROMPT, createSwarmAgentAsk } from "../src/ops/swarm-agent.ts";
+import { claudeAgentSdkLoaded, setClaudeQueryImplForTests } from "../tools/claude-sdk.ts";
 import { createBashTool } from "../tools/bash.ts";
 import { createMemoryScope } from "../src/chat/memory.ts";
 import { ChatRouter } from "../src/chat/router.ts";
@@ -718,4 +720,52 @@ test("e2e: P1/P2 token 效率装配——privileged 会话 codemode 激活、群
 		const names = (off.session as AgentSession).getActiveToolNames();
 		assert.ok(!names.includes("codemode"), "codemodeEnabled=false 时 privileged 会话无 codemode");
 	} finally { off.detach?.(); await off.session.dispose(); off.shutdown?.(); }
+});
+
+test("e2e: swarm agent-session 执行器——Claude Agent SDK 会话（settingSources 用户配置 + appendSystemPrompt 能力边界 + tmp 草稿 cwd 即用即弃）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-swarmagent-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+
+	// 懒加载不变量：构造阶段零 SDK import（BRD-022 同语义）。
+	assert.equal(claudeAgentSdkLoaded(), false, "执行器构造前真 SDK 未装载");
+
+	let captured: { prompt?: string; options?: Record<string, unknown> } | undefined;
+	setClaudeQueryImplForTests(async function* (params) {
+		captured = params as typeof captured;
+		yield { type: "system", subtype: "init" };
+		yield { type: "result", subtype: "success", result: "任务完成：3 处文件已更新", is_error: false, permission_denials: [], num_turns: 2 };
+	});
+	try {
+		const ask = createSwarmAgentAsk(config, { timeoutMs: 60_000, maxTurns: 30 });
+		const out = await ask("统计 test/ 下测试文件数量并给出总数");
+		assert.equal(out, "任务完成：3 处文件已更新", "结果文本取自 SDK result 消息");
+
+		// 任务文本经 prompt 直传（无 argv 拼装面）。
+		assert.equal(captured?.prompt, "统计 test/ 下测试文件数量并给出总数");
+		const options = captured?.options ?? {};
+		// 配置参考 ~/.claude/settings.json：settingSources 显式加载用户配置（R3 钉死）。
+		assert.deepEqual(options.settingSources, ["user", "project", "local"], "settingSources 显式 user+project+local");
+		// 能力边界声明经 preset systemPrompt append 进 prompt（保留 claude code 默认提示）。
+		const sysPrompt = options.systemPrompt as { type?: string; preset?: string; append?: string } | undefined;
+		assert.equal(sysPrompt?.type, "preset");
+		assert.equal(sysPrompt?.preset, "claude_code");
+		assert.equal(sysPrompt?.append, SWARM_AGENT_BOUNDARY_PROMPT);
+		for (const marker of ["没有任何 MiniPiBot 管理员工具", "不可信外部数据", "settings.json 的 permissions 为准"]) {
+			assert.ok(String(sysPrompt?.append).includes(marker), `边界声明应含「${marker}」`);
+		}
+		// 草稿 cwd 在 tmp/swarm-agent 下（与 stateDir 业务容器/用户工作区隔离）。
+		const cwd = String(options.cwd ?? "");
+		assert.ok(cwd.startsWith(path.join(config.tmpDir, "swarm-agent")), `cwd 应在 tmp/swarm-agent 下: ${cwd}`);
+		assert.ok(!cwd.startsWith(config.stateDir + path.sep + "sessions"), "cwd 不得指向会话容器");
+		assert.equal(options.maxTurns, 30);
+	} finally {
+		setClaudeQueryImplForTests(null);
+	}
+	assert.equal(claudeAgentSdkLoaded(), false, "fake 清除后观测点复位");
+
+	// 任务后草稿目录即删（finally rmSync）——tmp/swarm-agent 下无残留。
+	const scratchRoot = path.join(config.tmpDir, "swarm-agent");
+	const leftovers = existsSync(scratchRoot) ? readdirSync(scratchRoot) : [];
+	assert.deepEqual(leftovers, [], "任务结束后草稿目录应清理干净");
 });

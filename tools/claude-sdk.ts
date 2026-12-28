@@ -129,6 +129,8 @@ export interface ClaudeSdkOptionsInput {
 	canUseTool?: ClaudeCanUseTool;
 	env?: Record<string, string | undefined>;
 	pathToClaudeCodeExecutable?: string;
+	/** 追加到默认 claude code system prompt 之后（BRD-053 swarm agent-session 能力边界声明）。 */
+	appendSystemPrompt?: string;
 	/** BRD-034：交互 sink 在场 → allowedTools 追加 ask_user 免提示（纯交互无副作用，D7）。 */
 	interact?: unknown;
 }
@@ -147,6 +149,10 @@ export function buildClaudeSdkOptions(input: ClaudeSdkOptionsInput): ClaudeSdkOp
 	if (input.canUseTool) options.canUseTool = input.canUseTool;
 	if (input.env) options.env = { ...input.env };
 	if (input.pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = input.pathToClaudeCodeExecutable;
+	if (input.appendSystemPrompt) {
+		// 追加到默认 claude code preset system prompt 之后（SDK 无独立 appendSystemPrompt 顶层键）。
+		options.systemPrompt = { type: "preset", preset: "claude_code", append: input.appendSystemPrompt };
+	}
 	return options;
 }
 
@@ -208,6 +214,8 @@ export interface ClaudeSdkTaskParams {
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	pathToClaudeCodeExecutable?: string;
+	/** BRD-053：追加到默认 claude code preset system prompt 之后（swarm agent-session 能力边界声明）。 */
+	appendSystemPrompt?: string;
 	label?: string;
 	/** BRD-034：交互 sink 在场 → 注入 in-process ask_user MCP server（顶层 mcpServers，D1）。 */
 	interact?: ClaudeInteractionSink;

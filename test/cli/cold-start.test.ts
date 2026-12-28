@@ -76,10 +76,16 @@ test("cold-start: positive control rejects forbidden heavy module import", (t) =
 	assert.match(res.stderr, /\[cold-start\]/);
 });
 
-test("cold-start: bin/minipibot.js --version inherits guard via NODE_OPTIONS", () => {
+test("cold-start: dist/minipibot --version inherits guard via NODE_OPTIONS", (t) => {
+	// dist/minipibot 是 gitignore 的构建产物——fresh clone 未跑 build:bin 时跳过（本机开发常态已构建）。
+	const distBin = path.join(repoRoot, "dist", "minipibot");
+	if (!fs.existsSync(distBin)) {
+		t.skip("dist/minipibot 未构建（先跑 npm run build:bin）");
+		return;
+	}
 	const res = spawnSync(
 		process.execPath,
-		["bin/minipibot.js", "--version"],
+		[distBin, "--version"],
 		{
 			cwd: repoRoot,
 			encoding: "utf8",
