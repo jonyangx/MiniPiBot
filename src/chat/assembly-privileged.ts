@@ -18,7 +18,7 @@ import { createOneShotAsk, suspendTurnTimeouts, type BotModel } from "../agent/s
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
-import { hasInstalledScriptEntry, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
+import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
@@ -54,7 +54,12 @@ import { mediaReadiness, effectiveMediaConfig, resolveImagesMediaProvider, defau
 import { connectorsReadiness, readConnectorsSection } from "../../tools/connectors.ts";
 import { MessageAgentRegistry, createMessageAgentTool, readPlatformConfig } from "./platform.ts";
 import { createReadDocumentTool, createPackArchiveTool, type DocToolOptions } from "../../tools/doc-read.ts";
-import type { CodingWorkspace } from "../infra/workspaces.ts";
+import { workspaceRoots, type CodingWorkspace } from "../infra/workspaces.ts";
+
+function safeWorkspaceRoots(stateDir: string): string[] {
+	try { return workspaceRoots(stateDir); }
+	catch { return []; }
+}
 
 /**
  * privileged 注入块实际引用的 opts 字段结构子集（createChatResource 完整 opts 结构兼容传入；
@@ -382,51 +387,26 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			else tools.push(gated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
-			const skillWrapperHint = (script: string) => solidifiedWrapperHint(script, (name) => {
-				const resolved = resolveExecutableSkillScriptEntry(config, name);
-				if (resolved) return { state: "solidified", entry: resolved.entry };
-				return hasInstalledScriptEntry(config, name) ? "installed" : null;
-			});
-			if (index >= 0) tools[index] = createBashTool({
-				get allowlist() { return config.bashAllowlist; },
-				cwd: config.stateDir,
-				sensitivePatterns: config.sensitivePatterns,
-				hardDeny: config.shellHardDeny,
-				stateDir: config.stateDir,
-				resultMaxChars: config.toolResultMaxChars,
-				needsApprovalVerdict: true,
-				authorize: opts.authorize,
-				wrapperHint: skillWrapperHint,
-				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
-				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
-				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
-				onMissReview: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
-			});
-			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
-			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
-			tools.push(createScriptShellTool({
-				tmpDir: config.tmpDir,
-				cwd: config.stateDir,
-				timeoutMs: config.turnTimeoutMs,
-				sensitivePatterns: config.sensitivePatterns,
-				hardDeny: config.shellHardDeny,
-				// #568 改道（2026-12-22）：固化纯包装 → 直接引导 run_adopted_skill 免审批；
-				// 复合/未固化 → hint 经 why 落卡「标记原因」（scriptApprovalCard 渲染，goal 不受污染）。
-				wrapperHint: skillWrapperHint,
-				// BRD-043 R5：只读脚本确定性自动放行（config.approvalReadonlyAuto 热键 getter 现读；
-				// 缺省关——开关关闭时行为与现状逐字节一致）。
-				readonlyAuto: () => config.approvalReadonlyAuto,
-				// BRD-042 R4：同款脚本（同哈希）此前已批准 ≥1 次（本次为第 2+ 次）→ why 追加卡尾
-				// 升格建议（solidify / propose_plan）；计数 0 → 零新增文案（回归安全，缺省标记原因不变）。
-				onNeedsApproval: (script, goal, why) => approvalGate.request(
-					gateMeta,
-					script,
-					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
-				),
-			}));
+			const skillWrapperHint = (script: string) => solidifiedWrapperHint(
+				script,
+				(name) => {
+					const resolved = resolveExecutableSkillScriptEntry(config, name);
+					if (resolved) return { state: "solidified", entry: resolved.entry };
+					const issue = skillAuthorizationIssue(config, name);
+					if (issue === "package-drift" || issue === "entry-drift") return { state: "drift", issue };
+					return hasInstalledScriptEntry(config, name) ? "installed" : null;
+				},
+				(bin) => {
+					const target = listSolidifiedSkills(config).find(
+						(s) => s.entry.kind === "python" && (s.cliBins?.includes(bin) || s.name === bin),
+					);
+					return target ? target.name : null;
+				},
+			);
 			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。
 			// 敏感/硬拒扫描仍生效（不免除），注入范围与 run_shell_script 相同。
-			tools.push(createRunAdoptedSkillTool({
+			// 先构造以便 bash/run_shell_script 纯包装 redirect 透明委派同一执行链（tools 数组顺序不变）。
+			const runAdoptedSkillTool = createRunAdoptedSkillTool({
 				tmpDir: config.tmpDir,
 				cwd: config.stateDir,
 				timeoutMs: config.turnTimeoutMs,
@@ -441,7 +421,63 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
+			});
+			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal): Promise<string | null> => {
+				const resolved = resolveExecutableSkillScriptEntry(config, skill);
+				if (!resolved || resolved.authorization !== "solidified") return null;
+				if (resolved.entry.kind === "shell" && args.length > 0) return null;
+				const result = await runAdoptedSkillTool.execute(
+					`redirect-${skill}`,
+					resolved.entry.kind === "python" ? { skillName: skill, args: [...args] } : { skillName: skill },
+					signal,
+					undefined,
+					undefined as never,
+				);
+				const first = result.content[0];
+				return first?.type === "text" ? first.text : null;
+			};
+			if (index >= 0) tools[index] = createBashTool({
+				get allowlist() { return config.bashAllowlist; },
+				cwd: config.stateDir,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				stateDir: config.stateDir,
+				resultMaxChars: config.toolResultMaxChars,
+				readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
+				needsApprovalVerdict: true,
+				authorize: opts.authorize,
+				wrapperHint: skillWrapperHint,
+				executeRedirect,
+				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
+				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
+				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
+				onMissReview: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
+			});
+			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
+			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
+			tools.push(createScriptShellTool({
+				tmpDir: config.tmpDir,
+				cwd: config.stateDir,
+				timeoutMs: config.turnTimeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				// #568 改道（2026-12-22）：固化纯包装 → 透明委派 run_adopted_skill 免审批；
+				// 复合/漂移/未固化 → hint 经 why 落卡「标记原因」（scriptApprovalCard 渲染，goal 不受污染）。
+				wrapperHint: skillWrapperHint,
+				executeRedirect,
+				// BRD-043 R5：只读脚本确定性自动放行（config.approvalReadonlyAuto 热键 getter 现读；
+				// 缺省关——开关关闭时行为与现状逐字节一致）；越界路径经 readonlyRoots 回落审批链。
+				readonlyAuto: () => config.approvalReadonlyAuto,
+				readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
+				// BRD-042 R4：同款脚本（同哈希）此前已批准 ≥1 次（本次为第 2+ 次）→ why 追加卡尾
+				// 升格建议（solidify / propose_plan）；计数 0 → 零新增文案（回归安全，缺省标记原因不变）。
+				onNeedsApproval: (script, goal, why) => approvalGate.request(
+					gateMeta,
+					script,
+					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
+				),
 			}));
+			tools.push(runAdoptedSkillTool);
 			// BRD-028：Shell 任务执行与验收（结构化多步提交 + 任务 ID 关联事实 + 检查验收）。
 			// 注入面与 run_shell_script 相同（审批模式管理员单聊）；审批对账全局单点在 serve-approval。
 			if (opts.shellTaskStore) {

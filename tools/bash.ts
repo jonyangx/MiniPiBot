@@ -1,6 +1,7 @@
+import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { launchValidatedCommand } from "./shell-launcher.ts";
-import { normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
+import { containsPathFs, normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
 import { spillResult } from "../src/infra/spillover.ts";
 import { log } from "../src/infra/logger.ts";
 import type { SolidifiedWrapperHint } from "./script-shell.ts";
@@ -228,6 +229,96 @@ export function containsParentDir(command: string, platform: ClassifierPlatform 
 	);
 }
 
+/** 裸 `~` / `~/...`（win32 含 `~\...`）token 检测：argv 直跑工具不会展开波浪号。 */
+export function hasTildePath(command: string, platform: ClassifierPlatform = "posix"): boolean {
+	return command.trim().split(/\s+/).some((tok) =>
+		tok === "~" || tok.startsWith("~/") || (platform === "windows" && tok.startsWith("~\\")),
+	);
+}
+
+/** 接受文件路径参数的只读命令（用于绝对路径目录边界校验；ps/df/systemctl 等系统信息命令不在内）。 */
+const PATH_SCOPED_READ_ONLY = new Set([
+	"ls", "cat", "head", "tail", "wc", "file", "stat", "du",
+	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
+	"md5sum", "sha1sum", "sha256sum", "cksum", "readlink", "realpath",
+	"cut", "uniq", "comm", "column", "tac", "rev", "join", "paste",
+]);
+
+/** 常见虚拟/空设备只读路径精确白名单（不放行整棵 /proc/，防 /proc/self/environ 泄密与 /proc/1/root 越界）。 */
+const ALLOWED_VIRTUAL_READ_PATHS = new Set([
+	"/dev/null",
+	"/proc/meminfo",
+	"/proc/cpuinfo",
+	"/proc/loadavg",
+	"/proc/uptime",
+	"/proc/version",
+	"/proc/stat",
+	"/proc/mounts",
+]);
+
+function isAllowedVirtualReadPath(target: string, platform: ClassifierPlatform): boolean {
+	if (platform === "windows") return false;
+	return ALLOWED_VIRTUAL_READ_PATHS.has(target);
+}
+
+function isAbsoluteToken(tok: string, platform: ClassifierPlatform): boolean {
+	if (platform === "windows") return /^(?:[a-zA-Z]:[\\/]|\\\\)/.test(tok);
+	return tok.startsWith("/");
+}
+
+/**
+ * 校验只读命令的路径参数是否越出允许根目录集合（roots）。
+ * 返回首个越界路径 token；全部在允许根内（或命令非文件类只读）返回 undefined。
+ * 刻意只收窄「内置只读免审路径」——运营者显式 allowlist 放行的命令不受此限。
+ */
+export function findDisallowedReadOnlyPath(
+	command: string,
+	roots: readonly string[],
+	cwd?: string,
+	platform: ClassifierPlatform = "posix",
+): string | undefined {
+	if (!roots.length) return undefined;
+	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+	let head = (argv[0] ?? "").split(platform === "windows" ? /[\\/]/ : "/").pop()?.toLowerCase() ?? "";
+	if (platform === "windows" && WIN_EXE_SUFFIX.test(head)) head = head.slice(0, -4);
+	if (!PATH_SCOPED_READ_ONLY.has(head)) return undefined;
+	const isGrepLike = head === "grep" || head === "egrep" || head === "fgrep" || head === "zgrep" || head === "rg";
+	let skippedPattern = !isGrepLike;
+	const args = argv.slice(1);
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i]!;
+		if (raw === "--") continue;
+		if (raw.startsWith("-")) {
+			// grep -e <pat> / --regexp=<pat> 已提供模式，后续位置参数全是路径。
+			if (isGrepLike && (raw === "-e" || raw === "--regexp" || raw.startsWith("--regexp="))) skippedPattern = true;
+			if (isGrepLike && (raw === "-f" || raw === "--file") && args[i + 1]) {
+				const f = args[++i]!;
+				if (isAbsoluteToken(f, platform) && !isAllowedVirtualReadPath(f, platform)) {
+					const ok = roots.some((root) => containsPathFs(root, f, { inclusive: true }));
+					if (!ok) return f;
+				}
+			}
+			continue;
+		}
+		if (raw === "~" || raw.startsWith("~/") || (platform === "windows" && raw.startsWith("~\\"))) return raw;
+		// 对 grep/rg：首个非 flag 参数若不是绝对路径，视为模式串跳过。
+		if (!skippedPattern && !isAbsoluteToken(raw, platform)) {
+			skippedPattern = true;
+			continue;
+		}
+		if (isAbsoluteToken(raw, platform)) {
+			if (isAllowedVirtualReadPath(raw, platform)) continue;
+			const ok = roots.some((root) => containsPathFs(root, raw, { inclusive: true }));
+			if (!ok) return raw;
+		} else if (cwd) {
+			const resolved = platform === "windows" ? path.win32.resolve(cwd, raw) : path.resolve(cwd, raw);
+			const ok = roots.some((root) => containsPathFs(root, resolved, { inclusive: true }));
+			if (!ok) return raw;
+		}
+	}
+	return undefined;
+}
+
 /**
  * R5 内置只读放行清单（BRD-001）：宿主维护的无副作用诊断/读取命令，在白名单与
  * auto-reviewer 之前直接放行——管理员聊天会话没有只读文件工具，ls/cat/grep 走 bash
@@ -446,6 +537,10 @@ export function createBashTool(opts: {
 	onNeedsApproval?: (command: string, why?: string) => Promise<string | null>;
 	/** 已固化技能入口调用改道（#568 同族：防止模型经 run_whitelisted_command 直跑 skills/<name>/scripts/... 触发审批卡）。 */
 	wrapperHint?: (command: string) => SolidifiedWrapperHint | null;
+	/** 可选：命中固化纯包装 redirect 时透明委派执行（复用 run_adopted_skill 全套门禁；返回 null 回退引导文案）。 */
+	executeRedirect?: (skill: string, args: readonly string[], signal?: AbortSignal) => Promise<string | null>;
+	/** 只读免审允许的根目录集合（动态现读；传入后内置只读命令越界路径不再免审直放，杜绝扫盘 /root /opt /srv 等）。 */
+	readonlyRoots?: () => readonly string[];
 	/** 自动审查钩子（auto-reviewer）：白名单未命中且进入审批前先经 LLM 判决；
 	 * allow=本次放行 / deny=拒并给理由 / ask=转人工审批卡。审查失败时钩子自身应回 ask。 */
 	onMissReview?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
@@ -504,7 +599,16 @@ export function createBashTool(opts: {
 				const hint = opts.wrapperHint?.(command);
 				if (hint?.kind === "redirect") {
 					log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+					if (opts.executeRedirect) {
+						const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
+						if (direct !== null) return textResult(direct);
+					}
 					return textResult(hint.text);
+				}
+				if (hasTildePath(command, classifierPlatform())) {
+					return textResult(
+						`REJECTED: 本工具按 argv 直跑，不会展开 \`~\`。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`。`,
+					);
 				}
 				let allowed = false;
 				let reviewReason: string | undefined = hint?.kind === "hint" ? hint.text : undefined;
@@ -541,6 +645,10 @@ export function createBashTool(opts: {
 					const hint = opts.wrapperHint?.(command);
 					if (hint?.kind === "redirect") {
 						log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+						if (opts.executeRedirect) {
+							const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
+							if (direct !== null) return textResult(direct);
+						}
 						return textResult(hint.text);
 					}
 					if (hasShellMetachar(command, platform)) {
@@ -552,6 +660,25 @@ export function createBashTool(opts: {
 				return textResult(
 					`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`,
 				);
+			} else {
+				const platform = classifierPlatform();
+				if (!matchesAllowlist(command, allowlist, platform)) {
+					// 仅收窄「内置只读免审路径」（运营者显式 allowlist 不受此限）：拒裸 `~` 与越界绝对路径，杜绝发散扫盘。
+					if (hasTildePath(command, platform)) {
+						return textResult(
+							`REJECTED: 本工具按 argv 直跑，不会展开 \`~\`。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`。`,
+						);
+					}
+					const roots = opts.readonlyRoots?.();
+					if (roots?.length) {
+						const disallowed = findDisallowedReadOnlyPath(command, roots, opts.cwd, platform);
+						if (disallowed) {
+							return textResult(
+								`REJECTED: 只读免审路径越界（\`${disallowed}\`）——仅允许免审读取 ${roots.join("、")} 内的路径（当前工作目录：${opts.cwd ?? baseHome ?? "默认"}）。不要探测无关系统目录；若目标确实在允许范围外，请先向用户确认路径。`,
+							);
+						}
+					}
+				}
 			}
 			try {
 				if (opts.authorize?.() === false) return textResult("DENIED: 当前会话的执行权限已变化。");
@@ -564,7 +691,11 @@ export function createBashTool(opts: {
 				if (result.killed) return textResult(`TIMEOUT after ${timeoutMs}ms\n${truncate(result.output)}`);
 				if (result.exitCode !== 0) {
 					const reason = result.exitCode === null ? "进程被信号终止" : `退出码 ${result.exitCode}`;
-					return textResult(`命令执行失败（${reason}）：\n${truncate(result.output || "(unknown error)")}`);
+					const out = truncate(result.output || "(unknown error)");
+					const cwdHint = opts.cwd && /No such file or directory|cannot access|ENOENT/i.test(result.output)
+						? `\n（当前工作目录：${opts.cwd}；不要发散探测 /root、/opt、/srv、/data 等无关目录。）`
+						: "";
+					return textResult(`命令执行失败（${reason}）：\n${out}${cwdHint}`);
 				}
 				return textResult(withSpillover(result.output || "(no output)"));
 			} catch (err) {

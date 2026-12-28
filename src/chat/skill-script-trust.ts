@@ -83,6 +83,16 @@ const PACKAGE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
  * 边界 fail-open（与 readSolidified 的容错风格一致）：文件数 >512、单文件 >512KiB、
  * 总量 >4MiB 或任何读取异常 → 返回 undefined，调用方回落「仅入口哈希」旧语义。
  */
+const PACKAGE_SKIP_DIRS = new Set(["cache", "__pycache__", ".git"]);
+const PACKAGE_SKIP_FILES = new Set([".DS_Store", ".gitignore"]);
+const PACKAGE_SKIP_SUFFIXES = [".md", ".pyc", ".pyo", ".log", ".tmp"];
+
+function shouldSkipPackageFile(name: string): boolean {
+	if (PACKAGE_SKIP_FILES.has(name)) return true;
+	const lowered = name.toLowerCase();
+	return PACKAGE_SKIP_SUFFIXES.some((suffix) => lowered.endsWith(suffix));
+}
+
 export function skillPackageFingerprint(dir: string): string | undefined {
 	try {
 		const relatives: string[] = [];
@@ -90,8 +100,8 @@ export function skillPackageFingerprint(dir: string): string | undefined {
 			for (const item of fs.readdirSync(rel ? path.join(dir, rel) : dir, { withFileTypes: true })) {
 				const child = rel ? `${rel}/${item.name}` : item.name;
 				if (item.isDirectory()) {
-					if (item.name !== "cache" && item.name !== "__pycache__") walk(child);
-				} else if (item.isFile() && !item.name.endsWith(".md")) {
+					if (!PACKAGE_SKIP_DIRS.has(item.name)) walk(child);
+				} else if (item.isFile() && !shouldSkipPackageFile(item.name)) {
 					relatives.push(child);
 				}
 			}
@@ -293,17 +303,49 @@ export function ensureSolidifyExecChannel(
 }
 
 /**
+ * 解析 SKILL.md frontmatter 的 `cli-bin:` 行（可选；逗号或 `[a, b]` 形态，≤4 个）。
+ * 用于固化 CLI 技能被模型裸调命令名时提供只读查询改道提示。
+ */
+export function parseSkillCliBins(text: string): string[] {
+	if (!text.startsWith("---")) return [];
+	const end = text.indexOf("\n---", 3);
+	if (end < 0) return [];
+	const bins: string[] = [];
+	for (const line of text.slice(3, end).split("\n")) {
+		const m = /^cli-bin:\s*(.*)$/.exec(line.trim());
+		if (!m) continue;
+		const raw = (m[1] ?? "").trim();
+		const body = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+		for (const item of body.split(",")) {
+			const bin = item.trim().toLowerCase();
+			if (!bin || !/^[a-z0-9][a-z0-9._-]{0,39}$/.test(bin)) continue;
+			if (bins.length >= 4 || bins.includes(bin)) continue;
+			bins.push(bin);
+		}
+	}
+	return bins;
+}
+
+/**
  * 列出全部当前可免审批执行的已固化/已采纳脚本技能（单源复用 resolveExecutableSkillScriptEntry）。
  * 供会话能力自述（capabilityPrompt）注入，让模型首轮即知无需再摸 skill_view 或走审批包装。
  */
-export function listSolidifiedSkills(config: AppConfig): Array<{ name: string; entry: SkillScriptEntry }> {
+export function listSolidifiedSkills(config: AppConfig): Array<{ name: string; entry: SkillScriptEntry; cliBins?: string[] }> {
 	const dir = path.join(config.stateDir, "skills");
 	try {
-		const out: Array<{ name: string; entry: SkillScriptEntry }> = [];
+		const out: Array<{ name: string; entry: SkillScriptEntry; cliBins?: string[] }> = [];
 		for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
 			if (!item.isDirectory() || !SKILL_NAME_RE.test(item.name)) continue;
 			const resolved = resolveExecutableSkillScriptEntry(config, item.name);
-			if (resolved) out.push({ name: item.name, entry: resolved.entry });
+			if (!resolved) continue;
+			let cliBins: string[] | undefined;
+			if (resolved.entry.kind === "python") {
+				try {
+					const parsed = parseSkillCliBins(fs.readFileSync(path.join(dir, item.name, "SKILL.md"), "utf8"));
+					if (parsed.length) cliBins = parsed;
+				} catch { /* 读取失败忽略 */ }
+			}
+			out.push({ name: item.name, entry: resolved.entry, ...(cliBins ? { cliBins } : {}) });
 		}
 		return out.sort((a, b) => a.name.localeCompare(b.name));
 	} catch {

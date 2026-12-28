@@ -10,7 +10,7 @@ import { sharedToolCatalog, type ToolCatalog, type ToolScope } from "../agent/to
 import { TaskInteractionStore } from "./task-interaction.ts";
 import { SkillCatalog } from "./skill-catalog.ts";
 import { SkillVersionStore } from "./skill-versions.ts";
-import { resolveExecutableSkillScriptEntry } from "./skill-reflection.ts";
+import { resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { listWorkOrders } from "./workorder-store.ts";
 import { installSkillPackage } from "./skill-install.ts";
@@ -189,6 +189,7 @@ export function buildManagedTools(options: ManagedToolsOptions): {
 		const [skillsList, skillView] = createSkillViewTools({
 			catalog: assembled.skillCatalog, scope: skillScope,
 			solidified: (name) => resolveExecutableSkillScriptEntry(options.config, name) !== null,
+			solidifiedIssue: (name) => skillAuthorizationIssue(options.config, name),
 		});
 		// 不变量：createSkillViewTools 恒返回 [listTool, viewTool] 两件；缺件为不可达防御分支（跳过注册）。
 		if (skillsList) direct.push(skillsList);

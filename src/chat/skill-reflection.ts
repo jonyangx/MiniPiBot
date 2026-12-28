@@ -756,6 +756,7 @@ export {
 	hasInstalledScriptEntry,
 	installedSkillInfos,
 	listSolidifiedSkills,
+	parseSkillCliBins,
 	parseSkillEnvKeys,
 	parseSkillFrontmatter,
 	pythonEntryUnderScripts,

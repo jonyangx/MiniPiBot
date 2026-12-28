@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, matchesHardDeny, matchesReadOnly, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
+import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, findDisallowedReadOnlyPath, hasTildePath, matchesHardDeny, matchesReadOnly, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
 import { isReadonlyScript, scriptTouchesGateCarrier } from "./risk.ts";
 import type { SkillAuthorizationIssue } from "../src/chat/skill-script-trust.ts";
 import { log } from "../src/infra/logger.ts";
@@ -504,21 +504,89 @@ function tokenizeShellClause(clause: string): string[] {
 	return tokens;
 }
 
-/** 判断某段是否是「真正执行该入口」的调用（跳过可选 env/exec/VAR=VAL 前缀与解释器；拒绝 cat/rm/cp/-c 等）。 */
+/** 允许跳过的无代码执行语义 Python 短参数（拒 -c / -m / 未知参数）。 */
+const SAFE_PYTHON_FLAGS = new Set(["-u", "-B", "-E", "-s", "-O", "-OO"]);
+
+/** 剥除未加引号的 `2>&1` 合并重定向，保留其余文本供复合判定与参数提取。 */
+function stripHarmlessFdMerge(clause: string): string {
+	let out = "";
+	let quote: string | null = null;
+	let escaped = false;
+	for (let i = 0; i < clause.length; i++) {
+		const ch = clause[i]!;
+		if (escaped) { out += ch; escaped = false; continue; }
+		if (ch === "\\" && quote !== "'") { out += ch; escaped = true; continue; }
+		if (quote) {
+			out += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === '"' || ch === "'") { quote = ch; out += ch; continue; }
+		if (clause.slice(i, i + 4) === "2>&1" && (i === 0 || /\s/.test(clause[i - 1]!)) && (i + 4 >= clause.length || /\s/.test(clause[i + 4]!))) {
+			i += 3;
+			continue;
+		}
+		out += ch;
+	}
+	return out.replace(/\s+/g, " ").trim();
+}
+
+/** 从复合段提取主调用前缀（切掉管道/重定向及紧邻重定向前的裸 fd 数字如 `2>/tmp/out`）。 */
+function leadingCommandSegment(clause: string): string {
+	const cleaned = stripHarmlessFdMerge(clause);
+	const cut = cleaned.search(/[|<>]/);
+	if (cut < 0) return cleaned;
+	return cleaned.slice(0, cut).replace(/\s+\d+$/, "").trim();
+}
+
+/** 轻量解析 `VAR=literal`（含可选 `export `），仅收无命令替换的常量赋值。 */
+function parseSimpleEnvAssignment(clause: string): { key: string; value: string } | undefined {
+	const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+?)\s*$/.exec(clause);
+	if (!m) return undefined;
+	const key = m[1]!;
+	let value = m[2]!;
+	if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+		if (value.startsWith('"') && /[$`\\]/.test(value)) return undefined;
+		value = value.slice(1, -1);
+	} else if (/[\s"'$`;&|<>()]/.test(value)) {
+		return undefined;
+	}
+	return { key, value };
+}
+
+/** 仅展开单个 `$VAR` 或 `${VAR}` 的已知常量引用，供 `VAR=... && cd "$VAR"` 识别。 */
+function expandKnownVars(clause: string, vars: ReadonlyMap<string, string>): string {
+	if (!vars.size || !clause.includes("$")) return clause;
+	return clause.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced?: string, bare?: string) => {
+		const key = braced ?? bare ?? "";
+		return vars.get(key) ?? full;
+	});
+}
+
+/** 判断某段是否是「真正执行该入口」的调用（跳过可选 env [-u KEY]/exec/VAR=VAL 前缀与解释器无害 flag；拒绝 cat/rm/cp/-c/-m 等）。 */
 function parseEntryInvocation(clause: string, match: string): { isCall: true; args: string[] } | { isCall: false } {
-	const tokens = tokenizeShellClause(clause);
+	const tokens = tokenizeShellClause(stripHarmlessFdMerge(clause));
 	let i = 0;
 	while (i < tokens.length) {
 		const tok = tokens[i]!;
-		if (ENV_ASSIGN_TOKEN_RE.test(tok) || tok === "env" || tok === "exec") { i++; continue; }
+		if (ENV_ASSIGN_TOKEN_RE.test(tok) || tok === "exec") { i++; continue; }
+		if (tok === "env") {
+			i++;
+			while (i < tokens.length && tokens[i] === "-u" && i + 1 < tokens.length) i += 2;
+			continue;
+		}
 		break;
 	}
 	if (i >= tokens.length) return { isCall: false };
 	const firstBase = (tokens[i]!.split(/[\\/]/).pop() ?? "").toLowerCase();
 	if (INTERPRETER_BASENAME_RE.test(firstBase)) {
+		const isPython = firstBase.startsWith("python");
 		i++;
-		// 拒绝 python -c / bash -c 等内联代码形态
-		if (i < tokens.length && tokens[i]!.startsWith("-")) return { isCall: false };
+		while (i < tokens.length && tokens[i]!.startsWith("-")) {
+			// 仅跳过无代码执行语义的 Python 短参数（拒 -c / -m / 未知 flag）。
+			if (isPython && SAFE_PYTHON_FLAGS.has(tokens[i]!)) { i++; continue; }
+			return { isCall: false };
+		}
 	}
 	const entryTok = tokens[i];
 	if (!entryTok) return { isCall: false };
@@ -530,39 +598,48 @@ function parseEntryInvocation(clause: string, match: string): { isCall: true; ar
 
 export type SolidifiedWrapperTarget =
 	| { state: "solidified"; entry?: { relative: string; kind: "shell" | "python" } }
+	| { state: "drift"; issue: "package-drift" | "entry-drift" }
 	| { state: "installed" };
 
 export type SolidifiedWrapperHint =
-	| { kind: "redirect"; skill: string; text: string }
+	| { kind: "redirect"; skill: string; args?: string[]; text: string }
 	| { kind: "hint"; text: string };
 
 /**
  * 固化包装识别与改道（2026-12-22 审批卡 #568 实发）。
- * - solidified + 纯包装（空行/注释/set -euo pipefail/纯单条 env 赋值/同技能 cd/唯一真入口调用）→ redirect；
+ * - solidified + 纯包装（空行/注释/set -euo pipefail/纯单条 env 赋值/同技能 cd/唯一真入口调用/2>&1）→ redirect；
  * - 命中非入口 sibling、shell 入口带参、多段调用或任意复合语法（`|`, `||`, `&`, `<`, `>`, `$(`, `` ` ``）→ hint；
+ * - drift（曾固化但指纹漂移）→ hint 引导 `--refresh` 恢复（不误报未固化）；
  * - installed（有入口未固化）→ hint 引导 /skill solidify。
+ * - cliResolve（可选）：裸 CLI 命令名（如 `ease-cli status`）命中已固化技能时只给 hint（避免误拦变更类审批）。
  */
 export function solidifiedWrapperHint(
 	script: string,
 	resolve: (name: string) => SolidifiedWrapperTarget | "solidified" | "installed" | null,
+	cliResolve?: (bin: string) => string | null,
 ): SolidifiedWrapperHint | null {
 	// 合并反斜杠续行，再剥除注释与空行、按顶层 `&&` / `;` 展平。
 	const joined = normalizeScriptNewlines(script).replace(/\\\n/g, " ");
 	const clauses: string[] = [];
+	const envVars = new Map<string, string>();
 	for (const rawLine of joined.split("\n")) {
 		const line = stripInlineComment(rawLine);
 		if (!line.trim() || COMMENT_LINE_RE.test(line)) continue;
 		for (const part of splitShellClauses(line)) {
 			const clean = stripInlineComment(part).trim();
-			if (clean && !COMMENT_LINE_RE.test(clean)) clauses.push(clean);
+			if (!clean || COMMENT_LINE_RE.test(clean)) continue;
+			clauses.push(clean);
+			const assign = parseSimpleEnvAssignment(clean);
+			if (assign) envVars.set(assign.key, assign.value);
 		}
 	}
-	const candidates: Array<{ name: string; match: string; relPath: string; state: "solidified" | "installed"; entry?: { relative: string; kind: "shell" | "python" } }> = [];
+	const candidates: Array<{ name: string; match: string; relPath: string; state: "solidified" | "installed" | "drift"; issue?: "package-drift" | "entry-drift"; entry?: { relative: string; kind: "shell" | "python" } }> = [];
 	const pushCandidate = (name: string, match: string, relPath: string): void => {
 		if (!name || candidates.some((c) => c.name === name)) return;
 		const resolved = resolve(name);
 		if (resolved === null) return;
 		if (typeof resolved === "string") candidates.push({ name, match, relPath, state: resolved });
+		else if (resolved.state === "drift") candidates.push({ name, match, relPath, state: "drift", issue: resolved.issue });
 		else candidates.push({ name, match, relPath, state: resolved.state, ...(resolved.state === "solidified" && resolved.entry ? { entry: resolved.entry } : {}) });
 	};
 	for (const clause of clauses) {
@@ -573,13 +650,14 @@ export function solidifiedWrapperHint(
 	let currentSkillDir: string | undefined;
 	let currentInScripts = false;
 	for (const clause of clauses) {
-		const cd = SKILL_CD_RE.exec(clause);
+		const expanded = expandKnownVars(clause, envVars);
+		const cd = SKILL_CD_RE.exec(expanded);
 		if (cd) {
 			currentSkillDir = cd[1];
 			currentInScripts = Boolean(cd[2]);
 			continue;
 		}
-		if (ANY_CD_RE.test(clause)) {
+		if (ANY_CD_RE.test(expanded)) {
 			currentSkillDir = undefined;
 			currentInScripts = false;
 			continue;
@@ -596,28 +674,61 @@ export function solidifiedWrapperHint(
 		}
 	}
 	const first = candidates[0];
-	if (!first) return null;
+	if (!first) {
+		if (cliResolve) {
+			for (const clause of clauses) {
+				const tokens = tokenizeShellClause(leadingCommandSegment(clause));
+				let i = 0;
+				while (i < tokens.length && (ENV_ASSIGN_TOKEN_RE.test(tokens[i]!) || tokens[i] === "env" || tokens[i] === "exec")) {
+					if (tokens[i] === "env" && tokens[i + 1] === "-u" && i + 2 < tokens.length) { i += 3; continue; }
+					i++;
+				}
+				const binTok = tokens[i];
+				if (!binTok) continue;
+				const bin = (binTok.split(/[\\/]/).pop() ?? "").toLowerCase();
+				const matchedSkill = bin ? cliResolve(bin) : null;
+				if (matchedSkill) {
+					return {
+						kind: "hint",
+						text: `检测到已固化 CLI 技能「${matchedSkill}」：若本次为只读查询请优先免审批调用 run_adopted_skill(skillName="${matchedSkill}", args=[...])（参数形态见该技能 SKILL.md）；变更类操作继续走审批卡。`,
+					};
+				}
+			}
+		}
+		return null;
+	}
 	const invocations: string[][] = [];
 	let composite = false;
 	for (const clause of clauses) {
-		if (hasUnquotedCompositeSyntax(clause)) {
+		const cleaned = stripHarmlessFdMerge(clause);
+		if (hasUnquotedCompositeSyntax(cleaned)) {
 			composite = true;
-			const invoked = parseEntryInvocation(clause.split(/[|<>]/)[0]!.trim(), first.match);
+			const invoked = parseEntryInvocation(leadingCommandSegment(cleaned), first.match);
 			if (invoked.isCall) invocations.push(invoked.args);
 			continue;
 		}
-		if (SHELL_BOILERPLATE_RE.test(clause)) continue;
-		const invoked = parseEntryInvocation(clause, first.match);
+		if (SHELL_BOILERPLATE_RE.test(cleaned)) continue;
+		const invoked = parseEntryInvocation(cleaned, first.match);
 		if (invoked.isCall) {
 			invocations.push(invoked.args);
 			continue;
 		}
-		const cd = SKILL_CD_RE.exec(clause);
+		const expanded = expandKnownVars(cleaned, envVars);
+		const cd = SKILL_CD_RE.exec(expanded);
 		if (cd && cd[1] === first.name) continue;
-		if (ENV_LINE_RE.test(clause)) continue;
+		if (ENV_LINE_RE.test(cleaned)) continue;
 		composite = true;
 	}
 	const args = invocations[0] ?? [];
+	if (first.state === "drift") {
+		const reason = first.issue === "package-drift"
+			? `整包指纹漂移（sibling 非文档文件已变化）——请用 /skill solidify ${first.name} <SHA-256> --refresh 重钉授权`
+			: `入口哈希漂移——请重新预览 /skill solidify ${first.name} 并确认新哈希`;
+		return {
+			kind: "hint",
+			text: `此脚本调用了已固化技能 ${first.name}，但当前授权已失效：${reason}。`,
+		};
+	}
 	if (first.state === "solidified") {
 		const isExactEntry = !first.entry || first.relPath === first.entry.relative;
 		const isShell = first.entry?.kind === "shell";
@@ -629,6 +740,7 @@ export function solidifiedWrapperHint(
 			return {
 				kind: "redirect",
 				skill: first.name,
+				...(isShell ? {} : { args }),
 				text: `该脚本是已固化技能 ${first.name} 入口的包装，无需审批——请改用工具 run_adopted_skill，参数：${callSpec}。服务 env 已含所需变量（缺失键请运营者写入 <stateDir>/.env）。请勿再用 run_shell_script 提交同款包装。`,
 			};
 		}
@@ -672,8 +784,12 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 	onNeedsApproval: (script: string, goal?: string, why?: string) => Promise<string | null>;
 	/** #568 改道（A2/H）：redirect = 固化纯包装免审批直达引导（不出卡不执行，携带技能名）；hint = 复合/未固化提示。 */
 	wrapperHint?: (script: string) => SolidifiedWrapperHint | null;
+	/** 可选：命中固化纯包装 redirect 时透明委派执行（复用 run_adopted_skill 全套门禁；返回 null 回退引导文案）。 */
+	executeRedirect?: (skill: string, args: readonly string[], signal?: AbortSignal) => Promise<string | null>;
 	/** BRD-043 R5：只读脚本确定性自动放行开关 getter（缺省恒 false——行为与现状逐字节一致）。 */
 	readonlyAuto?: () => boolean;
+	/** 只读自动放行允许的根目录集合（动态现读；与 bash 工具同口径，越界即回落审批链）。 */
+	readonlyRoots?: () => readonly string[];
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -695,7 +811,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 		description: "Submit a complete shell script for a complex multi-step task. The user must approve it via /approve (or /deny); once approved the script is created and executed automatically and the output is returned. Instead of pasting script code into your reply and asking the user to run it manually, always use this tool for script-sized tasks.",
 		promptGuidelines: [
 			"需要 shell 脚本完成复杂任务时，用 run_shell_script 提交完整脚本和可验证的预期结果 goal（用户审批后自动执行）。为关键步骤检查退出状态和最终产物。",
-			"脚本中 bot 状态目录固定指向 `~/.minipibot`（或 `MINIPIBOT_STATE_DIR`；POSIX 下 `$HOME` 同指该目录），任何目录处理一律基于该目录下的指定子目录，不要盲目探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录。",
+			"脚本中 `$HOME` 与 `MINIPIBOT_STATE_DIR` 均已直接指向 bot 状态目录（如 `/home/pi/.minipibot`），访问子目录请直接写 `$HOME/<子目录>` 或 `$MINIPIBOT_STATE_DIR/<子目录>`——不要写 `~/.minipibot` 或 `$HOME/.minipibot`（会展开成双层路径），也不要盲目探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录。",
 			"若同类脚本会重复执行，应建议沉淀到对应 skill 的 `skills/<name>/scripts/`（参数化 CLI 优先 `scripts/cli.py`），固化后经 `run_adopted_skill` 免审批复用，不要每轮重写临时脚本。",
 			"信息足够时把相关步骤合并为一个脚本一次提交（少走审批轮次）；提交前先确认前置条件与目标路径，需要用户拍板的决定先问清楚。",
 			"脚本只输出关键结果与验证证据（版本、路径、退出码），不要 echo 进度分隔线或逐段转贴原始文档；异常时只保留首段错误与原因。",
@@ -704,7 +820,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 			"脚本输出仅供你分析：回复用户只给关键摘要（成败、关键数值、异常），不要原样返回 JSON/Markdown 原文或中间/临时文件内容。",
 		],
 		parameters,
-		execute: async (_toolCallId: string, params: unknown) => {
+		execute: async (_toolCallId: string, params: unknown, signal?: AbortSignal) => {
 			const { script: input, goal: expected } = params as { script?: unknown; goal?: unknown };
 			const script = String(input ?? "").trim();
 			const goal = typeof expected === "string" ? expected.trim().slice(0, 1_000) || undefined : undefined;
@@ -726,13 +842,26 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 			if (hint?.kind === "redirect") {
 				// R6 埋点（reflect-digest 采集契约，字符串固定勿改）：固化纯包装被改道免审批。
 				log.warn("[script] wrapper-redirected", { skill: hint.skill });
+				if (opts.executeRedirect) {
+					const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
+					if (direct !== null) return textResult(direct);
+				}
 				return textResult(hint.text);
 			}
 			// BRD-043 R5：声明式只读脚本确定性自动放行（敏感/硬拒已先拒；只读判定 fail-closed——
-			// 任一段不满足即跳过本层维持完整审批链）。审计 readonly-autoallow（判据 = 确定性只读）。
-			if (opts.readonlyAuto?.() && isReadonlyScript(script, (command) => matchesReadOnly(command, classifierPlatform()))) {
-				log.warn("[script] readonly-autoallow", { lines: normalizeScriptNewlines(script).split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).length });
-				return textResult(await runShellScript(opts, script));
+			// 任一段不满足或路径越出 readonlyRoots 即跳过本层维持完整审批链）。审计 readonly-autoallow。
+			if (opts.readonlyAuto?.()) {
+				const platform = classifierPlatform();
+				const roots = opts.readonlyRoots?.();
+				const isAllowedReadOnly = (command: string): boolean => {
+					if (!matchesReadOnly(command, platform)) return false;
+					if (!roots?.length) return true;
+					return !hasTildePath(command, platform) && !findDisallowedReadOnlyPath(command, roots, opts.cwd, platform);
+				};
+				if (isReadonlyScript(script, isAllowedReadOnly)) {
+					log.warn("[script] readonly-autoallow", { lines: normalizeScriptNewlines(script).split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).length });
+					return textResult(await runShellScript(opts, script));
+				}
 			}
 			// 审批：返回审批卡文本（本轮不执行，等用户 /approve）；null = 已放行直接执行。
 			const card = await opts.onNeedsApproval(script, goal, hint?.kind === "hint" ? hint.text : undefined);
@@ -819,11 +948,14 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 			const resolved = await opts.resolveVersion?.(name);
 			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
 			// 版本化脚本恒为 shell 方言内容（反思围栏提取）；对象形态仅来自 resolveScript（固化/采纳解析）。
-			// 仅当版本库显式归档（script=null 且无 active version）或返回非空脚本时才屏蔽已固化入口；
-			// 若活跃版本本身无脚本（如纯文档/prompt 版本），仍允许回落到已固化的 scripts/cli.py。
-			const versioned = resolved?.script !== undefined && resolved.script !== null ? resolved.script : undefined;
+			// 仅当版本库显式归档（script=null 且无 active version）时屏蔽已固化入口；
+			// 若已显式固化（/skill solidify），优先使用固化入口，避免旧 chat 级围栏草稿覆盖新固化的 scripts/cli.py；
+			// 若活跃版本本身无脚本（如纯文档/prompt 版本），同样回落到已固化的 scripts/cli.py。
 			const versionArchived = resolved !== undefined && resolved.script === null && resolved.version === undefined;
-			const record = versioned === undefined && !versionArchived ? opts.resolveScript(name) : undefined;
+			const candidateRecord = !versionArchived ? opts.resolveScript(name) : undefined;
+			const isSolidified = Boolean(candidateRecord && typeof candidateRecord !== "string" && candidateRecord.authorization === "solidified");
+			const versioned = !isSolidified && resolved?.script !== undefined && resolved.script !== null ? resolved.script : undefined;
+			const record = versioned === undefined && !versionArchived ? candidateRecord : undefined;
 			const script = typeof versioned === "string" ? versioned
 				: typeof record === "string" ? record
 					: record?.script;

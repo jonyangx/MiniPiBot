@@ -440,8 +440,12 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 						].join("\n\n");
 					}
 					if (outcome.status === "drift") return `${ICON.warn} 脚本内容或已有授权发生变化。请重新预览 /skill solidify ${name}，核对后确认授权。`;
-					if (outcome.status === "already") return `${ICON.ok} skill「${name}」的固定脚本已授权且哈希一致。`;
-					return `${ICON.ok} 已授权 skill「${name}」的固定脚本，SHA-256 ${outcome.scriptHash}。`;
+					const refreshed = ctx.startNewSession ? await ctx.startNewSession().catch(() => false) : false;
+					const syncNote = refreshed
+						? "已自动刷新当前会话，可直接免审批调用。"
+						: "发 /new 可在当前会话立即生效。";
+					if (outcome.status === "already") return `${ICON.ok} skill「${name}」的固定脚本已授权且哈希一致。${syncNote}`;
+					return `${ICON.ok} 已授权 skill「${name}」的固定脚本，SHA-256 ${outcome.scriptHash}。${syncNote}`;
 				} catch (error) {
 					return `${ICON.warn} 固定脚本授权失败：${readableError(error)}`;
 				}

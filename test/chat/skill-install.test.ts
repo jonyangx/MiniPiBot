@@ -595,10 +595,45 @@ test("solidify shell 入口文案明确无参调用；多 .py 无 cli.py 给出�
 	assert.match(refreshed, /固定脚本入口 `scripts\/cli\.py`/);
 	assert.equal(refreshed.match(/执行通道（免审批）/g)?.length, 1);
 
-	// homeAnchorRule：明确 stateDir 为 $HOME，all-users/cron 不提 run_shell_script。
-	const rule = homeAnchorRule(state);
+	// homeAnchorRule：明确 stateDir 为 $HOME，all-users/cron 不提 run_shell_script，且警告勿写双层路径。
+	const rule = homeAnchorRule(state, { workspaceRoots: ["/srv/ws-demo"] });
 	assert.ok(rule.includes(state));
 	assert.match(rule, /\$HOME/);
 	assert.match(rule, /不要写 `\$HOME` 或 `~`/);
+	assert.match(rule, /勿写.*~\/\.minipibot/);
+	assert.match(rule, /\/srv\/ws-demo/);
 	assert.doesNotMatch(homeAnchorRule(state, { hasScriptShell: false }), /run_shell_script/);
+});
+
+test("solidify 成功后自动刷新会话、排除运行噪声文件并解析 cli-bin；CLI list/show/solidify 同源", async (t) => {
+	const state = await tmp();
+	const source = await tmp();
+	t.after(async () => { await rm(state, { recursive: true, force: true }); await rm(source, { recursive: true, force: true }); });
+	await makeScriptsSource(source, "cli-demo", { "cli.py": "print('ok')\n" });
+	await writeFile(
+		path.join(source, "cli-demo", "SKILL.md"),
+		"---\nname: cli-demo\ndescription: CLI 技能\ncli-bin: [demo-bin, demo]\n---\n\n# cli-demo\n\n用法。\n",
+	);
+	const config = fakeConfig(state);
+	assert.match(await installSkill(config, source), /装好了/);
+	const { listSolidifiedSkills, parseSkillCliBins, skillPackageFingerprint, solidifyInstalledSkill } = await import("../../src/chat/skill-reflection.ts");
+	assert.deepEqual(parseSkillCliBins("---\nname: x\ncli-bin: [demo-bin, demo]\n---\n"), ["demo-bin", "demo"]);
+
+	// 噪声文件（.DS_Store / *.pyc / *.log / *.tmp）不破坏整包指纹。
+	const skillDir = path.join(state, "skills", "cli-demo");
+	const fpBefore = skillPackageFingerprint(skillDir);
+	await writeFile(path.join(skillDir, ".DS_Store"), "junk");
+	await writeFile(path.join(skillDir, "scripts", "cli.pyc"), "bytecode");
+	await writeFile(path.join(skillDir, "run.log"), "log");
+	await writeFile(path.join(skillDir, "tmp.tmp"), "tmp");
+	assert.equal(skillPackageFingerprint(skillDir), fpBefore);
+
+	let refreshed = 0;
+	const command = skillCommand({ listSkills: () => [] } as never, config);
+	const ctx = { key: "k", isGroup: false, trust: "admin", startNewSession: async () => { refreshed++; return true; } } as never;
+	const preview = solidifyInstalledSkill(config, "cli-demo");
+	const reply = await command.execute(ctx, `/skill solidify cli-demo ${preview.scriptHash}`);
+	assert.match(reply, /已自动刷新当前会话/);
+	assert.equal(refreshed, 1);
+	assert.deepEqual(listSolidifiedSkills(config)[0]?.cliBins, ["demo-bin", "demo"]);
 });

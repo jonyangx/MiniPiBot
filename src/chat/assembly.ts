@@ -49,7 +49,7 @@ import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from 
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { packArchivePath, readDocumentPath } from "../../tools/doc-read.ts";
 import { availableExternalEngines, runExternalCoding } from "../../tools/external-coding.ts";
-import { CodingWorkspace } from "../infra/workspaces.ts";
+import { CodingWorkspace, workspaceRoots } from "../infra/workspaces.ts";
 import { assemblePrivilegedTools } from "./assembly-privileged.ts";
 
 // privileged 工具注入块已切出（assembly-privileged.ts，2026-12 >800 行重构）；公开符号转口 re-export，消费方 import 路径不变。
@@ -145,6 +145,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 		cwd: config.stateDir,
 		sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny,
 		stateDir: config.stateDir, resultMaxChars: config.toolResultMaxChars,
+		readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
 		allowReadOnly,
 	});
 	return {
@@ -256,6 +257,11 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 	} finally { await session.dispose(); }
 }
 
+export function safeWorkspaceRoots(stateDir: string): string[] {
+	try { return workspaceRoots(stateDir); }
+	catch { return []; }
+}
+
 /**
  * bot $HOME 目录锚定规则（带执行工具的会话注入）：
  * 宿主工具工作目录与 $HOME 均固定为 config.stateDir（默认 ~/.minipibot），明确告知模型
@@ -263,16 +269,21 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
  * 注意：run_whitelisted_command 按 argv 直跑无 shell 展开、且拒绝 `$` 元字符，
  * 因此必须引导模型在 bash 工具用相对路径或字面绝对路径，而在 run_shell_script 用 $HOME/…。
  */
-export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolean } = {}): string {
+export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolean; workspaceRoots?: readonly string[] } = {}): string {
 	const shellLabel = process.platform === "win32" ? "cmd/PowerShell" : "bash";
 	const scriptClause = opts.hasScriptShell === false
 		? ""
-		: `；\`run_shell_script\`（${shellLabel}）可直接用 \`$HOME/<指定目录>\``;
+		: `；\`run_shell_script\`（${shellLabel}）中 \`$HOME\` 与 \`MINIPIBOT_STATE_DIR\` **均直接等于** \`${stateDir}\`，请写 \`$HOME/<指定目录>\`（**勿写** \`~/.minipibot\` 或 \`$HOME/.minipibot\`，会展开成双层路径）`;
+	const wsRoots = opts.workspaceRoots?.filter(Boolean) ?? [];
+	const wsLine = wsRoots.length
+		? [`- 已配置的工作区目录（免审只读允许范围）：${wsRoots.join("、")}。`]
+		: [];
 	return [
 		"## 目录与 $HOME 约定",
 		`- 本机 bot 的 \`$HOME\` 固定为 \`${stateDir}\`（默认 \`~/.minipibot\`），命令默认工作目录就是 \`$HOME\`。`,
 		"- 任何文件/目录操作一律基于 `$HOME/<指定目录>`（常用：`skills/`、`tmp/`、`logs/`、`sessions/`、`bin/`），不要尝试探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录或全盘 `find /`；目标路径不存在时直接说明或询问用户。",
-		`- 工具路径写法：\`run_whitelisted_command\` 无 shell 展开且拦截 \`$\`，请用相对路径（如 \`skills/<name>\`）或字面路径 \`${stateDir}/<指定目录>\`（不要写 \`$HOME\` 或 \`~\`）${scriptClause}。`,
+		...wsLine,
+		`- 工具路径写法：\`run_whitelisted_command\` 无 shell 展开、拦截 \`$\` 与 \`~\`，且只读免审路径限定在允许根目录内；请用相对路径（如 \`skills/<name>\`）或字面路径 \`${stateDir}/<指定目录>\`（不要写 \`$HOME\` 或 \`~\`）${scriptClause}。`,
 	].join("\n");
 }
 
@@ -341,7 +352,7 @@ export async function createChatResource(
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script") }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
 				...tool,
 				execute: (...args) => {

@@ -771,3 +771,89 @@ test("run_adopted_skill: 活跃纯文档版本不屏蔽已固化 scripts/cli.py�
 	assert.match(await callSkill(toolArchived, { skillName: "archived-skill" }), /未找到可执行的已采纳脚本/);
 	assert.equal(archivedResolveCalls, 0, "显式归档版本必须继续阻止回退");
 });
+
+test("solidifiedWrapperHint: Python 短参数/env -u/2>&1/VAR+cd/drift/cliResolve 回归", () => {
+	const pyResolve = (name: string) => (name === "ease-cli"
+		? { state: "solidified" as const, entry: { relative: "scripts/cli.py", kind: "python" as const } }
+		: null);
+
+	// 1) python3 -u/-B 无害 flag 不再降级 hint 或丢 args。
+	const pyU = solidifiedWrapperHint("python3 -u skills/ease-cli/scripts/cli.py status", pyResolve);
+	assert.equal(pyU?.kind, "redirect");
+	assert.deepEqual(pyU?.kind === "redirect" ? pyU.args : undefined, ["status"]);
+	// 拒绝 -c / -m 内联或模块调用。
+	assert.equal(solidifiedWrapperHint("python3 -c 'print(1)' skills/ease-cli/scripts/cli.py", pyResolve)?.kind, "hint");
+
+	// 2) env -u FOO 前缀。
+	const envU = solidifiedWrapperHint("env -u FOO python3 skills/ease-cli/scripts/cli.py task-list", pyResolve);
+	assert.equal(envU?.kind, "redirect");
+	assert.deepEqual(envU?.kind === "redirect" ? envU.args : undefined, ["task-list"]);
+
+	// 3) 2>&1 不视为复合危险语法且不污染 args；2>/tmp/out 也不把 fd "2" 混进 args。
+	const mergeFd = solidifiedWrapperHint("python3 skills/ease-cli/scripts/cli.py task-list 2>&1", pyResolve);
+	assert.equal(mergeFd?.kind, "redirect");
+	assert.deepEqual(mergeFd?.kind === "redirect" ? mergeFd.args : undefined, ["task-list"]);
+	const redirFd = solidifiedWrapperHint("python3 skills/ease-cli/scripts/cli.py task-list 2>/tmp/err", pyResolve);
+	assert.equal(redirFd?.kind, "hint");
+	assert.match(redirFd!.text, /args=\["task-list"\]/);
+
+	// 4) 常量赋值 + cd "$VAR"。
+	const varCd = solidifiedWrapperHint('SKILL_DIR=~/.minipibot/skills/ease-cli && cd "$SKILL_DIR" && python3 scripts/cli.py status', pyResolve);
+	assert.equal(varCd?.kind, "redirect");
+	assert.deepEqual(varCd?.kind === "redirect" ? varCd.args : undefined, ["status"]);
+
+	// 5) drift 态给出 --refresh 引导（不误报未固化）。
+	const driftHint = solidifiedWrapperHint("python3 skills/ease-cli/scripts/cli.py status", () => ({ state: "drift", issue: "package-drift" }));
+	assert.equal(driftHint?.kind, "hint");
+	assert.match(driftHint!.text, /--refresh/);
+
+	// 6) cliResolve 裸命令名仅返回 hint（避免误拦变更类审批）。
+	const cliHint = solidifiedWrapperHint("ease-cli status", () => null, (bin) => (bin === "ease-cli" ? "ease-cli" : null));
+	assert.equal(cliHint?.kind, "hint");
+	assert.match(cliHint!.text, /run_adopted_skill\(skillName="ease-cli"/);
+});
+
+test("createScriptShellTool executeRedirect 与 run_adopted_skill solidified 优先于旧围栏版本", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		wrapperHint: () => ({ kind: "redirect", skill: "ease-cli", args: ["status"], text: "redirect" }),
+		executeRedirect: async (skill, args) => `DIRECT:${skill}:${args.join(",")}`,
+		onNeedsApproval: async () => "APPROVAL_CARD",
+	});
+	const redirected = await call(tool, { script: "python3 skills/ease-cli/scripts/cli.py status" });
+	assert.equal(redirected.content[0]?.type === "text" ? redirected.content[0].text : "", "DIRECT:ease-cli:status");
+
+	// 显式 solidified 优先于旧 chat 围栏草稿（仍尊重显式归档）。
+	const skillTool = createRunAdoptedSkillTool({
+		...shellOpts(dir),
+		resolveVersion: async () => ({ script: "echo from-stale-fence", version: { id: "v1" } }),
+		resolveScript: () => ({ script: "echo from-solidified", entry: { relative: "script.sh", kind: "shell" }, authorization: "solidified" }),
+	});
+	assert.match(await callSkill(skillTool, { skillName: "ease-cli" }), /from-solidified/);
+});
+
+test("createScriptShellTool readonlyAuto 受 readonlyRoots 约束（越界路径与 ~ 回落审批）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const target = path.join(dir, "ok.txt");
+	writeFileSync(target, "inside");
+	let approvals = 0;
+	const tool = createScriptShellTool({
+		...shellOpts(dir),
+		readonlyAuto: () => true,
+		readonlyRoots: () => [dir],
+		onNeedsApproval: async () => { approvals++; return "APPROVAL_CARD"; },
+	});
+	// 允许根内只读脚本 → 自动放行。
+	const ok = await call(tool, { script: "cat ok.txt" });
+	assert.match(ok.content[0]?.type === "text" ? ok.content[0].text : "", /inside/);
+	assert.equal(approvals, 0);
+	// 越界路径 /proc/self/environ 与 ~/.minipibot → 回落审批。
+	for (const script of ["ls /root\n", "cat /proc/self/environ\n", "ls ~/.minipibot/skills\n"]) {
+		const res = await call(tool, { script });
+		assert.equal(res.content[0]?.type === "text" ? res.content[0].text : "", "APPROVAL_CARD", script);
+	}
+	assert.equal(approvals, 3);
+});

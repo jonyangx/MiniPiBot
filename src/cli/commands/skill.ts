@@ -8,7 +8,15 @@ import path from "node:path";
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out } from "../output.ts";
 import type { AppConfig } from "../../config/config.ts";
-import { readAdoptedScript, stripFrontmatter } from "../../chat/skill-reflection.ts";
+import {
+	diagnoseNoScriptEntry,
+	hasInstalledScriptEntry,
+	readAdoptedScript,
+	resolveExecutableSkillScriptEntry,
+	skillAuthorizationIssue,
+	solidifyInstalledSkill,
+	stripFrontmatter,
+} from "../../chat/skill-reflection.ts";
 import { scriptFileExt } from "../../infra/platform.ts";
 
 /** 与 skill-install.ts 同口径（该常量未导出；此处复制定义并测试钉住一致性）。 */
@@ -19,16 +27,40 @@ const scriptFileName = (): string => `script.${scriptFileExt()}`;
 
 const SKILL_DIR = (config: AppConfig): string => path.join(config.stateDir, "skills");
 
-function listSkillDirs(config: AppConfig): Array<{ name: string; adopted: boolean; hasScript: boolean }> {
+function skillTrustStatus(config: AppConfig, name: string): { status: string; solidified: boolean; adopted: boolean; hasScript: boolean; issue: string | null } {
+	const executable = resolveExecutableSkillScriptEntry(config, name);
+	const issue = executable ? null : skillAuthorizationIssue(config, name);
+	const adopted = readAdoptedScript(config, name) !== null;
+	const hasScript = hasInstalledScriptEntry(config, name);
+	if (executable?.authorization === "solidified") {
+		return { status: `已固化（${executable.entry.relative}，免审批）`, solidified: true, adopted: true, hasScript: true, issue: null };
+	}
+	if (adopted) {
+		return { status: "已采纳脚本（legacy）", solidified: false, adopted: true, hasScript: true, issue: null };
+	}
+	if (issue === "package-drift") {
+		return { status: "整包指纹漂移（需 solidify --refresh）", solidified: false, adopted: false, hasScript: true, issue };
+	}
+	if (issue === "entry-drift") {
+		return { status: "入口哈希漂移（需重新 solidify）", solidified: false, adopted: false, hasScript: true, issue };
+	}
+	if (issue === "archived") {
+		return { status: "已归档", solidified: false, adopted: false, hasScript, issue };
+	}
+	if (hasScript) {
+		return { status: `有未固化固定脚本（可 minipibot skill solidify ${name}）`, solidified: false, adopted: false, hasScript: true, issue };
+	}
+	return { status: "prompt skill", solidified: false, adopted: false, hasScript: false, issue };
+}
+
+function listSkillDirs(config: AppConfig): Array<{ name: string; adopted: boolean; solidified: boolean; hasScript: boolean; issue: string | null; status: string }> {
 	const root = SKILL_DIR(config);
 	let entries: string[] = [];
 	try { entries = fs.readdirSync(root); } catch { return []; }
-	return entries.filter((name) => fs.statSync(path.join(root, name)).isDirectory()).map((name) => {
-		const adopted = readAdoptedScript(config, name) !== null;
-		const scriptName = scriptFileName();
-		const hasScript = fs.existsSync(path.join(root, name, scriptName)) || fs.existsSync(path.join(root, name, "script.sh"));
-		return { name, adopted, hasScript };
-	});
+	return entries.filter((name) => fs.statSync(path.join(root, name)).isDirectory()).map((name) => ({
+		name,
+		...skillTrustStatus(config, name),
+	}));
 }
 
 function skillBody(config: AppConfig, name: string): string | null {
@@ -45,8 +77,43 @@ async function runSkill(ctx: CliContext): Promise<number> {
 	try {
 		if (!verb || verb === "list") {
 			const items = listSkillDirs(config);
-			const rows = items.map((s): [string, string] => [s.name, `${s.adopted ? "已采纳脚本" : s.hasScript ? `有未采纳 ${scriptFileName()}` : "prompt"} skill`]);
+			const rows = items.map((s): [string, string] => [s.name, s.status]);
 			return out.json(items, rows.length ? `skills/（唯一挂载点 <stateDir>/skills/）:\n${rows.map(([a, b]) => `  ${a.padEnd(24)}${b}`).join("\n")}` : "（无已安装 skill）");
+		}
+		if (verb === "solidify") {
+			const refresh = rest.includes("--refresh");
+			const hashes = rest.filter((item) => item !== "--refresh");
+			if (!name || !SKILL_NAME_RE.test(name) || hashes.length > 1 || (hashes[0] && !/^[a-f0-9]{64}$/.test(hashes[0]))) {
+				throw new Error("用法: minipibot skill solidify <name> [<SHA-256>] [--refresh]");
+			}
+			const outcome = solidifyInstalledSkill(config, name, {
+				refresh,
+				expectedHash: hashes[0],
+				authorizedBy: hashes[0] ? "cli:operator" : undefined,
+			});
+			if (outcome.status === "missing") throw new Error(`未找到 skill「${name}」的 SKILL.md`);
+			if (outcome.status === "no-script") {
+				const detail = diagnoseNoScriptEntry(config, name);
+				return out.json(outcome, `skill「${name}」没有可固化的固定脚本。${detail ? `\n${detail}` : ""}`);
+			}
+			if (outcome.status === "preview") {
+				const envLine = outcome.envKeys?.length
+					? `\n声明所需 env：${outcome.envKeys.map((k) => `${k}（${process.env[k] !== undefined ? "已配置" : "未配置"}）`).join("、")}`
+					: "";
+				return out.json(outcome, [
+					`固定脚本「${name}」（入口：${outcome.entry?.relative ?? scriptFileName()}）`,
+					`SHA-256: ${outcome.scriptHash}${envLine}`,
+					`确认授权: minipibot skill solidify ${name} ${outcome.scriptHash}`,
+					`重钉授权: minipibot skill solidify ${name} ${outcome.scriptHash} --refresh`,
+				].join("\n"));
+			}
+			if (outcome.status === "drift") {
+				return out.error(`脚本内容或已有授权发生变化（当前 SHA-256: ${outcome.scriptHash}），请先预览后确认。`, EXIT.error);
+			}
+			if (outcome.status === "already") {
+				return out.json(outcome, `skill「${name}」的固定脚本已授权且哈希一致（聊天会话发 /new 或等待回收生效）。`);
+			}
+			return out.json(outcome, `已授权 skill「${name}」的固定脚本，SHA-256 ${outcome.scriptHash}（聊天会话发 /new 立即生效）。`);
 		}
 		if (verb === "install") {
 			const source = rest.join(" ").trim() || name;
@@ -59,11 +126,15 @@ async function runSkill(ctx: CliContext): Promise<number> {
 			if (!name || !SKILL_NAME_RE.test(name)) throw new Error("用法: minipibot skill show <name>");
 			const body = skillBody(config, name);
 			if (body === null) throw new Error(`skill ${name} 不存在（minipibot skill list 查看）`);
-			const script = readAdoptedScript(config, name);
-			const scriptNote = script === null
-				? "（无采纳脚本——prompt 类 skill）"
-				: `采纳脚本（哈希校验通过，${Buffer.byteLength(script)} 字节）：\n${script.split("\n").slice(0, 20).join("\n")}${script.split("\n").length > 20 ? "\n…" : ""}`;
-			return out.json({ name, body, scriptAdopted: script !== null }, `【${name}】\n\n${body}\n\n${scriptNote}`);
+			const trust = skillTrustStatus(config, name);
+			const executable = resolveExecutableSkillScriptEntry(config, name);
+			const scriptText = executable?.script ?? readAdoptedScript(config, name);
+			const scriptNote = executable?.authorization === "solidified"
+				? `固化脚本（${executable.entry.relative}，哈希校验通过，${Buffer.byteLength(executable.script)} 字节）：\n${executable.script.split("\n").slice(0, 20).join("\n")}${executable.script.split("\n").length > 20 ? "\n…" : ""}`
+				: scriptText === null
+					? `（${trust.status}）`
+					: `采纳脚本（legacy，哈希校验通过，${Buffer.byteLength(scriptText)} 字节）：\n${scriptText.split("\n").slice(0, 20).join("\n")}${scriptText.split("\n").length > 20 ? "\n…" : ""}`;
+			return out.json({ name, body, scriptAdopted: trust.adopted, solidified: trust.solidified, issue: trust.issue, status: trust.status }, `【${name}】 · ${trust.status}\n\n${body}\n\n${scriptNote}`);
 		}
 		if (verb === "remove") {
 			if (!name || !SKILL_NAME_RE.test(name)) throw new Error("用法: minipibot skill remove <name>");
@@ -91,7 +162,7 @@ async function runSkill(ctx: CliContext): Promise<number> {
 			const rolled = await store.rollback(scopeKey, targetName);
 			return out.json({ rolled: { name: rolled.name, version: rolled.version } }, `已回滚 ${targetName} → ${rolled.version.slice(0, 8)}（${rolled.summary}）。`);
 		}
-		throw new Error(`未知 skill 子命令: ${verb}（list | install | show | remove | versions | rollback）`);
+		throw new Error(`未知 skill 子命令: ${verb}（list | install | show | solidify | remove | versions | rollback）`);
 	} catch (err) {
 		const message = (err as Error).message;
 		return out.error(`skill 失败: ${message}`, message.startsWith("用法:") || message.startsWith("未知") ? EXIT.usage : EXIT.error);
@@ -100,7 +171,7 @@ async function runSkill(ctx: CliContext): Promise<number> {
 
 export const command: CliCommand = {
 	name: "skill",
-	summary: "skill 管理：list/install/show/remove/versions/rollback",
-	usage: "skill <list | install <目录|gitURL> | show <name> | remove <name> | versions [name] | rollback <name>>",
+	summary: "skill 管理：list/install/show/solidify/remove/versions/rollback",
+	usage: "skill <list | install <目录|gitURL> | show <name> | solidify <name> [hash] [--refresh] | remove <name> | versions [name] | rollback <name>>",
 	run: runSkill,
 };

@@ -119,8 +119,10 @@ export function createSessionSearchTool(deps: { stateDir: string; chatKey: strin
 	};
 }
 
+import type { SkillAuthorizationIssue } from "./skill-script-trust.ts";
+
 /** skills_list / skill_view（FR-5/AC-5）：本地技能来源发现与预览。 */
-export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: SkillCatalogScope; deferredView?: boolean; solidified?: (name: string) => boolean }): ToolDefinition[] {
+export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: SkillCatalogScope; deferredView?: boolean; solidified?: (name: string) => boolean; solidifiedIssue?: (name: string) => SkillAuthorizationIssue | undefined }): ToolDefinition[] {
 	const listTool: ToolDefinition = {
 		name: "skills_list",
 		label: "List skills",
@@ -144,9 +146,12 @@ export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: Skill
 			// 模型据此误判免审批通道不可用而绕路）：版本库启用 > 固化免审批 > 均无。
 			const body = entries.length
 				? entries.map((entry) => {
+					const issue = entry.activeVersion || deps.solidified?.(entry.name) ? null : deps.solidifiedIssue?.(entry.name);
 					const auth = entry.activeVersion ? ` · 版本 ${entry.activeVersion.slice(0, 8)}`
 						: deps.solidified?.(entry.name) ? " · 已固化（免审批执行）"
-							: " · 未有获准版本";
+							: issue === "package-drift" ? " · 已固化但整包指纹漂移（需 /skill solidify --refresh）"
+								: issue === "entry-drift" ? " · 已固化但入口哈希漂移（需 /skill solidify 重新确认）"
+									: " · 未有获准版本";
 					return `- ${entry.name}（来源 ${entry.sourceId}${auth}${entry.fingerprint ? ` · 指纹 ${entry.fingerprint.slice(0, 8)}` : ""}）`;
 				}).join("\n")
 				: "没有可见技能。";
