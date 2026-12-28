@@ -368,6 +368,38 @@ export interface AppConfig {
 		/** R4 本机长任务无进展检测阈值（分钟，缺省 10，钳位 1..1440）。 */
 		stallMinutes: number;
 	};
+	/** BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；纯出站、token 仅允许 env 引用）。 */
+	swarm: SwarmConfig;
+}
+
+export type SwarmTrustMode = "solidified-only" | "readonly-plus-solidified" | "local-admin-approval";
+
+export interface SwarmConfig {
+	enabled: boolean;
+	/** 中心网关 WS 地址（wss://...；仅 loopback 允许 ws:// 用于本地测试）。 */
+	url: string;
+	/** 已在 bot-swarm-dsh 配对的 bot 名称。 */
+	botName: string;
+	/** 存放配对 token 的环境变量名（拒绝明文写 config.json）。 */
+	tokenEnv: string;
+	/** 解析后的 token（仅从环境变量/.env 读取，不落 config.json）。 */
+	token: string;
+	/** 订阅的命名空间列表（空 = 全部有权限命名空间）。 */
+	namespaces: string[];
+	/** TOFU 指纹钉扎文件路径（强制落在 <stateDir> 内，绝不写 ~/.dsh）。 */
+	tlsPinFile?: string;
+	/** 可选 CA 证书文件路径（强制落在 <stateDir> 内）。 */
+	caFile?: string;
+	/** 默认 solidified-only（仅固化技能 + 无工具 prompt）。 */
+	trustMode: SwarmTrustMode;
+	/** 并发执行槽上限（1..8，默认 1——Pi 2GB 档）。 */
+	maxConcurrent: number;
+	/** 显式暴露给 Swarm 协调器的技能白名单（空 = 全拒，fail-closed）。 */
+	skills: string[];
+	/** 心跳间隔毫秒（5000..60000，默认 15000）。 */
+	heartbeatMs: number;
+	/** 重连最大退避毫秒（5000..300000，默认 60000）。 */
+	reconnectMaxMs: number;
 }
 
 function env(name: string, fallback = ""): string {
@@ -1017,6 +1049,68 @@ export function loadConfig(): AppConfig {
 			heartbeatMinutes: layeredIntInRange("MINIPIBOT_TASK_HEARTBEAT_MINUTES", "task", "heartbeatMinutes", 2, 1, 60),
 			stallMinutes: layeredIntInRange("MINIPIBOT_TASK_STALL_MINUTES", "task", "stallMinutes", 10, 1, 1440),
 		},
+		// BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；token 仅从 env 读取）。
+		swarm: (() => {
+			const enabled = layeredBool("MINIPIBOT_SWARM_ENABLED", "swarm", "enabled", false);
+			const url = (layeredString("MINIPIBOT_SWARM_URL", "swarm", "url") ?? "").trim();
+			const botName = (layeredString("MINIPIBOT_SWARM_BOT_NAME", "swarm", "botName") ?? "").trim();
+			const tokenEnv = (layeredString("MINIPIBOT_SWARM_TOKEN_ENV", "swarm", "tokenEnv") ?? "MINIPIBOT_SWARM_TOKEN").trim();
+			const token = envf(tokenEnv, "").trim();
+			const namespaces = layeredList("MINIPIBOT_SWARM_NAMESPACES", "swarm", "namespaces", []).map((s) => s.trim()).filter(Boolean);
+			const tlsPinFile = layeredString("MINIPIBOT_SWARM_TLS_PIN_FILE", "swarm", "tlsPinFile")?.trim();
+			const caFile = layeredString("MINIPIBOT_SWARM_CA_FILE", "swarm", "caFile")?.trim();
+			const rawTrust = layeredString("MINIPIBOT_SWARM_TRUST_MODE", "swarm", "trustMode") ?? "solidified-only";
+			if (rawTrust !== "solidified-only" && rawTrust !== "readonly-plus-solidified" && rawTrust !== "local-admin-approval") {
+				throw new Error(`MINIPIBOT_SWARM_TRUST_MODE/swarm.trustMode 非法：${rawTrust}`);
+			}
+			const checkStateDirPath = (label: string, rawPath?: string): string | undefined => {
+				if (!rawPath) return undefined;
+				if (rawPath.includes("..")) throw new Error(`${label} 禁止路径穿越（..）：${rawPath}`);
+				const resolved = path.resolve(stateDir, rawPath);
+				const rel = path.relative(stateDir, resolved);
+				if (rel.startsWith("..") || path.isAbsolute(rel)) {
+					throw new Error(`${label} 必须位于 <stateDir> 内（禁止触碰 ~/.dsh 等全局目录）：${rawPath}`);
+				}
+				return resolved;
+			};
+			const resolvedPin = checkStateDirPath("swarm.tlsPinFile", tlsPinFile);
+			const resolvedCa = checkStateDirPath("swarm.caFile", caFile);
+			if (url) {
+				let parsed: URL;
+				try {
+					parsed = new URL(url);
+				} catch {
+					throw new Error(`MINIPIBOT_SWARM_URL/swarm.url 不是合法 URL：${url}`);
+				}
+				if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+					throw new Error(`MINIPIBOT_SWARM_URL/swarm.url 仅支持 wss://（或 loopback ws://）：${url}`);
+				}
+				const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+				if (parsed.protocol === "ws:" && !isLocal) {
+					throw new Error(`MINIPIBOT_SWARM_URL/swarm.url 非 loopback 禁止明文 ws://，请改用 wss://：${url}`);
+				}
+			}
+			if (enabled) {
+				if (!url) throw new Error("swarm.enabled=true 时必须配置 MINIPIBOT_SWARM_URL / swarm.url");
+				if (!botName) throw new Error("swarm.enabled=true 时必须配置 MINIPIBOT_SWARM_BOT_NAME / swarm.botName");
+				if (!token) throw new Error(`swarm.enabled=true 时环境变量 ${tokenEnv} 未配置`);
+			}
+			return {
+				enabled,
+				url,
+				botName,
+				tokenEnv,
+				token,
+				namespaces,
+				...(resolvedPin ? { tlsPinFile: resolvedPin } : {}),
+				...(resolvedCa ? { caFile: resolvedCa } : {}),
+				trustMode: rawTrust,
+				maxConcurrent: layeredIntInRange("MINIPIBOT_SWARM_MAX_CONCURRENT", "swarm", "maxConcurrent", 1, 1, 8),
+				skills: normalizeSkillNames(layeredList("MINIPIBOT_SWARM_SKILLS", "swarm", "skills", [])),
+				heartbeatMs: layeredIntInRange("MINIPIBOT_SWARM_HEARTBEAT_MS", "swarm", "heartbeatMs", 15_000, 5_000, 60_000),
+				reconnectMaxMs: layeredIntInRange("MINIPIBOT_SWARM_RECONNECT_MAX_MS", "swarm", "reconnectMaxMs", 60_000, 5_000, 300_000),
+			};
+		})(),
 	};
 	return config;
 }

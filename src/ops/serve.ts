@@ -27,6 +27,8 @@ import { inboxStatus } from "./inbox-status.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
 // BRD-052：ease 桥（monitor 档先行——status 探针 + 登录分型提醒；事件档待 EM-084 P0 能力门控）。
 import { startEaseBridge, readEaseNotifyChatid } from "../ops/ease-bridge.ts";
+// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；纯出站、零新依赖）。
+import { startSwarmBridge } from "../ops/swarm-bridge.ts";
 import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
@@ -415,6 +417,14 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	if (config.ease.bridgeEnabled && !easeBridge) log.warn("[ease-bridge] 已开启但企微通道不可用，桥未启动");
 	else if (config.ease.bridgeEnabled && !easeNotifyChatid) log.warn("[ease-bridge] 未配置推送目标（ease.bridgeNotifyChatid / WECOM_NOTIFY_CHATID），提醒卡无法送达");
 
+	// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；独立于企微通道，受限执行上下文无工具无记忆）。
+	const swarmBridge = startSwarmBridge({
+		config,
+		appVersion,
+		scriptGuards,
+		oneShot: createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs, workload: "background" }),
+	});
+
 	// BRD-040 R1 + R6：`/code` 实时在途注册表 + 按需心跳/静默监控（无在途零 timer）。
 	const codingTracker = new ActiveCodingTracker();
 	codingTaskProbeRef.tracker = codingTracker; // BRD-050 R4：信封任务活跃探针接线（late-bound holder）。
@@ -628,7 +638,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		isStopping: () => stopping,
 		beginStopping: () => { stopping = true; health.flush(); },
 		resolveChannelReady,
-		scheduler, sweeper, orcaBridge, easeBridge, codingWatcher, codingTracker, controlChannel,
+		scheduler, sweeper, orcaBridge, easeBridge, swarmBridge, codingWatcher, codingTracker, controlChannel,
 		approvalGate, approvalStats, workOrders,
 		router, memoryCandidates, skillReflection, opsInFlight, client, inbox,
 		gatewayHandle, selfRepair, workflows, workflowManager, skillEvolution, jobsInFlight, sessionIndex,

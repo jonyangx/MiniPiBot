@@ -256,7 +256,7 @@ const MAX_SKILL_ARGS = 16;
 const MAX_SKILL_ARG_CHARS = 4096;
 
 /** 参数透传形状校验（内容层敏感/硬拒扫描在 executePythonSkillScript 内与脚本同口径先行）。 */
-function validateSkillArgShape(args: unknown): { ok: true; argv: string[] } | { ok: false; text: string } {
+export function validateSkillArgShape(args: unknown): { ok: true; argv: string[] } | { ok: false; text: string } {
 	if (args === undefined || args === null) return { ok: true, argv: [] };
 	if (!Array.isArray(args) || args.some((item) => typeof item !== "string")) {
 		return { ok: false, text: "REJECTED: args 必须是字符串数组——逐项作为固定脚本入口的 argv 直传，不经任何 shell 解释。" };
@@ -289,7 +289,7 @@ function validateSkillArgShape(args: unknown): { ok: true; argv: string[] } | { 
  *   legacy/版本化全扫不变。
  * - 超时 SIGKILL、输出截断、中止语义与 executeShellScript 一致。
  */
-async function executePythonSkillScript(
+export async function executePythonSkillScript(
 	opts: ShellScriptOptions,
 	target: ResolvedSkillScript & { source: string },
 	signal?: AbortSignal,

@@ -457,6 +457,21 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		heartbeatMinutes: INT_IN(1, 60),
 		stallMinutes: INT_IN(1, 1440),
 	},
+	// BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；明文 token 禁入 config.json，tlsPinFile/caFile 禁穿越）。
+	swarm: {
+		enabled: BOOL,
+		url: (v) => typeof v === "string" && /^wss?:\/\/\S+$/.test(v),
+		botName: (v) => typeof v === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(v),
+		tokenEnv: (v) => typeof v === "string" && /^[A-Z_][A-Z0-9_]{0,63}$/.test(v),
+		namespaces: STR_ARRAY,
+		tlsPinFile: (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !v.includes(".."),
+		caFile: (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !v.includes(".."),
+		trustMode: (v) => v === "solidified-only" || v === "readonly-plus-solidified" || v === "local-admin-approval",
+		maxConcurrent: INT_IN(1, 8),
+		skills: STR_ARRAY,
+		heartbeatMs: INT_IN(5_000, 60_000),
+		reconnectMaxMs: INT_IN(5_000, 300_000),
+	},
 };
 
 /** 纯对象级运营段校验（写入前预检 + 启动 fail-closed 复用同一套 OPERATOR_SCHEMA）。 */
@@ -508,6 +523,14 @@ export function validateConfigObject(doc: Record<string, unknown>): string[] {
 							errors.push(`acp.engines.${name}.${k} 拒绝明文凭据：请通过 envAllow 引用环境变量`);
 						}
 					}
+				}
+			}
+		}
+		// BRD-053：swarm 段严禁明文 token 写盘（仅允许 tokenEnv 引用环境变量）。
+		if (section === "swarm") {
+			for (const key of Object.keys(value as Record<string, unknown>)) {
+				if (key !== "tokenEnv" && /token|secret|apikey|api_key/i.test(key)) {
+					errors.push(`swarm.${key} 拒绝明文凭据：请使用 tokenEnv 引用环境变量`);
 				}
 			}
 		}

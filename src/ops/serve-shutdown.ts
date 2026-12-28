@@ -35,6 +35,8 @@ export interface ShutdownDeps {
 	orcaBridge: OrcaBridgeHandle | null;
 	/** BRD-052：ease 桥（monitor 档先行）。 */
 	easeBridge?: { stop(): void } | null;
+	/** BRD-053：bot-swarm-dsh 出站 WSS 协同桥。 */
+	swarmBridge?: { stop(): void } | null;
 	codingWatcher?: CodingWatcherHandle;
 	codingTracker: ActiveCodingTracker;
 	controlChannel?: ControlChannel;
@@ -64,7 +66,7 @@ export interface ShutdownDeps {
  */
 export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: number) => void {
 	const {
-		config, isStopping, beginStopping, resolveChannelReady, scheduler, sweeper, orcaBridge, easeBridge,
+		config, isStopping, beginStopping, resolveChannelReady, scheduler, sweeper, orcaBridge, easeBridge, swarmBridge,
 		codingWatcher, codingTracker, controlChannel, approvalGate, approvalStats, workOrders,
 		router, memoryCandidates, skillReflection, opsInFlight, client, inbox, gatewayHandle,
 		selfRepair, workflows, workflowManager, skillEvolution, jobsInFlight, sessionIndex,
@@ -87,6 +89,7 @@ export function buildShutdown(deps: ShutdownDeps): (signal: string, code?: numbe
 		clearInterval(sweeper);
 		orcaBridge?.stop();
 		easeBridge?.stop();
+		swarmBridge?.stop();
 		codingWatcher?.stop();
 		for (const active of codingTracker.listAll()) {
 			codingTracker.abort(active.taskId, active.chatKey);

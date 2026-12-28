@@ -66,6 +66,12 @@ export function fakeConfig(stateDir: string): AppConfig {
 		ease: { bridgeEnabled: false, bridgePollMs: 60_000, bridgeActivePollMs: 15_000, bin: "ease-cli", },
 		// BRD-049：任务生命周期监控（R2 推送默认关——off 与现状逐字节一致；R3/R4 节奏缺省 2/10 分钟）。
 		task: { notifyEnabled: false, notifyChatid: "", heartbeatMinutes: 2, stallMinutes: 10 },
+		// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关）。
+		swarm: {
+			enabled: false, url: "", botName: "", tokenEnv: "MINIPIBOT_SWARM_TOKEN", token: "",
+			namespaces: [], trustMode: "solidified-only", maxConcurrent: 1, skills: [],
+			heartbeatMs: 15_000, reconnectMaxMs: 60_000,
+		},
 	};
 }
 
