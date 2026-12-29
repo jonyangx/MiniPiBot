@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | MiniPiBot |
-| 状态 | 部分/阶段实现（2026-12-27）——架构合并 + monitor 档全量落地（轮询器/能力探针/登录分型提醒/状态持久化/doctor 待 P1）；事件档由能力探针门控，**EM-084 P0 落地出包后自动升级**（不重启）；R6-R9（跟踪通道/信封/体检/过渡路径）待后续期次；R9 过渡路径零开发即用（定时任务+白名单 bash） |
+| 状态 | **monitor＋events 双档交付**（2026-12-29 events 档实施：R2 差量拉取＋R3 确定性分类推送＋终态即停；上游 EM-084 P0/EM-094 事件面 0.9.2 已实测就绪——capability 探针自动升级无需重启）；R6-R9 待后续期次（ease_exec 注记/信封/体检/过渡路径未做）；R9 过渡路径零开发即用（定时任务+白名单 bash） |
 | 日期 | 2026-12-27（提出） |
 | 来源 | 用户反思（2026-12-27）：「ease-cli要实现类似orca cli反向通知bot能力要加强或新增哪些特性」；拍板口径：「根据上述要求澄清并整理成双仓 BRD，只完善 P0 和 P1」——本档为 bot 消费侧，与 ease-mono EM-084（ease-cli 事件面使能）姊妹档 |
 | 目标用户 | 管理员企微单聊（经 ease-cli 派发 OmniSight 任务的用户）；无新增模型工具面（只读查询已由 skills/ease-cli 固化入口覆盖） |
@@ -66,4 +66,8 @@
 - **架构合并落地口径**：桥骨架机械件单点 `src/ops/bridge-runtime.ts`（CLI 子进程截断捕获/字节分片/markdown 降级/轮询器〔单 timer 变频 + 重入 + 读时对账去抖〕/有界 seen/状态文件 0600 原子写）——orca-bridge 已切换复用（公开 API 零改动，26 用例全绿），ease-bridge 同源构建；timer 与状态文件两桥保持独立（§5 边界维持，「合并」止步于原语层）。
 - **monitor 档全量交付**：R1 轮询器（`ease.*` 配置四键，off 逐字节一致）+ R4 登录态/服务分型（`status --json` 结构化 `{server,state,message}` 0.9.0 实测口径——recovering 提醒卡同一失效期一次/healthy 复位/推送失败 3 次封顶/unreachable 静默）+ R5 状态持久化（`ease-bridge.json`；变频间隔已接线、事件档激活前恒长档）。
 - **事件档（R2/R3）能力门控实现**：每 10 tick `agent-context --json` 现读探针（schema_version + `session messages --since` 判定），EM-084 P0 出包后自动升级事件档（不重启）；探针未命中前 diag `eventsMode: legacy` 明示，解析器待上游契约实测后补（不写投机解析）。
+- **events 档交付（2026-12-29）**：
+  - 交付内容：① state 增 `cursors`（会话级游标）与 `seenEvents`（去重指纹账本，有界 200 条）两持久字段；② `classifyEaseMessage`/`easeTerminalVerdict` 确定性分类纯函数（零 LLM——依 type/authorId/content 首行关键词分 question/terminal/stage/blocked，其余静默）；③ `drainTrackedSessions` 差量拉取（首拍建基线不回放、`--since` 续读、seenEvents 跨重启去重、终态即停注销〔EM-094 C1〕）＋ `pushEaseEventCard` 四类卡片渲染；④ tick healthy 分支接线（cursorMode 门控）＋短档变频激活（跟踪非空时 `ease.bridgeActivePollMs`）。
+  - 测试证据：`test/ops/ease-bridge.test.ts` 6/6 绿——新增分类器纯函数用例（12 断言）＋差量行为用例（基线不回放/差分推卡/终态注销/重启去重/零增量不重推）；测试口径说明：fake runner 语义化按 `--since` 过滤（seq > since 才返回，0.9.2 游标契约同构），故零增量场景为真过滤空批次而非 mock 强制空。上游就绪实证：0.9.2 `session messages --since` 游标实测在位（`agent-context` schema v2 cursorMode 探针命中）。
+  - 遗留：R6 跟踪通道自动注记待 `ease_exec`（P1）；R7 答复信封未做（现答复走既有 task answer 审批链）；推送目标配置 `ease.bridgeNotifyChatid` 本机未配（diag.lastPushError＝「缺少推送目标」有实证，配置后推送面即生效）。
 - 配套：`ease-cli-resolve.ts`（orca-cli-resolve 同款三路回退）、channelTag `ease` 徽章、serve 装配与关停接线、`npm test` 脚本按 AGENTS.md 既有契约修回 glob 形态（Node 26 目录 import 报 ERR_UNSUPPORTED_DIR_IMPORT，package.json 漂移修复）；测试 `test/ops/ease-bridge.test.ts` 4 用例（off 门控/monitor 分类与复位跨重启/推送降级与防毒丸/状态落盘）。
