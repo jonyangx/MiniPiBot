@@ -217,6 +217,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const { SkillEvolution } = await import("../chat/skill-evolution.ts");
 	const skillEvolution = new SkillEvolution({
 		stateDir: config.stateDir,
+		scriptOptions: { ...scriptGuards, cwd: config.stateDir, tmpDir: config.tmpDir, timeoutMs: config.turnTimeoutMs },
 		run: createWorkflowRunner(config, runtime),
 		ask: createOneShotAsk(config, runtime),
 		notify: notifyChat,

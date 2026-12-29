@@ -234,7 +234,7 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 /** 终态判定（terminal 消息 content 前缀）——决定跟踪注销与卡片文案。 */
 export function easeTerminalVerdict(message: EaseSessionMessage): { kind: "completed" | "failed" | "cancelled" | "other"; title: string } {
 	const text = (message.content ?? "").trim();
-	if (/^这项工作已经完成|已完成|✅/.test(text)) return { kind: "completed", title: clipLine(text, 80) };
+	if (/^这项工作已经完成|已完成/.test(text) || text.includes(ICON.ok)) return { kind: "completed", title: clipLine(text, 80) };
 	if (/失败|受阻|阻断/.test(text)) return { kind: "failed", title: clipLine(text, 120) };
 	if (/已取消|取消/.test(text)) return { kind: "cancelled", title: clipLine(text, 80) };
 	return { kind: "other", title: clipLine(text, 80) };

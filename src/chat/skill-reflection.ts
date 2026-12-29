@@ -115,12 +115,12 @@ export function lastTurnTrace(messages: AgentSession["messages"]): TurnTrace | n
 	const trace: TurnTrace = { calls: 0, errors: 0, tools: {}, errorSamples: [] };
 	let adHocScripts = 0;
 	for (let i = lastUser + 1; i < messages.length; i++) {
-		const m = messages[i] as { role?: string; toolName?: string; isError?: boolean; content?: unknown };
+		const m = messages[i] as { role?: string; toolName?: string; isError?: boolean; content?: unknown; details?: { adoptedSkill?: string } };
 		if (m?.role !== "toolResult") continue;
 		trace.calls++;
 		const name = typeof m.toolName === "string" && m.toolName ? m.toolName : "unknown";
 		trace.tools[name] = (trace.tools[name] ?? 0) + 1;
-		if (name === "run_shell_script") adHocScripts++;
+		if (name === "run_shell_script" && !m.details?.adoptedSkill) adHocScripts++;
 		if (m.isError !== true) continue;
 		trace.errors++;
 		if (trace.errorSamples.length >= MAX_ERROR_SAMPLES) continue;
@@ -610,7 +610,7 @@ export class SkillReflection {
 			evidenceRule,
 			"2. 给出重复证据和可复用的最佳做法。提案与草稿只保留通用流程，省去账号、私有数据和凭据。",
 			"3. 为最值得沉淀的一个草拟 skill 正文（Markdown，不要 YAML frontmatter）：写清「何时使用」「执行步骤」「注意事项」，供后续会话照做。",
-			`4. 若该任务需要带参数/多子命令复用，优先在 JSON 的 \`scripts\` 数组里输出 \`{"name":"cli.py","content":"..."}\`（仅小写 \`.py\`，落盘 \`skills/<name>/scripts/cli.py\`，采纳后经 \`run_adopted_skill\` \`args\` 直传免审批执行，避免每轮重写临时脚本）；只有无参单步流程才用单个 ${fenceLang} 围栏写在 draft 末尾。脚本内 bot 状态目录路径用 \`os.environ.get("MINIPIBOT_STATE_DIR") or str(Path.home() / ".minipibot")\`。破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本；否则只写步骤说明。`,
+			`4. 若该任务需要带参数/多子命令复用，优先在 JSON 的 \`scripts\` 数组里输出 \`{"name":"cli.py","content":"..."}\`（仅小写 \`.py\`，文件总量不超过 16 KiB，写明参数示例并提供可验证的 checks，试跑通过并启用后经 \`run_adopted_skill\` \`args\` 直传免审批执行）；只有无参单步流程才用单个 ${fenceLang} 围栏写在 draft 末尾。脚本内 bot 状态目录路径用 \`os.environ.get("MINIPIBOT_STATE_DIR") or str(Path.home() / ".minipibot")\`。破坏性操作（删数据、格式化、改系统配置）、读取密钥/凭据的内容不得入脚本；否则只写步骤说明。`,
 			"5. skillName 用小写 kebab-case（仅 a-z0-9-，≤40 字符），不得与已有 skills / 已采纳重名或近似（同主题换个名字也算重复）。",
 			"6. 严格只输出 JSON：{\"proposals\":[{\"skillName\":\"...\",\"title\":\"...\",\"evidence\":\"...\",\"summary\":\"...\",\"draft\":\"...\",\"scripts\":[{\"name\":\"cli.py\",\"content\":\"...\"}],\"checks\":[{\"kind\":\"contains\",\"text\":\"结果必须包含的文字\"}]}]}。无需 scripts/ 文件时省略 scripts；无可靠的可检查条件时 checks 用空数组。",
 		);
@@ -665,7 +665,8 @@ export class SkillReflection {
 		const scriptsBlock = p.scripts?.length
 			? [
 				"",
-				"附带可复用脚本（采纳后写入 skills/" + p.skillName + "/scripts/，免每轮重写）：",
+				this.opts.stage ? "附带可复用脚本（采纳后暂存为私有版本，试跑验收并启用后可执行）：" :
+					"附带可复用脚本（采纳后写入 skills/" + p.skillName + "/scripts/，免每轮重写）：",
 				...p.scripts.map((s) => `### scripts/${s.name}\n\`\`\`${s.name.endsWith(".py") ? "python" : "bash"}\n${s.content}\n\`\`\``),
 			]
 			: [];
@@ -717,7 +718,7 @@ function clampStr(v: unknown, max = MAX_FIELD_CHARS): string {
 }
 
 /** 解析并严格校验提案附带的 scripts/ 文件清单（仅单层安全文件名、去重、数量与大小封顶）。 */
-function parseProposalScripts(raw: unknown): SkillScriptFile[] {
+export function parseProposalScripts(raw: unknown): SkillScriptFile[] {
 	if (!Array.isArray(raw)) return [];
 	const out: SkillScriptFile[] = [];
 	const seen = new Set<string>();

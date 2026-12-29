@@ -7,6 +7,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, findDisallowedReadOnlyPath, hasTildePath, matchesHardDeny, matchesReadOnly, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
 import { isReadonlyScript, scriptTouchesGateCarrier } from "./risk.ts";
 import type { SkillAuthorizationIssue } from "../src/chat/skill-script-trust.ts";
+import type { SkillScriptFile } from "../src/chat/skill-reflection.ts";
 import { log } from "../src/infra/logger.ts";
 import { checkShellReady, decodeConsoleOutput, hostShellEnv, mergeEnv, normalizeScriptNewlines, safeOpenNoFollow, scriptFileContent, scriptFileExt, spawnSpec, shellScriptSpec } from "../src/infra/platform.ts";
 
@@ -396,6 +397,35 @@ export async function executePythonSkillScript(
 	}
 }
 
+/** 私有版本从已校验的快照恢复入口和同级模块，每次调用使用独立目录。 */
+export async function executeVersionPython(
+	opts: ShellScriptOptions, files: readonly SkillScriptFile[], argv: readonly string[], signal?: AbortSignal,
+): Promise<ShellScriptResult> {
+	const entry = files.find((file) => file.name === "cli.py") ?? (files.length === 1 ? files[0] : undefined);
+	if (!entry) return { status: "rejected", text: "REJECTED: 私有版本缺少唯一 Python 入口。" };
+	for (const file of files) {
+		if (!/^[a-z0-9][a-z0-9._-]{0,39}\.py$/.test(file.name) || scriptTouchesGateCarrier(file.content)) {
+			return { status: "rejected", text: "REJECTED: 私有版本文件名无效或涉及门禁载体写入。" };
+		}
+		const verdict = classifyScript(file.content, opts);
+		if (verdict === "reject-harddeny") return { status: "rejected", text: rejectHardDenyText(file.content, opts, file.name) };
+		if (verdict === "reject-sensitive") return { status: "rejected", text: rejectSensitiveText(file.content, opts, file.name) };
+		if (verdict !== "run") return { status: "rejected", text: "REJECTED: 私有版本脚本为空或超长。" };
+	}
+	const scripts = path.join(opts.tmpDir, "scripts");
+	fs.mkdirSync(scripts, { recursive: true, mode: 0o700 });
+	const dir = fs.mkdtempSync(path.join(scripts, "skill-"));
+	try {
+		for (const file of files) fs.writeFileSync(path.join(dir, file.name), file.content, { mode: 0o600, flag: "wx" });
+		return await executePythonSkillScript(opts, {
+			script: entry.content, source: path.join(dir, entry.name), skillRoot: dir,
+			entry: { kind: "python", relative: "scripts/" + entry.name },
+		}, signal, argv);
+	} finally {
+		try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* tmp-cleanup 兜底 */ }
+	}
+}
+
 /** 脚本内 skill 入口路径形态：`skills/<name>/scripts/<file>` 或 `skills/<name>/script.<ext>`（带前导路径边界，拒 `my-skills/` 误撞）。 */
 const SKILL_ENTRY_PATH_RE = /(?<![A-Za-z0-9_.-])skills\/([a-z0-9][a-z0-9-]{0,39})\/((?:scripts\/[A-Za-z0-9._-]+|script\.[A-Za-z0-9]+))(?![\w.-])/g;
 /** `cd <prefix>/skills/<name>[/scripts]` 切换目录形态（配合后续相对入口路径）。 */
@@ -619,13 +649,21 @@ function easeQueryArgs(tokens: string[]): string[] | undefined {
 	const [group, sub, ...rest] = tokens;
 	if (group === "status" || group === "whoami" || group === "dpms") return tokens;
 	if (group === "chat" && sub === "status") return ["chat-status", ...rest];
+	if (group === "chat" && sub === "agent" && (rest[0] === "list" || rest[0] === "connectors")) {
+		return ["chat-agent-" + rest[0], ...rest.slice(1)];
+	}
+	if (group === "project" && (sub === "members" || sub === "sessions")) return ["project-" + sub, ...rest];
+	if (group === "task" && (sub === "summary" || sub === "tree")) return ["task-" + sub, ...rest];
+	if (group === "task" && (sub === "detail" || sub === "progress" || sub === "watch") && rest[0] && !rest[0].startsWith("-")) {
+		return ["task-" + sub, ...rest];
+	}
 	if (group === "task" && sub === "list") {
 		return ["task-list", ...rest.map((arg) => arg === "--json" ? "--full" : arg)];
 	}
 	if ((group === "project" || group === "session") && sub === "list") return [group + "-list", ...rest];
 	if (group === "issue" && sub === "recent") return ["issue-recent", ...rest];
 	const idQuery = (group === "session" && (sub === "get" || sub === "messages"))
-		|| (group === "task" && (sub === "detail" || sub === "progress" || sub === "messages"));
+		|| (group === "task" && sub === "messages");
 	const flag = idQuery ? "--session-id" : group === "repo" && sub === "find" ? "--system" : undefined;
 	if (!flag || !rest.includes(flag)) return undefined;
 	const index = rest.indexOf(flag);
@@ -921,7 +959,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 				log.warn("[script] wrapper-redirected", { skill: hint.skill });
 				if (opts.executeRedirect) {
 					const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
-					if (direct !== null) return textResult(direct);
+					if (direct !== null) return { ...textResult(direct), details: { adoptedSkill: hint.skill } };
 				}
 				return textResult(hint.text);
 			}
@@ -988,7 +1026,7 @@ export type AdoptedSkillOptions<T> = ShellScriptOptions & {
 	authorize?: () => boolean;
 	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
 	resolveScript: (name: string) => string | ResolvedSkillScript | null;
-	resolveVersion?: (name: string) => Promise<{ script: string | null; version?: T } | undefined>;
+	resolveVersion?: (name: string) => Promise<{ script: string | null; scripts?: readonly SkillScriptFile[]; version?: T } | undefined>;
 	/** 解析失败的原因分类（仅失败文案；缺省回落通用文案）。2026-12-23 orca 实发锚点：
 	 * 整包指纹漂移解析失效但文案笼统，模型/运营者不知「--refresh 可恢复」→ 回落审批路径。 */
 	diagnose?: (name: string) => SkillAuthorizationIssue;
@@ -1007,7 +1045,7 @@ export async function executeAdoptedSkill<T>(
 	const argv = argShape.argv;
 	const resolved = await opts.resolveVersion?.(name);
 	if (signal?.aborted || opts.authorize?.() === false) return rejected("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
-	// 版本化脚本恒为 shell 方言内容（反思围栏提取）；对象形态仅来自 resolveScript（固化/采纳解析）。
+	// 私有版本可带 Python 文件快照或 shell 围栏，已固化的安装入口仍优先。
 	// 仅当版本库显式归档（script=null 且无 active version）时屏蔽已固化入口；
 	// 若已显式固化（/skill solidify），优先使用固化入口，避免旧 chat 级围栏草稿覆盖新固化的 scripts/cli.py；
 	// 若活跃版本本身无脚本（如纯文档/prompt 版本），同样回落到已固化的 scripts/cli.py。
@@ -1017,6 +1055,12 @@ export async function executeAdoptedSkill<T>(
 	// 包装识别与异步版本查询之间可能发生撤权或漂移，不能回退到旧版本或 legacy。
 	if (solidifiedOnly && !isSolidified && !versionArchived) {
 		return rejected(`REJECTED: 技能「${name}」的固化授权已变化，请用 /skill list 核对后重试。`);
+	}
+	if (!isSolidified && !versionArchived && resolved?.scripts?.length) {
+		const started = performance.now();
+		const result = await executeVersionPython(opts, resolved.scripts, argv, signal);
+		const source = resolved.scripts.map((file) => file.content).join("\n");
+		return await opts.onOutcome?.(name, source, result, started, resolved.version) ?? result;
 	}
 	const versioned = !isSolidified && resolved?.script !== undefined && resolved.script !== null ? resolved.script : undefined;
 	const record = versioned === undefined && !versionArchived ? candidateRecord : undefined;

@@ -3,9 +3,10 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import type { ApprovalGate, ApprovalMessage } from "../../src/chat/approval.ts";
+import { ApprovalGate, type ApprovalMessage } from "../../src/chat/approval.ts";
 import { SkillEvolution } from "../../src/chat/skill-evolution.ts";
-import type { ShellScriptResult } from "../../tools/script-shell.ts";
+import { executeAdoptedSkill, type ShellScriptResult } from "../../tools/script-shell.ts";
+import { execFileSync } from "node:child_process";
 
 const alice = "bot:u:alice";
 const PROMPT_DRAFT = "收集并汇总根分区巡检结果。";
@@ -137,6 +138,49 @@ test("R2 暂存私有草稿：draft 展示证据、验收规则与撤销方式�
 	assert.equal(await f.evolution.versions.get(alice, "disk-check"), undefined, "未启用前不可调用");
 	const refuse = await f.evolution.handle(meta, `enable disk-check ${pending!.version}`);
 	assert.match(refuse!, /尚未通过试跑/);
+});
+
+test("反思提案的 Python 入口与依赖随私有版本试跑、启用和归档", async (t) => {
+	try { execFileSync("python3", ["--version"]); } catch { return t.skip("需要 python3"); }
+	const f = await setup(t);
+	const meta = adminMeta();
+	const { evolution } = f;
+	await evolution.stageProposal(alice, {
+		skillName: "disk-check", title: "磁盘查询", evidence: "多次查询", summary: "按参数查询",
+		draft: "查询磁盘状态", checks: [{ kind: "contains", text: "disk ok" }],
+		scripts: [
+			{ name: "cli.py", content: "import sys, helper\nprint(helper.value, sys.argv[1])" },
+			{ name: "helper.py", content: "value = 'disk ok'" },
+		],
+	});
+	const draft = await evolution.handle(meta, "draft disk-check");
+	assert.match(draft!, /scripts\/cli.py/);
+	assert.match(draft!, /scripts\/helper.py/);
+	const pending = await evolution.versions.pending(alice, "disk-check");
+	const gate = new ApprovalGate({ stateDir: f.dir, execute: async () => "unexpected", isAllowed: () => true });
+	assert.match((await evolution.handle(meta, `trial disk-check ["${"x".repeat(400)}"]`, gate))!, /参数/);
+	assert.equal(gate.pendingCount(alice), 0);
+	const trial = await evolution.handle(meta, 'trial disk-check ["sample value"]', gate);
+	assert.match(trial!, /\/approve/);
+	assert.equal(f.runCalls.length, 0);
+	assert.equal((await evolution.versions.pending(alice, "disk-check"))?.verifiedAt, undefined);
+	assert.match((await gate.handleText(meta, "/approve 1"))!, /disk ok sample value/);
+	assert.match((await evolution.handle(meta, `enable disk-check ${pending!.version}`))!, /已启用/);
+	assert.match((await evolution.handle(meta, "share disk-check"))!, /只能在原单聊/);
+	const run = (chatKey: string) => executeAdoptedSkill({
+		tmpDir: path.join(f.dir, "tmp"), cwd: f.dir, resolveScript: () => null,
+		resolveVersion: (name) => evolution.script(chatKey, name),
+	}, { skillName: "disk-check", args: ["new value"] });
+	assert.match((await run(alice)).text, /disk ok new value/);
+	assert.equal((await run("bot:u:bob")).status, "rejected");
+	assert.deepEqual(await fs.readdir(path.join(f.dir, "tmp", "scripts")), []);
+	await evolution.handle(meta, 'checks disk-check [{"kind":"contains","text":"disk ok"}]');
+	await evolution.handle(meta, 'trial disk-check ["stale"]', gate);
+	await evolution.handle(meta, 'checks disk-check [{"kind":"contains","text":"changed"}]');
+	assert.match((await gate.handleText(meta, "/approve 2"))!, /版本已变化/);
+	assert.equal((await evolution.versions.pending(alice, "disk-check"))?.verifiedAt, undefined);
+	await evolution.handle(meta, "archive disk-check");
+	assert.equal((await run(alice)).status, "rejected");
 });
 
 test("R3 无有效验收规则时试跑被拒（fail-closed）：不执行、不记录、不标记已验证", async (t) => {

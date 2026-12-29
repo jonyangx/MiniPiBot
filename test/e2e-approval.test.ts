@@ -359,7 +359,9 @@ test("e2e: 固化入口在 shell_task、单命令、脚本中共用授权，保�
 		assert.equal(cards.length, 0, result);
 		assert.match(result, /已验证/);
 		assert.match(await call("run_whitelisted_command", { command: "ease-cli status" }), /\["status"\]/);
-		assert.match(await call("run_whitelisted_command", { command: "ease-cli task detail --session-id 42 --json" }), /\["task-detail", "42", "--json"\]/);
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli task detail A:1234" }), /\["task-detail", "A:1234"\]/);
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli chat agent list --ready-only" }), /\["chat-agent-list", "--ready-only"\]/);
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli session get --session-id 42 --json" }), /\["session-get", "42", "--json"\]/);
 		assert.match(await call("run_shell_script", { script: `python3 "$HOME/skills/ease-cli/scripts/cli.py" "a  b" ""` }), /\["a  b", ""\]/);
 		assert.match(await call("run_shell_script", { script: 'SKILL_DIR="$HOME/skills/ease-cli"\npython3 "$SKILL_DIR/scripts/cli.py" status' }), /\["status"\]/);
 		assert.match(await call("run_shell_script", { script: `export MPB_TEMP_OVERRIDE=1\n${cmd} status` }), /临时环境设置/);
