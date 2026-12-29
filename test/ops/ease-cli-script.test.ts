@@ -88,6 +88,10 @@ test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只�
 	assert.deepEqual(easeArgv(["task-watch", "42", "--timeout", "5"]), ["task", "watch", "42", "--timeout", "5"]);
 	assert.deepEqual(easeArgv(["task-tree", "--session-id", "7"]), ["task", "tree", "--session-id", "7"]);
 	assert.deepEqual(easeArgv(["session-messages", "42", "--since", "22"]), ["session", "messages", "--session-id", "42", "--since", "22"]);
+	// task-summary（0.9.2）：仅 --project；CLI 未收录 --json，传了 fail-closed 拒
+	assert.deepEqual(easeArgv(["task-summary"]), ["task", "summary"]);
+	assert.deepEqual(easeArgv(["task-summary", "--project", "ease-mono"]), ["task", "summary", "--project", "ease-mono"]);
+	assert.equal(runScript(["task-summary", "--json"], base).code, 2);
 	assert.deepEqual(easeArgv(["repo-find", "omnisight"]), ["repo", "find", "--system", "omnisight"]);
 	assert.deepEqual(
 		easeArgv(["issue-recent", "--assignee", "zhangsan", "--days", "14"]),
@@ -120,16 +124,21 @@ test("ease-cli cli.py：task-list 三要素裁剪（默认 序号|标题|状态�
 	writeFileSync(jsonFile, JSON.stringify([
 		{ session_id: "T-1", title: "登录页改造", status: "进行中" },
 		{ session_id: "T-2", title: "报表导出", status: "已完成", extra: "多余字段应被丢弃" },
+		// 0.9.2 真实形态：id=任务 UUID（→A:短引用）+ sessionTitle（非 title）+ sessionId（不可作序号）
+		{ id: "1a6b1881-2425-4694-b883-99cb4fb9b73a", sessionTitle: "冒烟C", sessionId: "b2492fc7-5389-4b69-9c13-a2aeee839b1c", status: "blocked" },
 	]));
 	const base = { EASE_CLI_BIN: fake, FAKE_JSON: "1", FAKE_JSON_FILE: jsonFile };
 
 	// 默认裁剪：只输出三要素行 + 头部指引
 	const trimmed = runScript(["task-list"], base);
 	assert.equal(trimmed.code, 0, trimmed.stderr);
-	assert.match(trimmed.stdout, /共 2 条/);
-	assert.match(trimmed.stdout, /task-detail <序号> 另查/);
+	assert.match(trimmed.stdout, /共 3 条/);
+	assert.match(trimmed.stdout, /task-watch <序号> 另查/);
 	assert.match(trimmed.stdout, /T-1 \| 登录页改造 \| 进行中/);
 	assert.match(trimmed.stdout, /T-2 \| 报表导出 \| 已完成/);
+	// 0.9.2 形态：UUID 任务 id 压缩为 A:尾6 短引用；sessionTitle 命中标题列；sessionId 不外漏
+	assert.match(trimmed.stdout, /A:b9b73a \| 冒烟C \| blocked/);
+	assert.doesNotMatch(trimmed.stdout, /b2492fc7-5389-4b69-9c13-a2aeee839b1c/);
 	assert.doesNotMatch(trimmed.stdout, /多余字段/);
 
 	// --full：原始 JSON 透传

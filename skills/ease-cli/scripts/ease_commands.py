@@ -37,11 +37,13 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
                                                     nextAfterSeq 下轮续读)
   cli.py task-list [--session-id <编号>] [--project <名>] [--full]
                                                     项目需求列表——默认只输出「序号 | 标题 | 状态」
-                                                    三要素行(详情用 task-detail 另查);--full 原始 JSON
-  cli.py task-detail <session_id> [--json]          需求详情(状态/结论/进度)
-  cli.py task-progress <session_id>                 需求进度
-  cli.py task-watch <session_id> [--timeout <秒>]   有界等待任务终态:终态 exit 0,
+                                                    三要素行(序号=任务A:短引用;详情/盯守用
+                                                    task-detail/task-watch <序号> 另查);--full 原始 JSON
+  cli.py task-detail <任务id> [--json]              需求详情(状态/结论/进度;任务id=A:/T-code/全id)
+  cli.py task-progress <任务id>                     需求进度(同上任务 id 口径)
+  cli.py task-watch <任务id> [--timeout <秒>]       有界等待任务终态:终态 exit 0,
                                                     超时 exit 3(默认 96 秒,入口透传退出码)
+  cli.py task-summary [--project <名>]              一行看全局:进行中/待答复/卡住/最近事件(0.9.2)
   cli.py task-tree [--session-id <编号>]            委派组子任务树(组→子任务,含 lane 标记)
   cli.py task-messages <session_id> [--limit n] [--json]      读取指定会话的消息
   cli.py repo-find <系统名>                          按系统名模糊查询仓库 git 地址
@@ -68,7 +70,7 @@ exit 0/超时 exit 3,退出码原样透传),替代旧「窗口间多次查询」
 
 
 _ID_KEYS = ("session_id", "sessionId", "session-id", "task_id", "taskId", "id", "编号", "no", "序号")
-_TITLE_KEYS = ("title", "name", "标题", "subject", "需求")
+_TITLE_KEYS = ("title", "sessionTitle", "name", "标题", "subject", "需求")
 _STATUS_KEYS = ("status", "状态", "state")
 
 
@@ -78,6 +80,21 @@ def _first_str(item, keys):
         if value not in (None, ""):
             return str(value)
     return "-"
+
+
+def _task_ref(item):
+    """任务行序号列（0.9.2 实测口径）：task detail/progress/watch 吃任务 id（非 sessionId）。
+    全 id（36 字符 UUID）压缩为平台 A: 短引用（尾 6 hex——watch/detail/progress 实测接受）；
+    其次 code（T-…）原文；无任务标识回落通用键（兼容旧形态数据）。"""
+    for key in ("id", "task_id", "taskId", "code"):
+        value = item.get(key)
+        if value in (None, ""):
+            continue
+        text = str(value)
+        if len(text) == 36 and text.count("-") == 4:
+            return "A:" + text[-6:]
+        return text
+    return _first_str(item, _ID_KEYS)
 
 
 def trim_task_list(text):
@@ -102,8 +119,8 @@ def trim_task_list(text):
     for item in items:
         if not isinstance(item, dict):
             return None
-        lines.append(f"{_first_str(item, _ID_KEYS)} | {_first_str(item, _TITLE_KEYS)} | {_first_str(item, _STATUS_KEYS)}")
-    header = f"共 {len(lines)} 条（序号 | 标题 | 状态；详情用 task-detail <序号> 另查）："
+        lines.append(f"{_task_ref(item)} | {_first_str(item, _TITLE_KEYS)} | {_first_str(item, _STATUS_KEYS)}")
+    header = f"共 {len(lines)} 条（序号=任务A:短引用 | 标题 | 状态；详情/盯守用 task-detail/task-watch <序号> 另查）："
     return header + "\n" + "\n".join(lines)
 
 
@@ -160,17 +177,18 @@ def build_session_list(rest):
     return _build_list_cmd(rest, ("session", "list"), "session-list")
 
 
-def _build_id_query(rest, cmd_argv, name, extra_value_flags=(), extra_bool_flags=(), emit_positional=False):
+def _build_id_query(rest, cmd_argv, name, extra_value_flags=(), extra_bool_flags=(), emit_positional=False, id_label="session_id", id_hint=None):
     """单 id 查询通用构造：位置参数 → --session-id（或 emit_positional 直传）；可选
-    --limit/--since/--timeout/--json 等附加 flag。"""
+    --limit/--since/--timeout/--json 等附加 flag。id_label/id_hint 区分任务 id 与会话 id
+    （0.9.2 实测：task detail/progress/watch 吃任务 id，session/tree/messages 吃 session id）。"""
     bools, values, positional, problem = parse_tokens(
         rest, bool_flags=("--json",) + tuple(extra_bool_flags),
         value_flags=tuple(extra_value_flags))
     if problem:
         return None, None, problem
     if len(positional) != 1:
-        return None, None, f"{name} 需要 1 个位置参数（session_id，用 session-list/task-list 查询）"
-    problem = token_problem(positional[0], "session_id")
+        return None, None, f"{name} 需要 1 个位置参数（{id_hint or id_label}）"
+    problem = token_problem(positional[0], id_label)
     if problem:
         return None, None, problem
     argv = list(cmd_argv) + ([positional[0]] if emit_positional else ["--session-id", positional[0]])
@@ -210,20 +228,41 @@ def build_session_messages(rest):
         extra_value_flags=("--limit", "--since"))
 
 
+_TASK_ID_HINT = "任务 id：A:短引用/T-code/全 id，用 task-list 查询（不是 sessionId）"
+
+
 def build_task_detail(rest):
-    return _build_id_query(rest, ("task", "detail"), "task-detail", emit_positional=True)
+    return _build_id_query(rest, ("task", "detail"), "task-detail", emit_positional=True, id_label="任务 id", id_hint=_TASK_ID_HINT)
 
 
 def build_task_progress(rest):
-    return _build_id_query(rest, ("task", "progress"), "task-progress", emit_positional=True)
+    return _build_id_query(rest, ("task", "progress"), "task-progress", emit_positional=True, id_label="任务 id", id_hint=_TASK_ID_HINT)
 
 
 def build_task_watch(rest):
-    """task watch <id>（0.9.2 EM-094-S1）：有界等待任务终态——只等待＋查询，无变更。
-    终态 exit 0／超时 exit 3（退出码原样透传，调用方可判态）；--timeout 钳位 1..110。"""
+    """task watch <任务id>（0.9.2 EM-094-S1）：有界等待任务终态——只等待＋查询，无变更。
+    终态 exit 0／超时 exit 3（退出码原样透传，调用方可判态）；--timeout 钳位 1..110。
+    任务 id = A:短引用/T-code/全 id（task-list 序号列；create 回执的「派发 <短id>」不是本引用）。"""
     return _build_id_query(
         rest, ("task", "watch"), "task-watch",
-        extra_value_flags=("--timeout",), emit_positional=True)
+        extra_value_flags=("--timeout",), emit_positional=True, id_label="任务 id", id_hint=_TASK_ID_HINT)
+
+
+def build_task_summary(rest):
+    """task summary（0.9.2）：一行看全局——进行中/待答复/卡住/最近事件，含执行域标记。
+    只读（create 回执推荐的即时状态入口）；仅 --project（CLI 未收录 --json，传了 fail-closed 拒）。"""
+    _, values, positional, problem = parse_tokens(rest, value_flags=("--project",))
+    if problem:
+        return None, None, problem
+    if positional:
+        return None, None, "task-summary 不接受位置参数"
+    argv = ["task", "summary"]
+    if "--project" in values:
+        problem = token_problem(values["--project"], "--project")
+        if problem:
+            return None, None, problem
+        argv.extend(("--project", values["--project"]))
+    return argv, None, None
 
 
 def build_task_tree(rest):
@@ -331,6 +370,7 @@ BUILDERS = {
     "task-detail": build_task_detail,
     "task-progress": build_task_progress,
     "task-watch": build_task_watch,
+    "task-summary": build_task_summary,
     "task-tree": build_task_tree,
     "task-messages": build_task_messages,
     "repo-find": build_repo_find,

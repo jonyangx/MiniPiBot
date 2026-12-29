@@ -18,7 +18,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 1. **调用命令前先跑 `status`**（就绪探针）：healthy 才继续；recovering 等待后重试；unreachable 先检查服务端是否启动（默认 13521）。
 2. **列表只取三要素（用户定则）**：固化入口 `task-list` 默认只输出「序号 | 标题 | 状态」行——**不要在聊天里贴全量 JSON 或逐条详情**；要详情用 `task-detail <序号>` / `session-get <序号>` **另查**（用户显式要详情再发一次，不随列表附送）。
 3. **先查后答**：回答任何任务状态前先查（task-list/task-detail/session-get），勿凭会话记忆作答。
-4. **建任务/派工 = `task create`**（自然语言 `--content`，`--project` 限定项目；`--repo` 已废除）——变更类，聊天内走审批卡；`--dry-run` 只预览。
+4. **建任务/派工 = `task create`**（自然语言 `--content`，`--project` 限定项目；`--repo` 已废除）——变更类，聊天内走审批卡；`--dry-run` 只预览。**派工句式（2026-12-29 实测）**：EASE 连接器只转交远程任务——要真正派工，content 用「请提交远程任务到 easeflow：<任务描述>」句式；闲聊式 content 只开对话不产生任务行（连接器会回复「仅转交远程任务」）。回执里的「派发 <短id>」是派发 id **不是** watch 引用——任务引用以 task-list 序号列（A:短引用）为准。
 5. **权威来源是 CLI 自身**：本文档摘自 0.9.0 的 `agent-context`，可能滞后——未收录的命令/flag 先 `ease-cli <命令> --help` 探查；机器可读全量契约 `ease-cli agent-context`。
 6. **审批链「未登录」处置**：登录态单源 `<stateDir>/.ease`——bash 卡的 `$HOME` 已被宿主钉在 bot 状态目录（ease-cli 落 `$HOME/.ease` 恰为该单源），固化入口 cli.py 注入 `EASE_DIR` 指向同处。**不要 `export HOME`**（会指回真实 `~/.ease` 的旧会话存储，与单源互踢——2026-12-29 两次 /login 互踢实发）。卡片序：`ease-cli whoami` 验登录态 → 通过才执行变更命令；首次失败发生在创建前则无副作用，修正后直接重跑即可；确认真未登录才 `ease-cli /login` 发起新扫码登录（发新码，不让用户扫旧码或等旧审批卡）。
 
@@ -35,10 +35,11 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 | `["session-list"]` | `ease-cli session list`（会话编号、项目和标题——序号来源） |
 | `["session-get","<id>"]` | `ease-cli session get --session-id <id>`（详情/进度/问题卡） |
 | `["session-messages","<id>","--limit","20"]` | `ease-cli session messages --session-id <id>` |
-| `["task-list"]` | `ease-cli task list --json` → **默认裁剪为「序号 \| 标题 \| 状态」行**；`--full` 原始 JSON |
-| `["task-detail","<id>"]` | `ease-cli task detail <id>`（0.9.0 实测位置参数必填） |
-| `["task-progress","<id>"]` | `ease-cli task progress <id>`（0.9.0 实测位置参数必填） |
-| `["task-messages","<id>","--limit","20"]` | `ease-cli task messages --session-id <id>` |
+| `["task-list"]` | `ease-cli task list --json` → **默认裁剪为「序号(A:任务短引用) \| 标题 \| 状态」行**；`--full` 原始 JSON |
+| `["task-detail","<任务id>"]` | `ease-cli task detail <任务id>`（A:短引/T-code/全 id；sessionId 不受理） |
+| `["task-progress","<任务id>"]` | `ease-cli task progress <任务id>`（同上口径） |
+| `["task-summary","--project","<名>"]` | `ease-cli task summary`（一行看全局：进行中/待答复/卡住/最近事件） |
+| `["task-messages","<id>","--limit","20"]` | `ease-cli task messages --session-id <id>`（id=sessionId） |
 | `["repo-find","<系统名>"]` | `ease-cli repo find --system <名>` |
 | `["issue-recent","--assignee","<名>","--days","14"]` | `ease-cli issue recent …` |
 | `["dpms","<编号>","--plan"]` | `ease-cli dpms <编号>`（发布计划口径） |
@@ -46,7 +47,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 
 - **登录前置**：task/session/project 查询未登录时 ease-cli 报「尚未登录」——这是唯一需要先走审批的查询前置；把该报错转告用户并引导审批 `/login`，**不要**改用其它工具绕行。
 - **详情查询用完整 sessionId**：`session-get`/`session-messages` 的 `<id>` 需完整 UUID（0.9.2 实测：列表短引用 `S:xxxx` 与数字序号均报「未找到可见会话」）——UUID 来源 `session-list --json` 的 `sessionId` 字段；task 族同口径按 session-id 传参。
-- **盯守纪律（0.9.2 有界等待）**：盯守用 `task watch <A:编号> --timeout N`（终态 exit 0＋摘要／超时 exit 3＋状态行，默认 96s）——一次调用替代窗口间多次查询；差量续读用 `session messages --since <cursor>`；跨任务视角用 `task tree`（委派组树）。勿自写无界轮询（orca bounded-wait 同款）。
+- **盯守纪律（0.9.2 有界等待）**：盯守用 `task watch <任务id> --timeout N`——终态（含失败/blocked 落终态）exit 0＋状态行／超时 exit 3＋状态行，默认 96s；一次调用替代窗口间多次查询。**id 口径（0.9.2 实测矩阵，勿混）**：`watch`/`detail`/`progress` 吃**任务 id**（A:短引用/T-code/全 id，序号来源 task-list；sessionId 不受理）；`tree`/`messages` 吃 **sessionId**（session-list --json）。全局一行用 `task-summary`（进行中/待答复/卡住/最近事件）；差量续读用 `session messages --since <cursor>`（取响应 nextAfterSeq 下轮续读）；跨任务视角用 `task tree`（委派组树）。勿自写无界轮询（orca bounded-wait 同款）。
 - **边界（刻意收窄，勿放宽）**：固化入口只派发只读查询——命令词钉死在派发表，用户参数只填值位。`task create/answer/pause/resume/cancel/retry`、`session send/answer`、`chat session send`、`chat workspace switch/mkdir`、`chat question answer`、`issue create`、`init`、`/login`/`/logout`、`choose`、`ask` 一律不可达，聊天内走 bash 审批链出卡（终端直跑不受限）。
 - 二进制解析：`EASE_CLI_BIN` → PATH `ease-cli` → 回退候选（`EASE_CLI_FALLBACK` 覆盖缺省清单；死链逐个跳过）。
 - **不要为这些查询手写 `run_shell_script` 包装脚本**——固化入口存在时，纯包装会被宿主自动改道回 `run_adopted_skill`。
@@ -83,8 +84,8 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 | 命令 | 参数与语义 |
 |---|---|
 | `task list` | 查看项目需求；`--session-id`、`--project`、`--workspace`、组级 `--json` |
-| `task detail <session_id>` | 查询需求详情；`--session-id`、组级 `--json` |
-| `task progress <session_id>` | 查询需求进度；`--session-id` |
+| `task detail <任务id>` | 查询需求详情；`--session-id`、组级 `--json`（agent-context 记 session_id——0.9.2 实测位置参数实为**任务 id**，sessionId 报未找到） |
+| `task progress <任务id>` | 查询需求进度；`--session-id`（同上，实为任务 id） |
 | `task messages <session_id>` | 读取指定会话的消息；`--session-id`、`--limit` |
 | `task create` | 自然语言新建会话/派工：`--project`、`--content`、`--agent <id>`、`--dry-run`、`--task-id`、`--client-request-id`。**变更类** |
 | `task answer` | 按问题卡回答：`--key`、`--digest`、`--session-id` 三者必填 + `--answer`。**变更类** |
@@ -115,12 +116,13 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 ## 已知边界
 
 - 终态任务不可再 pause/resume/cancel/retry；问题卡用 answer 恢复，不要用 cancel 兜底。
+- session-list 的状态列（如「进行中」）反映会话生命周期，**任务状态以 task-list/task-summary 为权威**（2026-12-29 实测两者可不一致：会话进行中而任务已 blocked/failed）。
 - 双 HOME 执行面已收敛（2026-12-29 钉实并修复）：宿主 bash 卡经 hostShellEnv 拿最小 env（`HOME=<stateDir>`），python 固化入口继承 serve 进程 HOME（真实 home）——ease-cli 按 `EASE_DIR || $HOME/.ease` 找登录态，两路径曾各看一边（2026-12-29 两次 /login 互踢实发）。修复 = 固化入口注入 `EASE_DIR=<stateDir>/.ease`（setdefault，显式 env 优先），bash 卡天然落同处，单源 `<stateDir>/.ease`；`EASE_DIR` 是 ease-cli 二进制内建变量但未见于 --help/agent-context（0.9.2 反编译核实）——CLI 升级后需复核仍生效。处置见操作纪律第 6 条。
 - 0.2.2 的「`--repo` 创建后无法补绑」「team list 选 group_id」流程已随 0.9.0 命令面废除——建任务现在走 `--project`。
 - ease-cli 二进制随 ease-lynes 桌面应用升级（`/usr/local/bin/ease-cli` → `/opt/ease-lynes/resources/ease-cli/`）；升级后命令面可能再变，以 agent-context 为准并重跑 solidify。
 
 ## 执行通道（免审批）
 
-本 skill 已固化（`/skill solidify`），固定脚本入口 `scripts/cli.py`。请用宿主工具 `run_adopted_skill` 执行该固定脚本，子命令与参数放 `args` 数组逐项直传（如 `{"skillName":"ease-cli","args":["子命令","--参数","值"]}`）。**不要**用 `run_shell_script` 包装执行——固化入口带参即可免审批直达，包装会重新触发审批卡。
+本 skill 已固化（`/skill solidify`），固定脚本入口 `scripts/cli.py`。请用宿主工具 `run_adopted_skill` 执行该固定脚本，子命令与参数放 `args` 数组逐项直传（如 `{"skillName":"ease-cli","args":["子命令","--参数","值"]}`）。**不要**用 `run_shell_script` 包装执行——固化入口即可免审批直达，包装会重新触发审批卡。
 
-<!-- minipibot-solidify:adopted-exec-channel -->
+<!-- minipibot-solidify:adopted-exec-channel:scripts/cli.py:python:solidified -->
