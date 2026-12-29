@@ -432,6 +432,8 @@ ${excerpts}
 		}
 		return result;
 		} finally {
+			// BRD-051 R3：异常退出路径同样清空残余转向指令，防污染同一会话的下一次编码任务。
+			deps.steer?.drain();
 			heartbeat.stop(); // BRD-049 R3：委派收尾即停（无论成败/中止）
 			if (ownsTracker && trackedId && deps.tracker) deps.tracker.end(trackedId);
 		}

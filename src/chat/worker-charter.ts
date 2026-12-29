@@ -48,7 +48,7 @@ export type DelegateVerdict = "PASS" | "ISSUES" | "BLOCKED";
 
 /** 交付验收 → 三值终态映射（spawn 结果模板；子会话汇报纪律见 CODING_AGENT_PROMPT）。 */
 export function delegateVerdictOf(acceptance: string): DelegateVerdict {
-	if (acceptance === "ok") return "PASS";
+	if (acceptance === "ok" || acceptance === "verified") return "PASS";
 	if (acceptance === "blocked" || acceptance === "cancelled" || acceptance === "timed_out") return "BLOCKED";
 	return "ISSUES";
 }

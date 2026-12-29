@@ -48,14 +48,16 @@ export interface ServiceBackend {
 	status(config: AppConfig): Promise<ServiceCommandResult>;
 }
 
-/** 有 systemd 且装了 unit → systemd；darwin → launchd；win32 → schtasks；其余 daemon。 */
+/** 有 systemd 且装了 unit（或正在 install）→ systemd；darwin → launchd；win32 → schtasks；其余 daemon。 */
 export function resolveServiceBackend(
 	platform: PlatformId = platformId(),
 	exists: (p: string) => boolean = fs.existsSync,
+	opts?: { forInstall?: boolean },
 ): ServiceBackend {
 	if (platform === "linux") {
-		return exists("/run/systemd/system")
-			&& (exists(`/etc/systemd/system/${SERVICE_NAME}.service`) || exists(`/usr/lib/systemd/system/${SERVICE_NAME}.service`))
+		if (!exists("/run/systemd/system")) return daemonBackend;
+		if (opts?.forInstall) return systemdBackend;
+		return exists(`/etc/systemd/system/${SERVICE_NAME}.service`) || exists(`/usr/lib/systemd/system/${SERVICE_NAME}.service`)
 			? systemdBackend
 			: daemonBackend;
 	}
@@ -428,13 +430,13 @@ export const schtasksBackend: ServiceBackend = {
 
 /** service 命令入口（CLI 转调）：按平台解析后端并执行动词。 */
 export async function runServiceCommand(config: AppConfig, verb: string): Promise<number> {
-	const backend = resolveServiceBackend();
 	const verbs = ["install", "uninstall", "start", "stop", "restart", "status"] as const;
 	type Verb = (typeof verbs)[number];
 	if (!(verbs as readonly string[]).includes(verb)) {
 		console.log(`未知动词 ${verb}——可用: install | uninstall | start | stop | restart | status`);
 		return 1;
 	}
+	const backend = resolveServiceBackend(platformId(), fs.existsSync, { forInstall: verb === "install" });
 	const result = await backend[verb as Verb](config);
 	if (result.output) console.log(result.output);
 	return result.code;

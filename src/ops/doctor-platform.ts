@@ -18,7 +18,6 @@ function fileMode(p: string): number | null {
 export function permissionChecks(config: AppConfig, ctx: DoctorContext): DoctorCheck {
 	const items: { p: string; want: number; label: string }[] = [
 		{ p: config.stateDir, want: 0o700, label: "state 目录权限" },
-		{ p: path.join(config.stateDir, "env"), want: 0o600, label: "env 文件权限" },
 		{ p: path.join(config.stateDir, ".env"), want: 0o600, label: ".env 权限" },
 		{ p: path.join(config.agentDir, "auth.json"), want: 0o600, label: "auth.json 权限" },
 	];

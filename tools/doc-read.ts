@@ -59,7 +59,7 @@ function assertAllowedPath(filePath: string, patterns: string[] | undefined): vo
 async function checkedPath(input: string, opts: DocToolOptions, newFile = false): Promise<string> {
 	if (typeof input !== "string" || !input.trim() || input.length > 2048 || input.includes("\0")) throw new Error("请提供有效的文件路径（最多 2048 字符）。");
 	const root = opts.workspaceRoot?.();
-	const requested = path.resolve(root ?? process.cwd(), input.trim());
+	const requested = path.resolve(root ?? opts.stateDir, input.trim());
 	assertAllowedPath(requested, opts.sensitivePatterns);
 	const parsed = path.parse(requested);
 	const target = newFile ? path.join(await fsp.realpath(parsed.dir), parsed.base) : await fsp.realpath(requested).catch(() => {
@@ -277,7 +277,7 @@ export function createReadDocumentTool(opts: DocToolOptions) {
 		parameters: {
 			type: "object",
 			properties: {
-				path: { type: "string", description: "Absolute or cwd-relative file path" },
+				path: { type: "string", description: "Absolute or workspace-relative file path" },
 				member: { type: "string", description: "Optional archive member to preview" },
 				max_chars: { type: "integer", minimum: 1, maximum: MAX_DOC_CHARS },
 			},

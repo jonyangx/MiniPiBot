@@ -99,9 +99,11 @@ export class CommitmentTracker {
 			added.push({ id: randomUUID().slice(0, 8), chatKey, text, dueAt: new Date(dueAt).toISOString(), createdAt: new Date().toISOString(), status: "pending" });
 		}
 		if (!added.length) return;
-		const all = readAll(this.opts.config).filter((c) => c.status === "pending" && c.chatKey === chatKey);
-		const pending = all.length + added.length > MAX_PENDING ? all.slice(added.length) : all;  // 满则淘汰最旧
-		saveAll(this.opts.config, [...pending, ...added]);
+		const existing = readAll(this.opts.config);
+		const others = existing.filter((c) => !(c.status === "pending" && c.chatKey === chatKey));
+		const mine = existing.filter((c) => c.status === "pending" && c.chatKey === chatKey);
+		const pending = mine.length + added.length > MAX_PENDING ? mine.slice(added.length) : mine;  // 满则淘汰最旧
+		saveAll(this.opts.config, [...others, ...pending, ...added]);
 		log.info("[commitment] recorded", { chatKey, count: added.length });
 	}
 

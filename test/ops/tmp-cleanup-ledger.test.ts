@@ -36,6 +36,7 @@ const LEDGER = new Set([
 	"lock-stage", // acquireDirectoryLock stageDir 收敛点（src/config/runtime-config.ts / src/ops/pi-runtime.ts）——暂存毫秒级存在，崩溃残留靠保留期回收（✅ 结构化：parent mtime 更新与 mkdtemp 之间存在窗口，宁可漏保护不可误删）
 	"root-swept", // src/ops/tmp-cleanup.ts sweepRootScatter 散落产物收敛落点（❌ 批次目录整体可清，收敛产物保留原 mtime 过期即删）
 	"skill-install-", // src/chat/skill-install.ts mkdtemp 前缀——tmp 顶层一次性暂存目录（❌ 安装完成/失败即清，崩溃残留靠保留期回收）
+	"swarm-agent", // src/ops/swarm-agent.ts BRD-053 agent-session 草稿 cwd（❌ 每任务一次性目录 finally 即删，崩溃残留靠保留期回收）
 ]);
 
 /** 总账中 ✅ 结构化容器（活跃子项语义）。 */

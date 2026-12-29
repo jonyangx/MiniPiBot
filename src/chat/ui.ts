@@ -158,6 +158,10 @@ export function channelTag(channel: string, detail?: string): string {
 		const rawId = detail ? clean(detail) : c.startsWith("orca:") ? c.slice("orca:".length) : "";
 		return rawId ? `[orca:${rawId.slice(0, 12)}]` : "[orca]";
 	}
+	if (c === "ease" || c.startsWith("ease:")) {
+		const rawId = detail ? clean(detail) : c.startsWith("ease:") ? c.slice("ease:".length) : "";
+		return rawId ? `[ease:${rawId.slice(0, 12)}]` : "[ease]";
+	}
 	const normalized = (c.startsWith("local:") ? c.slice("local:".length) : c) || "local";
 	const d = detail ? clean(detail) : "";
 	return d ? `[local:${normalized}:${d}]` : `[local:${normalized}]`;

@@ -40,6 +40,8 @@ export interface UndoEntry {
 	workspaceRoot: string;
 	createdAt: number;
 	inFlight?: boolean;
+	/** 已被审批 trashCaptureIntercept 入桶（origin=approval），TTL 结算不再二次移交 trash 避免重复入桶与工作区短暂复活。 */
+	alreadyTrashed?: boolean;
 	files: UndoFileRecord[];
 	/** 快照占用字节（总量预算用）。 */
 	bytes: number;
@@ -178,7 +180,7 @@ export class ApprovalUndoStore {
 	}
 
 	/** Start the undo window once execution settles and capture the versions safe to replace. */
-	complete(id: string): boolean {
+	complete(id: string, opts?: { alreadyTrashed?: boolean }): boolean {
 		const entry = this.entries.get(id);
 		if (!entry) return false;
 		try {
@@ -189,6 +191,7 @@ export class ApprovalUndoStore {
 			}
 			entry.createdAt = this.now();
 			entry.inFlight = false;
+			if (opts?.alreadyTrashed) entry.alreadyTrashed = true;
 			return true;
 		} catch {
 			this.discard(id);
@@ -312,7 +315,7 @@ export class ApprovalUndoStore {
 	private handoffToTrash(entry: UndoEntry, id: string): void {
 		const trash = this.trash;
 		if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0)) return;
-		if (entry.inFlight) return; // 在途条目不接管（命令尚未结算，撤销语义未定）
+		if (entry.inFlight || entry.alreadyTrashed) return; // 在途或已由审批直接入桶不重复移交
 		const staging: string[] = [];
 		try {
 			for (const file of entry.files) {

@@ -126,6 +126,11 @@ test("isReadOnlyCommand：只读单命令命中；重定向/管道/链接/子 sh
 	assert.ok(!isReadOnlyCommand("echo $(rm x)"), "命令替换");
 	assert.ok(!isReadOnlyCommand("git log > out.txt"), "重定向输出");
 	assert.ok(!isReadOnlyCommand("find . -delete"), "find 变异 token 不在只读清单");
+	// 带 cwd 边界时，越界绝对路径与 ~ 不走只读免审。
+	assert.ok(!isReadOnlyCommand("ls /root", { cwd: "/srv/ws" }));
+	assert.ok(!isReadOnlyCommand("cat ~/.minipibot/config.json", { cwd: "/srv/ws" }));
+	assert.ok(isReadOnlyCommand("ls /srv/ws/src", { cwd: "/srv/ws" }));
+	assert.ok(isReadOnlyCommand("cat README.md", { cwd: "/srv/ws" }));
 });
 
 test("R1 链路：只读命令不调 reviewer 不出卡直接执行（fake 注入捕获）", async (t) => {

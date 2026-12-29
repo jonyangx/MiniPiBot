@@ -521,7 +521,7 @@ export class ShellTaskRunner {
 				return this.finishCommandAttempt(record, step, {
 					at: Date.now(), launched: outcome.exitCode !== undefined, exitCode: outcome.exitCode,
 					terminal, approvalDecision: "approved",
-				});
+				}, outcome.output);
 			}
 			if (outcome.status === "granted") {
 				return this.launchAndFinish(record, step, launchOpts);

@@ -170,7 +170,7 @@ function formatStatus(config: AppConfig): { summary: string } {
 	const bind = config.a2aServerBind;
 	const authConfigured = Boolean(config.a2aServerToken || config.gatewayToken);
 	const lines: string[] = [
-		"A2A 配置摘要（优先级：真实 env > .env > state/env > config.json > 默认）：",
+		"A2A 配置摘要（优先级：真实 env > .env > config.json > 默认）：",
 		"",
 		"[入站 A2A Server（config.json gateway.*）]",
 		`  状态：${port > 0 ? `已启用（${bind}:${port}，${isLoopback(bind) ? "loopback" : "非 loopback"}）` : "未启用（a2aServerPort = 0）"}`,

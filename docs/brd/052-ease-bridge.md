@@ -1,0 +1,73 @@
+# BRD-052：ease 桥（ease-cli 反向通知——任务事件差量轮询与企微推送）
+
+| 项 | 内容 |
+|---|---|
+| 项目 | MiniPiBot |
+| 状态 | **monitor＋events 双档交付**（2026-12-29 events 档实施：R2 差量拉取＋R3 确定性分类推送＋终态即停；上游 EM-084 P0/EM-094 事件面 0.9.2 已实测就绪——capability 探针自动升级无需重启）；R6-R9 待后续期次（ease_exec 注记/信封/体检/过渡路径未做）；R9 过渡路径零开发即用（定时任务+白名单 bash） |
+| 日期 | 2026-12-27（提出） |
+| 来源 | 用户反思（2026-12-27）：「ease-cli要实现类似orca cli反向通知bot能力要加强或新增哪些特性」；拍板口径：「根据上述要求澄清并整理成双仓 BRD，只完善 P0 和 P1」——本档为 bot 消费侧，与 ease-mono EM-084（ease-cli 事件面使能）姊妹档 |
+| 目标用户 | 管理员企微单聊（经 ease-cli 派发 OmniSight 任务的用户）；无新增模型工具面（只读查询已由 skills/ease-cli 固化入口覆盖） |
+| 需求一句话 | 仿 BRD-037 orca 桥：宿主 tick 差量轮询 ease-cli 会话事件流（问题卡/终态/停滞/登录态）→ 确定性判定 → 企微推送；问题卡答复经审批/信封回注 ease-cli——发现判定零模型参与，答复恒由人驱动。 |
+| 架构边界 | 新增 `src/ops/ease-bridge.ts`（轮询器）+ `tools/ease-cli.ts`（受管执行入口，与 orca-cli 同款）+ config `ease.*` 配置键（仿 `orca.*` 先例）；**不加**常驻进程、不动装配不变量与审批语义；只读查询复用 skills/ease-cli 固化入口（`run_adopted_skill`）面，桥走宿主直调不经模型 |
+| 关联 | BRD-037/038/043（orca 桥全套先例——轮询骨架/跟踪通道/变频/信封照抄）、BRD-049（TaskNotify 终态推送单写点、`/tasks` 五域模式）、BRD-001/014（审批链）、ease-mono EM-084（事件面 P0/P1，本档 P0 的外部依赖）、EM-081-S3/EM-083（呈现面，本档不重复） |
+
+---
+
+## 1. 根因（2026-12-27 实证，全部可复核）
+
+- **RC1 无推送面**：ease-cli/OmniSight 只有拉模式（`session messages`/`session get`），无 webhook/订阅（EM-084 §6 论证：拉模式＋变频轮询够用，推送面 P2 缓议）——反向通知只能由 bot 侧桥轮询承接。
+- **RC2 跨轮触发时机缺失**：模型查询靠用户消息驱动，无自主唤醒通道——「派发后盯着」在 orca 侧由桥解决（BRD-037），ease 侧为零。
+- **RC3 事件不可确定性判定**：`session messages` 是自然语言流水、无事件类型字段；`session get` 无状态机字段（EM-084 G1/G2）——桥判「哪条值得推」「是否终态」必须零模型，现状数据不支持。
+- **RC4 差量游标回归**：0.2.2 `--since-msg-id` 已废除，0.9.0 只剩 `--limit`（EM-084 G3）——桥只能全量重拉自记去重，桥重启续读不可用。
+- **RC5 登录态一次性且过期静默**：task/session 查询需 `/login`（扫码、凭据动作走审批合理）；过期后报文案「尚未登录」非机器可读（EM-084 G4；EM-081 G7 同根因家族）——桥需分型「需自愈提醒」vs「服务不可达静默待恢复」。
+- **RC6 盯守预算约束**：企微单轮 120s、0.9.0 无内置轮询（`--wait` 已废除）——跨轮盯守必须宿主桥承接，模型侧轮询违背有界等待纪律。
+- **RC7 派发表缺命令即回落审批卡（2026-12-27 实发）**：固化入口派发表不全时模型交 `run_shell_script` 出卡——桥的查询必须走宿主单点（不经模型派发表），且 EM-084 R7 版本协商落地前，ease-cli 升级需重跑固化 `--refresh` 并核对派发表（运维纪律入 §5）。
+
+## 2. 方案（P0 桥本体——依赖 EM-084 P0 四项全落地）
+
+生命周期：**配置启用 → tick 差量轮询 → 确定性事件分类 → 企微推送 → 答复经审批回注**。off（缺省）= 现状逐字节一致零开销。
+
+1. **R1 轮询器**（`src/ops/ease-bridge.ts` 单点）：`ease.bridgeEnabled`（缺省 false，仿 `orca.bridgeEnabled`）+ `ease.bridgePollMs`（缺省 60s，15000..3600000）+ `ease.bridgeNotifyChatid`（缺省回落 `WECOM_NOTIFY_CHATID`，orca 先例）；单 timer、tick 异步、异常绝不外抛（照抄 orca-bridge 骨架）。
+2. **R2 差量拉取**：跟踪会话集合（来源见 P1 R6；P0 先支持手工登记 + 模型经受管工具注记）→ 每 tick `session messages --since <cursor>`（EM-084 R3 游标）＋在途会话 `session get --json`（状态机字段）差分；游标持久化，重启续读。
+3. **R3 确定性事件分类推送**（零 LLM 判定，全部依 EM-084 R1/R2 结构化字段）：
+   - `question_card` → 高优卡（含任务标签 + 问题摘要 + key/digest + 选项原文 + 答复指引）；
+   - 终态（finished/failed/cancelled）→ 终态卡（复用 TaskNotify 渲染纪律：徽章+标签+关键数值一行+续查指引，绝不含命令原文/完整输出）；
+   - 同一事件只推一次（去重键 = 会话 id + 游标，有界 FIFO）；推送失败不推进游标（下轮重试），不重试轰炸。
+4. **R4 登录态/服务分型自愈提醒**：消费 EM-084 R4 结构化错误码——`not-logged-in` → 推「需要 /login」提醒卡（引导管理员走审批，恢复即复位、同一失效期一次）；服务不可达 → 静默待恢复（记日志不推卡），对位 orca 桥「不可达静默」口径。
+5. **R5 状态持久化与变频**：游标/跟踪表/去重账本/lastMutationAt 入 `<stateDir>/ease-bridge.json`（0600 原子写，仿 orca-bridge.json）；变频轮询（跟踪非空 → 短档 15s，清空回落 60s，BRD-043 R7② 同款单 timer 变频）。
+
+## 3. 方案（P1 跟踪通道、答复闭环与体检）
+
+1. **R6 任务跟踪通道**（BRD-038 全套照抄）：新增受管工具 `ease_exec`（`tools/ease-cli.ts`，orca_exec 同款：args 数组直传、只读白名单直跑、变更类经审批卡由宿主执行、敏感/硬拒先行）；`task create`/`session send` 变更出卡前注记 → 30min 发现窗口内 tick 经差分注册跟踪（注册键 = EM-084 R6 回执句柄；`client-request-id` 幂等）→ 跟踪期差分 + 停滞探测（状态机字段 waiting_input/长时间无变化 ≥6h 僵尸卡，每任务一次，不自动代答不自动取消）→ 终态结算注销，跟踪表清空回纯轮询。
+2. **R7 问题卡答复信封**（BRD-043 R6 同款）：问题卡推送获用户答复后，会话内模型提交 `task answer --key --digest --answer`——审批模式管理员出卡；连续精修场景经 ApprovalEnvelopes 注册 answer 族（窗口 30min，key/digest 绑定单卡）免重复审批；`/stop` 同时作废信封。**绝不自动代答**。
+3. **R8 doctor ease 体检组**（doctor-orca 同款）：CLI 候选/版本（`-V`）/服务端可达（status）/登录态（whoami 或机器可读错误码探测）——EM-084 R4 错误码是判定数据源；`/tasks` 增 ease 域只读聚合（BRD-049 五域模式，R6 落地后接入）。
+4. **R9 过渡路径（P0 外部依赖未落地前的零开发替代，立即可用）**：本机定时任务（scheduler）+ 白名单 bash 增 `ease-cli task list --json` 形态 → 结果摘要推 `WECOM_NOTIFY_CHATID`——单向、无事件分类、无答复闭环，仅验证登录态稳定与查询链路，为 P0 攒实测证据；EM-084 P0 落地后退役。
+5. **R10 升级纪律**：ease-cli 出包升级后（lynes 随包），重跑 `/skill solidify ease-cli <sha> --refresh` 重钉 + 核对 agent-context 新契约与派发表覆盖面（RC7 防复发；EM-084 R7 版本协商落地后由 fail-fast 收窄为升级提示）。
+
+## 4. 验收
+
+- `test/ops/ease-bridge.test.ts`（fake ease-cli 注入固定事件流）全绿：游标增量差分 / 问题卡推一次（key/digest 进卡面）/ 终态结算去重 / 推送失败不推进游标 / not-logged-in 提醒卡一次与复位 / 服务不可达静默 / 跟踪注册-结算注销 / 跨重启持久 / 零跟踪零开销（ease-cli 不被调用）/ off 逐字节一致。
+- 装配级 e2e 断言：`ease_exec` 只读白名单与审批语义（工具可见性 + system prompt 注入，BRD-031 集成判断纪律）；信封注册/作废。
+- `npm run build` 干净；全量 `npm test` 基线不回退。
+- 端到端（真机 ease-cli 0.9.0+，EM-084 P0 落地后）：`task create` 派发 → 问题卡推送 → 审批复 `task answer` → 任务续跑 → 终态推送 → 跟踪清零。
+
+## 5. 边界与已知限制
+
+- **P0 硬依赖 EM-084 P0**：事件类型/状态机/游标/错误码任一未落地，本档 P0 不排期（降级走 R9 过渡路径）；R6 另依赖 EM-084 P1 R6（回执句柄钉面）。
+- 答复语义最小化：桥只推送与回注答复，不代读产出细节——详情查询仍走固化入口（`task-detail`/`session-get`）按需拉取（EM-083 三要素纪律：列表不贴全量，详情另查）。
+- 群聊不推送：推送目标恒为管理员单聊 chatid（`ease.bridgeNotifyChatid`/`WECOM_NOTIFY_CHATID`）；问题卡答复走单聊会话。
+- 不自动代答/不自动取消/不自动续登录：一切凭据与答复动作经审批链；登录态过期只提醒不自愈（扫码需人）。
+- 轮询开销：tick 仅在跟踪非空或游标未追平时调 ease-cli；纯空闲单次 status 级探测（轻命令）；Pi 资源同 orca 桥估算口径，上机实测前不得表述为实测。
+- EM-084 R7 版本协商落地前，ease-cli 升级为手动重钉窗口（R10 纪律）；漏做则固化入口失效（entry-drift/package-drift 文案已引导 `--refresh`）。
+- orca 桥与 ease 桥并存：各自独立 timer 与状态文件，不共享轮询节拍（两编排域生命周期不同，合并属过度设计）。
+
+## 6. 后续变更（2026-12-27 首批实现）
+
+- **架构合并落地口径**：桥骨架机械件单点 `src/ops/bridge-runtime.ts`（CLI 子进程截断捕获/字节分片/markdown 降级/轮询器〔单 timer 变频 + 重入 + 读时对账去抖〕/有界 seen/状态文件 0600 原子写）——orca-bridge 已切换复用（公开 API 零改动，26 用例全绿），ease-bridge 同源构建；timer 与状态文件两桥保持独立（§5 边界维持，「合并」止步于原语层）。
+- **monitor 档全量交付**：R1 轮询器（`ease.*` 配置四键，off 逐字节一致）+ R4 登录态/服务分型（`status --json` 结构化 `{server,state,message}` 0.9.0 实测口径——recovering 提醒卡同一失效期一次/healthy 复位/推送失败 3 次封顶/unreachable 静默）+ R5 状态持久化（`ease-bridge.json`；变频间隔已接线、事件档激活前恒长档）。
+- **事件档（R2/R3）能力门控实现**：每 10 tick `agent-context --json` 现读探针（schema_version + `session messages --since` 判定），EM-084 P0 出包后自动升级事件档（不重启）；探针未命中前 diag `eventsMode: legacy` 明示，解析器待上游契约实测后补（不写投机解析）。
+- **events 档交付（2026-12-29）**：
+  - 交付内容：① state 增 `cursors`（会话级游标）与 `seenEvents`（去重指纹账本，有界 200 条）两持久字段；② `classifyEaseMessage`/`easeTerminalVerdict` 确定性分类纯函数（零 LLM——依 type/authorId/content 首行关键词分 question/terminal/stage/blocked，其余静默）；③ `drainTrackedSessions` 差量拉取（首拍建基线不回放、`--since` 续读、seenEvents 跨重启去重、终态即停注销〔EM-094 C1〕）＋ `pushEaseEventCard` 四类卡片渲染；④ tick healthy 分支接线（cursorMode 门控）＋短档变频激活（跟踪非空时 `ease.bridgeActivePollMs`）。
+  - 测试证据：`test/ops/ease-bridge.test.ts` 6/6 绿——新增分类器纯函数用例（12 断言）＋差量行为用例（基线不回放/差分推卡/终态注销/重启去重/零增量不重推）；测试口径说明：fake runner 语义化按 `--since` 过滤（seq > since 才返回，0.9.2 游标契约同构），故零增量场景为真过滤空批次而非 mock 强制空。上游就绪实证：0.9.2 `session messages --since` 游标实测在位（`agent-context` schema v2 cursorMode 探针命中）。
+  - 遗留：R6 跟踪通道自动注记待 `ease_exec`（P1）；R7 答复信封未做（现答复走既有 task answer 审批链）；推送目标配置 `ease.bridgeNotifyChatid` 本机未配（diag.lastPushError＝「缺少推送目标」有实证，配置后推送面即生效）。
+- 配套：`ease-cli-resolve.ts`（orca-cli-resolve 同款三路回退）、channelTag `ease` 徽章、serve 装配与关停接线、`npm test` 脚本按 AGENTS.md 既有契约修回 glob 形态（Node 26 目录 import 报 ERR_UNSUPPORTED_DIR_IMPORT，package.json 漂移修复）；测试 `test/ops/ease-bridge.test.ts` 4 用例（off 门控/monitor 分类与复位跨重启/推送降级与防毒丸/状态落盘）。

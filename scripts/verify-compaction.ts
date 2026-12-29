@@ -5,7 +5,7 @@
  * 落盘 → 上下文重建（summary 语义连续性）。会产生真实 LLM 计费：默认 haiku、累计输入
  * ~80 万 token 级（约 <$1）——--yes 显式放行，绝不入 npm test（无网络套件边界）。
  *
- * 前置：<stateDir>/runtime/current 已安装（bin/minipibot.js pi install）+ 模型 API key
+ * 前置：<stateDir>/runtime/current 已安装（minipibot pi install——dist/minipibot 或 npm run dev）+ 模型 API key
  *（默认 anthropic → ANTHROPIC_API_KEY，或 <stateDir>/.env）。
  *
  * 用法：

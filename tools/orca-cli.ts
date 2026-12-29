@@ -531,8 +531,8 @@ export async function runOrcaCleanup(
 		const doc = JSON.parse(detect.stdout) as { result?: { worker?: { workerState?: unknown; state?: unknown } } };
 		workerState = String(doc?.result?.worker?.workerState ?? doc?.result?.worker?.state ?? "").toLowerCase();
 	} catch { /* 形态宽容：解析失败按未知态处理（fail-closed 拒绝清理） */ }
-	if (workerState && !ZOMBIE_STATES.has(workerState)) {
-		return `拒绝清理：目标 worker 当前状态为 "${workerState}"（非 failed/异常终态）——仅僵死 worker 可一键清理，防误杀在途任务。在途任务用 /orca status 观察；确需停止请单独提交 worker-stop 走常规审批。`;
+	if (!workerState || !ZOMBIE_STATES.has(workerState)) {
+		return `拒绝清理：目标 worker 当前状态为 "${workerState || "未知"}"（非 failed/异常终态）——仅僵死 worker 可一键清理，防误杀在途任务。在途任务用 /orca status 观察；确需停止请单独提交 worker-stop 走常规审批。`;
 	}
 	// ---- ② 宏卡提交（一张卡覆盖全部序列；执行在批准后的 executeManaged/runOrcaCleanupSteps）----
 	if (!opts.approval) {
@@ -570,14 +570,12 @@ export async function runOrcaCleanupSteps(
 		const res = await run(args, 60_000);
 		const ok = res.ok;
 		log.info("[orca-cleanup] 宏步骤执行", { step: label, dispatchId, ok, exitCode: res.exitCode });
-		(executed.length < 20 ? executed : failed).push(`${label}：${ok ? "成功" : `失败（${res.error ?? ((res.stderr || res.stdout).trim().slice(0, 120) || `exit ${res.exitCode}`)}）`}`);
+		if (ok) executed.push(`${label}：成功`);
+		else failed.push(`${label}：失败（${res.error ?? ((res.stderr || res.stdout).trim().slice(0, 120) || `exit ${res.exitCode}`)}）`);
 		return ok;
 	};
-	// abandon → stop →（PTY 残留时）terminal close。
-	if (!await runStep("worker-abandon", ["orchestration", "worker-abandon", "--dispatch", dispatchId])) {
-		// abandon 失败：仍试 stop（不同语义层——abandon 是编排侧、stop 是进程侧）。
-		failed.push(executed.pop()!);
-	}
+	// abandon → stop →（PTY 残留时）terminal close（abandon 失败仍试 stop：编排侧与进程侧不同语义层）。
+	await runStep("worker-abandon", ["orchestration", "worker-abandon", "--dispatch", dispatchId]);
 	await runStep("worker-stop", ["orchestration", "worker-stop", "--dispatch", dispatchId]);
 	// terminal close：查 worker-list 残留行取终端句柄（缺失跳过——无法定位 PTY）。
 	let closedPty = "";
@@ -698,7 +696,8 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 					if (agentError) return result(agentError, true);
 				}
 				// BRD-043 R4：worker-start 派发前轻量可行性预评估（缺省关 config.orca.preflight；
-				// 不可行 verdict 直接把结论回给用户——0 卡 0 worker；fail-open 走现状派发）。
+				// 不可行 verdict 直接把结论回给用户——0 卡 0 worker；split-suggested 附进审批卡 why；fail-open 走现状派发）。
+				let splitHint = "";
 				if (isDispatch && sub === "worker-start" && opts.preflight) {
 					const spec = flagValue(args, "--spec") ?? (flagValue(args, "--spec-file") ?? "");
 					try {
@@ -706,6 +705,9 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 						if (verdict?.verdict === "not-viable") {
 							log.info("[orca-exec] preflight 拦截派发", { agent: flagValue(args, "--agent") ?? "", reason: verdict.reason.slice(0, 120) });
 							return result(`预评估结论：不建议派发 worker（任务可行性存疑）。\n理由：${verdict.reason.slice(0, 600)}\n如确需强派，请用户明确说明「强制派发」后重新提交（本判定不阻断用户显式意愿）。`);
+						}
+						if (verdict?.verdict === "split-suggested" && verdict.reason) {
+							splitHint = ` · 预评估建议拆分：${verdict.reason.slice(0, 120)}`;
 						}
 					} catch (err) {
 						log.warn("[orca-exec] preflight 失败（fail-open 走现状派发）:", (err as Error).message);
@@ -735,7 +737,8 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 					}
 					if (res.exitCode !== 0) {
 						const errTail = res.stderr.trim().split("\n").slice(-5).join("\n");
-						parts.push(`\n[exit ${res.exitCode}]${errTail ? `\n${errTail}` : ""}${staleHandleHint(res.stderr, config)}`);
+						const agentHint = await enhanceAgentError(res.stderr, run);
+						parts.push(`\n[exit ${res.exitCode}]${errTail ? `\n${errTail}` : ""}${agentHint}${staleHandleHint(res.stderr, config)}`);
 						return result(parts.join("\n") || `ERROR: exit ${res.exitCode} 无输出`, true, { stateDir: config.stateDir, tool: "orca-exec" });
 					}
 					return result(parts.join("\n") || "(无输出)", false, { stateDir: config.stateDir, tool: "orca-exec" });
@@ -744,7 +747,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 				const bridgeWarn = isDispatch && (!config.orca.bridgeEnabled || !(config.orca.bridgeNotifyChatid || config.wecom.notifyChatid))
 					? `\n${ICON.warn} 提示：企微澄清推送桥未启用或缺少通知目标，任务澄清将不会自动推送 WeCom，需手工查询 inbox。`
 					: "";
-				const why = `${channelTag("orca")} orca_exec 变更命令（数据根与编排句柄已由宿主注入）${bridgeWarn ? ` · ${ICON.warn} 推送桥未就绪` : ""}`;
+				const why = `${channelTag("orca")} orca_exec 变更命令（数据根与编排句柄已由宿主注入）${splitHint}${bridgeWarn ? ` · ${ICON.warn} 推送桥未就绪` : ""}`;
 				const full = config.orca.userDataPath
 					? `env ORCA_USER_DATA_PATH=${shellQuote(config.orca.userDataPath)} ${commandLine}`
 					: commandLine;

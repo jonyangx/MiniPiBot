@@ -25,6 +25,11 @@ import { ShellTaskReflection } from "../chat/task-reflection.ts";
 import { TaskPerformance } from "../ops/task-performance.ts";
 import { inboxStatus } from "./inbox-status.ts";
 import { startOrcaBridge } from "../ops/orca-bridge.ts";
+// BRD-052：ease 桥（monitor 档先行——status 探针 + 登录分型提醒；事件档待 EM-084 P0 能力门控）。
+import { startEaseBridge, readEaseNotifyChatid } from "../ops/ease-bridge.ts";
+// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；纯出站、零新依赖）。
+import { startSwarmBridge } from "../ops/swarm-bridge.ts";
+import { createSwarmAgentAsk } from "../ops/swarm-agent.ts";
 import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
@@ -132,17 +137,20 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	let gatewayHandle: GatewayHandle | undefined;
 	let stopping = false;
 	// BRD-050 R4：信封任务活跃探针的 late-bound holder——buildApprovalStack 早于 codingTracker
-	// 创建，闭包持引用（非快照）注入，tracker 就绪后赋值即生效。
-	const codingTaskProbeRef: { tracker?: ActiveCodingTracker } = {};
+	// 创建，闭包持引用（非快照）注入，tracker 与 workOrders 就绪后赋值即生效。
+	const codingTaskProbeRef: { tracker?: ActiveCodingTracker; workOrders?: import("../chat/task-workorder.ts").TaskWorkOrders } = {};
 
 	const approval = buildApprovalStack({
 		config, runtime, client, scriptGuards,
 		getRouter: () => router,
 		getSelfRepair: () => selfRepair,
 		emitHook,
-		taskActive: (chatKey) => (codingTaskProbeRef.tracker?.listByChat(chatKey).length ?? 0) > 0,
+		taskActive: (chatKey) =>
+			(codingTaskProbeRef.tracker?.listByChat(chatKey).length ?? 0) > 0
+			|| Boolean(codingTaskProbeRef.workOrders?.hasRunning(chatKey)),
 	});
 	const { approvalStats, approvalRules, approvalEnvelopes, approvalGate, workOrders, shellTaskStore, registerWorkspace } = approval;
+	codingTaskProbeRef.workOrders = workOrders;
 
 	// 部署形态触发时懒解析（launcher.pid 在进程稳定窗口后才写，装配期解析会把脚本托管误判 daemon）。
 	const restartStrategy = () => resolveRestartStrategy(config, process.env.MINIPIBOT_COMPILED_EXECUTABLE, { currentService: true });
@@ -192,7 +200,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	// BRD-029 R1：企微形态补齐纠错/进化接线——corrections 传入会话装配（correctionsPrompt 注入）
 	// 并注册 /correct、/evolution 宿主命令（终端形态本就有，原企微缺失）。
 	const corrections = new CorrectionLearning({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
-	new CommitmentTracker({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
+	const commitments = new CommitmentTracker({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	const postmortem = new Postmortem({ config, ask: correctionAsk(config, runtime), notify: notifyChat });
 	// BRD-029：Shell 任务证据 → 复盘引擎（建议默认关 taskReflection；证据记录恒开，供反馈/摘要）。
 	const taskPerf = new TaskPerformance(config.stateDir);
@@ -394,6 +402,60 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但企微通道不可用，桥未启动");
 	else if (config.orca.bridgeEnabled && !orcaNotifyChatid) log.warn("[orca-bridge] 未配置默认推送目标（orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID）；仅可回推发起任务的单聊");
 
+	// BRD-052：ease 桥（ease-cli/OmniSight 反向通知——monitor 档 status 探针 + 登录分型提醒；
+	// 事件档由能力探针门控，EM-084 P0 落地后自动升级）。ease.* 需重启。
+	const easeNotifyChatid = readEaseNotifyChatid(config);
+	const easeBridge = client
+		? startEaseBridge({
+			config,
+			push: (text, targetChatid) => {
+				const dest = targetChatid || easeNotifyChatid;
+				if (!dest) return Promise.reject(new Error("缺少推送目标（未配置 ease.bridgeNotifyChatid / WECOM_NOTIFY_CHATID）"));
+				return client.pushMarkdown(dest, text);
+			},
+		})
+		: null;
+	if (config.ease.bridgeEnabled && !easeBridge) log.warn("[ease-bridge] 已开启但企微通道不可用，桥未启动");
+	else if (config.ease.bridgeEnabled && !easeNotifyChatid) log.warn("[ease-bridge] 未配置推送目标（ease.bridgeNotifyChatid / WECOM_NOTIFY_CHATID），提醒卡无法送达");
+
+	// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；独立于企微通道，受限执行上下文无工具无记忆）。
+	// M2：local-admin-approval 模式下经本地企微审批门控（authorizationOnly），绝不接收 hub 远程代批。
+	// 2026-12-28：trustMode=agent-session 档注入 Claude Agent SDK 会话执行器（权限按
+	// ~/.claude/settings.json，见 src/ops/swarm-agent.ts；每任务一次性 query 即用即弃，
+	// 草稿 cwd 在 tmp，无 memory/无管理员面）。
+	const swarmApprovalUser = config.wecom.notifyChatid.trim();
+	const swarmBridge = startSwarmBridge({
+		config,
+		appVersion,
+		scriptGuards,
+		oneShot: createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs, workload: "background" }),
+		runAgentTask: createSwarmAgentAsk(config, { timeoutMs: config.gatewayRequestTimeoutMs }),
+		requestApproval: config.swarm.trustMode === "local-admin-approval" && client && approvalGate && swarmApprovalUser && config.wecom.botId
+			? async (req) => {
+				const chatKey = `${config.wecom.botId}:u:${swarmApprovalUser}`;
+				const outcome = await approvalGate.requestAndWait(
+					{ chatKey, fromUserid: swarmApprovalUser, isGroup: false },
+					`swarm:${req.namespace} mode=${req.mode}${req.skill ? ` skill=${req.skill}` : ""} ref=${req.approvalRef}`,
+					{
+						why: `来自 bot-swarm-dsh 的跨节点任务请求（${req.namespace}/${req.taskId ?? req.messageId}）：${req.summary}`,
+						authorizationOnly: true,
+						signal: req.signal,
+					},
+				);
+				if (outcome.status === "granted" || outcome.status === "approved") return "approved";
+				if (outcome.status === "expired") return "timeout";
+				return "denied";
+			}
+			: undefined,
+		onUsage: (entry) => {
+			sessionIndex.recordUsage(
+				`swarm:${config.swarm.botName}:${entry.namespace}`,
+				{ tokens: entry.usage.tokens ?? 0, cost: entry.usage.costUsd ?? 0 },
+				entry.usage.model,
+			);
+		},
+	});
+
 	// BRD-040 R1 + R6：`/code` 实时在途注册表 + 按需心跳/静默监控（无在途零 timer）。
 	const codingTracker = new ActiveCodingTracker();
 	codingTaskProbeRef.tracker = codingTracker; // BRD-050 R4：信封任务活跃探针接线（late-bound holder）。
@@ -416,7 +478,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		config, runtime, appVersion, client, emitHook,
 		approvalGate, approvalEnvelopes, approvalRules, registerWorkspace,
 		workOrders, selfRepair,
-		corrections, skillReflection, skillEvolution, taskReflection, shellTaskStore,
+		corrections, commitments, skillReflection, skillEvolution, taskReflection, shellTaskStore,
 		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
 		steerBuffer,
 		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager,
@@ -449,6 +511,11 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 				domain: "coding", key: `coding:${record.id}:${record.status}`, failed,
 				badge: terminalBadge("coding", !failed), label: record.title, keyline: result, originChatKey: record.chatKey,
 			});
+		} else if (failed && record.lastPhase !== "interrupted") {
+			void taskNotify.notify({
+				domain: "coding", key: `coding:${record.id}:${record.status}`, failed: true,
+				badge: terminalBadge("coding", false), label: record.title, keyline: result, originChatKey: record.chatKey,
+			});
 		} else if (failed) {
 			taskNotify.history.record(record.chatKey, {
 				domain: "coding", id: record.id, label: record.title, failed, result,
@@ -464,10 +531,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	});
 	shellTaskStore.startTracking(
 		record => record.steps.some(step => step.status === "awaiting_approval" && approvalGate?.hasPendingCommand(record.chatKey, step.content)),
-		record => taskNotify.history.record(record.chatKey, {
-			id: record.id, domain: "shell", label: record.goal, failed: true,
-			result: record.outcomeNote ?? "执行结果未知",
-		}),
+		record => {
+			settlePanelLink(record.chatKey, record.id, "shell", false, record.outcomeNote ?? "进程中断，执行结果未知");
+			taskNotify.history.record(record.chatKey, {
+				id: record.id, domain: "shell", label: record.goal, failed: true,
+				result: record.outcomeNote ?? "执行结果未知",
+			});
+		},
 		record => taskNotify.history.record(record.chatKey, {
 			id: record.id, domain: "shell", label: record.goal, failed: record.outcome !== "verified",
 			result: record.outcome === "terminated" && record.outcomeNote?.startsWith("进程中断") ? "进程中断，执行结果未知，请先核对现场"
@@ -522,6 +592,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		history: taskNotify.history,
 		workflowRuns: () => workflowManager.runStore.listRuns(),
 		shell: shellTaskStore,
+		...(swarmBridge ? { swarm: swarmBridge } : {}),
 		workflow: workflowManager,
 		jobs: scheduler,
 	};
@@ -571,7 +642,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		changeWatch,
 		health,
 		config, router, client, inbox, approvalGate,
-		memoryCandidates, postmortem, workflows, selfRepair, selfReflection, workflowManager,
+		memoryCandidates, commitments, postmortem, workflows, selfRepair, selfReflection, workflowManager,
 		sessionIndex,
 		shellTaskStore,
 		taskReflection,
@@ -586,7 +657,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	}
 	// pid 文件自写（BRD-013 R2 同语义）：`run` 被外部直接后台拉起（不经 start/restart 的
 	// daemonize 层）时无人写 pid 文件，后续 stop/restart 误判“未在运行”、新实例与活实例
-	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接 spawn `node bin/minipibot run`）。
+	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接后台 spawn CLI 入口跑 `run`）。
 	// 控制通道绑定成功即单例凭据，此处补写自己的条目（与 daemonize 层写入同值幂等）；
 	// 关停最后一刻仅当条目仍是自己的才摘除（见 shutdown 内 removeOwnPidEntry）。
 	if (controlChannel) writePidFile(config, process.pid);
@@ -599,7 +670,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		isStopping: () => stopping,
 		beginStopping: () => { stopping = true; health.flush(); },
 		resolveChannelReady,
-		scheduler, sweeper, orcaBridge, codingWatcher, codingTracker, controlChannel,
+		scheduler, sweeper, orcaBridge, easeBridge, swarmBridge, codingWatcher, codingTracker, controlChannel,
 		approvalGate, approvalStats, workOrders,
 		router, memoryCandidates, skillReflection, opsInFlight, client, inbox,
 		gatewayHandle, selfRepair, workflows, workflowManager, skillEvolution, jobsInFlight, sessionIndex,

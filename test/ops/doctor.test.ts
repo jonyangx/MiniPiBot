@@ -64,8 +64,8 @@ test("doctor: env/auth 权限收紧；models.json 语法错误 error、$ENV 缺�
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = fakeConfig(dir);
-	writeFileSync(path.join(dir, "env"), "X=1");
-	chmodSync(path.join(dir, "env"), 0o644);
+	writeFileSync(path.join(dir, ".env"), "X=1");
+	chmodSync(path.join(dir, ".env"), 0o644);
 
 	writeFileSync(config.modelsJsonPath, "{broken");
 	let checks = await runDoctor(config, { ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
@@ -81,7 +81,7 @@ test("doctor: env/auth 权限收紧；models.json 语法错误 error、$ENV 缺�
 
 	const perms = await runDoctor(config, { fix: true, ctx: ctx(dir, { env: { ANTHROPIC_API_KEY: "k" } }) });
 	assert.equal(byId(perms, "permissions").status, "ok");
-	if (process.platform !== "win32") assert.equal((statSync(path.join(dir, "env")).mode & 0o777), 0o600); // Windows 无 mode 位
+	if (process.platform !== "win32") assert.equal((statSync(path.join(dir, ".env")).mode & 0o777), 0o600); // Windows 无 mode 位
 });
 
 test("doctor: jobs 无效条目 warn、语法错误 error；磁盘紧张 error", async (t) => {

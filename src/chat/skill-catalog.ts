@@ -49,6 +49,7 @@ export interface SkillCatalogDeps {
 		activate(chatKey: string, name: string, version: string): Promise<unknown>;
 		rollback(chatKey: string, name: string, scope?: "chat" | "global"): Promise<unknown>;
 		archive(chatKey: string, name: string, scope?: "chat" | "global"): Promise<unknown>;
+		effectiveScriptVersion?(chatKey: string, name: string): Promise<unknown | null | undefined>;
 	};
 	/** 安装（既有 installSkill：目录识别/名称规则/约束/指纹由其承担）。 */
 	install?: (skill: SkillPackage, source: string, authorize: () => boolean) => Promise<string>;
@@ -171,9 +172,14 @@ export class SkillCatalog {
 		} catch (err) {
 			log.warn("[skill-catalog] version list failed:", (err as Error).message);
 		}
+		const archivedSet = new Set(this.archivedNames());
 		for (const name of this.installedSkillNames()) {
 			if (query && !name.toLowerCase().includes(query)) continue;
 			const active = activeByName.get(name);
+			let archived = !active && archivedSet.has(name);
+			if (!active && !archived && typeof this.deps.store.effectiveScriptVersion === "function") {
+				try { archived = (await this.deps.store.effectiveScriptVersion(scope.chatKey, name)) === null; } catch { /* 保持 false */ }
+			}
 			// 归档（版本记录存在但无活跃指针）→ 从活跃列表消失，保留归档标记供授权历史核对。
 			entries.push({
 				name,
@@ -182,7 +188,7 @@ export class SkillCatalog {
 				summary: active?.summary,
 				activeVersion: active?.version,
 				fingerprint: active ? sha256Of(`${name}:${active.version}`) : undefined,
-				archived: !active && Boolean(activeByName.has(`__archived_${name}`)),
+				archived,
 			});
 		}
 		// 2) 运营者来源（可见者才列出）。

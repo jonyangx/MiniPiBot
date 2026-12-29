@@ -346,6 +346,17 @@ export interface AppConfig {
 		/** 无头 serve 的 Orca 数据根（ORCA_USER_DATA_PATH；空 = 默认 profile）。 */
 		userDataPath?: string;
 	};
+	/** BRD-052：ease 桥（默认关）——ease-cli/OmniSight 任务事件反向通知（能力门控分期）。 */
+	ease: {
+		bridgeEnabled: boolean;
+		bridgePollMs: number;
+		/** 事件通道激活（EM-084 P0 cursor 契约落地且跟踪会话非空）时的短档轮询间隔（需重启）。 */
+		bridgeActivePollMs: number;
+		/** 推送目标 chatid/userid（缺省回落 wecom.notifyChatid）。 */
+		bridgeNotifyChatid?: string;
+		/** ease-cli（PATH 名或绝对路径；缺省 ease-cli）。 */
+		bin: string;
+	};
 	/** BRD-049：统一任务生命周期监控与反馈（R2 终态离线推送 / R3 委派心跳 / R4 卡住检测）。 */
 	task: {
 		/** R2 终态离线推送总开关（缺省 false——fail-closed opt-in；off = 现状逐字节一致）。 */
@@ -357,6 +368,43 @@ export interface AppConfig {
 		/** R4 本机长任务无进展检测阈值（分钟，缺省 10，钳位 1..1440）。 */
 		stallMinutes: number;
 	};
+	/** BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；纯出站、token 仅允许 env 引用）。 */
+	swarm: SwarmConfig;
+}
+
+/**
+ * BRD-053 信任档。agent-session（2026-12-28 用户拍板新增）：远端消息经完整
+ * Claude Agent SDK 会话处理（工具/权限按 ~/.claude/settings.json，无 memory/
+ * 无管理员面/无编码委派）；其余档位维持原信任隔离（无工具 one-shot / 固化技能）。
+ */
+export type SwarmTrustMode = "solidified-only" | "readonly-plus-solidified" | "local-admin-approval" | "agent-session";
+
+export interface SwarmConfig {
+	enabled: boolean;
+	/** 中心网关 WS 地址（wss://...；仅 loopback 允许 ws:// 用于本地测试）。 */
+	url: string;
+	/** 已在 bot-swarm-dsh 配对的 bot 名称。 */
+	botName: string;
+	/** 存放配对 token 的环境变量名（拒绝明文写 config.json）。 */
+	tokenEnv: string;
+	/** 解析后的 token（仅从环境变量/.env 读取，不落 config.json）。 */
+	token: string;
+	/** 订阅的命名空间列表（空 = 全部有权限命名空间）。 */
+	namespaces: string[];
+	/** TOFU 指纹钉扎文件路径（强制落在 <stateDir> 内，绝不写 ~/.dsh）。 */
+	tlsPinFile?: string;
+	/** 可选 CA 证书文件路径（强制落在 <stateDir> 内）。 */
+	caFile?: string;
+	/** 默认 solidified-only（仅固化技能 + 无工具 prompt）。 */
+	trustMode: SwarmTrustMode;
+	/** 并发执行槽上限（1..8，默认 1——Pi 2GB 档）。 */
+	maxConcurrent: number;
+	/** 显式暴露给 Swarm 协调器的技能白名单（空 = 全拒，fail-closed）。 */
+	skills: string[];
+	/** 心跳间隔毫秒（5000..60000，默认 15000）。 */
+	heartbeatMs: number;
+	/** 重连最大退避毫秒（5000..300000，默认 60000）。 */
+	reconnectMaxMs: number;
 }
 
 function env(name: string, fallback = ""): string {
@@ -366,7 +414,7 @@ function env(name: string, fallback = ""): string {
 
 /**
  * 读取 dotenv 文件（KEY=VALUE，支持引号与行内注释）。
- * 用于 <stateDir>/.env（用户全局密钥）与 <stateDir>/env（systemd EnvironmentFile 兼容）。
+ * 用于 <stateDir>/.env（用户全局密钥/运营参数唯一 env 载体）。
  */
 function readEnvFileAt(p: string): Record<string, string> {
 	const out: Record<string, string> = {};
@@ -423,19 +471,47 @@ export function ensureGlobalHome(stateDir: string): void {
 	try { restrictToOwner(path.join(stateDir, "tmp"), { dir: true }); } catch { /* 收紧失败不致命 */ }
 }
 
-/** env 查找：真实环境变量 > <stateDir>/.env > <stateDir>/env > fallback。 */
+/** env 查找：真实环境变量 > <stateDir>/.env > fallback。 */
 function makeEnvLookup(stateDir: string) {
 	const dotenv = readEnvFileAt(path.join(stateDir, ".env"));
-	const fileEnv = readEnvFileAt(path.join(stateDir, "env"));
 	return (name: string, fallback = ""): string => {
 		const v = process.env[name];
 		if (v !== undefined && v !== "") return v;
 		const dv = dotenv[name];
 		if (dv !== undefined && dv !== "") return dv;
-		const fv = fileEnv[name];
-		if (fv !== undefined && fv !== "") return fv;
 		return fallback;
 	};
+}
+
+/**
+ * 一次性迁移：旧 <stateDir>/env（systemd EnvironmentFile 兼容双载体）并入 .env。
+ * 键已在 .env 中的跳过（.env 优先级更高，绝不覆盖）；旧文件改名 env.bak 留作回滚副本。
+ * 幂等：迁移后 env 不存在即 no-op；改名失败（权限等）旧文件残留无害——代码不再读取它。
+ */
+function migrateLegacyEnvFile(stateDir: string): void {
+	const legacyPath = path.join(stateDir, "env");
+	if (!fs.existsSync(legacyPath)) return;
+	const legacy = readEnvFileAt(legacyPath);
+	const dotenvPath = path.join(stateDir, ".env");
+	const dotenv = readEnvFileAt(dotenvPath);
+	const additions = Object.entries(legacy).filter(([k, v]) => dotenv[k] === undefined || dotenv[k] === "");
+	if (additions.length) {
+		try {
+			fs.appendFileSync(dotenvPath, [
+				"",
+				"# ---- 2026-12 由旧 <stateDir>/env 一次性迁入（env.bak 为迁移前副本） ----",
+				...additions.map(([k, v]) => `${k}=${v}`),
+				"",
+			].join("\n"), { mode: 0o600 });
+		} catch {
+			return; // 并入失败：保留旧文件，下次启动重试（读路径已不含 env，不阻塞启动）
+		}
+	}
+	try {
+		fs.renameSync(legacyPath, path.join(stateDir, "env.bak"));
+	} catch {
+		/* 改名失败不致命：代码已不读取 env 文件 */
+	}
 }
 
 /** 逗号分隔列表解析（trim + 去空）。 */
@@ -529,11 +605,13 @@ export function configuredStateDir(): string {
 export function loadConfig(): AppConfig {
 	const stateDir = configuredStateDir();
 	ensureGlobalHome(stateDir);
-	// <stateDir>/.env（模板明示写模型密钥）并入 process.env（不覆盖已有值）：`<PROVIDER>_API_KEY`
-	// 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查 process.env——不并入则
-	// 按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
-	// 注意只并 .env：其文档优先级（真实环境变量 > .env > channels.json > state/env）中位于
-	// channels.json 之上；state/env 在其下，并入会破坏 wecom 配置优先级，仍走 envf/systemd。
+	// 旧 <stateDir>/env（systemd EnvironmentFile 兼容双载体）一次性并入 .env（幂等；env.bak 留回滚）。
+	migrateLegacyEnvFile(stateDir);
+	// <stateDir>/.env（唯一 env 载体：密钥/运营参数）并入 process.env（不覆盖已有值）：
+	// `<PROVIDER>_API_KEY` 的读取点（index/cli 启动注入）与 channels.json 的 $ENV 插值都查
+	// process.env——不并入则按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
+	// 优先级：真实环境变量 > .env > channels.json > 默认（.env 位于 channels.json 之上，
+	// wecom pick 同口径；setChannel 双写两处保持值一致）。
 	const mergeEnvFile = (p: string): void => {
 		for (const [k, v] of Object.entries(readEnvFileAt(p))) {
 			if (process.env[k] === undefined || process.env[k] === "") process.env[k] = v;
@@ -964,7 +1042,7 @@ export function loadConfig(): AppConfig {
 		maxParallelSubtasks: layeredIntInRange("MINIPIBOT_MAX_PARALLEL_SUBTASKS", "agents", "maxParallelSubtasks", 2, 1, 4),
 		// R06 FR-5 MCP 在途并发（server 级）。
 		wecom: (() => {
-			// 优先级：真实环境变量 > channels.json（$ENV 插值） > <stateDir>/env > 默认
+			// 优先级：真实环境变量 > channels.json（$ENV 插值） > .env（启动已并入进程环境） > 默认
 			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
 			const pick = (k: string, fallback = ""): string => {
 				if (process.env[k]) return process.env[k];
@@ -990,6 +1068,14 @@ export function loadConfig(): AppConfig {
 			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_ACTIVE_POLL_MS", "orca", "bridgeActivePollMs", 15_000, 5_000, 60_000),
 			userDataPath: layeredString("MINIPIBOT_ORCA_USER_DATA_PATH", "orca", "userDataPath"),
 		},
+		// BRD-052：ease 桥（ease.* 需重启——monitor 档轮询 status 探针；事件档待 EM-084 P0）。
+		ease: {
+			bridgeEnabled: layeredBool("MINIPIBOT_EASE_BRIDGE", "ease", "bridgeEnabled", false),
+			bridgePollMs: layeredIntInRange("MINIPIBOT_EASE_BRIDGE_POLL_MS", "ease", "bridgePollMs", 60_000, 15_000, 3_600_000),
+			bridgeActivePollMs: layeredIntInRange("MINIPIBOT_EASE_BRIDGE_ACTIVE_POLL_MS", "ease", "bridgeActivePollMs", 15_000, 5_000, 60_000),
+			bridgeNotifyChatid: layeredString("MINIPIBOT_EASE_BRIDGE_NOTIFY", "ease", "bridgeNotifyChatid"),
+			bin: layeredString("MINIPIBOT_EASE_BIN", "ease", "bin") || "ease-cli",
+		},
 		// BRD-049：统一任务生命周期监控与反馈（task.* 需重启——门禁面语义，不进热键）。
 		// R2 推送默认关（fail-closed opt-in）；heartbeat/stall 为 R3/R4 节奏键。
 		task: {
@@ -998,6 +1084,68 @@ export function loadConfig(): AppConfig {
 			heartbeatMinutes: layeredIntInRange("MINIPIBOT_TASK_HEARTBEAT_MINUTES", "task", "heartbeatMinutes", 2, 1, 60),
 			stallMinutes: layeredIntInRange("MINIPIBOT_TASK_STALL_MINUTES", "task", "stallMinutes", 10, 1, 1440),
 		},
+		// BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；token 仅从 env 读取）。
+		swarm: (() => {
+			const enabled = layeredBool("MINIPIBOT_SWARM_ENABLED", "swarm", "enabled", false);
+			const url = (layeredString("MINIPIBOT_SWARM_URL", "swarm", "url") ?? "").trim();
+			const botName = (layeredString("MINIPIBOT_SWARM_BOT_NAME", "swarm", "botName") ?? "").trim();
+			const tokenEnv = (layeredString("MINIPIBOT_SWARM_TOKEN_ENV", "swarm", "tokenEnv") ?? "MINIPIBOT_SWARM_TOKEN").trim();
+			const token = envf(tokenEnv, "").trim();
+			const namespaces = layeredList("MINIPIBOT_SWARM_NAMESPACES", "swarm", "namespaces", []).map((s) => s.trim()).filter(Boolean);
+			const tlsPinFile = layeredString("MINIPIBOT_SWARM_TLS_PIN_FILE", "swarm", "tlsPinFile")?.trim();
+			const caFile = layeredString("MINIPIBOT_SWARM_CA_FILE", "swarm", "caFile")?.trim();
+			const rawTrust = layeredString("MINIPIBOT_SWARM_TRUST_MODE", "swarm", "trustMode") ?? "solidified-only";
+			if (rawTrust !== "solidified-only" && rawTrust !== "readonly-plus-solidified" && rawTrust !== "local-admin-approval" && rawTrust !== "agent-session") {
+				throw new Error(`MINIPIBOT_SWARM_TRUST_MODE/swarm.trustMode 非法：${rawTrust}`);
+			}
+			const checkStateDirPath = (label: string, rawPath?: string): string | undefined => {
+				if (!rawPath) return undefined;
+				if (rawPath.includes("..")) throw new Error(`${label} 禁止路径穿越（..）：${rawPath}`);
+				const resolved = path.resolve(stateDir, rawPath);
+				const rel = path.relative(stateDir, resolved);
+				if (rel.startsWith("..") || path.isAbsolute(rel)) {
+					throw new Error(`${label} 必须位于 <stateDir> 内（禁止触碰 ~/.dsh 等全局目录）：${rawPath}`);
+				}
+				return resolved;
+			};
+			const resolvedPin = checkStateDirPath("swarm.tlsPinFile", tlsPinFile);
+			const resolvedCa = checkStateDirPath("swarm.caFile", caFile);
+			if (url) {
+				let parsed: URL;
+				try {
+					parsed = new URL(url);
+				} catch {
+					throw new Error(`MINIPIBOT_SWARM_URL/swarm.url 不是合法 URL：${url}`);
+				}
+				if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+					throw new Error(`MINIPIBOT_SWARM_URL/swarm.url 仅支持 wss://（或 loopback ws://）：${url}`);
+				}
+				const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+				if (parsed.protocol === "ws:" && !isLocal) {
+					throw new Error(`MINIPIBOT_SWARM_URL/swarm.url 非 loopback 禁止明文 ws://，请改用 wss://：${url}`);
+				}
+			}
+			if (enabled) {
+				if (!url) throw new Error("swarm.enabled=true 时必须配置 MINIPIBOT_SWARM_URL / swarm.url");
+				if (!botName) throw new Error("swarm.enabled=true 时必须配置 MINIPIBOT_SWARM_BOT_NAME / swarm.botName");
+				if (!token) throw new Error(`swarm.enabled=true 时环境变量 ${tokenEnv} 未配置`);
+			}
+			return {
+				enabled,
+				url,
+				botName,
+				tokenEnv,
+				token,
+				namespaces,
+				...(resolvedPin ? { tlsPinFile: resolvedPin } : {}),
+				...(resolvedCa ? { caFile: resolvedCa } : {}),
+				trustMode: rawTrust,
+				maxConcurrent: layeredIntInRange("MINIPIBOT_SWARM_MAX_CONCURRENT", "swarm", "maxConcurrent", 1, 1, 8),
+				skills: normalizeSkillNames(layeredList("MINIPIBOT_SWARM_SKILLS", "swarm", "skills", [])),
+				heartbeatMs: layeredIntInRange("MINIPIBOT_SWARM_HEARTBEAT_MS", "swarm", "heartbeatMs", 15_000, 5_000, 60_000),
+				reconnectMaxMs: layeredIntInRange("MINIPIBOT_SWARM_RECONNECT_MAX_MS", "swarm", "reconnectMaxMs", 60_000, 5_000, 300_000),
+			};
+		})(),
 	};
 	return config;
 }

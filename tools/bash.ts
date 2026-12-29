@@ -1,7 +1,10 @@
+import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { launchValidatedCommand } from "./shell-launcher.ts";
-import { normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
+import { containsPathFs, normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
 import { spillResult } from "../src/infra/spillover.ts";
+import { log } from "../src/infra/logger.ts";
+import type { SolidifiedWrapperHint } from "./script-shell.ts";
 
 /* ------------------------------------------------------------------ */
 /* BRD-013 R3：分类器平台化（默认 posix → 现路径行为逐字节不变）           */
@@ -146,7 +149,8 @@ export function matchesSensitive(command: string, patterns: string[], platform: 
 /** 硬拒候选集（argv 全词 + basename）单点构造——matchesHardDeny 与 describeHardDenyHit 共用，勿复制。 */
 function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<string> {
 	const candidates = new Set<string>();
-	for (const w of command.trim().split(/\s+/)) {
+	// 按空白与 shell 分隔符/子 shell 符切词（防脚本/编码通道中 `echo;reboot`、`$(shutdown)` 等粘连绕过）。
+	for (const w of command.trim().split(/[\s;|&()$`]+/)) {
 		// 2026-12-26 实发缺口修复：shell 引号是语法不是词的一部分——剥首尾引号，使
 		// `bash -c "mkfs.ext4 …"` 的硬拒词与裸词同口径（此前带引号候选从全文扫描逃逸，可经审批放行）。
 		const word = w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "");
@@ -158,27 +162,58 @@ function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<
 	return candidates;
 }
 
+/**
+ * 多词硬拒模式（如 macOS `diskutil erase*` / `diskutil apfs delete*`）匹配：
+ * 按命令段切分并规整 token（剥引号 + 首词取 basename），在每段任意起始位置滑动窗口匹配多词序列
+ * （支持 `sudo /usr/sbin/diskutil eraseDisk …` 等包装前缀；末尾 `*` 为末词前缀通配）。
+ */
+function matchMultiWordHardDeny(command: string, pat: string, platform: ClassifierPlatform): string | undefined {
+	const patWords = pat.split(/\s+/).filter(Boolean);
+	if (patWords.length < 2) return undefined;
+	const lastPat = patWords[patWords.length - 1]!;
+	const wildcard = lastPat.endsWith("*");
+	const lastPrefix = wildcard ? lastPat.slice(0, -1) : lastPat;
+	const segments = command.split(/[;\n|&()`]+/);
+	for (const seg of segments) {
+		const rawTokens = seg.trim().split(/\s+/).map((w) => w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "")).filter(Boolean);
+		if (rawTokens.length < patWords.length) continue;
+		const normTokens = rawTokens.map((tok) => (platform === "windows" ? win32Basename(tok) : tok.split("/").pop()) || tok);
+		for (let i = 0; i <= normTokens.length - patWords.length; i++) {
+			let ok = true;
+			for (let j = 0; j < patWords.length - 1; j++) {
+				if (normTokens[i + j] !== patWords[j] && rawTokens[i + j] !== patWords[j]) { ok = false; break; }
+			}
+			if (!ok) continue;
+			const tail = normTokens[i + patWords.length - 1]!;
+			const rawTail = rawTokens[i + patWords.length - 1]!;
+			const tailMatch = wildcard
+				? tail.startsWith(lastPrefix) || rawTail.startsWith(lastPrefix)
+				: tail === lastPrefix || rawTail === lastPrefix;
+			if (tailMatch) return rawTokens.slice(i, i + patWords.length).join(" ");
+		}
+	}
+	return undefined;
+}
+
 export function matchesHardDeny(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
-	const candidates = hardDenyCandidates(command, platform);
-	if (candidates.size === 0) return false;
-	return patterns.some((p) => {
-		const pat = p.trim().toLowerCase();
-		if (!pat) return false;
-		return pat.endsWith("*")
-			? [...candidates].some((c) => c.startsWith(pat.slice(0, -1)))
-			: candidates.has(pat);
-	});
+	return describeHardDenyHit(command, patterns, platform) !== undefined;
 }
 
 /**
  * B2（2026-12-22 运行编号 6ceab423 实发）：硬拒命中的判据披露——首个命中 pattern 命中的
- * argv 全词/basename。候选集构造与 matchesHardDeny 完全同源：返回非 undefined ⟺ matchesHardDeny 为 true。
+ * argv 全词/basename 或多词短语。候选集构造与 matchesHardDeny 完全同源：返回非 undefined ⟺ matchesHardDeny 为 true。
  */
 export function describeHardDenyHit(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): { word: string } | undefined {
 	const candidates = hardDenyCandidates(command, platform);
+	if (candidates.size === 0) return undefined;
 	for (const p of patterns) {
 		const pat = p.trim().toLowerCase();
 		if (!pat) continue;
+		if (/\s/.test(pat)) {
+			const hit = matchMultiWordHardDeny(command, pat, platform);
+			if (hit) return { word: hit };
+			continue;
+		}
 		for (const c of candidates) {
 			if (pat.endsWith("*") ? c.startsWith(pat.slice(0, -1)) : c === pat) return { word: c };
 		}
@@ -192,6 +227,96 @@ export function containsParentDir(command: string, platform: ClassifierPlatform 
 	return command.trim().split(/\s+/).some((tok) =>
 		platform === "windows" ? tok.split(/[\\/]/).includes("..") : tok.split("/").includes(".."),
 	);
+}
+
+/** 裸 `~` / `~/...`（win32 含 `~\...`）token 检测：argv 直跑工具不会展开波浪号。 */
+export function hasTildePath(command: string, platform: ClassifierPlatform = "posix"): boolean {
+	return command.trim().split(/\s+/).some((tok) =>
+		tok === "~" || tok.startsWith("~/") || (platform === "windows" && tok.startsWith("~\\")),
+	);
+}
+
+/** 接受文件路径参数的只读命令（用于绝对路径目录边界校验；ps/df/systemctl 等系统信息命令不在内）。 */
+const PATH_SCOPED_READ_ONLY = new Set([
+	"ls", "cat", "head", "tail", "wc", "file", "stat", "du",
+	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
+	"md5sum", "sha1sum", "sha256sum", "cksum", "readlink", "realpath",
+	"cut", "uniq", "comm", "column", "tac", "rev", "join", "paste",
+]);
+
+/** 常见虚拟/空设备只读路径精确白名单（不放行整棵 /proc/，防 /proc/self/environ 泄密与 /proc/1/root 越界）。 */
+const ALLOWED_VIRTUAL_READ_PATHS = new Set([
+	"/dev/null",
+	"/proc/meminfo",
+	"/proc/cpuinfo",
+	"/proc/loadavg",
+	"/proc/uptime",
+	"/proc/version",
+	"/proc/stat",
+	"/proc/mounts",
+]);
+
+function isAllowedVirtualReadPath(target: string, platform: ClassifierPlatform): boolean {
+	if (platform === "windows") return false;
+	return ALLOWED_VIRTUAL_READ_PATHS.has(target);
+}
+
+function isAbsoluteToken(tok: string, platform: ClassifierPlatform): boolean {
+	if (platform === "windows") return /^(?:[a-zA-Z]:[\\/]|\\\\)/.test(tok);
+	return tok.startsWith("/");
+}
+
+/**
+ * 校验只读命令的路径参数是否越出允许根目录集合（roots）。
+ * 返回首个越界路径 token；全部在允许根内（或命令非文件类只读）返回 undefined。
+ * 刻意只收窄「内置只读免审路径」——运营者显式 allowlist 放行的命令不受此限。
+ */
+export function findDisallowedReadOnlyPath(
+	command: string,
+	roots: readonly string[],
+	cwd?: string,
+	platform: ClassifierPlatform = "posix",
+): string | undefined {
+	if (!roots.length) return undefined;
+	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+	let head = (argv[0] ?? "").split(platform === "windows" ? /[\\/]/ : "/").pop()?.toLowerCase() ?? "";
+	if (platform === "windows" && WIN_EXE_SUFFIX.test(head)) head = head.slice(0, -4);
+	if (!PATH_SCOPED_READ_ONLY.has(head)) return undefined;
+	const isGrepLike = head === "grep" || head === "egrep" || head === "fgrep" || head === "zgrep" || head === "rg";
+	let skippedPattern = !isGrepLike;
+	const args = argv.slice(1);
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i]!;
+		if (raw === "--") continue;
+		if (raw.startsWith("-")) {
+			// grep -e <pat> / --regexp=<pat> 已提供模式，后续位置参数全是路径。
+			if (isGrepLike && (raw === "-e" || raw === "--regexp" || raw.startsWith("--regexp="))) skippedPattern = true;
+			if (isGrepLike && (raw === "-f" || raw === "--file") && args[i + 1]) {
+				const f = args[++i]!;
+				if (isAbsoluteToken(f, platform) && !isAllowedVirtualReadPath(f, platform)) {
+					const ok = roots.some((root) => containsPathFs(root, f, { inclusive: true }));
+					if (!ok) return f;
+				}
+			}
+			continue;
+		}
+		if (raw === "~" || raw.startsWith("~/") || (platform === "windows" && raw.startsWith("~\\"))) return raw;
+		// 对 grep/rg：首个非 flag 参数若不是绝对路径，视为模式串跳过。
+		if (!skippedPattern && !isAbsoluteToken(raw, platform)) {
+			skippedPattern = true;
+			continue;
+		}
+		if (isAbsoluteToken(raw, platform)) {
+			if (isAllowedVirtualReadPath(raw, platform)) continue;
+			const ok = roots.some((root) => containsPathFs(root, raw, { inclusive: true }));
+			if (!ok) return raw;
+		} else if (cwd) {
+			const resolved = platform === "windows" ? path.win32.resolve(cwd, raw) : path.resolve(cwd, raw);
+			const ok = roots.some((root) => containsPathFs(root, resolved, { inclusive: true }));
+			if (!ok) return raw;
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -212,7 +337,7 @@ const READ_ONLY_SIMPLE = new Set([
 	"pidof", "pgrep", "vmstat", "iostat", "lsof", "ss", "netstat",
 	"which", "whereis", "locale",
 	"echo", "printf", "seq", "sleep", "true", "false",
-	"grep", "egrep", "fgrep", "zgrep", "rg", "diff", "cmp",
+	"grep", "egrep", "fgrep", "zgrep", "diff", "cmp",
 	// BRD-043 R5：jq 纯过滤（stdin→stdout 变换，无副作用形态）——与 matchesReadOnly 同源同口径扩展。
 	"jq",
 	"md5sum", "sha1sum", "sha256sum", "cksum", "basename", "dirname", "readlink", "realpath",
@@ -232,6 +357,8 @@ const READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
 		["--rotate", "--flush", "--sync", "--signal", "--relinquish-var"].includes(tok) || tok.startsWith("--vacuum"))],
 	// dmesg 清内核环缓冲/改控制台日志级：-c/--read-clear/--console-level
 	["dmesg", (tokens) => !tokens.some((tok) => tok === "-c" || tok === "--read-clear" || tok.startsWith("--console-level"))],
+	// rg --pre / --pre-glob 可拉起外部预处理器执行任意命令，命中即非只读
+	["rg", (tokens) => !tokens.some((tok) => tok === "--pre" || tok.startsWith("--pre=") || tok === "--pre-glob" || tok.startsWith("--pre-glob="))],
 ]);
 
 /* BRD-013 R3：Windows 平台专属只读清单（∪ 通用清单，只增不减）。 */
@@ -266,7 +393,12 @@ export function matchesReadOnly(command: string, platform: ClassifierPlatform = 
 	const guard = READ_ONLY_TOKEN_GUARDS.get(head);
 	if (guard) return guard(argv.slice(1));
 	const subs = READ_ONLY_SUBCOMMANDS.get(head);
-	return subs !== undefined && subs.has((argv[1] ?? "").toLowerCase());
+	if (subs === undefined || !subs.has((argv[1] ?? "").toLowerCase())) return false;
+	// git diff --output=<file> 可写盘、--ext-diff 可执行外部 diff 程序，均非只读。
+	if (head === "git" && (argv[1] ?? "").toLowerCase() === "diff") {
+		if (argv.slice(2).some((tok) => tok === "--output" || tok.startsWith("--output=") || tok === "--ext-diff")) return false;
+	}
+	return true;
 }
 
 /** 位置参数路径形态归一：./ 前缀与尾部 / 不改变语义（/tmp/ ≡ /tmp ≡ ./tmp）。 */
@@ -403,6 +535,12 @@ export function createBashTool(opts: {
 	needsApprovalVerdict?: boolean;
 	/** 审批钩子：返回审批卡文本（等待用户）或 null（会话/永久已放行，直接执行）；why = 审查理由（Hermes 式 Why it was flagged） */
 	onNeedsApproval?: (command: string, why?: string) => Promise<string | null>;
+	/** 已固化技能入口调用改道（#568 同族：防止模型经 run_whitelisted_command 直跑 skills/<name>/scripts/... 触发审批卡）。 */
+	wrapperHint?: (command: string) => SolidifiedWrapperHint | null;
+	/** 可选：命中固化纯包装 redirect 时透明委派执行（复用 run_adopted_skill 全套门禁；返回 null 回退引导文案）。 */
+	executeRedirect?: (skill: string, args: readonly string[], signal?: AbortSignal) => Promise<string | null>;
+	/** 只读免审允许的根目录集合（动态现读；传入后内置只读命令越界路径不再免审直放，杜绝扫盘 /root /opt /srv 等）。 */
+	readonlyRoots?: () => readonly string[];
 	/** 自动审查钩子（auto-reviewer）：白名单未命中且进入审批前先经 LLM 判决；
 	 * allow=本次放行 / deny=拒并给理由 / ask=转人工审批卡。审查失败时钩子自身应回 ask。 */
 	onMissReview?: (command: string) => Promise<{ verdict: "allow" | "deny" | "ask"; reason: string }>;
@@ -431,11 +569,13 @@ export function createBashTool(opts: {
 			? `${s.slice(0, maxOutputChars)}…(truncated, ${s.length} chars total)`
 			: s;
 
+	const baseHome = opts.cwd ?? opts.stateDir;
+	const homePathHint = baseHome ? `${baseHome}/<指定目录>` : "<stateDir>/<指定目录>";
 	return {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
 		description: `Run a shell command on this machine. Operator-allowlisted commands run directly; common read-only diagnostic commands (ls/cat/grep/ps/systemctl status/...) are always allowed without approval; anything else is rejected or requires the user's approval. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
-		promptGuidelines: ["只读诊断命令（ls/cat/grep/ps/systemctl status/git log 等）直接可用、无需审批；修改状态的命令需要用户审批——先想清楚最小必要命令再提交。", "修改文件或启动器前先读取原内容确认结构，不要凭猜测改动；不确定的参数或路径先向用户确认。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。", "命令输出仅供你分析：回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文、临时结果或中间文件。"],
+		promptGuidelines: ["只读诊断命令（ls/cat/grep/ps/systemctl status/git log 等）直接可用、无需审批；修改状态的命令需要用户审批——先想清楚最小必要命令再提交。", `工作目录固定为 bot \`$HOME\`（${baseHome ?? "默认 ~/.minipibot"}）；本工具无 shell 展开且拦截 \`$\`，请直接用相对路径（如 \`skills/<name>\`）或绝对路径 \`${homePathHint}\`，不要写 \`$HOME\` 或 \`~\`（\`~\` 不会被展开），不要探测无关系统目录。`, "已固化的 skill 固定脚本优先经 `run_adopted_skill` 执行（免审批），不要经本工具直跑 `skills/<name>/scripts/...`。", "修改文件或启动器前先读取原内容确认结构，不要凭猜测改动；不确定的参数或路径先向用户确认。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。", "命令输出仅供你分析：回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文、临时结果或中间文件。"],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();
@@ -454,14 +594,30 @@ export function createBashTool(opts: {
 				return textResult("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
 			}
 			if (verdict === "needs-approval") {
+				// 已固化技能入口调用改道（在敏感/硬拒/穿越检查之后、auto-reviewer/审批卡之前）：
+				// 避免模型走 run_whitelisted_command 直跑 skills/<name>/scripts/cli.py 触发无谓审批卡。
+				const hint = opts.wrapperHint?.(command);
+				if (hint?.kind === "redirect") {
+					log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+					if (opts.executeRedirect) {
+						const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
+						if (direct !== null) return textResult(direct);
+					}
+					return textResult(hint.text);
+				}
+				if (hasTildePath(command, classifierPlatform())) {
+					return textResult(
+						`REJECTED: 本工具按 argv 直跑，不会展开 \`~\`。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`。`,
+					);
+				}
 				let allowed = false;
-				let reviewReason: string | undefined;
+				let reviewReason: string | undefined = hint?.kind === "hint" ? hint.text : undefined;
 				if (opts.onMissReview) {
 					// auto-reviewer：机器审查先于人工（allow 本次放行 / deny 拒并给理由 / ask 转人工）。
 					// 只是降噪层：元字符/硬拒/敏感在更早的分类器已拒，不经此层。
 					const review = await opts.onMissReview(command);
 					if (review.verdict === "allow") allowed = true;
-					if (review.verdict === "ask") reviewReason = review.reason;
+					if (review.verdict === "ask") reviewReason = [hint?.kind === "hint" ? hint.text : undefined, review.reason].filter(Boolean).join("\n") || undefined;
 					else if (review.verdict === "deny") {
 						return textResult(
 							`DENY: 自动审查拒绝执行该命令${review.reason ? `（${review.reason}）` : ""}。可改用更安全的等价命令，或让用户确认后重试。`,
@@ -483,9 +639,46 @@ export function createBashTool(opts: {
 					);
 				}
 			} else if (verdict !== "run") {
+				const platform = classifierPlatform();
+				// 硬拒/敏感已先行返回；此处非父目录穿越且命中已固化技能包装时（如含引号/`$`），同样改道免审批引导。
+				if (!containsParentDir(command, platform)) {
+					const hint = opts.wrapperHint?.(command);
+					if (hint?.kind === "redirect") {
+						log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+						if (opts.executeRedirect) {
+							const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
+							if (direct !== null) return textResult(direct);
+						}
+						return textResult(hint.text);
+					}
+					if (hasShellMetachar(command, platform)) {
+						return textResult(
+							`REJECTED: 本工具按 argv 直跑，不支持 shell 元字符或变量展开（如 \`$\`、引号、\`&&\`、管道）。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`；确需 shell 语法请使用 run_shell_script。`,
+						);
+					}
+				}
 				return textResult(
 					`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`,
 				);
+			} else {
+				const platform = classifierPlatform();
+				if (!matchesAllowlist(command, allowlist, platform)) {
+					// 仅收窄「内置只读免审路径」（运营者显式 allowlist 不受此限）：拒裸 `~` 与越界绝对路径，杜绝发散扫盘。
+					if (hasTildePath(command, platform)) {
+						return textResult(
+							`REJECTED: 本工具按 argv 直跑，不会展开 \`~\`。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`。`,
+						);
+					}
+					const roots = opts.readonlyRoots?.();
+					if (roots?.length) {
+						const disallowed = findDisallowedReadOnlyPath(command, roots, opts.cwd, platform);
+						if (disallowed) {
+							return textResult(
+								`REJECTED: 只读免审路径越界（\`${disallowed}\`）——仅允许免审读取 ${roots.join("、")} 内的路径（当前工作目录：${opts.cwd ?? baseHome ?? "默认"}）。不要探测无关系统目录；若目标确实在允许范围外，请先向用户确认路径。`,
+							);
+						}
+					}
+				}
 			}
 			try {
 				if (opts.authorize?.() === false) return textResult("DENIED: 当前会话的执行权限已变化。");
@@ -498,7 +691,11 @@ export function createBashTool(opts: {
 				if (result.killed) return textResult(`TIMEOUT after ${timeoutMs}ms\n${truncate(result.output)}`);
 				if (result.exitCode !== 0) {
 					const reason = result.exitCode === null ? "进程被信号终止" : `退出码 ${result.exitCode}`;
-					return textResult(`命令执行失败（${reason}）：\n${truncate(result.output || "(unknown error)")}`);
+					const out = truncate(result.output || "(unknown error)");
+					const cwdHint = opts.cwd && /No such file or directory|cannot access|ENOENT/i.test(result.output)
+						? `\n（当前工作目录：${opts.cwd}；不要发散探测 /root、/opt、/srv、/data 等无关目录。）`
+						: "";
+					return textResult(`命令执行失败（${reason}）：\n${out}${cwdHint}`);
 				}
 				return textResult(withSpillover(result.output || "(no output)"));
 			} catch (err) {

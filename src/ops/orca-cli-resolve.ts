@@ -64,12 +64,12 @@ function probeExecutable(candidate: string): { ok: true } | { ok: false; error: 
 }
 
 /** PATH 扫描（裸名候选；无目录成分才扫 PATH）。 */
-function probePathNames(nm: string, exists: (p: string) => boolean): Array<{ candidate: string; error?: string }> {
+function probePathNames(nm: string, pathEnvRaw: string | undefined): Array<{ candidate: string; error?: string }> {
 	if (nm.includes("/") || nm.includes("\\")) {
 		const r = probeExecutable(nm);
 		return r.ok ? [{ candidate: nm }] : [{ candidate: nm, error: r.error }];
 	}
-	const pathEnv = process.env.PATH ?? "";
+	const pathEnv = pathEnvRaw ?? process.env.PATH ?? "";
 	const dirs = pathEnv.split(path.delimiter).map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
 	const probed: Array<{ candidate: string; error?: string }> = [];
 	for (const dir of dirs) {
@@ -106,7 +106,10 @@ export function resolveOrcaBin(opts: {
 	/** 常见安装位置注入缝（测试用；缺省 ORCA_FALLBACK_BINS）。 */
 	fallbackBins?: readonly string[];
 }): OrcaBinResolution {
-	if (!opts.noCache && cached) return { bin: cached, probed: [], source: "cache" };
+	if (!opts.noCache && cached) {
+		if (probeExecutable(cached).ok) return { bin: cached, probed: [], source: "cache" };
+		cached = undefined; // 运行期二进制被删除/换链：自动失效重探测
+	}
 	const env = opts.env ?? process.env;
 	const bin = opts.bin ?? "orca-ide";
 	const probed: Array<{ candidate: string; error?: string }> = [];
@@ -132,7 +135,7 @@ export function resolveOrcaBin(opts: {
 		const hit = tryCandidate(bin, "env-config");
 		if (hit) return { bin: hit, probed, source: "env-config" };
 	} else {
-		const candidates = probePathNames(bin, fs.existsSync);
+		const candidates = probePathNames(bin, env.PATH);
 		if (candidates.length === 1 && !candidates[0]!.error) {
 			if (!opts.noCache) cached = candidates[0]!.candidate;
 			return { bin: candidates[0]!.candidate, probed, source: "path" };

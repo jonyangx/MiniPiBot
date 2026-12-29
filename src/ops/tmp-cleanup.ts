@@ -111,6 +111,9 @@ async function cleanEntry(target: string, cutoff: number, stats: CleanupStats, r
 export async function cleanTempDir(tmpDir: string, cutoff: number, opts: CleanOptions = {}): Promise<CleanupStats> {
 	const stats: CleanupStats = { removed: 0, bytes: 0 };
 	for (const child of await readdir(tmpDir).catch(() => [])) {
+		// BRD-045：tmp/trash 由 trash 自身的保留期清扫（sweepExpired，默认 7 天）独占治理，
+		// 绝不可被 3 天 mtime 清理穿透（renameSync 保留旧文件 mtime 会导致 Day 1 载荷丢失）。
+		if (child === "trash") continue;
 		await cleanEntry(path.join(tmpDir, child), cutoff, stats, true, STRUCTURAL_ROOTS.has(child), opts.dryRun === true);
 	}
 	return stats;
@@ -136,6 +139,8 @@ export async function enforceCapacity(tmpDir: string, maxBytes: number, opts: Cl
 	const dirs: string[] = [];
 	const walk = async (dir: string): Promise<void> => {
 		for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+			// BRD-045：tmp/trash 容量护栏由 enforceTrashCapacity 按条目原子驱逐，不可拆散删除内部文件。
+			if (dir === tmpDir && entry.name === "trash") continue;
 			const target = path.join(dir, entry.name);
 			if (entry.isDirectory()) {
 				dirs.push(target);

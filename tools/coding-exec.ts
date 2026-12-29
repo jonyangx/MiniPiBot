@@ -6,7 +6,7 @@ import { redactText } from "../src/infra/diagnostics.ts";
 import { log } from "../src/infra/logger.ts";
 import { codingEnv, decodeConsoleOutput, killTree, platformId, spawnSpec } from "../src/infra/platform.ts";
 import { classifyScript } from "./script-shell.ts";
-import { matchesReadOnly } from "./bash.ts";
+import { findDisallowedReadOnlyPath, hasTildePath, matchesReadOnly } from "./bash.ts";
 import { assessRisk, MAX_APPROVAL_COMMAND_CHARS, parseCommandSegments, requiresIndividualApproval } from "./risk.ts";
 import { localCodingBackend, type CodingExecutionBackend, type ExecutionSnapshot } from "./coding-backend.ts";
 
@@ -96,12 +96,18 @@ export interface CodingCommandOptions {
  * 写重定向与管道会把只读动词变成副作用面（`cat a > b`、`ls | xargs rm`），
  * 这类一律回落到 reviewer/审批链。
  */
-export function isReadOnlyCommand(command: string): boolean {
+export function isReadOnlyCommand(command: string, opts?: { cwd?: string; readRoots?: readonly string[] }): boolean {
 	const text = command.trim();
 	if (!text) return false;
 	// 任何 shell 控制符（重定向/管道/链接/子 shell）都不算只读。
 	if (/[><|;&`$()\\\n]/.test(text)) return false;
-	return matchesReadOnly(text);
+	if (!matchesReadOnly(text)) return false;
+	if (opts?.cwd) {
+		if (hasTildePath(text)) return false;
+		const roots = [opts.cwd, ...(opts.readRoots ?? [])];
+		if (findDisallowedReadOnlyPath(text, roots, opts.cwd)) return false;
+	}
+	return true;
 }
 
 /** 审计：只读免审留痕（可复盘谁在何时少付了一次 reviewer 调用）。 */
@@ -145,7 +151,7 @@ export async function runCodingCommand(command: string, opts: CodingCommandOptio
 	// BRD-006 R1：只读免审（与 chat 侧同一份 matchesReadOnly 清单）——
 	// 敏感/硬拒/穿越已在上方判完，这里只放行无副作用诊断命令，不付 reviewer 调用也不出卡。
 	// 含重定向/管道的命令不进入只读分支（写副作用不在只读语义内）。
-	if (opts.readOnlyBypass !== false && isReadOnlyCommand(command)) {
+	if (opts.readOnlyBypass !== false && isReadOnlyCommand(command, { cwd: opts.cwd })) {
 		logReadOnly(command);
 		const backend = opts.backend ?? localCodingBackend();
 		return { ...(await backend.run(command, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, signal: opts.signal, onData: opts.onData })), terminal: "executed" };

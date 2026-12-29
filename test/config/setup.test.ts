@@ -89,7 +89,7 @@ test("validateSelection: provider/model 缺失报错，存在通过", () => {
 test("setModel: 已存在的组合写入 env 文件，models.json 不变", () => {
 	const dir = tmpDir();
 	const modelsPath = path.join(dir, "models.json");
-	const envFile = path.join(dir, "env");
+	const envFile = path.join(dir, ".env");
 	fs.writeFileSync(modelsPath, GLOBAL_SAMPLE);
 
 	const r = setModel(modelsPath, envFile, "magpie", "zhipu/glm-5.3-flash");
@@ -108,7 +108,7 @@ test("setModel: 已存在的组合写入 env 文件，models.json 不变", () =>
 test("setModel: 幂等（重复设置不产生重复条目），覆盖旧选择", () => {
 	const dir = tmpDir();
 	const modelsPath = path.join(dir, "models.json");
-	const envFile = path.join(dir, "env");
+	const envFile = path.join(dir, ".env");
 	fs.writeFileSync(modelsPath, GLOBAL_SAMPLE);
 	setModel(modelsPath, envFile, "magpie", "group/free");
 	setModel(modelsPath, envFile, "magpie", "zhipu/glm-5.3-flash");
@@ -121,7 +121,7 @@ test("setModel: 幂等（重复设置不产生重复条目），覆盖旧选择"
 test("setModel: 不存在的组合报错；新 provider 附 baseUrl 时创建条目", () => {
 	const dir = tmpDir();
 	const modelsPath = path.join(dir, "models.json");
-	const envFile = path.join(dir, "env");
+	const envFile = path.join(dir, ".env");
 	fs.writeFileSync(modelsPath, GLOBAL_SAMPLE);
 
 	assert.throws(() => setModel(modelsPath, envFile, "magpie", "nonexistent"), /不在 provider/);
@@ -138,7 +138,7 @@ test("setModel: 不存在的组合报错；新 provider 附 baseUrl 时创建条
 
 test("setModel: 保留 env 文件中其他变量", () => {
 	const dir = tmpDir();
-	const envFile = path.join(dir, "env");
+	const envFile = path.join(dir, ".env");
 	const modelsPath = path.join(dir, "models.json");
 	fs.writeFileSync(modelsPath, GLOBAL_SAMPLE);
 	fs.writeFileSync(envFile, envIn({ WECOM_NOTIFY_CHATID: "abc", MINIPIBOT_MODEL_PROVIDER: "old" }) + "\n");
@@ -210,7 +210,7 @@ test("listModels: 概览只读取 MiniPiBot 的模型文件", () => {
 
 test("setChannel/showChannel: 双写 channels.json + env，掩码/来源显示，部分更新保留", () => {
 	const dir = tmpDir();
-	const envFile = path.join(dir, "env");
+	const envFile = path.join(dir, ".env");
 	const channelsPath = path.join(dir, "channels.json");
 	fs.writeFileSync(envFile, envIn({
 		MINIPIBOT_MODEL_PROVIDER: "magpie",
@@ -253,9 +253,9 @@ test("setChannel/showChannel: 双写 channels.json + env，掩码/来源显示�
 test("setChannel: 不支持的通道与空字段报错", () => {
 	const dir = tmpDir();
 	const channelsPath = path.join(dir, "channels.json");
-	assert.throws(() => setChannel(channelsPath, path.join(dir, "env"), "telegram", { botId: "x" }), /不支持的通道/);
-	assert.throws(() => setChannel(channelsPath, path.join(dir, "env"), "wecom", {}), /未给出任何字段/);
-	assert.throws(() => showChannel(channelsPath, path.join(dir, "env"), "telegram"), /不支持的通道/);
+	assert.throws(() => setChannel(channelsPath, path.join(dir, ".env"), "telegram", { botId: "x" }), /不支持的通道/);
+	assert.throws(() => setChannel(channelsPath, path.join(dir, ".env"), "wecom", {}), /未给出任何字段/);
+	assert.throws(() => showChannel(channelsPath, path.join(dir, ".env"), "telegram"), /不支持的通道/);
 });
 
 test("channels.json: JSON 解析宽松、$ENV 插值、兼容读旧 channels.yaml", () => {
@@ -292,13 +292,13 @@ test("channels.json: JSON 解析宽松、$ENV 插值、兼容读旧 channels.yam
 	assert.equal(resolveChannelEnv(path.join(dir2, "channels.json"), "wecom").WECOM_BOT_ID, "bot-legacy", "json 缺失回退 yaml");
 });
 
-test("loadConfig: channels.json 提供 wecom 值，真实环境变量优先", () => {
+test("loadConfig: wecom 取值 .env 高于 channels.json，真实环境变量最高", () => {
 	const dir = tmpDir();
 	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
 	fs.writeFileSync(path.join(dir, "channels.json"), JSON.stringify({
 		channels: { wecom: { enabled: false, botId: "bot-cfg", secret: "sec-cfg", notifyChatid: "chat-cfg" } },
 	}));
-	fs.writeFileSync(path.join(dir, "env"), envIn({ WECOM_BOT_ID: "bot-env" }) + "\n");
+	fs.writeFileSync(path.join(dir, ".env"), envIn({ WECOM_BOT_ID: "bot-dotenv" }) + "\n");
 
 	const prev = {
 		state: process.env.MINIPIBOT_STATE_DIR,
@@ -311,12 +311,50 @@ test("loadConfig: channels.json 提供 wecom 值，真实环境变量优先", ()
 		process.env.MINIPIBOT_STATE_DIR = dir;
 		const c = loadConfig();
 		assert.equal(c.wecom.enabled, false);
-		assert.equal(c.wecom.botId, "bot-cfg", "channels.json 优先于 state/env");
-		assert.equal(c.wecom.secret, "sec-cfg");
+		assert.equal(c.wecom.botId, "bot-dotenv", ".env（启动并入进程环境）优先于 channels.json");
+		assert.equal(c.wecom.secret, "sec-cfg", "channels.json 字段仅在 .env 无该键时生效");
 		assert.equal(c.wecom.notifyChatid, "chat-cfg");
 
 		process.env.WECOM_BOT_ID = "bot-process";
-		assert.equal(loadConfig().wecom.botId, "bot-process", "真实环境变量优先于 channels.json");
+		assert.equal(loadConfig().wecom.botId, "bot-process", "真实环境变量优先于 .env");
+	} finally {
+		for (const [k, v] of Object.entries(prev)) {
+			if (v !== undefined) process.env[k] = v;
+			else delete process.env[k];
+		}
+	}
+});
+
+test("loadConfig: 旧 <stateDir>/env 一次性并入 .env（已有键不覆盖，旧文件改名 env.bak）", () => {
+	const dir = tmpDir();
+	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "env"), envIn({
+		MINIPIBOT_MODEL_PROVIDER: "magpie",
+		MINIPIBOT_MODEL_ID: "zhipu/glm-5.3-flash",
+		WECOM_NOTIFY_CHATID: "chat-env",
+	}) + "\n");
+	fs.writeFileSync(path.join(dir, ".env"), envIn({ WECOM_NOTIFY_CHATID: "chat-dot" }) + "\n");
+
+	const prev = {
+		provider: process.env.MINIPIBOT_MODEL_PROVIDER,
+		id: process.env.MINIPIBOT_MODEL_ID,
+		notify: process.env.WECOM_NOTIFY_CHATID,
+	};
+	for (const k of ["MINIPIBOT_MODEL_PROVIDER", "MINIPIBOT_MODEL_ID", "WECOM_NOTIFY_CHATID"]) delete process.env[k];
+	try {
+		process.env.MINIPIBOT_STATE_DIR = dir;
+		const c = loadConfig();
+		assert.equal(c.modelProvider, "magpie", "旧 env 文件键迁入 .env 后生效");
+		assert.equal(c.wecom.notifyChatid, "chat-dot", ".env 已有键不被迁移覆盖");
+		assert.ok(!fs.existsSync(path.join(dir, "env")), "旧 env 文件应已改名");
+		assert.ok(fs.existsSync(path.join(dir, "env.bak")), "env.bak 留作回滚副本");
+		const dotRaw = fs.readFileSync(path.join(dir, ".env"), "utf8");
+		assert.match(dotRaw, /MINIPIBOT_MODEL_PROVIDER=magpie/);
+		assert.match(dotRaw, /WECOM_NOTIFY_CHATID=chat-dot/, "已有键保持原值");
+
+		const before = fs.readFileSync(path.join(dir, ".env"), "utf8");
+		loadConfig();
+		assert.equal(fs.readFileSync(path.join(dir, ".env"), "utf8"), before, "迁移幂等：再次启动零改动");
 	} finally {
 		for (const [k, v] of Object.entries(prev)) {
 			if (v !== undefined) process.env[k] = v;
@@ -436,18 +474,21 @@ test("loadConfig: tmpDir 跟随显式状态目录", (t) => {
 	}
 });
 
-test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", () => {
+test("loadConfig: <stateDir>/.env 提供默认值，真实环境变量优先", () => {
 	const dir = tmpDir();
-	fs.writeFileSync(path.join(dir, "env"), envIn({
+	fs.writeFileSync(path.join(dir, ".env"), envIn({
 		MINIPIBOT_MODEL_PROVIDER: "magpie",
 		MINIPIBOT_MODEL_ID: "zhipu/glm-5.3-flash",
 		WECOM_NOTIFY_CHATID: "chat-123",
 	}) + "\n");
 	fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
 
-	const prev = { provider: process.env.MINIPIBOT_MODEL_PROVIDER, id: process.env.MINIPIBOT_MODEL_ID };
-	delete process.env.MINIPIBOT_MODEL_PROVIDER;
-	delete process.env.MINIPIBOT_MODEL_ID;
+	const prev = {
+		provider: process.env.MINIPIBOT_MODEL_PROVIDER,
+		id: process.env.MINIPIBOT_MODEL_ID,
+		notify: process.env.WECOM_NOTIFY_CHATID,
+	};
+	for (const k of ["MINIPIBOT_MODEL_PROVIDER", "MINIPIBOT_MODEL_ID", "WECOM_NOTIFY_CHATID"]) delete process.env[k];
 	try {
 		process.env.MINIPIBOT_STATE_DIR = dir;
 		const c = loadConfig();
@@ -456,12 +497,12 @@ test("loadConfig: <stateDir>/env 提供默认值，真实环境变量优先", ()
 		assert.equal(c.modelsJsonPath, path.join(dir, "models.json"));
 
 		process.env.MINIPIBOT_MODEL_ID = "override/model";
-		assert.equal(loadConfig().modelId, "override/model", "真实环境变量应优先于 env 文件");
+		assert.equal(loadConfig().modelId, "override/model", "真实环境变量应优先于 .env 文件");
 	} finally {
-		if (prev.provider !== undefined) process.env.MINIPIBOT_MODEL_PROVIDER = prev.provider;
-		else delete process.env.MINIPIBOT_MODEL_PROVIDER;
-		if (prev.id !== undefined) process.env.MINIPIBOT_MODEL_ID = prev.id;
-		else delete process.env.MINIPIBOT_MODEL_ID;
+		for (const [k, v] of Object.entries(prev)) {
+			if (v !== undefined) process.env[k] = v;
+			else delete process.env[k];
+		}
 		delete process.env.MINIPIBOT_STATE_DIR;
 	}
 });

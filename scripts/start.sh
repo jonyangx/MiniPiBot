@@ -9,6 +9,14 @@ if [ -z "${MINIPIBOT_COMPILED_EXECUTABLE:-}" ] && [ ! -x "$bin" ]; then
 fi
 state_dir="${MINIPIBOT_STATE_DIR:-$HOME/.minipibot}"
 mkdir -p "$state_dir/logs"
+
+# bot-swarm 桥（BRD-053）：自签 hub 证书的进程级链信任——存在即注入。
+# wsFactory 是裸 new WebSocket(url)（undici 不收 TLS 选项），NODE_EXTRA_CA_CERTS
+# 是唯一的信任注入面；证书 SAN 决定可连主机名（本 hub: localhost + 127.0.0.1）。
+if [ -f "$state_dir/swarm-ca.pem" ]; then
+    NODE_EXTRA_CA_CERTS="$state_dir/swarm-ca.pem"
+    export NODE_EXTRA_CA_CERTS
+fi
 pid_file="$state_dir/launcher.pid"
 log_file="$state_dir/logs/launcher.log"
 lock_dir="$state_dir/.launcher.lock"

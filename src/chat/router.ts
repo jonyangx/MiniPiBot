@@ -43,6 +43,8 @@ interface Slot {
 	meta: ChatMeta;
 	/** create 完成后回填；sweep 据此检查 JSONL 无界增长。 */
 	transcriptFile?: () => string | undefined;
+	/** create 完成后回填；/stop 整树终止 delegate_task 子任务。 */
+	stopDelegates?: () => number;
 	/** 忙时到达的消息缓冲；本轮结束后合并为一条提交下一轮 */
 	buffer: BufferedMessage[];
 	/** 是否有 turn 在途（含缓冲合并轮） */
@@ -315,8 +317,11 @@ export class ChatRouter {
 			const created: Slot = { ready, queue: Promise.resolve(), pending: 0, lastUsed: this.now(), meta, buffer: [], running: false, consecutiveResumes: 0 };
 			this.slots.set(key, created);
 			slot = created;
-			// create 完成后回填 transcriptFile；sweep 据此检查活跃会话 JSONL 增长。
-			void ready.then((resource) => { created.transcriptFile = resource.transcriptFile; }, () => {});
+			// create 完成后回填 transcriptFile 与 stopDelegates；sweep / /stop 直接消费。
+			void ready.then((resource) => {
+				created.transcriptFile = resource.transcriptFile;
+				created.stopDelegates = resource.stopDelegates;
+			}, () => {});
 		}
 		const current = slot;
 		const callbacks = { onDelta: options.onDelta, onProgress: meta.onProgress, onToolEnd: meta.onToolEnd, signal: options.signal };
@@ -492,6 +497,7 @@ export class ChatRouter {
 			const next = await previous.startNewSession(this.selectedModels.get(key));
 			slot.ready = Promise.resolve(next);
 			slot.transcriptFile = next.transcriptFile;
+			slot.stopDelegates = next.stopDelegates;
 			// /new 后同样恢复已选思考档位（与模型选择同构）。 
 			const thinking = this.selectedThinking.get(key);
 			if (thinking) {
@@ -675,6 +681,7 @@ export class ChatRouter {
 			slot.abort.abort();
 			stopped = true;
 		}
+		if ((slot.stopDelegates?.() ?? 0) > 0) stopped = true;
 		const queued = slot.buffer.splice(0);
 		slot.pending -= queued.length;
 		for (const message of queued) message.resolve(`${ICON.stop} 已停止，该消息未处理。`);

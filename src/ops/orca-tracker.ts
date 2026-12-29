@@ -356,6 +356,7 @@ export async function runTrackerTick(deps: OrcaTrackerDeps): Promise<void> {
 				}
 				const idx = tracked.findIndex((t) => t.dispatchId === task.dispatchId);
 				if (idx >= 0) tracked.splice(idx, 1);
+				if (state.pendingAsks) state.pendingAsks = state.pendingAsks.filter((a) => a.msgId !== `wait:${task.dispatchId}`);
 				log.info("[orca-bridge] 跟踪行消失注销", { dispatchId: task.dispatchId.slice(0, 24), proven: proven ?? "lost" });
 			}
 			continue;
@@ -425,6 +426,7 @@ export async function runTrackerTick(deps: OrcaTrackerDeps): Promise<void> {
 		await pushCard(renderSettleCard(p.task, p.verdict, p.rawState, now), id);
 		const idx = tracked.findIndex((t) => t.dispatchId === id);
 		if (idx >= 0) tracked.splice(idx, 1);
+		if (state.pendingAsks) state.pendingAsks = state.pendingAsks.filter((a) => a.msgId !== `wait:${id}`);
 		pending.delete(id);
 		log.info("[orca-bridge] 跟踪任务结算注销", { dispatchId: id.slice(0, 24), verdict: p.verdict });
 		// BRD-043 R8③：差分简卡结算同样回注终态事实（邮箱全卡路径在 orca-bridge settleByMail 调用侧）。

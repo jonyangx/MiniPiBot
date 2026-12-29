@@ -6,7 +6,7 @@ import type { ApprovalGate } from "./approval.ts";
 import type { ClarifyService } from "./clarify.ts";
 import { createMemoryScope } from "./memory.ts";
 import { createMemoryRouter } from "./memory-router.ts";
-import { adoptedSkillsPrompt, type SkillReflection } from "./skill-reflection.ts";
+import { adoptedSkillsPrompt, listSolidifiedSkills, type SkillReflection } from "./skill-reflection.ts";
 import { type CorrectionLearning, correctionsPrompt } from "./correction-learning.ts";
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
@@ -49,7 +49,7 @@ import { createWebSearchTools, readWebSearchSettings, webSearchReadiness } from 
 import { TOOL_GROUPS } from "../agent/tool-catalog.ts";
 import { packArchivePath, readDocumentPath } from "../../tools/doc-read.ts";
 import { availableExternalEngines, runExternalCoding } from "../../tools/external-coding.ts";
-import { CodingWorkspace } from "../infra/workspaces.ts";
+import { CodingWorkspace, workspaceRoots } from "../infra/workspaces.ts";
 import { assemblePrivilegedTools } from "./assembly-privileged.ts";
 
 // privileged 工具注入块已切出（assembly-privileged.ts，2026-12 >800 行重构）；公开符号转口 re-export，消费方 import 路径不变。
@@ -112,14 +112,14 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 				} },
 			{ id: "minipibot/delegate_task", name: "delegate_task", group: "agents", exposure: "direct", summary: "有界子任务委派（spawn/list/steer/stop/continue）" },
 			{ id: "minipibot/task_panel", name: "task_panel", group: "interaction", exposure: "direct", summary: "私有任务面板（生命周期/评审/附件/周期到期动作）" },
-			// ---- BRD-008 C 批（readiness 门缺省 disabled → 目录 missing_dependency 缺省面）----
-			{ id: "minipibot/browser", name: "browser", group: "coding", exposure: "direct", summary: "远端浏览器（导航/交互/截图/上传下载）",
+			// ---- BRD-008 C 批（readiness 门缺省 disabled → 目录 missing_dependency 缺省面；P2 统一 deferred）----
+			{ id: "minipibot/browser", name: "browser", group: "coding", exposure: "deferred", summary: "远端浏览器（导航/交互/截图/上传下载）",
 				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: browserReadiness(readBrowserConfig(config.stateDir)).reason, missingDependency: "browser.enabled=true + endpoint" } },
-			{ id: "minipibot/browser_vault", name: "browser_vault", group: "coding", exposure: "direct", summary: "浏览器凭据按引用管理",
+			{ id: "minipibot/browser_vault", name: "browser_vault", group: "coding", exposure: "deferred", summary: "浏览器凭据按引用管理",
 				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: "browser 未启用" } },
-			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "direct", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
+			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "deferred", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
 				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
-			{ id: "minipibot/media", name: "media", group: "operations", exposure: "direct", summary: "媒体（图片生成/编辑/换背景/视觉/语音——计费缺省 disabled 三 0）",
+			{ id: "minipibot/media", name: "media", group: "operations", exposure: "deferred", summary: "媒体（图片生成/编辑/换背景/视觉/语音——计费缺省 disabled 三 0）",
 				check: () => {
 					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
 					const images = resolveImagesMediaProvider(config);
@@ -127,9 +127,9 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 					const cfg = effectiveMediaConfig(config);
 					return mediaReadiness(cfg, providers).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: mediaReadiness(cfg, providers).reason, missingDependency: "media.enabled=true" };
 				} },
-			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "direct", summary: "连接器（服务目录+主体授权层—— grants 分账）",
+			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "deferred", summary: "连接器（服务目录+主体授权层—— grants 分账）",
 				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
-			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "direct", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
+			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "deferred", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
 			// BRD-037 根治层：orca-ide CLI 受管入口（数据根/桥句柄/引号宿主化；--wait 拒收）。
 			{ id: "minipibot/orca_exec", name: "orca_exec", group: "agents", exposure: "direct", summary: "Orca 编排 CLI（自动注入数据根与桥句柄；查询直跑/编排变更 privileged）" },
 		]);
@@ -145,6 +145,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 		cwd: config.stateDir,
 		sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny,
 		stateDir: config.stateDir, resultMaxChars: config.toolResultMaxChars,
+		readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
 		allowReadOnly,
 	});
 	return {
@@ -256,13 +257,50 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 	} finally { await session.dispose(); }
 }
 
-/** 能力自述（自我模型）：本会话实际注入的工具名×已装技能——认知与真实能力一致（新 skill 采纳后新会话自动更新）。 */
-function capabilityPrompt(trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
+export function safeWorkspaceRoots(stateDir: string): string[] {
+	try { return workspaceRoots(stateDir); }
+	catch { return []; }
+}
+
+/**
+ * bot $HOME 目录锚定规则（带执行工具的会话注入）：
+ * 宿主工具工作目录与 $HOME 均固定为 config.stateDir（默认 ~/.minipibot），明确告知模型
+ * 真实路径与常用子目录，杜绝盲目探测 /root、/opt、/srv、/data 等无关目录浪费 token。
+ * 注意：run_whitelisted_command 按 argv 直跑无 shell 展开、且拒绝 `$` 元字符，
+ * 因此必须引导模型在 bash 工具用相对路径或字面绝对路径，而在 run_shell_script 用 $HOME/…。
+ */
+export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolean; workspaceRoots?: readonly string[] } = {}): string {
+	const shellLabel = process.platform === "win32" ? "cmd/PowerShell" : "bash";
+	const scriptClause = opts.hasScriptShell === false
+		? ""
+		: `；\`run_shell_script\`（${shellLabel}）中 \`$HOME\` 与 \`MINIPIBOT_STATE_DIR\` **均直接等于** \`${stateDir}\`，请写 \`$HOME/<指定目录>\`（**勿写** \`~/.minipibot\` 或 \`$HOME/.minipibot\`，会展开成双层路径）`;
+	const wsRoots = opts.workspaceRoots?.filter(Boolean) ?? [];
+	const wsLine = wsRoots.length
+		? [`- 已配置的工作区目录（免审只读允许范围）：${wsRoots.join("、")}。`]
+		: [];
+	return [
+		"## 目录与 $HOME 约定",
+		`- 本机 bot 的 \`$HOME\` 固定为 \`${stateDir}\`（默认 \`~/.minipibot\`），命令默认工作目录就是 \`$HOME\`。`,
+		"- 任何文件/目录操作一律基于 `$HOME/<指定目录>`（常用：`skills/`、`tmp/`、`logs/`、`sessions/`、`bin/`），不要尝试探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录或全盘 `find /`；目标路径不存在时直接说明或询问用户。",
+		...wsLine,
+		`- 工具路径写法：\`run_whitelisted_command\` 无 shell 展开、拦截 \`$\` 与 \`~\`，且只读免审路径限定在允许根目录内；请用相对路径（如 \`skills/<name>\`）或字面路径 \`${stateDir}/<指定目录>\`（不要写 \`$HOME\` 或 \`~\`）${scriptClause}。`,
+	].join("\n");
+}
+
+/** 能力自述（自我模型）：本会话实际注入的工具名×已装技能×已固化免审批入口——认知与真实能力一致。 */
+function capabilityPrompt(config: AppConfig, trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
 	const names = tools.map((t) => t.name);
 	const memory = hasMemory ? (recall ? "；宿主按问题召回私有记忆（用 /memory 管理）" : "；跨会话记忆（memory_read）") : "";
 	const parts = [`能力自述：本会话实际可用：${names.length ? `工具 ${names.join("、")}` : "无执行/联网工具"}${memory}。`];
 	const skills = reflection?.listSkills() ?? [];
 	if (skills.length) parts.push(`已装技能：${skills.join("、")}。`);
+	if (names.includes("run_adopted_skill")) {
+		const solidified = listSolidifiedSkills(config);
+		if (solidified.length) {
+			const items = solidified.map((s) => `${s.name}（${s.entry.relative}${s.entry.kind === "python" ? "，支持 args" : "，无参"}）`);
+			parts.push(`已固化技能（免审批直调 run_adopted_skill，勿走审批包装）：${items.join("、")}。`);
+		}
+	}
 	if (trust === "none") parts.push("没有执行/联网工具——不得编造实时信息，也不得把脚本交给用户执行。");
 	return parts.join("");
 }
@@ -287,7 +325,7 @@ export async function createChatResource(
 		const approvalGate = opts.approvalGate;
 		// privileged 管理面工具族装配切出至 assembly-privileged.ts（tools 数组按引用原地变更，
 		// 注入顺序与切出前逐字节一致）；trustFor/chatToolsFor 档位判断单点仍在本文件。
-		const { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions } = assemblePrivilegedTools({ config, runtime, opts, privileged, approvalGate, tools, workspace });
+		const { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions } = assemblePrivilegedTools({ config, runtime, opts, privileged, approvalGate, tools, workspace });
 		const externalApproval = {
 			approval: opts.trust === "operator" && opts.externalApprovalGate
 				? { gate: opts.externalApprovalGate, chatKey: opts.key, fromUserid: opts.meta.fromUserid }
@@ -314,7 +352,7 @@ export async function createChatResource(
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
 			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
 				...tool,
 				execute: (...args) => {
@@ -434,6 +472,7 @@ export async function createChatResource(
 						} finally {
 							hooks?.signal?.removeEventListener("abort", onOuterAbort);
 							tracker?.end(trackedId);
+							opts.envelopes?.end(opts.key);
 						}
 					}),
 					clarifyAvailable: () => Boolean(opts.clarify?.isAvailable()),
@@ -472,6 +511,7 @@ export async function createChatResource(
 						} finally {
 							hooks?.signal?.removeEventListener("abort", onOuterAbort);
 							if (tracker && trackedId) tracker.end(trackedId);
+							opts.envelopes?.end(opts.key);
 						}
 					},
 					// BRD-040 R7：/code --bg 后台异步模式（秒回任务卡、释放主队列、终态主动推达）。
@@ -603,10 +643,13 @@ export async function createChatResource(
 						overview: (chatKey) => experienceCoordinator.renderOverview(chatKey, workspace.root(), experienceStore),
 						accept: (chatKey, idOrIndex, editedText) => experienceCoordinator.accept(chatKey, idOrIndex, editedText),
 						reject: (chatKey, idOrIndex) => experienceCoordinator.reject(chatKey, idOrIndex),
+						update: (chatKey, idOrIndex, editedText) => experienceStore.update(workspace.root(), chatKey, idOrIndex, editedText),
 						forget: (chatKey, idOrIndex) => experienceStore.remove(workspace.root(), chatKey, idOrIndex),
 					} : undefined,
 				} : undefined,
 				detach,
+				shutdown: delegateRegistry ? () => { delegateRegistry.cancelTree("shutdown"); } : undefined,
+				stopDelegates: delegateRegistry ? () => delegateRegistry.cancelTree("stopped") : undefined,
 				pollExternalMemory: opts.meta.isGroup || memory ? undefined : () => Date.now() >= retryMemoryAt,
 				memoryAdmin: memory ? () => memory.admin() : undefined,
 				memoryRouterStatus: memoryRouter?.status,
@@ -735,10 +778,19 @@ async function dispatchCodingTaskCommand(
 					gate: deps.bashGate, chatKey, authorize: deps.authorize, budgetMs: deps.config.codingTimeoutMs,
 				}, selection);
 				const summary = renderVerifyReceiptSummary({ acceptance: report.acceptance, verify: report });
+				const nextStatus = report.acceptance === "verified" && (record.status === "paused" || record.status === "failed")
+					? "completed" : record.status;
 				store.finish(record, {
-					status: record.status,
+					status: nextStatus,
 					verification: summary,
-					acceptance: { status: report.acceptance, callId: report.callId, setDigest: selection.setDigest, digest: report.digest, checksRequired: true },
+					acceptance: {
+						status: report.acceptance,
+						callId: report.callId,
+						setDigest: selection.setDigest,
+						digest: report.digest,
+						checksRequired: true,
+						...(flags.confirm ? { validatorsConfirmedAt: Date.now() } : record.acceptance?.validatorsConfirmedAt ? { validatorsConfirmedAt: record.acceptance.validatorsConfirmedAt } : {}),
+					},
 				});
 				return `${scopeLine}\n\n${summary}`;
 			});

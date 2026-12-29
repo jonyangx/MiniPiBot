@@ -130,17 +130,20 @@ test("aborting a running PDF extractor waits for it to exit and removes its scra
 	try {
 		const indexed = prepareAttachmentDocument({ ...input, signal: controller.signal });
 		const rejected = assert.rejects(indexed, { name: "AbortError" });
+		let pidText = "";
 		try {
 			for (let attempt = 0; attempt < 200; attempt++) {
-				if ((await readdir(input.dir)).includes("started")) break;
+				pidText = (await readFile(marker, "utf8").catch(() => "")).trim();
+				if (/^\d+$/.test(pidText)) break;
 				await delay(10);
 			}
-			assert.ok((await readdir(input.dir)).includes("started"));
+			assert.match(pidText, /^\d+$/, "pdftotext 假进程应写入有效 PID");
 		} finally {
 			controller.abort();
 			await rejected;
 		}
-		const pid = Number(await readFile(marker, "utf8"));
+		const pid = Number(pidText);
+		assert.ok(Number.isInteger(pid) && pid > 0);
 		// 满载下 SIGKILL 到进程消失（含父进程收尸）有短暂延迟——轮询直至 ESRCH（验证的语义是
 		// 「中止后抽取器一定会退出」，不是「kill 探测立即失败」）。
 		let exited = false;

@@ -18,7 +18,7 @@ import { createOneShotAsk, suspendTurnTimeouts, type BotModel } from "../agent/s
 import type { AppConfig } from "../config/config.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
-import { hasInstalledScriptEntry, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
+import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
@@ -43,6 +43,7 @@ import { approvedVerifyChecks } from "./project-verify.ts";
 import { buildManagedTools, managedScopeRef, toolAssemblyFor } from "./tool-assembly.ts";
 import { createMcpGuard, readMcpSection } from "./mcp-assembly.ts";
 import { ManagedInvocation } from "../agent/tool-invocation.ts";
+import { wrapWithExecutionGuard } from "../agent/tool-discovery.ts";
 import { createDelegateTaskTool, DelegateRegistry } from "./delegate-tasks.ts";
 import { createTaskPanelTool, TaskPanelStore } from "./task-panel.ts";
 import { createBrowserTools } from "../../tools/browser.ts";
@@ -53,7 +54,12 @@ import { mediaReadiness, effectiveMediaConfig, resolveImagesMediaProvider, defau
 import { connectorsReadiness, readConnectorsSection } from "../../tools/connectors.ts";
 import { MessageAgentRegistry, createMessageAgentTool, readPlatformConfig } from "./platform.ts";
 import { createReadDocumentTool, createPackArchiveTool, type DocToolOptions } from "../../tools/doc-read.ts";
-import type { CodingWorkspace } from "../infra/workspaces.ts";
+import { workspaceRoots, type CodingWorkspace } from "../infra/workspaces.ts";
+
+function safeWorkspaceRoots(stateDir: string): string[] {
+	try { return workspaceRoots(stateDir); }
+	catch { return []; }
+}
 
 /**
  * privileged 注入块实际引用的 opts 字段结构子集（createChatResource 完整 opts 结构兼容传入；
@@ -89,6 +95,32 @@ export interface PrivilegedAssemblyOpts {
 	steerBuffer?: import("./steer-buffer.ts").SteerBuffer;
 	/** BRD-051 R4：任务工作单编排器（serve 注入；propose_plan mode=workorder 出整单卡。缺省不注入 = 动态工作单不可用）。 */
 	workOrders?: import("./task-workorder.ts").TaskWorkOrders;
+}
+
+/** BRD-027：进程级编码经验协调器注册表（按 stateDir 隔离——会话 15min TTL 回收或 /new 不丢失 24h 待确认候选与冷却账本）。 */
+const experienceCoordinators = new Map<string, CodingExperienceCoordinator>();
+
+function sharedExperienceCoordinator(
+	config: AppConfig,
+	runtime: { modelRuntime: ModelRuntime; model: BotModel },
+	store: CodingExperienceStore,
+	notify?: (chatKey: string, text: string) => Promise<void> | void,
+): CodingExperienceCoordinator {
+	let coord = experienceCoordinators.get(config.stateDir);
+	if (!coord) {
+		coord = new CodingExperienceCoordinator({
+			config,
+			ask: createOneShotAsk(config, runtime),
+			persist: (projectRoot, chatKey, entry) => store.add(projectRoot, chatKey, entry),
+			notify,
+		});
+		if (experienceCoordinators.size >= 16) {
+			const oldest = experienceCoordinators.keys().next().value;
+			if (oldest !== undefined) experienceCoordinators.delete(oldest);
+		}
+		experienceCoordinators.set(config.stateDir, coord);
+	}
+	return coord;
 }
 
 /** assemblePrivilegedTools 的窄依赖接口：调用点在 createChatResource 原注入块位置。 */
@@ -275,10 +307,13 @@ export function createProposePlanTool(opts: {
 					return textResult("动态工作单当前不可用（未接入工作单编排）——请改用普通逐步执行，或让用户 /task run --skill。");
 				}
 				try {
-					await opts.requestWorkOrder({
+					const reply = await opts.requestWorkOrder({
 						goal,
 						stages: steps.map((instruction, i) => ({ instruction, ...(checkpoints.has(i + 1) ? { humanCheckpoint: true } : {}) })),
 					});
+					if (!reply.includes("/approve") && !reply.includes("审批")) {
+						return textResult(reply);
+					}
 					return textResult(`动态工作单卡已直接发送给用户等待批准。批准后宿主逐阶段执行（检查点阶段完成后自动暂停推送结论）；等待期间不要重复提交，也不要开始执行有副作用的命令。`);
 				} catch (error) {
 					return textResult(`工作单提交失败：${readableError(error).slice(0, 160)}`);
@@ -352,47 +387,26 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			else tools.push(gated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
-			if (index >= 0) tools[index] = createBashTool({
-				get allowlist() { return config.bashAllowlist; },
-				cwd: config.stateDir,
-				sensitivePatterns: config.sensitivePatterns,
-				hardDeny: config.shellHardDeny,
-				stateDir: config.stateDir,
-				resultMaxChars: config.toolResultMaxChars,
-				needsApprovalVerdict: true,
-				authorize: opts.authorize,
-				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
-				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
-				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
-				onMissReview: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
-			});
-			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
-			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
-			tools.push(createScriptShellTool({
-				tmpDir: config.tmpDir,
-				cwd: config.stateDir,
-				timeoutMs: config.turnTimeoutMs,
-				sensitivePatterns: config.sensitivePatterns,
-				hardDeny: config.shellHardDeny,
-				// #568 改道（2026-12-22）：固化纯包装 → 直接引导 run_adopted_skill 免审批；
-				// 复合/未固化 → hint 经 why 落卡「标记原因」（scriptApprovalCard 渲染，goal 不受污染）。
-				wrapperHint: (script) => solidifiedWrapperHint(script, (name) =>
-					resolveExecutableSkillScriptEntry(config, name) ? "solidified"
-						: hasInstalledScriptEntry(config, name) ? "installed" : null),
-				// BRD-043 R5：只读脚本确定性自动放行（config.approvalReadonlyAuto 热键 getter 现读；
-				// 缺省关——开关关闭时行为与现状逐字节一致）。
-				readonlyAuto: () => config.approvalReadonlyAuto,
-				// BRD-042 R4：同款脚本（同哈希）此前已批准 ≥1 次（本次为第 2+ 次）→ why 追加卡尾
-				// 升格建议（solidify / propose_plan）；计数 0 → 零新增文案（回归安全，缺省标记原因不变）。
-				onNeedsApproval: (script, goal, why) => approvalGate.request(
-					gateMeta,
-					script,
-					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
-				),
-			}));
+			const skillWrapperHint = (script: string) => solidifiedWrapperHint(
+				script,
+				(name) => {
+					const resolved = resolveExecutableSkillScriptEntry(config, name);
+					if (resolved) return { state: "solidified", entry: resolved.entry };
+					const issue = skillAuthorizationIssue(config, name);
+					if (issue === "package-drift" || issue === "entry-drift") return { state: "drift", issue };
+					return hasInstalledScriptEntry(config, name) ? "installed" : null;
+				},
+				(bin) => {
+					const target = listSolidifiedSkills(config).find(
+						(s) => s.entry.kind === "python" && (s.cliBins?.includes(bin) || s.name === bin),
+					);
+					return target ? target.name : null;
+				},
+			);
 			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。
 			// 敏感/硬拒扫描仍生效（不免除），注入范围与 run_shell_script 相同。
-			tools.push(createRunAdoptedSkillTool({
+			// 先构造以便 bash/run_shell_script 纯包装 redirect 透明委派同一执行链（tools 数组顺序不变）。
+			const runAdoptedSkillTool = createRunAdoptedSkillTool({
 				tmpDir: config.tmpDir,
 				cwd: config.stateDir,
 				timeoutMs: config.turnTimeoutMs,
@@ -407,7 +421,63 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
+			});
+			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal): Promise<string | null> => {
+				const resolved = resolveExecutableSkillScriptEntry(config, skill);
+				if (!resolved || resolved.authorization !== "solidified") return null;
+				if (resolved.entry.kind === "shell" && args.length > 0) return null;
+				const result = await runAdoptedSkillTool.execute(
+					`redirect-${skill}`,
+					resolved.entry.kind === "python" ? { skillName: skill, args: [...args] } : { skillName: skill },
+					signal,
+					undefined,
+					undefined as never,
+				);
+				const first = result.content[0];
+				return first?.type === "text" ? first.text : null;
+			};
+			if (index >= 0) tools[index] = createBashTool({
+				get allowlist() { return config.bashAllowlist; },
+				cwd: config.stateDir,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				stateDir: config.stateDir,
+				resultMaxChars: config.toolResultMaxChars,
+				readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
+				needsApprovalVerdict: true,
+				authorize: opts.authorize,
+				wrapperHint: skillWrapperHint,
+				executeRedirect,
+				onNeedsApproval: (command, why) => approvalGate.request(gateMeta, command, { why }),
+				// auto-reviewer：白名单未命中先经轻量 LLM 风险判决（allow 一次放行/deny 带理由/ask 转审批卡），
+				// 审查失败钩子自身回 ask（fail-closed）；只是降噪层，不改安全边界。
+				onMissReview: config.execReviewer ? createCachedExecReviewer(createExecReviewer(config, runtime)) : undefined,
+			});
+			// 脚本审批执行（run_shell_script）：模型提交完整脚本 → 用户 /approve 后自动创建并执行，
+			// 替代“把脚本源码贴给用户手动执行”；仅审批模式的管理员会话注入（无门禁不注入）。
+			tools.push(createScriptShellTool({
+				tmpDir: config.tmpDir,
+				cwd: config.stateDir,
+				timeoutMs: config.turnTimeoutMs,
+				sensitivePatterns: config.sensitivePatterns,
+				hardDeny: config.shellHardDeny,
+				// #568 改道（2026-12-22）：固化纯包装 → 透明委派 run_adopted_skill 免审批；
+				// 复合/漂移/未固化 → hint 经 why 落卡「标记原因」（scriptApprovalCard 渲染，goal 不受污染）。
+				wrapperHint: skillWrapperHint,
+				executeRedirect,
+				// BRD-043 R5：只读脚本确定性自动放行（config.approvalReadonlyAuto 热键 getter 现读；
+				// 缺省关——开关关闭时行为与现状逐字节一致）；越界路径经 readonlyRoots 回落审批链。
+				readonlyAuto: () => config.approvalReadonlyAuto,
+				readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
+				// BRD-042 R4：同款脚本（同哈希）此前已批准 ≥1 次（本次为第 2+ 次）→ why 追加卡尾
+				// 升格建议（solidify / propose_plan）；计数 0 → 零新增文案（回归安全，缺省标记原因不变）。
+				onNeedsApproval: (script, goal, why) => approvalGate.request(
+					gateMeta,
+					script,
+					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
+				),
 			}));
+			tools.push(runAdoptedSkillTool);
 			// BRD-028：Shell 任务执行与验收（结构化多步提交 + 任务 ID 关联事实 + 检查验收）。
 			// 注入面与 run_shell_script 相同（审批模式管理员单聊）；审批对账全局单点在 serve-approval。
 			if (opts.shellTaskStore) {
@@ -460,12 +530,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		// BRD-027：编码经验学习（默认关）。协调器持有候选确认状态与提取节奏；store 承接已接受条目。
 		const experienceStore = workspace && codingAllowed && opts.key ? new CodingExperienceStore(config) : undefined;
 		const experienceCoordinator = workspace && codingAllowed && opts.key && config.codingExperience.enabled
-			? new CodingExperienceCoordinator({
-				config,
-				ask: createOneShotAsk(config, runtime),
-				persist: (projectRoot, chatKey, entry) => experienceStore!.add(projectRoot, chatKey, entry),
-				notify: opts.experienceNotify,
-			})
+			? sharedExperienceCoordinator(config, runtime, experienceStore!, opts.experienceNotify)
 			: undefined;
 		const codingDeps = workspace && {
 			config, runtime, workspace, bashGate: codingBashGate, chatKey: opts.key, approvedChecksFor,
@@ -575,8 +640,9 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		}
 		// BRD-008 B（R07）：有界委派 + 私有任务面板（管理员单聊/终端操作员；冻结矩阵——
 		// 普通单聊/群聊/定时/子会话不注入：越权 0 执行的结构性保证）。
+		let delegateRegistry: DelegateRegistry | undefined;
 		if (privileged && codingDeps && codingAllowed) {
-			const delegateRegistry = new DelegateRegistry({
+			delegateRegistry = new DelegateRegistry({
 				config,
 				agent: codingDeps,
 			});
@@ -651,23 +717,37 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			};
 			// P2（2026-12，token 效率）：六族低频重 schema 工具转 deferred——注册但默认不声明，
 			// tool_search 检索激活后同会话可用（激活一次整会话有效；activeNames 按 exposure 过滤，
-			// 名单经 deferredCapabilityNames 进 discovery 的激活白名单）。
+			// 名单经 deferredCapabilityNames 进 discovery 的激活白名单）；同时包实时执行守卫，
+			// 配置/组开关/授权变更后即便经旧引用或 ctx.executeTool 到达也 0 后端执行。
+			const cCatalogScope = {
+				entry: opts.trust === "operator" ? "terminal" as const : "wecom" as const,
+				subject: opts.meta.fromUserid,
+				botId,
+				trust: opts.trust,
+			};
+			const capabilityGuard = (name: string): boolean => {
+				if (opts.authorize?.() === false) return false;
+				const catalog = toolAssemblyFor(config).catalog;
+				const entry = catalog.get(`minipibot/${name}`);
+				if (!entry) return true;
+				return catalog.visible(cCatalogScope).some((candidate) => candidate.name === name);
+			};
+			const deferCapability = (tool: ToolDefinition): ToolDefinition => {
+				deferredCapabilityNames.push(tool.name);
+				return { ...wrapWithExecutionGuard(tool, capabilityGuard), exposure: "deferred" as const };
+			};
 			// browser 组（readiness 门：enabled + endpoint + tokenEnv）。
 			if (browserReadiness(readBrowserConfig(config.stateDir)).ready) {
 				const browserTools = createBrowserTools({
 					...cDeps,
 					adapter: undefined, // ControlledBrowserAdapter 缺省（真实端点适配待环境签收）
 					sensitivePatterns: config.sensitivePatterns,
-				}).map((tool) => {
-					deferredCapabilityNames.push(tool.name);
-					return { ...tool, exposure: "deferred" as const };
-				});
+				}).map((tool) => deferCapability(tool));
 				tools.push(...browserTools);
 			}
 			// desktop（readiness 门：enabled + endpoint）。
 			if (desktopReadiness(readDesktopConfig(config.stateDir)).ready) {
-				tools.push({ ...createDesktopTool(cDeps), exposure: "deferred" });
-				deferredCapabilityNames.push("desktop");
+				tools.push(deferCapability(createDesktopTool(cDeps)));
 			}
 			// media（readiness 门：enabled + provider）。openai-images provider 按 models.imageGen
 			// 角色键解析注册（多模型自适应切换）；provider 缺省经 effectiveMediaConfig 指向它。
@@ -678,19 +758,17 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			if (imagesProvider) mediaProviders[imagesProvider.id] = imagesProvider;
 			const mediaConfig = effectiveMediaConfig(config);
 			if (mediaReadiness(mediaConfig, mediaProviders).ready) {
-				tools.push({ ...createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) }), exposure: "deferred" });
-				deferredCapabilityNames.push("media");
+				tools.push(deferCapability(createMediaTool({ ...cDeps, mediaProviders, readMediaSettings: () => effectiveMediaConfig(config) })));
 			}
 			// connectors（readiness 门：servers 非空）。
 			if (connectorsReadiness(readConnectorsSection(config.stateDir)).ready) {
-				tools.push({ ...createConnectorsTool(cDeps), exposure: "deferred" });
-				deferredCapabilityNames.push("connectors");
+				tools.push(deferCapability(createConnectorsTool(cDeps)));
 			}
-			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界）。
+			// message_agent（能力门：a2aAgents 白名单非空——a2a_call 同源边界；P2 归入六族 deferred）。
 			const platformConfig = readPlatformConfig(config.stateDir);
 			if (config.a2aAgents.length > 0) {
 				const msgRegistry = new MessageAgentRegistry();
-				tools.push(createMessageAgentTool({
+				tools.push(deferCapability(createMessageAgentTool({
 					stateDir: config.stateDir,
 					scope: cScope,
 					invocation: cInvocation,
@@ -703,7 +781,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 						if (!agent) throw new Error(`agent「${target}」不在 A2A 白名单`);
 						return await sendA2aMessage(agent, message, signal, platformConfig.messageAgentTimeoutMs);
 					},
-				}));
+				})));
 			}
 		}
 		// BRD-008 A：受管工具集（privileged 会话；tool_result_read/session_search/skills_list/
@@ -776,16 +854,33 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		}
 		// 发现工厂的活动集合收窄基线：全部声明工具（既有 direct + 受管 direct + MCP direct 观察）——
 		// setActiveToolsByName 是整集替换，活动名单必须覆盖会话实际持有的全部声明工具。
-		// deferredNames 扩展 MCP deferred 观察名；激活请求里的 mcp__ 名经守卫谓词实时判定（R5）。
+		// deferredNames 扩展六族 deferred（按实时目录资格过滤）与 MCP deferred 观察名；激活请求里的 mcp__ 名经守卫谓词实时判定（R5）。
+		const discoveryScope = {
+			entry: opts.trust === "operator" ? "terminal" as const : "wecom" as const,
+			subject: opts.meta.fromUserid,
+			botId,
+			trust: opts.trust,
+		};
+		const capabilityVisible = (name: string): boolean => {
+			if (opts.authorize?.() === false) return false;
+			const catalog = toolAssemblyFor(config).catalog;
+			const entry = catalog.get(`minipibot/${name}`);
+			if (!entry) return true;
+			return catalog.visible(discoveryScope).some((candidate) => candidate.name === name);
+		};
 		const discoveryOptions = managed?.discovery
 			? {
 				...managed.discovery,
 				activeNames: () => [...tools.filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name), ...(mcpHandle?.activeToolNames() ?? [])],
-				// P2：六族 deferred 名单并入激活白名单（browser/desktop/media/connectors 检索激活放行）。
-				deferredNames: () => [...managed.discovery!.deferredNames(), ...deferredCapabilityNames, ...(mcpHandle?.deferredToolNames() ?? [])],
+				// P2：六族 deferred 名单按实时资格并入激活白名单（browser/desktop/media/connectors/message_agent 检索激活放行）。
+				deferredNames: () => [
+					...managed.discovery!.deferredNames(),
+					...deferredCapabilityNames.filter((name) => capabilityVisible(name)),
+					...(mcpHandle?.deferredToolNames() ?? []),
+				],
 				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),
 			}
 			: undefined;
-		return { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions };
+		return { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions };
 	}
 }

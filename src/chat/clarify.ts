@@ -29,6 +29,8 @@ export interface ClarifyAskContext {
 	chatKey: string;
 	/** 单次引擎运行的唯一 ID（per-run 问题额度计数键；store taskId = `engine:<runId>`）。 */
 	runId: string;
+	/** 发起提问的编码引擎（卡片徽章展示，默认 "claude"）。 */
+	engine?: "claude" | "pi";
 	signal?: AbortSignal;
 	/** 引擎超时暂停句柄（同步等待期间挂起 runClaudeSdkTask 计时——D6）。 */
 	timeoutPause?: TimeoutPauseHandle;
@@ -130,7 +132,7 @@ export class ClarifyService {
 			return { status: "fallback", reason: "limit" };
 		}
 		const clarification = reply.clarification;
-		this.push?.(ctx.chatKey, redactText(renderClarifyCard(toCardInfo(clarification))));
+		this.push?.(ctx.chatKey, redactText(renderClarifyCard({ ...toCardInfo(clarification), engine: ctx.engine })));
 		log.info("[clarify] question card pushed", {
 			chatKey: sanitizeId(ctx.chatKey), id: clarifyShortId(clarification.id), choices: clarification.choices.length,
 		});

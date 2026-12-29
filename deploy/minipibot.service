@@ -41,7 +41,7 @@ Environment=GIT_TERMINAL_PROMPT=0
 #   ~/.minipibot/channels.json   通道配置（600；secret 支持 "$ENV" 引用 .env 变量）
 #   ~/.minipibot/jobs.json       定时任务
 #   ~/.minipibot/models.json     pi 原生模型配置（必须 JSON，pi SDK 约定）
-# 配置优先级：真实环境变量 > .env > channels.json > state/env > 默认值
+# 配置优先级：真实环境变量 > .env > channels.json > 默认值
 # 兼容：systemd EnvironmentFile 仍可用（KEY=VALUE 格式与 .env 相同）
 # EnvironmentFile=/home/minipibot/.minipibot/.env
 

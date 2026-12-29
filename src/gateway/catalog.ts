@@ -1,32 +1,50 @@
 /**
- * Gateway 统一能力目录与执行桥（BRD-015 R3）——对外暴露能力的单一真相源。
- * 白名单门禁（fail-closed：名单为空即全拒）+ 两类执行形态（与既有信任模型逐字节一致）：
- *   - script：readAdoptedScript SHA-256 哈希绑定校验（漂移即拒）→ runShellScript 全套护栏无参执行；
+ * Gateway 统一能力目录与执行桥（BRD-015 R3 + BRD-053 R1）——对外暴露能力的单一真相源。
+ * 白名单门禁（fail-closed：名单为空即全拒）+ 两类执行形态：
+ *   - script：优先复用 resolveExecutableSkillScriptEntry（支持 solidified python/shell 入口、
+ *     packageHash 整包指纹与 args 声明），漂移/归档 fail-closed 拒（绝不降级 prompt）；
+ *     兼容 legacy readAdoptedScript 历史采纳路径；
  *   - prompt：SKILL.md 正文剥 frontmatter → createOneShotAsk 一次性无工具 LLM 会话（无 bash/无 memory）。
- * A2A 与 MCP 共用本目录，解析/描述/哈希漂移拒绝行为完全一致——消除协议间口径漂移（G4）。
+ * A2A、MCP 与后续 Swarm 出站桥共用本目录，消除协议间口径漂移。
  * 严禁暴露：内置工具、私有 memory、自由 bash、编码委派、审批管理、系统命令、凭据/工作区文件（D4）。
  */
 import fs from "node:fs";
 import path from "node:path";
-import { hasAdoptedScriptPin, readAdoptedScript, stripFrontmatter } from "../chat/skill-reflection.ts";
+import { hasAdoptedScriptPin, parseSkillCliBins, readAdoptedScript, resolveExecutableSkillScriptEntry, skillAuthorizationIssue, skillPackageFingerprint, stripFrontmatter } from "../chat/skill-reflection.ts";
+import type { SkillScriptEntry } from "../chat/skill-script-trust.ts";
 import type { AppConfig } from "../config/config.ts";
 
-/** A2A/MCP skill 名约定（与 skill-reflection 的 SKILL_NAME_RE 一致）。 */
+/** A2A/MCP/Swarm skill 名约定（与 skill-reflection 的 SKILL_NAME_RE 一致）。 */
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MAX_SKILL_MD_CHARS = 16 * 1024;
 
 export interface CapabilityResolution {
 	kind: "script" | "prompt";
-	/** kind=script：固定脚本全文（已过哈希校验） */
+	/** kind=script：固定脚本全文（已过哈希/整包指纹校验） */
 	script?: string;
+	/** kind=script（solidified/入口形态）：入口相对路径与类型 */
+	entry?: SkillScriptEntry;
+	/** kind=script：真实脚本绝对路径（python 入口执行对象） */
+	source?: string;
+	/** kind=script：skill 根目录绝对路径 */
+	skillRoot?: string;
+	/** kind=script：授权来源（solidified | legacy） */
+	authorization?: "solidified" | "legacy";
+	/** kind=script：固化声明的 requires-env 键 */
+	envKeys?: string[];
 	/** kind=prompt：SKILL.md 正文（剥 frontmatter，≤16KiB） */
 	body?: string;
 }
 
-/** skill 解析层（读盘：skills/<name>/SKILL.md + 采纳哈希；每次调用读盘——名单内更新免重启生效）。 */
+/** BRD-053 R1：能力解析诊断结果（供 Swarm 桥映射统一错误码）。 */
+export type CapabilityResolveOutcome =
+	| { ok: true; resolution: CapabilityResolution }
+	| { ok: false; errorCode: "rejected_policy" | "drift_detected" | "not_found"; reason: string };
+
+/** skill 解析层（读盘：skills/<name>/SKILL.md + 固化/采纳哈希；每次调用读盘——名单内更新免重启生效）。 */
 export type CapabilityResolver = (name: string) => CapabilityResolution | null;
 
-/** skill 执行层（生产：runShellScript / createOneShotAsk；测试注入 fake）。 */
+/** skill 执行层（生产：runShellScript / executePythonSkillScript / createOneShotAsk；测试注入 fake）。 */
 export interface CapabilityExecutors {
 	runScript: (skillName: string, script: string, signal?: AbortSignal) => Promise<string>;
 	runPrompt: (skillName: string, body: string, instruction: string, signal?: AbortSignal) => Promise<string>;
@@ -47,15 +65,32 @@ function readSkillMdNoFollow(config: AppConfig, name: string): string | null {
 }
 
 /**
- * 生产 skill 解析器：先读已采纳固定脚本（readAdoptedScript 含 sha256 哈希校验）。
- * 若存在已采纳脚本哈希 pin 但校验失败（漂移/缺失/符号链接），fail-closed 返回 null（绝不降级到 prompt）；
- * 未绑定脚本 pin 的普通 skill 读 SKILL.md 正文（剥 frontmatter）。
+ * 生产 skill 解析器（统一信任源，BRD-053 R1）：
+ * 1) 优先 resolveExecutableSkillScriptEntry（solidified 含整包指纹 + python/shell 入口信息）；
+ * 2) 兼容 legacy readAdoptedScript；
+ * 3) 若存在固化/采纳记录但校验失败（package-drift / entry-drift / archived / legacy pin 漂移），
+ *    fail-closed 返回 null（绝不降级到 prompt）；
+ * 4) 未绑定脚本 pin 的普通 skill 读 SKILL.md 正文（剥 frontmatter）。
  */
 export function createFileSkillResolver(config: AppConfig): CapabilityResolver {
 	return (name) => {
 		if (!SKILL_NAME_RE.test(name)) return null;
-		const script = readAdoptedScript(config, name);
-		if (script !== null) return { kind: "script", script };
+		const executable = resolveExecutableSkillScriptEntry(config, name);
+		if (executable) {
+			return {
+				kind: "script",
+				script: executable.script,
+				entry: executable.entry,
+				source: executable.source,
+				skillRoot: executable.skillRoot,
+				authorization: executable.authorization,
+				...(executable.envKeys?.length ? { envKeys: executable.envKeys } : {}),
+			};
+		}
+		const issue = skillAuthorizationIssue(config, name);
+		if (issue === "package-drift" || issue === "entry-drift" || issue === "archived") return null;
+		const legacyScript = readAdoptedScript(config, name);
+		if (legacyScript !== null) return { kind: "script", script: legacyScript, authorization: "legacy" };
 		if (hasAdoptedScriptPin(config, name)) return null;
 		const raw = readSkillMdNoFollow(config, name);
 		if (!raw) return null;
@@ -64,7 +99,36 @@ export function createFileSkillResolver(config: AppConfig): CapabilityResolver {
 	};
 }
 
-/** 生产 skill 描述（agent card / MCP tools list 共用）：frontmatter description，否则正文首行截断。 */
+/** 带结构化错误码的能力解析（供 Swarm 桥映射 drift_detected / rejected_policy）。 */
+export function resolveCapabilityOutcome(
+	config: AppConfig,
+	exposedSkills: readonly string[],
+	name: string,
+): CapabilityResolveOutcome {
+	if (!SKILL_NAME_RE.test(name) || !exposedSkills.includes(name)) {
+		return { ok: false, errorCode: "rejected_policy", reason: `skill「${name}」不在暴露白名单内` };
+	}
+	const issue = skillAuthorizationIssue(config, name);
+	if (issue === "package-drift" || issue === "entry-drift") {
+		return {
+			ok: false,
+			errorCode: "drift_detected",
+			reason: issue === "package-drift"
+				? `skill「${name}」整包指纹漂移，需重新 /skill solidify ${name} <SHA-256> --refresh`
+				: `skill「${name}」入口哈希漂移，需重新 /skill solidify ${name}`,
+		};
+	}
+	if (issue === "archived") {
+		return { ok: false, errorCode: "rejected_policy", reason: `skill「${name}」已归档` };
+	}
+	const resolved = createFileSkillResolver(config)(name);
+	if (!resolved) {
+		return { ok: false, errorCode: "not_found", reason: `skill「${name}」不可解析或脚本哈希校验失败` };
+	}
+	return { ok: true, resolution: resolved };
+}
+
+/** 生产 skill 描述（agent card / MCP tools list / Swarm capabilities 共用）：frontmatter description，否则正文首行截断。 */
 export function fileSkillDescription(config: AppConfig, name: string): string {
 	const raw = SKILL_NAME_RE.test(name) ? readSkillMdNoFollow(config, name) : null;
 	if (!raw) return `skill ${name}`;
@@ -73,6 +137,91 @@ export function fileSkillDescription(config: AppConfig, name: string): string {
 	if (desc) return desc.slice(0, 200);
 	const firstLine = stripFrontmatter(raw).split("\n").find((l) => l.trim()) ?? "";
 	return firstLine.trim().slice(0, 200);
+}
+
+/** BRD-053 R1 / bot-swarm-dsh 2.1 对齐：单个技能的结构化能力声明。 */
+export interface SwarmSkillCapability {
+	name: string;
+	kind: "python" | "shell" | "prompt";
+	argsSupported: boolean;
+	cliBins?: string[];
+	packageHash?: string;
+	requiresApproval: boolean;
+	effect: "read" | "write" | "unknown";
+	description: string;
+	authorization?: "solidified" | "legacy" | "prompt";
+}
+
+/** BRD-053 R1 / bot-swarm-dsh 2.1 对齐：MiniPiBot 节点上报给中心协调器的能力清单。 */
+export interface SwarmNodeCapabilities {
+	agentKind: "minipibot";
+	agentVersion: string;
+	platform: string;
+	maxConcurrent: number;
+	trustMode: "solidified-only" | "readonly-plus-solidified" | "local-admin-approval" | "agent-session";
+	modes: Array<"skill-exec" | "prompt" | "readonly-diag">;
+	skills: SwarmSkillCapability[];
+}
+
+/** 导出供 bot-swarm-dsh `hello.capabilities` / `capabilities_update` 使用的结构化能力快照。 */
+export function exportSwarmCapabilities(
+	config: AppConfig,
+	opts: {
+		skills: readonly string[];
+		agentVersion: string;
+		platform?: string;
+		maxConcurrent?: number;
+		trustMode?: SwarmNodeCapabilities["trustMode"];
+		includeReadonlyDiag?: boolean;
+	},
+): SwarmNodeCapabilities {
+	const trustMode = opts.trustMode ?? "solidified-only";
+	const allowed = [...new Set(opts.skills.filter((n) => SKILL_NAME_RE.test(n)))];
+	const resolver = createFileSkillResolver(config);
+	const skills: SwarmSkillCapability[] = [];
+	for (const name of allowed) {
+		const resolved = resolver(name);
+		if (!resolved) continue;
+		const description = fileSkillDescription(config, name);
+		if (resolved.kind === "script") {
+			const rawMd = readSkillMdNoFollow(config, name) ?? "";
+			const kind = resolved.entry?.kind === "python" ? "python" : "shell";
+			const cliBins = kind === "python" ? parseSkillCliBins(rawMd) : [];
+			const packageHash = resolved.skillRoot ? skillPackageFingerprint(resolved.skillRoot) : undefined;
+			skills.push({
+				name,
+				kind,
+				argsSupported: kind === "python",
+				...(cliBins.length ? { cliBins } : {}),
+				...(packageHash ? { packageHash } : {}),
+				requiresApproval: false,
+				effect: resolved.authorization === "solidified" ? "read" : "unknown",
+				description,
+				authorization: resolved.authorization ?? "legacy",
+			});
+		} else {
+			skills.push({
+				name,
+				kind: "prompt",
+				argsSupported: false,
+				requiresApproval: false,
+				effect: "read",
+				description,
+				authorization: "prompt",
+			});
+		}
+	}
+	const modes: SwarmNodeCapabilities["modes"] = ["skill-exec", "prompt"];
+	if (opts.includeReadonlyDiag !== false) modes.push("readonly-diag");
+	return {
+		agentKind: "minipibot",
+		agentVersion: opts.agentVersion,
+		platform: opts.platform ?? `${process.platform}-${process.arch}`,
+		maxConcurrent: Math.max(1, Math.floor(opts.maxConcurrent ?? 1)),
+		trustMode,
+		modes,
+		skills,
+	};
 }
 
 export interface CapabilityCatalogOptions {

@@ -81,7 +81,7 @@ export function resolveChannelEnv(channelsPath: string, channel: string): Record
 }
 
 /**
- * 配置通道：写入 channels.json（持久化主存储）+ 同步 env 文件（兼容迁移；真实环境变量仍优先）。
+ * 配置通道：写入 channels.json（持久化主存储）+ 同步 .env（双写保持取值一致；真实环境变量仍优先）。
  * secret 原样写入 channels.json（支持 "$ENV" 引用避免明文）。
  */
 export function setChannel(
@@ -114,7 +114,7 @@ export function setChannel(
 	doc.channels[channel] = entry;
 	writeChannelsJson(channelsPath, null, doc.channels);
 
-	// env 文件同步（兼容迁移：旧部署/显式 env 优先路径不受影响）。
+	// .env 同步（双写：与 channels.json 保持取值一致）。
 	const env = readEnvFile(envFile);
 	for (const [k, v] of updates) env.set(k, v);
 	writeEnvFile(envFile, env);
@@ -140,7 +140,7 @@ export function showChannel(channelsPath: string, envFile: string, channel: stri
 	const src = (fromJson: unknown, envKey: string): string => {
 		if (processGet(envKey)) return `${envKey}（环境变量）`;
 		if (fromJson !== undefined) return `channels.json`;
-		if (envGet(envKey)) return "state/env";
+		if (envGet(envKey)) return ".env";
 		return "（未设置）";
 	};
 	const enabledJson = entry?.enabled;

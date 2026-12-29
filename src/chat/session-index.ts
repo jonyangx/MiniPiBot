@@ -10,6 +10,7 @@
  * dirty 下次 flush 重试，绝不影响对话主流程。原子写（tmp + atomicReplace）保证 CLI
  * 在服务运行中并发读到的永远是完整文件。
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sanitizeId } from "../config/config.ts";
@@ -131,9 +132,9 @@ export class SessionIndexStore {
 		}
 	}
 
-	/** 进程内累计（/status 用；未记录过返回 undefined——调用方回退 transcript 求和）。 */
+	/** 进程内累计（/status 用；内存未命中回退读盘 index.json，未记录过返回 undefined）。 */
 	peek(chatKey: string): SessionUsage | undefined {
-		const entry = this.#entries.get(chatKey);
+		const entry = this.#entries.get(chatKey) ?? readSessionIndex(this.#stateDir, chatKey);
 		return entry ? { tokens: entry.tokens, cost: entry.costUsd } : undefined;
 	}
 
@@ -152,18 +153,21 @@ export class SessionIndexStore {
 				this.#dirty.delete(chatKey);
 				continue;
 			}
+			let tmp: string | undefined;
 			try {
 				const file = sessionIndexPath(this.#stateDir, chatKey);
 				fs.mkdirSync(path.dirname(file), { recursive: true });
-				const tmp = `${file}.tmp`;
+				tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
 				fs.writeFileSync(tmp, `${JSON.stringify(entry, null, "\t")}\n`, { flag: "wx", mode: 0o600 });
 				atomicReplace(tmp, file);
+				tmp = undefined;
 				this.#dirty.delete(chatKey);
 				written += 1;
 			} catch (err) {
-				// 保留 dirty 下次重试；失败只记日志不抛（fail-open 遥测）。
+				if (tmp) { try { fs.rmSync(tmp, { force: true }); } catch { /* 尽力清理 */ } }
+				// 保留 dirty 下次重试；单条失败不阻断其余 dirty 条目（fail-open 遥测）。
 				log.warn("[session-index] flush failed:", { chatKey: sanitizeId(chatKey), message: (err as Error).message });
-				break;
+				continue;
 			}
 		}
 		return written;

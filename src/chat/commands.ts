@@ -4,7 +4,7 @@ import { channelTag, ICON } from "./ui.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
 import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
-import { solidifyInstalledSkill } from "./skill-reflection.ts";
+import { diagnoseNoScriptEntry, solidifyInstalledSkill } from "./skill-reflection.ts";
 import { installSkill } from "./skill-install.ts";
 import { REVIEW_USAGE } from "./code-review.ts";
 import { appendOrcaLockHint } from "./coding-agent.ts";
@@ -157,7 +157,10 @@ const codeCommand: BotCommand = {
 		if ((spec || clarify) && !ctx.coding.clarifyAvailable?.()) {
 			return `${ICON.warn} 交互模式需要确认通道（问题卡同步等待用户答复），当前会话不可用（需企微单聊推送通道或终端）。`;
 		}
-		if (bgFlag && ctx.coding.runBackground) {
+		if (bgFlag) {
+			if (!ctx.coding.runBackground) {
+				return `${ICON.warn} 当前会话形态不支持 --bg 后台模式（需要主动推送通道），请去掉 --bg 在前台运行。`;
+			}
 			try {
 				return await ctx.coding.runBackground(engine, task, { spec, clarify });
 			} catch (error) {
@@ -230,7 +233,7 @@ const reviewCommand: BotCommand = {
  * 无参 = 候选与已接受条目分别呈现；accept <序号> [修改内容] 接受（可修正）；reject 拒绝；
  * forget 删除已接受条目。项目×主体隔离（root = 当前工作区，主体 = chatKey）。
  */
-const EXPERIENCE_USAGE = "用法：/experience [list] · /experience accept <序号> [修改内容] · /experience reject <序号> · /experience forget <序号>";
+const EXPERIENCE_USAGE = "用法：/experience [list] · /experience accept <序号> [修改内容] · /experience reject <序号> · /experience update <序号> <修改内容> · /experience forget <序号>";
 const experienceCommand: BotCommand = {
 	matches: (text) => /^\/experience(?:\s|$)/.test(text.trim()),
 	barrier: true,
@@ -243,6 +246,8 @@ const experienceCommand: BotCommand = {
 		if (accept) return access.accept(ctx.key, accept[1]!, accept[2]?.trim() || undefined);
 		const reject = /^reject\s+(\S+)$/i.exec(arg);
 		if (reject) return access.reject(ctx.key, reject[1]!);
+		const update = /^update\s+(\S+)\s+([\s\S]+)$/i.exec(arg);
+		if (update && access.update) return access.update(ctx.key, update[1]!, update[2]!.trim());
 		const forget = /^(?:forget|delete)\s+(\S+)$/i.exec(arg);
 		if (forget) return access.forget(ctx.key, forget[1]!);
 		if (arg && arg !== "list" && arg !== "-h" && arg !== "--help") return EXPERIENCE_USAGE;
@@ -419,7 +424,10 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 				try {
 					const outcome = solidifyInstalledSkill(config, name, { refresh, expectedHash: hashes[0], authorizedBy: ctx.key });
 					if (outcome.status === "missing") return `${ICON.warn} 未找到 skill「${name}」的 SKILL.md。`;
-					if (outcome.status === "no-script") return `${ICON.info} skill「${name}」没有可固化的固定脚本。`;
+					if (outcome.status === "no-script") {
+						const detail = diagnoseNoScriptEntry(config, name);
+						return `${ICON.info} skill「${name}」没有可固化的固定脚本。${detail ? `\n${detail}` : ""}`;
+					}
 					if (outcome.status === "preview") {
 						// BRD-042 R1：声明键 + 每键配置状态随预览披露（无声明键 → 零新增文案）。
 						const envLine = solidifyEnvPreviewLine(outcome.envKeys);
@@ -432,8 +440,12 @@ export function skillCommand(reflection: SkillReflection, config?: AppConfig, ev
 						].join("\n\n");
 					}
 					if (outcome.status === "drift") return `${ICON.warn} 脚本内容或已有授权发生变化。请重新预览 /skill solidify ${name}，核对后确认授权。`;
-					if (outcome.status === "already") return `${ICON.ok} skill「${name}」的固定脚本已授权且哈希一致。`;
-					return `${ICON.ok} 已授权 skill「${name}」的固定脚本，SHA-256 ${outcome.scriptHash}。`;
+					const refreshed = ctx.startNewSession ? await ctx.startNewSession().catch(() => false) : false;
+					const syncNote = refreshed
+						? "已自动刷新当前会话，可直接免审批调用。"
+						: "发 /new 可在当前会话立即生效。";
+					if (outcome.status === "already") return `${ICON.ok} skill「${name}」的固定脚本已授权且哈希一致。${syncNote}`;
+					return `${ICON.ok} 已授权 skill「${name}」的固定脚本，SHA-256 ${outcome.scriptHash}。${syncNote}`;
 				} catch (error) {
 					return `${ICON.warn} 固定脚本授权失败：${readableError(error)}`;
 				}

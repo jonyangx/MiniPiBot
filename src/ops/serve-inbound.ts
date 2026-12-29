@@ -178,9 +178,13 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				for (const active of codingTracker?.listByChat(m.chatKey) ?? []) {
 					if (codingTracker?.abort(active.taskId, m.chatKey)) stoppedBgCoding = true;
 				}
+				// BRD-050 R4 + BRD-043 R6：/stop 无条件作废当前会话的 bash 与 orca 自动放行信封
+				//（空闲态或后台任务态 router.stop() 返回 false 时原 onStop 不会触发）。
+				const voidedEnvelope = approvalEnvelopes?.void(m.chatKey) ?? false;
 				// BRD-051 R3：/stop 即作废未消费转向指令（生命周期不越过任务生命周期）。
 				steerBuffer?.drain(m.chatKey);
 				if (stoppedOrder || stoppedRepair || stoppedTurn || stoppedJobs || stoppedBgCoding) return `${ICON.stop} 已发送停止指令，正在结束当前处理。`;
+				if (voidedEnvelope) return `${ICON.stop} 已作废当前会话的自动放行信封。`;
 				return `${ICON.info} 当前没有正在处理的任务。`;
 			}
 
@@ -335,10 +339,14 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					if (!tasksAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看在途任务总览。`;
 					if (!tasksStatus) return `${ICON.warn} 当前服务形态未接入任务聚合（/tasks 不可用）。`;
 					if (tasksCommand.kind === "help") return `${ICON.info} ${TASKS_USAGE}`;
-					if (tasksCommand.kind === "domain") return renderTasksDomain(tasksStatus, tasksCommand.domain);
+					if (tasksCommand.kind === "domain") {
+						if (tasksCommand.domain === "orca") await deps.orcaBridge?.readSync().catch(() => {});
+						return renderTasksDomain(tasksStatus, tasksCommand.domain);
+					}
 					if (tasksCommand.kind === "history") {
 						return tasksStatus.history?.render(m.chatKey, tasksCommand.mode, tasksCommand.arg, tasksStatus.workflowRuns?.()) ?? "任务历史未接入。";
 					}
+					await deps.orcaBridge?.readSync().catch(() => {});
 					// BRD-051 R4：底部附本会话看板摘要行（空看板零噪音——panelBoardSummary 返回 undefined）。
 					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count, panelBoardSummary(config.stateDir, m.chatKey));
 				}

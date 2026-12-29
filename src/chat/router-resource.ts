@@ -50,6 +50,7 @@ export interface CodingAccess {
 		overview(chatKey: string): string;
 		accept(chatKey: string, idOrIndex: string, editedText?: string): string;
 		reject(chatKey: string, idOrIndex: string): string;
+		update?(chatKey: string, idOrIndex: string, editedText: string): string;
 		forget(chatKey: string, idOrIndex: string): string;
 	};
 }
@@ -88,6 +89,8 @@ export interface ChatResource {
 	startNewSession?: (selected?: BotModel) => Promise<ChatResource>;
 	detach?: () => void;
 	shutdown?: () => void;
+	/** BRD-008：/stop 整树终止该会话在途与排队的 delegate_task 子任务。 */
+	stopDelegates?: () => number;
 	/** 定时检查无法初始化的记忆提供方，允许空闲会话回收后重试。 */
 	pollExternalMemory?: () => boolean | Promise<boolean>;
 	/** BRD-011 R3：本会话私有记忆的管理入口。 */

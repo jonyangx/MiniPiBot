@@ -64,9 +64,14 @@ interface ApprovalRequest {
  * off / retentionDays=0 → undefined（零标注，BR-005/BR-007）；启用时 verdict 闭包绑定
  * captureVerdict 判定单点（roots/stateDir 来自同一装配上下文——与执行拦截同源，TC-0013）。
  */
-function trashPreviewDeps(trash: TrashCtx | undefined): { verdict: (absPath: string) => ReturnType<typeof captureVerdict>; retentionDays: number } | undefined {
+function isLocalLikeBackend(snapshot?: ExecutionSnapshot): boolean {
+	return !snapshot || snapshot.backend === "local" || snapshot.backend === "sandbox";
+}
+
+function trashPreviewDeps(trash: TrashCtx | undefined, workspaceRoot?: string): { verdict: (absPath: string) => ReturnType<typeof captureVerdict>; retentionDays: number } | undefined {
 	if (!trash || !trash.config.enabled || !(trash.config.retentionDays > 0)) return undefined;
-	const roots = trash.config.roots ?? [];
+	const base = trash.config.roots ?? [];
+	const roots = trash.includeWorkspaceRoot && workspaceRoot && !base.includes(workspaceRoot) ? [...base, workspaceRoot] : base;
 	const { stateDir, config } = trash;
 	return {
 		verdict: (absPath) => captureVerdict(absPath, { roots, enabled: true, retentionDays: config.retentionDays, stateDir }),
@@ -251,8 +256,8 @@ export class ApprovalGate {
 		// 解析失败/异常 fail-closed 标「不可恢复」（宁可错报不可恢复，不可错报可恢复）。
 		// 应用规则：BR-007（卡面标注与执行结局同源判定）；BR-008（不改分类与放行链）。
 		// 用例文档：docs/domains/002-reversible-deletion/usecases/001-trash-capture/usecase.md
-		const trashDeps = trashPreviewDeps(this.options.trash);
-		const impact = !snapshot || snapshot.backend === "local"
+		const trashDeps = trashPreviewDeps(this.options.trash, snapshot?.workspaceRoot);
+		const impact = isLocalLikeBackend(snapshot)
 			? await impactPreview(command, snapshot?.cwd ?? this.options.stateDir, trashDeps ? { trashVerdict: trashDeps.verdict, trashRetentionDays: trashDeps.retentionDays } : undefined) : undefined;
 		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
 	}
@@ -263,8 +268,8 @@ export class ApprovalGate {
 	 * 非本地后端不逐行展开影响预览（cwd 语义不适用），保留风险档与动态标注。
 	 */
 	private async assessScriptPendingRisk(script: string, snapshot?: ExecutionSnapshot): Promise<{ risk: PendingCommand["risk"]; impact?: string }> {
-		const local = !snapshot || snapshot.backend === "local";
-		const trashDeps = trashPreviewDeps(this.options.trash);
+		const local = isLocalLikeBackend(snapshot);
+		const trashDeps = trashPreviewDeps(this.options.trash, snapshot?.workspaceRoot);
 		const { risk, impact } = await assessScriptRisk(script, snapshot?.cwd ?? this.options.stateDir, trashDeps ? { trashVerdict: trashDeps.verdict, trashRetentionDays: trashDeps.retentionDays } : undefined, { preview: local });
 		return { risk: { risk: risk.risk, reversible: risk.reversible }, impact };
 	}
@@ -853,14 +858,15 @@ export class ApprovalGate {
 			const execution = await executePending(this.options, meta, pending, (m, p, failure) =>
 				runScriptRepair(this.options, m, p, failure, {
 					sweep: () => this.sweep(),
-					enqueueRevised: (revised, nextRepairs) => {
+					enqueueRevised: (revised, nextRepairs, assessed) => {
 						for (const existing of this.pendingsOf(m.chatKey)) {
 							if (existing.kind === "script") this.settleWithoutRun(existing, "superseded");
 						}
 						const expires = this.now() + (this.options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS);
 						const revisedPending: PendingCommand = {
 							...p, seq: this.nextSeq(m.chatKey), approvalId: randomUUID(), command: revised, expires,
-							extensions: 0, repairs: nextRepairs, waiter: undefined, quiet: false,
+							extensions: 0, repairs: nextRepairs, risk: assessed.risk, impact: assessed.impact,
+							waiter: undefined, quiet: false,
 						};
 						delete revisedPending.waiter;
 						this.insertPending(revisedPending);

@@ -714,17 +714,20 @@ export function codingPath(opts?: { platform?: PlatformId; systemRoot?: string }
  * System32；PowerShell 兜底方言也需该段），ComSpec/PATHEXT 缺失时补默认值（PATH 完整性兜底）。
  */
 export function hostShellEnv(cwd = process.cwd()): NodeJS.ProcessEnv {
-	const { SystemRoot, ComSpec, PATHEXT, windir } = process.env;
+	const { SystemRoot, ComSpec, PATHEXT, windir, MINIPIBOT_STATE_DIR } = process.env;
+	const stateDir = MINIPIBOT_STATE_DIR ?? cwd;
 	if (platformId() !== "win32") {
 		return {
 			PATH: codingPath({ systemRoot: SystemRoot }),
 			HOME: cwd, TMPDIR: cwd, LANG: "C.UTF-8",
+			MINIPIBOT_STATE_DIR: stateDir,
 		};
 	}
 	const root = SystemRoot ?? "C:\\WINDOWS";
 	return {
 		PATH: `${codingPath({ systemRoot: root })};${path.win32.join(root, "System32", "WindowsPowerShell", "v1.0")}`,
 		HOME: cwd, TMPDIR: cwd, LANG: "C.UTF-8",
+		MINIPIBOT_STATE_DIR: stateDir,
 		SystemRoot: root,
 		ComSpec: ComSpec ?? path.win32.join(root, "System32", "cmd.exe"),
 		PATHEXT: PATHEXT ?? ".COM;.EXE;.BAT;.CMD",
@@ -1035,7 +1038,11 @@ export interface ProcessIdentityDeps {
 }
 
 function psLstart(pid: number): string | null {
-	const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 3000 });
+	const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], {
+		encoding: "utf8",
+		timeout: 3000,
+		env: { ...process.env, LC_ALL: "C" },
+	});
 	const out = (res.stdout ?? "").trim();
 	return (res.status === 0 && out) ? out : null;
 }

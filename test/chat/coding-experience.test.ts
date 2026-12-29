@@ -189,7 +189,8 @@ test("BRD-027 coordinator：凭据/代码围栏/过短/无范围猜测被过滤"
 
 test("BRD-027 coordinator：冷却与每日提案上限（R4 沿用反思节奏）", async (t) => {
 	const { state, project } = fixture(t);
-	let clock = Date.now();
+	// 固定正午 UTC 时钟，避免在 21:48–23:59 UTC 运行时叠加 +132min 跨过 UTC 午夜触发次日配额重置。
+	let clock = Date.UTC(2026, 5, 1, 10, 0, 0);
 	let call = 0;
 	const { coord } = coordinator(state, {
 		now: () => clock,
@@ -224,7 +225,8 @@ test("BRD-027 coordinator：冷却与每日提案上限（R4 沿用反思节奏�
 
 test("BRD-027 coordinator：拒绝后不再重提；接受后入库且注入（AC-1）", async (t) => {
 	const { state, project } = fixture(t);
-	let clock = Date.now();
+	// 固定正午 UTC 时钟，避免在 21:48–23:59 UTC 运行时叠加 +132min 跨过 UTC 午夜触发次日配额重置。
+	let clock = Date.UTC(2026, 5, 1, 10, 0, 0);
 	const persistCalls: Array<{ projectRoot: string; chatKey: string; text: string }> = [];
 	const { coord, store, config } = coordinator(state, {
 		now: () => clock,

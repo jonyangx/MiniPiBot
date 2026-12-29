@@ -455,3 +455,85 @@ test("describe*Hit 与 matches* 同一判定语义（有判据 ⟺ 有命中，�
 		assert.equal(describeHardDenyHit(s, hardDeny) !== undefined, matchesHardDeny(s, hardDeny), s);
 	}
 });
+
+test("createBashTool wrapperHint: 已固化技能入口调用改道免审批（不调 reviewer/不出卡），敏感/硬拒仍先行", async () => {
+	const { createBashTool } = await import("../../tools/bash.ts");
+	const { solidifiedWrapperHint } = await import("../../tools/script-shell.ts");
+	let reviewed = 0;
+	let approved = 0;
+	const tool = createBashTool({
+		allowlist: [],
+		needsApprovalVerdict: true,
+		sensitivePatterns: [".env"],
+		hardDeny: ["mkfs*"],
+		wrapperHint: (cmd) => solidifiedWrapperHint(cmd, (name) => (name === "ease-cli" ? "solidified" : null)),
+		onMissReview: async () => { reviewed++; return { verdict: "ask", reason: "needs review" }; },
+		onNeedsApproval: async () => { approved++; return "APPROVAL_CARD"; },
+	});
+	const res = await tool.execute("c1", { command: "python3 /home/u/.minipibot/skills/ease-cli/scripts/cli.py task-list" }, undefined, undefined, undefined as never);
+	const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+	assert.match(text, /请改用工具 run_adopted_skill/);
+	assert.match(text, /skillName="ease-cli", args=\["task-list"\]/);
+	assert.equal(reviewed, 0, "改道不应消耗 auto-reviewer LLM 调用");
+	assert.equal(approved, 0, "改道不应触发审批卡");
+
+	// 敏感目标仍先行拒绝，不经改道绕过。
+	const sens = await tool.execute("c2", { command: "python3 /home/u/.minipibot/skills/ease-cli/scripts/cli.py .env" }, undefined, undefined, undefined as never);
+	const sensText = sens.content[0]?.type === "text" ? sens.content[0].text : "";
+	assert.match(sensText, /DENIED: 命令命中敏感目标/);
+
+	// 含引号/`$` 被 classifyCommand 判为 reject 时，同样给出改道或元字符指引。
+	const quoted = await tool.execute("c3", { command: 'python3 "$HOME/skills/ease-cli/scripts/cli.py" task-list' }, undefined, undefined, undefined as never);
+	const quotedText = quoted.content[0]?.type === "text" ? quoted.content[0].text : "";
+	assert.match(quotedText, /请改用工具 run_adopted_skill/);
+	const meta = await tool.execute("c4", { command: "ls $HOME/skills" }, undefined, undefined, undefined as never);
+	const metaText = meta.content[0]?.type === "text" ? meta.content[0].text : "";
+	assert.match(metaText, /不支持 shell 元字符或变量展开/);
+});
+
+test("createBashTool readonlyRoots / tilde / cwd anchor / executeRedirect 回归", async (t) => {
+	const { createBashTool, findDisallowedReadOnlyPath, hasTildePath } = await import("../../tools/bash.ts");
+	const { hostShellEnv } = await import("../../src/infra/platform.ts");
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-bash-roots-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(path.join(dir, "ok.txt"), "hello");
+
+	// hostShellEnv 注入 MINIPIBOT_STATE_DIR 与 HOME 同源。
+	const env = hostShellEnv(dir);
+	assert.equal(env.HOME, dir);
+	assert.equal(env.MINIPIBOT_STATE_DIR, process.env.MINIPIBOT_STATE_DIR ?? dir);
+
+	// 纯函数边界。
+	assert.equal(hasTildePath("ls ~"), true);
+	assert.equal(hasTildePath("ls ~/.minipibot/skills"), true);
+	assert.equal(hasTildePath("ls skills/a~b"), false);
+	assert.equal(findDisallowedReadOnlyPath("ls /root", [dir], dir), "/root");
+	assert.equal(findDisallowedReadOnlyPath(`ls ${dir}/ok.txt`, [dir], dir), undefined);
+	assert.equal(findDisallowedReadOnlyPath("ls ok.txt", [dir], dir), undefined);
+	assert.equal(findDisallowedReadOnlyPath("grep foo /opt/secret", [dir], dir), "/opt/secret");
+	assert.equal(findDisallowedReadOnlyPath("grep foo ok.txt", [dir], dir), undefined);
+	// /proc 精确白名单：系统统计允许，/proc/self/environ 与 /proc/1/root 拦截。
+	assert.equal(findDisallowedReadOnlyPath("cat /proc/meminfo", [dir], dir), undefined);
+	assert.equal(findDisallowedReadOnlyPath("cat /proc/self/environ", [dir], dir), "/proc/self/environ");
+	assert.equal(findDisallowedReadOnlyPath("ls /proc/1/root", [dir], dir), "/proc/1/root");
+
+	const tool = createBashTool({
+		allowlist: [],
+		cwd: dir,
+		readonlyRoots: () => [dir],
+		needsApprovalVerdict: true,
+		wrapperHint: (cmd) => cmd.includes("skills/demo/scripts/cli.py")
+			? { kind: "redirect", skill: "demo", args: ["status"], text: "redirect" }
+			: null,
+		executeRedirect: async (skill, args) => `DIRECT:${skill}:${args.join(",")}`,
+		onNeedsApproval: async () => "APPROVAL_CARD",
+	});
+	const exec = (cmd: string) => tool.execute("t", { command: cmd }, undefined, undefined, undefined as never)
+		.then((r) => (r.content[0]?.type === "text" ? r.content[0].text : ""));
+
+	assert.match(await exec("ls /root"), /只读免审路径越界/);
+	assert.match(await exec("ls ~/.minipibot/skills"), /不会展开 `~`/);
+	assert.match(await exec("cat ok.txt"), /hello/);
+	assert.match(await exec("cat missing-file.txt"), new RegExp(`当前工作目录：${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+	assert.equal(await exec("python3 skills/demo/scripts/cli.py status"), "DIRECT:demo:status");
+});

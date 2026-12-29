@@ -9,7 +9,7 @@ import type { DoctorCheck } from "./doctor-types.ts";
 /** BRD-008 AC-1 / FR-5 / FR-8：--tools 诊断矩阵（工具目录、执行后端披露、MCP 段校验）。 */
 export async function toolsDoctorChecks(config: AppConfig): Promise<DoctorCheck[]> {
 	const checks: DoctorCheck[] = [];
-	const catalog = sharedToolCatalog();
+	const catalog = sharedToolCatalog(config.stateDir);
 	const rows = catalog.diagnostics({ entry: "doctor", subject: "operator", botId: "local" });
 	const unavailable = rows.filter((row) => row.status !== "available" && row.status !== "factory_only");
 	const lines = rows.map((row) =>

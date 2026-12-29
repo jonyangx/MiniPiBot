@@ -6,6 +6,7 @@ import type { AppConfig } from "../config/config.ts";
 import { TaskPerformance, sampleText, type ShellTaskEvidence, type TaskRun } from "../ops/task-performance.ts";
 import { credentialLike, normalizeText } from "./memory-candidates.ts";
 import { isAdoptedSkill, type SkillProposal } from "./skill-reflection.ts";
+import { SkillVersionStore } from "./skill-versions.ts";
 import { ICON } from "./ui.ts";
 import type { ShellTaskRecord, ShellTaskOutcome } from "./shell-task.ts";
 
@@ -268,11 +269,18 @@ export class ShellTaskReflection {
 		const suggestions = state.suggestions.filter((s) => s.chatKey === chatKey);
 		const pending: string[] = [];
 		const adopted: string[] = [];
+		let activeSkillNames = new Set<string>();
+		try {
+			const activeVersions = await new SkillVersionStore(this.stateDir).list(chatKey);
+			activeSkillNames = new Set(activeVersions.map((v) => v.name));
+		} catch { /* 版本库读取失败回退旧表 */ }
 		for (const s of suggestions.slice().reverse()) {
-			if (s.kind === "skill" && s.skillName && isAdoptedSkill(this.deps.config, s.skillName)) {
+			if (s.kind === "skill" && s.skillName && (activeSkillNames.has(s.skillName) || isAdoptedSkill(this.deps.config, s.skillName))) {
 				adopted.push(`「${s.skillName}」（${new Date(s.at).toISOString().slice(0, 10)} 采纳建议）`);
+			} else if (s.kind === "skill") {
+				pending.push(`Skill 提案「${s.title}」（${new Date(s.at).toISOString().slice(0, 10)}；处理：/skill adopt|skip|never）`);
 			} else {
-				pending.push(`${s.kind === "skill" ? "Skill 提案" : "运维建议"}「${s.title}」（${new Date(s.at).toISOString().slice(0, 10)}；处理：/skill adopt|skip|never）`);
+				pending.push(`运维建议「${s.title}」（${new Date(s.at).toISOString().slice(0, 10)}）`);
 			}
 		}
 		lines.push(pending.length ? `待决建议：\n${pending.map((p) => `- ${p}`).join("\n")}` : "待决建议：无");
