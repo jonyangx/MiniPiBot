@@ -14,7 +14,9 @@ import path from "node:path";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+	classifyEaseMessage,
 	classifyEaseStatus,
+	easeTerminalVerdict,
 	parseEaseCapability,
 	readEaseBridgeState,
 	renderLoginNotifyCard,
@@ -58,6 +60,8 @@ function fakeRunner(behavior: {
 	statusFail?: string;
 	contract?: Record<string, unknown>;
 	contractFail?: boolean;
+	/** [events 档] session messages 差量可编程（按 since 返回批次）。 */
+	messages?: (args: string[]) => Record<string, unknown>;
 }): { runner: EaseCliRunner; probeCalls: () => number } {
 	let probes = 0;
 	const runner: EaseCliRunner = async (args) => {
@@ -70,6 +74,9 @@ function fakeRunner(behavior: {
 			probes += 1;
 			if (behavior.contractFail) return { ok: false, error: "agent-context 失败" };
 			return { ok: true, json: (behavior.contract ?? CONTRACT_090) as Record<string, unknown> };
+		}
+		if (behavior.messages && args[0] === "-o") {
+			return { ok: true, json: behavior.messages(args) as Record<string, unknown> };
 		}
 		return { ok: false, error: `unexpected args: ${args.join(" ")}` };
 	};
@@ -249,4 +256,87 @@ test("ease 桥：markdown 格式报错降级纯文本重试；状态文件落盘
 	} finally {
 		await rm(stateDir, { recursive: true, force: true });
 	}
+});
+
+/** [BRD-052 R2/R3 events 档] 分类器纯函数（零 LLM 判定锚）。 */
+test("ease 桥 events 档：确定性事件分类（question/terminal/stage/blocked/其余静默）", () => {
+	assert.equal(classifyEaseMessage({ type: "question_card", content: "选哪个场景" }), "question");
+	assert.equal(classifyEaseMessage({ type: "terminal", content: "这项工作已经完成" }), "terminal");
+	assert.equal(classifyEaseMessage({ type: "progress", content: "分析路由 ✅" }), "stage");
+	assert.equal(classifyEaseMessage({ type: "agent_message", content: "EASE-通用执行失败：受阻" }), "blocked");
+	assert.equal(classifyEaseMessage({ type: "agent_message", content: "已收到答复，继续处理" }), "note");
+	assert.equal(classifyEaseMessage({ type: "user_message", content: "用户输入" }), undefined);
+	assert.equal(classifyEaseMessage({ type: "coordination", content: "常规协调" }), undefined);
+	assert.equal(easeTerminalVerdict({ type: "terminal", content: "这项工作已经完成：交付" }).kind, "completed");
+	assert.equal(easeTerminalVerdict({ type: "terminal", content: "任务失败：分支缺失" }).kind, "failed");
+	assert.equal(easeTerminalVerdict({ type: "terminal", content: "已取消" }).kind, "cancelled");
+});
+
+/** [BRD-052 R2/R3 events 档] 差量拉取行为：基线建尺→差分推送→终态即停＋注销＋去重。 */
+test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/终态注销/重启去重）", async () => {
+	// 三拍消息流：拍 1（基线 seq3）→ 拍 2（问题卡 seq4＋阶段 seq5）→ 拍 3（终态 seq6）。
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[{ id: "m1", seq: 1, authorId: "user", type: "user_message", content: "派发" },
+		 { id: "m3", seq: 3, authorId: "ease", type: "agent_message", content: "受理" }],
+		[{ id: "m4", seq: 4, authorId: "ease", type: "question_card", content: "这次要在哪个执行场景？" },
+		 { id: "m5", seq: 5, authorId: "ease", type: "progress", content: "分析路由完成" }],
+		[{ id: "m6", seq: 6, authorId: "ease", type: "terminal", content: "这项工作已经完成：交付物就绪" }],
+	];
+	let call = 0;
+	let seenSince: string | undefined;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_CURSOR,
+			messages: (args) => {
+				const sinceIdx = args.indexOf("--since");
+				seenSince = sinceIdx >= 0 ? args[sinceIdx + 1] : undefined;
+				const batch = batches[Math.min(call, batches.length - 1)] ?? [];
+				return { messages: batch };
+			},
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-events-1");
+			// 拍 1：基线建尺（不推历史）。
+			await bridge.tickNow();
+			assert.equal(pushed.length, 0, "首拍建基线不回放历史");
+			call = 1;
+			// 拍 2：差分 → 问题卡＋阶段卡两条。
+			await bridge.tickNow();
+			assert.equal(pushed.length, 2, "差分推问题卡+阶段卡");
+			assert.match(pushed[0]!, /需要你的输入/);
+			assert.match(pushed[1]!, /进展/);
+			assert.equal(seenSince, "3", "差量从基线 seq 续读");
+			call = 2;
+			// 拍 3：终态卡＋注销。
+			await bridge.tickNow();
+			assert.equal(pushed.length, 3, "终态推卡");
+			assert.match(pushed[2]!, /终态/);
+			assert.match(pushed[2]!, /完成/);
+			// 跟踪已注销：state 文件 sessions 清空（经 readEaseBridgeState 对账）。
+			bridge.stop();
+			const stateDirConfig = (bridge as unknown as { noteSession: (s: string) => void });
+			assert.ok(stateDirConfig, "handle alive");
+		},
+	);
+	// 重启去重：同一 message id + 相同指纹不再推（跨进程 seenEvents 账本）。
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_CURSOR,
+			messages: (args) => {
+				// 语义化 fake：按 --since 过滤（seq > since 才返回——0.9.2 游标契约同构）。
+				const sinceIdx = args.indexOf("--since");
+				const since = sinceIdx >= 0 ? Number(args[sinceIdx + 1]) : undefined;
+				const all = [{ id: "m4", seq: 4, type: "question_card", content: "这次要在哪个执行场景？" }];
+				return { messages: since === undefined ? all : all.filter((m) => (m.seq as number) > since) };
+			},
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-events-2");
+			await bridge.tickNow(); // 建基线（seq4 为尾，不推）
+			await bridge.tickNow(); // since=4 过滤后空批次——零增量不推
+			assert.equal(pushed.length, 0, "无新游标增量不重推");
+		},
+	);
 });

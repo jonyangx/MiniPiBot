@@ -70,6 +70,10 @@ export interface EaseBridgeState {
 	loginNotifyFails?: number;
 	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
 	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string }>;
+	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
+	cursors?: Record<string, number>;
+	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
+	seenEvents?: Record<string, string>;
 	capability?: EaseCapability;
 	diag?: EaseBridgeDiag;
 }
@@ -190,6 +194,50 @@ export function parseEaseCapability(json: Record<string, unknown> | undefined): 
 function quietKind(error: string): "cli-missing" | "runtime-unavailable" {
 	if (error.includes("未找到 ease-cli") || error.includes("候选探测全失败")) return "cli-missing";
 	return "runtime-unavailable";
+}
+
+/**
+ * [BRD-052 R3 events 档] 确定性事件分类（零 LLM——全部依 session messages 结构化字段）。
+ * 分类依据（0.9.2 实测字段）：type（user_message/agent_message/question_card/progress/terminal/
+ * coordination…）、authorId、content 首行关键词。四类推送＋其余静默：
+ * - question_card → 问题提醒卡（答复经既有 task answer/choose 通道，桥绝不代答）；
+ * - terminal（终态）→ 终态卡＋跟踪注销（终态即停）；
+ * - progress（阶段推进）→ 轻量阶段卡（仅最新一条/轮，中间态差分可跳）；
+ * - agent_message 含「失败/受阻/阻断」→ 阻塞卡（有界频次）。
+ */
+export type EaseEventKind = "question" | "terminal" | "stage" | "blocked" | "note";
+
+export interface EaseSessionMessage {
+	id?: string;
+	seq?: number;
+	authorId?: string;
+	type?: string;
+	content?: string;
+	createdAt?: string;
+}
+
+export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind | undefined {
+	const type = (message.type ?? "").toLowerCase();
+	if (type === "question_card") return "question";
+	if (type === "terminal") return "terminal";
+	if (type === "progress") return "stage";
+	if (type === "agent_message" || type === "coordination") {
+		const text = (message.content ?? "").slice(0, 400);
+		if (/失败|受阻|阻断|卡住|异常/.test(text)) return "blocked";
+		if (/已收到答复|继续处理|重新组织/.test(text)) return "note";
+		return undefined;
+	}
+	// user_message / 其余类型不推（用户自己的动作与平台过程性消息）。
+	return undefined;
+}
+
+/** 终态判定（terminal 消息 content 前缀）——决定跟踪注销与卡片文案。 */
+export function easeTerminalVerdict(message: EaseSessionMessage): { kind: "completed" | "failed" | "cancelled" | "other"; title: string } {
+	const text = (message.content ?? "").trim();
+	if (/^这项工作已经完成|已完成|✅/.test(text)) return { kind: "completed", title: clipLine(text, 80) };
+	if (/失败|受阻|阻断/.test(text)) return { kind: "failed", title: clipLine(text, 120) };
+	if (/已取消|取消/.test(text)) return { kind: "cancelled", title: clipLine(text, 80) };
+	return { kind: "other", title: clipLine(text, 80) };
 }
 
 /** 登录提醒卡（WeCom markdown 纪律：不用反引号/空行，命令用「」纯文本）。 */
@@ -322,6 +370,8 @@ export function startEaseBridge(opts: {
 				} else if (flipped) {
 					writeState();
 				}
+				// [BRD-052 R2/R3 events 档] healthy 且 cursorMode 且有跟踪会话 → 差量拉取＋分类推送。
+				await drainTrackedSessions();
 				return;
 			}
 			if (easeState === "recovering") {
@@ -339,6 +389,96 @@ export function startEaseBridge(opts: {
 			}
 		} catch (err) {
 			log.warn("[ease-bridge] tick 异常:", (err as Error).message);
+		}
+	};
+
+	/**
+	 * [BRD-052 R2/R3 events 档] 差量拉取＋确定性分类推送（tick 内联，healthy 前置）。
+	 * - 每个跟踪会话：session messages --since <cursor> --limit 50（0.9.2 游标语义实测）；
+	 * - 基线化：无游标的首拍只建基线（不回放历史——baselined 纪律，orca 桥同款）；
+	 * - 分类（classifyEaseMessage 零 LLM）：question→问题卡／terminal→终态卡＋注销／
+	 *   stage→阶段卡／blocked→阻塞卡；其余静默。去重账本 seenEvents 防重启重推；
+	 * - 终态即停（EM-094 C1）：terminal 注销该会话跟踪（终态后不再拉）；跟踪表清空回纯 monitor。
+	 */
+	const drainTrackedSessions = async (): Promise<void> => {
+		if (!state.capability?.cursorMode) return;
+		const tracked = state.sessions ?? [];
+		if (tracked.length === 0) return;
+		let stateDirty = false;
+		for (const entry of [...tracked]) {
+			const sessionId = entry.sessionId;
+			try {
+				const cursor = state.cursors?.[sessionId];
+				const args = ["-o", "json", "session", "messages", "--session-id", sessionId, "--limit", "50",
+					...(cursor !== undefined ? ["--since", String(cursor)] : [])];
+				const res = await run(args);
+				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
+				const messages = res.json.messages as EaseSessionMessage[];
+				if (cursor === undefined) {
+					// 首拍建基线：只记尾 seq 不推历史（重启后游标丢失同口径）。
+					const lastSeq = messages.at(-1)?.seq;
+					if (typeof lastSeq === "number") {
+						(state.cursors ?? (state.cursors = {}))[sessionId] = lastSeq;
+						stateDirty = true;
+					}
+					continue;
+				}
+				const pushTargets = entry.chatKey ? undefined : undefined; // 推送目标经 notifyChatid 全局（会话级定向后续期）
+				for (const message of messages) {
+					const kind = classifyEaseMessage(message);
+					if (!kind) continue;
+					const messageId = message.id ?? `${sessionId}:${message.seq ?? "?"}`;
+					const fingerprint = easeEventFingerprint(sessionId, (message.content ?? "").slice(0, 200));
+					if (state.seenEvents?.[messageId] === fingerprint) continue;
+					((state.seenEvents ?? (state.seenEvents = {}))[messageId] = fingerprint);
+					stateDirty = true;
+					await pushEaseEventCard(kind, message, sessionId);
+				}
+				const lastSeq = messages.at(-1)?.seq;
+				if (typeof lastSeq === "number" && lastSeq > cursor) {
+					state.cursors![sessionId] = lastSeq;
+					stateDirty = true;
+				}
+				// 终态即停：terminal 出现即注销跟踪。
+				if (messages.some((m) => classifyEaseMessage(m) === "terminal")) {
+					state.sessions = (state.sessions ?? []).filter((s) => s.sessionId !== sessionId);
+					delete state.cursors?.[sessionId];
+					stateDirty = true;
+					log.info("[ease-bridge] 会话终态，跟踪注销", { sessionId: sessionId.slice(0, 8) });
+				}
+			} catch (err) {
+				log.debug("[ease-bridge] 差量拉取异常（单会话隔离）:", (err as Error).message);
+			}
+		}
+		// 去重账本有界（最近 200 条）。
+		const seen = state.seenEvents;
+		if (seen && Object.keys(seen).length > 200) {
+			for (const key of Object.keys(seen).slice(0, Object.keys(seen).length - 200)) delete seen[key];
+			stateDirty = true;
+		}
+		if (stateDirty) writeState();
+	};
+
+	/** [BRD-052 R3] 事件卡渲染（markdown 纪律与登录卡同源；失败重试有界沿 pushCard 链）。 */
+	const pushEaseEventCard = async (kind: EaseEventKind, message: EaseSessionMessage, sessionId: string): Promise<void> => {
+		const text = redactText((message.content ?? "").trim());
+		const short = sessionId.slice(0, 8);
+		if (kind === "question") {
+			await pushCard(`${ICON.alert} **${channelTag("ease")} 任务需要你的输入**（会话 ${short}）\n${clipLine(text, 300)}\n回复场景名/选项内容，或在聊天中让 bot 经「task answer」答复（审批链）。`);
+			return;
+		}
+		if (kind === "terminal") {
+			const verdict = easeTerminalVerdict(message);
+			const icon = verdict.kind === "completed" ? ICON.ok : verdict.kind === "failed" ? ICON.warn : ICON.stop;
+			await pushCard(`${icon} **${channelTag("ease")} 任务终态**（${verdict.kind}，会话 ${short}）\n${verdict.title}\n本会话盯守已停止（终态即停）。`);
+			return;
+		}
+		if (kind === "stage") {
+			await pushCard(`${ICON.info} **${channelTag("ease")} 进展**（会话 ${short}）\n${clipLine(text, 200)}`);
+			return;
+		}
+		if (kind === "blocked") {
+			await pushCard(`${ICON.warn} **${channelTag("ease")} 任务受阻**（会话 ${short}）\n${clipLine(text, 200)}`);
 		}
 	};
 
