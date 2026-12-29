@@ -31,7 +31,11 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 | `["status"]`（或 `["status","--json"]`） | `ease-cli status`（就绪探针） |
 | `["whoami"]` | `ease-cli whoami` |
 | `["chat-status"]` | `ease-cli chat status`（Lynes 连接检查） |
+| `["chat-agent-list","--ready-only"]` | `ease-cli chat agent list --ready-only`（Lynes 成员就绪面——派工前核验） |
+| `["chat-agent-connectors"]` | `ease-cli chat agent connectors`（Lynes 连接器） |
 | `["project-list","--project","<名>"]` | `ease-cli project list` |
+| `["project-members","--project","<名>"]` | `ease-cli project members`（项目可用成员——team list 的 0.9.2 替代） |
+| `["project-sessions","--project","<名>"]` | `ease-cli project sessions`（项目会话编号/标题） |
 | `["session-list"]` | `ease-cli session list`（会话编号、项目和标题——序号来源） |
 | `["session-get","<id>"]` | `ease-cli session get --session-id <id>`（详情/进度/问题卡） |
 | `["session-messages","<id>","--limit","20"]` | `ease-cli session messages --session-id <id>` |
