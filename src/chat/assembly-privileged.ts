@@ -20,12 +20,13 @@ import type { ApprovalGate } from "./approval.ts";
 import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
 import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
+import type { SkillVersion } from "./skill-versions.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createOrcaExecTool } from "../../tools/orca-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
-import { createRunAdoptedSkillTool, createScriptShellTool, solidifiedWrapperHint } from "../../tools/script-shell.ts";
+import { createRunAdoptedSkillTool, createScriptShellTool, executeAdoptedSkill, solidifiedWrapperHint, type AdoptedSkillOptions } from "../../tools/script-shell.ts";
 import { createShellTaskTool, ShellTaskRunner, type ShellTaskStore } from "./shell-task.ts";
 import { type CodingBashGate, type PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { type ExecutionSnapshot, codingEntryGate } from "../../tools/coding-backend.ts";
@@ -391,7 +392,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				script,
 				(name) => {
 					const resolved = resolveExecutableSkillScriptEntry(config, name);
-					if (resolved) return { state: "solidified", entry: resolved.entry };
+					if (resolved?.authorization === "solidified") return { state: "solidified", entry: resolved.entry, skillRoot: resolved.skillRoot };
 					const issue = skillAuthorizationIssue(config, name);
 					if (issue === "package-drift" || issue === "entry-drift") return { state: "drift", issue };
 					return hasInstalledScriptEntry(config, name) ? "installed" : null;
@@ -403,10 +404,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					return target ? target.name : null;
 				},
 			);
-			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。
-			// 敏感/硬拒扫描仍生效（不免除），注入范围与 run_shell_script 相同。
-			// 先构造以便 bash/run_shell_script 纯包装 redirect 透明委派同一执行链（tools 数组顺序不变）。
-			const runAdoptedSkillTool = createRunAdoptedSkillTool({
+			// 固定入口及三个 shell 工具共用授权复查、参数校验、执行和验收。
+			const skillOptions: AdoptedSkillOptions<SkillVersion> = {
 				tmpDir: config.tmpDir,
 				cwd: config.stateDir,
 				timeoutMs: config.turnTimeoutMs,
@@ -421,21 +420,11 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
-			});
-			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal): Promise<string | null> => {
-				const resolved = resolveExecutableSkillScriptEntry(config, skill);
-				if (!resolved || resolved.authorization !== "solidified") return null;
-				if (resolved.entry.kind === "shell" && args.length > 0) return null;
-				const result = await runAdoptedSkillTool.execute(
-					`redirect-${skill}`,
-					resolved.entry.kind === "python" ? { skillName: skill, args: [...args] } : { skillName: skill },
-					signal,
-					undefined,
-					undefined as never,
-				);
-				const first = result.content[0];
-				return first?.type === "text" ? first.text : null;
 			};
+			const runSkill = (skillName: string, args: readonly string[], signal?: AbortSignal) =>
+				executeAdoptedSkill(skillOptions, { skillName, args }, signal, true);
+			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal) =>
+				(await runSkill(skill, args, signal)).text;
 			if (index >= 0) tools[index] = createBashTool({
 				get allowlist() { return config.bashAllowlist; },
 				cwd: config.stateDir,
@@ -477,11 +466,13 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
 				),
 			}));
-			tools.push(runAdoptedSkillTool);
+			tools.push(createRunAdoptedSkillTool(skillOptions));
 			// BRD-028：Shell 任务执行与验收（结构化多步提交 + 任务 ID 关联事实 + 检查验收）。
 			// 注入面与 run_shell_script 相同（审批模式管理员单聊）；审批对账全局单点在 serve-approval。
 			if (opts.shellTaskStore) {
 				const runner = new ShellTaskRunner({
+					wrapperHint: skillWrapperHint,
+					runSkill,
 					gate: {
 						requestAndWaitCommand: (command, why, signal) => {
 							let resumeTimeouts: (() => void) | undefined;

@@ -804,7 +804,7 @@ test("solidifiedWrapperHint: Python 短参数/env -u/2>&1/VAR+cd/drift/cliResolv
 
 	// 5) drift 态给出 --refresh 引导（不误报未固化）。
 	const driftHint = solidifiedWrapperHint("python3 skills/ease-cli/scripts/cli.py status", () => ({ state: "drift", issue: "package-drift" }));
-	assert.equal(driftHint?.kind, "hint");
+	assert.equal(driftHint?.kind, "blocked");
 	assert.match(driftHint!.text, /--refresh/);
 
 	// 6) cliResolve 裸命令名仅返回 hint（避免误拦变更类审批）。

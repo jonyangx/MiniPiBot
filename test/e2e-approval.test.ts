@@ -19,6 +19,7 @@ import { MountAuthority, loadSandboxConfig, type CodingSandbox } from "../tools/
 import type { CommandContext } from "../src/chat/commands.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { ChatRouter } from "../src/chat/router.ts";
+import { ShellTaskStore } from "../src/chat/shell-task.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
 import { readAdoptedScript, resolveExecutableSkillScriptEntry, SkillReflection, solidifyInstalledSkill } from "../src/chat/skill-reflection.ts";
 import { platformId, scriptFileExt } from "../src/infra/platform.ts";
@@ -312,6 +313,68 @@ test("e2e: 复杂轮轨迹反思——真实 agent 循环工具调用 ≥ 阈值
 		assert.match(notified[0]!.text, /trace-review-skill/);
 		assert.match(notified[0]!.text, /\/skill adopt/);
 	} finally { await router.disposeAll(); }
+});
+
+test("e2e: 固化入口在 shell_task、单命令、脚本中共用授权，保留参数和验收事实", async (t) => {
+	if (!(await promisify(execFile)("python3", ["--version"]).then(() => true, () => false))) return t.skip("需要 python3");
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-solidified-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const key = "bot:u:admin";
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const root = path.join(dir, "skills", "ease-cli");
+	mkdirSync(path.join(root, "scripts"), { recursive: true });
+	writeFileSync(path.join(root, "SKILL.md"), "---\nname: ease-cli\ndescription: 查询\n---\n");
+	const entry = path.join(root, "scripts", "cli.py");
+	writeFileSync(entry, "import sys, json\nprint(json.dumps(sys.argv[1:]))\n");
+	const preview = solidifyInstalledSkill(config, "ease-cli");
+	solidifyInstalledSkill(config, "ease-cli", { expectedHash: preview.scriptHash, authorizedBy: key });
+	const cards: string[] = [];
+	const gate = new ApprovalGate({
+		stateDir: dir, isAllowed: () => true, execute: async () => "unexpected",
+		executeScript: async () => "unexpected",
+		push: async (_key, text) => { cards.push(text); },
+	});
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const store = new ShellTaskStore(dir);
+	const resource = await createChatResource(config, runtime, {
+		key, meta, trust: "admin", toolset: buildChatToolset(config), approvalGate: gate, shellTaskStore: store,
+	});
+	try {
+		const tools = (resource.session as AgentSession).agent.state.tools;
+		const call = async (name: string, params: Record<string, unknown>) => {
+			const tool = tools.find((item) => item.name === name)!;
+			const result = await tool.execute("id", params, undefined, undefined);
+			return result.content[0]?.type === "text" ? result.content[0].text : "";
+		};
+		const cmd = "python3 skills/ease-cli/scripts/cli.py";
+		const result = await call("shell_task", {
+			kind: "mutation", goal: "查询并核对输出",
+			steps: [
+				{ script: `${cmd} status`, check: { kind: "output-contains", text: "status" } },
+				{ command: "ease-cli task list --json", dependsOn: ["s1"], check: { kind: "output-contains", text: "task-list" } },
+			],
+		});
+		assert.equal(cards.length, 0, result);
+		assert.match(result, /已验证/);
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli status" }), /\["status"\]/);
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli task detail --session-id 42 --json" }), /\["task-detail", "42", "--json"\]/);
+		assert.match(await call("run_shell_script", { script: `python3 "$HOME/skills/ease-cli/scripts/cli.py" "a  b" ""` }), /\["a  b", ""\]/);
+		assert.match(await call("run_shell_script", { script: 'SKILL_DIR="$HOME/skills/ease-cli"\npython3 "$SKILL_DIR/scripts/cli.py" status' }), /\["status"\]/);
+		assert.match(await call("run_shell_script", { script: `export MPB_TEMP_OVERRIDE=1\n${cmd} status` }), /临时环境设置/);
+		assert.match(await call("run_shell_script", { script: "python3 /other/skills/ease-cli/scripts/cli.py status" }), /入口路径与固化目录不一致/);
+		assert.match(await call("shell_task", {
+			kind: "mutation", goal: "验收只能依据实际输出",
+			steps: [{ command: `${cmd} status`, check: { kind: "output-contains", text: "脚本已执行完成" } }],
+		}), /验收失败/);
+		writeFileSync(path.join(root, "scripts", "extra.py"), "print('drift')\n");
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli status" }), /--refresh/);
+		assert.match(await call("run_shell_script", { script: `${cmd} status` }), /--refresh/);
+		assert.equal(cards.length, 0);
+		assert.match(await call("run_whitelisted_command", { command: "ease-cli task cancel 42" }), /\/approve/);
+		assert.equal(cards.length, 1);
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 
 test("e2e: run_adopted_skill 免审批全链路：采纳（含围栏草稿）→ 哈希绑定 → 管理员会话直接执行", async (t) => {

@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifierPlatform, classifyCommand, matchesReadOnly, type ClassifierPlatform } from "../../tools/bash.ts";
-import { classifyScript, type ShellScriptResult } from "../../tools/script-shell.ts";
+import { classifierPlatform, classifyCommand, commandWrapperHint, matchesReadOnly, type ClassifierPlatform } from "../../tools/bash.ts";
+import { classifyScript, type ShellScriptResult, type SolidifiedWrapperHint } from "../../tools/script-shell.ts";
 import { launchValidatedCommand, type LaunchCommandResult } from "../../tools/shell-launcher.ts";
 import type { WaitOutcome } from "./approval-cards.ts";
 import { writeJsonDurable } from "../config/durable-write.ts";
@@ -283,6 +283,8 @@ export interface ShellTaskGate {
 
 export interface ShellTaskHooks {
 	gate?: ShellTaskGate;
+	wrapperHint?: (content: string) => SolidifiedWrapperHint | null;
+	runSkill?: (skill: string, args: readonly string[], signal?: AbortSignal) => Promise<ShellScriptResult>;
 	/** 敏感/硬拒/白名单门禁输入。 */
 	guards: { allowlist: string[]; sensitivePatterns: string[]; hardDeny: string[] };
 	cwd: string;
@@ -463,7 +465,7 @@ export class ShellTaskRunner {
 			if (!step.dependsOn.every((d) => done.has(d))) continue; // 依赖未就绪（含等待审批）——本轮不推进
 			const terminal = step.kind === "command"
 				? await this.runCommandStep(record, step, signal)
-				: await this.runScriptStep(record, step);
+				: await this.runScriptStep(record, step, signal);
 			if (terminal === "awaiting") return; // 审批卡已出：任务挂起，回调续结算
 			if (terminal === "ok") {
 				done.add(step.id);
@@ -480,11 +482,35 @@ export class ShellTaskRunner {
 					if (retry === "ok") { done.add(step.id); failed.delete(step.id); continue; }
 					if (retry !== "timeout") continue; // 重试后故障形态变化 → 交由终态判定
 				}
-				settleOutcome(record, "步骤超时终止（只读步骤自动重试一次仍超时）；有副作用的尝试失败或中断后请先核对现场，未确认前不自动续写。");
+				settleOutcome(record, "步骤超时终止；有副作用的尝试失败或中断后请先核对现场，未确认前不自动续写。");
 				return;
 			}
 			// failed：继续推进后续步骤（依赖该步的会被跳过）。
 		}
+	}
+
+	private async runSkillStep(
+		record: ShellTaskRecord, step: ShellStepRecord, hint: Exclude<SolidifiedWrapperHint, { kind: "hint" }>, signal?: AbortSignal,
+	) {
+		if (hint.kind === "blocked") {
+			step.attempts.push({ at: Date.now(), launched: false, terminal: "launch_failed" });
+			step.status = "failed";
+			step.skipReason = hint.text;
+			return "failed" as const;
+		}
+		log.warn("[script] wrapper-redirected", { channel: "shell_task", skill: hint.skill });
+		const result = await this.hooks.runSkill!(hint.skill, hint.args ?? [], signal);
+		const attempt: ShellAttemptRecord = {
+			at: Date.now(), launched: result.status !== "rejected", exitCode: result.exitCode,
+			terminal: terminalFromScript(result), truncated: result.truncated,
+		};
+		if (result.status === "rejected" || result.status === "failed") {
+			step.attempts.push(attempt);
+			step.status = "failed";
+			step.skipReason = result.status === "rejected" ? "固定入口授权或参数校验未通过" : "固定入口执行或验收失败";
+			return "failed" as const;
+		}
+		return this.finishCommandAttempt(record, step, attempt, result.output);
 	}
 
 	private async runCommandStep(
@@ -493,6 +519,10 @@ export class ShellTaskRunner {
 		signal?: AbortSignal,
 	): Promise<"ok" | "failed" | "awaiting" | "timeout"> {
 		const verdict = this.classify(step.content);
+		if (record.kind === "mutation" && this.hooks.runSkill && verdict !== "reject-harddeny" && verdict !== "reject-sensitive") {
+			const hint = commandWrapperHint(step.content, this.hooks.wrapperHint, this.platform(), this.hooks.guards);
+			if (hint && hint.kind !== "hint") return this.runSkillStep(record, step, hint, signal);
+		}
 		if (verdict === "reject-harddeny" || verdict === "reject-sensitive" || verdict === "reject") {
 			// R2：硬拒/敏感/元字符拒绝后禁止换工具、拆段或改写重试——终态并明示。
 			// 无审批通道且非白名单（fail-closed 拒）时给出准确原因，不冒充安全拒绝。
@@ -615,7 +645,7 @@ export class ShellTaskRunner {
 	}
 
 	/** 脚本步：审批卡（异步）→ 宿主执行 → test 回调结算（事实经同一任务 ID 关联）。 */
-	private async runScriptStep(record: ShellTaskRecord, step: ShellStepRecord): Promise<"ok" | "failed" | "awaiting"> {
+	private async runScriptStep(record: ShellTaskRecord, step: ShellStepRecord, signal?: AbortSignal): Promise<"ok" | "failed" | "awaiting" | "timeout"> {
 		const verdict = classifyScript(step.content, {
 			sensitivePatterns: this.hooks.guards.sensitivePatterns,
 			hardDeny: this.hooks.guards.hardDeny,
@@ -626,6 +656,8 @@ export class ShellTaskRunner {
 			step.skipReason = "脚本门禁拒绝（硬拒/敏感/超长），不可经审批放行";
 			return "failed";
 		}
+		const hint = this.hooks.wrapperHint?.(step.content);
+		if (hint && hint.kind !== "hint" && this.hooks.runSkill) return this.runSkillStep(record, step, hint, signal);
 		const gate = this.hooks.gate;
 		if (!gate) {
 			step.attempts.push({ at: Date.now(), launched: false, terminal: "launch_failed" });
@@ -717,7 +749,7 @@ export function createShellTaskTool(opts: { runner: ShellTaskRunner; chatKey: st
 	return {
 		name: "shell_task",
 		label: "Run shell task with verification",
-		description: "Submit a structured multi-step shell task with a goal, dependency-ordered steps and pre-declared acceptance checks. Read-only diagnosis steps run directly; mutation commands and scripts require user approval. The host records every attempt (exit codes, termination reasons, checks) under a task ID and reports a conclusion — never claim success from output text alone.",
+		description: "Submit a structured multi-step shell task with a goal, dependency-ordered steps and pre-declared acceptance checks. Read-only diagnosis steps and authorized fixed skill calls run directly. Other mutation commands and scripts follow the approval policy. The host records every attempt (exit codes, termination reasons, checks) under a task ID and reports a conclusion — never claim success from output text alone.",
 		promptGuidelines: [
 			"简单查询直接用 run_whitelisted_command 的最小只读检查；诊断请求止于结论——后续变更必须有用户明确请求。",
 			"多步任务用 shell_task：goal 写清目标与验收口径；步骤声明 dependsOn 与 check（变更步配 verifyCommand 只读复核）。诊断任务（kind=diagnosis）只接受内置只读命令。",
