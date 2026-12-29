@@ -7,14 +7,18 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   ease_support.py  —— 常量、值位白名单校验（token_problem/parse_tokens/int_flag_problem）、二进制解析
   ease_commands.py —— USAGE、只读子命令构造器（BUILDERS 派发表）、task-list 三要素裁剪
 
-子命令（0.9.0 只读命令面，只构造 ease-cli 的只读查询命令词，参数经白名单校验后直跑）：
+子命令（0.9.2 只读命令面，只构造 ease-cli 的只读查询命令词，参数经白名单校验后直跑）：
   status [--json] / whoami / chat-status
   project-list [--project <名>] [--json]
   session-list [--project <名>] [--json] / session-get <id> [--json]
-  session-messages <id> [--limit n] [--json]
+  session-messages <id> [--since n] [--limit n] [--json]（--since 差量游标，取响应
+            nextAfterSeq 作下轮 --since 续读——events 桥断点续读依赖）
   task-list [--session-id <编号>] [--project <名>] [--full]（默认只输出「序号 | 标题 | 状态」
             三要素行——用户定则：列表不贴全量 JSON，详情用 task-detail <序号> 另查）
   task-detail <id> [--json] / task-progress <id>
+  task-watch <id> [--timeout <秒>]（0.9.2 有界等待任务终态：终态 exit 0／超时 exit 3，
+            默认 96 秒；退出码原样透传）
+  task-tree [--session-id <编号>]（0.9.2 委派组子任务树：组→子任务，含 lane 标记）
   task-messages <id> [--limit n] [--json]
   repo-find <系统名> / issue-recent --assignee <名> [--days n] / dpms <编号> [--plan] [--json]
   help
@@ -26,18 +30,22 @@ init、/login、/logout、choose、ask 一律不可达，必须走 bash 审批�
 开放任意命令透传即绕过审批语义（与 orca cli.py 同款边界，BRD-037 口径）。
 
 task/session/project 查询需已 /login（一次性凭据动作走审批链，登录态持久；未登录报
-「尚未登录」）。0.9.0 无内置轮询（0.2.2 的 --wait 已废除）——盯守 = 窗口间多次查询，
-勿自写无界轮询。
+「尚未登录」）。0.9.2 盯守 = task-watch 有界等待（默认 96 秒，终态 exit 0／超时 exit 3，
+退出码原样透传；--timeout 钳位 1..110 防与 115s 入口兜底竞速）——替代旧「窗口间多次
+查询」口径，勿自写无界轮询。
 
 二进制解析（ease_support.resolve_binary，对齐 orca R1 回退链）：EASE_CLI_BIN 显式路径 →
 PATH 解析 ease-cli → 回退候选（EASE_CLI_FALLBACK 覆盖缺省清单）。死链逐个跳过，全部失败
-报错附探测清单。env 全量继承，退出码原样透传。
+报错附探测清单。env 全量继承＋EASE_DIR 缺省注入 <stateDir>/.ease（ease_support.child_env，
+setdefault 语义显式设置优先）——登录态与宿主 bash 卡（$HOME 已钉 bot 状态目录）收敛同一
+存储；EASE_DIR 为 ease-cli 二进制内建变量（0.9.2 反编译核实，--help/agent-context 未收录，
+升级后需复核仍生效）。退出码原样透传。
 """
 import subprocess
 import sys
 
 from ease_commands import BUILDERS, USAGE
-from ease_support import SUBPROCESS_TIMEOUT, resolve_binary
+from ease_support import SUBPROCESS_TIMEOUT, child_env, resolve_binary
 
 
 def usage_error(message):
@@ -67,7 +75,7 @@ def main(argv):
     try:
         proc = subprocess.run(
             [binary, *ease_argv], timeout=SUBPROCESS_TIMEOUT,
-            capture_output=trimmer is not None, text=True)
+            capture_output=trimmer is not None, text=True, env=child_env())
     except subprocess.TimeoutExpired:
         print(f"ease-cli 执行超时（>{SUBPROCESS_TIMEOUT}s）已中止。", file=sys.stderr)
         return 1
