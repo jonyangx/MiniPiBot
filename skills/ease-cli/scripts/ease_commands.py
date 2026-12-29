@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ease-cli 固化入口命令层（ease-cli 0.9.0 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
+"""ease-cli 固化入口命令层（ease-cli 0.9.2 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
 
 安全边界同入口（刻意收窄，勿放宽）：命令词只来自 BUILDERS 派发表——本模块只构造 ease-cli
 的只读查询命令词，用户参数只填值位，永不充当命令词（派发表之外无任何 ease-cli 命令可达）。
@@ -14,12 +14,16 @@ from ease_support import (
     DAYS_MIN,
     LIMIT_MAX,
     LIMIT_MIN,
+    SINCE_MAX,
+    SINCE_MIN,
+    WATCH_TIMEOUT_MAX,
+    WATCH_TIMEOUT_MIN,
     int_flag_problem,
     parse_tokens,
     token_problem,
 )
 
-USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill 只读查询派发器，ease-cli 0.9.0 命令面）
+USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill 只读查询派发器，ease-cli 0.9.2 命令面）
 
 用法:
   cli.py status [--json]                            本机实例就绪探针(healthy/recovering/unreachable)
@@ -28,12 +32,17 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py project-list [--project <名>] [--json]     列出项目、目录和会话数
   cli.py session-list [--project <名>] [--json]     会话编号、项目和标题(任务序号的来源)
   cli.py session-get <session_id> [--json]          会话详情、进度和问题卡
-  cli.py session-messages <session_id> [--limit n] [--json]   会话消息(分页读)
+  cli.py session-messages <session_id> [--since n] [--limit n] [--json]
+                                                    会话消息(分页读;--since 差量游标,取响应
+                                                    nextAfterSeq 下轮续读)
   cli.py task-list [--session-id <编号>] [--project <名>] [--full]
                                                     项目需求列表——默认只输出「序号 | 标题 | 状态」
                                                     三要素行(详情用 task-detail 另查);--full 原始 JSON
   cli.py task-detail <session_id> [--json]          需求详情(状态/结论/进度)
   cli.py task-progress <session_id>                 需求进度
+  cli.py task-watch <session_id> [--timeout <秒>]   有界等待任务终态:终态 exit 0,
+                                                    超时 exit 3(默认 96 秒,入口透传退出码)
+  cli.py task-tree [--session-id <编号>]            委派组子任务树(组→子任务,含 lane 标记)
   cli.py task-messages <session_id> [--limit n] [--json]      读取指定会话的消息
   cli.py repo-find <系统名>                          按系统名模糊查询仓库 git 地址
   cli.py issue-recent --assignee <名> [--days n]    近期已派发到 EaseFlow 的 Issue
@@ -45,12 +54,15 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py task-list
   cli.py task-detail 42
   cli.py session-messages 42 --limit 20
+  cli.py session-messages 42 --since 22 --limit 5
+  cli.py task-watch 42 --timeout 5
   cli.py issue-recent --assignee zhangsan --days 14
 
 只读查询;变更类(task create/answer/pause/resume/cancel/retry、session send/answer、chat
 session send、chat workspace switch/mkdir、chat question answer、issue create、init、
 /login、/logout、choose、ask)走 bash 审批链,不经本入口。task/session/project 查询需先
-/login 登录(一次性,登录态持久)。0.9.0 无内置轮询(--wait 已废除)——盯守改为窗口间多次查询。
+/login 登录(一次性,登录态持久)。盯守用 task-watch 有界等待(0.9.2 内置,默认 96 秒;终态
+exit 0/超时 exit 3,退出码原样透传),替代旧「窗口间多次查询」口径,勿自写无界轮询。
 二进制解析:EASE_CLI_BIN → PATH(ease-cli) → 回退候选(EASE_CLI_FALLBACK 可覆盖缺省清单)。
 """
 
@@ -148,8 +160,9 @@ def build_session_list(rest):
     return _build_list_cmd(rest, ("session", "list"), "session-list")
 
 
-def _build_id_query(rest, cmd_argv, name, extra_value_flags=(), extra_bool_flags=()):
-    """单 id 查询通用构造：位置参数 → --session-id；可选 --limit/--json 等附加 flag。"""
+def _build_id_query(rest, cmd_argv, name, extra_value_flags=(), extra_bool_flags=(), emit_positional=False):
+    """单 id 查询通用构造：位置参数 → --session-id（或 emit_positional 直传）；可选
+    --limit/--since/--timeout/--json 等附加 flag。"""
     bools, values, positional, problem = parse_tokens(
         rest, bool_flags=("--json",) + tuple(extra_bool_flags),
         value_flags=tuple(extra_value_flags))
@@ -160,19 +173,25 @@ def _build_id_query(rest, cmd_argv, name, extra_value_flags=(), extra_bool_flags
     problem = token_problem(positional[0], "session_id")
     if problem:
         return None, None, problem
-    argv = list(cmd_argv) + ["--session-id", positional[0]]
+    argv = list(cmd_argv) + ([positional[0]] if emit_positional else ["--session-id", positional[0]])
     if "--json" in bools:
         argv.append("--json")
     for flag in extra_bool_flags:
         if flag in bools:
             argv.append(flag)
+    int_ranges = {
+        "--limit": (LIMIT_MIN, LIMIT_MAX),
+        "--since": (SINCE_MIN, SINCE_MAX),
+        "--timeout": (WATCH_TIMEOUT_MIN, WATCH_TIMEOUT_MAX),
+    }
     for flag in extra_value_flags:
         if flag in values:
-            if flag == "--limit":
-                number, problem = int_flag_problem(values, "--limit", LIMIT_MIN, LIMIT_MAX)
+            if flag in int_ranges:
+                low, high = int_ranges[flag]
+                number, problem = int_flag_problem(values, flag, low, high)
                 if problem:
                     return None, None, problem
-                argv.extend(("--limit", str(number)))
+                argv.extend((flag, str(number)))
             else:
                 problem = token_problem(values[flag], flag)
                 if problem:
@@ -186,15 +205,45 @@ def build_session_get(rest):
 
 
 def build_session_messages(rest):
-    return _build_id_query(rest, ("session", "messages"), "session-messages", extra_value_flags=("--limit",))
+    return _build_id_query(
+        rest, ("session", "messages"), "session-messages",
+        extra_value_flags=("--limit", "--since"))
 
 
 def build_task_detail(rest):
-    return _build_id_query(rest, ("task", "detail"), "task-detail")
+    return _build_id_query(rest, ("task", "detail"), "task-detail", emit_positional=True)
 
 
 def build_task_progress(rest):
-    return _build_id_query(rest, ("task", "progress"), "task-progress")
+    return _build_id_query(rest, ("task", "progress"), "task-progress", emit_positional=True)
+
+
+def build_task_watch(rest):
+    """task watch <id>（0.9.2 EM-094-S1）：有界等待任务终态——只等待＋查询，无变更。
+    终态 exit 0／超时 exit 3（退出码原样透传，调用方可判态）；--timeout 钳位 1..110。"""
+    return _build_id_query(
+        rest, ("task", "watch"), "task-watch",
+        extra_value_flags=("--timeout",), emit_positional=True)
+
+
+def build_task_tree(rest):
+    """task tree（0.9.2 EM-093-S1）：委派组子任务树（组→子任务，含 lane 标记）——只读。
+    无位置参数；可选 --session-id <编号>（ease-cli 侧必填项由本入口按需透传）。"""
+    bools, values, positional, problem = parse_tokens(
+        rest, bool_flags=("--json",), value_flags=("--session-id",))
+    if problem:
+        return None, None, problem
+    if positional:
+        return None, None, "task-tree 不接受位置参数"
+    argv = ["task", "tree"]
+    if "--session-id" in values:
+        problem = token_problem(values["--session-id"], "--session-id")
+        if problem:
+            return None, None, problem
+        argv.extend(("--session-id", values["--session-id"]))
+    if "--json" in bools:
+        argv.append("--json")
+    return argv, None, None
 
 
 def build_task_messages(rest):
@@ -281,6 +330,8 @@ BUILDERS = {
     "task-list": build_task_list,
     "task-detail": build_task_detail,
     "task-progress": build_task_progress,
+    "task-watch": build_task_watch,
+    "task-tree": build_task_tree,
     "task-messages": build_task_messages,
     "repo-find": build_repo_find,
     "issue-recent": build_issue_recent,

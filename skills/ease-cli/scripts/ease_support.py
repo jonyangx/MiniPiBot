@@ -6,9 +6,12 @@
 """
 import os
 import shutil
+from pathlib import Path
 
 DAYS_MIN, DAYS_MAX = 1, 365
 LIMIT_MIN, LIMIT_MAX = 1, 200  # messages --limit 钳位
+SINCE_MIN, SINCE_MAX = 0, 10_000_000  # messages --since 差量游标钳位（seq 单调递增，0=从头）
+WATCH_TIMEOUT_MIN, WATCH_TIMEOUT_MAX = 1, 110  # task watch --timeout 钳位（<115s 入口兜底，防与杀钟竞速）
 VALUE_MAX = 128  # 单个值参数长度上限（字符）
 SUBPROCESS_TIMEOUT = 115  # 兜底超时：低于宿主 run_adopted_skill 120s 执行预算
 
@@ -62,6 +65,24 @@ def int_flag_problem(values, flag, low, high):
     if not low <= number <= high:
         return None, f"{flag} 超出范围 {low}..{high}"
     return number, None
+
+
+def default_ease_dir():
+    """EASE_DIR 缺省值——登录态/配置单源 <stateDir>/.ease（2026-12-29 修复）。
+
+    宿主两条执行路径 HOME 不对称（bash 卡 HOME=<stateDir>，python 入口继承 serve HOME），
+    ease-cli 按 EASE_DIR || $HOME/.ease 找 session/config——本入口注入 EASE_DIR 与 bash 卡
+    收敛到同一存储。stateDir = MINIPIBOT_STATE_DIR（宿主两路径均注入）或 ~/.minipibot 兜底
+    （终端直跑），与 orca skill default_data_root 同约定。"""
+    state_dir = os.environ.get("MINIPIBOT_STATE_DIR") or str(Path.home() / ".minipibot")
+    return str(Path(state_dir) / ".ease")
+
+
+def child_env():
+    """子进程 env：全量继承＋EASE_DIR setdefault（显式设置——含 <stateDir>/.env 注入——优先）。"""
+    env = dict(os.environ)
+    env.setdefault("EASE_DIR", default_ease_dir())
+    return env
 
 
 def resolve_binary():

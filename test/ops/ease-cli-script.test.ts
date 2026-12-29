@@ -1,8 +1,9 @@
 /**
- * ease-cli skill 固定入口（skills/ease-cli/scripts/cli.py）行为测试（ease-cli 0.9.0 命令面）：
+ * ease-cli skill 固定入口（skills/ease-cli/scripts/cli.py）行为测试（ease-cli 0.9.2 命令面）：
  * 经 EASE_CLI_BIN 注入 fake ease-cli，验证——
  * ① 派发精确性：子命令 → ease-cli argv 构造正确（命令词来自派发表、参数只填值位、
- *    0.9.0 语义：位置参数映射 --session-id，0.2.2 的 team-list/--wait 面已废除）；
+ *    0.9.2 语义：session 族 --session-id、task detail/progress/watch 位置参数直传，
+ *    0.2.2 的 team-list/--wait 面已废除）＋ EASE_DIR 单源注入（setdefault，显式优先）；
  * ② task-list 三要素裁剪（用户定则）：默认输出「序号 | 标题 | 状态」行，--full 原始 JSON，
  *    解析不出数组形态 fail-open 原样透传；
  * ③ fail-closed 边界：变更类命令不可路由、未知 flag 拒、--limit/--days 钳位、值校验；
@@ -56,7 +57,7 @@ function runScript(args: string[], env: Record<string, string>): { stdout: strin
 	return { stdout: r.stdout ?? "", stderr: r.stderr ?? "", code: r.status ?? -1 };
 }
 
-test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只填值位，0.9.0 语义）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3（ease-cli skill 脚本为 python3）") }, (t) => {
+test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只填值位，0.9.2 语义）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3（ease-cli skill 脚本为 python3）") }, (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ease-cli-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const fake = makeFakeEaseCli(dir);
@@ -80,9 +81,13 @@ test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只�
 	assert.deepEqual(easeArgv(["session-list"]), ["session", "list"]);
 	assert.deepEqual(easeArgv(["session-get", "42", "--json"]), ["session", "get", "--session-id", "42", "--json"]);
 	assert.deepEqual(easeArgv(["session-messages", "42", "--limit", "20"]), ["session", "messages", "--session-id", "42", "--limit", "20"]);
-	assert.deepEqual(easeArgv(["task-detail", "ct-7", "--json"]), ["task", "detail", "--session-id", "ct-7", "--json"]);
-	assert.deepEqual(easeArgv(["task-progress", "9"]), ["task", "progress", "--session-id", "9"]);
+	assert.deepEqual(easeArgv(["task-detail", "ct-7", "--json"]), ["task", "detail", "ct-7", "--json"]);
+	assert.deepEqual(easeArgv(["task-progress", "9"]), ["task", "progress", "9"]);
 	assert.deepEqual(easeArgv(["task-messages", "9", "--limit", "5", "--json"]), ["task", "messages", "--session-id", "9", "--json", "--limit", "5"]);
+	// 0.9.2 新面：task-watch 有界等待（位置参数 + --timeout）、task tree、session messages --since 差量游标
+	assert.deepEqual(easeArgv(["task-watch", "42", "--timeout", "5"]), ["task", "watch", "42", "--timeout", "5"]);
+	assert.deepEqual(easeArgv(["task-tree", "--session-id", "7"]), ["task", "tree", "--session-id", "7"]);
+	assert.deepEqual(easeArgv(["session-messages", "42", "--since", "22"]), ["session", "messages", "--session-id", "42", "--since", "22"]);
 	assert.deepEqual(easeArgv(["repo-find", "omnisight"]), ["repo", "find", "--system", "omnisight"]);
 	assert.deepEqual(
 		easeArgv(["issue-recent", "--assignee", "zhangsan", "--days", "14"]),
@@ -94,6 +99,17 @@ test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只�
 	assert.deepEqual(
 		easeArgv(["task-list", "--session-id", "7", "--project", "支付"]),
 		["task", "list", "--json", "--session-id", "7", "--project", "支付"]);
+
+	// EASE_DIR 单源注入（2026-12-29 修复）：登录态目录缺省 <stateDir>/.ease，显式 env 优先（setdefault）
+	assert.equal(process.env.EASE_DIR, undefined, "测试环境不应预置 EASE_DIR（会污染注入断言）");
+	const echoEnvDir = path.join(dir, "fake-ease-env");
+	writeFileSync(echoEnvDir, `#!/bin/sh
+printf 'EASE_DIR=%s\\n' "\${EASE_DIR:-}"
+`, { mode: 0o755 });
+	const easeEnv = (extra: Record<string, string>): string =>
+		runScript(["status"], { EASE_CLI_BIN: echoEnvDir, ...extra }).stdout.trim();
+	assert.equal(easeEnv({ MINIPIBOT_STATE_DIR: "/tmp/mpb-state" }), "EASE_DIR=/tmp/mpb-state/.ease");
+	assert.equal(easeEnv({ EASE_DIR: "/tmp/explicit-ease" }), "EASE_DIR=/tmp/explicit-ease");
 });
 
 test("ease-cli cli.py：task-list 三要素裁剪（默认 序号|标题|状态；--full 原样；非数组形态 fail-open）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
