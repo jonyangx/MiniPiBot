@@ -92,6 +92,15 @@ test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只�
 	assert.deepEqual(easeArgv(["task-summary"]), ["task", "summary"]);
 	assert.deepEqual(easeArgv(["task-summary", "--project", "ease-mono"]), ["task", "summary", "--project", "ease-mono"]);
 	assert.equal(runScript(["task-summary", "--json"], base).code, 2);
+	// 项目与团队面（0.9.2）：project members/sessions（team list 替代）、Lynes chat agent 族
+	assert.deepEqual(easeArgv(["project-members"]), ["project", "members"]);
+	assert.deepEqual(
+		easeArgv(["project-members", "--project", "ease-mono", "--json"]),
+		["project", "members", "--json", "--project", "ease-mono"]);
+	assert.deepEqual(easeArgv(["project-sessions"]), ["project", "sessions"]);
+	assert.deepEqual(easeArgv(["chat-agent-list", "--ready-only"]), ["chat", "agent", "list", "--ready-only"]);
+	assert.deepEqual(easeArgv(["chat-agent-connectors"]), ["chat", "agent", "connectors"]);
+	assert.equal(runScript(["chat-agent-list", "--json"], base).code, 2);
 	assert.deepEqual(easeArgv(["repo-find", "omnisight"]), ["repo", "find", "--system", "omnisight"]);
 	assert.deepEqual(
 		easeArgv(["issue-recent", "--assignee", "zhangsan", "--days", "14"]),

@@ -29,7 +29,11 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py status [--json]                            本机实例就绪探针(healthy/recovering/unreachable)
   cli.py whoami                                     当前配置与连接状态
   cli.py chat-status                                Lynes harness 连接检查
+  cli.py chat-agent-list [--ready-only]             Lynes 成员查询(--ready-only 只看就绪)
+  cli.py chat-agent-connectors                      Lynes 连接器查询
   cli.py project-list [--project <名>] [--json]     列出项目、目录和会话数
+  cli.py project-members [--project <名>] [--json]  项目可用成员(team list 的 0.9.2 替代)
+  cli.py project-sessions [--project <名>] [--json] 项目会话(编号/标题/创建时间)
   cli.py session-list [--project <名>] [--json]     会话编号、项目和标题(任务序号的来源)
   cli.py session-get <session_id> [--json]          会话详情、进度和问题卡
   cli.py session-messages <session_id> [--since n] [--limit n] [--json]
@@ -171,6 +175,36 @@ def _build_list_cmd(rest, cmd_argv, name):
 
 def build_project_list(rest):
     return _build_list_cmd(rest, ("project", "list"), "project-list")
+
+
+def build_project_members(rest):
+    """project members（0.9.2）：项目可用成员——team list 的 0.9.2 替代（--project 过滤/--json）。"""
+    return _build_list_cmd(rest, ("project", "members"), "project-members")
+
+
+def build_project_sessions(rest):
+    """project sessions（0.9.2）：项目会话（编号/标题/创建时间；--project 过滤/--json）。"""
+    return _build_list_cmd(rest, ("project", "sessions"), "project-sessions")
+
+
+def build_chat_agent_list(rest):
+    """chat agent list（0.9.2，Lynes）：成员查询；--ready-only 只看就绪成员（派工前核验面）。"""
+    bools, _, positional, problem = parse_tokens(rest, bool_flags=("--ready-only",))
+    if problem:
+        return None, None, problem
+    if positional:
+        return None, None, "chat-agent-list 不接受位置参数"
+    return ["chat", "agent", "list"] + (["--ready-only"] if "--ready-only" in bools else []), None, None
+
+
+def build_chat_agent_connectors(rest):
+    """chat agent connectors（0.9.2，Lynes）：连接器查询，无 flag。"""
+    _, _, positional, problem = parse_tokens(rest)
+    if problem:
+        return None, None, problem
+    if positional:
+        return None, None, "chat-agent-connectors 不接受位置参数"
+    return ["chat", "agent", "connectors"], None, None
 
 
 def build_session_list(rest):
@@ -362,7 +396,11 @@ BUILDERS = {
     "status": build_status,
     "whoami": build_whoami,
     "chat-status": build_chat_status,
+    "chat-agent-list": build_chat_agent_list,
+    "chat-agent-connectors": build_chat_agent_connectors,
     "project-list": build_project_list,
+    "project-members": build_project_members,
+    "project-sessions": build_project_sessions,
     "session-list": build_session_list,
     "session-get": build_session_get,
     "session-messages": build_session_messages,
