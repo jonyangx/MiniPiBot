@@ -29,6 +29,7 @@ export type DiagnosticKind =
 	| "workorder-failure" // 任务工作单阶段失败
 	| "verify-stop"      // BRD-023：验证收口异常/修复循环停止/验收范围篡改（AC-9/AC-10 诊断链）
 	| "unclean-exit"      // 上次运行非正常退出
+	| "memory-pressure"   // BRD-054：内存水位跃迁（high 进入/升级 critical）
 	| "user-report";      // 管理员显式问题上报
 
 export interface DiagnosticEvent {

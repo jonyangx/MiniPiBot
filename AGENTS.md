@@ -108,6 +108,13 @@ const { session } = await createAgentSession();
 
 **上机待办三点实测**：import 后 RSS、10 轮会话后 RSS、峰值 RSS（含 QuickJS worker / MCP SDK 懒加载增量）。实测前上述数字不得对外表述为实测结论。
 
+### 内存预算守卫（BRD-054，`src/ops/memory-guard.ts`，缺省开）
+
+- **定位**：systemd MemoryHigh/MemoryMax 是进程外唯一防线（超限直接 cgroup OOM kill，进程无感知无自救）——本守卫在超水位**前**给进程留出自救窗口，纯保护性护栏缺省开（与工具熔断/轮超时同列；`memory.guardEnabled=0` = 现状逐字节一致）。
+- **水位判定**：挂 60s sweeper（`MemoryGuard.tick()` 与 `health.sample()` 同采样周期）。`memory.warnMib`（缺省 300）/ `memory.maxMib`（缺省 400，按 systemd 建议值 −50 推导；≥ warn+16 fail-closed 拒启）。滞回：进 high 需连续 3 tick ≥ warn（3 分钟），回落需连续 5 tick < warn−16（5 分钟），进 critical 立即（安全优先）。
+- **动作阶梯**：L1 告警 = log + diag `memory-pressure` 采集点 + 推送提醒卡（回落 `WECOM_NOTIFY_CHATID`，orca/ease/task 桥同先例；同水位期同档位一次，失败重试封顶 3 次，回落不推恢复卡）；L2 降载 = `router.retireAllIdle()` 回收全部空闲会话（在途会话不受影响——router 既有语义；JSONL 持久化重开自动恢复；升级 critical 再卸一轮）；L3 限流 = critical 且 `memory.shedCoding` 显式开（缺省关）时 `pi_code_agent` 工具入口返回可读拒绝文本（进程内单例缝 `codingShedReason()`，`createPiCodeAgentTool` opts.guard 注入——未注入/undefined 行为与现状逐字节一致）。**边界**：管理员显式 `/code` 与外部引擎不受 L3（人是最终决策者，告警卡已提醒）；不做 GC 提示/杀在途轮/降 compaction（BRD-049 红线与装配不变量）。
+- **可观测**：`/status` 健康报告尾行内存水位（正常/高压/临界三态，守卫关闭或缺席时与现状一致）；doctor `memory` 体检组（off 单行 info；on 水位展示 + serve 在跑时实时压力 + cgroup MemoryMax 对照——`maxMib ≥ cgroup 限值` error、余量 <10% warn、非 cgroup 环境跳过不误报）。
+
 ### 通道：企业微信·智能机器人（`src/channel/wecom.ts`）
 
 - 收信：`message.text` 事件 → 归一化（单聊 key=`from.userid`、群聊 key=`chatid`，统一加 botId 前缀）。msgid 去重：进程内 LRU（512）。
@@ -409,6 +416,9 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_CODEMODE` | `1` | `0`=关 codemode 编排（config.json `tools.codemode` 同义） |
 | `MINIPIBOT_COMPACTION_RESERVE_TOKENS` | `16384` | compaction 水位（2048..131072；需重启） |
 | `MINIPIBOT_MEMORY_CANDIDATES` / `_HISTORY` | `0` | 记忆候选/历史检索（均默认关） |
+| `MINIPIBOT_MEMORY_GUARD` | `1` | BRD-054 内存预算守卫开关（config.json `memory.guardEnabled` 同义；`0`=现状逐字节一致，systemd 为唯一防线） |
+| `MINIPIBOT_MEMORY_WARN_MIB` / `_MAX_MIB` | `300` / `400` | 守卫告警线/临界线（MiB；128..4096，max ≥ warn+16 fail-closed；config.json `memory.warnMib`/`maxMib` 同义，需重启） |
+| `MINIPIBOT_MEMORY_SHED_CODING` | `0` | L3 临界拒新编码委派开关（config.json `memory.shedCoding` 同义，缺省关） |
 | `MINIPIBOT_THINKING_LEVEL` | `medium` | 默认思考档位；`/thinking` 即时切换按 chatKey 记忆 |
 | `MINIPIBOT_TOOL_CALL_LIMIT` / `_TOOL_RESULT_MAX_CHARS` | `20` / `100000` | 单轮同工具熔断阈值 / 溢出落盘阈值 |
 | `MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS` | 空 | reviewer allow 副作用后置校验追加清单（union） |

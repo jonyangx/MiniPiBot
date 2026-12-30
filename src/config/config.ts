@@ -368,6 +368,17 @@ export interface AppConfig {
 		/** R4 本机长任务无进展检测阈值（分钟，缺省 10，钳位 1..1440）。 */
 		stallMinutes: number;
 	};
+	/** BRD-054：运行时内存预算守卫（memory.* 需重启——门禁面语义，不进热键）。 */
+	memory: {
+		/** 守卫总开关（缺省 true——纯保护性护栏，与工具熔断/轮超时同列缺省开；0 = 现状逐字节一致）。 */
+		guardEnabled: boolean;
+		/** 告警线 MiB（缺省 300 = systemd MemoryHigh 350M − 50 余量；128..4096）。 */
+		warnMib: number;
+		/** 临界线 MiB（缺省 400 = systemd MemoryMax 450M − 50 余量；≥ warn+16 fail-closed）。 */
+		maxMib: number;
+		/** L3 临界拒新编码委派开关（缺省 false——用户可见行为改变走显式 opt-in）。 */
+		shedCoding: boolean;
+	};
 	/** BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；纯出站、token 仅允许 env 引用）。 */
 	swarm: SwarmConfig;
 }
@@ -1084,6 +1095,23 @@ export function loadConfig(): AppConfig {
 			heartbeatMinutes: layeredIntInRange("MINIPIBOT_TASK_HEARTBEAT_MINUTES", "task", "heartbeatMinutes", 2, 1, 60),
 			stallMinutes: layeredIntInRange("MINIPIBOT_TASK_STALL_MINUTES", "task", "stallMinutes", 10, 1, 1440),
 		},
+		// BRD-054：运行时内存预算守卫（memory.* 需重启）。缺省开（纯保护性护栏）；水位按
+		// systemd 建议值推导（warn = MemoryHigh 350M − 50、max = MemoryMax 450M − 50）；
+		// max ≥ warn + 16（滞回带）fail-closed 拒启——护栏自相矛盾的配置活不到运行期。
+		memory: (() => {
+			const guardEnabled = layeredBool("MINIPIBOT_MEMORY_GUARD", "memory", "guardEnabled", true);
+			const warnMib = layeredIntInRange("MINIPIBOT_MEMORY_WARN_MIB", "memory", "warnMib", 300, 128, 4096);
+			const maxMib = layeredIntInRange("MINIPIBOT_MEMORY_MAX_MIB", "memory", "maxMib", 400, 128, 4096);
+			if (maxMib < warnMib + 16) {
+				throw new Error(`memory.maxMib（${maxMib}）必须 ≥ memory.warnMib（${warnMib}）+ 16（滞回带）`);
+			}
+			return {
+				guardEnabled,
+				warnMib,
+				maxMib,
+				shedCoding: layeredBool("MINIPIBOT_MEMORY_SHED_CODING", "memory", "shedCoding", false),
+			};
+		})(),
 		// BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；token 仅从 env 读取）。
 		swarm: (() => {
 			const enabled = layeredBool("MINIPIBOT_SWARM_ENABLED", "swarm", "enabled", false);

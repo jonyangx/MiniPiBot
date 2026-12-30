@@ -55,6 +55,7 @@ import { buildShutdown } from "./serve-shutdown.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
 import { HealthMonitor } from "./health.ts";
+import { MemoryGuard, activeMemoryGuard, memoryGuardStatusLine, setActiveMemoryGuard } from "./memory-guard.ts";
 import { TaskNotify, terminalBadge } from "./task-notify.ts";
 import type { TasksStatusDeps } from "./tasks-status.ts";
 import { settleLinkedExecTasks } from "../chat/task-panel.ts";
@@ -599,6 +600,29 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	};
 
 	const health = new HealthMonitor({ stateDir: config.stateDir });
+	// BRD-054：内存预算守卫（L1 告警 / L2 空闲降载缺省开；L3 编码委派限流缺省关）。
+	// 挂 60s sweeper（memoryGuard.tick）；diag 采集点走 recordDiagnostic；推送回落
+	// WECOM_NOTIFY_CHATID（orca/ease/task 桥同先例），离线模式或无目标 → 仅日志。
+	// setDiagnosticSink 同款进程内单例缝：装配点注入，工具面（pi_code_agent）零穿透读取。
+	if (config.memory.guardEnabled) {
+		const notifyChatid = config.wecom.notifyChatid;
+		const memoryGuard = new MemoryGuard({
+			warnMib: config.memory.warnMib,
+			maxMib: config.memory.maxMib,
+			shedCoding: config.memory.shedCoding,
+			...(client && notifyChatid ? { notify: (text: string) => client.pushMarkdown(notifyChatid, text) } : {}),
+			retireIdle: () => router.retireAllIdle(),
+			onTransition: (s, rssMib) => recordDiagnostic(config, {
+				kind: "memory-pressure",
+				summary: `内存${s.pressure === "critical" ? "临界" : "高压"}：RSS ${rssMib.toFixed(0)} MiB（告警 ${s.warnMib} / 上限 ${s.maxMib} MiB）`,
+				detail: `disposals=${s.disposals} shed=${s.shedActive}`,
+			}),
+		});
+		setActiveMemoryGuard(memoryGuard);
+	} else {
+		// 重启复用进程（Node 重启器路径）时摘除旧守卫——关闭态不残留水位判定与 L3 拒绝面。
+		setActiveMemoryGuard(undefined);
+	}
 	const changeWatch = client ? new ChangeWatch({
 		stateDir: config.stateDir, botId,
 		isAdmin: fromUserid => trustFor({ isGroup: false, fromUserid }, config) === "admin",
@@ -609,7 +633,12 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		changeWatch,
 		orcaBridge,
 		inboxStatus: (chatKey) => inboxStatus({ config, chatKey, approvalGate, clarify, memoryCandidates, skillEvolution, router }),
-		healthReport: () => health.render(client?.statusLabel() ?? "离线模式", router.activeKeys().length, codingTracker.listAll().length),
+		healthReport: () => {
+			const base = health.render(client?.statusLabel() ?? "离线模式", router.activeKeys().length, codingTracker.listAll().length);
+			// BRD-054：守卫启用时追加内存水位行（无守卫/关闭 → 输出与现状一致）。
+			const memoryLine = memoryGuardStatusLine();
+			return memoryLine ? `${base}\n${memoryLine}` : base;
+		},
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
 		sessionIndex,
@@ -642,6 +671,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const sweeper = startSweeper({
 		changeWatch,
 		health,
+		// BRD-054：内存预算守卫（config.memory.guardEnabled 关闭时不注入——零 tick 零开销）。
+		...(config.memory.guardEnabled ? { memoryGuard: activeMemoryGuard() } : {}),
 		config, router, client, inbox, approvalGate,
 		memoryCandidates, commitments, postmortem, workflows, selfRepair, selfReflection, workflowManager,
 		sessionIndex,
@@ -669,7 +700,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		changeWatch,
 		config,
 		isStopping: () => stopping,
-		beginStopping: () => { stopping = true; health.flush(); },
+		beginStopping: () => { stopping = true; health.flush(); setActiveMemoryGuard(undefined); },
 		resolveChannelReady,
 		scheduler, sweeper, orcaBridge, easeBridge, swarmBridge, codingWatcher, codingTracker, controlChannel,
 		approvalGate, approvalStats, workOrders,

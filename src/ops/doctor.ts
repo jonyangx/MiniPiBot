@@ -13,6 +13,7 @@ import { runToolAuditQuery, toolsDoctorChecks, type ToolAuditQueryResult } from 
 import { claudeSdkDoctorChecks } from "./doctor-claude.ts";
 import { orcaDoctorChecks } from "./doctor-orca.ts";
 import { swarmDoctorChecks } from "./doctor-swarm.ts";
+import { memoryDoctorChecks } from "./doctor-memory.ts";
 import { trashDoctorChecks } from "../infra/trash.ts";
 import { resolveExecutable } from "../infra/platform.ts";
 
@@ -95,6 +96,8 @@ export async function runDoctor(
 	checks.push(...(await orcaDoctorChecks(config)));
 	// BRD-053 R8：swarm 出站协同桥体检组（未启用 → info 单行；url/tokenEnv/TLS/技能漂移/hub 连通）。
 	checks.push(...(await swarmDoctorChecks(config)));
+	// BRD-054：内存预算守卫体检组（off → info 单行；on → 水位配置/实时压力/cgroup MemoryMax 对照）。
+	checks.push(...memoryDoctorChecks(config, ctx));
 	// UC-010（001-trash-mechanism）：trash 可观测体检组——off 态 info 单行「未启用」（BR-020
 	// 关闭态披露，合法稳态不误报）；on 态根可写性 / EXDEV 同卷预检（BR-010，跨卷 warn 提示
 	// 复制回退降级）/ 保留期与容量护栏参数展示（BR-019）。

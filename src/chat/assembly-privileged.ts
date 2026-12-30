@@ -16,6 +16,7 @@ import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createOneShotAsk, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
+import { codingShedReason } from "../ops/memory-guard.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
 import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
@@ -555,6 +556,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。
 			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
 			// BRD-026 R4：委派验证成功后按 review.afterCoding 自动追加评审（缺省关，与编码串行）。
+			// BRD-054 L3：内存临界限流缝（memory-guard 进程内单例；守卫关闭/未临界恒 undefined = 现状一致）。
 			tools.push(createPiCodeAgentTool(async (task, signal) => {
 				const tracker = opts.codingTracker;
 				const controller = new AbortController();
@@ -588,7 +590,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					if (tracker && trackedId) tracker.end(trackedId);
 					opts.envelopes?.end(opts.key);
 				}
-			}, { orcaEnabled: config.orca.bridgeEnabled }));
+			}, { orcaEnabled: config.orca.bridgeEnabled, guard: codingShedReason }));
 			// BRD-026 R1：code_review 受管工具（只读子会话；无文件副作用，与 pi_code_agent 同注入面免审批）。
 			tools.push(createCodeReviewTool((target, signal) =>
 				runCodeReview(codingDeps, target, { signal, createSession: opts.codingSessionFactory })));

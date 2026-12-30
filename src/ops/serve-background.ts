@@ -212,6 +212,8 @@ export function buildBackgroundServices(deps: BackgroundDeps): BackgroundService
 export function startSweeper(opts: {
 	changeWatch?: import("./change-watch.ts").ChangeWatch;
 	health?: { sample(): void };
+	/** BRD-054：内存预算守卫（guardEnabled 关闭时不注入——零 tick 零开销）。 */
+	memoryGuard?: import("./memory-guard.ts").MemoryGuard;
 	config: AppConfig;
 	router: ChatRouter;
 	client: WeComBotClient | null;
@@ -290,6 +292,9 @@ export function startSweeper(opts: {
 	return setInterval(() => {
 		void opts.changeWatch?.tick().catch(() => log.warn("[watch] 巡检异常"));
 		opts.health?.sample();
+		// BRD-054：内存水位判定 + 三级动作阶梯（L1 告警 / L2 空闲降载 / L3 编码委派限流；
+		// tick 内部异常绝不外抛）。与 health.sample 同采样周期——水位粒度即观测粒度。
+		opts.memoryGuard?.tick();
 		sweepCodingJobs(config);
 		checkStalledJobs();
 		router.sweep();
