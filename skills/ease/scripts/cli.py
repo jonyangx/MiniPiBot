@@ -7,32 +7,35 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   ease_support.py  —— 常量、值位白名单校验（token_problem/parse_tokens/int_flag_problem）、二进制解析
   ease_commands.py —— USAGE、只读子命令构造器（BUILDERS 派发表）、task-list 三要素裁剪
 
-子命令（0.9.2 只读命令面，只构造 ease-cli 的只读查询命令词，参数经白名单校验后直跑）：
-  status [--json] / whoami / chat-status
-  project-list [--project <名>] [--json]
-  session-list [--project <名>] [--json] / session-get <id> [--json]
-  session-messages <id> [--since n] [--limit n] [--json]（--since 差量游标，取响应
-            nextAfterSeq 作下轮 --since 续读——events 桥断点续读依赖）
-  task-list [--session-id <编号>] [--project <名>] [--full]（默认只输出「序号 | 标题 | 状态」
+子命令（ease-cli schema 3 / Lynes 1.0.81 只读命令面——EM-096 会话家族退役后，只构造 ease-cli
+的只读查询命令词，参数经白名单校验后直跑）：
+  status [--json] / whoami
+  project-list [--project <名>] [--json] / project-members / project-sessions
+  team-list [--agent <id>] / team-get --team-id / team-sessions --team-id [--include-archived]
+  task-list [--session-id] [--project] [--page] [--pick] [--full]（默认只输出「序号 | 标题 | 状态」
             三要素行——用户定则：列表不贴全量 JSON，详情用 task-detail <序号> 另查）
   task-detail <id> [--json] / task-progress <id>
-  task-watch <id> [--timeout <秒>]（0.9.2 有界等待任务终态：终态 exit 0／超时 exit 3，
+  task-watch <id> [--timeout <秒>]（有界等待任务终态：终态 exit 0／超时 exit 3，
             默认 96 秒；退出码原样透传）
-  task-tree [--session-id <编号>]（0.9.2 委派组子任务树：组→子任务，含 lane 标记）
-  task-messages <id> [--limit n] [--json]
-  repo-find <系统名> / issue-recent --assignee <名> [--days n] / dpms <编号> [--plan] [--json]
+  task-summary [--project <名>] [--full] / task-pending [--json]（跨任务「待我决策」盘点）
+  task-tree [--session-id <编号>] / task-delegation-status <delegationId> [--session-id]
+  task-messages <sessionId> [--since n] [--limit n] [--json]（--since 差量游标，取响应
+            nextAfterSeq 作下轮 --since 续读——events 桥断点续读依赖）
+  cleanup-preview [--json] / cleanup-report [--json]（EM-110 只读两步；run 删除类不入）
+  repo-find <系统名> / issue-recent --assignee <名> [--days n]
   help
 
 安全边界（刻意收窄，勿放宽）：命令词只来自 ease_commands.BUILDERS 派发表——用户参数只填
-值位，永不充当命令词。task create/answer/pause/resume/cancel/retry、session send/answer、
-chat session send、chat workspace switch/mkdir、chat question answer、issue create/retry、
-init、/login、/logout、choose、ask 一律不可达，必须走 bash 审批链（聊天内出审批卡）。
+值位，永不充当命令词。task create/answer/choose/pause/resume/cancel/retry/terminate、
+task delegation cancel/digest、cleanup run、team create、project create、issue create、
+init、/login、/logout 一律不可达，必须走 bash 审批链（聊天内出审批卡）。退役词
+（chat/session/dpms/ask）同样不可达——会话读取=task-messages，问题卡=task-pending。
 开放任意命令透传即绕过审批语义（与 orca cli.py 同款边界，BRD-037 口径）。
 
-task/session/project 查询需已 /login（一次性凭据动作走审批链，登录态持久；未登录报
-「尚未登录」）。0.9.2 盯守 = task-watch 有界等待（默认 96 秒，终态 exit 0／超时 exit 3，
-退出码原样透传；--timeout 钳位 1..110 防与 115s 入口兜底竞速）——替代旧「窗口间多次
-查询」口径，勿自写无界轮询。
+task/project/team 查询需已 /login（一次性凭据动作走审批链；1.0.81 起 --reuse-only 可复用
+桌面登录态零扫码，登录态持久；未登录报 NOT_LOGGED_IN 结构化错误）。盯守 = task-watch
+有界等待（默认 96 秒，终态 exit 0／超时 exit 3，退出码原样透传；--timeout 钳位 1..110
+防与 115s 入口兜底竞速）——替代旧「窗口间多次查询」口径，勿自写无界轮询。
 
 二进制解析（ease_support.resolve_binary，对齐 orca R1 回退链）：EASE_CLI_BIN 显式路径 →
 PATH 解析 ease-cli → 回退候选（EASE_CLI_FALLBACK 覆盖缺省清单）。死链逐个跳过，全部失败

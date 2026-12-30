@@ -1,12 +1,14 @@
 /**
- * ease-cli skill 固定入口（skills/ease-cli/scripts/cli.py）行为测试（ease-cli 0.9.2 命令面）：
+ * ease-cli skill 固定入口（skills/ease/scripts/cli.py）行为测试（ease-cli schema 3 / 1.0.81 命令面）：
  * 经 EASE_CLI_BIN 注入 fake ease-cli，验证——
  * ① 派发精确性：子命令 → ease-cli argv 构造正确（命令词来自派发表、参数只填值位、
- *    0.9.2 语义：session 族 --session-id、task detail/progress/watch 位置参数直传，
- *    0.2.2 的 team-list/--wait 面已废除）＋ EASE_DIR 单源注入（setdefault，显式优先）；
+ *    schema 3 语义：task detail/progress/watch 位置参数直传、task messages --session-id + --since
+ *    差量游标、team 族回归只读面、task pending/delegation/cleanup 只读新增）＋ EASE_DIR
+ *    单源注入（setdefault，显式优先）；
  * ② task-list 三要素裁剪（用户定则）：默认输出「序号 | 标题 | 状态」行，--full 原始 JSON，
  *    解析不出数组形态 fail-open 原样透传；
- * ③ fail-closed 边界：变更类命令不可路由、未知 flag 拒、--limit/--days 钳位、值校验；
+ * ③ fail-closed 边界：变更类命令不可路由、退役词（chat/session/dpms/ask）不可路由、
+ *    未知 flag 拒、--limit/--days/--since 钳位、值校验；
  * ④ 退出码透传与二进制解析回退（EASE_CLI_BIN 死链 → PATH 回退；全候选失败报探测清单）。
  */
 import assert from "node:assert/strict";
@@ -17,7 +19,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { isWindows, skipUnless } from "../helpers.ts";
 
-const SCRIPT = path.resolve(import.meta.dirname, "../../skills/ease-cli/scripts/cli.py");
+const SCRIPT = path.resolve(import.meta.dirname, "../../skills/ease/scripts/cli.py");
 const REPO = path.resolve(import.meta.dirname, "../..");
 
 let python3: string | null = null;
@@ -57,7 +59,7 @@ function runScript(args: string[], env: Record<string, string>): { stdout: strin
 	return { stdout: r.stdout ?? "", stderr: r.stderr ?? "", code: r.status ?? -1 };
 }
 
-test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只填值位，0.9.2 语义）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3（ease-cli skill 脚本为 python3）") }, (t) => {
+test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只填值位，schema 3 语义）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3（ease-cli skill 脚本为 python3）") }, (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ease-cli-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const fake = makeFakeEaseCli(dir);
@@ -75,43 +77,53 @@ test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只�
 	assert.deepEqual(easeArgv(["status"]), ["status"]);
 	assert.deepEqual(easeArgv(["status", "--json"]), ["status", "--json"]);
 	assert.deepEqual(easeArgv(["whoami"]), ["whoami"]);
-	assert.deepEqual(easeArgv(["chat-status"]), ["chat", "status"]);
 	assert.deepEqual(easeArgv(["project-list"]), ["project", "list"]);
 	assert.deepEqual(easeArgv(["project-list", "--project", "支付", "--json"]), ["project", "list", "--json", "--project", "支付"]);
-	assert.deepEqual(easeArgv(["session-list"]), ["session", "list"]);
-	assert.deepEqual(easeArgv(["session-get", "42", "--json"]), ["session", "get", "--session-id", "42", "--json"]);
-	assert.deepEqual(easeArgv(["session-messages", "42", "--limit", "20"]), ["session", "messages", "--session-id", "42", "--limit", "20"]);
 	assert.deepEqual(easeArgv(["task-detail", "ct-7", "--json"]), ["task", "detail", "ct-7", "--json"]);
 	assert.deepEqual(easeArgv(["task-progress", "9"]), ["task", "progress", "9"]);
 	assert.deepEqual(easeArgv(["task-messages", "9", "--limit", "5", "--json"]), ["task", "messages", "--session-id", "9", "--json", "--limit", "5"]);
-	// 0.9.2 新面：task-watch 有界等待（位置参数 + --timeout）、task tree、session messages --since 差量游标
+	// task-messages --since 差量游标（session messages --since 退役后的承接形态）
+	assert.deepEqual(easeArgv(["task-messages", "42", "--since", "22"]), ["task", "messages", "--session-id", "42", "--since", "22"]);
+	// 0.9.2 沿革面：task-watch 有界等待（位置参数 + --timeout）、task tree
 	assert.deepEqual(easeArgv(["task-watch", "42", "--timeout", "5"]), ["task", "watch", "42", "--timeout", "5"]);
 	assert.deepEqual(easeArgv(["task-tree", "--session-id", "7"]), ["task", "tree", "--session-id", "7"]);
-	assert.deepEqual(easeArgv(["session-messages", "42", "--since", "22"]), ["session", "messages", "--session-id", "42", "--since", "22"]);
-	// task-summary（0.9.2）：仅 --project；CLI 未收录 --json，传了 fail-closed 拒
+	assert.deepEqual(easeArgv(["task-tree", "--session-id", "7", "--json"]), ["task", "tree", "--session-id", "7", "--json"]);
+	// task-summary：--project/--full；CLI 未收录 --json，传了 fail-closed 拒
 	assert.deepEqual(easeArgv(["task-summary"]), ["task", "summary"]);
 	assert.deepEqual(easeArgv(["task-summary", "--project", "ease-mono"]), ["task", "summary", "--project", "ease-mono"]);
+	assert.deepEqual(easeArgv(["task-summary", "--full"]), ["task", "summary", "--full"]);
 	assert.equal(runScript(["task-summary", "--json"], base).code, 2);
-	// 项目与团队面（0.9.2）：project members/sessions（team list 替代）、Lynes chat agent 族
+	// 1.0.81 新面：task pending / delegation status / cleanup 只读两步
+	assert.deepEqual(easeArgv(["task-pending"]), ["task", "pending"]);
+	assert.deepEqual(easeArgv(["task-pending", "--json"]), ["task", "pending", "--json"]);
+	assert.deepEqual(easeArgv(["task-delegation-status", "d-1"]), ["task", "delegation", "status", "d-1"]);
+	assert.deepEqual(easeArgv(["task-delegation-status", "d-1", "--session-id", "7"]), ["task", "delegation", "status", "d-1", "--session-id", "7"]);
+	assert.deepEqual(easeArgv(["cleanup-preview", "--json"]), ["cleanup", "preview", "--json"]);
+	assert.deepEqual(easeArgv(["cleanup-report"]), ["cleanup", "report"]);
+	// 1.0.81 组织域回归：team 族只读面
+	assert.deepEqual(easeArgv(["team-list"]), ["team", "list"]);
+	assert.deepEqual(easeArgv(["team-list", "--agent", "ease-tiangong", "--json"]), ["team", "list", "--agent", "ease-tiangong", "--json"]);
+	assert.deepEqual(easeArgv(["team-get", "--team-id", "9", "--json"]), ["team", "get", "--team-id", "9", "--json"]);
+	assert.deepEqual(easeArgv(["team-sessions", "--team-id", "9", "--include-archived"]), ["team", "sessions", "--team-id", "9", "--include-archived"]);
+	assert.equal(runScript(["team-get"], base).code, 2); // --team-id 必填
+	assert.equal(runScript(["team-sessions"], base).code, 2);
 	assert.deepEqual(easeArgv(["project-members"]), ["project", "members"]);
 	assert.deepEqual(
 		easeArgv(["project-members", "--project", "ease-mono", "--json"]),
 		["project", "members", "--json", "--project", "ease-mono"]);
 	assert.deepEqual(easeArgv(["project-sessions"]), ["project", "sessions"]);
-	assert.deepEqual(easeArgv(["chat-agent-list", "--ready-only"]), ["chat", "agent", "list", "--ready-only"]);
-	assert.deepEqual(easeArgv(["chat-agent-connectors"]), ["chat", "agent", "connectors"]);
-	assert.equal(runScript(["chat-agent-list", "--json"], base).code, 2);
 	assert.deepEqual(easeArgv(["repo-find", "omnisight"]), ["repo", "find", "--system", "omnisight"]);
 	assert.deepEqual(
 		easeArgv(["issue-recent", "--assignee", "zhangsan", "--days", "14"]),
 		["issue", "recent", "--assignee", "zhangsan", "--days", "14"]);
-	assert.deepEqual(easeArgv(["dpms", "12345", "--plan", "--json"]), ["dpms", "12345", "--plan", "--json"]);
-	// task-list：恒 --json 透传；--full 是入口本地 flag，不透传
+	// task-list：恒 --json 透传；--full 是入口本地 flag，不透传；--page/--pick 翻页面
 	assert.deepEqual(easeArgv(["task-list"]), ["task", "list", "--json"]);
 	assert.deepEqual(easeArgv(["task-list", "--full"]), ["task", "list", "--json"]);
 	assert.deepEqual(
 		easeArgv(["task-list", "--session-id", "7", "--project", "支付"]),
 		["task", "list", "--json", "--session-id", "7", "--project", "支付"]);
+	assert.deepEqual(easeArgv(["task-list", "--page", "2", "--pick", "42"]), ["task", "list", "--json", "--page", "2", "--pick", "42"]);
+	assert.equal(runScript(["task-list", "--page", "0"], base).code, 2);
 
 	// EASE_DIR 单源注入（2026-12-29 修复）：登录态目录缺省 <stateDir>/.ease，显式 env 优先（setdefault）
 	assert.equal(process.env.EASE_DIR, undefined, "测试环境不应预置 EASE_DIR（会污染注入断言）");
@@ -133,7 +145,7 @@ test("ease-cli cli.py：task-list 三要素裁剪（默认 序号|标题|状态�
 	writeFileSync(jsonFile, JSON.stringify([
 		{ session_id: "T-1", title: "登录页改造", status: "进行中" },
 		{ session_id: "T-2", title: "报表导出", status: "已完成", extra: "多余字段应被丢弃" },
-		// 0.9.2 真实形态：id=任务 UUID（→A:短引用）+ sessionTitle（非 title）+ sessionId（不可作序号）
+		// 实测形态：id=任务 UUID（→A:短引用）+ sessionTitle（非 title）+ sessionId（不可作序号）
 		{ id: "1a6b1881-2425-4694-b883-99cb4fb9b73a", sessionTitle: "冒烟C", sessionId: "b2492fc7-5389-4b69-9c13-a2aeee839b1c", status: "blocked" },
 	]));
 	const base = { EASE_CLI_BIN: fake, FAKE_JSON: "1", FAKE_JSON_FILE: jsonFile };
@@ -145,7 +157,7 @@ test("ease-cli cli.py：task-list 三要素裁剪（默认 序号|标题|状态�
 	assert.match(trimmed.stdout, /task-watch <序号> 另查/);
 	assert.match(trimmed.stdout, /T-1 \| 登录页改造 \| 进行中/);
 	assert.match(trimmed.stdout, /T-2 \| 报表导出 \| 已完成/);
-	// 0.9.2 形态：UUID 任务 id 压缩为 A:尾6 短引用；sessionTitle 命中标题列；sessionId 不外漏
+	// 实测形态：UUID 任务 id 压缩为 A:尾6 短引用；sessionTitle 命中标题列；sessionId 不外漏
 	assert.match(trimmed.stdout, /A:b9b73a \| 冒烟C \| blocked/);
 	assert.doesNotMatch(trimmed.stdout, /b2492fc7-5389-4b69-9c13-a2aeee839b1c/);
 	assert.doesNotMatch(trimmed.stdout, /多余字段/);
@@ -169,20 +181,19 @@ test("ease-cli cli.py：task-list 三要素裁剪（默认 序号|标题|状态�
 	assert.match(dictOut.stdout, /foo/);
 });
 
-test("ease-cli cli.py：fail-closed 边界（变更类不可路由 / 0.2.2 废除面 / 未知 flag / 钳位与值校验）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
+test("ease-cli cli.py：fail-closed 边界（变更类不可路由 / 退役词不可路由 / 未知 flag / 钳位与值校验）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ease-cli-bound-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const fake = makeFakeEaseCli(dir);
 	const base = { EASE_CLI_BIN: fake };
 
-	// 变更/凭据类命令词不在派发表 → 一律 exit 2（结构保证：命令词只来自 BUILDERS）
-	for (const sub of ["create", "task-create", "answer", "pause", "resume", "cancel", "retry", "init", "logout", "login", "/login", "/logout", "choose", "ask", "send", "chat", "issue", "session", "task", "project"]) {
+	// 变更/凭据/退役类命令词不在派发表 → 一律 exit 2（结构保证：命令词只来自 BUILDERS）
+	for (const sub of ["create", "task-create", "answer", "pause", "resume", "cancel", "retry", "terminate", "choose", "ask", "init", "logout", "login", "/login", "/logout", "cleanup-run", "team-create", "project-create", "delegation", "issue", "task", "project", "team", "chat", "session", "dpms"]) {
 		const r = runScript([sub], base);
 		assert.equal(r.code, 2, `子命令 ${sub} 应不可路由（exit 2）`);
 		assert.match(r.stderr, /未知子命令/);
 	}
-	// 0.2.2 废除面：team list 已废除（0.9.0 改 project list/members）；旧 task-messages 位置参数 + --wait 已废除
-	assert.equal(runScript(["team-list"], base).code, 2);
+	// 旧 --wait 内置轮询已废除
 	const oldWait = runScript(["task-messages", "123", "--wait", "90"], base);
 	assert.equal(oldWait.code, 2);
 	assert.match(oldWait.stderr, /未知 flag --wait/);
@@ -192,19 +203,21 @@ test("ease-cli cli.py：fail-closed 边界（变更类不可路由 / 0.2.2 废�
 	assert.match(runScript(["task-list", "--evil", "x"], base).stderr, /未知 flag --evil/);
 	assert.equal(runScript(["status", "create"], base).code, 2); // 位置参数不能充当命令词
 	assert.match(runScript(["status", "create"], base).stderr, /不接受位置参数/);
-	assert.equal(runScript(["task-detail"], base).code, 2); // session_id 缺失
+	assert.equal(runScript(["task-detail"], base).code, 2); // 任务 id 缺失
 	assert.equal(runScript(["task-detail", "a", "b"], base).code, 2);
-	assert.equal(runScript(["session-get", "1", "2"], base).code, 2);
+	assert.equal(runScript(["task-delegation-status"], base).code, 2); // delegationId 缺失
+	assert.equal(runScript(["task-pending", "extra"], base).code, 2);
 	assert.equal(runScript(["issue-recent"], base).code, 2); // --assignee 必填
 	assert.match(runScript(["issue-recent"], base).stderr, /--assignee/);
-	assert.equal(runScript(["dpms"], base).code, 2);
 	assert.equal(runScript(["repo-find"], base).code, 2);
 
-	// --limit / --days 钳位与非整数拒
-	assert.equal(runScript(["session-messages", "1", "--limit", "0"], base).code, 2);
-	assert.equal(runScript(["session-messages", "1", "--limit", "201"], base).code, 2);
-	assert.equal(runScript(["session-messages", "1", "--limit", "abc"], base).code, 2);
-	assert.equal(runScript(["session-messages", "1", "--limit"], base).code, 2); // 缺值
+	// --limit / --days / --since 钳位与非整数拒
+	assert.equal(runScript(["task-messages", "1", "--limit", "0"], base).code, 2);
+	assert.equal(runScript(["task-messages", "1", "--limit", "201"], base).code, 2);
+	assert.equal(runScript(["task-messages", "1", "--limit", "abc"], base).code, 2);
+	assert.equal(runScript(["task-messages", "1", "--limit"], base).code, 2); // 缺值
+	assert.equal(runScript(["task-messages", "1", "--since", "-1"], base).code, 2);
+	assert.equal(runScript(["task-messages", "1", "--since", "abc"], base).code, 2);
 	assert.equal(runScript(["issue-recent", "--assignee", "z", "--days", "0"], base).code, 2);
 	assert.equal(runScript(["issue-recent", "--assignee", "z", "--days", "366"], base).code, 2);
 
