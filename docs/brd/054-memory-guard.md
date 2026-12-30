@@ -67,4 +67,5 @@
 - 观测粒度 60s（sweeper 档）：临界进入最迟延迟一个采样周期——可接受（systemd 仍在兜底）。
 - 三点实测（AGENTS.md「上机待办」）的观测面由 HealthMonitor 1min 采样 + 现有启动/轮完成日志覆盖，本档不另建。
 - L3 当前只覆盖 `pi_code_agent`；`shell_task` / 工作单若实测中成为压力源，另期扩（先观测再收紧）。
-- cgroup v1/v2 双读法（`memory/memory.limit_in_bytes` 与 `memory.max`），`max`/超大哨兵值视为不限。
+- cgroup v1/v2 双读法（单元自身节点优先——经 `/proc/self/cgroup` 解析 scope；根节点回退），`max`/超大哨兵值视为不限。
+- **度量对齐缺口（第一性原理评审 2026-12-30 记录）**：内核 cgroup OOM 执法量 = RSS + page cache + kernel memory（`memory.current`），守卫观测量是进程自报 RSS——文件密集型负载下 page cache 可使 cgroup 用量显著高于 RSS，进程可能在自报水位未触线时被内核先杀。守卫定位是「自救窗口」而非 OOM 预测器（systemd 仍是最终防线）；v2 内核对齐信号 `memory.pressure`（PSI，kernel 4.20+）与 `memory.stat` anon/current 为后续增强候选（Pi 4 主线内核具备，另期评估，先观测再收紧）。

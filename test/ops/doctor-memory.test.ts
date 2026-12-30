@@ -49,6 +49,41 @@ test("AC-5 cgroup 限值 < maxMib：error——水位线永远到不了，内核
 	assert.match(cgroupBad!.suggestion!, /下调 memory\.maxMib/);
 });
 
+test("AC-5 systemd 单元节点：限值在 /proc/self/cgroup 解析出的 scope 下——根节点 max 不再误报未设限", () => {
+	// 模拟 Pi 上 systemd 部署的真实布局：根节点 "max"，单元节点 450M
+	const files: Record<string, string> = {
+		"/proc/self/cgroup": "0::/system.slice/minipibot.service\n",
+		"/sys/fs/cgroup/system.slice/minipibot.service/memory.max": "471859200\n",
+		"/sys/fs/cgroup/memory.max": "max\n",
+	};
+	const scoped = memoryDoctorChecks(configWith({ maxMib: 480 }), { readText: (p) => {
+		const v = files[p];
+		if (v === undefined) throw new Error("ENOENT");
+		return v;
+	} });
+	const cgroup = scoped.find((c) => c.id === "memory-cgroup");
+	assert.equal(cgroup?.status, "error", "单元节点 450M < maxMib 480 → error（根节点 max 不得掩盖）");
+	assert.match(cgroup!.detail!, /450/);
+
+	// v1 层级：memory 控制器行解析
+	const v1Files: Record<string, string> = {
+		"/proc/self/cgroup": "9:memory:/system.slice/minipibot.service\n",
+		"/sys/fs/cgroup/memory/system.slice/minipibot.service/memory.limit_in_bytes": "471859200\n",
+	};
+	const v1Scoped = memoryDoctorChecks(configWith({ maxMib: 400 }), { readText: (p) => {
+		const v = v1Files[p];
+		if (v === undefined) throw new Error("ENOENT");
+		return v;
+	} });
+	const v1 = v1Scoped.find((c) => c.id === "memory-cgroup");
+	assert.equal(v1?.status, "ok", "v1 单元节点 450M，maxMib 400 → ok 余量 50");
+	assert.match(v1!.detail!, /余量 50 MiB/);
+
+	// /proc/self/cgroup 不可读 → 回退根路径（fail-open，维持旧行为）
+	const fallback = memoryDoctorChecks(configWith({ maxMib: 480 }), { readText: (p) => p === "/sys/fs/cgroup/memory.max" ? "471859200\n" : (() => { throw new Error("ENOENT"); })() });
+	assert.equal(fallback.find((c) => c.id === "memory-cgroup")?.status, "error", "cgroup 解析失败回退根路径对照仍生效");
+});
+
 test("AC-5 cgroup 余量 <10%：warn；v1 路径与不限值不误报", () => {
 	// 400/430 ≈ 93% → 余量不足
 	const tight = memoryDoctorChecks(configWith({ maxMib: 400 }), { readText: (p) => p.endsWith("memory.max") ? "450971566" : (() => { throw new Error("ENOENT"); })() });

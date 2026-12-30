@@ -1098,11 +1098,12 @@ export function loadConfig(): AppConfig {
 		// BRD-054：运行时内存预算守卫（memory.* 需重启）。缺省开（纯保护性护栏）；水位按
 		// systemd 建议值推导（warn = MemoryHigh 350M − 50、max = MemoryMax 450M − 50）；
 		// max ≥ warn + 16（滞回带）fail-closed 拒启——护栏自相矛盾的配置活不到运行期。
+		// 校验只约束启用态：guardEnabled=false = 现状逐字节一致（矛盾值原样保留不拒启）。
 		memory: (() => {
 			const guardEnabled = layeredBool("MINIPIBOT_MEMORY_GUARD", "memory", "guardEnabled", true);
 			const warnMib = layeredIntInRange("MINIPIBOT_MEMORY_WARN_MIB", "memory", "warnMib", 300, 128, 4096);
 			const maxMib = layeredIntInRange("MINIPIBOT_MEMORY_MAX_MIB", "memory", "maxMib", 400, 128, 4096);
-			if (maxMib < warnMib + 16) {
+			if (guardEnabled && maxMib < warnMib + 16) {
 				throw new Error(`memory.maxMib（${maxMib}）必须 ≥ memory.warnMib（${warnMib}）+ 16（滞回带）`);
 			}
 			return {

@@ -74,16 +74,26 @@ export function memoryDoctorChecks(config: AppConfig, ctx: Pick<DoctorContext, "
 }
 
 /**
- * cgroup v2 memory.max → v1 limit_in_bytes 顺读。
- * 返回：数值 = 已设限的 字节数；null = 可读但不限（`max` / v1 哨兵值）；undefined = 读不到（非 cgroup 环境）。
+ * cgroup 限值读取（对照 systemd MemoryMax）。
+ *
+ * 关键事实：systemd 单元的 MemoryMax 落在**单元自身节点**下
+ * （v2：`/sys/fs/cgroup/system.slice/<unit>.service/memory.max`；v1：`/sys/fs/cgroup/memory/<path>/memory.limit_in_bytes`），
+ * 根节点通常是 "max"——只读根节点会把 AC-5 要抓的配置漂移误报成「未设限」。
+ * 先经 /proc/self/cgroup 解析本进程所属 scope 相对路径，失败回退根路径（fail-open）。
+ *
+ * 返回：数值 = 已设限字节数；null = 可读但不限（`max` / v1 哨兵值）；undefined = 读不到（非 cgroup 环境）。
  */
 function readCgroupMemoryMax(readText: (p: string) => string): number | null | undefined {
-	for (const [p, v1] of [
-		["/sys/fs/cgroup/memory.max", false],
-		["/sys/fs/cgroup/memory/memory.limit_in_bytes", true],
-	] as const) {
+	const scope = cgroupScopePaths(readText);
+	const candidates: { path: string; v1: boolean }[] = [
+		...scope.v2.map((r) => ({ path: `/sys/fs/cgroup${r}/memory.max`, v1: false })),
+		{ path: "/sys/fs/cgroup/memory.max", v1: false },
+		...scope.v1.map((r) => ({ path: `/sys/fs/cgroup/memory${r}/memory.limit_in_bytes`, v1: true })),
+		{ path: "/sys/fs/cgroup/memory/memory.limit_in_bytes", v1: true },
+	];
+	for (const { path, v1 } of candidates) {
 		try {
-			const raw = readText(p).trim();
+			const raw = readText(path).trim();
 			if (!raw) continue;
 			if (raw === "max") return null;
 			const value = Number(raw);
@@ -92,8 +102,25 @@ function readCgroupMemoryMax(readText: (p: string) => string): number | null | u
 			if (v1 && value >= Number(1n << 62n)) return null;
 			return value;
 		} catch {
-			/* 尝试下一路径 */
+			/* 尝试下一候选 */
 		}
 	}
 	return undefined;
+}
+
+/** /proc/self/cgroup → 本进程 cgroup 相对路径（v2 统一层级 + v1 memory 控制器；不可读/无匹配 → 空清单）。 */
+function cgroupScopePaths(readText: (p: string) => string): { v2: string[]; v1: string[] } {
+	const result: { v2: string[]; v1: string[] } = { v2: [], v1: [] };
+	try {
+		for (const line of readText("/proc/self/cgroup").split("\n")) {
+			const m = line.match(/^\d+:([^:]*):(.+)$/);
+			if (!m) continue;
+			const rel = m[2]!.startsWith("/") ? m[2]! : `/${m[2]!}`;
+			if (m[1] === "") result.v2.push(rel);
+			else if (m[1]!.split(",").includes("memory")) result.v1.push(rel);
+		}
+	} catch {
+		/* 容器外/不可读：回退根路径候选 */
+	}
+	return result;
 }

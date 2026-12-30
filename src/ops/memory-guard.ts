@@ -64,7 +64,8 @@ export class MemoryGuard {
 	private disposals = 0;
 	/** 当前水位期已成功推送过的档位（high→critical 升级各推一次）。 */
 	private readonly notifiedLevels = new Set<Exclude<MemoryPressure, "ok">>();
-	private notifyAttempts = 0;
+	/** 每档位独立重试预算（同水位期）——high 档失败耗尽不得吞掉 critical 升级后的告警机会。 */
+	private readonly notifyAttempts = new Map<Exclude<MemoryPressure, "ok">, number>();
 
 	private readonly opts: MemoryGuardOptions;
 
@@ -132,6 +133,9 @@ export class MemoryGuard {
 					if (this.pressure !== "critical") this.enter("critical", rssMib); // high → critical 升级
 				} else if (rssMib >= warnMib) {
 					this.lowStreak = 0;
+				} else if (rssMib >= warnMib - HYSTERESIS_MIB) {
+					// 滞回带内（[warn−16, warn)）：既不升级也不积累回落——防在线附近抖荡反复进出高压态。
+					this.lowStreak = 0;
 				} else {
 					this.lowStreak += 1;
 					if (this.lowStreak >= LOW_EXIT_TICKS) this.exit(rssMib);
@@ -151,7 +155,7 @@ export class MemoryGuard {
 			this.enteredAt = this.opts.now?.() ?? Date.now();
 			this.disposals = 0;
 			this.notifiedLevels.clear();
-			this.notifyAttempts = 0;
+			this.notifyAttempts.clear();
 		}
 		this.highStreak = 0;
 		this.lowStreak = 0;
@@ -176,7 +180,7 @@ export class MemoryGuard {
 		this.lowStreak = 0;
 		this.enteredAt = undefined;
 		this.notifiedLevels.clear();
-		this.notifyAttempts = 0;
+		this.notifyAttempts.clear();
 		// 恢复不推卡（低噪声纪律）：/status 与日志可见即可。
 		log.info("[memory-guard] 内存水位回落至正常", { rssMib: Number(rssMib.toFixed(1)) });
 	}
@@ -190,8 +194,9 @@ export class MemoryGuard {
 
 	private dispatchNotify(level: Exclude<MemoryPressure, "ok">, rssMib: number): void {
 		if (!this.opts.notify || this.notifiedLevels.has(level)) return;
-		if (this.notifyAttempts >= NOTIFY_MAX_ATTEMPTS) return;
-		this.notifyAttempts += 1;
+		const attempts = this.notifyAttempts.get(level) ?? 0;
+		if (attempts >= NOTIFY_MAX_ATTEMPTS) return;
+		this.notifyAttempts.set(level, attempts + 1);
 		// 乐观标记（确定性语义）：派发即标记，失败 catch 撤标记交下 tick 重试——
 		// 成功不再重推不依赖 promise resolution 时序（60s sweeper 间隔远长于微任务，但语义不靠它）。
 		this.notifiedLevels.add(level);

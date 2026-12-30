@@ -89,6 +89,15 @@ test("memory.* 跨键校验：maxMib < warnMib+16 fail-closed 拒启（env 与 c
 	assert.throws(() => loadConfig(), /滞回带/, "env 路径同样拒启");
 });
 
+test("memory.* 守卫关闭态：矛盾水位不拒启（off = 现状逐字节一致，校验只约束启用态）", (t) => {
+	const env = withIsolatedState(JSON.stringify({ memory: { guardEnabled: false, warnMib: 300, maxMib: 300 } }));
+	t.after(env.restore);
+	const cfg = loadConfig();
+	assert.equal(cfg.memory.guardEnabled, false);
+	assert.equal(cfg.memory.warnMib, 300);
+	assert.equal(cfg.memory.maxMib, 300, "关闭态下矛盾值原样保留——护栏关闭即 systemd 唯一防线，不因死配置拒启");
+});
+
 test("memory.* 范围：warn/max 超 128..4096 fail-closed 拒启（layeredIntInRange 语义）", (t) => {
 	const env = withIsolatedState();
 	t.after(env.restore);

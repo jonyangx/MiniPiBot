@@ -186,6 +186,65 @@ test("构造校验：maxMib < warnMib + 滞回带 fail-closed", () => {
 	assert.throws(() => new MemoryGuard({ warnMib: 300, maxMib: 300 + HYSTERESIS_MIB - 1, shedCoding: false }), /滞回带/);
 });
 
+test("AC-1 滞回带下界：RSS 落在 [warn−16, warn) 内不积累回落——5 tick 后仍高压（防在线附近抖荡）", () => {
+	const rss = fakeRss();
+	const h = harness(rss);
+	rss.set(320);
+	for (let i = 0; i < 4; i++) h.guard.tick();
+	assert.equal(h.guard.status().pressure, "high");
+	// 290 ∈ [284, 300)：低于告警线但在滞回带内——不积累 lowStreak
+	rss.set(290);
+	for (let i = 0; i < 6; i++) h.guard.tick();
+	assert.equal(h.guard.status().pressure, "high", "滞回带内 5 tick 不得退出高压");
+	// 跌破带下界（< 284）才积累回落
+	rss.set(200);
+	for (let i = 0; i < 5; i++) h.guard.tick();
+	assert.equal(h.guard.status().pressure, "ok");
+});
+
+test("AC-3 每档位独立重试预算：high 三连败不吞掉 critical 的告警机会", async () => {
+	const rss = fakeRss();
+	const h = harness(rss, { failAlways: true });
+	rss.set(320);
+	// high 进入 + 3 次失败重试（逐 tick 交错 flush 驱动重试链）
+	for (let round = 0; round < 8; round++) {
+		h.guard.tick();
+		await new Promise((r) => setImmediate(r));
+	}
+	assert.equal(h.notifications.length, 0);
+	// 升级 critical：即使 high 档预算耗尽，critical 档仍应有独立尝试机会（推送仍失败则不成功，
+	// 但断言点在于 critical 档进入了尝试序列——换成功 notify 验证可达性）
+	rss.set(420);
+	const s = h.guard.tick();
+	assert.equal(s.pressure, "critical");
+	await new Promise((r) => setImmediate(r));
+	// failAlways 下 critical 尝试也失败——但已消耗的是 critical 自己的预算；
+	// 用成功通道复验：重建守卫，high 失败 3 次后升级，critical 一次送达
+	const rss2 = fakeRss();
+	let failHigh = true;
+	const notifications2: string[] = [];
+	const g2 = new MemoryGuard({
+		warnMib: 300, maxMib: 400, shedCoding: false,
+		rss: rss2.rss,
+		notify: (text) => {
+			if (failHigh && rss2.rss() < 400 * 1024 * 1024) return Promise.reject(new Error("high-down"));
+			notifications2.push(text);
+			return Promise.resolve();
+		},
+		retireIdle: () => 0,
+	});
+	rss2.set(320);
+	for (let round = 0; round < 8; round++) {
+		g2.tick();
+		await new Promise((r) => setImmediate(r));
+	}
+	rss2.set(420);
+	g2.tick();
+	await new Promise((r) => setImmediate(r));
+	assert.equal(notifications2.length, 1, "critical 档独立预算——升级后告警必达");
+	assert.match(notifications2[0]!, /内存临界/);
+});
+
 test("L3 工具缝：guard 拒绝直达（run 零调用）；未注入/undefined 行为不变", async () => {
 	// execute 的 onUpdate/ctx 参数在直跑单测中不参与（直调无会话上下文）。
 	const exec = (tool: ReturnType<typeof createPiCodeAgentTool>) =>
