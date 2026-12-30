@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""ease-cli 固化入口命令层（ease-cli schema 3 / Lynes 1.0.81 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
+"""ease-cli 固化入口命令层（ease-cli schema 3 / Lynes 1.1.2 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
 
-EM-096 会话家族退役后命令面（agent-context schema_version 3，2026-12-30 1.0.81 实测校准）：
+EM-096 会话家族退役后命令面（agent-context schema_version 3，2026-12-30 按实装 1.1.2 校准——
+task pending/cleanup/terminate 等新面随 f401658 vendored 前滚进 1.1.2，1.0.81 无此面）：
 session 族/chat 族/dpms/ask 已退役，会话读取收敛 task 系单入口（task messages --session-id）；
-team 族回归（组织域）；新增 task pending/delegation、cleanup 只读两步。
+team 族回归（组织域）；task pending/delegation、cleanup 只读两步。
+Lynes 1.1.3 起（a35f52a 已出包）：新增 task locate（EM-111 旁路定位）与 self-heal audit
+（EM-114 自愈审计）——旧二进制上报未知命令，升级 ease-lynes 后生效。
 
 安全边界同入口（刻意收窄，勿放宽）：命令词只来自 BUILDERS 派发表——本模块只构造 ease-cli
 的只读查询命令词，用户参数只填值位，永不充当命令词（派发表之外无任何 ease-cli 命令可达）。
@@ -27,7 +30,7 @@ from ease_support import (
     token_problem,
 )
 
-USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill 只读查询派发器，schema 3 / 1.0.81 命令面）
+USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill 只读查询派发器，schema 3 / 1.1.2 命令面）
 
 用法:
   cli.py status [--json]                            本机实例就绪探针(healthy/recovering/unreachable)
@@ -57,6 +60,13 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py task-messages <sessionId> [--since n] [--limit n] [--json]
                                                     会话消息(分页读;--since 差量游标,取响应
                                                     nextAfterSeq 下轮续读)
+  cli.py task-locate <远端任务编号> [--domain remote|local] [--json]
+                                                    旁路定位四要素:进展/阻塞点+证据/停留原因/
+                                                    故障原因(Lynes 1.1.3 起;id=task_ 前缀
+                                                    taskKey 或数字 topicId,非 A:短引用/T-code,
+                                                    task-list --full 的 providerTaskId 换算)
+  cli.py self-heal-audit [--limit n] [--json]       本地自愈审计留痕查询(登录自动重登/瞬态幂等
+                                                    重试/超限升级人工;Lynes 1.1.3 起,纯本地零 RPC)
   cli.py cleanup-preview [--json]                   本地资源清扫只读盘点(零删除副作用)
   cli.py cleanup-report [--json]                    清扫逐项影响报告(类别/大小/时效/判定依据)
   cli.py repo-find <系统名>                          按系统名模糊查询仓库 git 地址
@@ -70,6 +80,8 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py task-pending --json
   cli.py task-messages 42 --since 22 --limit 5
   cli.py task-watch 42 --timeout 5
+  cli.py task-locate task_227f575b9c21 --domain remote
+  cli.py self-heal-audit --limit 20 --json
   cli.py issue-recent --assignee zhangsan --days 14
 
 只读查询;变更类(task create/answer/choose/pause/resume/cancel/retry/terminate、task
@@ -378,6 +390,67 @@ def build_task_messages(rest):
         extra_value_flags=("--limit", "--since"))
 
 
+# EM-111-S2 task locate 的 id 口径（Lynes 1.1.3 起）：远端任务编号——task_ 前缀 taskKey 或数字
+# topicId。与 task detail/progress/watch 的 A:短引用/T-code 口径不同，A:/T-code 传入即拒
+# （防串口径：task-list --full 的 providerTaskId 字段才是换算来源）。
+_LOCATE_ID_PREFIXES = ("task_",)
+
+
+def _locate_id_problem(value):
+    text = value.strip()
+    if text != value:
+        return "task-locate 的任务编号含首尾空白"
+    lowered = text.lower()
+    if not (any(lowered.startswith(p) and len(text) > len(p) and text[len(p):].isalnum() for p in _LOCATE_ID_PREFIXES)
+            or text.isdigit()):
+        return "task-locate 吃远端任务编号（task_ 前缀 taskKey 或数字 topicId），不是 A:短引用/T-code——用 task-list --full 查 providerTaskId 换算"
+    return None
+
+
+def build_task_locate(rest):
+    """task locate <远端任务编号>（EM-111-S2，Lynes 1.1.3 起）：旁路定位四要素——进展/阻塞点＋
+    证据/停留原因/故障原因一次拿齐，等待证据化（「在等」与「为什么在等」同交付）。
+    --domain remote（缺省，云端）/local（本地实例）；只读零写。id 口径与 task detail/watch 不同
+    （远端任务编号，非 A:短引用/T-code）——串口径 fail-closed 拒并给换算指引。"""
+    bools, values, positional, problem = parse_tokens(
+        rest, bool_flags=("--json",), value_flags=("--domain",))
+    if problem:
+        return None, None, problem
+    if len(positional) != 1:
+        return None, None, "task-locate 需要 1 个位置参数（远端任务编号：task_ 前缀 taskKey 或数字 topicId，task-list --full 的 providerTaskId）"
+    problem = token_problem(positional[0], "远端任务编号") or _locate_id_problem(positional[0])
+    if problem:
+        return None, None, problem
+    if "--domain" in values and values["--domain"] not in ("remote", "local"):
+        return None, None, "--domain 仅支持 remote（缺省，云端）或 local（本地实例）"
+    argv = ["task", "locate", positional[0]]
+    if "--json" in bools:
+        argv.append("--json")
+    if "--domain" in values:
+        argv.extend(("--domain", values["--domain"]))
+    return argv, None, None
+
+
+def build_self_heal_audit(rest):
+    """self-heal audit（EM-114-S1，Lynes 1.1.3 起）：本地自愈审计留痕只读查询——登录自动重登/
+    瞬态幂等重试/超限升级人工；--limit 默认 50；纯本地零 RPC（读 <EASE_DIR>/self-heal-audit.jsonl）。"""
+    bools, values, positional, problem = parse_tokens(
+        rest, bool_flags=("--json",), value_flags=("--limit",))
+    if problem:
+        return None, None, problem
+    if positional:
+        return None, None, "self-heal-audit 不接受位置参数"
+    argv = ["self-heal", "audit"]
+    if "--json" in bools:
+        argv.append("--json")
+    if "--limit" in values:
+        limit, problem = int_flag_problem(values, "--limit", 1, 1000)
+        if problem:
+            return None, None, problem
+        argv.extend(("--limit", str(limit)))
+    return argv, None, None
+
+
 def build_task_list(rest):
     """task list：恒 --json；默认裁剪为三要素行，--full 输出原始 JSON（--full 是入口本地
     flag，不透传给 ease-cli）；--page 翻页/--pick 沿列表末尾示例换序号。"""
@@ -473,6 +546,8 @@ BUILDERS = {
     "task-tree": build_task_tree,
     "task-delegation-status": build_task_delegation_status,
     "task-messages": build_task_messages,
+    "task-locate": build_task_locate,
+    "self-heal-audit": build_self_heal_audit,
     "cleanup-preview": build_cleanup_preview,
     "cleanup-report": build_cleanup_report,
     "repo-find": build_repo_find,

@@ -7,8 +7,9 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   ease_support.py  —— 常量、值位白名单校验（token_problem/parse_tokens/int_flag_problem）、二进制解析
   ease_commands.py —— USAGE、只读子命令构造器（BUILDERS 派发表）、task-list 三要素裁剪
 
-子命令（ease-cli schema 3 / Lynes 1.0.81 只读命令面——EM-096 会话家族退役后，只构造 ease-cli
-的只读查询命令词，参数经白名单校验后直跑）：
+子命令（ease-cli schema 3 / Lynes 1.1.2 只读命令面——EM-096 会话家族退役后，只构造 ease-cli
+的只读查询命令词，参数经白名单校验后直跑；标注 1.1.3 的两项在旧二进制上报未知命令，
+升级 ease-lynes 后生效）：
   status [--json] / whoami
   project-list [--project <名>] [--json] / project-members / project-sessions
   team-list [--agent <id>] / team-get --team-id / team-sessions --team-id [--include-archived]
@@ -21,6 +22,9 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   task-tree [--session-id <编号>] / task-delegation-status <delegationId> [--session-id]
   task-messages <sessionId> [--since n] [--limit n] [--json]（--since 差量游标，取响应
             nextAfterSeq 作下轮 --since 续读——events 桥断点续读依赖）
+  task-locate <远端任务编号> [--domain remote|local] [--json]（EM-111 旁路定位四要素，
+            1.1.3 起；id=task_ taskKey 或数字 topicId，非 A:短引用/T-code）
+  self-heal-audit [--limit n] [--json]（EM-114 本地自愈审计留痕，1.1.3 起，纯本地零 RPC）
   cleanup-preview [--json] / cleanup-report [--json]（EM-110 只读两步；run 删除类不入）
   repo-find <系统名> / issue-recent --assignee <名> [--days n]
   help
@@ -33,7 +37,9 @@ init、/login、/logout 一律不可达，必须走 bash 审批链（聊天内�
 开放任意命令透传即绕过审批语义（与 orca cli.py 同款边界，BRD-037 口径）。
 
 task/project/team 查询需已 /login（一次性凭据动作走审批链；1.0.81 起 --reuse-only 可复用
-桌面登录态零扫码，登录态持久；未登录报 NOT_LOGGED_IN 结构化错误）。盯守 = task-watch
+桌面登录态零扫码，登录态持久；未登录报 NOT_LOGGED_IN 结构化错误；1.1.3 起派工链路对幂等
+请求自动自愈——SESSION_INVALID 静默复用桌面登录态换发新会话＋同载荷幂等重放，审计可经
+self-heal-audit 查询）。盯守 = task-watch
 有界等待（默认 96 秒，终态 exit 0／超时 exit 3，退出码原样透传；--timeout 钳位 1..110
 防与 115s 入口兜底竞速）——替代旧「窗口间多次查询」口径，勿自写无界轮询。
 

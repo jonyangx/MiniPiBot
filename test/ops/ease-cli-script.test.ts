@@ -1,9 +1,10 @@
 /**
- * ease-cli skill 固定入口（skills/ease/scripts/cli.py）行为测试（ease-cli schema 3 / 1.0.81 命令面）：
+ * ease-cli skill 固定入口（skills/ease/scripts/cli.py）行为测试（ease-cli schema 3 / 1.1.2 实装面＋1.1.3 增量）：
  * 经 EASE_CLI_BIN 注入 fake ease-cli，验证——
  * ① 派发精确性：子命令 → ease-cli argv 构造正确（命令词来自派发表、参数只填值位、
  *    schema 3 语义：task detail/progress/watch 位置参数直传、task messages --session-id + --since
- *    差量游标、team 族回归只读面、task pending/delegation/cleanup 只读新增）＋ EASE_DIR
+ *    差量游标、team 族回归只读面、task pending/delegation/cleanup 只读新增、
+ *    task-locate/self-heal-audit 1.1.3 增量＋locate id 口径 fail-closed）＋ EASE_DIR
  *    单源注入（setdefault，显式优先）；
  * ② task-list 三要素裁剪（用户定则）：默认输出「序号 | 标题 | 状态」行，--full 原始 JSON，
  *    解析不出数组形态 fail-open 原样透传；
@@ -93,14 +94,29 @@ test("ease-cli cli.py：派发精确性（命令词钉死派发表，参数只�
 	assert.deepEqual(easeArgv(["task-summary", "--project", "ease-mono"]), ["task", "summary", "--project", "ease-mono"]);
 	assert.deepEqual(easeArgv(["task-summary", "--full"]), ["task", "summary", "--full"]);
 	assert.equal(runScript(["task-summary", "--json"], base).code, 2);
-	// 1.0.81 新面：task pending / delegation status / cleanup 只读两步
+	// 1.1.3 增量（a35f52a）：task locate（旁路定位，id=远端任务编号）＋ self-heal audit
+	assert.deepEqual(easeArgv(["task-locate", "task_227f575b9c21"]), ["task", "locate", "task_227f575b9c21"]);
+	assert.deepEqual(
+		easeArgv(["task-locate", "12345", "--domain", "local", "--json"]),
+		["task", "locate", "12345", "--json", "--domain", "local"]);
+	assert.deepEqual(easeArgv(["task-locate", "12345", "--domain", "remote"]), ["task", "locate", "12345", "--domain", "remote"]);
+	assert.equal(runScript(["task-locate"], base).code, 2); // 缺 id
+	assert.match(runScript(["task-locate", "A:b9b73a"], base).stderr, /远端任务编号/); // A:短引用串口径 fail-closed 拒
+	assert.equal(runScript(["task-locate", "T-DPMS-01"], base).code, 2); // T-code 同样不受理
+	assert.equal(runScript(["task-locate", "12345", "--domain", "staging"], base).code, 2); // domain 枚举
+	assert.deepEqual(easeArgv(["self-heal-audit"]), ["self-heal", "audit"]);
+	assert.deepEqual(easeArgv(["self-heal-audit", "--limit", "20", "--json"]), ["self-heal", "audit", "--json", "--limit", "20"]);
+	assert.equal(runScript(["self-heal-audit", "--limit", "0"], base).code, 2);
+	assert.equal(runScript(["self-heal-audit", "--limit", "abc"], base).code, 2);
+	assert.equal(runScript(["self-heal-audit", "extra"], base).code, 2); // 不吃位置参数
+	// 1.1.2 新面：task pending / delegation status / cleanup 只读两步
 	assert.deepEqual(easeArgv(["task-pending"]), ["task", "pending"]);
 	assert.deepEqual(easeArgv(["task-pending", "--json"]), ["task", "pending", "--json"]);
 	assert.deepEqual(easeArgv(["task-delegation-status", "d-1"]), ["task", "delegation", "status", "d-1"]);
 	assert.deepEqual(easeArgv(["task-delegation-status", "d-1", "--session-id", "7"]), ["task", "delegation", "status", "d-1", "--session-id", "7"]);
 	assert.deepEqual(easeArgv(["cleanup-preview", "--json"]), ["cleanup", "preview", "--json"]);
 	assert.deepEqual(easeArgv(["cleanup-report"]), ["cleanup", "report"]);
-	// 1.0.81 组织域回归：team 族只读面
+	// 1.1.2 组织域回归：team 族只读面
 	assert.deepEqual(easeArgv(["team-list"]), ["team", "list"]);
 	assert.deepEqual(easeArgv(["team-list", "--agent", "ease-tiangong", "--json"]), ["team", "list", "--agent", "ease-tiangong", "--json"]);
 	assert.deepEqual(easeArgv(["team-get", "--team-id", "9", "--json"]), ["team", "get", "--team-id", "9", "--json"]);
@@ -188,7 +204,8 @@ test("ease-cli cli.py：fail-closed 边界（变更类不可路由 / 退役词�
 	const base = { EASE_CLI_BIN: fake };
 
 	// 变更/凭据/退役类命令词不在派发表 → 一律 exit 2（结构保证：命令词只来自 BUILDERS）
-	for (const sub of ["create", "task-create", "answer", "pause", "resume", "cancel", "retry", "terminate", "choose", "ask", "init", "logout", "login", "/login", "/logout", "cleanup-run", "team-create", "project-create", "delegation", "issue", "task", "project", "team", "chat", "session", "dpms"]) {
+	// self-heal 裸词不可路由（只有 self-heal-audit 只读面入表）
+	for (const sub of ["create", "task-create", "answer", "pause", "resume", "cancel", "retry", "terminate", "choose", "ask", "init", "logout", "login", "/login", "/logout", "cleanup-run", "team-create", "project-create", "delegation", "issue", "task", "project", "team", "chat", "session", "dpms", "self-heal", "locate"]) {
 		const r = runScript([sub], base);
 		assert.equal(r.code, 2, `子命令 ${sub} 应不可路由（exit 2）`);
 		assert.match(r.stderr, /未知子命令/);
