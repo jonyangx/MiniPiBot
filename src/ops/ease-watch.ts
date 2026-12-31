@@ -160,7 +160,7 @@ export function renderEaseStatus(state: EaseBridgeState, notifyChatid: string | 
 		lines.push(`${ICON.warn} 静默：${reason}${diag?.lastPollOkAt ? `，最后成功轮询 ${fmtClock(Date.parse(diag.lastPollOkAt))}` : ""}`);
 	}
 	const eventsMode = cap?.cursorMode
-		? `cursor（${cap.messagesCommand ?? "session"} 面，agent-context schema v${cap.schemaVersion ?? "?"}${cap.checkedAt ? `，探针 ${fmtClock(Date.parse(cap.checkedAt))}` : ""}）`
+		? `cursor（${cap.messagesCommand ?? "task"} 面，agent-context schema v${cap.schemaVersion ?? "?"}${cap.checkedAt ? `，探针 ${fmtClock(Date.parse(cap.checkedAt))}` : ""}）`
 		: `legacy（${cap ? `schema v${cap.schemaVersion ?? "?"}` : "未探针"}——事件通道关闭）`;
 	lines.push(`事件档：${eventsMode}`);
 	const tracked = state.sessions ?? [];

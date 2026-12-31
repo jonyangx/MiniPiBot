@@ -9,11 +9,13 @@
  *   0.9.0 实测）——healthy（运行中）/ recovering（服务可达但未登录→推「需要 /login」
  *   提醒卡，同一失效期一次、恢复复位）/ unreachable（静默待恢复，orca 桥同口径）。
  * - **events 档（能力探针门控）**：差量拉取 + 事件类型化分类推送。探针每 N tick 经
- *   `agent-context --json` 现读契约，双面兼容——0.9.x 的 `session messages --since`
- *   （EM-084 原始面）与 1.0.81+（schema 3）的 `task messages --since`（EM-096 会话族
- *   退役后的承接面；游标 = 顶层 nextAfterSeq）。探针未命中前事件通道保持关闭并在 diag
- *   明示，绝不 LLM 读流水猜事件（BRD-052 RC3 纪律）。会话登记面 = /ease watch 宿主
- *   直答命令（serve-inbound stage-0，仅管理员单聊）。
+ *   `agent-context --json` 现读 **contract.messagesCommand 结构化字段**（[EM-120-S1]
+ *   契约对齐——schema ≥4；命令树/prose 推断已废弃，12-29 断裂教训上游立法）。差量走
+ *   `--events-only`（上游滤周期心跳与用户消息）；游标 = 顶层 nextAfterSeq；任务级终态
+ *   判据 = terminal 行带结构化 verdict（单源 server completionSummary join——步骤级
+ *   交付 summary 同型恒无 verdict，不据此注销）。探针未命中（schema ≤3）事件通道保持
+ *   关闭并在 diag 明示，绝不 LLM 读流水猜事件（BRD-052 RC3 纪律）。会话登记面 =
+ *   /ease watch 宿主直答命令（serve-inbound stage-0，仅管理员单聊）。
  *
  * 设计约束（照抄 orca 桥纪律）：off（缺省）= 零开销零推送；tick 异常绝不外抛；推送
  * 失败不静默丢事件（提醒卡重试有界）；失败隔离单条卡；静默态翻转才记日志。
@@ -47,14 +49,9 @@ const MAX_LOGIN_NOTIFY_RETRIES = 3;
 /** 能力探针结果（agent-context 现读解析）。 */
 export interface EaseCapability {
 	schemaVersion?: number;
-	/** EM-084 R3 差量游标：messages 支持 --since 时 true。 */
+	/** 事件档武装（contract.messagesCommand 在位即武装——schema ≥4）。 */
 	cursorMode: boolean;
-	/**
-	 * 差量命令面：0.9.x = session 族（EM-084 原始目标面）；1.0.81+（schema 3）= task 族
-	 * （EM-096 会话族退役重映射——2026-12-31 实测 task messages flags 含 --since）。
-	 * 探针只认 session 族导致 1.0.81 起事件档永久失能（12-28 schema2 true → 12-29 升级
-	 * 翻 false），修复 = 双面兼容。
-	 */
+	/** 差量命令面（契约字段直读：BOT.md 权威来源；命令树推断已废弃）。 */
 	messagesCommand?: "session" | "task";
 	checkedAt: string;
 }
@@ -200,26 +197,25 @@ function defaultRunner(config: AppConfig): EaseCliRunner {
 }
 
 /**
- * 能力探针：agent-context 现读。双契约面兼容——①0.9.x 的 session→messages--since
- * （EM-084 原始目标面，schema 2 实测可用）；②1.0.81+（schema 3）的 task→messages
- * --since（EM-096 会话族退役后的承接面，2026-12-31 实测 flags 含 --since）。
+ * 能力探针：agent-context 现读 [EM-120-S1 契约对齐]。读 `contract.messagesCommand` 结构化
+ * 字段（BOT.md 唯一权威来源；schema 4 起在位）——**命令树推断废弃**（12-29 EM-096 实发教训
+ * 上游已立法：命令面迁移须 bump schema_version＋弃用窗口，消费者按契约字段协商 fail-fast，
+ * 按命令树/prose 推断不被支持）。无 contract 字段（schema ≤3）＝不武装事件档，diag 明示
+ * legacy——升级 ease-cli 后无需重启自动升级（探针周期复查）。
  * 探针失败 fail-open（保留旧 capability / 未曾探过按 legacy）。
  */
 export function parseEaseCapability(json: Record<string, unknown> | undefined): EaseCapability {
-	const commands = Array.isArray(json?.commands) ? json!.commands as Array<Record<string, unknown>> : [];
-	const groupHasSince = (group: string): boolean => {
-		const cmd = commands.find((c) => c?.name === group && Array.isArray(c.commands)) as { commands?: Array<Record<string, unknown>> } | undefined;
-		const messages = cmd?.commands?.find((c) => c?.name === "messages");
-		return !!messages && Array.isArray(messages.options) && (messages.options as Array<Record<string, unknown>>)
-			.some((o) => typeof o?.flag === "string" && o.flag.startsWith("--since"));
-	};
-	const task = groupHasSince("task");
-	const session = groupHasSince("session");
-	const version = json?.schema_version;
+	const contract = json?.contract && typeof json?.contract === "object" ? json!.contract as Record<string, unknown> : undefined;
+	const compatibility = json?.compatibility && typeof json?.compatibility === "object" ? json!.compatibility as Record<string, unknown> : undefined;
+	const declared = compatibility?.schemaVersion;
+	const version = typeof declared === "number" && Number.isFinite(declared) ? declared
+		: typeof json?.schema_version === "number" ? json!.schema_version as number : undefined;
+	const messagesCommand = contract?.messagesCommand === "task" || contract?.messagesCommand === "session"
+		? contract.messagesCommand as "task" | "session" : undefined;
 	return {
-		schemaVersion: typeof version === "number" ? version : undefined,
-		cursorMode: task || session,
-		messagesCommand: task ? "task" : session ? "session" : undefined,
+		schemaVersion: version,
+		cursorMode: messagesCommand !== undefined,
+		messagesCommand,
 		checkedAt: new Date().toISOString(),
 	};
 }
@@ -242,10 +238,16 @@ export type EaseEventKind = "question" | "terminal" | "stage" | "blocked" | "not
 
 export interface EaseSessionMessage {
 	id?: string;
-	/** 单调游标（1.0.81 实测：`-o json` 出 number、缺省输出出 string——消费一律 Number 强转）。 */
+	/** 单调游标（`-o json` 出 number、缺省输出出 string——消费一律 Number 强转）。 */
 	seq?: number | string;
 	authorId?: string;
 	type?: string;
+	/** [EM-120-S1] 机器面结构化标记（schema 4）：heartbeat/stage/自由标识透传。 */
+	subtype?: string;
+	/** [EM-120-S1] 原始叙事节点透传（kind: stage|status）。 */
+	node?: { kind: string; detail: string };
+	/** [EM-120-S1] 任务级终态 verdict（server completionSummary 单源 join；步骤级交付恒无）。 */
+	verdict?: string;
 	content?: string;
 	createdAt?: string;
 }
@@ -255,12 +257,9 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 	if (type === "question_card") return "question";
 	if (type === "terminal") return "terminal";
 	if (type === "progress") {
-		// 1.0.81 实测：progress 混有两类——阶段事件（「【SA 开始执行】已受理：…」等）与周期
-		// 心跳（「项目服务 HH:MM 核对结果：等待成员完成当前工作…」约每分钟一条）。心跳按形态
-		// 精确静默防刷屏（全推 = 活跃任务每分钟一张卡；注意心跳正文会引用「最近阶段：SA 开始
-		// 执行」——按关键词过滤会误伤，必须锚定句式）。
-		const text = (message.content ?? "").slice(0, 400);
-		if (/^项目服务\s*\d{1,2}:\d{2}.*核对结果/.test(text)) return undefined;
+		// [EM-120-S1] 心跳经 `--events-only` 上游过滤（结构性依据 subtype=heartbeat，非文案）；
+		// 此处留结构化字段一行防御（漏网心跳静默）——不再对人类面改写文案做正则。
+		if (message.subtype === "heartbeat") return undefined;
 		return "stage";
 	}
 	if (type === "agent_message" || type === "coordination") {
@@ -274,30 +273,26 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 }
 
 /**
- * 差量游标推导：优先顶层 nextAfterSeq（1.0.81 契约——skill 派发表同源记录「响应
- * nextAfterSeq 作下轮 --since」）；缺失回退消息最大 seq（legacy session 面无顶层游标）。
- * 消息 seq 类型不稳定（-o json 出 number、缺省出 string）且**未按 seq 排序**——绝不
- * 用 messages.at(-1).seq（旧写法在新面会静默取错游标）。
+ * 差量游标＝顶层 nextAfterSeq（BOT.md 契约钉死恒在；Number 容忍字符串形态）。
+ * 不再回退消息 seq 推导——契约面无该漂移空间。
  */
-export function nextEaseMessagesCursor(json: Record<string, unknown>, messages: EaseSessionMessage[]): number | undefined {
+export function nextEaseMessagesCursor(json: Record<string, unknown>): number | undefined {
 	const declared = json.nextAfterSeq;
 	if (typeof declared === "number" && Number.isFinite(declared)) return declared;
 	if (typeof declared === "string" && declared.trim() !== "" && Number.isFinite(Number(declared))) return Number(declared);
-	let max: number | undefined;
-	for (const m of messages) {
-		const seq = Number(m.seq);
-		if (Number.isFinite(seq) && (max === undefined || seq > max)) max = seq;
-	}
-	return max;
+	return undefined;
 }
 
-/** 终态判定（terminal 消息 content 前缀）——决定跟踪注销与卡片文案。 */
-export function easeTerminalVerdict(message: EaseSessionMessage): { kind: "completed" | "failed" | "cancelled" | "other"; title: string } {
-	const text = (message.content ?? "").trim();
-	if (/^这项工作已经完成|已完成|✅/.test(text)) return { kind: "completed", title: clipLine(text, 80) };
-	if (/失败|受阻|阻断/.test(text)) return { kind: "failed", title: clipLine(text, 120) };
-	if (/已取消|取消/.test(text)) return { kind: "cancelled", title: clipLine(text, 80) };
-	return { kind: "other", title: clipLine(text, 80) };
+/**
+ * [EM-120-S1] 任务级终态 verdict（结构化字段透传——单源＝server completionSummary join）。
+ * **无 verdict＝步骤级交付/过程性 summary，非任务终态**：type=terminal 来自 kind='summary'，
+ * 成员步骤交付同型（既有隐患：旧文案正则版无法区分，任何 terminal 行都会触发注销）。
+ * 消费侧判据＝「type=terminal 且带 verdict」——推终态卡与注销盯守同口径。
+ */
+export function easeTerminalVerdict(message: EaseSessionMessage): { kind: "completed" | "failed" | "cancelled"; title: string } | undefined {
+	const verdict = message.verdict;
+	if (verdict !== "completed" && verdict !== "failed" && verdict !== "cancelled") return undefined;
+	return { kind: verdict, title: clipLine((message.content ?? "").trim(), 120) };
 }
 
 /** 登录提醒卡（WeCom markdown 纪律：不用反引号/空行，命令用「」纯文本）。 */
@@ -458,32 +453,32 @@ export function startEaseBridge(opts: {
 
 	/**
 	 * [BRD-052 R2/R3 events 档] 差量拉取＋确定性分类推送（tick 内联，healthy 前置）。
-	 * - 每个跟踪会话按能力面拉取：1.0.81+（schema 3）= `task messages --session-id …
-	 *   --since <cursor> --limit 50`（EM-096 重映射后的承接面）；0.9.x legacy = 原
-	 *   `session messages` 形态。`-o json` 两面均可用（实测）且锁定 number 类型 seq。
-	 * - 游标 = 顶层 nextAfterSeq（缺失回退消息最大 seq；见 nextEaseMessagesCursor）；
+	 * - [EM-120-S1 契约对齐] 单面差量：`<messagesCommand> messages --session-id … --since
+	 *   <cursor> --limit 50 --events-only`（命令族＝contract.messagesCommand 契约字段直读；
+	 *   `--events-only` 上游滤周期心跳与用户消息——消费流零心跳零文案正则）；
+	 * - 游标 = 顶层 nextAfterSeq（契约钉死恒在；nextEaseMessagesCursor 单点）；
 	 * - 基线化：无游标的首拍只建基线（不回放历史——baselined 纪律，orca 桥同款）；
-	 * - 分类（classifyEaseMessage 零 LLM）：question→问题卡／terminal→终态卡＋注销／
-	 *   stage→阶段卡（progress 心跳静默）／blocked→阻塞卡；其余静默。去重账本 seenEvents
-	 *   防重启重推；
-	 * - 终态即停（EM-094 C1）：terminal 注销该会话跟踪（终态后不再拉）；跟踪表清空回纯 monitor。
+	 * - 分类（classifyEaseMessage 零 LLM）：question→问题卡／terminal→终态卡＋注销（**仅
+	 *   任务级终态＝带结构化 verdict**；步骤级交付 summary 静默不注销——EM-120-S1 判据）／
+	 *   stage→阶段卡／blocked→阻塞卡；其余静默。去重账本 seenEvents 防重启重推；
+	 * - 终态即停（EM-094 C1）：任务级终态注销该会话跟踪；跟踪表清空回纯 monitor。
 	 */
 	const drainTrackedSessions = async (): Promise<void> => {
 		if (!state.capability?.cursorMode) return;
 		const tracked = state.sessions ?? [];
 		if (tracked.length === 0) return;
-		const messagesCommand = state.capability.messagesCommand ?? "session";
+		const messagesCommand = state.capability.messagesCommand ?? "task";
 		let stateDirty = false;
 		for (const entry of [...tracked]) {
 			const sessionId = entry.sessionId;
 			try {
 				const cursor = state.cursors?.[sessionId];
-				const args = ["-o", "json", messagesCommand, "messages", "--session-id", sessionId, "--limit", "50",
+				const args = ["-o", "json", messagesCommand, "messages", "--session-id", sessionId, "--limit", "50", "--events-only",
 					...(cursor !== undefined ? ["--since", String(cursor)] : [])];
 				const res = await run(args);
 				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
 				const messages = res.json.messages as EaseSessionMessage[];
-				const nextCursor = nextEaseMessagesCursor(res.json, messages);
+				const nextCursor = nextEaseMessagesCursor(res.json);
 				if (cursor === undefined) {
 					// 首拍建基线：只记游标不推历史（重启后游标丢失同口径）。
 					if (nextCursor !== undefined) {
@@ -495,7 +490,8 @@ export function startEaseBridge(opts: {
 				// 推送目标经 notifyChatid 全局（会话级定向后续期；chatKey 已随登记留存）。
 				for (const message of messages) {
 					const kind = classifyEaseMessage(message);
-					if (!kind) continue;
+					// 终态行仅任务级（带 verdict）构成事件——步骤级交付 summary 静默。
+					if (!kind || (kind === "terminal" && easeTerminalVerdict(message) === undefined)) continue;
 					const messageId = message.id ?? `${sessionId}:${message.seq ?? "?"}`;
 					const fingerprint = easeEventFingerprint(sessionId, (message.content ?? "").slice(0, 200));
 					if (state.seenEvents?.[messageId] === fingerprint) continue;
@@ -507,8 +503,8 @@ export function startEaseBridge(opts: {
 					state.cursors![sessionId] = nextCursor;
 					stateDirty = true;
 				}
-				// 终态即停：terminal 出现即注销跟踪。
-				if (messages.some((m) => classifyEaseMessage(m) === "terminal")) {
+				// 终态即停：任务级终态（terminal 且带 verdict）注销跟踪。
+				if (messages.some((m) => classifyEaseMessage(m) === "terminal" && easeTerminalVerdict(m) !== undefined)) {
 					state.sessions = (state.sessions ?? []).filter((s) => s.sessionId !== sessionId);
 					delete state.cursors?.[sessionId];
 					stateDirty = true;
@@ -537,6 +533,7 @@ export function startEaseBridge(opts: {
 		}
 		if (kind === "terminal") {
 			const verdict = easeTerminalVerdict(message);
+			if (!verdict) return;
 			const icon = verdict.kind === "completed" ? ICON.ok : verdict.kind === "failed" ? ICON.warn : ICON.stop;
 			await pushCard(`${icon} **${channelTag("ease")} 任务终态**（${verdict.kind}，会话 ${short}）\n${verdict.title}\n本会话盯守已停止（终态即停）。`);
 			return;

@@ -1,11 +1,14 @@
 /**
  * ease 桥（BRD-052）行为测试：fake ease-cli runner 注入，验证——
- * ① 能力门控：off 零启动；agent-context 契约探针（0.9.0 = legacy，--since 契约 = cursor）；
+ * ① 能力门控：off 零启动；agent-context 契约探针读 contract.messagesCommand 结构化字段
+ *    （[EM-120-S1] schema ≥4 契约对齐；命令树推断废弃——schema 2/3 形态一律不武装）；
  * ② monitor 档（status --json 结构化状态，0.9.0 实测口径）：healthy 静默运行 / recovering
  *    （未登录）提醒卡同一失效期一次 + healthy 复位 + 跨重启不重推 / unreachable 静默 /
  *    未知状态静默不猜 / CLI 缺失静默分类；
  * ③ 推送纪律：markdown 格式报错降级纯文本重试；推送失败重试有界（防毒丸）；
- * ④ 状态持久化：sessions 登记、capability、diag 落盘 ease-bridge.json。
+ * ④ 状态持久化：sessions 登记、capability、diag 落盘 ease-bridge.json；
+ * ⑤ events 档（EM-120-S1 契约面）：--events-only 差量、subtype 结构化分类、任务级终态
+ *    verdict 判据（步骤级交付不推不注销）、重启续读、quietReason 恢复即清。
  */
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -42,7 +45,8 @@ const CONTRACT_090 = {
 	],
 };
 
-/** EM-084 P0 落地后的目标契约形态（session messages 带 --since 游标）。 */
+/** EM-084 P0 落地后的历史契约形态（session messages 带 --since 游标，无 contract 块）——
+ * [EM-120-S1] 起命令树不再武装事件档（反推断锚；schema 2 快照）。 */
 const CONTRACT_CURSOR = {
 	schema_version: 2,
 	commands: [
@@ -53,6 +57,30 @@ const CONTRACT_CURSOR = {
 			],
 		},
 	],
+};
+
+/**
+ * [EM-120-S1] schema 4 真实契约形态（2026-12-31 develop CLI 实测快照）：contract 结构化
+ * 能力字段（messagesCommand/eventTyping）＋compatibility 版本协商——探针权威源。
+ */
+const CONTRACT_SCHEMA4 = {
+	schema_version: 4,
+	commands: [
+		{
+			name: "task",
+			commands: [
+				{ name: "list", options: [{ flag: "--json" }] },
+				{ name: "messages", options: [{ flag: "--session-id <value>" }, { flag: "--since <value>" }, { flag: "--limit <value>" }, { flag: "--events-only" }] },
+			],
+		},
+	],
+	contract: {
+		readOnlyCommitment: "task messages 是只读旁观…",
+		cursor: "…nextAfterSeq…",
+		messagesCommand: "task",
+		eventTyping: { subtypes: ["stage", "heartbeat"], terminalVerdict: ["completed", "failed"], eventsOnly: true },
+	},
+	compatibility: { schemaVersion: 4, minSupportedSchemaVersion: 1, upgradeHint: "…fail-fast…" },
 };
 
 /** 可编程 fake runner：status/agent-context 按预置返回。 */
@@ -109,7 +137,7 @@ async function withBridge(
 	}
 }
 
-test("ease 桥：off（缺省）零启动；capability 探针解析（0.9.0 legacy vs --since cursor）", () => {
+test("ease 桥：off（缺省）零启动；探针读 contract 结构化字段（[EM-120-S1] 契约对齐——命令树推断废弃）", () => {
 	const stateDir0 = fakeConfig("/tmp").stateDir;
 	assert.equal(startEaseBridge({ config: fakeConfig(stateDir0), push: async () => {} }), null);
 
@@ -117,9 +145,15 @@ test("ease 桥：off（缺省）零启动；capability 探针解析（0.9.0 lega
 	assert.equal(legacy.schemaVersion, 1);
 	assert.equal(legacy.cursorMode, false);
 	assert.ok(legacy.checkedAt);
+	// [EM-120-S1] 命令树有 --since 但无 contract.messagesCommand（schema 2/3 形态）——
+	// 不武装（反推断回归锚：12-29 事故形态=按命令树推断的消费侧断裂，上游已立法不支持）。
 	const cursor = parseEaseCapability(CONTRACT_CURSOR);
-	assert.equal(cursor.cursorMode, true);
-	assert.equal(cursor.schemaVersion, 2);
+	assert.equal(cursor.cursorMode, false);
+	assert.equal(cursor.messagesCommand, undefined);
+	const schema4 = parseEaseCapability(CONTRACT_SCHEMA4);
+	assert.equal(schema4.cursorMode, true);
+	assert.equal(schema4.messagesCommand, "task");
+	assert.equal(schema4.schemaVersion, 4);
 	// 未知形态 fail-closed：不猜 cursor
 	assert.equal(parseEaseCapability({ schema_version: 1, commands: [] }).cursorMode, false);
 	assert.equal(parseEaseCapability(undefined).cursorMode, false);
@@ -227,7 +261,7 @@ test("ease 桥：markdown 格式报错降级纯文本重试；状态文件落盘
 	try {
 		const delivered: string[] = [];
 		let calls = 0;
-		const r = fakeRunner({ status: { state: "recovering", message: "未登录" }, contract: CONTRACT_CURSOR });
+		const r = fakeRunner({ status: { state: "recovering", message: "未登录" }, contract: CONTRACT_SCHEMA4 });
 		const bridge = startEaseBridge({
 			config: { ...config, ease: { ...config.ease, bridgeEnabled: true } },
 			push: async (text) => {
@@ -268,32 +302,37 @@ test("ease 桥 events 档：确定性事件分类（question/terminal/stage/bloc
 	assert.equal(classifyEaseMessage({ type: "agent_message", content: "已收到答复，继续处理" }), "note");
 	assert.equal(classifyEaseMessage({ type: "user_message", content: "用户输入" }), undefined);
 	assert.equal(classifyEaseMessage({ type: "coordination", content: "常规协调" }), undefined);
-	assert.equal(easeTerminalVerdict({ type: "terminal", content: "这项工作已经完成：交付" }).kind, "completed");
-	assert.equal(easeTerminalVerdict({ type: "terminal", content: "任务失败：分支缺失" }).kind, "failed");
-	assert.equal(easeTerminalVerdict({ type: "terminal", content: "已取消" }).kind, "cancelled");
+});
+
+test("[EM-120-S1] 任务级终态 verdict 结构化透传（步骤级交付恒无 verdict＝非任务终态）", () => {
+	assert.equal(easeTerminalVerdict({ type: "terminal", verdict: "completed", content: "这项工作已经完成：交付" })?.kind, "completed");
+	assert.equal(easeTerminalVerdict({ type: "terminal", verdict: "failed", content: "任务失败：分支缺失" })?.kind, "failed");
+	assert.equal(easeTerminalVerdict({ type: "terminal", verdict: "cancelled", content: "已取消" })?.kind, "cancelled");
+	assert.equal(easeTerminalVerdict({ type: "terminal", content: "本阶段交付已就绪，后续按已确认的分工继续。" }), undefined, "步骤级交付（无 verdict）非任务终态——不推卡不注销");
+	assert.equal(easeTerminalVerdict({ type: "terminal", verdict: "unknown-value", content: "…" }), undefined, "未知 verdict 值 fail-closed 不猜");
 });
 
 /** [BRD-052 R2/R3 events 档] 差量拉取行为：基线建尺→差分推送→终态即停＋注销＋去重。 */
-test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/终态注销/重启去重）", async () => {
-	// 三拍消息流：拍 1（基线 seq3）→ 拍 2（问题卡 seq4＋阶段 seq5）→ 拍 3（终态 seq6）。
+test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/任务级终态注销/重启去重）", async () => {
+	// 三拍消息流：拍 1（基线 seq3）→ 拍 2（问题卡 seq4＋阶段 seq5）→ 拍 3（任务级终态 seq6）。
 	const batches: Array<Array<Record<string, unknown>>> = [
 		[{ id: "m1", seq: 1, authorId: "user", type: "user_message", content: "派发" },
 		 { id: "m3", seq: 3, authorId: "ease", type: "agent_message", content: "受理" }],
 		[{ id: "m4", seq: 4, authorId: "ease", type: "question_card", content: "这次要在哪个执行场景？" },
-		 { id: "m5", seq: 5, authorId: "ease", type: "progress", content: "分析路由完成" }],
-		[{ id: "m6", seq: 6, authorId: "ease", type: "terminal", content: "这项工作已经完成：交付物就绪" }],
+		 { id: "m5", seq: 5, authorId: "ease", type: "progress", subtype: "stage", content: "分析路由完成" }],
+		[{ id: "m6", seq: 6, authorId: "ease", type: "terminal", verdict: "completed", content: "这项工作已经完成：交付物就绪" }],
 	];
 	let call = 0;
 	let seenSince: string | undefined;
 	await withBridge(
 		{
 			status: { state: "healthy", message: "ok" },
-			contract: CONTRACT_CURSOR,
+			contract: CONTRACT_SCHEMA4,
 			messages: (args) => {
 				const sinceIdx = args.indexOf("--since");
 				seenSince = sinceIdx >= 0 ? args[sinceIdx + 1] : undefined;
 				const batch = batches[Math.min(call, batches.length - 1)] ?? [];
-				return { messages: batch };
+				return { messages: batch, nextAfterSeq: batch.at(-1)?.seq };
 			},
 		},
 		async (bridge, pushed) => {
@@ -309,28 +348,26 @@ test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/�
 			assert.match(pushed[1]!, /进展/);
 			assert.equal(seenSince, "3", "差量从基线 seq 续读");
 			call = 2;
-			// 拍 3：终态卡＋注销。
+			// 拍 3：任务级终态（带 verdict）→ 终态卡＋注销。
 			await bridge.tickNow();
-			assert.equal(pushed.length, 3, "终态推卡");
+			assert.equal(pushed.length, 3, "任务级终态推卡");
 			assert.match(pushed[2]!, /终态/);
 			assert.match(pushed[2]!, /完成/);
-			// 跟踪已注销：state 文件 sessions 清空（经 readEaseBridgeState 对账）。
-			bridge.stop();
-			const stateDirConfig = (bridge as unknown as { noteSession: (s: string) => void });
-			assert.ok(stateDirConfig, "handle alive");
+			assert.equal(bridge.snapshot().sessions?.length, 0, "任务级终态注销跟踪");
 		},
 	);
 	// 重启去重：同一 message id + 相同指纹不再推（跨进程 seenEvents 账本）。
 	await withBridge(
 		{
 			status: { state: "healthy", message: "ok" },
-			contract: CONTRACT_CURSOR,
+			contract: CONTRACT_SCHEMA4,
 			messages: (args) => {
-				// 语义化 fake：按 --since 过滤（seq > since 才返回——0.9.2 游标契约同构）。
+				// 语义化 fake：按 --since 过滤（seq > since 才返回——游标契约同构；空页无 nextAfterSeq）。
 				const sinceIdx = args.indexOf("--since");
 				const since = sinceIdx >= 0 ? Number(args[sinceIdx + 1]) : undefined;
 				const all = [{ id: "m4", seq: 4, type: "question_card", content: "这次要在哪个执行场景？" }];
-				return { messages: since === undefined ? all : all.filter((m) => (m.seq as number) > since) };
+				const filtered = since === undefined ? all : all.filter((m) => (m.seq as number) > since);
+				return { messages: filtered, ...(filtered.length ? { nextAfterSeq: filtered.at(-1)?.seq } : {}) };
 			},
 		},
 		async (bridge, pushed) => {
@@ -346,10 +383,9 @@ test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/�
 
 /**
  * schema 3 真实契约快照（2026-12-31 本机 agent-context --json 实测形态）：游标能力迁到
- * task 族 task messages（flags 含 --since/--session-id/--limit），session 族整族退役。
- * 回归锚：旧探针只认 session→messages--since，对本契约判 cursorMode=false——1.0.81 升级
- * （12-29）后事件档被解除武装（日志实证 12-28 schema2 true → 12-29 schema3 false），
- * 本用例钉死双面兼容。
+ * task 族 task messages（flags 含 --since/--session-id/--limit），session 族整族退役——
+ * 但**无 contract 结构化字段**。[EM-120-S1 契约对齐] 后此形态不再武装（命令树推断废弃），
+ * 保留为反推断回归锚（12-29 事故形态：命令面迁移未 bump 版本语义，按树推断的消费侧断裂）。
  */
 const CONTRACT_SCHEMA3 = {
 	schema_version: 3,
@@ -373,43 +409,48 @@ const CONTRACT_SCHEMA3_NO_CURSOR = {
 	],
 };
 
-test("ease 桥探针：schema 3 task 面武装事件档（回归锚——旧探针在此契约上误判 false）", () => {
+test("[EM-120-S1] 探针反推断回归锚：schema 3 命令树有 task messages --since 但无 contract 字段——不武装", () => {
+	// 12-29 事故形态的镜像锚：命令树推断曾被上游立法废弃（BOT.md 契约纪律——命令面迁移
+	// 须 bump schema_version＋弃用窗口）。schema 3（含 12-31 修复当日的双面兼容形态）如今
+	// 一律不武装；唯一武装判据＝contract.messagesCommand 结构化字段（schema ≥4）。
 	const cap = parseEaseCapability(CONTRACT_SCHEMA3);
-	assert.equal(cap.cursorMode, true, "task messages --since → cursorMode");
-	assert.equal(cap.messagesCommand, "task");
+	assert.equal(cap.cursorMode, false, "命令树 --since 不再武装（推断废弃）");
+	assert.equal(cap.messagesCommand, undefined);
 	assert.equal(cap.schemaVersion, 3);
 	const noCursor = parseEaseCapability(CONTRACT_SCHEMA3_NO_CURSOR);
 	assert.equal(noCursor.cursorMode, false);
 	assert.equal(noCursor.messagesCommand, undefined);
-	// 双面并存优先 task（新面）；legacy session 面单独存在仍可用（0.9.x 兼容）。
+	// 即使双面并存（task＋session 族命令树都有 --since）也按契约字段判——无字段即不武装。
 	const both = parseEaseCapability({ schema_version: 3, commands: [...CONTRACT_SCHEMA3.commands, { name: "session", commands: [{ name: "messages", options: [{ flag: "--since <cursor>" }] }] }] });
-	assert.equal(both.messagesCommand, "task");
-	assert.equal(parseEaseCapability(CONTRACT_CURSOR).messagesCommand, "session");
+	assert.equal(both.cursorMode, false);
+	assert.equal(parseEaseCapability(CONTRACT_CURSOR).cursorMode, false);
 });
 
-test("ease 桥 events 档（task 面）：nextAfterSeq 游标＋心跳静默＋字符串 seq＋终态注销", async () => {
-	// 三拍：①基线（nextAfterSeq=100）→ ②阶段卡＋心跳（静默）＋问题卡 → ③终态注销。
+test("[EM-120-S1] events 档（契约面）：--events-only 差量＋subtype 结构化＋任务级终态注销（步骤级交付不注销）", async () => {
+	// 四拍：①基线（nextAfterSeq=100）→ ②阶段(subtype)＋漏网心跳(结构化静默)＋问题卡 →
+	// ③步骤级交付（terminal 无 verdict——不推不注销）→ ④任务级终态（verdict）注销。
 	const batches = [
 		{ messages: [{ id: "b1", seq: 100, type: "agent_message", content: "受理" }], nextAfterSeq: 100 },
 		{
 			messages: [
-				{ id: "s1", seq: "101", type: "progress", content: "【SA 开始执行】已受理：@SA 预检段任务（变更身份 CHANGE-…）" },
-				{ id: "h1", seq: "102", type: "progress", content: "项目服务 08:53 核对结果：等待成员完成当前工作。最近阶段：SA 开始执行。" },
+				{ id: "s1", seq: "101", type: "progress", subtype: "stage", node: { kind: "stage", detail: "SA 开始执行" }, content: "【SA 开始执行】已受理：@SA 预检段任务" },
+				{ id: "h1", seq: "102", type: "progress", subtype: "heartbeat", node: { kind: "status", detail: "等待成员完成当前工作" }, content: "项目服务 08:53 核对结果：等待成员完成当前工作。最近阶段：SA 开始执行。" },
 				{ id: "q1", seq: "103", type: "question_card", content: "选哪个执行场景？" },
 			],
 			nextAfterSeq: 103,
 		},
-		{ messages: [{ id: "t1", seq: 104, type: "terminal", content: "这项工作已经完成：交付" }], nextAfterSeq: 104 },
+		{ messages: [{ id: "d1", seq: 104, type: "terminal", content: "本阶段交付已就绪，后续按已确认的分工继续。" }], nextAfterSeq: 104 },
+		{ messages: [{ id: "t1", seq: 105, type: "terminal", verdict: "completed", content: "这项工作已经完成：交付" }], nextAfterSeq: 105 },
 	];
 	let call = 0;
 	let sinceArg: string | undefined;
-	let sawTaskSurface = false;
+	let sawEventsOnly = false;
 	await withBridge(
 		{
 			status: { state: "healthy", message: "ok" },
-			contract: CONTRACT_SCHEMA3,
+			contract: CONTRACT_SCHEMA4,
 			messages: (args) => {
-				sawTaskSurface = args.includes("task") && args.includes("messages");
+				sawEventsOnly = args.includes("--events-only") && args.includes("task") && args.includes("messages");
 				const sinceIdx = args.indexOf("--since");
 				sinceArg = sinceIdx >= 0 ? args[sinceIdx + 1] : undefined;
 				return batches[Math.min(call, batches.length - 1)] as Record<string, unknown>;
@@ -419,35 +460,38 @@ test("ease 桥 events 档（task 面）：nextAfterSeq 游标＋心跳静默＋�
 			bridge.noteSession("sess-task-1");
 			await bridge.tickNow(); // 基线：不推历史，游标=nextAfterSeq。
 			assert.equal(pushed.length, 0, "首拍建基线不回放");
-			assert.ok(sawTaskSurface, "差量走 task messages 面（1.0.81 契约）");
+			assert.ok(sawEventsOnly, "差量走 task messages --events-only（契约字段单面）");
 			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 100, "基线游标取顶层 nextAfterSeq");
 			call = 1;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 2, "阶段卡＋问题卡（心跳静默）");
+			assert.equal(pushed.length, 2, "阶段卡＋问题卡（心跳按 subtype 结构化静默）");
 			assert.match(pushed[0]!, /进展/);
 			assert.match(pushed[1]!, /需要你的输入/);
 			assert.equal(sinceArg, "100", "差量从 nextAfterSeq 续读");
 			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 103, "游标推进到新 nextAfterSeq");
 			call = 2;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 3, "终态推卡");
+			assert.equal(pushed.length, 2, "步骤级交付（terminal 无 verdict）零推送");
+			assert.equal(bridge.snapshot().sessions?.length, 1, "步骤级交付不注销盯守（EM-120-S1 判据——既有隐患根治锚）");
+			call = 3;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 3, "任务级终态（带 verdict）推卡");
 			assert.match(pushed[2]!, /终态/);
-			assert.equal(bridge.snapshot().sessions?.length, 0, "终态注销跟踪");
+			assert.equal(bridge.snapshot().sessions?.length, 0, "任务级终态注销跟踪");
 		},
 	);
 });
 
-test("ease 桥 events 档：progress 心跳形态精确静默（引用「开始执行」也不误判为阶段）", () => {
-	assert.equal(classifyEaseMessage({ type: "progress", content: "【SA 开始执行】已受理：@SA 预检段任务" }), "stage");
-	assert.equal(classifyEaseMessage({ type: "progress", content: "项目服务 08:53 核对结果：等待成员完成当前工作。最近阶段：SA 开始执行。" }), undefined, "心跳静默");
-	assert.equal(classifyEaseMessage({ type: "progress", content: "分析路由完成" }), "stage", "非心跳 progress 照推（既有语义）");
+test("[EM-120-S1] 心跳结构化静默（subtype=heartbeat；零文案正则）", () => {
+	assert.equal(classifyEaseMessage({ type: "progress", subtype: "stage", content: "【SA 开始执行】已受理" }), "stage");
+	assert.equal(classifyEaseMessage({ type: "progress", subtype: "heartbeat", content: "项目服务 08:53 核对结果：等待成员完成当前工作。" }), undefined, "漏网心跳按结构化字段静默");
+	assert.equal(classifyEaseMessage({ type: "progress", content: "分析路由完成" }), "stage", "非心跳 progress 照推（--events-only 上游已滤，此处为分类语义）");
 });
 
-test("ease 桥：nextEaseMessagesCursor（顶层游标优先/字符串数字/未排序回退最大 seq）", () => {
-	assert.equal(nextEaseMessagesCursor({ nextAfterSeq: 2274 }, []), 2274);
-	assert.equal(nextEaseMessagesCursor({ nextAfterSeq: "2255" }, []), 2255, "字符串 nextAfterSeq 强转");
-	assert.equal(nextEaseMessagesCursor({}, [{ seq: "2273" }, { seq: 2255 }, { seq: "2172" }]), 2273, "无顶层游标取最大 seq（乱序+混合类型）");
-	assert.equal(nextEaseMessagesCursor({}, []), undefined);
+test("ease 桥：nextEaseMessagesCursor（顶层 nextAfterSeq 直读；字符串强转）", () => {
+	assert.equal(nextEaseMessagesCursor({ nextAfterSeq: 2274 }), 2274);
+	assert.equal(nextEaseMessagesCursor({ nextAfterSeq: "2255" }), 2255, "字符串 nextAfterSeq 强转");
+	assert.equal(nextEaseMessagesCursor({}), undefined, "契约外缺失 → undefined（不再回退消息 seq 推导）");
 });
 
 test("ease 桥：静默恢复即清 quietReason（旧版残留误导排障的回归锚）", async () => {
@@ -483,7 +527,7 @@ test("ease 桥：静默恢复即清 quietReason（旧版残留误导排障的回
 });
 
 test("ease 桥：removeSession 显式注销（游标一并清除）＋snapshot 活内存态", async () => {
-	await withBridge({ status: { state: "healthy", message: "ok" }, contract: CONTRACT_SCHEMA3, messages: () => ({ messages: [] }) }, async (bridge) => {
+	await withBridge({ status: { state: "healthy", message: "ok" }, contract: CONTRACT_SCHEMA4, messages: () => ({ messages: [] }) }, async (bridge) => {
 		bridge.noteSession("sess-a");
 		bridge.noteSession("sess-b");
 		assert.equal(bridge.snapshot().sessions?.length, 2);
@@ -505,7 +549,7 @@ test("ease 桥 events 档：重启续读（游标/去重账本跨进程保留，
 			if (sinceArg === undefined) return { messages: [{ id: "m0", seq: 10, type: "agent_message", content: "受理" }], nextAfterSeq: 10 };
 			return { messages: [{ id: "m1", seq: 11, type: "progress", content: "【SA 开始执行】已受理：分析段任务" }], nextAfterSeq: 11 };
 		};
-		const r = fakeRunner({ status: { state: "healthy", message: "ok" }, contract: CONTRACT_SCHEMA3, messages });
+		const r = fakeRunner({ status: { state: "healthy", message: "ok" }, contract: CONTRACT_SCHEMA4, messages });
 		const b1 = startEaseBridge({ config: cfg, push: async () => {}, runner: r.runner, pollMsOverride: 3_600_000 })!;
 		b1.noteSession("sess-resume");
 		await b1.tickNow(); // 基线：游标 10，零推送。
