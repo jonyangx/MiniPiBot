@@ -75,7 +75,7 @@ export interface EaseBridgeState {
 	loginNotified?: boolean;
 	loginNotifyFails?: number;
 	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
-	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string; auto?: boolean; hbSeen?: number }>;
+	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string; auto?: boolean; hbSeen?: number; acceptedLabel?: string }>;
 	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
 	cursors?: Record<string, number>;
 	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
@@ -127,7 +127,7 @@ function emptyState(): EaseBridgeState {
 export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 	const doc = readBridgeJson<Partial<EaseBridgeState>>(stateDir, STATE_FILE, emptyState());
 	const sessions = Array.isArray(doc.sessions)
-		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string; auto?: boolean; hbSeen?: number } =>
+		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string; auto?: boolean; hbSeen?: number; acceptedLabel?: string } =>
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
 			.map((s) => ({ ...s, ...(typeof (s as { label?: unknown }).label === "string" && (s as { label?: unknown }).label ? {} : { label: undefined }) }))
 		: [];
@@ -648,6 +648,14 @@ export function startEaseBridge(opts: {
 					const kind = classifyEaseMessage(message);
 					// 终态行仅任务级（带 verdict）构成事件——步骤级交付 summary 静默。
 					if (!kind || (kind === "terminal" && easeTerminalVerdict(message) === undefined)) continue;
+					// [受理去重] 核对循环每轮重发「任务已受理」coordination——受理是每任务一次的
+					// 里程碑：当前任务已报过即静默（label 变更＝新任务轮，可再报）。实发频率过高
+					// 用户反馈（2026-12-31 22:5x）。
+					if (kind === "accepted" && (entry.acceptedLabel ?? "") === (entry.label ?? "")) continue;
+					if (kind === "accepted") {
+						entry.acceptedLabel = entry.label ?? "";
+						stateDirty = true;
+					}
 					const messageId = message.id ?? `${sessionId}:${message.seq ?? "?"}`;
 					const fingerprint = easeEventFingerprint(sessionId, (message.content ?? "").slice(0, 200));
 					if (state.seenEvents?.[messageId] === fingerprint) continue;

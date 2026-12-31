@@ -919,3 +919,36 @@ test("ease 桥 events 档：心跳聚合摘要（期间 N 次核对）", async (
 		await rm(stateDir, { recursive: true, force: true });
 	}
 });
+
+/** [受理去重] 核对循环每轮重发「任务已受理」——受理卡每任务一次：重复静默；label 变更
+ * （新任务轮）可再报。实发频率过高用户反馈（2026-12-31）。 */
+test("ease 桥 events 档：受理卡每任务一次（重复核对语静默；新任务轮再报）", async () => {
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[{ id: "m1", seq: 1, type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }],
+		[{ id: "m2", seq: 2, type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }],
+		[{ id: "m3", seq: 3, type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }],
+	];
+	let call = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 3 }),
+			taskList: { tasks: [{ sessionId: "sess-acc-dup", code: "T-acc-9", id: "id-acc-9", status: "running" }] },
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-acc-dup", undefined, "T-acc-9");
+			await bridge.tickNow(); // 基线卡
+			call = 1;
+			await bridge.tickNow(); // 首次受理 → 受理卡
+			assert.equal(pushed.length, 2);
+			assert.match(pushed[1]!, /任务已受理/);
+			call = 2;
+			await bridge.tickNow(); // 重复受理 → 静默
+			assert.equal(pushed.length, 2, "同任务重复受理静默（频率过高修复）");
+			call = 0;
+			await bridge.tickNow(); // 仍同任务 → 静默
+			assert.equal(pushed.length, 2, "持续重复静默");
+		},
+	);
+});
