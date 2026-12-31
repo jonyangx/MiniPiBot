@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ease-cli 固化入口命令层（ease-cli schema 3 / Lynes 1.1.2 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
+"""ease-cli 固化入口命令层（ease-cli schema 4 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
 
 EM-096 会话家族退役后命令面（agent-context schema_version 3，2026-12-30 按实装 1.1.2 校准——
 task pending/cleanup/terminate 等新面随 f401658 vendored 前滚进 1.1.2，1.0.81 无此面）：
@@ -7,6 +7,10 @@ session 族/chat 族/dpms/ask 已退役，会话读取收敛 task 系单入口�
 team 族回归（组织域）；task pending/delegation、cleanup 只读两步。
 Lynes 1.1.3 起（a35f52a 已出包）：新增 task locate（EM-111 旁路定位）与 self-heal audit
 （EM-114 自愈审计）——旧二进制上报未知命令，升级 ease-lynes 后生效。
+schema 4 面（EM-120-S1，ease-omnisight develop e56cfcf7 起，随包待发）：task messages 增
+--events-only（事件面过滤）＋消息行 subtype/node/verdict 结构化。**1.1.9 候选面**（EM-119-S1
+task diagnose＋EM-121-S1 task watch-stream，2026-12-31 develop 落地，1.1.8 未含待前滚）：
+旧二进制上报未知命令＝如实告知需升级，勿改用其他工具旁路。
 
 安全边界同入口（刻意收窄，勿放宽）：命令词只来自 BUILDERS 派发表——本模块只构造 ease-cli
 的只读查询命令词，用户参数只填值位，永不充当命令词（派发表之外无任何 ease-cli 命令可达）。
@@ -273,6 +277,7 @@ def _build_id_query(rest, cmd_argv, name, extra_value_flags=(), extra_bool_flags
     int_ranges = {
         "--limit": (LIMIT_MIN, LIMIT_MAX),
         "--since": (SINCE_MIN, SINCE_MAX),
+        "--cursor": (SINCE_MIN, SINCE_MAX),
         "--timeout": (WATCH_TIMEOUT_MIN, WATCH_TIMEOUT_MAX),
     }
     for flag in extra_value_flags:
@@ -309,6 +314,40 @@ def build_task_watch(rest):
     return _build_id_query(
         rest, ("task", "watch"), "task-watch",
         extra_value_flags=("--timeout",), emit_positional=True, id_label="任务 id", id_hint=_TASK_ID_HINT)
+
+def build_task_watch_stream(rest):
+    """task watch-stream（EM-121-S1，1.1.9 候选面——1.1.8 未含）：长驻 SSE 事件流订阅——四型帧
+    （阶段/终态/问卡/健康），--json 逐帧一行原样帧对象；EOF exit 0＋末帧游标回显、静默超时
+    exit 3；断线以 --cursor <末帧游标> 重启续订（0=全量重放；缺省=当前高水位起订不回放），
+    无自动重连（调用方按退出码自编排）。**timeout 恒显式**（缺省补 96，钳位 1..110）——固化
+    入口绝不无界订阅；一般盯守仍用 task-watch，本入口用于事件流帧消费/桥数据面对账。"""
+    bools, values, positional, problem = parse_tokens(
+        rest, bool_flags=("--json",), value_flags=("--cursor", "--project", "--timeout"))
+    if problem:
+        return None, None, problem
+    if positional:
+        return None, None, "task-watch-stream 不接受位置参数（订阅当前范围事件流，非单任务查询）"
+    argv = ["task", "watch-stream"]
+    if "--json" in bools:
+        argv.append("--json")
+    if "--timeout" in values:
+        number, problem = int_flag_problem(values, "--timeout", WATCH_TIMEOUT_MIN, WATCH_TIMEOUT_MAX)
+        if problem:
+            return None, None, problem
+    else:
+        number = 96
+    argv.extend(("--timeout", str(number)))
+    if "--cursor" in values:
+        number, problem = int_flag_problem(values, "--cursor", SINCE_MIN, SINCE_MAX)
+        if problem:
+            return None, None, problem
+        argv.extend(("--cursor", str(number)))
+    if "--project" in values:
+        problem = token_problem(values["--project"], "--project")
+        if problem:
+            return None, None, problem
+        argv.extend(("--project", values["--project"]))
+    return argv, None, None
 
 
 def build_task_summary(rest):
@@ -384,10 +423,11 @@ def build_task_delegation_status(rest):
 
 def build_task_messages(rest):
     """task messages --session-id <S>（EM-096 保留，原 session messages 承接）：差量游标 --since
-    （取响应 nextAfterSeq 下轮续读——events 桥断点续读依赖）＋ --limit 分页。"""
+    （取响应 nextAfterSeq 下轮续读——events 桥断点续读依赖）＋ --limit 分页；--events-only
+    （EM-120，schema 4 起）滤周期心跳与用户自身消息——事件流消费面（游标语义不变）。"""
     return _build_id_query(
         rest, ("task", "messages"), "task-messages",
-        extra_value_flags=("--limit", "--since"))
+        extra_value_flags=("--limit", "--since"), extra_bool_flags=("--events-only",))
 
 
 # EM-111-S2 task locate 的 id 口径（Lynes 1.1.3 起）：远端任务编号——task_ 前缀 taskKey 或数字
@@ -430,6 +470,16 @@ def build_task_locate(rest):
         argv.extend(("--domain", values["--domain"]))
     return argv, None, None
 
+
+def build_task_diagnose(rest):
+    """task diagnose <任务id>（EM-119-S1，1.1.9 候选面——1.1.8 未含）：旁路诊断稳定入口——
+    一条命令六段（状态投影/E7 locate 四要素/事件线带游标/本地迁移线/日志检索线索/DB 痕迹
+    位置），纯只读零写，某段不可达如实标注不编造；--cursor/--limit 事件线分页。
+    任务 id 口径同 task detail/progress/watch（A:短引用/T-code/全 id）。"""
+    return _build_id_query(
+        rest, ("task", "diagnose"), "task-diagnose",
+        extra_value_flags=("--limit", "--cursor", "--project", "--workspace"),
+        emit_positional=True, id_label="任务 id", id_hint=_TASK_ID_HINT)
 
 def build_self_heal_audit(rest):
     """self-heal audit（EM-114-S1，Lynes 1.1.3 起）：本地自愈审计留痕只读查询——登录自动重登/
@@ -541,12 +591,14 @@ BUILDERS = {
     "task-detail": build_task_detail,
     "task-progress": build_task_progress,
     "task-watch": build_task_watch,
+    "task-watch-stream": build_task_watch_stream,
     "task-summary": build_task_summary,
     "task-pending": build_task_pending,
     "task-tree": build_task_tree,
     "task-delegation-status": build_task_delegation_status,
     "task-messages": build_task_messages,
     "task-locate": build_task_locate,
+    "task-diagnose": build_task_diagnose,
     "self-heal-audit": build_self_heal_audit,
     "cleanup-preview": build_cleanup_preview,
     "cleanup-report": build_cleanup_report,

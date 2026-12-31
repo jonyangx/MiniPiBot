@@ -18,12 +18,17 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   task-detail <id> [--json] / task-progress <id>
   task-watch <id> [--timeout <秒>]（有界等待任务终态：终态 exit 0／超时 exit 3，
             默认 96 秒；退出码原样透传）
+  task-watch-stream [--json] [--cursor n] [--project <名>] [--timeout <秒>]（EM-121 SSE
+            事件流订阅，四型帧；timeout 恒显式补 96 防无界；1.1.9 候选面，1.1.8 未含）
   task-summary [--project <名>] [--full] / task-pending [--json]（跨任务「待我决策」盘点）
   task-tree [--session-id <编号>] / task-delegation-status <delegationId> [--session-id]
-  task-messages <sessionId> [--since n] [--limit n] [--json]（--since 差量游标，取响应
-            nextAfterSeq 作下轮 --since 续读——events 桥断点续读依赖）
+  task-messages <sessionId> [--since n] [--limit n] [--events-only] [--json]（--since 差量
+            游标，取响应 nextAfterSeq 作下轮 --since 续读——events 桥断点续读依赖；
+            --events-only 滤心跳与用户消息〔EM-120 schema 4 起〕）
   task-locate <远端任务编号> [--domain remote|local] [--json]（EM-111 旁路定位四要素，
             1.1.3 起；id=task_ taskKey 或数字 topicId，非 A:短引用/T-code）
+  task-diagnose <id> [--cursor n] [--limit n]（EM-119 旁路诊断六段：状态投影/四要素/
+            事件线/迁移线/日志线索/DB 痕迹，纯只读；1.1.9 候选面，1.1.8 未含）
   self-heal-audit [--limit n] [--json]（EM-114 本地自愈审计留痕，1.1.3 起，纯本地零 RPC）
   cleanup-preview [--json] / cleanup-report [--json]（EM-110 只读两步；run 删除类不入）
   repo-find <系统名> / issue-recent --assignee <名> [--days n]

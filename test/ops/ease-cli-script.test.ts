@@ -1,5 +1,5 @@
 /**
- * ease-cli skill 固定入口（skills/ease/scripts/cli.py）行为测试（ease-cli schema 3 / 1.1.2 实装面＋1.1.3 增量）：
+ * ease-cli skill 固定入口（skills/ease/scripts/cli.py）行为测试（schema 4 校准＋1.1.2/1.1.3 实装面＋1.1.9 候选面〔EM-120/119-S1/121-S1〕）：
  * 经 EASE_CLI_BIN 注入 fake ease-cli，验证——
  * ① 派发精确性：子命令 → ease-cli argv 构造正确（命令词来自派发表、参数只填值位、
  *    schema 3 语义：task detail/progress/watch 位置参数直传、task messages --session-id + --since
@@ -151,6 +151,47 @@ printf 'EASE_DIR=%s\\n' "\${EASE_DIR:-}"
 		runScript(["status"], { EASE_CLI_BIN: echoEnvDir, ...extra }).stdout.trim();
 	assert.equal(easeEnv({ MINIPIBOT_STATE_DIR: "/tmp/mpb-state" }), "EASE_DIR=/tmp/mpb-state/.ease");
 	assert.equal(easeEnv({ EASE_DIR: "/tmp/explicit-ease" }), "EASE_DIR=/tmp/explicit-ease");
+});
+
+test("ease-cli cli.py：1.1.9 候选面派发（EM-120 --events-only／EM-119 diagnose／EM-121 watch-stream）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-ease-cli-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fake = makeFakeEaseCli(dir);
+	const base = { EASE_CLI_BIN: fake };
+
+	const easeArgv = (args: string[]): string[] => {
+		const r = runScript(args, base);
+		assert.equal(r.code, 0, `脚本应 exit 0:${r.stderr}`);
+		const lines = r.stdout.split("\n").filter(Boolean);
+		assert.equal(lines[0], "ARGV");
+		return lines.slice(1);
+	};
+
+	// task-messages --events-only（EM-120 schema 4）：事件面过滤（滤心跳与用户消息）
+	assert.deepEqual(easeArgv(["task-messages", "42", "--events-only"]), ["task", "messages", "--session-id", "42", "--events-only"]);
+	assert.deepEqual(
+		easeArgv(["task-messages", "42", "--since", "22", "--events-only", "--json"]),
+		["task", "messages", "--session-id", "42", "--json", "--events-only", "--since", "22"]);
+
+	// task-diagnose（EM-119-S1）：旁路诊断六段；id 口径同 detail/watch（位置参数直传）
+	assert.deepEqual(easeArgv(["task-diagnose", "ct-7"]), ["task", "diagnose", "ct-7"]);
+	assert.deepEqual(
+		easeArgv(["task-diagnose", "A:b9b73a", "--cursor", "1489", "--limit", "20"]),
+		["task", "diagnose", "A:b9b73a", "--limit", "20", "--cursor", "1489"]);
+	assert.equal(runScript(["task-diagnose"], base).code, 2); // 缺 id
+	assert.equal(runScript(["task-diagnose", "42", "--cursor", "-1"], base).code, 2); // 游标钳位
+	assert.equal(runScript(["task-diagnose", "42", "--limit", "0"], base).code, 2);
+
+	// task-watch-stream（EM-121-S1）：SSE 长驻订阅——timeout 恒显式（缺省补 96），不吃位置参数
+	assert.deepEqual(easeArgv(["task-watch-stream"]), ["task", "watch-stream", "--timeout", "96"]);
+	assert.deepEqual(easeArgv(["task-watch-stream", "--json"]), ["task", "watch-stream", "--json", "--timeout", "96"]);
+	assert.deepEqual(
+		easeArgv(["task-watch-stream", "--json", "--cursor", "1489", "--timeout", "5", "--project", "ease-mono"]),
+		["task", "watch-stream", "--json", "--timeout", "5", "--cursor", "1489", "--project", "ease-mono"]);
+	assert.equal(runScript(["task-watch-stream", "42"], base).code, 2); // 位置参数拒（订阅当前范围）
+	assert.equal(runScript(["task-watch-stream", "--timeout", "0"], base).code, 2); // timeout 钳位 1..110
+	assert.equal(runScript(["task-watch-stream", "--timeout", "999"], base).code, 2);
+	assert.equal(runScript(["task-watch-stream", "--cursor", "abc"], base).code, 2); // 游标整数校验
 });
 
 test("ease-cli cli.py：task-list 三要素裁剪（默认 序号|标题|状态；--full 原样；非数组形态 fail-open）", { ...skipUnless(python3 !== null && !isWindows, "需要 python3") }, (t) => {
