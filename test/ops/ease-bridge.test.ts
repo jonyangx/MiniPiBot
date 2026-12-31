@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import {
 	classifyEaseMessage,
@@ -739,4 +739,52 @@ test("ease 桥 events 档：重登记基线卡必达（游标已在也发——�
 			assert.equal(pushed.length, 2, "cardedAt 防重：同登记不重复发");
 		},
 	);
+});
+
+/** [执行中心跳卡] 长执行阶段心跳节流转推：新鲜登记窗内（30 分钟锚定 registeredAt）心跳静默
+ * （基线卡已报现态，不近重复）；超窗后心跳推「执行中」平安卡＋hbCardAt 记账防重。 */
+test("ease 桥 events 档：执行中心跳卡（新鲜窗静默＋超窗平安卡＋节流防重）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-hbcard-"));
+	try {
+		// 预置登记于 31 分钟前（超 30 分钟窗）——首拍心跳即应推平安卡。
+		const staleRegistered = new Date(Date.now() - 31 * 60 * 1000).toISOString();
+		writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify({
+			sessions: [{ sessionId: "sess-hb", registeredAt: staleRegistered, label: "T-hb-1" }],
+			cursors: { "sess-hb": 10 },
+			capability: { schemaVersion: 4, cursorMode: true, messagesCommand: "task", checkedAt: new Date().toISOString() },
+		}));
+		const batches: Array<Array<Record<string, unknown>>> = [
+			[{ id: "h1", seq: 11, type: "progress", subtype: "heartbeat", content: "项目服务 22:26 核对结果：执行中。" }],
+			[{ id: "h2", seq: 12, type: "progress", subtype: "heartbeat", content: "项目服务 22:31 核对结果：执行中。" }],
+		];
+		let call = 0;
+		const config = { ...fakeConfig(stateDir), ease: { ...fakeConfig(stateDir).ease, bridgeEnabled: true } };
+		const pushed: string[] = [];
+		const bridge = startEaseBridge({
+			config,
+			push: async (text) => { pushed.push(text); },
+			runner: fakeRunner({
+				status: { state: "healthy", message: "ok" },
+				contract: CONTRACT_SCHEMA4,
+				messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 12 }),
+			}).runner,
+			pollMsOverride: 3_600_000,
+		})!;
+		try {
+			await bridge.tickNow(); // 超窗心跳 → 平安卡
+			assert.equal(pushed.length, 1, "超窗心跳推执行中平安卡");
+			assert.match(pushed[0]!, /执行中/);
+			assert.match(pushed[0]!, /（任务 T-hb-1）/);
+			assert.match(pushed[0]!, /22:26 核对结果：执行中/);
+			const st = readEaseBridgeState(stateDir);
+			assert.ok(st.sessions?.[0]?.hbCardAt, "hbCardAt 记账（防重启重发）");
+			call = 1;
+			await bridge.tickNow(); // 窗内第二拍心跳 → 节流静默
+			assert.equal(pushed.length, 1, "节流窗内心跳不重推");
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
 });

@@ -75,7 +75,7 @@ export interface EaseBridgeState {
 	loginNotified?: boolean;
 	loginNotifyFails?: number;
 	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
-	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string }>;
+	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string }>;
 	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
 	cursors?: Record<string, number>;
 	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
@@ -92,6 +92,10 @@ export interface EaseStatusRow {
 
 /** ease-cli status --json 的确定性状态集（0.9.0 实测；未知值按 quiet 处理不猜）。 */
 export type EaseServiceState = "healthy" | "recovering" | "unreachable";
+
+/** [执行中心跳卡] 长执行阶段服务端只发心跳（核对时间戳推进）——按会话 30 分钟节流转推
+ * 「执行中」平安卡（orca「任务进行中」同款慢节奏）；窗口锚定 max(登记, 上次发卡)。 */
+const HEARTBEAT_CARD_INTERVAL_MS = 30 * 60 * 1000;
 
 export function classifyEaseStatus(row: EaseStatusRow): { state: EaseServiceState | "unknown"; message: string } {
 	const state = (row.state ?? "").toLowerCase();
@@ -123,7 +127,7 @@ function emptyState(): EaseBridgeState {
 export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 	const doc = readBridgeJson<Partial<EaseBridgeState>>(stateDir, STATE_FILE, emptyState());
 	const sessions = Array.isArray(doc.sessions)
-		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string } =>
+		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string } =>
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
 			.map((s) => ({ ...s, ...(typeof (s as { label?: unknown }).label === "string" && (s as { label?: unknown }).label ? {} : { label: undefined }) }))
 		: [];
@@ -573,6 +577,24 @@ export function startEaseBridge(opts: {
 					continue;
 				}
 				for (const message of messages) {
+					// [执行中心跳卡] 长执行阶段唯一信号＝心跳（核对时间戳推进）——静默数小时＝
+					// 用户零感知。30 分钟/会话节流转推平安卡；窗口锚 max(登记, 上次心跳卡, 基线卡)
+					// ——紧随登记/基线卡不近重复；终态/受理/受阻事件不走节流。
+					if (message.type === "progress" && message.subtype === "heartbeat") {
+						const last = Math.max(
+							Date.parse(entry.cardedAt ?? "") || 0,
+							Date.parse(entry.hbCardAt ?? "") || 0,
+							Date.parse(entry.registeredAt ?? "") || 0,
+						);
+						if (Date.now() - last >= HEARTBEAT_CARD_INTERVAL_MS) {
+							const label = await labelFor();
+							const ident = label ? `任务 ${label}` : `会话 ${sessionId.slice(0, 8)}`;
+							entry.hbCardAt = new Date().toISOString();
+							stateDirty = true;
+							await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((message.content ?? "").trim()), 160)}\n（长执行阶段约 30 分钟报一次平安；受理/受阻/终态随时推）`);
+						}
+						continue;
+					}
 					const kind = classifyEaseMessage(message);
 					// 终态行仅任务级（带 verdict）构成事件——步骤级交付 summary 静默。
 					if (!kind || (kind === "terminal" && easeTerminalVerdict(message) === undefined)) continue;
