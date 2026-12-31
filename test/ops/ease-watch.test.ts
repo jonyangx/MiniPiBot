@@ -151,3 +151,48 @@ test("/ease status：桥态渲染（事件档/跟踪表/推送目标缺失/静�
 		await rm(stateDir, { recursive: true, force: true });
 	}
 });
+
+/** [A: 短引用] /ease watch 直受 task-list 序号列引用（A:＋任务 id 尾位，omnisight CLI
+ * resolveShortRef 同语义：id endsWith 唯一命中；多义列候选；未命中统一报错）——实发缺口：
+ * 用户贴「A:4f9a05」报「未在任务清单中找到」（尾位引用被前缀/精确路径全漏）。 */
+test("/ease watch：A: 短引用受理（唯一尾位命中→登记带 code label）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-watch-aref-"));
+	try {
+		const bridge = fakeBridge({ capability: { cursorMode: true, messagesCommand: "task", schemaVersion: 3, checkedAt: "2026-12-31T00:00:00.000Z" }, sessions: [] });
+		const rows: EaseTaskRow[] = [
+			...ROWS,
+			{ id: "2c76d3cf-70ef-41ca-9d70-f0dfce4f9a05", code: "T-2c76d3cf-70ef-41ca-9d70-f0dfce4f9a05", sessionId: "09479b03-6ae3-4845-a3a6-296412326384", status: "running" },
+		];
+		const reply = await handleEaseCommand({ kind: "watch", target: "A:4f9a05" }, depsFor(bridge, rows, stateDir), "bot:u:alice");
+		assert.match(reply, /盯守已登记/);
+		assert.match(reply, /T-2c76d3cf/);
+		assert.deepEqual((bridge as ReturnType<typeof fakeBridge>).noted, ["09479b03-6ae3-4845-a3a6-296412326384|bot:u:alice"]);
+		assert.deepEqual((bridge as ReturnType<typeof fakeBridge>).labels, ["T-2c76d3cf-70ef-41ca-9d70-f0dfce4f9a05"], "A: 命中带 code label（事件卡任务号源头）");
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("/ease watch：A: 短引用多义/未命中/缺尾位的诚实报错", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-watch-aref2-"));
+	try {
+		const bridge = fakeBridge({ sessions: [] });
+		// 多义：两行 id 同尾位 990000
+		const ambiguous: EaseTaskRow[] = [
+			{ id: "11111111-1111-1111-1111-1111990000", code: "T-1", sessionId: "s-1", status: "running" },
+			{ id: "22222222-2222-2222-2222-2222990000", code: "T-2", sessionId: "s-2", status: "running" },
+		];
+		const multi = await handleEaseCommand({ kind: "watch", target: "A:990000" }, depsFor(bridge, ambiguous, stateDir), "bot:u:alice");
+		assert.match(multi, /命中 2 个任务/);
+		assert.match(multi, /更长尾位/);
+		// 未命中：尾位无行 → 统一未找到（文案含 A: 口径提示）
+		const miss = await handleEaseCommand({ kind: "watch", target: "A:4f9a05" }, depsFor(bridge, ROWS, stateDir), "bot:u:alice");
+		assert.match(miss, /未在任务清单中找到/);
+		assert.match(miss, /A:短引用/);
+		// 缺尾位
+		const empty = await handleEaseCommand({ kind: "watch", target: "A:" }, depsFor(bridge, ROWS, stateDir), "bot:u:alice");
+		assert.match(empty, /缺尾位/);
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});

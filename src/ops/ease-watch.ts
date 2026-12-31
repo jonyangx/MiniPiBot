@@ -47,12 +47,28 @@ export type EaseTargetResolution =
 	| { ok: false; error: string };
 
 /**
- * 目标解析（确定性，零模型）：精确命中 code/id/sessionId → 唯一前缀（≥6 字符，用户常贴
- * 截断码）→ UUID 形态直通（不在清单也允许登记，拉不到消息即无推送）。多义/未命中明确报错
- * 不臆断（A:短引用归一纪律同源）。
+ * 目标解析（确定性，零模型）：**A: 短引用**（task-list 序号列形态＝「A:」＋任务 id 尾位，
+ * omnisight CLI resolveShortRef 同语义——id endsWith 唯一命中）→ 精确命中 code/id/sessionId →
+ * 唯一前缀（≥6 字符，用户常贴截断码）→ UUID 形态直通（不在清单也允许登记，拉不到消息即无
+ * 推送）。多义/未命中明确报错不臆断（A:短引用归一纪律同源）。
  */
 export function resolveEaseTarget(rows: EaseTaskRow[], target: string): EaseTargetResolution {
 	const t = target.trim().toLowerCase();
+	// [A: 短引用] 尾位引用（endsWith）——前缀路径覆盖不了（任务 id 尾位≠首位）。唯一命中放行；
+	// 多义列出候选；未命中落统一报错（尾位缺位专属指引）。
+	if (t.startsWith("a:")) {
+		const tail = t.slice(2);
+		if (!tail) return { ok: false, error: "A: 短引用缺尾位——task list 序号列形如 A:4f9a05（任务 id 尾位）。" };
+		const tailHits = rows.filter((r) => typeof r.id === "string" && r.id.toLowerCase().endsWith(tail));
+		if (tailHits.length === 1) {
+			const r = tailHits[0]!;
+			if (typeof r.sessionId === "string" && r.sessionId) return { ok: true, sessionId: r.sessionId, code: r.code, status: r.status };
+		}
+		if (tailHits.length > 1) {
+			const codes = tailHits.slice(0, 5).map((r) => r.code ?? r.id ?? "?").join("、");
+			return { ok: false, error: `A: 尾位「${tail}」命中 ${tailHits.length} 个任务（${codes}…）——请贴更长尾位或完整 code。` };
+		}
+	}
 	const hit = (r: EaseTaskRow): string | undefined => {
 		for (const v of [r.code, r.id, r.sessionId]) {
 			if (typeof v === "string" && v.toLowerCase() === t) return v;
@@ -80,7 +96,7 @@ export function resolveEaseTarget(rows: EaseTaskRow[], target: string): EaseTarg
 	if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(t)) {
 		return { ok: true, sessionId: t };
 	}
-	return { ok: false, error: `未在任务清单中找到「${target.trim()}」——watch 吃任务 code（T-…）、任务 id 或 sessionId，先在聊天里查「task list」核对。` };
+	return { ok: false, error: `未在任务清单中找到「${target.trim()}」——watch 吃任务 code（T-…）、任务 id、A:短引用（task list 序号列）或 sessionId，先在聊天里查「task list」核对。` };
 }
 
 /** task list --json 查询（真实 CLI；测试经 EaseCommandDeps.listTasks 注入）。 */
