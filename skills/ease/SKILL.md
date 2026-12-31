@@ -1,9 +1,9 @@
 ---
 name: ease
-description: Ease 平台命令行工具 ease-cli（schema 3 / Lynes 1.1.2 实装面＋1.1.3 增量标注，EM-096 会话家族退役后命令面）：OmniSight 项目需求查询/派工（task 族）、任务旁路定位（task locate，1.1.3 起）、项目与团队枚举（project/team 族）、跨任务「待我决策」盘点（task pending）、失败自愈审计（self-heal audit，1.1.3 起）、本地资源清扫只读两步（cleanup preview/report）、平台仓库查询（repo）、Gitee Issue 派发（issue）。当用户提到 ease-cli、EaseFlow/OmniSight 任务、Ease 平台协同、查询项目需求或任务进度、创建任务、派发 Gitee Issue 时使用。聊天内只读查询经固化入口 run_adopted_skill（scripts/cli.py）免审批直达，变更类走 bash 审批链；权威契约以 agent-context 与各命令 --help 为准。
+description: Ease 平台命令行工具 ease-cli（schema 5 候选 / Lynes 1.1.8 实装面＋1.1.9 增量标注，EM-096 会话家族退役后命令面）：OmniSight 项目需求查询/派工（task 族）、任务旁路定位（task locate，1.1.3 起）、项目与团队枚举（project/team 族）、跨任务「待我决策」盘点（task pending）、失败自愈审计（self-heal audit，1.1.3 起）、本地资源清扫只读两步（cleanup preview/report）、平台仓库查询（repo）、Gitee Issue 派发（issue）。当用户提到 ease-cli、EaseFlow/OmniSight 任务、Ease 平台协同、查询项目需求或任务进度、创建任务、派发 Gitee Issue 时使用。聊天内只读查询经固化入口 run_adopted_skill（scripts/cli.py）免审批直达，变更类走 bash 审批链；权威契约以 agent-context 与各命令 --help 为准。
 ---
 
-# ease-cli（Ease 平台 CLI，schema 3 / Lynes 1.1.2）
+# ease-cli（Ease 平台 CLI，schema 5 候选 / Lynes 1.1.8 实装）
 
 Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派工、任务旁路定位（1.1.3 起）、项目（project）与团队（team）枚举、跨任务「待我决策」盘点、失败自愈审计（1.1.3 起）、本地资源清扫只读盘点、平台仓库查询（repo）、Gitee Issue（issue）。**EM-096-S1 会话操作家族退役**（随 Lynes 1.0.81 部署生效，2026-12-30 实装实测）：`ask`/`chat` 族/`session` 命令族/`dpms` 与根裸参数路由整体退役，收敛 task 系单入口——NL 派工＝`task create`、会话读取＝`task messages --session-id`、问题卡发现＝`task pending`、选项卡回调＝`task choose`（六参数 argv）。**1.1.2 实装校准（2026-12-30，vendored f401658）**：`team` 族回归（list/get/sessions/create）、新增 `task pending`/`task delegation`/`task terminate`/`cleanup` 三步/`task summary --full`、`/login --reuse-only` 复用桌面登录态零扫码、未登录报 `NOT_LOGGED_IN` 结构化错误（--json 错误体，exit 2）。**1.1.3 增量（a35f52a 已出包，装机后生效）**：`task locate` 旁路定位四要素（EM-111）、`self-heal audit` 自愈审计（EM-114：派工链路 SESSION_INVALID 自动重登＋同载荷幂等重放、瞬态退避重试 ≤2 次）、`task create` 正文「提交远程任务」指令句保留 fix、服务端 riskProfile 三档/授权卡/派发闸（EM-113——**CLI --risk 透传留 P1**，CLI 建任务缺省不携带＝现状语义）。
 
@@ -19,7 +19,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 2. **列表只取三要素（用户定则）**：固化入口 `task-list` 默认只输出「序号 | 标题 | 状态」行——**不要在聊天里贴全量 JSON 或逐条详情**；要详情用 `task-detail <序号>` **另查**（用户显式要详情再发一次，不随列表附送）。
 3. **先查后答**：回答任何任务状态前先查（task-list/task-detail/task-summary），勿凭会话记忆作答。
 4. **建任务/派工 = `task create`**（自然语言文字或 `--content`，`--project` 限定项目；`--dry-run` 只预览；`--session-id S --content --client-request-id U` 在原会话派工）——变更类，聊天内走审批卡。**派工句式（2026-12-29 实测）**：EASE 连接器只转交远程任务——要真正派工，content 用「请提交远程任务到 easeflow：<任务描述>」句式；闲聊式 content 只开对话不产生任务行。回执里的「派发 <短id>」是派发 id **不是** watch 引用——任务引用以 task-list 序号列（A:短引用）为准。（1.1.3 fix：正文以「请/麻烦/帮我/帮忙/不要/禁止…提交远程(只读)任务…」开头时整段保留为任务正文，不再被项目名猜测吞掉指令句——否定词同样保留。）
-5. **权威来源是 CLI 自身**：本文档按 ease-omnisight develop（2026-12-31，含 EM-120/119-S1/121-S1）校准，装机实装可能滞后——未收录的命令/flag 先 `ease-cli <命令> --help` 探查；机器可读全量契约 `ease-cli agent-context`（schema_version＋contract〔含 EM-120 起结构化字段 `messagesCommand`/`eventTyping`〕＋compatibility；契约由 commander 运行时投影，新命令装机后自动出现；**探针权威源＝contract 结构化字段，不解析 commands 命令树**——命令面迁移须 bump schema_version＋弃用窗口〔BOT.md 契约纪律〕）。
+5. **权威来源是 CLI 自身**：本文档按 ease-omnisight develop（2026-12-31，含 EM-120/119-S1/121-S1/122-S1）校准，装机实装可能滞后——未收录的命令/flag 先 `ease-cli <命令> --help` 探查；机器可读全量契约 `ease-cli agent-context`（schema_version＋contract〔含 EM-120 起结构化字段 `messagesCommand`/`eventTyping`，EM-122 起问卡帧原料字段 `watchQuestionFields`〔options/digest，schema 5〕〕＋compatibility；契约由 commander 运行时投影，新命令装机后自动出现；**探针权威源＝contract 结构化字段，不解析 commands 命令树**——命令面迁移须 bump schema_version＋弃用窗口〔BOT.md 契约纪律〕）。
 6. **审批链「未登录」处置**：登录态单源 `<stateDir>/.ease`——bash 卡的 `$HOME` 已被宿主钉在 bot 状态目录（ease-cli 落 `$HOME/.ease` 恰为该单源），固化入口 cli.py 注入 `EASE_DIR` 指向同处。**不要 `export HOME`**（会指回真实 `~/.ease` 的旧会话存储，与单源互踢——2026-12-29 两次 /login 互踢实发）。卡片序：`ease-cli whoami` 验登录态 → 通过才执行变更命令；首次失败发生在创建前则无副作用，修正后直接重跑即可；确认真未登录才 `ease-cli /login --reuse-only` 发起登录（优先复用桌面态零扫码；复用失败才出扫码）。**1.1.3 起会话失效自愈（EM-114）**：派工链路对幂等请求（`session/send`/`question/answer` 携带 `--client-request-id`）遇 `SESSION_INVALID` 自动复用 serve 登录态换发新会话＋同载荷幂等重放（同 clientRequestId，不新建会话、无双发，回执 `duplicate:true` 复用原 messageId）；瞬态抖动退避重试 ≤2 次后如实报人。`whoami`/`status` 状态命令不自动重登（诚实分因）；`NOT_LOGGED_IN`（从未登录）仍走 /login。自愈动作留痕 `self-heal-audit.jsonl`，经 `self-heal-audit` 查询。
 
 ## 任务查询（固化入口，聊天内免审批）
@@ -43,7 +43,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 | `["task-pending"]`（或 `["task-pending","--json"]`） | `ease-cli task pending`（跨任务「待我决策」盘点：问题摘要＋等待时长＋作答入口，含 CLI 提交的任务，等最久的在前；`--json` 行含 key/digest 原值，答复走审批链 `task answer`，不代答不双发） |
 | `["task-messages","<sessionId>","--limit","20"]` | `ease-cli task messages --session-id <sessionId>`（id=sessionId，**必填**；`--limit` 可选整数） |
 | **`["task-messages","<sessionId>","--since","<cursor>","--limit","20"]`** | **`ease-cli task messages --session-id <sessionId> --since <cursor>`（差量游标）**：每条消息带单调游标 `seq`，响应 `nextAfterSeq` 作下轮 `--since`——即桥重启断点续读；原 `session messages --since` 退役后由本形态承接。`--events-only`（EM-120 schema 4 起）滤周期心跳与用户自身消息＝事件流消费面（游标语义不变）；消息行带结构化 `subtype`（stage/heartbeat）与 terminal 行 `verdict`（任务级终态标记——步骤级交付 summary 无 verdict） |
-| `["task-watch-stream","--json","--timeout","96"]` | `ease-cli task watch-stream [--json] [--cursor N] [--project <名>] [--timeout <秒>]`（EM-121-S1 SSE 长驻事件流订阅：四型帧〔阶段/终态/问卡/健康〕，`--json` 逐帧一行原样帧对象；EOF exit 0＋末帧游标回显、静默超时 exit 3、无自动重连——断线以 `--cursor <末帧游标>` 续订，`--cursor 0` 全量重放、缺省当前高水位起订；**timeout 恒显式**〔缺省补 96，钳位 1..110〕固化入口绝不无界订阅；外部 bot 接入宿主桥数据面。**1.1.9 候选面，装机 1.1.8 未含**——报未知命令时如实告知需升级，勿改用其他工具旁路） |
+| `["task-watch-stream","--json","--timeout","96"]`（可加 `--card`） | `ease-cli task watch-stream [--json] [--card] [--cursor N] [--project <名>] [--timeout <秒>]`（EM-121-S1 SSE 长驻事件流订阅：四型帧〔阶段/终态/问卡/健康〕，`--json` 逐帧一行原样帧对象；**`--card`（须与 `--json` 连用，EM-122-S1）逐帧输出 `{type, card, cursor, questionKey?, digest?}`——card＝渲染完成可直接推送的通知卡文本**〔问卡 1000 限宽全文＋选项逐行＋`task answer` 答复回环行；信息性事件窄口径；bot 零呈现逻辑〕，问卡帧带 `options`/`digest` 结构化原料〔schema 5 additive〕；EOF exit 0＋末帧游标回显、静默超时 exit 3、无自动重连——断线以 `--cursor <末帧游标>` 续订，`--cursor 0` 全量重放、缺省当前高水位起订；**timeout 恒显式**〔缺省补 96，钳位 1..110〕固化入口绝不无界订阅；外部 bot 接入宿主桥数据面。**1.1.9 候选面，装机 1.1.8 未含**——报未知命令时如实告知需升级，勿改用其他工具旁路） |
 | `["task-locate","<远端任务编号>","--domain","remote"]` | `ease-cli task locate <id> [--domain remote\|local] [--json]`（EM-111 旁路定位四要素：进展/阻塞点＋证据/停留原因/故障原因，「在等」与「为什么在等」同交付；**id 口径＝远端任务编号：`task_` 前缀 taskKey 或数字 topicId——不是 A:短引用/T-code**，task-list `--full` 的 `providerTaskId` 字段换算，入口侧串口径直接拒；Lynes 1.1.3 起） |
 | `["task-diagnose","<任务id>"]`（可 `--cursor n --limit n`） | `ease-cli task diagnose <任务id>`（EM-119-S1 旁路诊断稳定入口：一条命令六段——状态投影/E7 locate 四要素/flow 事件线带游标/本地迁移线/日志检索线索/DB 痕迹位置，纯只读零写，某段不可达如实标注不编造；id 口径同 task detail/progress/watch〔A:短引/T-code/全 id〕。**1.1.9 候选面，装机 1.1.8 未含**——同上升级口径） |
 | `["self-heal-audit","--limit","50"]` | `ease-cli self-heal audit [--limit N] [--json]`（EM-114 本地自愈审计留痕只读：登录自动重登/瞬态幂等重试/超限升级人工；纯本地零 RPC；Lynes 1.1.3 起） |
@@ -80,7 +80,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 | `choose`（根命令） | 替换为 `task choose <UUID.UUID>`（action.argv 六参数，15 分钟有效单次） |
 | `issue retry-easeflow <id>` | 已移除（agent-context 0.9.2+/schema 3 均未收录） |
 
-## 命令参考（1.0.81 agent-context 全量，schema 3）
+## 命令参考（agent-context 全量，schema 5 候选/实装 4——权威以 agent-context 实时输出为准）
 
 ### 配置与探活（只读）
 
@@ -88,7 +88,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 |---|---|
 | `status` | 本机实例就绪探针：healthy / recovering / unreachable；`--json` |
 | `whoami` | 查看当前配置与连接状态 |
-| `agent-context` | 机器可读命令契约（schema_version 3 + contract 五块 + compatibility）；默认即 JSON |
+| `agent-context` | 机器可读命令契约（schema_version 5〔1.1.9 候选，实装 1.1.8 为 4〕 + contract 五块＋结构化能力字段 + compatibility）；默认即 JSON |
 | `guide` | 离线查看 Agent 使用指南（全量 SKILL/COMMANDS，输出大，聊天内少用）；`--json` |
 | `self-heal audit` | **（1.1.3 起）**本地自愈审计留痕查询（登录自动重登/瞬态幂等重试/超限升级人工）；`--limit <n>` 默认 50、`--json`。只读纯本地（读 `<EASE_DIR>/self-heal-audit.jsonl`） |
 | `init` | `--server <url>` 一键配置服务端地址（默认 http://127.0.0.1:13521）。**变更类** |
@@ -146,7 +146,7 @@ Ease 平台命令行工具：OmniSight 项目需求（task）查询与创建/派
 - 终态任务不可再 pause/resume/cancel/retry；问题卡用 answer 恢复，不要用 cancel 兜底。
 - **A: 短引用归一依赖 tasks/list（limit 500）**——列表超 500 条时短引用可能未命中，报错面要求改用完整 ID 或 `--session-id` 限定。
 - 双 HOME 执行面已收敛（2026-12-29 钉实并修复）：宿主 bash 卡经 hostShellEnv 拿最小 env（`HOME=<stateDir>`），python 固化入口继承 serve 进程 HOME（真实 home）——ease-cli 按 `EASE_DIR || $HOME/.ease` 找登录态，两路径曾各看一边（2026-12-29 两次 /login 互踢实发）。修复 = 固化入口注入 `EASE_DIR=<stateDir>/.ease`（setdefault，显式 env 优先），bash 卡天然落同处，单源 `<stateDir>/.ease`；`EASE_DIR` 是 ease-cli 二进制内建变量但未见于 --help/agent-context——CLI 升级后需复核仍生效（1.0.81 已复核）。处置见操作纪律第 6 条。
-- ease-cli 二进制随 ease-lynes 桌面应用升级（`/usr/local/bin/ease-cli` → `/opt/ease-lynes/resources/ease-cli/`）；升级后命令面可能再变，以 agent-context（schema_version）为准并重跑 solidify。当前实装 **1.1.8**（2026-12-31 装机，含 1.1.3 task-locate/self-heal-audit）；**1.1.9 候选面待前滚**——`task-diagnose`（EM-119-S1）、`task-watch-stream`（EM-121-S1）、`task messages --events-only`/消息行结构化（EM-120-S1，schema 4）装机前 ease-cli 报未知命令/旗标属预期，如实告知需升级勿旁路。CLI `--version` 输出 0.9.2 是 CLI 内部版本单源（非包版本），判别包版本看 dpkg。
+- ease-cli 二进制随 ease-lynes 桌面应用升级（`/usr/local/bin/ease-cli` → `/opt/ease-lynes/resources/ease-cli/`）；升级后命令面可能再变，以 agent-context（schema_version）为准并重跑 solidify。当前实装 **1.1.8**（2026-12-31 装机，含 1.1.3 task-locate/self-heal-audit；schema 4）；**1.1.9 候选面待前滚**——`task-diagnose`（EM-119-S1）、`task-watch-stream`＋`--card` 通知卡面（EM-121-S1/EM-122-S1）、问卡帧 `options`/`digest` 结构化原料（EM-122-S1，schema 5）装机前 ease-cli 报未知命令/旗标属预期，如实告知需升级勿旁路。CLI `--version` 输出 0.9.2 是 CLI 内部版本单源（非包版本），判别包版本看 dpkg。
 - **EM-113 riskProfile/授权卡/派发闸（1.1.3 服务端面）**：任务风险三档（readonly/write/publish＋预授权清单）经服务端 API 声明，声明未确认不启动（排队等待）——**CLI `--risk` 透传留 P1 未实现**，`task create` 勿臆造 risk 相关参数（缺省不携带＝现状语义零变化）。
 
 ## 待核实（以 agent-context/实测为准）

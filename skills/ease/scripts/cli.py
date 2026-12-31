@@ -7,7 +7,7 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   ease_support.py  —— 常量、值位白名单校验（token_problem/parse_tokens/int_flag_problem）、二进制解析
   ease_commands.py —— USAGE、只读子命令构造器（BUILDERS 派发表）、task-list 三要素裁剪
 
-子命令（ease-cli schema 3 / Lynes 1.1.2 只读命令面——EM-096 会话家族退役后，只构造 ease-cli
+子命令（ease-cli schema 5 候选 / Lynes 1.1.8 实装只读命令面——EM-096 会话家族退役后，只构造 ease-cli
 的只读查询命令词，参数经白名单校验后直跑；标注 1.1.3 的两项在旧二进制上报未知命令，
 升级 ease-lynes 后生效）：
   status [--json] / whoami
@@ -18,8 +18,10 @@ args=[...]) 免审批执行本文件（python3 真实路径直跑、argv 直传�
   task-detail <id> [--json] / task-progress <id>
   task-watch <id> [--timeout <秒>]（有界等待任务终态：终态 exit 0／超时 exit 3，
             默认 96 秒；退出码原样透传）
-  task-watch-stream [--json] [--cursor n] [--project <名>] [--timeout <秒>]（EM-121 SSE
-            事件流订阅，四型帧；timeout 恒显式补 96 防无界；1.1.9 候选面，1.1.8 未含）
+  task-watch-stream [--json] [--card] [--cursor n] [--project <名>] [--timeout <秒>]（EM-121 SSE
+            事件流订阅，四型帧；--card 须连 --json：逐帧 {type, card, cursor, questionKey?, digest?}
+            ——card＝渲染完成可直接推的通知卡文本，问卡含全文/选项逐行/答复回环〔EM-122，bot 零
+            呈现逻辑〕；timeout 恒显式补 96 防无界；1.1.9 候选面，1.1.8 未含）
   task-summary [--project <名>] [--full] / task-pending [--json]（跨任务「待我决策」盘点）
   task-tree [--session-id <编号>] / task-delegation-status <delegationId> [--session-id]
   task-messages <sessionId> [--since n] [--limit n] [--events-only] [--json]（--since 差量

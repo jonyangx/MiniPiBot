@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""ease-cli 固化入口命令层（ease-cli schema 4 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
+"""ease-cli 固化入口命令层（ease-cli schema 5 候选 / 1.1.8 实装 schema 4 只读命令面）：USAGE、子命令构造器、BUILDERS 派发表。
 
-EM-096 会话家族退役后命令面（agent-context schema_version 3，2026-12-30 按实装 1.1.2 校准——
-task pending/cleanup/terminate 等新面随 f401658 vendored 前滚进 1.1.2，1.0.81 无此面）：
+EM-096 会话家族退役后命令面（agent-context schema_version，2026-12-31 按实装 1.1.8（schema 4）＋
+1.1.9 候选（schema 5）校准——task pending/cleanup/terminate 等新面随 f401658 vendored 前滚进 1.1.2，
+1.0.81 无此面；EM-121/122 watch-stream＋--card 为 1.1.9 候选面）：
 session 族/chat 族/dpms/ask 已退役，会话读取收敛 task 系单入口（task messages --session-id）；
 team 族回归（组织域）；task pending/delegation、cleanup 只读两步。
 Lynes 1.1.3 起（a35f52a 已出包）：新增 task locate（EM-111 旁路定位）与 self-heal audit
 （EM-114 自愈审计）——旧二进制上报未知命令，升级 ease-lynes 后生效。
 schema 4 面（EM-120-S1，ease-omnisight develop e56cfcf7 起，随包待发）：task messages 增
 --events-only（事件面过滤）＋消息行 subtype/node/verdict 结构化。**1.1.9 候选面**（EM-119-S1
-task diagnose＋EM-121-S1 task watch-stream，2026-12-31 develop 落地，1.1.8 未含待前滚）：
+task diagnose＋EM-121-S1 task watch-stream（含 EM-122-S1 --card），2026-12-31 develop 落地，1.1.8 未含待前滚）：
 旧二进制上报未知命令＝如实告知需升级，勿改用其他工具旁路。
 
 安全边界同入口（刻意收窄，勿放宽）：命令词只来自 BUILDERS 派发表——本模块只构造 ease-cli
@@ -34,7 +35,7 @@ from ease_support import (
     token_problem,
 )
 
-USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill 只读查询派发器，schema 3 / 1.1.2 命令面）
+USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill 只读查询派发器，schema 5 候选 / 1.1.8 实装命令面）
 
 用法:
   cli.py status [--json]                            本机实例就绪探针(healthy/recovering/unreachable)
@@ -54,6 +55,17 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py task-progress <任务id>                     需求进度(同上任务 id 口径,分阶段 ✅/⏳)
   cli.py task-watch <任务id> [--timeout <秒>]       有界等待任务终态:终态 exit 0,
                                                     超时 exit 3(默认 96 秒,入口透传退出码)
+  cli.py task-watch-stream [--json] [--card] [--cursor n] [--project <名>] [--timeout <秒>]
+                                                    SSE 长驻事件流订阅(四型帧:阶段/终态/问卡/
+                                                    健康);--card 须连 --json:逐帧 {type,card,
+                                                    cursor,questionKey?,digest?}——card=渲染完成
+                                                    可直接推的通知卡文本(问卡含全文/选项逐行/
+                                                    答复回环;bot 零呈现逻辑;EM-122);timeout 恒
+                                                    显式补 96 防无界(1.1.9 候选,1.1.8 未含)
+  cli.py task-diagnose <任务id> [--cursor n] [--limit n]
+                                                    单任务六段旁路诊断(状态投影/E7 四要素/
+                                                    flow 事件线/迁移线/日志线索/DB 痕迹,纯
+                                                    只读;1.1.9 候选,1.1.8 未含)
   cli.py task-summary [--project <名>] [--full]     一行看全局:进行中/待答复/卡住/最近事件
                                                     (--full 全景:每任务阶段/最近动作/分支/完成度)
   cli.py task-pending [--json]                      跨任务「待我决策」盘点(问题摘要+等待时长
@@ -84,6 +96,7 @@ USAGE = """ease-cli cli.py — ease-cli skill 固定入口（run_adopted_skill �
   cli.py task-pending --json
   cli.py task-messages 42 --since 22 --limit 5
   cli.py task-watch 42 --timeout 5
+  cli.py task-watch-stream --json --card --timeout 30
   cli.py task-locate task_227f575b9c21 --domain remote
   cli.py self-heal-audit --limit 20 --json
   cli.py issue-recent --assignee zhangsan --days 14
@@ -316,20 +329,28 @@ def build_task_watch(rest):
         extra_value_flags=("--timeout",), emit_positional=True, id_label="任务 id", id_hint=_TASK_ID_HINT)
 
 def build_task_watch_stream(rest):
-    """task watch-stream（EM-121-S1，1.1.9 候选面——1.1.8 未含）：长驻 SSE 事件流订阅——四型帧
-    （阶段/终态/问卡/健康），--json 逐帧一行原样帧对象；EOF exit 0＋末帧游标回显、静默超时
-    exit 3；断线以 --cursor <末帧游标> 重启续订（0=全量重放；缺省=当前高水位起订不回放），
-    无自动重连（调用方按退出码自编排）。**timeout 恒显式**（缺省补 96，钳位 1..110）——固化
-    入口绝不无界订阅；一般盯守仍用 task-watch，本入口用于事件流帧消费/桥数据面对账。"""
+    """task watch-stream（EM-121-S1＋EM-122-S1，1.1.9 候选面——1.1.8 未含）：长驻 SSE 事件流
+    订阅——四型帧（阶段/终态/问卡/健康），--json 逐帧一行原样帧对象；--card（须与 --json 连用）
+    逐帧输出 {type, card, cursor, questionKey?, digest?}——card＝渲染完成可直接推送的通知卡文本
+    （问卡含 1000 限宽全文/选项逐行/task answer 答复回环行；bot 零呈现逻辑，EM-122）；EOF
+    exit 0＋末帧游标回显、静默超时 exit 3；断线以 --cursor <末帧游标> 重启续订（0=全量重放；
+    缺省=当前高水位起订不回放），无自动重连（调用方按退出码自编排）。**timeout 恒显式**
+    （缺省补 96，钳位 1..110）——固化入口绝不无界订阅；一般盯守仍用 task-watch，本入口用于
+    事件流帧消费/桥数据面对账/推卡场景。"""
     bools, values, positional, problem = parse_tokens(
-        rest, bool_flags=("--json",), value_flags=("--cursor", "--project", "--timeout"))
+        rest, bool_flags=("--json", "--card"), value_flags=("--cursor", "--project", "--timeout"))
     if problem:
         return None, None, problem
     if positional:
         return None, None, "task-watch-stream 不接受位置参数（订阅当前范围事件流，非单任务查询）"
+    has_card = "--card" in bools
+    if has_card and "--json" not in bools:
+        return None, None, "--card 须与 --json 连用（卡面输出为 JSON 行）"
     argv = ["task", "watch-stream"]
     if "--json" in bools:
         argv.append("--json")
+    if has_card:
+        argv.append("--card")
     if "--timeout" in values:
         number, problem = int_flag_problem(values, "--timeout", WATCH_TIMEOUT_MIN, WATCH_TIMEOUT_MAX)
         if problem:
