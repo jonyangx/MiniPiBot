@@ -322,8 +322,8 @@ test("ease 桥 events 档：问题卡推送正文完整性（放宽截断＋保�
 			await bridge.tickNow();
 			call = 1;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 1, "差分推问题卡一条");
-			const card = pushed[0]!;
+			assert.equal(pushed.length, 2, "基线状态卡＋差分推问题卡一条");
+			const card = pushed[1]!;
 			assert.match(card, /需要你的输入/);
 			// 完整性：三个选项全部在卡内（旧版 300 截断下 1/2/3 选项与正文尾部全被切）。
 			assert.match(card, /1\. 补齐后收口/);
@@ -381,22 +381,23 @@ test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/�
 		},
 		async (bridge, pushed) => {
 			bridge.noteSession("sess-events-1");
-			// 拍 1：基线建尺（不推历史）。
+			// 拍 1：基线建尺（不推历史）＋注册状态卡（orca 同款活性回执）。
 			await bridge.tickNow();
-			assert.equal(pushed.length, 0, "首拍建基线不回放历史");
+			assert.equal(pushed.length, 1, "首拍建基线＋盯守生效卡（不回放历史）");
+			assert.match(pushed[0]!, /盯守生效/);
 			call = 1;
 			// 拍 2：差分 → 问题卡＋阶段卡两条。
 			await bridge.tickNow();
-			assert.equal(pushed.length, 2, "差分推问题卡+阶段卡");
-			assert.match(pushed[0]!, /需要你的输入/);
-			assert.match(pushed[1]!, /进展/);
+			assert.equal(pushed.length, 3, "差分推问题卡+阶段卡");
+			assert.match(pushed[1]!, /需要你的输入/);
+			assert.match(pushed[2]!, /进展/);
 			assert.equal(seenSince, "3", "差量从基线 seq 续读");
 			call = 2;
 			// 拍 3：任务级终态（带 verdict）→ 终态卡＋注销。
 			await bridge.tickNow();
-			assert.equal(pushed.length, 3, "任务级终态推卡");
-			assert.match(pushed[2]!, /终态/);
-			assert.match(pushed[2]!, /完成/);
+			assert.equal(pushed.length, 4, "任务级终态推卡");
+			assert.match(pushed[3]!, /终态/);
+			assert.match(pushed[3]!, /完成/);
 			assert.equal(bridge.snapshot().sessions?.length, 0, "任务级终态注销跟踪");
 		},
 	);
@@ -416,9 +417,10 @@ test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/�
 		},
 		async (bridge, pushed) => {
 			bridge.noteSession("sess-events-2");
-			await bridge.tickNow(); // 建基线（seq4 为尾，不推）
-			await bridge.tickNow(); // since=4 过滤后空批次——零增量不推
-			assert.equal(pushed.length, 0, "无新游标增量不重推");
+			await bridge.tickNow(); // 建基线（seq4 为尾，不推）＋盯守生效卡
+			assert.equal(pushed.length, 1, "首拍＝基线状态卡（不回放历史）");
+			await bridge.tickNow(); // since=4 过滤后空批次——零增量不重推
+			assert.equal(pushed.length, 1, "无新游标增量不重推（基线卡不重复）");
 		},
 	);
 });
@@ -503,24 +505,24 @@ test("[EM-120-S1] events 档（契约面）：--events-only 差量＋subtype 结
 		async (bridge, pushed) => {
 			bridge.noteSession("sess-task-1");
 			await bridge.tickNow(); // 基线：不推历史，游标=nextAfterSeq。
-			assert.equal(pushed.length, 0, "首拍建基线不回放");
+			assert.equal(pushed.length, 1, "首拍建基线＋盯守生效卡（不回放）");
 			assert.ok(sawEventsOnly, "差量走 task messages --events-only（契约字段单面）");
 			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 100, "基线游标取顶层 nextAfterSeq");
 			call = 1;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 2, "阶段卡＋问题卡（心跳按 subtype 结构化静默）");
-			assert.match(pushed[0]!, /进展/);
-			assert.match(pushed[1]!, /需要你的输入/);
+			assert.equal(pushed.length, 3, "阶段卡＋问题卡（心跳按 subtype 结构化静默）");
+			assert.match(pushed[1]!, /进展/);
+			assert.match(pushed[2]!, /需要你的输入/);
 			assert.equal(sinceArg, "100", "差量从 nextAfterSeq 续读");
 			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 103, "游标推进到新 nextAfterSeq");
 			call = 2;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 2, "步骤级交付（terminal 无 verdict）零推送");
+			assert.equal(pushed.length, 3, "步骤级交付（terminal 无 verdict）零推送（计数含基线卡）");
 			assert.equal(bridge.snapshot().sessions?.length, 1, "步骤级交付不注销盯守（EM-120-S1 判据——既有隐患根治锚）");
 			call = 3;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 3, "任务级终态（带 verdict）推卡");
-			assert.match(pushed[2]!, /终态/);
+			assert.equal(pushed.length, 4, "任务级终态（带 verdict）推卡");
+			assert.match(pushed[3]!, /终态/);
 			assert.equal(bridge.snapshot().sessions?.length, 0, "任务级终态注销跟踪");
 		},
 	);
@@ -639,7 +641,7 @@ test("ease 桥 events 档：事件卡身份用任务号（label 直显＋反查�
 			await bridge.tickNow();
 			round = 1;
 			await bridge.tickNow();
-			assert.equal(pushed.length, 2, "两会话各推一张进展卡");
+			assert.equal(pushed.length, 4, "两会话基线卡＋各推一张进展卡");
 			assert.ok(pushed.some((t) => t.includes("（任务 T-rt-9）")), "无登记 label→task list 反查刷新：卡标题用任务号");
 			assert.ok(pushed.some((t) => t.includes("（任务 T-118）")), "有登记 label 直显（反查未命中该会话时沿用存量）");
 			const snapshot = bridge.snapshot();
@@ -668,8 +670,48 @@ test("ease 桥 events 档：无任务号回退会话短码（反查失败零劣�
 			await bridge.tickNow();
 			call = 1;
 			await bridge.tickNow();
+			assert.equal(pushed.length, 2);
+			assert.ok(pushed[1]!.includes("（会话 sess-nol）"), "回退会话短码＝改造前行为");
+			assert.ok(pushed[0]!.includes("盯守生效"), "首拍基线状态卡在位");
+		},
+	);
+});
+
+/** [受理卡] coordination「已受理」升受理里程碑（三层口径第二层）；「尚未收到…受理回执」
+ * （未受理核对语）不含「已受理」连续子串不误伤；失败关键词优先级高于受理。 */
+test("classifyEaseMessage：受理里程碑分类（已受理升卡/未受理核对语不误伤/失败优先）", () => {
+	assert.equal(classifyEaseMessage({ type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }), "accepted");
+	assert.equal(classifyEaseMessage({ type: "coordination", content: "尚未收到任务受理回执，正在核对，请勿重复提交。" }), undefined);
+	assert.equal(classifyEaseMessage({ type: "coordination", content: "受理失败：目录基线与实际任务不一致。" }), "blocked");
+	assert.equal(classifyEaseMessage({ type: "agent_message", content: "任务已受理" }), "accepted");
+});
+
+/** [受理卡] 集成：盯守后受理 coordination → 推受理卡（任务号标识）。 */
+test("ease 桥 events 档：受理卡推送（coordination 已受理→里程碑卡）", async () => {
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[{ id: "m1", seq: 1, type: "progress", content: "受理" }],
+		[{ id: "m2", seq: 2, type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }],
+	];
+	let call = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 2 }),
+			taskList: { tasks: [{ sessionId: "sess-acc", code: "T-acc-1", id: "id-acc-1", status: "running" }] },
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-acc");
+			await bridge.tickNow(); // 基线＋盯守生效卡
 			assert.equal(pushed.length, 1);
-			assert.ok(pushed[0]!.includes("（会话 sess-nol）"), "回退会话短码＝改造前行为");
+			assert.match(pushed[0]!, /盯守生效/);
+			assert.match(pushed[0]!, /状态：running/);
+			assert.match(pushed[0]!, /任务 T-acc-1/);
+			call = 1;
+			await bridge.tickNow(); // 受理 coordination → 受理卡
+			assert.equal(pushed.length, 2);
+			assert.match(pushed[1]!, /任务已受理/);
+			assert.match(pushed[1]!, /（任务 T-acc-1）/);
 		},
 	);
 });

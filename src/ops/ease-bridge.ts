@@ -250,7 +250,7 @@ function quietKind(error: string): "cli-missing" | "runtime-unavailable" {
  * - progress（阶段推进）→ 轻量阶段卡（仅最新一条/轮，中间态差分可跳）；
  * - agent_message 含「失败/受阻/阻断」→ 阻塞卡（有界频次）。
  */
-export type EaseEventKind = "question" | "terminal" | "stage" | "blocked" | "note";
+export type EaseEventKind = "question" | "terminal" | "stage" | "blocked" | "accepted" | "note";
 
 export interface EaseSessionMessage {
 	id?: string;
@@ -281,6 +281,10 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 	if (type === "agent_message" || type === "coordination") {
 		const text = (message.content ?? "").slice(0, 400);
 		if (/失败|受阻|阻断|卡住|异常/.test(text)) return "blocked";
+		// [受理卡] 「已受理」＝送达→受理→终态三层口径的关键里程碑（2026-12-31 实发：盯守
+		// 基线后唯一事件恰为受理 coordination，被防噪静默致全程无卡）。精确 /已受理/——
+		// 「尚未收到任务受理回执」（未受理核对语）不含该连续子串，不误伤。
+		if (/已受理/.test(text)) return "accepted";
 		if (/已收到答复|继续处理|重新组织/.test(text)) return "note";
 		return undefined;
 	}
@@ -480,22 +484,26 @@ export function startEaseBridge(opts: {
 	};
 
 	/**
-	 * [会话 id→任务 id] 会话→任务号 best-effort 解析（事件卡推卡前刷新）：`task list --json` 行的
-	 * sessionId 字段反查 code（与 ease-watch resolveEaseTarget 同一张表、同「唯一命中放行；未命中/
-	 * 多义不臆断」纪律）；CLI 失败/未命中/多义一律返回 undefined——由调用方沿用存量 label。
-	 * 低频有界：仅在确有事件卡待推时被调（单会话单轮至多一次，见 drain 内缓存）。
+	 * [会话 id→任务 id] 会话→任务行 best-effort 解析（事件卡身份＋注册状态卡现态共用）：`task
+	 * list --json` 行的 sessionId 字段反查（与 ease-watch resolveEaseTarget 同一张表、同「唯一
+	 * 命中放行；未命中/多义不臆断」纪律）；CLI 失败/未命中/多义一律返回 undefined——由调用方
+	 * 沿用存量 label。低频有界：单会话单轮至多一次（drain 内缓存）。
 	 */
-	const lookupSessionLabel = async (sessionId: string): Promise<string | undefined> => {
+	const lookupSessionRow = async (sessionId: string): Promise<{ label?: string; status?: string } | undefined> => {
 		try {
 			const res = await run(["task", "list", "--json"]);
 			if (!res.ok || !res.json) return undefined;
 			const rows = Array.isArray(res.json) ? res.json : Array.isArray((res.json as { tasks?: unknown }).tasks) ? (res.json as { tasks: unknown[] }).tasks : undefined;
 			if (!Array.isArray(rows)) return undefined;
-			const hits = rows.filter((r): r is { code?: unknown; id?: unknown; sessionId?: unknown } =>
+			const hits = rows.filter((r): r is { code?: unknown; id?: unknown; sessionId?: unknown; status?: unknown } =>
 				!!r && typeof r === "object" && (r as { sessionId?: unknown }).sessionId === sessionId);
 			if (hits.length !== 1) return undefined;
 			const label = hits[0]!.code ?? hits[0]!.id;
-			return typeof label === "string" && label.trim() ? label.trim() : undefined;
+			const status = hits[0]!.status;
+			return {
+				...(typeof label === "string" && label.trim() ? { label: label.trim() } : {}),
+				...(typeof status === "string" && status ? { status } : {}),
+			};
 		} catch {
 			return undefined;
 		}
@@ -529,29 +537,35 @@ export function startEaseBridge(opts: {
 				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
 				const messages = res.json.messages as EaseSessionMessage[];
 				const nextCursor = nextEaseMessagesCursor(res.json);
+				// [会话 id→任务 id] 事件卡身份＋[注册状态卡] 现态数据源：task list 行反查
+				// （单轮至多一次；失败/未命中沿用存量 label——不臆断，同 resolveEaseTarget 纪律）。
+				let rowCache: { label?: string; status?: string } | undefined | null = null;
+				const rowFor = async (): Promise<{ label?: string; status?: string } | undefined> => {
+					if (rowCache === null) {
+						const fresh = await lookupSessionRow(sessionId);
+						rowCache = fresh;
+						if (fresh?.label && fresh.label !== entry.label) {
+							entry.label = fresh.label;
+							stateDirty = true;
+						}
+					}
+					return rowCache;
+				};
+				const labelFor = async (): Promise<string | undefined> => (await rowFor())?.label ?? entry.label;
 				if (cursor === undefined) {
 					// 首拍建基线：只记游标不推历史（重启后游标丢失同口径）。
 					if (nextCursor !== undefined) {
 						(state.cursors ?? (state.cursors = {}))[sessionId] = nextCursor;
 						stateDirty = true;
 					}
+					// [注册状态卡]（orca「任务进行中」同款）：基线建成即推当前态——消「注册后
+					// 静默期」＋管线活性回执（消息查询已成功＝登录/命令面通，本卡必达）。
+					const row = await rowFor();
+					const baseLabel = row?.label ?? entry.label;
+					const ident = baseLabel ? `任务 ${baseLabel}` : `会话 ${sessionId.slice(0, 8)}`;
+					await pushCard(`${ICON.info} **${channelTag("ease")} 盯守生效**（${ident}）\n状态：${row?.status ?? "未知"}｜游标基线已建——此后受理/进展/受阻/终态自动推送，历史不回放。`);
 					continue;
 				}
-				// 推送目标经 notifyChatid 全局（会话级定向后续期；chatKey 已随登记留存）。
-				// [会话 id→任务 id] 事件卡身份：推卡前 best-effort 反查刷新（单轮至多一次），
-				// 失败/未命中沿用存量 label——会话被跨任务轮复用时卡片不拿陈旧任务号冒充当前。
-				let cardLabel: string | undefined | null = null;
-				const labelFor = async (): Promise<string | undefined> => {
-					if (cardLabel === null) {
-						const fresh = await lookupSessionLabel(sessionId);
-						cardLabel = fresh ?? entry.label;
-						if (fresh && fresh !== entry.label) {
-							entry.label = fresh;
-							stateDirty = true;
-						}
-					}
-					return cardLabel ?? undefined;
-				};
 				for (const message of messages) {
 					const kind = classifyEaseMessage(message);
 					// 终态行仅任务级（带 verdict）构成事件——步骤级交付 summary 静默。
@@ -594,6 +608,11 @@ export function startEaseBridge(opts: {
 		const text = redactText((message.content ?? "").trim());
 		const short = sessionId.slice(0, 8);
 		const ident = label ? `任务 ${label}` : `会话 ${short}`;
+		if (kind === "accepted") {
+			// [受理卡] 受理里程碑（三层口径第二层）——reg 与派发后的首个确定性确认。
+			await pushCard(`${ICON.ok} **${channelTag("ease")} 任务已受理**（${ident}）\n${clipLine(text, 200)}`);
+			return;
+		}
 		if (kind === "question") {
 			// [2026-12-31 修复] 问题卡正文走 clipQuestionBody（1000 字符/保留换行）——
 			// 需人工事件完整性优先：三选项等关键决策材料须随卡直达，不再截 300。
