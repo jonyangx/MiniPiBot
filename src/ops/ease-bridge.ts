@@ -93,9 +93,9 @@ export interface EaseStatusRow {
 /** ease-cli status --json 的确定性状态集（0.9.0 实测；未知值按 quiet 处理不猜）。 */
 export type EaseServiceState = "healthy" | "recovering" | "unreachable";
 
-/** [执行中心跳卡] 长执行阶段服务端只发心跳（核对时间戳推进）——按会话 30 分钟节流转推
+/** [执行中心跳卡] 长执行阶段服务端只发心跳（核对时间戳推进）——按会话 10 分钟节流转推
  * 「执行中」平安卡（orca「任务进行中」同款慢节奏）；窗口锚定 max(登记, 上次发卡)。 */
-const HEARTBEAT_CARD_INTERVAL_MS = 30 * 60 * 1000;
+const HEARTBEAT_CARD_INTERVAL_MS = 10 * 60 * 1000;
 
 export function classifyEaseStatus(row: EaseStatusRow): { state: EaseServiceState | "unknown"; message: string } {
 	const state = (row.state ?? "").toLowerCase();
@@ -578,7 +578,7 @@ export function startEaseBridge(opts: {
 				}
 				for (const message of messages) {
 					// [执行中心跳卡] 长执行阶段唯一信号＝心跳（核对时间戳推进）——静默数小时＝
-					// 用户零感知。30 分钟/会话节流转推平安卡；窗口锚 max(登记, 上次心跳卡, 基线卡)
+					// 用户零感知。10 分钟/会话节流转推平安卡；窗口锚 max(登记, 上次心跳卡, 基线卡)
 					// ——紧随登记/基线卡不近重复；终态/受理/受阻事件不走节流。
 					if (message.type === "progress" && message.subtype === "heartbeat") {
 						const last = Math.max(
@@ -591,7 +591,7 @@ export function startEaseBridge(opts: {
 							const ident = label ? `任务 ${label}` : `会话 ${sessionId.slice(0, 8)}`;
 							entry.hbCardAt = new Date().toISOString();
 							stateDirty = true;
-							await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((message.content ?? "").trim()), 160)}\n（长执行阶段约 30 分钟报一次平安；受理/受阻/终态随时推）`);
+							await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((message.content ?? "").trim()), 160)}\n（长执行阶段约 10 分钟报一次平安；受理/受阻/终态随时推）`);
 						}
 						continue;
 					}

@@ -741,12 +741,12 @@ test("ease 桥 events 档：重登记基线卡必达（游标已在也发——�
 	);
 });
 
-/** [执行中心跳卡] 长执行阶段心跳节流转推：新鲜登记窗内（30 分钟锚定 registeredAt）心跳静默
+/** [执行中心跳卡] 长执行阶段心跳节流转推：新鲜登记窗内（10 分钟锚定 registeredAt）心跳静默
  * （基线卡已报现态，不近重复）；超窗后心跳推「执行中」平安卡＋hbCardAt 记账防重。 */
 test("ease 桥 events 档：执行中心跳卡（新鲜窗静默＋超窗平安卡＋节流防重）", async () => {
 	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-hbcard-"));
 	try {
-		// 预置登记于 31 分钟前（超 30 分钟窗）——首拍心跳即应推平安卡。
+		// 预置登记于 31 分钟前（超 10 分钟窗）——首拍心跳即应推平安卡。
 		const staleRegistered = new Date(Date.now() - 31 * 60 * 1000).toISOString();
 		writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify({
 			sessions: [{ sessionId: "sess-hb", registeredAt: staleRegistered, label: "T-hb-1" }],
