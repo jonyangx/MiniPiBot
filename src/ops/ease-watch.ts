@@ -188,7 +188,7 @@ export function renderEaseStatus(state: EaseBridgeState, notifyChatid: string | 
 	} else {
 		for (const s of tracked) {
 			const cursor = state.cursors?.[s.sessionId];
-			lines.push(`盯守：${s.label ? `任务 ${s.label} · ` : ""}会话 ${s.sessionId.slice(0, 8)}（游标 ${cursor ?? "待基线"}，登记于 ${fmtClock(Date.parse(s.registeredAt))}）`);
+			lines.push(`盯守：${s.label ? `任务 ${s.label} · ` : ""}会话 ${s.sessionId.slice(0, 8)}${s.auto ? "（自动）" : ""}（游标 ${cursor ?? "待基线"}，登记于 ${fmtClock(Date.parse(s.registeredAt))}）`);
 		}
 	}
 	if (diag?.lastPushError) {

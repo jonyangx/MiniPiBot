@@ -75,7 +75,7 @@ export interface EaseBridgeState {
 	loginNotified?: boolean;
 	loginNotifyFails?: number;
 	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
-	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string }>;
+	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string; auto?: boolean; hbSeen?: number }>;
 	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
 	cursors?: Record<string, number>;
 	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
@@ -127,7 +127,7 @@ function emptyState(): EaseBridgeState {
 export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 	const doc = readBridgeJson<Partial<EaseBridgeState>>(stateDir, STATE_FILE, emptyState());
 	const sessions = Array.isArray(doc.sessions)
-		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string } =>
+		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string; hbCardAt?: string; auto?: boolean; hbSeen?: number } =>
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
 			.map((s) => ({ ...s, ...(typeof (s as { label?: unknown }).label === "string" && (s as { label?: unknown }).label ? {} : { label: undefined }) }))
 		: [];
@@ -487,30 +487,49 @@ export function startEaseBridge(opts: {
 		}
 	};
 
+	/** [会话登记]（手动 /ease watch 与自动登记共用）：去重重插（label 沿用/人工覆盖 auto 标记）、
+	 * 64 项上限、落盘。auto=true＝桥自发现（静默无基线卡＋auto-prune 兜底）。 */
+	const registerSession = (sessionId: string, chatKey?: string, label?: string, auto = false): void => {
+		const clean = sessionId.trim();
+		if (!clean || clean.length > 128) return;
+		const list = state.sessions ?? (state.sessions = []);
+		const existing = list.findIndex((s) => s.sessionId === clean);
+		const prev = existing >= 0 ? list[existing] : undefined;
+		if (existing >= 0) list.splice(existing, 1);
+		// 重登（如按原 sessionId 再 watch）不带 label 时沿用存量——陈旧会话身份不丢。
+		// 显式 watch（auto=false）覆盖自动登记标记（人工意图优先）。
+		const effectiveLabel = label ?? prev?.label;
+		list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), ...(effectiveLabel ? { label: effectiveLabel } : {}), ...(auto ? { auto: true } : {}), registeredAt: new Date().toISOString() });
+		while (list.length > 64) list.shift();
+		writeState();
+	};
+
 	/**
-	 * [会话 id→任务 id] 会话→任务行 best-effort 解析（事件卡身份＋注册状态卡现态共用）：`task
-	 * list --json` 行的 sessionId 字段反查（与 ease-watch resolveEaseTarget 同一张表、同「唯一
-	 * 命中放行；未命中/多义不臆断」纪律）；CLI 失败/未命中/多义一律返回 undefined——由调用方
-	 * 沿用存量 label。低频有界：单会话单轮至多一次（drain 内缓存）。
+	 * [自动登记] task list 行拉取（本拍共享单次——原每会话各拉一次，自动登记后必拉）：失败
+	 * 返回 undefined（跳过自动登记/行反查，沿用存量，下拍自愈）。
 	 */
-	const lookupSessionRow = async (sessionId: string): Promise<{ label?: string; status?: string } | undefined> => {
+	const fetchTaskRows = async (): Promise<Array<Record<string, unknown>> | undefined> => {
 		try {
 			const res = await run(["task", "list", "--json"]);
 			if (!res.ok || !res.json) return undefined;
 			const rows = Array.isArray(res.json) ? res.json : Array.isArray((res.json as { tasks?: unknown }).tasks) ? (res.json as { tasks: unknown[] }).tasks : undefined;
-			if (!Array.isArray(rows)) return undefined;
-			const hits = rows.filter((r): r is { code?: unknown; id?: unknown; sessionId?: unknown; status?: unknown } =>
-				!!r && typeof r === "object" && (r as { sessionId?: unknown }).sessionId === sessionId);
-			if (hits.length !== 1) return undefined;
-			const label = hits[0]!.code ?? hits[0]!.id;
-			const status = hits[0]!.status;
-			return {
-				...(typeof label === "string" && label.trim() ? { label: label.trim() } : {}),
-				...(typeof status === "string" && status ? { status } : {}),
-			};
+			return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : undefined;
 		} catch {
 			return undefined;
 		}
+	};
+
+	/** 行反查（纯函数——消费本拍共享 rows；唯一命中放行，未命中/多义 undefined 不臆断）。 */
+	const rowFromRows = (rows: Array<Record<string, unknown>> | undefined, sessionId: string): { label?: string; status?: string } | undefined => {
+		if (!Array.isArray(rows)) return undefined;
+		const hits = rows.filter((r) => typeof r.sessionId === "string" && r.sessionId === sessionId);
+		if (hits.length !== 1) return undefined;
+		const label = hits[0]!.code ?? hits[0]!.id;
+		const status = hits[0]!.status;
+		return {
+			...(typeof label === "string" && label.trim() ? { label: label.trim() } : {}),
+			...(typeof status === "string" && status ? { status } : {}),
+		};
 	};
 
 	/**
@@ -529,10 +548,43 @@ export function startEaseBridge(opts: {
 	 */
 	const drainTrackedSessions = async (): Promise<void> => {
 		if (!state.capability?.cursorMode) return;
-		const tracked = state.sessions ?? [];
-		if (tracked.length === 0) return;
 		const messagesCommand = state.capability.messagesCommand ?? "task";
 		let stateDirty = false;
+		// [自动登记] task list 单次拉取共享本拍（行反查/自动登记同源）：活跃行（带 sessionId 且
+		// status 非终态）未登记即自动登记（auto=true 静默——无基线卡，事件/心跳卡随里程碑自然
+		// 流动），不再依赖人工 /ease watch。终态即停事件照常注销；漏网由 auto-prune 兜底
+		// （auto 项 status 落终态即注销；行缺失不 prune——task list 分页下缺失≠不存在，防误删）。
+		const taskRows = await fetchTaskRows();
+		if (taskRows) {
+			const terminalStatus = new Set(["completed", "failed", "cancelled", "paused"]);
+			const trackedIds = new Set((state.sessions ?? []).map((s) => s.sessionId));
+			for (const row of taskRows) {
+				const sessionId = typeof row.sessionId === "string" ? row.sessionId : undefined;
+				if (!sessionId || trackedIds.has(sessionId)) continue;
+				const status = typeof row.status === "string" ? row.status.toLowerCase() : "";
+				if (!status || terminalStatus.has(status)) continue;
+				const label = typeof row.code === "string" && row.code ? row.code : typeof row.id === "string" && row.id ? row.id : undefined;
+				registerSession(sessionId, undefined, label, true);
+				stateDirty = true;
+				log.info("[ease-bridge] 自动登记活跃任务", { sessionId: sessionId.slice(0, 8), ...(label ? { label } : {}) });
+			}
+			for (const entry of state.sessions ?? []) {
+				if (!entry.auto) continue;
+				const row = taskRows.find((r) => r.sessionId === entry.sessionId);
+				const status = typeof row?.status === "string" ? row.status.toLowerCase() : "";
+				if (row && terminalStatus.has(status)) {
+					state.sessions = (state.sessions ?? []).filter((s) => s.sessionId !== entry.sessionId);
+					delete state.cursors?.[entry.sessionId];
+					stateDirty = true;
+					log.info("[ease-bridge] 自动登记任务终态，跟踪注销", { sessionId: entry.sessionId.slice(0, 8), ...(entry.label ? { label: entry.label } : {}) });
+				}
+			}
+		}
+		const tracked = state.sessions ?? [];
+		if (tracked.length === 0) {
+			if (stateDirty) writeState();
+			return;
+		}
 		for (const entry of [...tracked]) {
 			const sessionId = entry.sessionId;
 			try {
@@ -543,12 +595,12 @@ export function startEaseBridge(opts: {
 				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
 				const messages = res.json.messages as EaseSessionMessage[];
 				const nextCursor = nextEaseMessagesCursor(res.json);
-				// [会话 id→任务 id] 事件卡身份＋[注册状态卡] 现态数据源：task list 行反查
-				// （单轮至多一次；失败/未命中沿用存量 label——不臆断，同 resolveEaseTarget 纪律）。
+				// [会话 id→任务 id] 事件卡身份＋[注册状态卡] 现态数据源：本拍共享 taskRows 反查
+				// （零额外 CLI 调用；失败/未命中沿用存量 label——不臆断，同 resolveEaseTarget 纪律）。
 				let rowCache: { label?: string; status?: string } | undefined | null = null;
 				const rowFor = async (): Promise<{ label?: string; status?: string } | undefined> => {
 					if (rowCache === null) {
-						const fresh = await lookupSessionRow(sessionId);
+						const fresh = rowFromRows(taskRows, sessionId);
 						rowCache = fresh;
 						if (fresh?.label && fresh.label !== entry.label) {
 							entry.label = fresh.label;
@@ -564,7 +616,7 @@ export function startEaseBridge(opts: {
 				// 命中才发（无行＝无现态可报，陈旧幽灵盯守不发）；发卡记 cardedAt 防重，
 				// 反查暂失败下拍自愈重试。
 				const row = await rowFor();
-				if (row && entry.registeredAt > (entry.cardedAt ?? "")) {
+				if (row && !entry.auto && entry.registeredAt > (entry.cardedAt ?? "")) {
 					const ident = row.label ? `任务 ${row.label}` : `会话 ${sessionId.slice(0, 8)}`;
 					await pushCard(`${ICON.info} **${channelTag("ease")} 盯守生效**（${ident}）\n状态：${row.status ?? "未知"}｜游标基线已建——此后受理/进展/受阻/终态自动推送，历史不回放。`);
 					entry.cardedAt = new Date().toISOString();
@@ -578,23 +630,19 @@ export function startEaseBridge(opts: {
 					}
 					continue;
 				}
+				// [定时节流播报] 心跳批内先聚合：计数＋留末条，循环外统一判窗（同批多心跳
+				// 一次播报——首条即推会吞掉同批余量，实发测试钉住）。
+				let hbBatchCount = 0;
+				let lastHeartbeat: EaseSessionMessage | undefined;
 				for (const message of messages) {
 					// [执行中心跳卡] 长执行阶段唯一信号＝心跳（核对时间戳推进）——静默数小时＝
-					// 用户零感知。10 分钟/会话节流转推平安卡；窗口锚 max(登记, 上次心跳卡, 基线卡)
+					// 用户零感知。10 分钟/会话节流聚合播报；窗口锚 max(登记, 上次心跳卡, 基线卡)
 					// ——紧随登记/基线卡不近重复；终态/受理/受阻事件不走节流。
 					if (message.type === "progress" && message.subtype === "heartbeat") {
-						const last = Math.max(
-							Date.parse(entry.cardedAt ?? "") || 0,
-							Date.parse(entry.hbCardAt ?? "") || 0,
-							Date.parse(entry.registeredAt ?? "") || 0,
-						);
-						if (Date.now() - last >= HEARTBEAT_CARD_INTERVAL_MS) {
-							const label = await labelFor();
-							const ident = label ? `任务 ${label}` : `会话 ${sessionId.slice(0, 8)}`;
-							entry.hbCardAt = new Date().toISOString();
-							stateDirty = true;
-							await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((message.content ?? "").trim()), 160)}\n（长执行阶段约 10 分钟报一次平安；受理/受阻/终态随时推）`);
-						}
+						entry.hbSeen = (typeof entry.hbSeen === "number" ? entry.hbSeen : 0) + 1;
+						hbBatchCount += 1;
+						lastHeartbeat = message;
+						stateDirty = true; // 计数变更落盘（聚合跨重启不丢——静默心跳入账不丢的保障）
 						continue;
 					}
 					const kind = classifyEaseMessage(message);
@@ -606,6 +654,24 @@ export function startEaseBridge(opts: {
 					((state.seenEvents ?? (state.seenEvents = {}))[messageId] = fingerprint);
 					stateDirty = true;
 					await pushEaseEventCard(kind, message, sessionId, await labelFor());
+				}
+				// [定时节流播报] 聚合判窗（本批心跳计满入账后统一判定）：到点推「执行中」
+				// 平安摘要（期间 N 次核对＝跨批累计），重置计数＋hbCardAt 记账。
+				if (lastHeartbeat) {
+					const last = Math.max(
+						Date.parse(entry.cardedAt ?? "") || 0,
+						Date.parse(entry.hbCardAt ?? "") || 0,
+						Date.parse(entry.registeredAt ?? "") || 0,
+					);
+					if (Date.now() - last >= HEARTBEAT_CARD_INTERVAL_MS) {
+						const label = await labelFor();
+						const ident = label ? `任务 ${label}` : `会话 ${sessionId.slice(0, 8)}`;
+						entry.hbCardAt = new Date().toISOString();
+						const seen = entry.hbSeen ?? 1;
+						entry.hbSeen = 0;
+						stateDirty = true;
+						await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((lastHeartbeat.content ?? "").trim()), 160)}${seen > 1 ? `\n期间 ${seen} 次核对` : ""}\n（执行期约 10 分钟聚合播报一次；受理/受阻/终态随时推）`);
+					}
 				}
 				if (nextCursor !== undefined && nextCursor > cursor) {
 					state.cursors![sessionId] = nextCursor;
@@ -682,18 +748,8 @@ export function startEaseBridge(opts: {
 			if (pollerStopped.value) return Promise.resolve();
 			return poller.readSync();
 		},
-		noteSession(sessionId: string, chatKey?: string, label?: string): void {
-			const clean = sessionId.trim();
-			if (!clean || clean.length > 128) return;
-			const list = state.sessions ?? (state.sessions = []);
-			const existing = list.findIndex((s) => s.sessionId === clean);
-			const prev = existing >= 0 ? list[existing] : undefined;
-			if (existing >= 0) list.splice(existing, 1);
-			// 重登（如按原 sessionId 再 watch）不带 label 时沿用存量——陈旧会话身份不丢。
-			const effectiveLabel = label ?? prev?.label;
-			list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), ...(effectiveLabel ? { label: effectiveLabel } : {}), registeredAt: new Date().toISOString() });
-			while (list.length > 64) list.shift();
-			writeState();
+		noteSession(sessionId: string, chatKey?: string, label?: string, auto = false): void {
+			registerSession(sessionId, chatKey, label, auto);
 		},
 		removeSession(sessionId: string): boolean {
 			const list = state.sessions;

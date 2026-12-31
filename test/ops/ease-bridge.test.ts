@@ -791,3 +791,131 @@ test("ease 桥 events 档：执行中心跳卡（新鲜窗静默＋超窗平安�
 		await rm(stateDir, { recursive: true, force: true });
 	}
 });
+
+/** [自动登记] 桥自发现活跃任务：task list 活跃行未登记即自动登记（auto=true 静默——无基线
+ * 卡），事件卡带任务号——不再依赖人工 /ease watch。 */
+test("ease 桥：自动登记活跃任务（静默跟踪＋事件卡任务号）", async () => {
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[],
+		[{ id: "m1", seq: 101, type: "progress", subtype: "stage", content: "【QA 开始执行】" }],
+	];
+	let call = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: call === 0 ? 100 : 101 }),
+			taskList: { tasks: [{ sessionId: "sess-auto", code: "T-auto-9", id: "id-auto-9", status: "running" }] },
+		},
+		async (bridge, pushed) => {
+			// 不做任何 noteSession——纯自动发现。
+			await bridge.tickNow();
+			assert.equal(pushed.length, 0, "自动登记静默（无基线卡）");
+			const snap = bridge.snapshot();
+			const auto = snap.sessions?.find((s) => s.sessionId === "sess-auto");
+			assert.ok(auto?.auto, "auto 标记在位");
+			assert.equal(auto?.label, "T-auto-9", "自动登记带任务号 label");
+			assert.equal(snap.cursors?.["sess-auto"], 100, "基线游标已建");
+			call = 1;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 1, "执行事件推卡");
+			assert.match(pushed[0]!, /（任务 T-auto-9）/);
+		},
+	);
+});
+
+/** [auto-prune] auto 项任务落终态自动注销（终态事件漏网兜底）；manual 项不受影响；
+ * 行缺失不 prune（task list 分页下缺失≠不存在）。 */
+test("ease 桥：auto-prune（auto 项终态注销/manual 保留/行缺失保留）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-autoprune-"));
+	try {
+		const now = new Date().toISOString();
+		writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify({
+			sessions: [
+				{ sessionId: "sess-auto-done", registeredAt: now, label: "T-done", auto: true },
+				{ sessionId: "sess-manual", registeredAt: now, label: "T-manual" },
+			],
+			cursors: { "sess-auto-done": 1, "sess-manual": 1 },
+			capability: { schemaVersion: 4, cursorMode: true, messagesCommand: "task", checkedAt: now },
+		}));
+		const config = { ...fakeConfig(stateDir), ease: { ...fakeConfig(stateDir).ease, bridgeEnabled: true } };
+		const bridge = startEaseBridge({
+			config,
+			push: async () => {},
+			runner: fakeRunner({
+				status: { state: "healthy", message: "ok" },
+				contract: CONTRACT_SCHEMA4,
+				taskList: { tasks: [
+					{ sessionId: "sess-auto-done", code: "T-done", id: "id-done", status: "completed" },
+					{ sessionId: "sess-manual", code: "T-manual", id: "id-manual", status: "completed" },
+				] },
+			}).runner,
+			pollMsOverride: 3_600_000,
+		})!;
+		try {
+			await bridge.tickNow();
+			const snap = bridge.snapshot();
+			assert.equal(snap.sessions?.find((s) => s.sessionId === "sess-auto-done"), undefined, "auto 项终态注销");
+			assert.ok(snap.sessions?.find((s) => s.sessionId === "sess-manual"), "manual 项保留（终态事件/人工注销负责）");
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+/** [定时节流播报] 心跳聚合：同窗多心跳入账不丢，节流到点聚合播报「期间 N 次核对」。
+ * 预置 cardedAt 11 分钟前（窗已开）——首拍两心跳即聚合播报。 */
+test("ease 桥 events 档：心跳聚合摘要（期间 N 次核对）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-digest-"));
+	try {
+		const old = (min: number) => new Date(Date.now() - min * 60 * 1000).toISOString();
+		writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify({
+			sessions: [{ sessionId: "sess-digest", registeredAt: old(12), label: "T-dg-1", cardedAt: old(11) }],
+			cursors: { "sess-digest": 1 },
+			capability: { schemaVersion: 4, cursorMode: true, messagesCommand: "task", checkedAt: new Date().toISOString() },
+		}));
+		const batches: Array<Array<Record<string, unknown>>> = [
+			[
+				{ id: "h1", seq: 2, type: "progress", subtype: "heartbeat", content: "项目服务 22:26 核对结果：执行中。" },
+				{ id: "h2", seq: 3, type: "progress", subtype: "heartbeat", content: "项目服务 22:31 核对结果：执行中。" },
+			],
+			[
+				{ id: "h3", seq: 4, type: "progress", subtype: "heartbeat", content: "项目服务 22:36 核对结果：执行中。" },
+			],
+		];
+		let call = 0;
+		const config = { ...fakeConfig(stateDir), ease: { ...fakeConfig(stateDir).ease, bridgeEnabled: true } };
+		const pushed: string[] = [];
+		const bridge = startEaseBridge({
+			config,
+			push: async (text) => { pushed.push(text); },
+			runner: fakeRunner({
+				status: { state: "healthy", message: "ok" },
+				contract: CONTRACT_SCHEMA4,
+				messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 3 }),
+				taskList: { tasks: [{ sessionId: "sess-digest", code: "T-dg-1", id: "id-dg-1", status: "running" }] },
+			}).runner,
+			pollMsOverride: 3_600_000,
+		})!;
+		try {
+			await bridge.tickNow(); // 窗已开（cardedAt 11 分钟前）→ 两心跳聚合播报
+			assert.equal(pushed.length, 1);
+			assert.match(pushed[0]!, /执行中/);
+			assert.match(pushed[0]!, /（任务 T-dg-1）/);
+			assert.match(pushed[0]!, /期间 2 次核对/, "同窗心跳聚合计数");
+			const st = readEaseBridgeState(stateDir);
+			assert.equal(st.sessions?.[0]?.hbSeen, 0, "播报后计数归零");
+			assert.ok(st.sessions?.[0]?.hbCardAt, "hbCardAt 记账");
+			call = 1;
+			await bridge.tickNow(); // 窗未开（hbCardAt 刚记）→ 单心跳静默入账（hbSeen=1）
+			assert.equal(pushed.length, 1, "节流窗内心跳不重推");
+			assert.equal(readEaseBridgeState(stateDir).sessions?.[0]?.hbSeen, 1, "静默心跳入账不丢（下窗聚合）");
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
