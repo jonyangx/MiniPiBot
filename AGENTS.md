@@ -111,7 +111,7 @@ const { session } = await createAgentSession();
 ### 内存预算守卫（BRD-054，`src/ops/memory-guard.ts`，缺省开）
 
 - **定位**：systemd MemoryHigh/MemoryMax 是进程外唯一防线（超限直接 cgroup OOM kill，进程无感知无自救）——本守卫在超水位**前**给进程留出自救窗口，纯保护性护栏缺省开（与工具熔断/轮超时同列；`memory.guardEnabled=0` = 现状逐字节一致）。
-- **水位判定**：挂 60s sweeper（`MemoryGuard.tick()` 与 `health.sample()` 同采样周期）。`memory.warnMib`（缺省 300）/ `memory.maxMib`（缺省 400，按 systemd 建议值 −50 推导；≥ warn+16 fail-closed 拒启）。滞回：进 high 需连续 3 tick ≥ warn（3 分钟），回落需连续 5 tick < warn−16（5 分钟），进 critical 立即（安全优先）。
+- **水位判定**：挂 60s sweeper（`MemoryGuard.tick()` 与 `health.sample()` 同采样周期）。`memory.warnMib`（缺省 300）/ `memory.maxMib`（缺省 400，按 systemd 建议值 −50 推导；≥ warn+16 fail-closed 拒启）。滞回：进 high 需连续 3 tick ≥ warn（3 分钟），回落需连续 5 tick < warn−16（5 分钟），进 critical 立即（安全优先）。**度量源对齐（BRD-056）**：判定值优先 cgroup 执法量（v2 `memory.current` / v1 `usage_in_bytes`，与 systemd MemoryHigh/Max 同口径，含 page cache——RSS 自报正常而 cache 顶高执法量时内核先动手，守卫自救窗口不能落空），读不到回退 RSS（fail-open，行为与 BRD-054 一致）；cgroup 读取单源 `src/infra/cgroup.ts`（doctor 限值对照共用）；`/status` 水位行/提醒卡/L3 文本/diag/doctor 标注度量源，`rssMib` 恒报真实 RSS 同屏对照。
 - **动作阶梯**：L1 告警 = log + diag `memory-pressure` 采集点 + 推送提醒卡（回落 `WECOM_NOTIFY_CHATID`，orca/ease/task 桥同先例；同水位期同档位一次，失败重试封顶 3 次，回落不推恢复卡）；L2 降载 = `router.retireAllIdle()` 回收全部空闲会话（在途会话不受影响——router 既有语义；JSONL 持久化重开自动恢复；升级 critical 再卸一轮）；L3 限流 = critical 且 `memory.shedCoding` 显式开（缺省关）时 `pi_code_agent` 工具入口返回可读拒绝文本（进程内单例缝 `codingShedReason()`，`createPiCodeAgentTool` opts.guard 注入——未注入/undefined 行为与现状逐字节一致）。**边界**：管理员显式 `/code` 与外部引擎不受 L3（人是最终决策者，告警卡已提醒）；不做 GC 提示/杀在途轮/降 compaction（BRD-049 红线与装配不变量）。
 - **可观测**：`/status` 健康报告尾行内存水位（正常/高压/临界三态，守卫关闭或缺席时与现状一致）；doctor `memory` 体检组（off 单行 info；on 水位展示 + serve 在跑时实时压力 + cgroup MemoryMax 对照——`maxMib ≥ cgroup 限值` error、余量 <10% warn、非 cgroup 环境跳过不误报）。
 

@@ -36,6 +36,7 @@ import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import type { GatewayHandle } from "../gateway/index.ts";
+import { cgroupCurrentSampler } from "../infra/cgroup.ts";
 import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { LruMap } from "../infra/lru-map.ts";
@@ -610,11 +611,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 			warnMib: config.memory.warnMib,
 			maxMib: config.memory.maxMib,
 			shedCoding: config.memory.shedCoding,
+			// BRD-056：执法量优先采样（cgroup current 与 systemd MemoryHigh/Max 同口径；读不到回退 RSS）。
+			cgroupCurrentBytes: cgroupCurrentSampler(),
 			...(client && notifyChatid ? { notify: (text: string) => client.pushMarkdown(notifyChatid, text) } : {}),
 			retireIdle: () => router.retireAllIdle(),
-			onTransition: (s, rssMib) => recordDiagnostic(config, {
+			onTransition: (s, measureMib) => recordDiagnostic(config, {
 				kind: "memory-pressure",
-				summary: `内存${s.pressure === "critical" ? "临界" : "高压"}：RSS ${rssMib.toFixed(0)} MiB（告警 ${s.warnMib} / 上限 ${s.maxMib} MiB）`,
+				summary: `内存${s.pressure === "critical" ? "临界" : "高压"}：${s.source === "cgroup-current" ? "cgroup current" : "RSS"} ${measureMib.toFixed(0)} MiB（RSS ${s.rssMib.toFixed(0)} MiB；告警 ${s.warnMib} / 上限 ${s.maxMib} MiB）`,
 				detail: `disposals=${s.disposals} shed=${s.shedActive}`,
 			}),
 		});

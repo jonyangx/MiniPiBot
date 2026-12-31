@@ -1,4 +1,5 @@
 import type { AppConfig } from "../config/config.ts";
+import { readCgroupMemoryMax } from "../infra/cgroup.ts";
 import type { DoctorCheck, DoctorContext } from "./doctor-types.ts";
 import { activeMemoryGuard } from "./memory-guard.ts";
 
@@ -30,19 +31,20 @@ export function memoryDoctorChecks(config: AppConfig, ctx: Pick<DoctorContext, "
 	const live = activeMemoryGuard();
 	if (live) {
 		const s = live.status();
+		const measure = `${s.source === "cgroup-current" ? "cgroup current" : "RSS"} ${s.measureMib.toFixed(0)} MiB（RSS ${s.rssMib.toFixed(0)} MiB）`;
 		if (s.pressure === "critical") {
 			checks.push({
 				id: "memory-live", label: "当前内存压力", status: "error",
-				detail: `临界：RSS ${s.rssMib.toFixed(0)} MiB ≥ 上限 ${s.maxMib} MiB（已回收 ${s.disposals} 个空闲会话${s.shedActive ? "，编码委派已限流" : ""}）`,
+				detail: `临界：${measure} ≥ 上限 ${s.maxMib} MiB（已回收 ${s.disposals} 个空闲会话${s.shedActive ? "，编码委派已限流" : ""}）`,
 				suggestion: "检查内存泄漏（/tasks 看在途委派与 QuickJS worker）或降低并发/会话驻留；持续临界将被 systemd 杀进程",
 			});
 		} else if (s.pressure === "high") {
 			checks.push({
 				id: "memory-live", label: "当前内存压力", status: "warn",
-				detail: `高压：RSS ${s.rssMib.toFixed(0)} MiB ≥ 告警线 ${s.warnMib} MiB（已回收 ${s.disposals} 个空闲会话）`,
+				detail: `高压：${measure} ≥ 告警线 ${s.warnMib} MiB（已回收 ${s.disposals} 个空闲会话）`,
 			});
 		} else {
-			checks.push({ id: "memory-live", label: "当前内存压力", status: "ok", detail: `正常：RSS ${s.rssMib.toFixed(1)} MiB` });
+			checks.push({ id: "memory-live", label: "当前内存压力", status: "ok", detail: `正常：${measure}` });
 		}
 	}
 
@@ -71,56 +73,4 @@ export function memoryDoctorChecks(config: AppConfig, ctx: Pick<DoctorContext, "
 		checks.push({ id: "memory-cgroup", label: "cgroup 内存限值对照", status: "ok", detail: `cgroup MemoryMax ${Math.round(limitMib)} MiB · 守卫上限 ${maxMib} MiB · 余量 ${Math.round(limitMib - maxMib)} MiB` });
 	}
 	return checks;
-}
-
-/**
- * cgroup 限值读取（对照 systemd MemoryMax）。
- *
- * 关键事实：systemd 单元的 MemoryMax 落在**单元自身节点**下
- * （v2：`/sys/fs/cgroup/system.slice/<unit>.service/memory.max`；v1：`/sys/fs/cgroup/memory/<path>/memory.limit_in_bytes`），
- * 根节点通常是 "max"——只读根节点会把 AC-5 要抓的配置漂移误报成「未设限」。
- * 先经 /proc/self/cgroup 解析本进程所属 scope 相对路径，失败回退根路径（fail-open）。
- *
- * 返回：数值 = 已设限字节数；null = 可读但不限（`max` / v1 哨兵值）；undefined = 读不到（非 cgroup 环境）。
- */
-function readCgroupMemoryMax(readText: (p: string) => string): number | null | undefined {
-	const scope = cgroupScopePaths(readText);
-	const candidates: { path: string; v1: boolean }[] = [
-		...scope.v2.map((r) => ({ path: `/sys/fs/cgroup${r}/memory.max`, v1: false })),
-		{ path: "/sys/fs/cgroup/memory.max", v1: false },
-		...scope.v1.map((r) => ({ path: `/sys/fs/cgroup/memory${r}/memory.limit_in_bytes`, v1: true })),
-		{ path: "/sys/fs/cgroup/memory/memory.limit_in_bytes", v1: true },
-	];
-	for (const { path, v1 } of candidates) {
-		try {
-			const raw = readText(path).trim();
-			if (!raw) continue;
-			if (raw === "max") return null;
-			const value = Number(raw);
-			if (!Number.isFinite(value) || value <= 0) continue;
-			// v1 未设限哨兵值（近上限的页对齐数）视为不限。
-			if (v1 && value >= Number(1n << 62n)) return null;
-			return value;
-		} catch {
-			/* 尝试下一候选 */
-		}
-	}
-	return undefined;
-}
-
-/** /proc/self/cgroup → 本进程 cgroup 相对路径（v2 统一层级 + v1 memory 控制器；不可读/无匹配 → 空清单）。 */
-function cgroupScopePaths(readText: (p: string) => string): { v2: string[]; v1: string[] } {
-	const result: { v2: string[]; v1: string[] } = { v2: [], v1: [] };
-	try {
-		for (const line of readText("/proc/self/cgroup").split("\n")) {
-			const m = line.match(/^\d+:([^:]*):(.+)$/);
-			if (!m) continue;
-			const rel = m[2]!.startsWith("/") ? m[2]! : `/${m[2]!}`;
-			if (m[1] === "") result.v2.push(rel);
-			else if (m[1]!.split(",").includes("memory")) result.v1.push(rel);
-		}
-	} catch {
-		/* 容器外/不可读：回退根路径候选 */
-	}
-	return result;
 }

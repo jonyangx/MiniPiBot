@@ -288,3 +288,85 @@ test("进程内单例缝：注入/摘除贯通 codingShedReason 与 /status 水�
 	assert.equal(codingShedReason(), undefined, "摘除后工具面恢复现状");
 	assert.equal(memoryGuardStatusLine(), undefined);
 });
+
+/* ---------------- BRD-056 度量对齐（cgroup 执法量主判定） ---------------- */
+
+test("BRD-056 AC-1：RSS 低于告警线而 memory.current ≥ 告警线 → 按执法量进 high/升级 critical", () => {
+	const rss = fakeRss();
+	rss.set(120); // RSS 自报正常——page cache 顶高执法量的 Pi 实况
+	const h = harness(rss);
+	h.guard = new MemoryGuard({
+		warnMib: 300,
+		maxMib: 400,
+		shedCoding: true,
+		rss: rss.rss,
+		cgroupCurrentBytes: () => 310 * 1024 * 1024, // 执法量已过告警线
+		notify: (t) => (h.notifications.push(t), Promise.resolve()),
+		retireIdle: () => 0,
+	});
+	// 判定量 = cgroup current：RSS 120 MiB 时 status 判高压（3 tick 进入）。
+	assert.equal(h.guard.status().pressure, "ok", "首采样尚未积累");
+	assert.equal(h.guard.status().source, "cgroup-current");
+	assert.equal(h.guard.status().measureMib, 310, "判定值=执法量");
+	assert.equal(h.guard.status().rssMib, 120, "AC-3：rssMib 恒报真实 RSS");
+	h.guard.tick(); h.guard.tick(); h.guard.tick();
+	assert.equal(h.guard.status().pressure, "high", "3 tick 连续 ≥ 告警线 → high（执法量口径）");
+	// 执法量越过上限 → 升级 critical；shedCoding 开 → L3 生效。
+	h.guard = new MemoryGuard({
+		warnMib: 300, maxMib: 400, shedCoding: true,
+		rss: rss.rss,
+		cgroupCurrentBytes: () => 405 * 1024 * 1024,
+		notify: (t) => (h.notifications.push(t), Promise.resolve()),
+		retireIdle: () => 0,
+	});
+	h.guard.tick();
+	assert.equal(h.guard.status().pressure, "critical", "执法量 ≥ 上限立即 critical");
+	assert.ok(h.guard.codingShedReason()?.includes("cgroup current"), "L3 文本标注度量源");
+});
+
+test("BRD-056 AC-2：采样 undefined（非 cgroup/读取失败）回退 RSS——行为与 BRD-054 逐字节一致", () => {
+	const rss = fakeRss();
+	rss.set(120);
+	const h = harness(rss);
+	h.guard = new MemoryGuard({
+		warnMib: 300, maxMib: 400, shedCoding: false,
+		rss: rss.rss,
+		cgroupCurrentBytes: () => undefined,
+		notify: (t) => (h.notifications.push(t), Promise.resolve()),
+		retireIdle: () => 0,
+	});
+	assert.equal(h.guard.status().source, "rss");
+	assert.equal(h.guard.status().measureMib, 120);
+	rss.set(310);
+	h.guard.tick(); h.guard.tick(); h.guard.tick();
+	assert.equal(h.guard.status().pressure, "high", "回退 RSS 后判定语义不变");
+	assert.match(h.guard.statusLine(), /RSS/, "回落 RSS 口径时状态行沿用 RSS 标注");
+});
+
+test("BRD-056 AC-4：statusLine/提醒卡标注度量源（cgroup current + RSS 同屏）", () => {
+	const rss = fakeRss();
+	rss.set(210);
+	const h = harness(rss);
+	h.guard = new MemoryGuard({
+		warnMib: 300, maxMib: 400, shedCoding: false,
+		rss: rss.rss,
+		cgroupCurrentBytes: () => 287.3 * 1024 * 1024,
+		notify: (t) => (h.notifications.push(t), Promise.resolve()),
+		retireIdle: () => 0,
+	});
+	const line = h.guard.statusLine();
+	assert.match(line, /287\.3 MiB/);
+	assert.match(line, /cgroup current/);
+	assert.match(line, /RSS 210\.0/, "真实 RSS 同屏可见（诊断对照）");
+	// high 提醒卡同样标注。
+	h.guard = new MemoryGuard({
+		warnMib: 300, maxMib: 400, shedCoding: false,
+		rss: rss.rss,
+		cgroupCurrentBytes: () => 320 * 1024 * 1024,
+		notify: (t) => (h.notifications.push(t), Promise.resolve()),
+		retireIdle: () => 0,
+	});
+	h.guard.tick(); h.guard.tick(); h.guard.tick();
+	assert.match(h.notifications[0]!, /内存高压/);
+	assert.match(h.notifications[0]!, /cgroup current/);
+});
