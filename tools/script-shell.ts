@@ -239,13 +239,14 @@ export async function executeShellScript(
 			decodeConsoleOutput(Buffer.isBuffer(chunk) ? chunk : Buffer.from(typeof chunk === "string" ? chunk : "", "utf8"));
 		const raw = [decode(e.stderr), decode(e.stdout), !Buffer.isBuffer(e.stderr) && !Buffer.isBuffer(e.stdout) ? e.message : undefined]
 			.filter(Boolean).join("\n") || "(no output)";
-		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
+		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, output: truncate(raw, maxOutputChars), text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
 		// 失败回执折叠连续重复行（同错误多命令重复输出时防刷屏）。
 		const output = truncate(collapseRepeats(raw), maxOutputChars);
-		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
+		// BRD-055 R1：失败/超时路径同样带结构化 output（验收只匹配进程输出，前缀回执不入 output）。
+		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, output, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
 		// execFile 非 shell 下 code 为 number；字符串 code = 启动失败（未知退出码）。
-		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
-		return { status: "failed", exitCode: undefined, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
+		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, output, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
+		return { status: "failed", exitCode: undefined, output, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
 	} finally {
 		try { fs.rmSync(file, { force: true }); } catch { /* 清理失败不影响结果 */ }
 	}
@@ -389,11 +390,12 @@ export async function executePythonSkillScript(
 			decodeConsoleOutput(Buffer.isBuffer(chunk) ? chunk : Buffer.from(typeof chunk === "string" ? chunk : "", "utf8"));
 		const raw = [decode(e.stderr), decode(e.stdout), !Buffer.isBuffer(e.stderr) && !Buffer.isBuffer(e.stdout) ? e.message : undefined]
 			.filter(Boolean).join("\n") || "(no output)";
-		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
+		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, output: truncate(raw, maxOutputChars), text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
 		const output = truncate(collapseRepeats(raw), maxOutputChars);
-		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
-		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
-		return { status: "failed", exitCode: undefined, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
+		// BRD-055 R1：失败/超时路径同样带结构化 output（验收只匹配进程输出，前缀回执不入 output）。
+		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, output, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
+		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, output, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
+		return { status: "failed", exitCode: undefined, output, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
 	}
 }
 
@@ -592,10 +594,12 @@ function parseSimpleEnvAssignment(clause: string): { key: string; value: string 
 	return { key, value };
 }
 
-/** 仅展开单个 `$VAR` 或 `${VAR}` 的已知常量引用，供 `VAR=... && cd "$VAR"` 识别。 */
+/** 仅展开单个 `$VAR` 或 `${VAR}` 的已知常量引用，供 `VAR=... && cd "$VAR"` 识别。
+ * BRD-055 R2：跳过反斜杠转义的 `\$VAR`（bash 双引号内为字面量，不展开）——
+ * 作用于原始条款文本时保持 bash 语义；`\\$VAR`（双反斜杠）极 corner 从简不区分（见 BRD-055 §4）。 */
 function expandKnownVars(clause: string, vars: ReadonlyMap<string, string>): string {
 	if (!vars.size || !clause.includes("$")) return clause;
-	return clause.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced?: string, bare?: string) => {
+	return clause.replace(/(?<!\\)\$\{([A-Za-z_][A-Za-z0-9_]*)\}|(?<!\\)\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced?: string, bare?: string) => {
 		const key = braced ?? bare ?? "";
 		return vars.get(key) ?? full;
 	});
@@ -665,6 +669,10 @@ function easeQueryArgs(tokens: string[]): string[] | undefined {
 	const idQuery = (group === "session" && (sub === "get" || sub === "messages"))
 		|| (group === "task" && sub === "messages");
 	const flag = idQuery ? "--session-id" : group === "repo" && sub === "find" ? "--system" : undefined;
+	// BRD-055 R4：位置形态（SKILL.md 命令参考表文档化的 `session get <id>` / `session messages <id>` /
+	// `task messages <id>`）——首个非 flag 参数即 id，其余原样透传（与 cli.py _build_id_query 一致）。
+	// repo find 文档化 bash 形态是 `--system <名>` 旗标，位置形态不收（两层口径不混淆）。
+	if (idQuery && rest[0] && !rest[0].startsWith("-")) return [group + "-" + sub, rest[0], ...rest.slice(1)];
 	if (!flag || !rest.includes(flag)) return undefined;
 	const index = rest.indexOf(flag);
 	const id = rest[index + 1];

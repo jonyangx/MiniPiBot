@@ -480,3 +480,35 @@ test("归档后的版本化固定脚本阻止同名安装脚本回退，范围�
 	assert.deepEqual(await evolution.script(alice, "disk-check"), { script: null });
 	assert.equal(await evolution.script("bot:u:bob", "disk-check"), undefined);
 });
+
+test("BRD-055 R3：脚本型版本修订——prompt 与通知双向披露脚本冻结；纯 prompt 版不受影响", async (t) => {
+	const f = await setup(t);
+	const meta = adminMeta();
+	// 带脚本的版本走完 暂存→试跑（单卡批准）→启用，再灌 3 次失败触发修订复核信号。
+	f.setRun("结果（巡检）");
+	await f.evolution.stageProposal(alice, {
+		skillName: "disk-check", title: "磁盘查询", evidence: "多次查询", summary: "按参数查询",
+		draft: PROMPT_DRAFT, checks: [{ kind: "contains", text: "disk ok" }],
+		scripts: [{ name: "cli.py", content: "print('disk ok')" }],
+	});
+	// 脚本版试跑走真 ApprovalGate 的审批缝（出卡 → /approve → 宿主执行）。
+	const gate = new ApprovalGate({ stateDir: f.dir, execute: async () => "unexpected", isAllowed: () => true });
+	assert.match((await f.evolution.handle(meta, 'trial disk-check ["sample"]', gate))!, /\/approve/);
+	assert.match((await gate.handleText(meta, "/approve 1"))!, /真实试跑通过/);
+	const pending0 = await f.evolution.versions.pending(alice, "disk-check");
+	const active = await f.evolution.versions.activate(alice, "disk-check", pending0!.version);
+	assert.ok(active.scripts?.length, "预置版本带脚本");
+	for (let i = 0; i < 3; i++) {
+		await f.evolution.record(alice, { kind: "skill", name: "disk-check", version: active.version, owner: alice },
+			performance.now(), { retries: 0 }, "execution-error", undefined, {});
+	}
+	f.setAsk(async () => "修订后的巡检正文");
+	await f.evolution.reviewDaily(4, "Asia/Shanghai", Date.parse("2026-06-01T05:30:00+08:00"));
+	assert.equal(f.notify.length, 1);
+	assert.match(f.notify[0]!, /修订提案/);
+	assert.match(f.notify[0]!, /脚本冻结/, "通知披露脚本保持原样");
+	assert.ok(f.asks[0]!.includes("冻结"), "修订 prompt 明示 scripts 只读不在修订范围");
+	const next = await f.evolution.versions.pending(alice, "disk-check");
+	assert.ok(next);
+	assert.deepEqual(next.scripts, active.scripts, "脚本内容保持原样未被改写");
+});

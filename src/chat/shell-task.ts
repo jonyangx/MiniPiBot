@@ -682,7 +682,8 @@ export class ShellTaskRunner {
 			} else {
 				const evaluation = step.check
 					// else 分支 status 已排除 "rejected"（恒真收窄）——executed 取「未被取消」口径。
-					? evaluateCheck(step.check, result.text, { exitCode: result.exitCode, truncated: result.truncated, executed: result.status !== "cancelled" })
+					// BRD-055 R1：验收只匹配进程输出（output ?? text 回退），宿主回执前缀不入判定。
+					? evaluateCheck(step.check, result.output ?? result.text, { exitCode: result.exitCode, truncated: result.truncated, executed: result.status !== "cancelled" })
 					: undefined;
 				if (evaluation) { step.checkResult = evaluation.result; step.checkDetail = evaluation.detail; }
 				step.status = result.status === "ok" && (!step.check || evaluation?.result !== "fail") ? "done" : "failed";
