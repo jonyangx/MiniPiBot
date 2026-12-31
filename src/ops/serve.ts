@@ -616,6 +616,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		codingTracker,
 		// BRD-049 R1：/tasks 宿主直答数据源（五域只读聚合）。
 		tasksStatus,
+		// BRD-052 盯守登记面：/ease watch|unwatch|status 宿主直答。
+		easeBridge,
 		restart, opsInFlight,
 		isStopping: () => stopping,
 		isCandidateBoot: () => candidateStateDir !== undefined,

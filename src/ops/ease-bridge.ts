@@ -8,10 +8,12 @@
  * - **monitor 档（本档现已可用）**：轮询 `status --json`（结构化 {server,state,message}，
  *   0.9.0 实测）——healthy（运行中）/ recovering（服务可达但未登录→推「需要 /login」
  *   提醒卡，同一失效期一次、恢复复位）/ unreachable（静默待恢复，orca 桥同口径）。
- * - **events 档（EM-084 P0 落地后启用）**：`session messages --since <cursor>` 差量
- *   拉取 + 事件类型化分类推送。本档由能力探针门控——每 N tick 经 `agent-context --json`
- *   现读契约（schema_version + session messages 是否支持 --since 游标），探针未命中前
- *   事件通道保持关闭并在 diag 明示，绝不 LLM 读流水猜事件（BRD-052 RC3 纪律）。
+ * - **events 档（能力探针门控）**：差量拉取 + 事件类型化分类推送。探针每 N tick 经
+ *   `agent-context --json` 现读契约，双面兼容——0.9.x 的 `session messages --since`
+ *   （EM-084 原始面）与 1.0.81+（schema 3）的 `task messages --since`（EM-096 会话族
+ *   退役后的承接面；游标 = 顶层 nextAfterSeq）。探针未命中前事件通道保持关闭并在 diag
+ *   明示，绝不 LLM 读流水猜事件（BRD-052 RC3 纪律）。会话登记面 = /ease watch 宿主
+ *   直答命令（serve-inbound stage-0，仅管理员单聊）。
  *
  * 设计约束（照抄 orca 桥纪律）：off（缺省）= 零开销零推送；tick 异常绝不外抛；推送
  * 失败不静默丢事件（提醒卡重试有界）；失败隔离单条卡；静默态翻转才记日志。
@@ -45,8 +47,15 @@ const MAX_LOGIN_NOTIFY_RETRIES = 3;
 /** 能力探针结果（agent-context 现读解析）。 */
 export interface EaseCapability {
 	schemaVersion?: number;
-	/** EM-084 R3 差量游标：session messages 支持 --since 时 true（0.9.0 = false）。 */
+	/** EM-084 R3 差量游标：messages 支持 --since 时 true。 */
 	cursorMode: boolean;
+	/**
+	 * 差量命令面：0.9.x = session 族（EM-084 原始目标面）；1.0.81+（schema 3）= task 族
+	 * （EM-096 会话族退役重映射——2026-12-31 实测 task messages flags 含 --since）。
+	 * 探针只认 session 族导致 1.0.81 起事件档永久失能（12-28 schema2 true → 12-29 升级
+	 * 翻 false），修复 = 双面兼容。
+	 */
+	messagesCommand?: "session" | "task";
 	checkedAt: string;
 }
 
@@ -103,6 +112,10 @@ export interface EaseBridgeHandle {
 	readSync(): Promise<void>;
 	/** 手工登记跟踪会话（P0 面；message 通道待 EM-084 P0 启用）。 */
 	noteSession(sessionId: string, chatKey?: string): void;
+	/** 显式注销跟踪（/ease unwatch；终态自动注销之外）。返回是否确实移除。 */
+	removeSession(sessionId: string): boolean;
+	/** 活内存态快照（/ease status 宿主直答渲染——lastPollOkAt 等稳态字段不落盘）。 */
+	snapshot(): EaseBridgeState;
 }
 
 function emptyState(): EaseBridgeState {
@@ -116,7 +129,12 @@ export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
 		: [];
 	const capability = doc.capability && typeof doc.capability === "object"
-		? { schemaVersion: typeof doc.capability.schemaVersion === "number" ? doc.capability.schemaVersion : undefined, cursorMode: doc.capability.cursorMode === true, checkedAt: typeof doc.capability.checkedAt === "string" ? doc.capability.checkedAt : "" }
+		? {
+			schemaVersion: typeof doc.capability.schemaVersion === "number" ? doc.capability.schemaVersion : undefined,
+			cursorMode: doc.capability.cursorMode === true,
+			messagesCommand: doc.capability.messagesCommand === "task" || doc.capability.messagesCommand === "session" ? doc.capability.messagesCommand : undefined,
+			checkedAt: typeof doc.capability.checkedAt === "string" ? doc.capability.checkedAt : "",
+		}
 		: undefined;
 	const diag = doc.diag && typeof doc.diag === "object"
 		? {
@@ -130,6 +148,15 @@ export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 			easeState: typeof doc.diag.easeState === "string" ? doc.diag.easeState : undefined,
 		}
 		: undefined;
+	// [BRD-052 R2/R3] 游标与去重账本跨重启保留（字段契约「重启续读」）：重启窗口内的消息
+	// 不回放历史但差量续投；终态若发生在停机窗口，重启后首拍仍能识别并注销（终态即停跨
+	// 重启成立——旧版加载时丢弃两字段，重启=静默重建基线，停机期终态永不注销且漏完成卡）。
+	const cursors: Record<string, number> | undefined = doc.cursors && typeof doc.cursors === "object" && !Array.isArray(doc.cursors)
+		? Object.fromEntries(Object.entries(doc.cursors).filter(([k, v]) => k.length > 0 && typeof v === "number" && Number.isFinite(v)))
+		: undefined;
+	const seenEvents: Record<string, string> | undefined = doc.seenEvents && typeof doc.seenEvents === "object" && !Array.isArray(doc.seenEvents)
+		? Object.fromEntries(Object.entries(doc.seenEvents).filter(([k, v]) => k.length > 0 && typeof v === "string" && v.length > 0))
+		: undefined;
 	return {
 		baselined: doc.baselined === true,
 		loginNotified: doc.loginNotified === true,
@@ -137,6 +164,8 @@ export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 		sessions,
 		capability,
 		diag,
+		...(cursors ? { cursors } : {}),
+		...(seenEvents ? { seenEvents } : {}),
 	};
 }
 
@@ -171,22 +200,26 @@ function defaultRunner(config: AppConfig): EaseCliRunner {
 }
 
 /**
- * 能力探针：agent-context 现读（0.9.0 schema_version=1；session messages 无 --since →
- * cursorMode=false）。探针失败 fail-open（保留旧 capability / 未曾探过按 legacy）。
+ * 能力探针：agent-context 现读。双契约面兼容——①0.9.x 的 session→messages--since
+ * （EM-084 原始目标面，schema 2 实测可用）；②1.0.81+（schema 3）的 task→messages
+ * --since（EM-096 会话族退役后的承接面，2026-12-31 实测 flags 含 --since）。
+ * 探针失败 fail-open（保留旧 capability / 未曾探过按 legacy）。
  */
 export function parseEaseCapability(json: Record<string, unknown> | undefined): EaseCapability {
-	let cursorMode = false;
 	const commands = Array.isArray(json?.commands) ? json!.commands as Array<Record<string, unknown>> : [];
-	const session = commands.find((c) => c?.name === "session" && Array.isArray(c.commands)) as { commands?: Array<Record<string, unknown>> } | undefined;
-	const messages = session?.commands?.find((c) => c?.name === "messages");
-	if (messages && Array.isArray(messages.options)) {
-		cursorMode = (messages.options as Array<Record<string, unknown>>)
+	const groupHasSince = (group: string): boolean => {
+		const cmd = commands.find((c) => c?.name === group && Array.isArray(c.commands)) as { commands?: Array<Record<string, unknown>> } | undefined;
+		const messages = cmd?.commands?.find((c) => c?.name === "messages");
+		return !!messages && Array.isArray(messages.options) && (messages.options as Array<Record<string, unknown>>)
 			.some((o) => typeof o?.flag === "string" && o.flag.startsWith("--since"));
-	}
+	};
+	const task = groupHasSince("task");
+	const session = groupHasSince("session");
 	const version = json?.schema_version;
 	return {
 		schemaVersion: typeof version === "number" ? version : undefined,
-		cursorMode,
+		cursorMode: task || session,
+		messagesCommand: task ? "task" : session ? "session" : undefined,
 		checkedAt: new Date().toISOString(),
 	};
 }
@@ -209,7 +242,8 @@ export type EaseEventKind = "question" | "terminal" | "stage" | "blocked" | "not
 
 export interface EaseSessionMessage {
 	id?: string;
-	seq?: number;
+	/** 单调游标（1.0.81 实测：`-o json` 出 number、缺省输出出 string——消费一律 Number 强转）。 */
+	seq?: number | string;
 	authorId?: string;
 	type?: string;
 	content?: string;
@@ -220,7 +254,15 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 	const type = (message.type ?? "").toLowerCase();
 	if (type === "question_card") return "question";
 	if (type === "terminal") return "terminal";
-	if (type === "progress") return "stage";
+	if (type === "progress") {
+		// 1.0.81 实测：progress 混有两类——阶段事件（「【SA 开始执行】已受理：…」等）与周期
+		// 心跳（「项目服务 HH:MM 核对结果：等待成员完成当前工作…」约每分钟一条）。心跳按形态
+		// 精确静默防刷屏（全推 = 活跃任务每分钟一张卡；注意心跳正文会引用「最近阶段：SA 开始
+		// 执行」——按关键词过滤会误伤，必须锚定句式）。
+		const text = (message.content ?? "").slice(0, 400);
+		if (/^项目服务\s*\d{1,2}:\d{2}.*核对结果/.test(text)) return undefined;
+		return "stage";
+	}
 	if (type === "agent_message" || type === "coordination") {
 		const text = (message.content ?? "").slice(0, 400);
 		if (/失败|受阻|阻断|卡住|异常/.test(text)) return "blocked";
@@ -229,6 +271,24 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 	}
 	// user_message / 其余类型不推（用户自己的动作与平台过程性消息）。
 	return undefined;
+}
+
+/**
+ * 差量游标推导：优先顶层 nextAfterSeq（1.0.81 契约——skill 派发表同源记录「响应
+ * nextAfterSeq 作下轮 --since」）；缺失回退消息最大 seq（legacy session 面无顶层游标）。
+ * 消息 seq 类型不稳定（-o json 出 number、缺省出 string）且**未按 seq 排序**——绝不
+ * 用 messages.at(-1).seq（旧写法在新面会静默取错游标）。
+ */
+export function nextEaseMessagesCursor(json: Record<string, unknown>, messages: EaseSessionMessage[]): number | undefined {
+	const declared = json.nextAfterSeq;
+	if (typeof declared === "number" && Number.isFinite(declared)) return declared;
+	if (typeof declared === "string" && declared.trim() !== "" && Number.isFinite(Number(declared))) return Number(declared);
+	let max: number | undefined;
+	for (const m of messages) {
+		const seq = Number(m.seq);
+		if (Number.isFinite(seq) && (max === undefined || seq > max)) max = seq;
+	}
+	return max;
 }
 
 /** 终态判定（terminal 消息 content 前缀）——决定跟踪注销与卡片文案。 */
@@ -356,11 +416,15 @@ export function startEaseBridge(opts: {
 			const prevEaseState = diag.easeState;
 			diag.health = "running";
 			diag.lastPollOkAt = new Date().toISOString();
+			// 恢复即清陈旧静默因（旧版只在转 quiet 时写入、恢复从不清除——healthy 轮询正常却
+			// 长期显示 runtime-unavailable，2026-12-31 review 实证该残留误导排障与状态判读）。
+			const quietReasonCleared = diag.quietReason !== undefined;
+			if (quietReasonCleared) diag.quietReason = undefined;
 			const { state: easeState, message } = classifyEaseStatus((res.json ?? {}) as EaseStatusRow);
 			diag.easeState = easeState;
 			// SD 写入纪律（orca 桥同源）：稳态轮询不落盘——lastPollOkAt 常驻内存（读时对账），
-			// 仅状态翻转（health/easeState）或登录提醒复位时持久化；否则 60s 档即 1440 次/天 SD 写。
-			const flipped = !healthWasRunning || prevEaseState !== easeState;
+			// 仅状态翻转（health/easeState/静默因清除）或登录提醒复位时持久化；否则 60s 档即 1440 次/天 SD 写。
+			const flipped = !healthWasRunning || prevEaseState !== easeState || quietReasonCleared;
 			if (easeState === "healthy") {
 				if (state.loginNotified || state.loginNotifyFails) {
 					state.loginNotified = false;
@@ -394,36 +458,41 @@ export function startEaseBridge(opts: {
 
 	/**
 	 * [BRD-052 R2/R3 events 档] 差量拉取＋确定性分类推送（tick 内联，healthy 前置）。
-	 * - 每个跟踪会话：session messages --since <cursor> --limit 50（0.9.2 游标语义实测）；
+	 * - 每个跟踪会话按能力面拉取：1.0.81+（schema 3）= `task messages --session-id …
+	 *   --since <cursor> --limit 50`（EM-096 重映射后的承接面）；0.9.x legacy = 原
+	 *   `session messages` 形态。`-o json` 两面均可用（实测）且锁定 number 类型 seq。
+	 * - 游标 = 顶层 nextAfterSeq（缺失回退消息最大 seq；见 nextEaseMessagesCursor）；
 	 * - 基线化：无游标的首拍只建基线（不回放历史——baselined 纪律，orca 桥同款）；
 	 * - 分类（classifyEaseMessage 零 LLM）：question→问题卡／terminal→终态卡＋注销／
-	 *   stage→阶段卡／blocked→阻塞卡；其余静默。去重账本 seenEvents 防重启重推；
+	 *   stage→阶段卡（progress 心跳静默）／blocked→阻塞卡；其余静默。去重账本 seenEvents
+	 *   防重启重推；
 	 * - 终态即停（EM-094 C1）：terminal 注销该会话跟踪（终态后不再拉）；跟踪表清空回纯 monitor。
 	 */
 	const drainTrackedSessions = async (): Promise<void> => {
 		if (!state.capability?.cursorMode) return;
 		const tracked = state.sessions ?? [];
 		if (tracked.length === 0) return;
+		const messagesCommand = state.capability.messagesCommand ?? "session";
 		let stateDirty = false;
 		for (const entry of [...tracked]) {
 			const sessionId = entry.sessionId;
 			try {
 				const cursor = state.cursors?.[sessionId];
-				const args = ["-o", "json", "session", "messages", "--session-id", sessionId, "--limit", "50",
+				const args = ["-o", "json", messagesCommand, "messages", "--session-id", sessionId, "--limit", "50",
 					...(cursor !== undefined ? ["--since", String(cursor)] : [])];
 				const res = await run(args);
 				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
 				const messages = res.json.messages as EaseSessionMessage[];
+				const nextCursor = nextEaseMessagesCursor(res.json, messages);
 				if (cursor === undefined) {
-					// 首拍建基线：只记尾 seq 不推历史（重启后游标丢失同口径）。
-					const lastSeq = messages.at(-1)?.seq;
-					if (typeof lastSeq === "number") {
-						(state.cursors ?? (state.cursors = {}))[sessionId] = lastSeq;
+					// 首拍建基线：只记游标不推历史（重启后游标丢失同口径）。
+					if (nextCursor !== undefined) {
+						(state.cursors ?? (state.cursors = {}))[sessionId] = nextCursor;
 						stateDirty = true;
 					}
 					continue;
 				}
-				const pushTargets = entry.chatKey ? undefined : undefined; // 推送目标经 notifyChatid 全局（会话级定向后续期）
+				// 推送目标经 notifyChatid 全局（会话级定向后续期；chatKey 已随登记留存）。
 				for (const message of messages) {
 					const kind = classifyEaseMessage(message);
 					if (!kind) continue;
@@ -434,9 +503,8 @@ export function startEaseBridge(opts: {
 					stateDirty = true;
 					await pushEaseEventCard(kind, message, sessionId);
 				}
-				const lastSeq = messages.at(-1)?.seq;
-				if (typeof lastSeq === "number" && lastSeq > cursor) {
-					state.cursors![sessionId] = lastSeq;
+				if (nextCursor !== undefined && nextCursor > cursor) {
+					state.cursors![sessionId] = nextCursor;
 					stateDirty = true;
 				}
 				// 终态即停：terminal 出现即注销跟踪。
@@ -508,6 +576,19 @@ export function startEaseBridge(opts: {
 			list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), registeredAt: new Date().toISOString() });
 			while (list.length > 64) list.shift();
 			writeState();
+		},
+		removeSession(sessionId: string): boolean {
+			const list = state.sessions;
+			if (!list) return false;
+			const idx = list.findIndex((s) => s.sessionId === sessionId);
+			if (idx < 0) return false;
+			list.splice(idx, 1);
+			delete state.cursors?.[sessionId];
+			writeState();
+			return true;
+		},
+		snapshot(): EaseBridgeState {
+			return state;
 		},
 	};
 }

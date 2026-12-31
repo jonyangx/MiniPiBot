@@ -17,6 +17,7 @@ import {
 	classifyEaseMessage,
 	classifyEaseStatus,
 	easeTerminalVerdict,
+	nextEaseMessagesCursor,
 	parseEaseCapability,
 	readEaseBridgeState,
 	renderLoginNotifyCard,
@@ -339,4 +340,189 @@ test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/�
 			assert.equal(pushed.length, 0, "无新游标增量不重推");
 		},
 	);
+});
+
+/* ---------------- 2026-12-31 修复：1.0.81（schema 3，EM-096 会话族退役）重映射 ---------------- */
+
+/**
+ * schema 3 真实契约快照（2026-12-31 本机 agent-context --json 实测形态）：游标能力迁到
+ * task 族 task messages（flags 含 --since/--session-id/--limit），session 族整族退役。
+ * 回归锚：旧探针只认 session→messages--since，对本契约判 cursorMode=false——1.0.81 升级
+ * （12-29）后事件档被解除武装（日志实证 12-28 schema2 true → 12-29 schema3 false），
+ * 本用例钉死双面兼容。
+ */
+const CONTRACT_SCHEMA3 = {
+	schema_version: 3,
+	commands: [
+		{
+			name: "task",
+			commands: [
+				{ name: "list", options: [{ flag: "--json" }] },
+				{ name: "messages", options: [{ flag: "--project <名称>" }, { flag: "--session-id <value>" }, { flag: "--since <value>" }, { flag: "--limit <value>" }] },
+				{ name: "watch", options: [{ flag: "--timeout <秒>" }] },
+			],
+		},
+	],
+};
+
+/** schema 3 但 task messages 无 --since（游标面未上）——fail-closed 保持 legacy。 */
+const CONTRACT_SCHEMA3_NO_CURSOR = {
+	schema_version: 3,
+	commands: [
+		{ name: "task", commands: [{ name: "messages", options: [{ flag: "--session-id <value>" }, { flag: "--limit <value>" }] }] },
+	],
+};
+
+test("ease 桥探针：schema 3 task 面武装事件档（回归锚——旧探针在此契约上误判 false）", () => {
+	const cap = parseEaseCapability(CONTRACT_SCHEMA3);
+	assert.equal(cap.cursorMode, true, "task messages --since → cursorMode");
+	assert.equal(cap.messagesCommand, "task");
+	assert.equal(cap.schemaVersion, 3);
+	const noCursor = parseEaseCapability(CONTRACT_SCHEMA3_NO_CURSOR);
+	assert.equal(noCursor.cursorMode, false);
+	assert.equal(noCursor.messagesCommand, undefined);
+	// 双面并存优先 task（新面）；legacy session 面单独存在仍可用（0.9.x 兼容）。
+	const both = parseEaseCapability({ schema_version: 3, commands: [...CONTRACT_SCHEMA3.commands, { name: "session", commands: [{ name: "messages", options: [{ flag: "--since <cursor>" }] }] }] });
+	assert.equal(both.messagesCommand, "task");
+	assert.equal(parseEaseCapability(CONTRACT_CURSOR).messagesCommand, "session");
+});
+
+test("ease 桥 events 档（task 面）：nextAfterSeq 游标＋心跳静默＋字符串 seq＋终态注销", async () => {
+	// 三拍：①基线（nextAfterSeq=100）→ ②阶段卡＋心跳（静默）＋问题卡 → ③终态注销。
+	const batches = [
+		{ messages: [{ id: "b1", seq: 100, type: "agent_message", content: "受理" }], nextAfterSeq: 100 },
+		{
+			messages: [
+				{ id: "s1", seq: "101", type: "progress", content: "【SA 开始执行】已受理：@SA 预检段任务（变更身份 CHANGE-…）" },
+				{ id: "h1", seq: "102", type: "progress", content: "项目服务 08:53 核对结果：等待成员完成当前工作。最近阶段：SA 开始执行。" },
+				{ id: "q1", seq: "103", type: "question_card", content: "选哪个执行场景？" },
+			],
+			nextAfterSeq: 103,
+		},
+		{ messages: [{ id: "t1", seq: 104, type: "terminal", content: "这项工作已经完成：交付" }], nextAfterSeq: 104 },
+	];
+	let call = 0;
+	let sinceArg: string | undefined;
+	let sawTaskSurface = false;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA3,
+			messages: (args) => {
+				sawTaskSurface = args.includes("task") && args.includes("messages");
+				const sinceIdx = args.indexOf("--since");
+				sinceArg = sinceIdx >= 0 ? args[sinceIdx + 1] : undefined;
+				return batches[Math.min(call, batches.length - 1)] as Record<string, unknown>;
+			},
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-task-1");
+			await bridge.tickNow(); // 基线：不推历史，游标=nextAfterSeq。
+			assert.equal(pushed.length, 0, "首拍建基线不回放");
+			assert.ok(sawTaskSurface, "差量走 task messages 面（1.0.81 契约）");
+			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 100, "基线游标取顶层 nextAfterSeq");
+			call = 1;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 2, "阶段卡＋问题卡（心跳静默）");
+			assert.match(pushed[0]!, /进展/);
+			assert.match(pushed[1]!, /需要你的输入/);
+			assert.equal(sinceArg, "100", "差量从 nextAfterSeq 续读");
+			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 103, "游标推进到新 nextAfterSeq");
+			call = 2;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 3, "终态推卡");
+			assert.match(pushed[2]!, /终态/);
+			assert.equal(bridge.snapshot().sessions?.length, 0, "终态注销跟踪");
+		},
+	);
+});
+
+test("ease 桥 events 档：progress 心跳形态精确静默（引用「开始执行」也不误判为阶段）", () => {
+	assert.equal(classifyEaseMessage({ type: "progress", content: "【SA 开始执行】已受理：@SA 预检段任务" }), "stage");
+	assert.equal(classifyEaseMessage({ type: "progress", content: "项目服务 08:53 核对结果：等待成员完成当前工作。最近阶段：SA 开始执行。" }), undefined, "心跳静默");
+	assert.equal(classifyEaseMessage({ type: "progress", content: "分析路由完成" }), "stage", "非心跳 progress 照推（既有语义）");
+});
+
+test("ease 桥：nextEaseMessagesCursor（顶层游标优先/字符串数字/未排序回退最大 seq）", () => {
+	assert.equal(nextEaseMessagesCursor({ nextAfterSeq: 2274 }, []), 2274);
+	assert.equal(nextEaseMessagesCursor({ nextAfterSeq: "2255" }, []), 2255, "字符串 nextAfterSeq 强转");
+	assert.equal(nextEaseMessagesCursor({}, [{ seq: "2273" }, { seq: 2255 }, { seq: "2172" }]), 2273, "无顶层游标取最大 seq（乱序+混合类型）");
+	assert.equal(nextEaseMessagesCursor({}, []), undefined);
+});
+
+test("ease 桥：静默恢复即清 quietReason（旧版残留误导排障的回归锚）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-bridge-quiet-"));
+	const config = fakeConfig(stateDir);
+	try {
+		let failStatus = true;
+		const runner: EaseCliRunner = async (args) => {
+			if (args[0] === "status" && args[1] === "--json") {
+				return failStatus ? { ok: false, error: "ease 服务端不可达" } : { ok: true, json: { state: "healthy", message: "ok" } };
+			}
+			if (args[0] === "agent-context" && args[1] === "--json") return { ok: true, json: CONTRACT_090 as Record<string, unknown> };
+			return { ok: false, error: `unexpected args: ${args.join(" ")}` };
+		};
+		const bridge = startEaseBridge({
+			config: { ...config, ease: { ...config.ease, bridgeEnabled: true } },
+			push: async () => {},
+			runner,
+			pollMsOverride: 3_600_000,
+		})!;
+		await bridge.tickNow();
+		assert.equal(bridge.snapshot().diag?.quietReason, "runtime-unavailable", "静默期记录原因");
+		assert.equal(readEaseBridgeState(stateDir).diag?.quietReason, "runtime-unavailable", "落盘可见");
+		failStatus = false;
+		await bridge.tickNow();
+		assert.equal(bridge.snapshot().diag?.health, "running");
+		assert.equal(bridge.snapshot().diag?.quietReason, undefined, "恢复即清陈旧静默因（内存）");
+		assert.equal(readEaseBridgeState(stateDir).diag?.quietReason, undefined, "落盘同步清除");
+		bridge.stop();
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+test("ease 桥：removeSession 显式注销（游标一并清除）＋snapshot 活内存态", async () => {
+	await withBridge({ status: { state: "healthy", message: "ok" }, contract: CONTRACT_SCHEMA3, messages: () => ({ messages: [] }) }, async (bridge) => {
+		bridge.noteSession("sess-a");
+		bridge.noteSession("sess-b");
+		assert.equal(bridge.snapshot().sessions?.length, 2);
+		assert.equal(bridge.removeSession("sess-a"), true);
+		assert.equal(bridge.removeSession("sess-a"), false, "重复注销幂等返回 false");
+		assert.deepEqual(bridge.snapshot().sessions?.map((s) => s.sessionId), ["sess-b"]);
+	});
+});
+
+test("ease 桥 events 档：重启续读（游标/去重账本跨进程保留，停机期事件差量补投不重建基线）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-bridge-resume-"));
+	const config = fakeConfig(stateDir);
+	const cfg = { ...config, ease: { ...config.ease, bridgeEnabled: true } };
+	try {
+		let sinceArg: string | undefined;
+		const messages = (args: string[]): Record<string, unknown> => {
+			const i = args.indexOf("--since");
+			sinceArg = i >= 0 ? args[i + 1] : undefined;
+			if (sinceArg === undefined) return { messages: [{ id: "m0", seq: 10, type: "agent_message", content: "受理" }], nextAfterSeq: 10 };
+			return { messages: [{ id: "m1", seq: 11, type: "progress", content: "【SA 开始执行】已受理：分析段任务" }], nextAfterSeq: 11 };
+		};
+		const r = fakeRunner({ status: { state: "healthy", message: "ok" }, contract: CONTRACT_SCHEMA3, messages });
+		const b1 = startEaseBridge({ config: cfg, push: async () => {}, runner: r.runner, pollMsOverride: 3_600_000 })!;
+		b1.noteSession("sess-resume");
+		await b1.tickNow(); // 基线：游标 10，零推送。
+		assert.equal(b1.snapshot().cursors?.["sess-resume"], 10);
+		assert.equal(readEaseBridgeState(stateDir).cursors?.["sess-resume"], 10, "游标落盘");
+		b1.stop();
+
+		// 重启同 stateDir：加载持久游标（不重建基线），停机期消息差量补投。
+		const pushed: string[] = [];
+		const b2 = startEaseBridge({ config: cfg, push: async (t) => { pushed.push(t); }, runner: r.runner, pollMsOverride: 3_600_000 })!;
+		assert.equal(b2.snapshot().cursors?.["sess-resume"], 10, "重启加载持久游标");
+		await b2.tickNow();
+		assert.equal(sinceArg, "10", "差量从持久游标续读（非基线重建）");
+		assert.equal(pushed.length, 1, "停机期事件差量补投");
+		assert.match(pushed[0]!, /进展/);
+		b2.stop();
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
 });
