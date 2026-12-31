@@ -197,6 +197,14 @@ export function buildApprovalStack(deps: ApprovalStackDeps): ApprovalStack {
 					if (!orcaEnvelope) return `${ICON.warn} Orca 计划已批准，但无可入族（worker-start/reply/gate-resolve）——信封未注册，命令将逐条审批。`;
 					return `${ICON.ok} Orca 派发信封已生效（${Math.round((orcaEnvelope.expires - Date.now()) / 60_000)} 分钟内）：命中「${orcaEnvelope.families.join("、")}」族的 orca_exec 变更命令自动放行；高危族与信封外命令仍逐条审批。/stop 作废信封。`;
 				}
+				// BRD-052 R7：ease 答复信封分支（envelopeKind="ease"——答复族钉单一 sessionId）。
+				if (plan.envelopeKind === "ease") {
+					const easeEnvelope = plan.easeSessionId
+						? approvalEnvelopes?.registerEase(plan.chatKey, { goal: plan.goal, sessionId: plan.easeSessionId })
+						: undefined;
+					if (!easeEnvelope) return `${ICON.warn} Ease 计划已批准，但缺少有效 sessionId——信封未注册，答复将逐条审批。`;
+					return `${ICON.ok} Ease 答复信封已生效（${Math.round((easeEnvelope.expires - Date.now()) / 60_000)} 分钟内）：会话 ${easeEnvelope.sessionId.slice(0, 12)} 的答复族（task answer/session answer）自动放行；其它 ease 变更仍逐条审批。/stop 作废信封。`;
+				}
 				const workspace = workspaceRegistry.get(plan.chatKey);
 				if (!workspace || fs.realpathSync(workspace.root()) !== plan.workspaceRoot) {
 					return `${ICON.warn} 计划提交后工作区已变更，信封未生效。请重新提交计划。`;

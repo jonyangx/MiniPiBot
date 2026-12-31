@@ -22,19 +22,20 @@ import type { ShellTaskRecord } from "../chat/shell-task.ts";
 import { redactText } from "../infra/redact.ts";
 import { channelTag, ICON } from "../chat/ui.ts";
 import { readBridgeState } from "./orca-bridge.ts";
+import { readEaseBridgeState } from "./ease-bridge.ts";
 import { readSwarmBridgeState, type SwarmBridgeStatus } from "./swarm-bridge.ts";
 import { scrubTaskText } from "./task-notify.ts";
 import type { OrcaTrackedTask } from "./orca-tracker.ts";
 
 /* ---------------- 类型 ---------------- */
 
-export type TaskDomain = "coding" | "shell" | "orca" | "swarm" | "workflow" | "jobs";
+export type TaskDomain = "coding" | "shell" | "orca" | "swarm" | "workflow" | "jobs" | "ease";
 
 /** 各域数据源窄接口（serve 注入既有单点现读；测试注入 fake——纯函数聚合零副作用）。 */
 export interface TasksStatusDeps {
 	history?: import("./task-history.ts").TaskHistory;
 	workflowRuns?: () => import("./workflow-runs.ts").WorkflowRun[];
-	config: Pick<AppConfig, "stateDir" | "orca" | "wecom" | "task"> & Partial<Pick<AppConfig, "swarm">>;
+	config: Pick<AppConfig, "stateDir" | "orca" | "ease" | "wecom" | "task"> & Partial<Pick<AppConfig, "swarm">>;
 	coding?: { listAll(): ActiveCodingTask[] };
 	/** 任务记录在途项（status running/paused 未结束）；与 tracker 去重后并入编码域。 */
 	codingRecords?: { listInFlight(): CodingTaskRecord[] };
@@ -79,7 +80,7 @@ export function parseTasksCommand(text: string): { kind: "overview" } | { kind: 
 	if (!rest) return { kind: "overview" };
 	if (/^(recent|failed|missed|show)\b/.test(rest)) return { kind: "help" };
 	if (!/^[a-z]+$/.test(rest)) return null;
-	if (rest === "coding" || rest === "shell" || rest === "orca" || rest === "swarm" || rest === "workflow" || rest === "jobs") {
+	if (rest === "coding" || rest === "shell" || rest === "orca" || rest === "swarm" || rest === "workflow" || rest === "jobs" || rest === "ease") {
 		return { kind: "domain", domain: rest };
 	}
 	return null;
@@ -110,9 +111,10 @@ const DOMAIN_BADGE: Record<TaskDomain, string> = {
 	swarm: channelTag("swarm"),
 	workflow: "定时工作流",
 	jobs: "定时任务",
+	ease: channelTag("ease"),
 };
 
-export const TASKS_USAGE = `用法：/tasks（在途总览）· /tasks <coding|shell|orca|swarm|workflow|jobs>（单域详情）
+export const TASKS_USAGE = `用法：/tasks（在途总览）· /tasks <coding|shell|orca|swarm|workflow|jobs|ease>（单域详情）
 /tasks <recent|failed|missed> [页码] · /tasks show <任务ID>`;
 
 /* ---------------- 六域取数与渲染 ---------------- */
@@ -121,7 +123,7 @@ export const TASKS_USAGE = `用法：/tasks（在途总览）· /tasks <coding|s
 export function renderTasksOverview(deps: TasksStatusDeps, now = Date.now(), inboxCount = 0, panelLine?: string): string {
 	const lines: string[] = [`${ICON.status} 在途任务总览（数据截至 ${fmtAsOf(now)}）`];
 	if (inboxCount > 0) lines.push(`${ICON.alert} 当前有 ${inboxCount} 项待你裁决阻塞任务推进（发 /inbox 查看并处理）`);
-	for (const domain of ["coding", "shell", "orca", "swarm", "workflow", "jobs"] as const) {
+	for (const domain of ["coding", "shell", "orca", "swarm", "workflow", "jobs", "ease"] as const) {
 		lines.push(`── ${DOMAIN_BADGE[domain]} ──`);
 		lines.push(renderDomainBlock(deps, domain, now));
 	}
@@ -177,6 +179,7 @@ function domainDesc(domain: TaskDomain): string {
 		case "swarm": return "bot-swarm-dsh 出站协同桥";
 		case "workflow": return "企微定时工作流";
 		case "jobs": return "本机定时任务（jobs.json）";
+		case "ease": return "ease/OmniSight 盯守会话";
 	}
 }
 
@@ -189,6 +192,7 @@ function renderDomainBlock(deps: TasksStatusDeps, domain: TaskDomain, now: numbe
 		case "swarm": return renderSwarmBlock(deps, now);
 		case "workflow": return renderWorkflowBlock(deps, now);
 		case "jobs": return renderJobsBlock(deps, now);
+		case "ease": return renderEaseBlock(deps, now);
 	}
 }
 
@@ -256,6 +260,36 @@ function orcaRow(deps: TasksStatusDeps, t: OrcaTrackedTask, now: number, state: 
 		return fmtAsOf(best);
 	})();
 	return `• ${channelTag("orca", t.dispatchId.slice(0, 20))} ${labelOf(deps.config.stateDir, t.title ?? t.dispatchId.slice(0, 16), 40)} · 已运行 ${elapsedMin} 分钟 · 数据截至 ${asOf}`;
+}
+
+/* ---------------- ease 域（BRD-052 R8） ---------------- */
+
+function renderEaseBlock(deps: TasksStatusDeps, now: number): string {
+	if (!deps.config.ease?.bridgeEnabled) return `${ICON.info} 桥未启用（设 ease.bridgeEnabled=true 或 MINIPIBOT_EASE_BRIDGE=1 开启）。`;
+	const state = readEaseBridgeState(deps.config.stateDir);
+	const tracked = state.sessions ?? [];
+	const lines: string[] = [];
+	// 通道与登录态行（空态也明示——绝不静默留白）。
+	const mode = state.diag?.eventsMode === "cursor" ? "事件档" : state.diag?.eventsMode === "legacy" ? "monitor 档（事件待上游契约）" : "monitor 档";
+	const easeState = state.diag?.easeState ?? "未知";
+	const discovery = state.pendingDiscoveries?.length ? ` · 发现窗口 ${state.pendingDiscoveries.length} 个在途` : "";
+	lines.push(`${ICON.info} 通道 ${mode} · 服务 ${easeState}${discovery} · 数据截至 ${fmtAsOf(state.diag?.lastPollOkAt ? Date.parse(state.diag.lastPollOkAt) : now)}`);
+	for (const t of tracked) {
+		const elapsedMin = (() => {
+			const ts = Date.parse(t.registeredAt);
+			return Number.isFinite(ts) ? Math.max(1, Math.round((now - ts) / 60_000)) : 0;
+		})();
+		const asOf = (() => {
+			const ev = Date.parse(t.lastEventAt ?? "");
+			const reg = Date.parse(t.registeredAt);
+			const best = Number.isFinite(ev) ? ev : Number.isFinite(reg) ? reg : undefined;
+			return fmtAsOf(best);
+		})();
+		const flags = [t.zombieNotified ? "停滞提醒中" : "", state.capability?.cursorMode ? "" : "monitor 档"].filter(Boolean).join(" · ");
+		lines.push(`• ${channelTag("ease", t.sessionId.slice(0, 16))} ${labelOf(deps.config.stateDir, t.sessionId.slice(0, 16), 32)} · 已跟踪 ${elapsedMin} 分钟${flags ? ` · ${flags}` : ""} · 数据截至 ${asOf}`);
+	}
+	if (!tracked.length) lines.push(`${ICON.info} 无盯守会话（task create 派发自动注册，或 noteSession 手工登记）。`);
+	return lines.join("\n");
 }
 
 /* ---------------- swarm 域（BRD-053 R8） ---------------- */

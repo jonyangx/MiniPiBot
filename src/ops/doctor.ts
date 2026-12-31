@@ -12,6 +12,7 @@ import { appVersionDoctorCheck, runtimeHealthChecks, selfRepairChecks } from "./
 import { runToolAuditQuery, toolsDoctorChecks, type ToolAuditQueryResult } from "./doctor-tools.ts";
 import { claudeSdkDoctorChecks } from "./doctor-claude.ts";
 import { orcaDoctorChecks } from "./doctor-orca.ts";
+import { easeDoctorChecks } from "./doctor-ease.ts";
 import { swarmDoctorChecks } from "./doctor-swarm.ts";
 import { memoryDoctorChecks } from "./doctor-memory.ts";
 import { trashDoctorChecks } from "../infra/trash.ts";
@@ -94,6 +95,8 @@ export async function runDoctor(
 	checks.push(...acpEnginesDoctorChecks(config));
 	// BRD-043 R1：orca 体检组（未启用 → info 单行零打扰；CLI 候选探测/版本自检/数据根/serve 可达）。
 	checks.push(...(await orcaDoctorChecks(config)));
+	// BRD-052 R8：ease 体检组（未启用 → info 单行；CLI 候选/-V 自检/服务端可达/登录态分型）。
+	checks.push(...(await easeDoctorChecks(config)));
 	// BRD-053 R8：swarm 出站协同桥体检组（未启用 → info 单行；url/tokenEnv/TLS/技能漂移/hub 连通）。
 	checks.push(...(await swarmDoctorChecks(config)));
 	// BRD-054：内存预算守卫体检组（off → info 单行；on → 水位配置/实时压力/cgroup MemoryMax 对照）。

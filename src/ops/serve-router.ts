@@ -30,6 +30,7 @@ import { platformLine } from "./doctor.ts";
 import type { HookPayload } from "./hooks.ts";
 import { orcaStatusLine } from "./orca-status.ts";
 import type { OrcaBridgeHandle } from "./orca-bridge.ts";
+import type { EaseBridgeHandle } from "./ease-bridge.ts";
 import type { OrcaPreflightVerdict } from "../chat/orca-preflight.ts";
 
 /**
@@ -75,6 +76,8 @@ export interface ChatRouterDeps {
 	/** BRD-038/041/043：orca 桥与派发预评估。 */
 	orcaBridge: OrcaBridgeHandle | null;
 	orcaPreflightAsk: (spec: string, agent: string | undefined) => Promise<OrcaPreflightVerdict | undefined>;
+	/** BRD-052 R6：ease 桥（ease_exec 变更注记接线；缺省桥未启动 = 不注入零注记）。 */
+	easeBridge?: EaseBridgeHandle | null;
 	/** BRD-008：模型侧定时工作流管理器。 */
 	workflowManager: WorkflowManager;
 	/** 回调期读取：gateway 在 router 装配后才启动（/status gateway 行现读）。 */
@@ -92,6 +95,7 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		shellTaskStore, memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
 		steerBuffer,
 		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager, gatewayStatusLine, trashStatus, resolveAttachmentImage,
+		easeBridge,
 	} = deps;
 	return new ChatRouter({
 		ttlMs: config.sessionIdleTtlMs,
@@ -196,6 +200,8 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 				rules: approvalRules,
 				// BRD-038/041：orca 变更派发注记 → 桥发现窗口 + 记录发起单聊 + 短期加频核查。
 				orcaMutationNote: orcaBridge ? (_sub, chatKey) => orcaBridge.noteMutation(chatKey) : undefined,
+				// BRD-052 R6：ease 变更注记 → 桥（task create 发现窗口 / session-note 直接登记）。
+				easeMutationNote: easeBridge ? (mutation, chatKey) => easeBridge.noteMutation(mutation, chatKey) : undefined,
 				// BRD-043 R4：orca 派发预评估（config.orca.preflight 热键 getter 现读——未启用零调用）。
 				orcaPreflightAsk,
 				// BRD-043 R7①：orca 读时对账（/orca status、tasks 与 /code status 区块渲染前触发桥 readSync）。

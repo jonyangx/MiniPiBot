@@ -38,8 +38,10 @@ export interface TaskPlan {
 	expectedCommands: string[];
 	verificationCommands?: string[];
 	paths: string[];
-	/** BRD-043 R6：信封目标（bash 命令族信封缺省 / orca 派发族信封）。executePlan 按此分支注册。 */
-	envelopeKind?: "bash" | "orca";
+	/** BRD-043 R6：信封目标（bash 命令族信封缺省 / orca 派发族信封 / BRD-052 R7 ease 答复族信封）。executePlan 按此分支注册。 */
+	envelopeKind?: "bash" | "orca" | "ease";
+	/** BRD-052 R7：ease 答复信封绑定的会话 id（allowsEase 校验 --session-id 匹配；单会话钉面）。 */
+	easeSessionId?: string;
 }
 
 export interface WorkspaceTaskPlan extends TaskPlan {
@@ -68,6 +70,13 @@ export interface TaskEnvelope {
 /** 可入 orca 信封的族（D6：worker-start/reply/gate-resolve 入选；deny/computer/send/reset 恒排除）。 */
 const ORCA_ENVELOPE_FAMILIES = new Set(["worker-start", "reply", "gate-resolve"]);
 /** orca 信封 TTL 上限对齐 bash 信封（30min）；长任务靠重新提交计划覆盖（D6 默认不做在途自动续期）。 */
+
+/**
+ * BRD-052 R7：可入 ease 答复信封的族——仅答复语义（问题卡答复/原会话补充需求）；
+ * task create/pause/resume/cancel/retry、issue create、/login 等变更族结构性排除
+ * （创建/控制/凭据动作永不因「连续答复」语境被批量放行）。
+ */
+const EASE_ENVELOPE_FAMILIES = new Set(["task answer", "session answer"]);
 
 export interface ApprovalEnvelopesOptions {
 	now?: () => number;
@@ -104,6 +113,8 @@ export class ApprovalEnvelopes {
 	private readonly envelopes = new Map<string, TaskEnvelope>();
 	/** BRD-043 R6：chatKey → orca 派发信封（与 bash 信封并存——同一 chatKey 两类信封独立生效）。 */
 	private readonly orcaEnvelopes = new Map<string, OrcaTaskEnvelope>();
+	/** BRD-052 R7：chatKey → ease 答复信封（族 = task/session answer；绑定单一 sessionId）。 */
+	private readonly easeEnvelopes = new Map<string, EaseAnswerEnvelope>();
 	/** BRD-050 R4：焚毁/达上限说明（chatKey → 提示；describe 在窗口内展示一次）。 */
 	private readonly burnNotes = new Map<string, { note: string; at: number }>();
 
@@ -318,6 +329,67 @@ export class ApprovalEnvelopes {
 		return had;
 	}
 
+	/* ---------------- BRD-052 R7：ease 答复计划信封 ---------------- */
+
+	/**
+	 * ease 答复信封注册（propose_ease_answer 批准后）：族固定在答复语义
+	 * （task answer/session answer），绑定单一 sessionId（问题卡所属会话钉面——
+	 * 窗口内命中族且 --session-id 匹配的 ease_exec 变更免逐条出卡）。
+	 */
+	registerEase(chatKey: string, plan: { goal: string; sessionId: string }): EaseAnswerEnvelope | undefined {
+		const sessionId = plan.sessionId.trim();
+		if (!sessionId || sessionId.length > 128) return undefined;
+		const createdAt = this.now();
+		const envelope: EaseAnswerEnvelope = {
+			id: `easeenv-${createdAt.toString(36)}`,
+			chatKey,
+			goal: plan.goal.slice(0, 200),
+			sessionId,
+			families: [...EASE_ENVELOPE_FAMILIES],
+			createdAt,
+			expires: createdAt + Math.min(this.ttlMs, MAX_ENVELOPE_LIFETIME_MS),
+			hits: 0,
+		};
+		this.easeEnvelopes.set(chatKey, envelope);
+		this.burnNotes.delete(chatKey);
+		log.info("[approval-envelope] ease registered", { chatKey, goal: envelope.goal, sessionId: sessionId.slice(0, 12) });
+		return envelope;
+	}
+
+	/**
+	 * ease 信封命中（ease_exec 变更路径提交审批前查）：活信封 + 族在答复集合 + sessionId
+	 * 匹配（模型不可借信封答复 A 会话之名操作 B 会话）。命中上限护栏与 orca 信封同款。
+	 */
+	allowsEase(chatKey: string, family: string, sessionId: string | undefined): EaseAnswerEnvelope | undefined {
+		const envelope = this.easeEnvelopes.get(chatKey);
+		if (!envelope || envelope.expires <= this.now()) return undefined;
+		if (!EASE_ENVELOPE_FAMILIES.has(family)) return undefined;
+		if (!sessionId || envelope.sessionId !== sessionId) return undefined;
+		if (envelope.hits >= MAX_ENVELOPE_HITS) {
+			this.easeEnvelopes.delete(chatKey);
+			this.noteBurn(chatKey, `Ease 答复信封「${envelope.goal}」已达 ${MAX_ENVELOPE_HITS} 次自动放行上限，已失效；后续答复恢复逐条审批。`);
+			log.warn("[approval-envelope] ease hit cap reached — envelope burned", { chatKey, goal: envelope.goal, hits: envelope.hits });
+			return undefined;
+		}
+		envelope.hits++;
+		log.info("[approval-envelope] ease auto-allow", { chatKey, family, sessionId: sessionId.slice(0, 12), hits: envelope.hits });
+		return envelope;
+	}
+
+	/** ease 活信封（/status 展示用）。 */
+	activeEase(chatKey: string): EaseAnswerEnvelope | undefined {
+		const envelope = this.easeEnvelopes.get(chatKey);
+		if (!envelope || envelope.expires <= this.now()) return undefined;
+		return envelope;
+	}
+
+	/** /stop 同时作废 ease 信封（void(chatKey) 联动调用）。 */
+	voidEase(chatKey: string): boolean {
+		const had = this.easeEnvelopes.delete(chatKey);
+		if (had) log.info("[approval-envelope] ease voided", { chatKey });
+		return had;
+	}
+
 	/**
 	 * 活信封（/status 展示与 approvedChecksFor 消费）——探针感知与 allows 同口径：
 	 * 任务活跃期内视为生效（真实边界 = 绝对总寿命 4h），不因静默期 TTL 过点误报失效。
@@ -344,15 +416,20 @@ export class ApprovalEnvelopes {
 	/** 任务结束（委派完成/失败）即失效。 */
 	end(chatKey: string): void { this.envelopes.delete(chatKey); }
 
-	/** /stop 或 /deny plan：立即作废（BRD-043 R6 起同时作废 orca 信封）。 */
+	/** /stop 或 /deny plan：立即作废（BRD-043 R6 起同时作废 orca 信封；BRD-052 R7 起含 ease 答复信封）。 */
 	void(chatKey: string): boolean {
 		const had = this.envelopes.delete(chatKey);
 		if (had) log.info("[approval-envelope] voided", { chatKey });
 		const hadOrca = this.voidOrca(chatKey);
-		return had || hadOrca;
+		const hadEase = this.voidEase(chatKey);
+		return had || hadOrca || hadEase;
 	}
 
-	voidAll(): void { this.envelopes.clear(); this.orcaEnvelopes.clear(); }
+	voidAll(): void {
+		this.envelopes.clear();
+		this.orcaEnvelopes.clear();
+		this.easeEnvelopes.clear();
+	}
 
 	/** /status 行。 */
 	describe(chatKey: string): string | undefined {
@@ -366,6 +443,11 @@ export class ApprovalEnvelopes {
 		if (orca) {
 			const remaining = Math.max(0, Math.round((orca.expires - this.now()) / 1000));
 			parts.push(`Orca 派发信封「${orca.goal}」生效中（族：${orca.families.join("、")}；命中 ${orca.hits} 次；${remaining} 秒后失效）`);
+		}
+		const ease = this.activeEase(chatKey);
+		if (ease) {
+			const remaining = Math.max(0, Math.round((ease.expires - this.now()) / 1000));
+			parts.push(`Ease 答复信封「${ease.goal}」生效中（会话 ${ease.sessionId.slice(0, 12)}；命中 ${ease.hits} 次；${remaining} 秒后失效）`);
 		}
 		// BRD-050 R4：焚毁/达上限说明展示窗口（10min 内可见一次；过窗惰性清理）。
 		const burn = this.burnNotes.get(chatKey);
@@ -388,6 +470,20 @@ export interface OrcaTaskEnvelope {
 	expires: number;
 	hits: number;
 	// 注：orca 信封无活跃任务探针（worker 域与编码注册表不同域，BRD-050 R4），故无 boundToTask 字段。
+}
+
+/** BRD-052 R7：ease 答复计划信封（族 = task answer/session answer；钉单一 sessionId）。 */
+export interface EaseAnswerEnvelope {
+	id: string;
+	chatKey: string;
+	goal: string;
+	/** 信封绑定的会话 id（allowsEase 校验候选命令 --session-id 严格相等）。 */
+	sessionId: string;
+	/** 答复族白名单（EASE_ENVELOPE_FAMILIES 快照）。 */
+	families: string[];
+	createdAt: number;
+	expires: number;
+	hits: number;
 }
 
 /**

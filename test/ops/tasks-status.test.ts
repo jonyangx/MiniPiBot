@@ -208,3 +208,57 @@ test("panelBoardSummary：活跃计数行 / 空看板 undefined 零噪音 / 24h 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/* ---------------- ease 域（BRD-052 R8） ---------------- */
+
+test("parseTasksCommand：/tasks ease 单域形态", () => {
+	assert.deepEqual(parseTasksCommand("/tasks ease"), { kind: "domain", domain: "ease" });
+});
+
+test("renderTasksDomain ease：桥未启用明示；启用后通道行 + 跟踪会话行（停滞 flag/时效标注）", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tasks-ease-"));
+	try {
+		const off = emptyDeps(dir);
+		const offOut = renderTasksDomain(off, "ease", NOW);
+		assert.ok(offOut.includes("桥未启用"), `off 明示: ${offOut}`);
+
+		const config = fakeConfig(dir);
+		config.ease.bridgeEnabled = true;
+		// ease-bridge.json 最小形态：一条跟踪会话（停滞中）+ 事件档 diag。
+		writeFileSync(path.join(dir, "ease-bridge.json"), JSON.stringify({
+			sessions: [{ sessionId: "sess-ease-0001", chatKey: "bot:u:admin", registeredAt: new Date(NOW - 42 * 60_000).toISOString(), lastEventAt: new Date(NOW - 7 * 3600_000).toISOString(), zombieNotified: true }],
+			pendingDiscoveries: [{ chatKey: "bot:u:admin", at: new Date(NOW - 60_000).toISOString() }],
+			capability: { schemaVersion: 2, cursorMode: true, checkedAt: new Date(NOW - 30_000).toISOString() },
+			diag: { eventsMode: "cursor", easeState: "healthy", lastPollOkAt: new Date(NOW - 20_000).toISOString() },
+		}));
+		const deps: TasksStatusDeps = { config };
+		const out = renderTasksDomain(deps, "ease", NOW);
+		assert.ok(out.includes("事件档"), `通道行 mode: ${out}`);
+		assert.ok(out.includes("healthy"), `服务态: ${out}`);
+		assert.ok(out.includes("发现窗口 1 个在途"), `发现窗口在途: ${out}`);
+		assert.ok(out.includes("sess-ease-0001".slice(0, 16)), `跟踪行 sessionId 标签: ${out}`);
+		assert.ok(out.includes("已跟踪 42 分钟"), `跟踪时长: ${out}`);
+		assert.ok(out.includes("停滞提醒中"), `僵尸 flag: ${out}`);
+		assert.ok(out.includes("数据截至"), `时效标注纪律: ${out}`);
+
+		// 空盯守：明示注册入口，绝不静默留白。
+		writeFileSync(path.join(dir, "ease-bridge.json"), JSON.stringify({ sessions: [], diag: { eventsMode: "legacy", easeState: "healthy" } }));
+		const empty = renderTasksDomain(deps, "ease", NOW);
+		assert.ok(empty.includes("无盯守会话"), `空态明示: ${empty}`);
+		assert.ok(empty.includes("monitor 档"), `legacy 档明示: ${empty}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("renderTasksOverview：ease 域区块恒在（启用=盯守行，未启用=明示）", () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-tasks-ease-ov-"));
+	try {
+		// 未启用：明示
+		const off = renderTasksOverview(emptyDeps(dir), NOW);
+		assert.ok(off.includes("── [ease] ──"), `overview 恒含 ease 区块: ${off}`);
+		assert.ok(off.includes("桥未启用"), "ease 未启用在 overview 明示");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

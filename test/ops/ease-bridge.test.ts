@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import {
 	classifyEaseMessage,
@@ -58,10 +58,12 @@ const CONTRACT_CURSOR = {
 function fakeRunner(behavior: {
 	status?: EaseStatusRow | (() => EaseStatusRow);
 	statusFail?: string;
-	contract?: Record<string, unknown>;
+	contract?: Record<string, unknown> | (() => Record<string, unknown>);
 	contractFail?: boolean;
 	/** [events 档] session messages 差量可编程（按 since 返回批次）。 */
 	messages?: (args: string[]) => Record<string, unknown>;
+	/** [R6] session list --json 可编程（发现窗口差分；每次调用消耗一个快照）。 */
+	sessionList?: string[] | (() => string[]);
 }): { runner: EaseCliRunner; probeCalls: () => number } {
 	let probes = 0;
 	const runner: EaseCliRunner = async (args) => {
@@ -73,7 +75,12 @@ function fakeRunner(behavior: {
 		if (args[0] === "agent-context" && args[1] === "--json") {
 			probes += 1;
 			if (behavior.contractFail) return { ok: false, error: "agent-context 失败" };
-			return { ok: true, json: (behavior.contract ?? CONTRACT_090) as Record<string, unknown> };
+			const contract = typeof behavior.contract === "function" ? behavior.contract() : behavior.contract;
+			return { ok: true, json: (contract ?? CONTRACT_090) as Record<string, unknown> };
+		}
+		if (behavior.sessionList && args[0] === "-o" && args[2] === "session" && args[3] === "list") {
+			const ids = typeof behavior.sessionList === "function" ? behavior.sessionList() : behavior.sessionList;
+			return { ok: true, json: { sessions: ids.map((id) => ({ sessionId: id, title: `t-${id}` })) } };
 		}
 		if (behavior.messages && args[0] === "-o") {
 			return { ok: true, json: behavior.messages(args) as Record<string, unknown> };
@@ -85,7 +92,7 @@ function fakeRunner(behavior: {
 
 async function withBridge(
 	behavior: Parameters<typeof fakeRunner>[0],
-	fn: (bridge: NonNullable<ReturnType<typeof startEaseBridge>>, pushed: string[]) => Promise<void>,
+	fn: (bridge: NonNullable<ReturnType<typeof startEaseBridge>>, pushed: string[], stateDir: string) => Promise<void>,
 ): Promise<void> {
 	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-bridge-"));
 	const config = fakeConfig(stateDir);
@@ -99,13 +106,22 @@ async function withBridge(
 		});
 		assert.ok(bridge, "bridge should start when enabled");
 		try {
-			await fn(bridge, pushed);
+			await fn(bridge, pushed, stateDir);
 		} finally {
 			bridge.stop();
 		}
 	} finally {
 		await rm(stateDir, { recursive: true, force: true });
 	}
+}
+
+/** [R6 测试] noteMutation 内部 burst（void tickNow）落定——重入保护下等短窗即可。 */
+const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 20));
+
+/** [R6 测试] 直接落盘 ease-bridge.json（僵尸/过期窗口等「时间已流逝」场景的初始态构造）。 */
+function writeStateFile(stateDir: string, doc: Record<string, unknown>): void {
+	mkdirSync(stateDir, { recursive: true });
+	writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify(doc));
 }
 
 test("ease 桥：off（缺省）零启动；capability 探针解析（0.9.0 legacy vs --since cursor）", () => {
@@ -340,3 +356,184 @@ test("ease 桥 events 档：cursor 差量拉取（基线不回放/差分推卡/�
 		},
 	);
 });
+
+/** [BRD-052 R6] 发现窗口：task create 注记 → 首拍基线 → 新会话差分注册（fresh cursor=0 自注册起推送）→ 终态注销。 */
+test("ease 桥 R6：发现窗口（基线拍不注册 → 差分注册新会话 → fresh 全量推送 → 终态注销）", async () => {
+	let listCall = 0;
+	const lists: string[][] = [["old-1", "old-2"], ["old-1", "old-2", "new-9"]];
+	let msgCall = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_CURSOR,
+			sessionList: () => lists[Math.min(listCall, lists.length - 1)] ?? [],
+			messages: (args) => {
+				const sid = args[args.indexOf("--session-id") + 1];
+				if (sid !== "new-9") return { messages: [] };
+				// fresh 会话 cursor=0 → 全量拉取（--since 0）；两拍：问题卡批次 → 终态批次。
+				const batch = msgCall === 0
+					? [{ id: "n1", seq: 1, type: "question_card", content: "要在哪个场景执行？" },
+						{ id: "n2", seq: 2, type: "user_message", content: "场景 A" }]
+					: [{ id: "n3", seq: 3, type: "terminal", content: "这项工作已经完成：交付就绪" }];
+				return { messages: batch };
+			},
+		},
+		async (bridge, pushed, stateDir) => {
+			// 注记触发核查拍（burst）：seenSessions 空 → 只建基线不注册（old-1/old-2 入账）。
+			bridge.noteMutation("task-create", "bot:u:alice");
+			await settle();
+			assert.equal(pushed.length, 0, "基线拍零推送");
+			let st = readEaseBridgeState(stateDir);
+			assert.ok(st.seenSessions?.includes("old-1") && st.seenSessions.includes("old-2"), "基线账本落盘");
+			assert.ok((st.sessions?.length ?? 0) === 0, "基线拍不注册跟踪");
+
+			// 新会话出现 → 差分注册（fresh cursor=0）；注册在 sweep（drain 之后），下一拍推送。
+			listCall = 1;
+			msgCall = 0;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 0, "注册拍零推送（sweep 在 drain 后）");
+			st = readEaseBridgeState(stateDir);
+			assert.ok(st.sessions?.some((s) => s.sessionId === "new-9"), "新会话已注册跟踪");
+			assert.equal(st.cursors?.["new-9"], 0, "fresh cursor=0（自注册起全量）");
+			assert.ok(st.seenSessions?.includes("new-9"), "新会话入基线账本");
+
+			// 下一拍 drain：全量拉取 → 问题卡推、user_message 静默、cursor 推进。
+			await bridge.tickNow();
+			assert.equal(pushed.length, 1, "fresh 会话首拍推问题卡（自注册起不漏）");
+			assert.match(pushed[0]!, /需要你的输入/);
+			st = readEaseBridgeState(stateDir);
+			assert.equal(st.cursors?.["new-9"], 2, "cursor 推进到尾 seq");
+
+			// 终态拍：终态卡 + 注销（终态即停）。
+			msgCall = 1;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 2, "终态卡推送");
+			assert.match(pushed[1]!, /终态/);
+			assert.match(pushed[1]!, /完成/);
+			st = readEaseBridgeState(stateDir);
+			assert.ok((st.sessions ?? []).every((s) => s.sessionId !== "new-9"), "终态注销跟踪");
+			assert.equal(st.cursors?.["new-9"], undefined, "游标随注销清理");
+		},
+	);
+});
+
+/** [BRD-052 R6] session-note 直接登记；发现窗口过期（30min）后差分不再注册（过期态经启动时读入）。 */
+test("ease 桥 R6：session-note 直接登记；窗口过期不再注册新会话", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-r6-expiry-"));
+	try {
+		const config = fakeConfig(stateDir);
+		let listCall = 0;
+		const lists: string[][] = [["old-1"], ["old-1", "after-2"]];
+		const runner = fakeRunner({
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_CURSOR,
+			sessionList: () => lists[Math.min(listCall, lists.length - 1)] ?? [],
+			messages: () => ({ messages: [] }),
+		}).runner;
+		const pushed: string[] = [];
+		// 预置过期窗口态（40min 前的 task-create 注记）+ 会话基线，启动时读入。
+		writeStateFile(stateDir, {
+			sessions: [{ sessionId: "direct-1", registeredAt: new Date().toISOString() }],
+			seenSessions: ["old-1", "direct-1"],
+			pendingDiscoveries: [{ chatKey: "bot:u:bob", at: new Date(Date.now() - 40 * 60_000).toISOString() }],
+			capability: { cursorMode: true, checkedAt: new Date().toISOString() },
+		});
+		const bridge = startEaseBridge({
+			config: { ...config, ease: { ...config.ease, bridgeEnabled: true } },
+			push: async (t) => { pushed.push(t); },
+			runner,
+			pollMsOverride: 3_600_000,
+		});
+		assert.ok(bridge);
+		try {
+			// session-note：即时登记（同步落盘，不经窗口）。
+			bridge.noteMutation("session-note:direct-2", "bot:u:bob");
+			let st = readEaseBridgeState(stateDir);
+			assert.ok(st.sessions?.some((s) => s.sessionId === "direct-2"), "session-note 即时登记");
+			assert.ok(st.pendingDiscoveries?.length === 1, "noteMutation 不触碰既有窗口");
+
+			listCall = 1;
+			await bridge.tickNow();
+			st = readEaseBridgeState(stateDir);
+			assert.equal(st.pendingDiscoveries?.length ?? 0, 0, "过期窗口被清");
+			assert.ok((st.sessions ?? []).every((s) => s.sessionId !== "after-2"), "过期窗口不注册新会话");
+			assert.equal(pushed.length, 0, "过期窗口全程零推送");
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+/** [BRD-052 R6] 停滞探测：≥6h 无新消息僵尸卡一次；新消息复位；legacy 档不猜。 */
+test("ease 桥 R6：停滞探测（僵尸卡一次/新消息复位/legacy 档静默）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-r6-stall-"));
+	const bridges: Array<{ stop(): void }> = [];
+	try {
+		const config = fakeConfig(stateDir);
+		const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
+		let stalled = true;
+		let contractCursor = true;
+		const runner = fakeRunner({
+			status: { state: "healthy", message: "ok" },
+			contract: () => contractCursor ? CONTRACT_CURSOR : CONTRACT_090,
+			messages: () => ({ messages: stalled ? [] : [{ id: "z9", seq: 9, type: "progress", content: "恢复推进" }] }),
+		}).runner;
+		const pushed: string[] = [];
+		const start = (): NonNullable<ReturnType<typeof startEaseBridge>> => {
+			const b = startEaseBridge({
+				config: { ...config, ease: { ...config.ease, bridgeEnabled: true } },
+				push: async (t) => { pushed.push(t); },
+				runner,
+				pollMsOverride: 3_600_000,
+			}) as NonNullable<ReturnType<typeof startEaseBridge>>;
+			bridges.push(b);
+			return b;
+		};
+
+		// 初始态：z-1 已跟踪、7h 无事件（cursor 持久化 → 空批次不推）。
+		writeStateFile(stateDir, {
+			sessions: [{ sessionId: "z-1", registeredAt: hoursAgo(8), lastEventAt: hoursAgo(7) }],
+			cursors: { "z-1": 3 },
+			seenEvents: {},
+			capability: { cursorMode: true, checkedAt: new Date().toISOString() },
+		});
+		const b1 = start();
+		await b1!.tickNow();
+		assert.equal(pushed.length, 1, "≥6h 无新消息推僵尸卡");
+		assert.match(pushed[0]!, /长时间无进展/);
+		assert.match(pushed[0]!, /不会自动代答或取消/);
+		await b1!.tickNow();
+		assert.equal(pushed.length, 1, "同会话不重推（标记已落）");
+		let st = readEaseBridgeState(stateDir);
+		assert.equal(st.sessions?.[0]?.zombieNotified, true);
+		b1!.stop();
+
+		// 新消息到达 → 复位（重启后同口径：标记持久化 + 消息复位；progress 卡推送属事件档行为）。
+		stalled = false;
+		const b2 = start();
+		await b2!.tickNow();
+		st = readEaseBridgeState(stateDir);
+		assert.equal(st.sessions?.[0]?.zombieNotified, false, "新消息复位僵尸标记");
+		assert.ok(st.sessions?.[0]?.lastEventAt, "lastEventAt 推进");
+		b2!.stop();
+
+		// legacy 档（无消息面）不猜：僵尸时点也不推卡（探针同样回落 legacy——探针先行覆盖后守卫仍生效）。
+		pushed.length = 0;
+		stalled = true;
+		contractCursor = false;
+		writeStateFile(stateDir, {
+			sessions: [{ sessionId: "z-2", registeredAt: hoursAgo(9) }],
+			capability: { cursorMode: false, checkedAt: new Date().toISOString() },
+		});
+		const b3 = start();
+		await b3!.tickNow();
+		assert.equal(pushed.length, 0, "legacy 档无消息面不判停滞");
+		b3!.stop();
+	} finally {
+		for (const b of bridges) b.stop();
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+

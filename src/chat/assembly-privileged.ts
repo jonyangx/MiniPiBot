@@ -25,6 +25,7 @@ import type { SkillVersion } from "./skill-versions.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createOrcaExecTool } from "../../tools/orca-cli.ts";
+import { createEaseExecTool } from "../../tools/ease-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
 import { createRunAdoptedSkillTool, createScriptShellTool, executeAdoptedSkill, solidifiedWrapperHint, type AdoptedSkillOptions } from "../../tools/script-shell.ts";
@@ -75,6 +76,8 @@ export interface PrivilegedAssemblyOpts {
 	authorize?: () => boolean;
 	/** BRD-038/041：orca 变更派发注记（serve 注入桥 noteMutation）。 */
 	orcaMutationNote?: (sub: string, chatKey: string) => void;
+	/** BRD-052 R6：ease 变更注记（serve 注入桥 noteMutation——task create 发现窗口 / session 登记）。 */
+	easeMutationNote?: (mutation: string, chatKey: string) => void;
 	/** BRD-043 R4：orca 派发预评估（一次性无工具 LLM；未注入 = 不预评估，行为与现状一致）。 */
 	orcaPreflightAsk?: (spec: string, agent: string | undefined) => Promise<import("./orca-preflight.ts").OrcaPreflightVerdict | undefined>;
 	evolution?: SkillEvolution;
@@ -247,6 +250,56 @@ export function createProposeOrcaPlanTool(opts: {
 }
 
 /**
+ * BRD-052 R7：propose_ease_answer 工具——模型预计对同一 ease 会话多次答复（问题卡连续
+ * 精修）时先提计划，一张卡批准后注册 ease 答复信封（task answer/session answer 族窗口内
+ * 免逐条出卡；钉单一 sessionId）。校验（fail-closed）：可入族清单固定，高危族
+ * （task create/pause/cancel/retry、issue create、/login）在 EASE_ENVELOPE_FAMILIES
+ * 结构性排除；sessionId 必填（无会话钉面的信封不注册）。
+ */
+export function createProposeEaseAnswerTool(opts: {
+	registerApproval: (plan: { goal: string; sessionId: string; steps: string[] }) => Promise<string | null>;
+}): ToolDefinition {
+	const parameters = {
+		type: "object",
+		properties: {
+			goal: { type: "string", description: "The answer plan goal, in one or two sentences (e.g. '回答 OmniSight 会话的场景澄清并跟进精修')." },
+			sessionId: { type: "string", description: "Ease 会话 id（session-list --json 的 sessionId，完整 UUID）——信封钉面，仅该会话的答复族免逐条审批。" },
+			steps: { type: "array", items: { type: "string" }, description: "Planned answer steps (max 10), e.g. '回答场景选择 → 视进展补充需求'." },
+		},
+		required: ["goal", "sessionId"],
+		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
+	} as never;
+	const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
+	return {
+		name: "propose_ease_answer",
+		label: "Propose an ease answer plan for approval",
+		description: "Propose an ease answer plan (goal + sessionId) for one-approval coverage. On approval, ease_exec mutation commands of the answer family (task answer / session answer) targeting this sessionId run without per-command approval cards for a 30-minute window; other ease commands still require per-command approval. Use when answering an OmniSight question card that will need several rounds of answers. /stop voids the envelope.",
+		promptGuidelines: [
+			"预计要对同一 ease 会话多次答复（问题卡澄清/连续精修）时，先调用 propose_ease_answer：goal 一句话、sessionId 取 session-list --json 的完整 UUID。",
+			"计划获批后窗口内（默认 30 分钟）命中答复族（task answer/session answer）且 --session-id 匹配的 ease_exec 变更自动放行；task create/pause/cancel 等其它变更仍逐条出卡。/stop 立即作废信封。绝不自动代答——每条答复内容仍由用户可见的执行完成。",
+		],
+		parameters,
+		async execute(_toolCallId: string, params: unknown) {
+			const p = (params && typeof params === "object" ? params : {}) as { goal?: unknown; sessionId?: unknown; steps?: unknown };
+			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
+			const sessionId = typeof p.sessionId === "string" ? p.sessionId.trim() : "";
+			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
+			if (!goal || !sessionId || sessionId.length > 128) {
+				return textResult("REJECTED: 计划需要 goal（目标）与 sessionId（ease 会话完整 UUID——session-list --json 查询）。");
+			}
+			try {
+				const receipt = await opts.registerApproval({ goal, sessionId, steps });
+				if (receipt === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
+				return textResult(`Ease 答复计划卡已发送给用户等待批准。批准后窗口内该会话（${sessionId.slice(0, 12)}）的答复族（task answer/session answer）自动放行；等待期间不要重复提交计划。`);
+			} catch (error) {
+				return textResult(`计划提交失败：${readableError(error).slice(0, 160)}`);
+			}
+		},
+		// SAFETY: 工具对象为字面量（name/label/description/parameters/execute），结构与 SDK ToolDefinition 契约一致。
+	} satisfies ToolDefinition;
+}
+
+/**
  * BRD-014 R4：propose_plan 工具——模型在多步任务开始前提出计划（目标/步骤/预计命令/路径范围），
  * 宿主确定性校验后转计划卡；批准后注册任务信封（executePlan 由 serve 接线 ApprovalEnvelopes.register）。
  * 校验（fail-closed，不信任模型自述）：expectedCommands 逐条结构化风险判定——删除类/网络外发类
@@ -366,6 +419,9 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		// 审批模式管理员升级为审批版（变更类提交审批卡，宿主生成完整命令行，批准后由既有
 		// 审批执行链执行、结局回注续跑——不是工具直跑，passthrough 旁路已封死）。
 		if (privileged) tools.push(createOrcaExecTool({ config }));
+		// BRD-052 R6：ease_exec 会话级注入——privileged 恒得只读版（变更类 fail-closed）；
+		// 审批模式管理员升级为审批版（变更类提交审批卡 + R6 变更注记 + R7 答复信封命中）。
+		if (privileged) tools.push(createEaseExecTool({ config }));
 		if (privileged && approvalGate && config.approvalMode === "admin") {
 			const roIdx = tools.findIndex((t) => t.name === "orca_exec");
 			const gated = createOrcaExecTool({
@@ -387,6 +443,19 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			});
 			if (roIdx >= 0) tools[roIdx] = gated;
 			else tools.push(gated);
+			// BRD-052 R6/R7：ease_exec 审批版替换只读版（变更注记 + 答复信封命中同缝）。
+			const easeIdx = tools.findIndex((t) => t.name === "ease_exec");
+			const easeGated = createEaseExecTool({
+				config,
+				approval: (commandLine, why) => approvalGate.request(gateMeta, `#!/bin/bash\n${commandLine}\n`, { kind: "script", goal: why }),
+				onMutation: opts.easeMutationNote ? (mutation) => opts.easeMutationNote?.(mutation, opts.key) : undefined,
+				envelopeHit: opts.envelopes ? (family, sessionId) => {
+					const hit = opts.envelopes!.allowsEase(opts.key, family, sessionId);
+					return hit ? { goal: hit.goal, hits: hit.hits } : undefined;
+				} : undefined,
+			});
+			if (easeIdx >= 0) tools[easeIdx] = easeGated;
+			else tools.push(easeGated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
 			const skillWrapperHint = (script: string) => solidifiedWrapperHint(
@@ -623,6 +692,25 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 									paths: [],
 									workspaceRoot: workspace.root(),
 									envelopeKind: "orca",
+								},
+							});
+							return receipt;
+						},
+					}));
+					// BRD-052 R7：ease 答复计划信封入口（task answer/session answer 族钉单一 sessionId）。
+					tools.push(createProposeEaseAnswerTool({
+						registerApproval: async (plan) => {
+							const receipt = await approvalGate.request(gateMeta, plan.goal, {
+								kind: "plan",
+								goal: "ease 答复计划信封（BRD-052 R7）",
+								plan: {
+									goal: plan.goal,
+									steps: plan.steps,
+									expectedCommands: ["task answer", "session answer"],
+									paths: [],
+									workspaceRoot: workspace.root(),
+									envelopeKind: "ease",
+									easeSessionId: plan.sessionId,
 								},
 							});
 							return receipt;

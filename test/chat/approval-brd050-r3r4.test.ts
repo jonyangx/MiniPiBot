@@ -221,3 +221,46 @@ test("R4 未注入探针：现状行为不变（仅 TTL，不焚毁不续期）�
 		rmSync(ws, { recursive: true, force: true });
 	}
 });
+
+/* ---------------- BRD-052 R7：ease 答复信封 ---------------- */
+
+test("BRD-052 R7 registerEase/allowsEase：族+sessionId 严格钉面；错族/错会话不命中；voidEase/voidAll 生效；describe 展示", () => {
+	let now = 1_000_000;
+	const envelopes = new ApprovalEnvelopes({ now: () => now });
+	const env = envelopes.registerEase("bot:u:ease1", { goal: "回答场景澄清并精修", sessionId: "sess-abc-123" });
+	assert.ok(env, "ease 信封注册");
+	// 命中：族 + sessionId 严格相等
+	assert.ok(envelopes.allowsEase("bot:u:ease1", "task answer", "sess-abc-123"), "同族同会话命中");
+	assert.ok(envelopes.allowsEase("bot:u:ease1", "session answer", "sess-abc-123"), "session answer 族命中");
+	// 不命中：错族（高危族结构性排除）、错会话、其它 chatKey
+	assert.equal(envelopes.allowsEase("bot:u:ease1", "task create", "sess-abc-123"), undefined, "task create 不在答复族");
+	assert.equal(envelopes.allowsEase("bot:u:ease1", "task answer", "sess-other"), undefined, "错 sessionId 不命中");
+	assert.equal(envelopes.allowsEase("bot:u:other", "task answer", "sess-abc-123"), undefined, "其它 chatKey 不命中");
+	// describe 展示 ease 信封（钉面 sessionId）
+	const d = envelopes.describe("bot:u:ease1") ?? "";
+	assert.ok(d.includes("Ease"), `describe 展示 ease 信封: ${d}`);
+	// voidEase：显式作废（/stop 等价面）
+	envelopes.voidEase("bot:u:ease1");
+	assert.equal(envelopes.allowsEase("bot:u:ease1", "task answer", "sess-abc-123"), undefined, "voidEase 后不命中");
+	// voidAll 同时作废 ease 信封（重新注册后）
+	const env2 = envelopes.registerEase("bot:u:ease1", { goal: "再次答复", sessionId: "sess-abc-123" });
+	assert.ok(env2);
+	envelopes.voidAll();
+	assert.equal(envelopes.allowsEase("bot:u:ease1", "task answer", "sess-abc-123"), undefined, "voidAll 覆盖 ease 信封");
+});
+
+test("BRD-052 R7 ease 信封命中上限：第 51 次失效回退逐条审批；TTL 过期不命中", () => {
+	let now = 1_000_000;
+	const envelopes = new ApprovalEnvelopes({ now: () => now });
+	envelopes.registerEase("bot:u:ease2", { goal: "长会话答复", sessionId: "sess-long" });
+	for (let i = 0; i < MAX_ENVELOPE_HITS; i++) {
+		assert.ok(envelopes.allowsEase("bot:u:ease2", "task answer", "sess-long"), `第 ${i + 1} 次命中`);
+	}
+	assert.equal(envelopes.allowsEase("bot:u:ease2", "task answer", "sess-long"), undefined, "第 51 次失效");
+	assert.match(envelopes.describe("bot:u:ease2") ?? "", /已达 50 次自动放行上限/, "上限说明进 describe");
+	// TTL 过期（30min 缺省）
+	now += 31 * 60_000;
+	envelopes.registerEase("bot:u:ease3", { goal: "短期答复", sessionId: "sess-ttl" });
+	now += 31 * 60_000;
+	assert.equal(envelopes.allowsEase("bot:u:ease3", "task answer", "sess-ttl"), undefined, "TTL 过期不命中");
+});

@@ -41,6 +41,12 @@ const CLI_TIMEOUT_MS = 30_000;
 export const CAPABILITY_PROBE_EVERY_N_TICKS = 10;
 /** 登录提醒卡推送重试上限（超限放弃本轮失效期，防毒丸；恢复 healthy 后复位重算）。 */
 const MAX_LOGIN_NOTIFY_RETRIES = 3;
+/** [R6] task create 发现窗口：注记后窗口内 tick 经 session list 差分注册新会话（审批延迟覆盖）。 */
+export const EASE_DISCOVERY_WINDOW_MS = 30 * 60_000;
+/** [R6] 停滞探测阈值：跟踪会话 ≥6h 无任何新消息 → 僵尸卡（每会话一次，新消息复位；不自动取消）。 */
+export const EASE_ZOMBIE_STALL_MS = 6 * 60 * 60_000;
+/** [R6] 会话基线账本上限（FIFO——发现窗口差分的「已知集」，防无界增长）。 */
+const SEEN_SESSIONS_CAP = 256;
 
 /** 能力探针结果（agent-context 现读解析）。 */
 export interface EaseCapability {
@@ -68,12 +74,24 @@ export interface EaseBridgeState {
 	/** 登录提醒已推（同一失效期一次；healthy 复位）。 */
 	loginNotified?: boolean;
 	loginNotifyFails?: number;
-	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
-	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string }>;
+	/** 登记的跟踪会话（手工登记 + P1 ease_exec 注记/发现窗口注册；events 档差量拉取）。 */
+	sessions?: Array<{
+		sessionId: string;
+		chatKey?: string;
+		registeredAt: string;
+		/** [R6] 最后一次观察到新消息的时刻（停滞探测基准；缺省回退 registeredAt）。 */
+		lastEventAt?: string;
+		/** [R6] 僵尸卡已推（≥6h 无新消息；新消息复位）。 */
+		zombieNotified?: boolean;
+	}>;
 	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
 	cursors?: Record<string, number>;
 	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
 	seenEvents?: Record<string, string>;
+	/** [R6] task create 发现窗口（30min；窗口内 tick 经 session list 差分注册新会话）。 */
+	pendingDiscoveries?: Array<{ chatKey?: string; at: string }>;
+	/** [R6] 会话基线账本（FIFO ≤256——发现窗口差分的「已知集」；旧会话入账不跟踪）。 */
+	seenSessions?: string[];
 	capability?: EaseCapability;
 	diag?: EaseBridgeDiag;
 }
@@ -101,8 +119,13 @@ export interface EaseBridgeHandle {
 	tickNow(): Promise<void>;
 	/** 读时对账（去抖合并；fire-and-forget）。 */
 	readSync(): Promise<void>;
-	/** 手工登记跟踪会话（P0 面；message 通道待 EM-084 P0 启用）。 */
+	/** 手工登记跟踪会话（P0 面；events 档差量拉取）。 */
 	noteSession(sessionId: string, chatKey?: string): void;
+	/**
+	 * [BRD-052 R6] ease_exec 变更注记：`task-create` → 开 30min 发现窗口（差分注册新会话
+	 * 并触发即时核查拍）；`session-note:<sessionId>` → 直接登记跟踪该会话。
+	 */
+	noteMutation(mutation: string, chatKey?: string): void;
 }
 
 function emptyState(): EaseBridgeState {
@@ -112,9 +135,16 @@ function emptyState(): EaseBridgeState {
 export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 	const doc = readBridgeJson<Partial<EaseBridgeState>>(stateDir, STATE_FILE, emptyState());
 	const sessions = Array.isArray(doc.sessions)
-		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string } =>
+		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; lastEventAt?: string; zombieNotified?: boolean } =>
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
 		: [];
+	const pendingDiscoveries = Array.isArray(doc.pendingDiscoveries)
+		? doc.pendingDiscoveries.filter((p): p is { chatKey?: string; at: string } =>
+			!!p && typeof p === "object" && typeof p.at === "string")
+		: undefined;
+	const seenSessions = Array.isArray(doc.seenSessions)
+		? doc.seenSessions.filter((s): s is string => typeof s === "string" && s.length > 0).slice(-SEEN_SESSIONS_CAP)
+		: undefined;
 	const capability = doc.capability && typeof doc.capability === "object"
 		? { schemaVersion: typeof doc.capability.schemaVersion === "number" ? doc.capability.schemaVersion : undefined, cursorMode: doc.capability.cursorMode === true, checkedAt: typeof doc.capability.checkedAt === "string" ? doc.capability.checkedAt : "" }
 		: undefined;
@@ -135,6 +165,10 @@ export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 		loginNotified: doc.loginNotified === true,
 		loginNotifyFails: typeof doc.loginNotifyFails === "number" && doc.loginNotifyFails >= 0 ? Math.floor(doc.loginNotifyFails) : undefined,
 		sessions,
+		cursors: doc.cursors && typeof doc.cursors === "object" ? doc.cursors : undefined,
+		seenEvents: doc.seenEvents && typeof doc.seenEvents === "object" ? doc.seenEvents : undefined,
+		pendingDiscoveries,
+		seenSessions,
 		capability,
 		diag,
 	};
@@ -251,6 +285,10 @@ export function renderLoginNotifyCard(easeState: string, message: string, schema
 function clipLine(text: string, max: number): string {
 	const flat = text.replace(/\s+/g, " ").trim();
 	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+function nowIso(): string {
+	return new Date().toISOString();
 }
 
 export function startEaseBridge(opts: {
@@ -372,6 +410,10 @@ export function startEaseBridge(opts: {
 				}
 				// [BRD-052 R2/R3 events 档] healthy 且 cursorMode 且有跟踪会话 → 差量拉取＋分类推送。
 				await drainTrackedSessions();
+				// [BRD-052 R6] 发现窗口核查（task create 注记 → 差分注册新会话）。
+				await sweepDiscovery();
+				// [BRD-052 R6] 停滞探测（≥6h 无新消息僵尸卡，每会话一次）。
+				await checkStalledSessions();
 				return;
 			}
 			if (easeState === "recovering") {
@@ -390,6 +432,30 @@ export function startEaseBridge(opts: {
 		} catch (err) {
 			log.warn("[ease-bridge] tick 异常:", (err as Error).message);
 		}
+	};
+
+	/**
+	 * 会话登记内部实现（手工 noteSession 与 R6 发现窗口/注记共用）：
+	 * - fresh（发现窗口注册的新会话）：cursor=0——首拍即全量拉取分类推送（会话为本 bot
+	 *   刚派工创建，事件自创建起都该推；存量手工登记不回放历史，首拍只建基线）；
+	 * - 重复登记 = 刷新位置与 registeredAt（既有语义，保留）。
+	 */
+	const noteSessionInternal = (sessionId: string, chatKey?: string, opts?: { fresh?: boolean }): void => {
+		const clean = sessionId.trim();
+		if (!clean || clean.length > 128) return;
+		const list = state.sessions ?? (state.sessions = []);
+		const existing = list.findIndex((s) => s.sessionId === clean);
+		if (existing >= 0) list.splice(existing, 1);
+		list.push({
+			sessionId: clean,
+			...(chatKey ? { chatKey } : {}),
+			registeredAt: nowIso(),
+		});
+		if (opts?.fresh) {
+			(state.cursors ?? (state.cursors = {}))[clean] = 0;
+		}
+		while (list.length > 64) list.shift();
+		writeState();
 	};
 
 	/**
@@ -423,7 +489,6 @@ export function startEaseBridge(opts: {
 					}
 					continue;
 				}
-				const pushTargets = entry.chatKey ? undefined : undefined; // 推送目标经 notifyChatid 全局（会话级定向后续期）
 				for (const message of messages) {
 					const kind = classifyEaseMessage(message);
 					if (!kind) continue;
@@ -438,6 +503,15 @@ export function startEaseBridge(opts: {
 				if (typeof lastSeq === "number" && lastSeq > cursor) {
 					state.cursors![sessionId] = lastSeq;
 					stateDirty = true;
+				}
+				// [R6] 停滞探测记账：观察到新消息 → 推进 lastEventAt 并复位僵尸标记。
+				if (messages.length > 0) {
+					const live = (state.sessions ?? []).find((s) => s.sessionId === sessionId);
+					if (live && (live.lastEventAt !== nowIso() || live.zombieNotified)) {
+						live.lastEventAt = nowIso();
+						live.zombieNotified = false;
+						stateDirty = true;
+					}
 				}
 				// 终态即停：terminal 出现即注销跟踪。
 				if (messages.some((m) => classifyEaseMessage(m) === "terminal")) {
@@ -457,6 +531,106 @@ export function startEaseBridge(opts: {
 			stateDirty = true;
 		}
 		if (stateDirty) writeState();
+	};
+
+	/**
+	 * [BRD-052 R6] 停滞探测（events 档专属——legacy 档无消息面，无法区分「安静任务」与
+	 * 「停滞任务」，静默不猜）：跟踪会话 ≥EASE_ZOMBIE_STALL_MS 无任何新消息 → 僵尸卡
+	 * （每会话一次；新消息复位；不自动代答不自动取消——BRD-052 红线）。
+	 */
+	const checkStalledSessions = async (): Promise<void> => {
+		if (!state.capability?.cursorMode) return;
+		const now = Date.now();
+		let marked = false;
+		for (const entry of state.sessions ?? []) {
+			const base = Date.parse(entry.lastEventAt ?? entry.registeredAt);
+			if (!Number.isFinite(base) || now - base < EASE_ZOMBIE_STALL_MS || entry.zombieNotified) continue;
+			entry.zombieNotified = true;
+			marked = true;
+			try {
+				const hours = Math.round((now - base) / 3600_000);
+				await pushCard(`${ICON.warn} **${channelTag("ease")} 任务长时间无进展**（会话 ${entry.sessionId.slice(0, 8)}，约 ${hours} 小时无新消息）\n可能已停滞或终态事件缺失。可用「task watch」盯守或「task-summary」查全局；桥不会自动代答或取消——需要处理请在对话中让 bot 执行（task answer 走审批）。`);
+				log.info("[ease-bridge] 僵尸卡已推（每会话一次）", { sessionId: entry.sessionId.slice(0, 8), hours });
+			} catch (err) {
+				log.debug("[ease-bridge] 僵尸卡推送失败（下轮停滞检查不再重推——标记已落）:", (err as Error).message);
+			}
+		}
+		if (marked) writeState();
+	};
+
+	/**
+	 * [BRD-052 R6] 发现窗口核查（cursorMode 前置）：窗口内 tick 经 `session list --json`
+	 * 差分——新会话（不在 seenSessions 基线、未跟踪）→ 注册跟踪（fresh：cursor=0，
+	 * 自注册起全量推送事件）；旧会话入基线账本不跟踪。首拍（seenSessions 未建）只建
+	 * 基线不注册（不消耗窗口——注记触发的核查拍先于审批执行，此时新会话尚未创建）。
+	 */
+	const sweepDiscovery = async (): Promise<void> => {
+		const cutoff = Date.now() - EASE_DISCOVERY_WINDOW_MS;
+		const live = (state.pendingDiscoveries ?? []).filter((p) => Date.parse(p.at) >= cutoff);
+		if (!live.length) {
+			if (state.pendingDiscoveries?.length) {
+				state.pendingDiscoveries = undefined;
+				writeState();
+			}
+			return;
+		}
+		if (!state.capability?.cursorMode) return; // legacy 档无差量面，窗口保持待 events 档激活
+		try {
+			const res = await run(["-o", "json", "session", "list", "--json"]);
+			if (!res.ok || !res.json) return; // fail-open：窗口未消耗，下轮重试
+			const rows = extractSessionRows(res.json);
+			if (rows === undefined) return; // 形态不识别不猜（不消耗窗口）
+			const seen = state.seenSessions ?? (state.seenSessions = []);
+			let stateDirty = false;
+			let baselining = false;
+			for (const id of rows) {
+				if (seen.includes(id)) continue;
+				if ((state.sessions ?? []).some((s) => s.sessionId === id)) {
+					seen.push(id);
+					stateDirty = true;
+					continue;
+				}
+				if (!baselining && seen.length === 0) {
+					// 基线首拍：账本为空时本拍只入账不注册（注记核查拍早于审批执行——
+					// 本拍见到的都是存量会话）。窗口不消耗，下拍起差分生效。
+					baselining = true;
+				}
+				if (baselining) {
+					seen.push(id);
+					stateDirty = true;
+					continue;
+				}
+				// 新会话 → 注册跟踪（fresh：cursor=0 自注册起全量推送）。
+				noteSessionInternal(id, live[0]?.chatKey, { fresh: true });
+				seen.push(id);
+				stateDirty = true;
+				log.info("[ease-bridge] 发现窗口注册新会话跟踪", { sessionId: id.slice(0, 8) });
+			}
+			while (seen.length > SEEN_SESSIONS_CAP) seen.shift();
+			state.pendingDiscoveries = live;
+			if (stateDirty) writeState();
+		} catch (err) {
+			log.debug("[ease-bridge] 发现窗口核查异常（fail-open 下轮重试）:", (err as Error).message);
+		}
+	};
+
+	/** session list --json 行提取（防御式：数组在顶层或常见包裹键下；不识别返回 undefined 不猜）。 */
+	const extractSessionRows = (json: Record<string, unknown>): string[] | undefined => {
+		const candidates = [
+			json.sessions,
+			json.data,
+			json.items,
+			json.list,
+			Array.isArray(json) ? json : undefined,
+		];
+		const rows = candidates.find((c) => Array.isArray(c)) as Array<Record<string, unknown>> | undefined;
+		if (!rows) return undefined;
+		const ids: string[] = [];
+		for (const row of rows) {
+			const id = row?.sessionId ?? row?.session_id ?? row?.id;
+			if (typeof id === "string" && id.length > 0 && id.length <= 128) ids.push(id);
+		}
+		return ids;
 	};
 
 	/** [BRD-052 R3] 事件卡渲染（markdown 纪律与登录卡同源；失败重试有界沿 pushCard 链）。 */
@@ -500,14 +674,31 @@ export function startEaseBridge(opts: {
 			return poller.readSync();
 		},
 		noteSession(sessionId: string, chatKey?: string): void {
-			const clean = sessionId.trim();
-			if (!clean || clean.length > 128) return;
-			const list = state.sessions ?? (state.sessions = []);
-			const existing = list.findIndex((s) => s.sessionId === clean);
-			if (existing >= 0) list.splice(existing, 1);
-			list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), registeredAt: new Date().toISOString() });
-			while (list.length > 64) list.shift();
-			writeState();
+			noteSessionInternal(sessionId, chatKey);
+		},
+		/**
+		 * [BRD-052 R6] ease_exec 变更注记：
+		 * - `task-create` → 开 30min 发现窗口（记录发起 chatKey 供注册归属）＋触发即时核查拍
+		 *   （首拍为 seenSessions 基线；审批执行后的后续拍差分注册新会话）；
+		 * - `session-note:<id>` → 直接登记跟踪（session send/answer 的显式目标会话）。
+		 */
+		noteMutation(mutation: string, chatKey?: string): void {
+			if (pollerStopped.value) return;
+			if (mutation === "task-create") {
+				const list = state.pendingDiscoveries ?? (state.pendingDiscoveries = []);
+				const cutoff = Date.now() - EASE_DISCOVERY_WINDOW_MS;
+				const kept = list.filter((p) => Date.parse(p.at) >= cutoff);
+				kept.push({ ...(chatKey ? { chatKey } : {}), at: nowIso() });
+				while (kept.length > 4) kept.shift();
+				state.pendingDiscoveries = kept;
+				writeState();
+				log.info("[ease-bridge] task create 注记——发现窗口已开", { chatKey: chatKey?.slice(0, 24) ?? "" });
+				void poller.tickNow().catch(() => {});
+				return;
+			}
+			if (mutation.startsWith("session-note:")) {
+				noteSessionInternal(mutation.slice("session-note:".length), chatKey);
+			}
 		},
 	};
 }

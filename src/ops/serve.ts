@@ -485,6 +485,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		memoryCandidates, memoryHistory, sessionIndex, lastTrust, toolset, clarify,
 		steerBuffer,
 		codingTracker, codingPush, taskNotify, orcaBridge, orcaPreflightAsk, workflowManager,
+		easeBridge,
 		gatewayStatusLine: () => gatewayHandle?.statusLine() ?? "未启用",
 		// UC-010（001-trash-mechanism）：/status Trash 行——trashStats 聚合（API-009）+
 		// formatTrashStatus 单源文案；serve 恒注入，关闭态恒显示（BR-020）。
