@@ -75,7 +75,7 @@ export interface EaseBridgeState {
 	loginNotified?: boolean;
 	loginNotifyFails?: number;
 	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
-	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string }>;
+	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string }>;
 	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
 	cursors?: Record<string, number>;
 	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
@@ -123,7 +123,7 @@ function emptyState(): EaseBridgeState {
 export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 	const doc = readBridgeJson<Partial<EaseBridgeState>>(stateDir, STATE_FILE, emptyState());
 	const sessions = Array.isArray(doc.sessions)
-		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string } =>
+		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string; cardedAt?: string } =>
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
 			.map((s) => ({ ...s, ...(typeof (s as { label?: unknown }).label === "string" && (s as { label?: unknown }).label ? {} : { label: undefined }) }))
 		: [];
@@ -552,18 +552,24 @@ export function startEaseBridge(opts: {
 					return rowCache;
 				};
 				const labelFor = async (): Promise<string | undefined> => (await rowFor())?.label ?? entry.label;
+				// [注册状态卡]（orca「任务进行中」同款）：登记后首拍推现态卡——消「注册后
+				// 静默期」＋管线活性回执。触发＝登记晚于上次发卡（unwatch 后重登记同发，游标
+				// 已在也发——首版只挂在基线分支漏重登记场景，实发 22:13 重盯守无卡）；行反查
+				// 命中才发（无行＝无现态可报，陈旧幽灵盯守不发）；发卡记 cardedAt 防重，
+				// 反查暂失败下拍自愈重试。
+				const row = await rowFor();
+				if (row && entry.registeredAt > (entry.cardedAt ?? "")) {
+					const ident = row.label ? `任务 ${row.label}` : `会话 ${sessionId.slice(0, 8)}`;
+					await pushCard(`${ICON.info} **${channelTag("ease")} 盯守生效**（${ident}）\n状态：${row.status ?? "未知"}｜游标基线已建——此后受理/进展/受阻/终态自动推送，历史不回放。`);
+					entry.cardedAt = new Date().toISOString();
+					stateDirty = true;
+				}
 				if (cursor === undefined) {
 					// 首拍建基线：只记游标不推历史（重启后游标丢失同口径）。
 					if (nextCursor !== undefined) {
 						(state.cursors ?? (state.cursors = {}))[sessionId] = nextCursor;
 						stateDirty = true;
 					}
-					// [注册状态卡]（orca「任务进行中」同款）：基线建成即推当前态——消「注册后
-					// 静默期」＋管线活性回执（消息查询已成功＝登录/命令面通，本卡必达）。
-					const row = await rowFor();
-					const baseLabel = row?.label ?? entry.label;
-					const ident = baseLabel ? `任务 ${baseLabel}` : `会话 ${sessionId.slice(0, 8)}`;
-					await pushCard(`${ICON.info} **${channelTag("ease")} 盯守生效**（${ident}）\n状态：${row?.status ?? "未知"}｜游标基线已建——此后受理/进展/受阻/终态自动推送，历史不回放。`);
 					continue;
 				}
 				for (const message of messages) {
