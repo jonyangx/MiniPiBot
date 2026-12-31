@@ -96,6 +96,8 @@ export type EaseServiceState = "healthy" | "recovering" | "unreachable";
 /** [执行中心跳卡] 长执行阶段服务端只发心跳（核对时间戳推进）——按会话 10 分钟节流转推
  * 「执行中」平安卡（orca「任务进行中」同款慢节奏）；窗口锚定 max(登记, 上次发卡)。 */
 const HEARTBEAT_CARD_INTERVAL_MS = 10 * 60 * 1000;
+/** A1 终态集（watch-events A1 帧判定同口径）：completed/failed/cancelled/paused。 */
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "paused"]);
 
 export function classifyEaseStatus(row: EaseStatusRow): { state: EaseServiceState | "unknown"; message: string } {
 	const state = (row.state ?? "").toLowerCase();
@@ -494,12 +496,19 @@ export function startEaseBridge(opts: {
 		if (!clean || clean.length > 128) return;
 		const list = state.sessions ?? (state.sessions = []);
 		const existing = list.findIndex((s) => s.sessionId === clean);
-		const prev = existing >= 0 ? list[existing] : undefined;
-		if (existing >= 0) list.splice(existing, 1);
-		// 重登（如按原 sessionId 再 watch）不带 label 时沿用存量——陈旧会话身份不丢。
-		// 显式 watch（auto=false）覆盖自动登记标记（人工意图优先）。
-		const effectiveLabel = label ?? prev?.label;
-		list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), ...(effectiveLabel ? { label: effectiveLabel } : {}), ...(auto ? { auto: true } : {}), registeredAt: new Date().toISOString() });
+		// 重登不带 label 时沿用存量——陈旧会话身份不丢；显式 watch（auto=false）覆盖自动标记。
+		const effectiveLabel = label ?? (existing >= 0 ? list[existing]!.label : undefined);
+		if (existing >= 0) {
+			// [F8] 原地更新（保留对象引用）——drain 在途快照持有的 entry 级记账（cardedAt/
+			// hbCardAt/hbSeen/acceptedLabel）挂在同一对象上，splice+push 换新对象会丢在途变异。
+			const e = list[existing]!;
+			if (chatKey) e.chatKey = chatKey;
+			if (effectiveLabel) e.label = effectiveLabel;
+			if (auto) e.auto = true; else delete e.auto;
+			e.registeredAt = new Date().toISOString();
+		} else {
+			list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), ...(effectiveLabel ? { label: effectiveLabel } : {}), ...(auto ? { auto: true } : {}), registeredAt: new Date().toISOString() });
+		}
 		while (list.length > 64) list.shift();
 		writeState();
 	};
@@ -513,7 +522,8 @@ export function startEaseBridge(opts: {
 			const res = await run(["task", "list", "--json"]);
 			if (!res.ok || !res.json) return undefined;
 			const rows = Array.isArray(res.json) ? res.json : Array.isArray((res.json as { tasks?: unknown }).tasks) ? (res.json as { tasks: unknown[] }).tasks : undefined;
-			return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : undefined;
+			// F5：非对象行过滤（同 listEaseTasks）——脏行在分组/反查处抛 TypeError 会饿死整拍 drain。
+			return Array.isArray(rows) ? rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object") : undefined;
 		} catch {
 			return undefined;
 		}
@@ -523,9 +533,15 @@ export function startEaseBridge(opts: {
 	const rowFromRows = (rows: Array<Record<string, unknown>> | undefined, sessionId: string): { label?: string; status?: string } | undefined => {
 		if (!Array.isArray(rows)) return undefined;
 		const hits = rows.filter((r) => typeof r.sessionId === "string" && r.sessionId === sessionId);
-		if (hits.length !== 1) return undefined;
-		const label = hits[0]!.code ?? hits[0]!.id;
-		const status = hits[0]!.status;
+		if (hits.length === 0) return undefined;
+		// [F3] 多行（跨任务轮复用：旧终态行＋新活跃行）取活跃（非终态）行——label 跟随当前
+		// 任务轮；全终态多行不臆断（undefined→label 沿用存量）。
+		const picked = hits.length === 1
+			? hits[0]!
+			: (hits.find((r) => !(typeof r.status === "string" && TERMINAL_STATUSES.has(r.status.toLowerCase()))) ?? undefined);
+		if (!picked) return undefined;
+		const label = picked.code ?? picked.id;
+		const status = picked.status;
 		return {
 			...(typeof label === "string" && label.trim() ? { label: label.trim() } : {}),
 			...(typeof status === "string" && status ? { status } : {}),
@@ -550,37 +566,41 @@ export function startEaseBridge(opts: {
 		if (!state.capability?.cursorMode) return;
 		const messagesCommand = state.capability.messagesCommand ?? "task";
 		let stateDirty = false;
-		// [自动登记] task list 单次拉取共享本拍（行反查/自动登记同源）：活跃行（带 sessionId 且
-		// status 非终态）未登记即自动登记（auto=true 静默——无基线卡，事件/心跳卡随里程碑自然
-		// 流动），不再依赖人工 /ease watch。终态即停事件照常注销；漏网由 auto-prune 兜底
-		// （auto 项 status 落终态即注销；行缺失不 prune——task list 分页下缺失≠不存在，防误删）。
+		// [自动登记] task list 单次拉取共享本拍（行反查/自动登记同源）：按 sessionId 分组——
+		// 组内有活跃（非终态）行且未登记即自动登记（auto=true 静默，label 取活跃行 code）；
+		// 同 sessionId 多行（跨任务轮复用）套用唯一命中纪律——活跃行在则登记其 label，不翻拍。
+		// 60 上限保护（F4）：逼近 64 上限停止自动登记，防 auto 洪泛逐出手工 watch。
+		// 终态即停事件照常注销（drain 内）；漏网由 auto-prune 兜底——prune 在 drain **之后**
+		// 执行且仅对该会话本拍消息拉取成功者生效（F1：先 prune 会吞终态卡；拉取失败跳过
+		// prune 下拍自愈）；组内全部行终态才 prune；行缺失不 prune（分页下缺失≠不存在）。
 		const taskRows = await fetchTaskRows();
+		const rowsBySession = new Map<string, Array<Record<string, unknown>>>();
 		if (taskRows) {
-			const terminalStatus = new Set(["completed", "failed", "cancelled", "paused"]);
-			const trackedIds = new Set((state.sessions ?? []).map((s) => s.sessionId));
 			for (const row of taskRows) {
 				const sessionId = typeof row.sessionId === "string" ? row.sessionId : undefined;
-				if (!sessionId || trackedIds.has(sessionId)) continue;
-				const status = typeof row.status === "string" ? row.status.toLowerCase() : "";
-				if (!status || terminalStatus.has(status)) continue;
-				const label = typeof row.code === "string" && row.code ? row.code : typeof row.id === "string" && row.id ? row.id : undefined;
+				if (!sessionId) continue;
+				const group = rowsBySession.get(sessionId) ?? [];
+				group.push(row);
+				rowsBySession.set(sessionId, group);
+			}
+			const terminalStatus = new Set(["completed", "failed", "cancelled", "paused"]);
+			const trackedIds = new Set((state.sessions ?? []).map((s) => s.sessionId));
+			for (const [sessionId, group] of rowsBySession) {
+				if (trackedIds.has(sessionId)) continue;
+				const activeRow = group.find((r) => !(typeof r.status === "string" && terminalStatus.has(r.status.toLowerCase())));
+				if (!activeRow) continue;
+				if ((state.sessions?.length ?? 0) >= 60) {
+					log.info("[ease-bridge] 登记表逼近上限，暂停自动登记（保手工 watch）", { count: state.sessions?.length ?? 0 });
+					break;
+				}
+				const label = typeof activeRow.code === "string" && activeRow.code ? activeRow.code : typeof activeRow.id === "string" && activeRow.id ? activeRow.id : undefined;
 				registerSession(sessionId, undefined, label, true);
 				stateDirty = true;
 				log.info("[ease-bridge] 自动登记活跃任务", { sessionId: sessionId.slice(0, 8), ...(label ? { label } : {}) });
 			}
-			for (const entry of state.sessions ?? []) {
-				if (!entry.auto) continue;
-				const row = taskRows.find((r) => r.sessionId === entry.sessionId);
-				const status = typeof row?.status === "string" ? row.status.toLowerCase() : "";
-				if (row && terminalStatus.has(status)) {
-					state.sessions = (state.sessions ?? []).filter((s) => s.sessionId !== entry.sessionId);
-					delete state.cursors?.[entry.sessionId];
-					stateDirty = true;
-					log.info("[ease-bridge] 自动登记任务终态，跟踪注销", { sessionId: entry.sessionId.slice(0, 8), ...(entry.label ? { label: entry.label } : {}) });
-				}
-			}
 		}
 		const tracked = state.sessions ?? [];
+		const fetchedThisTick = new Set<string>(); // F1：本拍消息拉取成功的会话（prune 前置条件）
 		if (tracked.length === 0) {
 			if (stateDirty) writeState();
 			return;
@@ -593,6 +613,7 @@ export function startEaseBridge(opts: {
 					...(cursor !== undefined ? ["--since", String(cursor)] : [])];
 				const res = await run(args);
 				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
+				fetchedThisTick.add(sessionId); // F1：拉取成功才可 prune（失败跳过下拍自愈，不吞终态卡）
 				const messages = res.json.messages as EaseSessionMessage[];
 				const nextCursor = nextEaseMessagesCursor(res.json);
 				// [会话 id→任务 id] 事件卡身份＋[注册状态卡] 现态数据源：本拍共享 taskRows 反查
@@ -632,7 +653,6 @@ export function startEaseBridge(opts: {
 				}
 				// [定时节流播报] 心跳批内先聚合：计数＋留末条，循环外统一判窗（同批多心跳
 				// 一次播报——首条即推会吞掉同批余量，实发测试钉住）。
-				let hbBatchCount = 0;
 				let lastHeartbeat: EaseSessionMessage | undefined;
 				for (const message of messages) {
 					// [执行中心跳卡] 长执行阶段唯一信号＝心跳（核对时间戳推进）——静默数小时＝
@@ -640,7 +660,6 @@ export function startEaseBridge(opts: {
 					// ——紧随登记/基线卡不近重复；终态/受理/受阻事件不走节流。
 					if (message.type === "progress" && message.subtype === "heartbeat") {
 						entry.hbSeen = (typeof entry.hbSeen === "number" ? entry.hbSeen : 0) + 1;
-						hbBatchCount += 1;
 						lastHeartbeat = message;
 						stateDirty = true; // 计数变更落盘（聚合跨重启不丢——静默心跳入账不丢的保障）
 						continue;
@@ -651,17 +670,18 @@ export function startEaseBridge(opts: {
 					// [受理去重] 核对循环每轮重发「任务已受理」coordination——受理是每任务一次的
 					// 里程碑：当前任务已报过即静默（label 变更＝新任务轮，可再报）。实发频率过高
 					// 用户反馈（2026-12-31 22:5x）。
-					if (kind === "accepted" && (entry.acceptedLabel ?? "") === (entry.label ?? "")) continue;
-					if (kind === "accepted") {
-						entry.acceptedLabel = entry.label ?? "";
-						stateDirty = true;
-					}
+					// [F2 修正] 身份＝label ?? sessionId（评审复现：双 undefined 归一 "" 致无 label
+					// 会话首次受理被永久静默——受理确认恰是这类会话唯一可达的里程碑）。
+					const accIdentity = entry.label ?? entry.sessionId;
+					if (kind === "accepted" && entry.acceptedLabel === accIdentity) continue;
 					const messageId = message.id ?? `${sessionId}:${message.seq ?? "?"}`;
 					const fingerprint = easeEventFingerprint(sessionId, (message.content ?? "").slice(0, 200));
 					if (state.seenEvents?.[messageId] === fingerprint) continue;
 					((state.seenEvents ?? (state.seenEvents = {}))[messageId] = fingerprint);
 					stateDirty = true;
+					const isAccepted = kind === "accepted";
 					await pushEaseEventCard(kind, message, sessionId, await labelFor());
+					if (isAccepted) { entry.acceptedLabel = accIdentity; stateDirty = true; } // F7：推送成功后才记账（失败下拍重发）
 				}
 				// [定时节流播报] 聚合判窗（本批心跳计满入账后统一判定）：到点推「执行中」
 				// 平安摘要（期间 N 次核对＝跨批累计），重置计数＋hbCardAt 记账。
@@ -674,11 +694,12 @@ export function startEaseBridge(opts: {
 					if (Date.now() - last >= HEARTBEAT_CARD_INTERVAL_MS) {
 						const label = await labelFor();
 						const ident = label ? `任务 ${label}` : `会话 ${sessionId.slice(0, 8)}`;
-						entry.hbCardAt = new Date().toISOString();
 						const seen = entry.hbSeen ?? 1;
+						// F7：记账移到推送成功后——失败保留计数/窗口，下拍自愈重发（与基线卡同口径）。
+						await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((lastHeartbeat.content ?? "").trim()), 160)}${seen > 1 ? `\n期间 ${seen} 次核对` : ""}\n（执行期约 10 分钟聚合播报一次；受理/受阻/终态随时推）`);
+						entry.hbCardAt = new Date().toISOString();
 						entry.hbSeen = 0;
 						stateDirty = true;
-						await pushCard(`${ICON.info} **${channelTag("ease")} 执行中**（${ident}）\n${clipLine(redactText((lastHeartbeat.content ?? "").trim()), 160)}${seen > 1 ? `\n期间 ${seen} 次核对` : ""}\n（执行期约 10 分钟聚合播报一次；受理/受阻/终态随时推）`);
 					}
 				}
 				if (nextCursor !== undefined && nextCursor > cursor) {
@@ -694,6 +715,24 @@ export function startEaseBridge(opts: {
 				}
 			} catch (err) {
 				log.debug("[ease-bridge] 差量拉取异常（单会话隔离）:", (err as Error).message);
+			}
+		}
+		// [auto-prune 兜底]（F1：移到 drain 之后——先 prune 会吞终态卡，实测复现）；仅对
+		// 本拍消息拉取成功的 auto 项生效（失败=下拍自愈）；组内全部行终态才注销（行缺失
+		// 不 prune——分页防误删）；终态事件路径已在 drain 内注销，此处为漏网兜底。
+		{
+			const terminalStatus = new Set(["completed", "failed", "cancelled", "paused"]);
+			for (const entry of state.sessions ?? []) {
+				if (!entry.auto || !fetchedThisTick.has(entry.sessionId)) continue;
+				const group = rowsBySession.get(entry.sessionId);
+				if (!group || group.length === 0) continue;
+				const allTerminal = group.every((r) => typeof r.status === "string" && terminalStatus.has(r.status.toLowerCase()));
+				if (allTerminal) {
+					state.sessions = (state.sessions ?? []).filter((s) => s.sessionId !== entry.sessionId);
+					delete state.cursors?.[entry.sessionId];
+					stateDirty = true;
+					log.info("[ease-bridge] 自动登记任务终态，跟踪注销", { sessionId: entry.sessionId.slice(0, 8), ...(entry.label ? { label: entry.label } : {}) });
+				}
 			}
 		}
 		// 去重账本有界（最近 200 条）。

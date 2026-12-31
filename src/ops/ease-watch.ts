@@ -53,16 +53,18 @@ export type EaseTargetResolution =
  * 推送）。多义/未命中明确报错不臆断（A:短引用归一纪律同源）。
  */
 export function resolveEaseTarget(rows: EaseTaskRow[], target: string): EaseTargetResolution {
-	const t = target.trim().toLowerCase();
+	const t = target.trim().toLowerCase().replace("：", ":"); // F6：全角冒号归一
 	// [A: 短引用] 尾位引用（endsWith）——前缀路径覆盖不了（任务 id 尾位≠首位）。唯一命中放行；
 	// 多义列出候选；未命中落统一报错（尾位缺位专属指引）。
 	if (t.startsWith("a:")) {
-		const tail = t.slice(2);
+		const tail = t.slice(2).trim(); // F6：尾位去空格（「A: 4f9a05」形）
 		if (!tail) return { ok: false, error: "A: 短引用缺尾位——task list 序号列形如 A:4f9a05（任务 id 尾位）。" };
 		const tailHits = rows.filter((r) => typeof r.id === "string" && r.id.toLowerCase().endsWith(tail));
 		if (tailHits.length === 1) {
 			const r = tailHits[0]!;
 			if (typeof r.sessionId === "string" && r.sessionId) return { ok: true, sessionId: r.sessionId, code: r.code, status: r.status };
+			// F6：唯一命中但行无会话——专属文案（原静默 fall-through 落「未找到」误导：任务明明命中）。
+			return { ok: false, error: `任务 ${r.code ?? r.id} 命中但无关联会话——该任务暂无可盯守的会话。` };
 		}
 		if (tailHits.length > 1) {
 			const codes = tailHits.slice(0, 5).map((r) => r.code ?? r.id ?? "?").join("、");

@@ -845,6 +845,7 @@ test("ease 桥：auto-prune（auto 项终态注销/manual 保留/行缺失保留
 			runner: fakeRunner({
 				status: { state: "healthy", message: "ok" },
 				contract: CONTRACT_SCHEMA4,
+				messages: () => ({ messages: [], nextAfterSeq: undefined }),
 				taskList: { tasks: [
 					{ sessionId: "sess-auto-done", code: "T-done", id: "id-done", status: "completed" },
 					{ sessionId: "sess-manual", code: "T-manual", id: "id-manual", status: "completed" },
@@ -951,4 +952,111 @@ test("ease 桥 events 档：受理卡每任务一次（重复核对语静默；�
 			assert.equal(pushed.length, 2, "持续重复静默");
 		},
 	);
+});
+
+/** [F1] auto-prune 后置：任务终态时先送终态卡再注销（prune 前置会吞终态卡——评审复现实证）；
+ * 拉取失败跳过 prune（下拍自愈）。 */
+test("ease 桥：终态卡先于 auto-prune 送达（prune 真兜底语义）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-f1-"));
+	try {
+		const now = new Date().toISOString();
+		writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify({
+			sessions: [{ sessionId: "sess-f1", registeredAt: now, label: "T-f1", auto: true }],
+			cursors: { "sess-f1": 1 },
+			capability: { schemaVersion: 4, cursorMode: true, messagesCommand: "task", checkedAt: now },
+		}));
+		const config = { ...fakeConfig(stateDir), ease: { ...fakeConfig(stateDir).ease, bridgeEnabled: true } };
+		const pushed: string[] = [];
+		const bridge = startEaseBridge({
+			config,
+			push: async (text) => { pushed.push(text); },
+			runner: fakeRunner({
+				status: { state: "healthy", message: "ok" },
+				contract: CONTRACT_SCHEMA4,
+				messages: () => ({ messages: [{ id: "t1", seq: 2, type: "terminal", verdict: "completed", content: "这项工作已经完成：交付。" }], nextAfterSeq: 2 }),
+				taskList: { tasks: [{ sessionId: "sess-f1", code: "T-f1", id: "id-f1", status: "completed" }] },
+			}).runner,
+			pollMsOverride: 3_600_000,
+		})!;
+		try {
+			await bridge.tickNow(); // 消息面 terminal verdict → 终态卡先发；后置 prune 注销
+			assert.equal(pushed.length, 1, "终态卡送达（不被 prune 抢先吞掉）");
+			assert.match(pushed[0]!, /终态/);
+			assert.match(pushed[0]!, /任务 T-f1/);
+			assert.equal(bridge.snapshot().sessions?.length, 0, "终态后注销（事件路径或兜底）");
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
+});
+
+/** [F2] 无 label 会话（UUID 直通等）首次受理必达——acceptedLabel 身份改 label ?? sessionId。 */
+test("ease 桥 events 档：无 label 会话首次受理必达（F2 修正）", async () => {
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[{ id: "m1", seq: 1, type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }],
+		[{ id: "m2", seq: 2, type: "coordination", content: "任务已受理，暂时无法获取进度，正在核对。" }],
+	];
+	let call = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 2 }),
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-f2-nolabel"); // 无 label（UUID 直通/反查落空形态）
+			await bridge.tickNow(); // 基线（无行不发卡）
+			call = 1;
+			await bridge.tickNow(); // 首次受理 → 必达
+			assert.equal(pushed.length, 1, "无 label 首次受理卡必达（F2：不被双 undefined 归一吞掉）");
+			assert.match(pushed[0]!, /任务已受理/);
+			call = 0;
+			await bridge.tickNow(); // 重复 → 静默（sessionId 身份记账）
+			assert.equal(pushed.length, 1, "重复静默（sessionId 身份）");
+		},
+	);
+});
+
+/** [F3] 跨任务轮复用会话（同 sessionId 多行）：登记取活跃行 label、不翻拍；全部行终态才 prune。 */
+test("ease 桥：多行会话唯一命中纪律（活跃行 label/不翻拍/全终态才 prune）", async () => {
+	const stateDir = await mkdtemp(path.join(tmpdir(), "mpb-ease-f3-"));
+	try {
+		const now = new Date().toISOString();
+		writeFileSync(path.join(stateDir, "ease-bridge.json"), JSON.stringify({
+			sessions: [{ sessionId: "sess-f3", registeredAt: now, label: "T-old", auto: true }],
+			cursors: { "sess-f3": 1 },
+			capability: { schemaVersion: 4, cursorMode: true, messagesCommand: "task", checkedAt: now },
+		}));
+		const config = { ...fakeConfig(stateDir), ease: { ...fakeConfig(stateDir).ease, bridgeEnabled: true } };
+		const pushed: string[] = [];
+		const bridge = startEaseBridge({
+			config,
+			push: async (text) => { pushed.push(text); },
+			runner: fakeRunner({
+				status: { state: "healthy", message: "ok" },
+				contract: CONTRACT_SCHEMA4,
+				messages: () => ({ messages: [], nextAfterSeq: undefined }),
+				taskList: { tasks: [
+					{ sessionId: "sess-f3", code: "T-old", id: "id-old", status: "completed" },
+					{ sessionId: "sess-f3", code: "T-new", id: "id-new", status: "running" },
+				] },
+			}).runner,
+			pollMsOverride: 3_600_000,
+		})!;
+		try {
+			await bridge.tickNow();
+			const snap = bridge.snapshot();
+			const e = snap.sessions?.find((s) => s.sessionId === "sess-f3");
+			assert.ok(e, "会话仍在（活跃行在→不 prune）");
+			assert.equal(e?.label, "T-new", "label 取活跃行（跨任务轮翻新）");
+			await bridge.tickNow();
+			assert.equal(snap.sessions?.length, bridge.snapshot().sessions?.length, "无翻拍（登记表稳定）");
+		} finally {
+			bridge.stop();
+		}
+	} finally {
+		await rm(stateDir, { recursive: true, force: true });
+	}
 });
