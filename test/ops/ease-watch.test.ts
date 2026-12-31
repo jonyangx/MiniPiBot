@@ -58,18 +58,19 @@ test("/ease 目标解析：精确/唯一前缀/UUID 直通/多义与未命中不
 	assert.match(miss.error, /task list/);
 });
 
-function fakeBridge(state: EaseBridgeState): EaseBridgeHandle & { noted: string[]; removed: string[] } {
+function fakeBridge(state: EaseBridgeState): EaseBridgeHandle & { noted: string[]; removed: string[]; labels: Array<string | undefined> } {
 	const noted: string[] = [];
 	const removed: string[] = [];
+	const labels: Array<string | undefined> = [];
 	const handle = {
 		stop: () => {},
 		tickNow: async () => {},
 		readSync: async () => {},
-		noteSession: (sessionId: string, chatKey?: string) => { noted.push(`${sessionId}|${chatKey ?? ""}`); },
+		noteSession: (sessionId: string, chatKey?: string, label?: string) => { noted.push(`${sessionId}|${chatKey ?? ""}`); labels.push(label); },
 		removeSession: (sessionId: string) => { removed.push(sessionId); return true; },
 		snapshot: () => state,
 	} as unknown as EaseBridgeHandle;
-	return Object.assign(handle, { noted, removed });
+	return Object.assign(handle, { noted, removed, labels });
 }
 
 function depsFor(bridge: EaseBridgeHandle, rows: EaseTaskRow[] | { error: string }, stateDir: string): EaseCommandDeps {
@@ -92,6 +93,8 @@ test("/ease watch：登记成功回执（含推送目标缺失与事件档未武
 		assert.match(reply, /推送目标未配置/, "缺目标必须警告（本机实发缺口）");
 		assert.match(reply, /事件档未武装/, "legacy 档必须警告");
 		assert.deepEqual((bridge as ReturnType<typeof fakeBridge>).noted, ["8df8e2a3-6f87-43b9-9cb4-d64444a13925|bot:u:alice"]);
+		// [会话 id→任务 id] watch 登记带任务 code（事件卡对外标识的 label 源头；前缀命中返回 code 全形）。
+		assert.deepEqual((bridge as ReturnType<typeof fakeBridge>).labels, ["T-e21de955-592e-462c-9256-372d156b9023"], "登记携带任务号 label");
 
 		// 武装 + 配置齐 → 无警告行。
 		const bridge2 = fakeBridge({ capability: { cursorMode: true, messagesCommand: "task", schemaVersion: 3, checkedAt: "2026-12-31T00:00:00.000Z" }, sessions: [] });

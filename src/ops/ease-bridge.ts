@@ -75,7 +75,7 @@ export interface EaseBridgeState {
 	loginNotified?: boolean;
 	loginNotifyFails?: number;
 	/** 手工登记的跟踪会话（P0 面；P1 ease_exec 注记接线；message 通道待 EM-084 P0）。 */
-	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string }>;
+	sessions?: Array<{ sessionId: string; chatKey?: string; registeredAt: string; label?: string }>;
 	/** [BRD-052 R2 events 档] 会话游标（--since 差量基线；seq 单调，重启续读）。 */
 	cursors?: Record<string, number>;
 	/** [BRD-052 R3 events 档] 事件去重账本（message id → fingerprint；防重启重推）。 */
@@ -107,8 +107,9 @@ export interface EaseBridgeHandle {
 	tickNow(): Promise<void>;
 	/** 读时对账（去抖合并；fire-and-forget）。 */
 	readSync(): Promise<void>;
-	/** 手工登记跟踪会话（P0 面；message 通道待 EM-084 P0 启用）。 */
-	noteSession(sessionId: string, chatKey?: string): void;
+	/** 手工登记跟踪会话（P0 面；message 通道待 EM-084 P0 启用）。label＝任务号（watch 时由
+	 * 任务 code 带入；事件卡对外标识优先任务号，会话短码仅兜底——[会话 id→任务 id] 改造）。 */
+	noteSession(sessionId: string, chatKey?: string, label?: string): void;
 	/** 显式注销跟踪（/ease unwatch；终态自动注销之外）。返回是否确实移除。 */
 	removeSession(sessionId: string): boolean;
 	/** 活内存态快照（/ease status 宿主直答渲染——lastPollOkAt 等稳态字段不落盘）。 */
@@ -122,8 +123,9 @@ function emptyState(): EaseBridgeState {
 export function readEaseBridgeState(stateDir: string): EaseBridgeState {
 	const doc = readBridgeJson<Partial<EaseBridgeState>>(stateDir, STATE_FILE, emptyState());
 	const sessions = Array.isArray(doc.sessions)
-		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string } =>
+		? doc.sessions.filter((s): s is { sessionId: string; chatKey?: string; registeredAt: string; label?: string } =>
 			!!s && typeof s === "object" && typeof s.sessionId === "string" && s.sessionId.length > 0)
+			.map((s) => ({ ...s, ...(typeof (s as { label?: unknown }).label === "string" && (s as { label?: unknown }).label ? {} : { label: undefined }) }))
 		: [];
 	const capability = doc.capability && typeof doc.capability === "object"
 		? {
@@ -464,6 +466,28 @@ export function startEaseBridge(opts: {
 	};
 
 	/**
+	 * [会话 id→任务 id] 会话→任务号 best-effort 解析（事件卡推卡前刷新）：`task list --json` 行的
+	 * sessionId 字段反查 code（与 ease-watch resolveEaseTarget 同一张表、同「唯一命中放行；未命中/
+	 * 多义不臆断」纪律）；CLI 失败/未命中/多义一律返回 undefined——由调用方沿用存量 label。
+	 * 低频有界：仅在确有事件卡待推时被调（单会话单轮至多一次，见 drain 内缓存）。
+	 */
+	const lookupSessionLabel = async (sessionId: string): Promise<string | undefined> => {
+		try {
+			const res = await run(["task", "list", "--json"]);
+			if (!res.ok || !res.json) return undefined;
+			const rows = Array.isArray(res.json) ? res.json : Array.isArray((res.json as { tasks?: unknown }).tasks) ? (res.json as { tasks: unknown[] }).tasks : undefined;
+			if (!Array.isArray(rows)) return undefined;
+			const hits = rows.filter((r): r is { code?: unknown; id?: unknown; sessionId?: unknown } =>
+				!!r && typeof r === "object" && (r as { sessionId?: unknown }).sessionId === sessionId);
+			if (hits.length !== 1) return undefined;
+			const label = hits[0]!.code ?? hits[0]!.id;
+			return typeof label === "string" && label.trim() ? label.trim() : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+
+	/**
 	 * [BRD-052 R2/R3 events 档] 差量拉取＋确定性分类推送（tick 内联，healthy 前置）。
 	 * - [EM-120-S1 契约对齐] 单面差量：`<messagesCommand> messages --session-id … --since
 	 *   <cursor> --limit 50 --events-only`（命令族＝contract.messagesCommand 契约字段直读；
@@ -500,6 +524,20 @@ export function startEaseBridge(opts: {
 					continue;
 				}
 				// 推送目标经 notifyChatid 全局（会话级定向后续期；chatKey 已随登记留存）。
+				// [会话 id→任务 id] 事件卡身份：推卡前 best-effort 反查刷新（单轮至多一次），
+				// 失败/未命中沿用存量 label——会话被跨任务轮复用时卡片不拿陈旧任务号冒充当前。
+				let cardLabel: string | undefined | null = null;
+				const labelFor = async (): Promise<string | undefined> => {
+					if (cardLabel === null) {
+						const fresh = await lookupSessionLabel(sessionId);
+						cardLabel = fresh ?? entry.label;
+						if (fresh && fresh !== entry.label) {
+							entry.label = fresh;
+							stateDirty = true;
+						}
+					}
+					return cardLabel ?? undefined;
+				};
 				for (const message of messages) {
 					const kind = classifyEaseMessage(message);
 					// 终态行仅任务级（带 verdict）构成事件——步骤级交付 summary 静默。
@@ -509,7 +547,7 @@ export function startEaseBridge(opts: {
 					if (state.seenEvents?.[messageId] === fingerprint) continue;
 					((state.seenEvents ?? (state.seenEvents = {}))[messageId] = fingerprint);
 					stateDirty = true;
-					await pushEaseEventCard(kind, message, sessionId);
+					await pushEaseEventCard(kind, message, sessionId, await labelFor());
 				}
 				if (nextCursor !== undefined && nextCursor > cursor) {
 					state.cursors![sessionId] = nextCursor;
@@ -520,7 +558,7 @@ export function startEaseBridge(opts: {
 					state.sessions = (state.sessions ?? []).filter((s) => s.sessionId !== sessionId);
 					delete state.cursors?.[sessionId];
 					stateDirty = true;
-					log.info("[ease-bridge] 会话终态，跟踪注销", { sessionId: sessionId.slice(0, 8) });
+					log.info("[ease-bridge] 会话终态，跟踪注销", { sessionId: sessionId.slice(0, 8), ...(entry.label ? { label: entry.label } : {}) });
 				}
 			} catch (err) {
 				log.debug("[ease-bridge] 差量拉取异常（单会话隔离）:", (err as Error).message);
@@ -535,29 +573,32 @@ export function startEaseBridge(opts: {
 		if (stateDirty) writeState();
 	};
 
-	/** [BRD-052 R3] 事件卡渲染（markdown 纪律与登录卡同源；失败重试有界沿 pushCard 链）。 */
-	const pushEaseEventCard = async (kind: EaseEventKind, message: EaseSessionMessage, sessionId: string): Promise<void> => {
+	/** [BRD-052 R3] 事件卡渲染（markdown 纪律与登录卡同源；失败重试有界沿 pushCard 链）。
+	 * [会话 id→任务 id] 对外标识优先任务号（label＝watch 登记任务 code／推卡前 task list 反查），
+	 * 会话短码仅无任务号时兜底——手机端可辨识「哪个任务」，会话 id 无行动价值。 */
+	const pushEaseEventCard = async (kind: EaseEventKind, message: EaseSessionMessage, sessionId: string, label?: string): Promise<void> => {
 		const text = redactText((message.content ?? "").trim());
 		const short = sessionId.slice(0, 8);
+		const ident = label ? `任务 ${label}` : `会话 ${short}`;
 		if (kind === "question") {
 			// [2026-12-31 修复] 问题卡正文走 clipQuestionBody（1000 字符/保留换行）——
 			// 需人工事件完整性优先：三选项等关键决策材料须随卡直达，不再截 300。
-			await pushCard(`${ICON.alert} **${channelTag("ease")} 任务需要你的输入**（会话 ${short}）\n${clipQuestionBody(text)}\n回复场景名/选项内容，或在聊天中让 bot 经「task answer」答复（审批链）。`);
+			await pushCard(`${ICON.alert} **${channelTag("ease")} 任务需要你的输入**（${ident}）\n${clipQuestionBody(text)}\n回复场景名/选项内容，或在聊天中让 bot 经「task answer」答复（审批链）。`);
 			return;
 		}
 		if (kind === "terminal") {
 			const verdict = easeTerminalVerdict(message);
 			if (!verdict) return;
 			const icon = verdict.kind === "completed" ? ICON.ok : verdict.kind === "failed" ? ICON.warn : ICON.stop;
-			await pushCard(`${icon} **${channelTag("ease")} 任务终态**（${verdict.kind}，会话 ${short}）\n${verdict.title}\n本会话盯守已停止（终态即停）。`);
+			await pushCard(`${icon} **${channelTag("ease")} 任务终态**（${verdict.kind}，${ident}）\n${verdict.title}\n本会话盯守已停止（终态即停）。`);
 			return;
 		}
 		if (kind === "stage") {
-			await pushCard(`${ICON.info} **${channelTag("ease")} 进展**（会话 ${short}）\n${clipLine(text, 200)}`);
+			await pushCard(`${ICON.info} **${channelTag("ease")} 进展**（${ident}）\n${clipLine(text, 200)}`);
 			return;
 		}
 		if (kind === "blocked") {
-			await pushCard(`${ICON.warn} **${channelTag("ease")} 任务受阻**（会话 ${short}）\n${clipLine(text, 200)}`);
+			await pushCard(`${ICON.warn} **${channelTag("ease")} 任务受阻**（${ident}）\n${clipLine(text, 200)}`);
 		}
 	};
 
@@ -578,13 +619,16 @@ export function startEaseBridge(opts: {
 			if (pollerStopped.value) return Promise.resolve();
 			return poller.readSync();
 		},
-		noteSession(sessionId: string, chatKey?: string): void {
+		noteSession(sessionId: string, chatKey?: string, label?: string): void {
 			const clean = sessionId.trim();
 			if (!clean || clean.length > 128) return;
 			const list = state.sessions ?? (state.sessions = []);
 			const existing = list.findIndex((s) => s.sessionId === clean);
+			const prev = existing >= 0 ? list[existing] : undefined;
 			if (existing >= 0) list.splice(existing, 1);
-			list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), registeredAt: new Date().toISOString() });
+			// 重登（如按原 sessionId 再 watch）不带 label 时沿用存量——陈旧会话身份不丢。
+			const effectiveLabel = label ?? prev?.label;
+			list.push({ sessionId: clean, ...(chatKey ? { chatKey } : {}), ...(effectiveLabel ? { label: effectiveLabel } : {}), registeredAt: new Date().toISOString() });
 			while (list.length > 64) list.shift();
 			writeState();
 		},

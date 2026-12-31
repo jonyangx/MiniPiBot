@@ -119,7 +119,7 @@ export async function handleEaseCommand(cmd: EaseCommand, deps: EaseCommandDeps,
 		if (!listed.ok) return `${ICON.error} 任务清单查询失败：${clip(listed.error, 180)}——登录态与服务可用性见「/ease status」。`;
 		const resolved = resolveEaseTarget(listed.rows, cmd.target);
 		if (!resolved.ok) return `${ICON.error} ${clip(resolved.error, 240)}`;
-		deps.bridge.noteSession(resolved.sessionId, chatKey);
+		deps.bridge.noteSession(resolved.sessionId, chatKey, resolved.code);
 		const cap = deps.bridge.snapshot().capability;
 		const notify = readEaseNotifyChatid(deps.config);
 		const lines = [
@@ -140,10 +140,13 @@ export async function handleEaseCommand(cmd: EaseCommand, deps: EaseCommandDeps,
 		}
 		return cmd.target.trim();
 	})();
+	// [会话 id→任务 id] 注销回执带任务号（快照先取 label 再移除——移除后不可回查）。
+	const label = deps.bridge.snapshot().sessions?.find((s) => s.sessionId === sessionId)?.label;
+	const ident = label ? `任务 ${label} · 会话 ${sessionId.slice(0, 8)}` : `会话 ${sessionId.slice(0, 8)}`;
 	const removed = deps.bridge.removeSession(sessionId);
 	return removed
-		? `${ICON.stop} **${channelTag("ease")} 盯守已注销**（会话 ${sessionId.slice(0, 8)}）`
-		: `${ICON.warn} 未找到该会话的盯守登记（会话 ${sessionId.slice(0, 8)}）——「/ease status」核对跟踪表。`;
+		? `${ICON.stop} **${channelTag("ease")} 盯守已注销**（${ident}）`
+		: `${ICON.warn} 未找到该会话的盯守登记（${ident}）——「/ease status」核对跟踪表。`;
 }
 
 /** 桥态只读渲染（活内存快照——稳态字段如 lastPollOkAt 不落盘，读文件会拿到陈旧值）。 */
@@ -169,7 +172,7 @@ export function renderEaseStatus(state: EaseBridgeState, notifyChatid: string | 
 	} else {
 		for (const s of tracked) {
 			const cursor = state.cursors?.[s.sessionId];
-			lines.push(`盯守：会话 ${s.sessionId.slice(0, 8)}（游标 ${cursor ?? "待基线"}，登记于 ${fmtClock(Date.parse(s.registeredAt))}）`);
+			lines.push(`盯守：${s.label ? `任务 ${s.label} · ` : ""}会话 ${s.sessionId.slice(0, 8)}（游标 ${cursor ?? "待基线"}，登记于 ${fmtClock(Date.parse(s.registeredAt))}）`);
 		}
 	}
 	if (diag?.lastPushError) {

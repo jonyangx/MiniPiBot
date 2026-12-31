@@ -91,6 +91,8 @@ function fakeRunner(behavior: {
 	contractFail?: boolean;
 	/** [events 档] session messages 差量可编程（按 since 返回批次）。 */
 	messages?: (args: string[]) => Record<string, unknown>;
+	/** [会话 id→任务 id] task list 反查可编程（label 刷新路径）。 */
+	taskList?: Record<string, unknown> | Array<Record<string, unknown>>;
 }): { runner: EaseCliRunner; probeCalls: () => number } {
 	let probes = 0;
 	const runner: EaseCliRunner = async (args) => {
@@ -106,6 +108,9 @@ function fakeRunner(behavior: {
 		}
 		if (behavior.messages && args[0] === "-o") {
 			return { ok: true, json: behavior.messages(args) as Record<string, unknown> };
+		}
+		if (behavior.taskList !== undefined && args[0] === "task" && args[1] === "list") {
+			return { ok: true, json: (Array.isArray(behavior.taskList) ? { tasks: behavior.taskList } : behavior.taskList) as Record<string, unknown> };
 		}
 		return { ok: false, error: `unexpected args: ${args.join(" ")}` };
 	};
@@ -608,4 +613,63 @@ test("ease 桥 events 档：重启续读（游标/去重账本跨进程保留，
 	} finally {
 		await rm(stateDir, { recursive: true, force: true });
 	}
+});
+
+/** [会话 id→任务 id] 事件卡对外标识：任务号优先（登记 label 直显＋推卡前 task list 反查刷新），
+ * 反查未命中/失败沿用存量；无任务号回退会话短码＝改造前行为（旧态零破坏）。 */
+test("ease 桥 events 档：事件卡身份用任务号（label 直显＋反查刷新＋回退兜底）", async () => {
+	const batchesBySession: Record<string, Array<Array<Record<string, unknown>>>> = {
+		"sess-rt": [[{ id: "m1", seq: 1, type: "progress", content: "受理" }], [{ id: "m2", seq: 2, type: "progress", content: "阶段推进" }]],
+		"sess-fixed": [[{ id: "m3", seq: 1, type: "progress", content: "受理" }], [{ id: "m4", seq: 2, type: "progress", content: "继续执行" }]],
+	};
+	let round = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: (args) => {
+				const sid = args[args.indexOf("--session-id") + 1] as string;
+				return { messages: batchesBySession[sid]?.[Math.min(round, 1)] ?? [], nextAfterSeq: 2 };
+			},
+			taskList: { tasks: [{ sessionId: "sess-rt", code: "T-rt-9", id: "id-9", status: "running" }] },
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-rt");
+			bridge.noteSession("sess-fixed", undefined, "T-118");
+			await bridge.tickNow();
+			round = 1;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 2, "两会话各推一张进展卡");
+			assert.ok(pushed.some((t) => t.includes("（任务 T-rt-9）")), "无登记 label→task list 反查刷新：卡标题用任务号");
+			assert.ok(pushed.some((t) => t.includes("（任务 T-118）")), "有登记 label 直显（反查未命中该会话时沿用存量）");
+			const snapshot = bridge.snapshot();
+			assert.equal(snapshot.sessions?.find((s) => s.sessionId === "sess-rt")?.label, "T-rt-9", "反查结果回写登记表（陈旧可再刷）");
+			assert.equal(snapshot.sessions?.find((s) => s.sessionId === "sess-fixed")?.label, "T-118", "存量 label 不被未命中反查清空");
+		},
+	);
+});
+
+/** [会话 id→任务 id] 反查失败（task list 报错/无 taskList 行为）且无存量 label → 回退会话短码，
+ * 与改造前渲染逐字一致（旧态零破坏＝现网存量会话不换装也拿到旧口径卡片）。 */
+test("ease 桥 events 档：无任务号回退会话短码（反查失败零劣化）", async () => {
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[{ id: "m1", seq: 1, type: "progress", content: "受理" }],
+		[{ id: "m2", seq: 2, type: "progress", content: "阶段推进" }],
+	];
+	let call = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 2 }),
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-nolabel");
+			await bridge.tickNow();
+			call = 1;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 1);
+			assert.ok(pushed[0]!.includes("（会话 sess-nol）"), "回退会话短码＝改造前行为");
+		},
+	);
 });
