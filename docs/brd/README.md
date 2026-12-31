@@ -69,6 +69,9 @@
 | [051](051-hitl-task-collaboration.md) | 人机协同任务处理增强（待人裁决统一收件箱 / 跨引擎同步澄清与延期 / 检查点软转向 / 动态检查点工作单） | 草案 | Owner 架构反思（协同篇）：R1 `/inbox` 待人裁决统一收件箱 + `/tasks` 阻塞置顶（P0）；R2 `/clarify later` 延期（P0）+ `pi_code_agent`/工作单可选同步 `ask_user`（P1）；R3 `/steer` 四检查点软转向（P1）；R4 动态检查点工作单 + `/todo` 看板联动终态转 `review`（P1）；R5 主动推送分级与免打扰静默窗（P2，可并入收口 036）；D0–D5 待拍板 |
 | [052](052-ease-bridge.md) | ease 桥（ease-cli 反向通知——任务事件差量轮询与企微推送） | 草案（P0 可排期；硬依赖 ease-mono EM-084 P0） | 来源为 ease-cli 固化入口实装反思（2026-12-27，orca 桥六要素对标）；P0 桥本体 = 轮询器 + 游标差量 + 确定性事件分类推送（问题卡高优/终态/登录态分型提醒）+ ease-bridge.json 持久化 + 变频轮询；P1 = ease_exec 受管工具 + 任务跟踪通道（038 照抄）+ answer 族答复信封（043 R6 同款）+ doctor ease 体检组 + /tasks ease 域 + EM-084 落地前过渡路径（定时任务+白名单 bash 单向推送）；发现判定零模型、答复恒经审批；`ease.*` 配置仿 `orca.*` 先例。**编号注记：原拟 050，与并行会话档（050/051 均被占用）碰撞，按顺延纪律取 052** |
 | [053](053-bot-swarm-dsh-integration.md) | bot-swarm-dsh 多节点协同接入（出站 Swarm 桥、能力目录统一与审批桥接） | 草案（P0/P1 可排期） | 与 `bot-swarm-dsh` BRD-003 姊妹档：纯出站 WSS 对接 `/ws`（免公网 IP/零重依赖）、`CapabilityCatalog` 对齐 `solidified`+`args`、持久化幂等与 `interrupted` 禁重放、`trustMode=solidified-only` 信任隔离、本地企微 `waiting_approval` 审批联动、双向 `cancel`/artifact/`usage`、`protocolVersion: "2.1"` 契约 |
+| [054](054-memory-guard.md) | 运行时内存预算守卫（Memory Guard——水位告警、空闲降载与编码委派限流） | 已实现（2026-12-30） | L1 告警/L2 空闲降载缺省开、L3 编码委派限流缺省关（`memory.shedCoding`）；水位 `memory.warnMib/maxMib`（缺省 300/400，≥ warn+16 fail-closed）；挂 60s sweeper + `retireAllIdle` 既有语义；diag `memory-pressure` 采集点 + `/status` 水位行 + doctor `memory` 体检组（cgroup MemoryMax 对照）；L1/L2 = 纯保护性护栏缺省开（与熔断/超时同列），L3 = 用户可见行为改变显式 opt-in；边界：`/code` 直答与外部引擎不受 L3、不杀在途轮、不降 compaction |
+| [055](055-script-chain-consistency.md) | 固化脚本执行链一致性收口（BRD-054 收尾对抗性评审 4 条缺陷） | 已实现（2026-12-31） | R1 验收输入口径统一（ShellScriptResult 失败/超时/中止路径补结构化 output，验收只匹配进程输出全路径成立）；R2 expandKnownVars 跳过 `\$VAR` 转义（bash 字面量语义，必死脚本不再误发 redirect）；R3 反思修订脚本冻结双向披露（prompt+通知；自动修订回路不获得脚本写权限——宪法红线）；R4 ease 免审批快车道补位置参数形态（session get/messages、task messages；repo find 保持旗标形态）；无新配置键，行为恒收紧或对齐文档 |
+| [056](056-memory-measure-alignment.md) | 内存守卫度量对齐（cgroup 执法量主判定——page cache 度量缺口收口） | 已实现（2026-12-31） | R1 守卫采样抽象：判定值优先 cgroup 执法量（v2 memory.current / v1 usage_in_bytes，与 systemd MemoryHigh/Max 同口径），读不到回退 RSS（fail-open）；cgroup 读取单源化 `src/infra/cgroup.ts`（doctor 限值对照共用，候选序同源）；R2 可观测口径标注（status/提醒卡/L3/diag/doctor 全链路 source + measureMib，rssMib 恒报真实 RSS）；不做 PSI/anon 细分（记边界待上机观测）；无新配置键，守卫关闭行为逐字节一致 |
 
 ## 编号与文件约定
 
@@ -76,5 +79,5 @@
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
 - **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
-- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **054**。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **057**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。

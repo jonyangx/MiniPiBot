@@ -53,6 +53,7 @@ Pi 的第一故障源是断电坏 SD 卡，`<stateDir>/tmp` 是全系统**写入
 | `tmp/lock-stage/` | `src/infra/directory-lock.ts`（调用方 `runtime-config.ts`/`pi-runtime.ts` 收敛） | acquireDirectoryLock 暂存目录，毫秒级存在；进程被 SIGKILL/断电打断时残留 | tmp-cleanup 兜底 | ✅（**2026-12 散落收敛补登**：暂存自 `<stateDir>` 根收敛到 tmp/；parent mtime 更新与 mkdtemp 之间有窄窗口，宁可漏保护不可误删） |
 | `tmp/root-swept/<批次>/` | `src/ops/tmp-cleanup.ts` `sweepRootScatter`（`minipibot tmp sweep-root`） | 收敛 stateDir 根/skills/bin 散落临时产物（移动不删除，保留原 mtime） | tmp-cleanup 兜底（收敛产物过期即随常规保留期回收） | ❌（批次目录整体可清，无活跃子项语义） |
 | `tmp/skill-install-<random>/` | `src/chat/skill-install.ts` 安装暂存（自 `skills/.install-*` 收敛） | 安装完成/失败即清；崩溃残留靠保留期回收 | tmp-cleanup 兜底 | ❌（tmp 顶层一次性 mkdtemp 目录） |
+| `tmp/swarm-agent/<任务草稿>/` | `src/ops/swarm-agent.ts`（BRD-053 agent-session 档 Claude Agent SDK 草稿 cwd） | 每任务一次性目录，任务结束 finally 即删；崩溃残留靠保留期回收 | tmp-cleanup 兜底 | ❌（tmp 顶层一次性目录，无活跃子项语义） |
 | 根下散文件/临时子目录 | 各工具临时输出 | 无自过期 | tmp-cleanup（老条目整树删；年轻目录递归清老孩子 + 清空移除） | —（根自身永不删） |
 
 **准入规则（对新增 tmp 写入能力的开发者的契约）**：

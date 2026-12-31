@@ -94,3 +94,13 @@
 - **M0**：`src/gateway/catalog.ts` 单测覆盖 `solidified` 解析、`package-drift` 拒绝、`args` 校验与 legacy 兼容。
 - **M1**：2 台 MiniPiBot（测试实例）以出站 WSS 接入 `bot-swarm-dsh`，按 `capabilities` 路由执行固化技能，断网重连 `resume burst` 后零重复执行，重启后未决任务报 `interrupted`；Pi 4 实测稳态 RSS 增幅记录在案。
 - **M2**：`waiting_approval` 挂起 + 本地企微批准/拒绝闭环、双向 `cancel`、大输出走 artifact + `sha256` 对账、`usage` 入账、`redactText` 脱敏断言全绿。
+
+## 8. 实施修订（2026-12-28 用户拍板）
+
+1. **只使用 MiniPiBot 内置 WSS 协议直连，修改 `bot-swarm-dsh` 兼容**：不引入 swarm SDK——D1 维持（Node 内置 `WebSocket`/`fetch`）；hub 侧按姊妹档 `docs/brd/003` 扩 `EdgeTrustMode` 与协议兼容。
+2. **新增信任档 `agent-session`（第 4 档）**：用户要求「带工具的完成 agent 会话能力（除管理员权限外的操作）」——`trustMode: "agent-session"` 下 prompt / `readonly-diag` / legacy 纯文本任务交由**完整 Claude Agent SDK 会话**执行（`src/ops/swarm-agent.ts`，复用 `tools/claude-sdk.ts` 单点包装：懒加载、超时/中止贯通、`runClaudeSdkTask`）。红线不回退：
+   - coding 模式恒 `rejected_policy`（D3 不变）；`approvalPolicy: "local-admin-only"` 仅 `local-admin-approval` 档生效（agent-session 下同样 `rejected_policy`——绝不接受远端任务走本地审批面）；skill-exec 仍先过 `swarm.skills` 白名单；
+   - 未装配执行器（`runAgentTask` undefined）→ `rejected_policy` fail-closed，**绝不静默降级**为无工具 one-shot；
+   - 每任务一次性 query 即用即弃，草稿 cwd 在 `<stateDir>/tmp/swarm-agent/`（用后即删，tmp-cleanup 总账已登记 ❌ 条目）；不挂 memory_*、不继承管理员会话、不触发 skill-reflection。
+3. **执行器配置参考 `~/.claude/settings.json`（用户拍板「直接用 claude agent sdk」）**：`settingSources` 显式 `["user","project","local"]`（R3 单源 `CLAUDE_SETTING_SOURCES`）——用户 settings 的 env（模型端点/凭据，如 GLM `ANTHROPIC_BASE_URL`）、`permissions`（allow/deny/defaultMode）与 model 全部继承 claude code 原生语义；**不另建 canUseTool 门禁缝**（`permissions.deny` 即危险命令防线），能力边界声明经 `systemPrompt: { type: "preset", preset: "claude_code", append }` 追加（`SWARM_AGENT_BOUNDARY_PROMPT`：无 MiniPiBot 管理员工具/不可信数据围栏/不虚报执行，e2e 装配级断言钉死标志句）。
+4. **hub 侧 cancel 推送接线（姊妹档同步落地）**：`orchestrator.mutatePlanTask(cancel)` → `attachCancelSender` → `gateway.sendCancel`（`SwarmCancelFrame`，此前 sendCancel 为死代码）——仅 cancel 推送（pause 不推：边缘无中途暂停语义，中止会把可续跑状态结算为 cancelled）；推送失败 fail-open（边缘 attempt 超时仍会结算）。
