@@ -308,6 +308,18 @@ function clipLine(text: string, max: number): string {
 	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/**
+ * [2026-12-31 修复] 问题卡正文限宽（保留换行结构）：需人工动作的事件放宽到 1000 字符——
+ * 旧版 clipLine(300) 把全文压平单行并截 300 字符，问题卡（含选项清单）常被切在正文中间，
+ * 用户须追加询问才能拿到全文（e1492 收口问题卡实发形态）。企微 markdown 通道按
+ * PUSH_MARKDOWN_CHUNK_BYTES（3500B）自动分块，1000 字符远未触界——信息性事件
+ * （stage/blocked）维持窄口径 clipLine 不动，仅问题卡走本放宽口径。
+ */
+function clipQuestionBody(text: string, max = 1000): string {
+	const trimmed = text.trim();
+	return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+}
+
 export function startEaseBridge(opts: {
 	config: AppConfig;
 	push: (markdown: string, targetChatid?: string) => Promise<void>;
@@ -528,7 +540,9 @@ export function startEaseBridge(opts: {
 		const text = redactText((message.content ?? "").trim());
 		const short = sessionId.slice(0, 8);
 		if (kind === "question") {
-			await pushCard(`${ICON.alert} **${channelTag("ease")} 任务需要你的输入**（会话 ${short}）\n${clipLine(text, 300)}\n回复场景名/选项内容，或在聊天中让 bot 经「task answer」答复（审批链）。`);
+			// [2026-12-31 修复] 问题卡正文走 clipQuestionBody（1000 字符/保留换行）——
+			// 需人工事件完整性优先：三选项等关键决策材料须随卡直达，不再截 300。
+			await pushCard(`${ICON.alert} **${channelTag("ease")} 任务需要你的输入**（会话 ${short}）\n${clipQuestionBody(text)}\n回复场景名/选项内容，或在聊天中让 bot 经「task answer」答复（审批链）。`);
 			return;
 		}
 		if (kind === "terminal") {

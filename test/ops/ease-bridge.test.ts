@@ -293,6 +293,45 @@ test("ease 桥：markdown 格式报错降级纯文本重试；状态文件落盘
 	}
 });
 
+/** [2026-12-31 修复] 问题卡推送完整性：需人工事件的正文放宽（1000 字符/保留换行/选项逐行）。
+ * 背景（e1492 收口问题卡实发）：旧版 clipLine(text, 300) 把 content 压平单行并截 300 字符——
+ * 问题全文（含三选项）被截在正文中间，用户须追加询问才能拿到全文。企微 markdown 通道按
+ * 3500B/块自动分块（wecom.ts PUSH_MARKDOWN_CHUNK_BYTES），1000 字符远未触界——截断是桥侧
+ * 早年防御性限额，不是通道限制。信息性事件（stage/blocked）维持窄口径不动。
+ */
+test("ease 桥 events 档：问题卡推送正文完整性（放宽截断＋保留换行结构）", async () => {
+	const longBody = `@jonyang 需要你确认：BRD-118 已全量交付，F3 交付门 PASS。收口前发现 2 处缺口：\n① admin/package-lock.json 根依赖表仍列 9 项已删依赖；\n② 两处过期注释。问题卡给出三个选项：\n1. 补齐后收口（推荐）——派 DA 刷新 lockfile 修正注释\n2. 只补 lockfile：注释记入遗留\n3. 结束任务：缺口记入遗留\n${"细节补齐。".repeat(180)}`;
+	const batches: Array<Array<Record<string, unknown>>> = [
+		[{ id: "m1", seq: 1, authorId: "ease", type: "agent_message", content: "受理" }],
+		[{ id: "m2", seq: 2, type: "question_card", content: longBody }],
+	];
+	let call = 0;
+	await withBridge(
+		{
+			status: { state: "healthy", message: "ok" },
+			contract: CONTRACT_SCHEMA4,
+			messages: () => ({ messages: batches[Math.min(call, batches.length - 1)] ?? [], nextAfterSeq: 2 }),
+		},
+		async (bridge, pushed) => {
+			bridge.noteSession("sess-qfull");
+			await bridge.tickNow();
+			call = 1;
+			await bridge.tickNow();
+			assert.equal(pushed.length, 1, "差分推问题卡一条");
+			const card = pushed[0]!;
+			assert.match(card, /需要你的输入/);
+			// 完整性：三个选项全部在卡内（旧版 300 截断下 1/2/3 选项与正文尾部全被切）。
+			assert.match(card, /1\. 补齐后收口/);
+			assert.match(card, /2\. 只补 lockfile/);
+			assert.match(card, /3\. 结束任务/);
+			// 结构保留：换行不压平（选项逐行可读——旧版 clipLine 把 \\s+ 压成单空格）。
+			assert.ok(card.includes("\n1. 补齐后收口"), "选项行换行保留");
+			// 限宽仍在（1000 字符截断标记），不是无限全文。
+			assert.match(card, /…$/m);
+		},
+	);
+});
+
 /** [BRD-052 R2/R3 events 档] 分类器纯函数（零 LLM 判定锚）。 */
 test("ease 桥 events 档：确定性事件分类（question/terminal/stage/blocked/其余静默）", () => {
 	assert.equal(classifyEaseMessage({ type: "question_card", content: "选哪个场景" }), "question");
