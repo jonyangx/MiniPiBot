@@ -10,6 +10,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { platformId } from "../infra/platform.ts";
 import { hasAdoptedScriptPin, parseSkillCliBins, readAdoptedScript, resolveExecutableSkillScriptEntry, skillAuthorizationIssue, skillPackageFingerprint, stripFrontmatter } from "../chat/skill-reflection.ts";
 import type { SkillScriptEntry } from "../chat/skill-script-trust.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -216,7 +217,8 @@ export function exportSwarmCapabilities(
 	return {
 		agentKind: "minipibot",
 		agentVersion: opts.agentVersion,
-		platform: opts.platform ?? `${process.platform}-${process.arch}`,
+		// 平台标识走平台层唯一来源（platform-guard；arch 非受限面，拼装在本层完成）。
+		platform: opts.platform ?? `${platformId()}-${process.arch}`,
 		maxConcurrent: Math.max(1, Math.floor(opts.maxConcurrent ?? 1)),
 		trustMode,
 		modes,

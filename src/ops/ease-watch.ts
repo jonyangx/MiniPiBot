@@ -124,7 +124,7 @@ export async function handleEaseCommand(cmd: EaseCommand, deps: EaseCommandDeps,
 		const notify = readEaseNotifyChatid(deps.config);
 		const lines = [
 			`${ICON.ok} **${channelTag("ease")} 盯守已登记**（${resolved.code ?? "会话"} → 会话 ${resolved.sessionId.slice(0, 8)}${resolved.status ? `，当前 ${resolved.status}` : ""}）`,
-			`终态即停：问题/阶段/终态卡自动推送${notify ? "至企微" : "（⚠ 推送目标未配置 ease.bridgeNotifyChatid / WECOM_NOTIFY_CHATID——事件卡无法送达，先补配置再重启）"}`,
+			`终态即停：问题/阶段/终态卡自动推送${notify ? "至企微" : `（${ICON.warn} 推送目标未配置 ease.bridgeNotifyChatid / WECOM_NOTIFY_CHATID——事件卡无法送达，先补配置再重启）`}`,
 		];
 		if (!cap?.cursorMode) {
 			lines.push(`${ICON.warn} 桥事件档未武装（eventsMode legacy——能力探针每 10 tick 复查，CLI 契约可用即自动升级，无需重新登记）。`);
