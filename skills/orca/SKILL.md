@@ -233,3 +233,9 @@ orca orchestration worker-start --worktree current --agent codex \
 - `orca-help --refresh`:Orca 升级后强制重拉 schema(平时自动检测版本变化,并缓存于 `cache/schema.json`,二进制不在时回退缓存)。
 - `orca-help --dump-md --all`:如需静态 markdown 参考(旧版 SKILL.md 的形态),可随时再生成,内容以 CLI schema 为准。
 - **速查表同步纪律**:「编排高频命令参数速查」表是 2026-12-24 对 schema v1.4.320 逐条核对的快照——每次 `orca-help --refresh`（Orca 升级）后须核对表内 usage/flag 是否漂移并更新本表;表与 schema 脱节 = 模型照表构造出废卡。
+
+## 执行通道（免审批）
+
+本 skill 已固化（`/skill solidify`），固定脚本入口 `scripts/cli.py`。请用宿主工具 `run_adopted_skill` 执行该固定脚本，子命令与参数放 `args` 数组逐项直传（如 `{"skillName":"orca","args":["子命令","--参数","值"]}`）。**不要**用 `run_shell_script` 包装执行——固化入口带参即可免审批直达，包装会重新触发审批卡。
+
+<!-- minipibot-solidify:adopted-exec-channel -->
