@@ -173,13 +173,27 @@ export function readEaseNotifyChatid(config: AppConfig): string | undefined {
 }
 
 /** 共享 CLI 执行原语：ease-cli 候选解析 + argv 直跑（桥与未来 doctor/受管工具同口径）。 */
-export function runEaseCli(opts: { bin: string; timeoutMs?: number }, args: string[]): Promise<CliRunResult> {
+/** [会话单源 2026-12-31] ease-cli 登录态目录：<stateDir>/.ease——与 skill 侧 cli.py
+ *  （ease_support.default_ease_dir）同约定单源。背景：桥此前 spawn 不注入 env，继承
+ *  serve 真实 HOME（/home/jonyang）→ 会话落 ~/.ease 旧存储，与技能单源（~/.minipibot/.ease）
+ *  互踢——网关 SessionRegistry 为 last-wins 单会话（issue 先吊销全部 active、checkpoint 只保
+ *  最近会话），两侧自愈重登互杀（2026-12-31 实证：网关 30 条 stale-token 拒绝持续 46 分钟、
+ *  self-heal 三连重登后 give_up、两侧 session.json 同分钟写入不同 token、技能侧 token 出生即死）。
+ *  收敛后桥与技能同一存储，互踢面消除（桌面 shell 的 ~/.ease 为偶发调试面，桥自愈可恢复）。 */
+export const easeSessionDir = (stateDir: string): string => `${stateDir}/.ease`;
+
+/** 共享 CLI 执行原语：ease-cli 候选解析 + argv 直跑（桥与未来 doctor/受管工具同口径）。
+ *  [会话单源 2026-12-31] stateDir 传入时注入 EASE_DIR（setdefault：process.env 显式设置
+ *  优先，同 skill child_env 纪律）——桥与技能登录态收敛同一存储。 */
+export function runEaseCli(opts: { bin: string; timeoutMs?: number; stateDir?: string }, args: string[]): Promise<CliRunResult> {
 	const resolution = resolveEaseBin({ bin: opts.bin });
 	if (!resolution.bin) {
 		const probedList = resolution.probed.slice(0, 4).map((p) => `${p.candidate}(${p.error ?? "?"})`).join("、");
 		return Promise.resolve({ ok: false, exitCode: null, stdout: "", stderr: "", error: `未找到 ease-cli（候选探测全失败：${probedList}${resolution.probed.length > 4 ? "…" : ""}）——修复指引：sudo ln -sf <真实 ease-cli> /usr/local/bin/ease-cli 或设 env MINIPIBOT_EASE_BIN` });
 	}
-	return runCliProcess(resolution.bin, args, { timeoutMs: opts.timeoutMs ?? CLI_TIMEOUT_MS, errorLabel: "ease-cli" });
+	const env: Record<string, string> | undefined =
+		(!process.env.EASE_DIR && opts.stateDir) ? { EASE_DIR: easeSessionDir(opts.stateDir) } : undefined;
+	return runCliProcess(resolution.bin, args, { timeoutMs: opts.timeoutMs ?? CLI_TIMEOUT_MS, errorLabel: "ease-cli", ...(env ? { env } : {}) });
 }
 
 /** JSON 语义 runner（桥轮询用；测试注入同款签名）。 */
@@ -187,7 +201,7 @@ export type EaseCliRunner = (args: string[]) => Promise<{ ok: boolean; json?: Re
 
 function defaultRunner(config: AppConfig): EaseCliRunner {
 	return async (args) => {
-		const res = await runEaseCli({ bin: config.ease.bin }, args);
+		const res = await runEaseCli({ bin: config.ease.bin, stateDir: config.stateDir }, args);
 		if (res.error) return { ok: false, error: res.error };
 		if (!res.ok) return { ok: false, error: (res.stderr || res.stdout).trim().slice(0, 300) || `exit ${res.exitCode}` };
 		try {

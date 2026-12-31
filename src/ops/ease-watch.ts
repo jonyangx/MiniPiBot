@@ -101,7 +101,7 @@ export function resolveEaseTarget(rows: EaseTaskRow[], target: string): EaseTarg
 
 /** task list --json 查询（真实 CLI；测试经 EaseCommandDeps.listTasks 注入）。 */
 export async function listEaseTasks(config: AppConfig): Promise<{ ok: true; rows: EaseTaskRow[] } | { ok: false; error: string }> {
-	const res = await runEaseCli({ bin: config.ease.bin }, ["task", "list", "--json"]);
+	const res = await runEaseCli({ bin: config.ease.bin, stateDir: config.stateDir }, ["task", "list", "--json"]);
 	if (res.error) return { ok: false, error: res.error };
 	if (!res.ok) return { ok: false, error: (res.stderr || res.stdout).trim().slice(0, 200) || `exit ${res.exitCode}` };
 	try {
