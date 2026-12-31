@@ -1,5 +1,5 @@
 /**
- * ease-cli skill 固定入口（skills/ease-cli/scripts/cli.py）行为测试（ease-cli 0.9.2 命令面）：
+ * ease-cli skill 固定入口（skills/ease/scripts/cli.py，2026-12-31 目录改名 skills/ease-cli → skills/ease）行为测试（ease-cli 0.9.2 命令面）：
  * 经 EASE_CLI_BIN 注入 fake ease-cli，验证——
  * ① 派发精确性：子命令 → ease-cli argv 构造正确（命令词来自派发表、参数只填值位、
  *    0.9.2 语义：session 族 --session-id、task detail/progress/watch 位置参数直传，
@@ -17,7 +17,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { isWindows, skipUnless } from "../helpers.ts";
 
-const SCRIPT = path.resolve(import.meta.dirname, "../../skills/ease-cli/scripts/cli.py");
+const SCRIPT = path.resolve(import.meta.dirname, "../../skills/ease/scripts/cli.py");
 const REPO = path.resolve(import.meta.dirname, "../..");
 
 let python3: string | null = null;
