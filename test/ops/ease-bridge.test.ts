@@ -489,13 +489,15 @@ test("[EM-120-S1] events 档（契约面）：--events-only 差量＋subtype 结
 	];
 	let call = 0;
 	let sinceArg: string | undefined;
-	let sawEventsOnly = false;
+	let sawEventsOnly = false; // 反向哨兵：桥已不带 --events-only（心跳卡需全消息面）
+	let sawTaskMessages = false;
 	await withBridge(
 		{
 			status: { state: "healthy", message: "ok" },
 			contract: CONTRACT_SCHEMA4,
 			messages: (args) => {
-				sawEventsOnly = args.includes("--events-only") && args.includes("task") && args.includes("messages");
+				sawEventsOnly = args.includes("--events-only");
+				sawTaskMessages = args.includes("task") && args.includes("messages");
 				const sinceIdx = args.indexOf("--since");
 				sinceArg = sinceIdx >= 0 ? args[sinceIdx + 1] : undefined;
 				return batches[Math.min(call, batches.length - 1)] as Record<string, unknown>;
@@ -505,7 +507,8 @@ test("[EM-120-S1] events 档（契约面）：--events-only 差量＋subtype 结
 			bridge.noteSession("sess-task-1");
 			await bridge.tickNow(); // 基线：不推历史，游标=nextAfterSeq。
 			assert.equal(pushed.length, 0, "首拍建基线不回放");
-			assert.ok(sawEventsOnly, "差量走 task messages --events-only（契约字段单面）");
+			assert.ok(sawTaskMessages, "差量走 task messages 全消息面（EM-126 心跳卡需心跳进流）");
+			assert.equal(sawEventsOnly, false, "不带 --events-only（该面滤心跳＝心跳卡死代码，实发已证）");
 			assert.equal(bridge.snapshot().cursors?.["sess-task-1"], 100, "基线游标取顶层 nextAfterSeq");
 			call = 1;
 			await bridge.tickNow();

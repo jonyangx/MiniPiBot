@@ -277,7 +277,7 @@ export function classifyEaseMessage(message: EaseSessionMessage): EaseEventKind 
 	if (type === "question_card") return "question";
 	if (type === "terminal") return "terminal";
 	if (type === "progress") {
-		// [EM-120-S1] 心跳经 `--events-only` 上游过滤（结构性依据 subtype=heartbeat，非文案）；
+		// [EM-120-S1→EM-126] 心跳已由 drain 心跳卡分支前置消费（结构性依据 subtype=heartbeat）；
 		// 此处留结构化字段一行防御（漏网心跳静默）——不再对人类面改写文案做正则。
 		if (message.subtype === "heartbeat") return undefined;
 		return "stage";
@@ -516,8 +516,10 @@ export function startEaseBridge(opts: {
 	/**
 	 * [BRD-052 R2/R3 events 档] 差量拉取＋确定性分类推送（tick 内联，healthy 前置）。
 	 * - [EM-120-S1 契约对齐] 单面差量：`<messagesCommand> messages --session-id … --since
-	 *   <cursor> --limit 50 --events-only`（命令族＝contract.messagesCommand 契约字段直读；
-	 *   `--events-only` 上游滤周期心跳与用户消息——消费流零心跳零文案正则）；
+	 *   <cursor> --limit 50`（命令族＝contract.messagesCommand 契约字段直读）。
+	 *   [EM-126 执行中心跳卡] **不带 --events-only**——该面滤心跳致执行期唯一信号（核对
+	 *   时间戳）进不来，心跳卡成死代码（2026-12-31 实发）；全消息面下心跳由执行中心跳卡
+	 *   消费（10 分钟节流），user_message/其余由 classify 静默兜底；
 	 * - 游标 = 顶层 nextAfterSeq（契约钉死恒在；nextEaseMessagesCursor 单点）；
 	 * - 基线化：无游标的首拍只建基线（不回放历史——baselined 纪律，orca 桥同款）；
 	 * - 分类（classifyEaseMessage 零 LLM）：question→问题卡／terminal→终态卡＋注销（**仅
@@ -535,7 +537,7 @@ export function startEaseBridge(opts: {
 			const sessionId = entry.sessionId;
 			try {
 				const cursor = state.cursors?.[sessionId];
-				const args = ["-o", "json", messagesCommand, "messages", "--session-id", sessionId, "--limit", "50", "--events-only",
+				const args = ["-o", "json", messagesCommand, "messages", "--session-id", sessionId, "--limit", "50",
 					...(cursor !== undefined ? ["--since", String(cursor)] : [])];
 				const res = await run(args);
 				if (!res.ok || !res.json || !Array.isArray(res.json.messages)) continue;
