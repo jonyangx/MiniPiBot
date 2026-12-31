@@ -136,6 +136,8 @@ export async function runChat(config: AppConfig, argv: string[]): Promise<number
 	const { createWorkflowRunner } = await import("../../ops/workflow-runner.ts");
 	const skillEvolution = new SkillEvolution({
 		stateDir: config.stateDir,
+		scriptOptions: { cwd: config.stateDir, tmpDir: config.tmpDir, timeoutMs: config.turnTimeoutMs,
+			sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny },
 		run: createWorkflowRunner(config, { modelRuntime, model }),
 		ask: createOneShotAsk(config, { modelRuntime, model }),
 		notify: notifyTerminal,

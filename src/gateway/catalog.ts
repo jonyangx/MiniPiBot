@@ -13,6 +13,7 @@ import path from "node:path";
 import { hasAdoptedScriptPin, parseSkillCliBins, readAdoptedScript, resolveExecutableSkillScriptEntry, skillAuthorizationIssue, skillPackageFingerprint, stripFrontmatter } from "../chat/skill-reflection.ts";
 import type { SkillScriptEntry } from "../chat/skill-script-trust.ts";
 import type { AppConfig } from "../config/config.ts";
+import { platformArchKey } from "../infra/platform.ts";
 
 /** A2A/MCP/Swarm skill 名约定（与 skill-reflection 的 SKILL_NAME_RE 一致）。 */
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -216,7 +217,7 @@ export function exportSwarmCapabilities(
 	return {
 		agentKind: "minipibot",
 		agentVersion: opts.agentVersion,
-		platform: opts.platform ?? `${process.platform}-${process.arch}`,
+		platform: opts.platform ?? platformArchKey(),
 		maxConcurrent: Math.max(1, Math.floor(opts.maxConcurrent ?? 1)),
 		trustMode,
 		modes,

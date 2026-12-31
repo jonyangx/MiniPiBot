@@ -595,3 +595,47 @@ test("终态结算后停止派发：s1 审批拒绝后，独立 s2 不再真实�
 		assert.equal(calls.some((c) => c.command === "demo-cmd probe"), false, "s2 不产生真实执行");
 	})();
 });
+
+test("BRD-055 R1：脚本步验收只匹配进程输出——前缀回执词不喂 contains 检查（output ?? text 口径）", (t) => {
+	const state = fixture(t);
+	let scriptTest: ((result: { status: "ok" | "failed"; exitCode: number; truncated?: boolean; text: string; output?: string }) => Promise<string>) | undefined;
+	const gate: ShellTaskGate = {
+		requestAndWaitCommand: async () => ({ status: "denied" }),
+		requestScriptTrial: async (_script, test) => {
+			scriptTest = test as never;
+			return "审批卡";
+		},
+	};
+	const { runner, store } = makeRunner(state, { gate });
+	return (async () => {
+		// 「完成」只出现在宿主回执前缀（脚本已执行完成：），真实输出不含——不得命中。
+		await runner.run("local:u:a", {
+			goal: "巡检", kind: "mutation",
+			steps: [{ id: "s1", script: "echo run-ok", check: { kind: "output-contains", text: "完成" } }],
+		});
+		const firstId = store.list("local:u:a")[0]!.id;
+		assert.ok(scriptTest);
+		await scriptTest({ status: "ok", exitCode: 0, text: "脚本已执行完成：\nrun-ok", output: "run-ok" });
+		assert.equal(store.get(firstId, "local:u:a")!.steps[0]!.checkResult, "fail", "前缀回执词不得通过 contains 检查");
+		// 真实输出命中 → pass（口径只收紧误报，不破坏真命中）。新记录按 id 差集定位（不依赖 list 排序）。
+		const knownIds = new Set(store.list("local:u:a").map((r) => r.id));
+		await runner.run("local:u:a", {
+			goal: "巡检2", kind: "mutation",
+			steps: [{ id: "s1", script: "echo 巡检完成", check: { kind: "output-contains", text: "完成" } }],
+		});
+		const secondId = store.list("local:u:a").find((r) => !knownIds.has(r.id))!.id;
+		assert.ok(scriptTest);
+		await scriptTest({ status: "ok", exitCode: 0, text: "脚本已执行完成：\n巡检完成", output: "巡检完成" });
+		assert.equal(store.get(secondId, "local:u:a")!.steps[0]!.checkResult, "pass");
+		// 失败路径：output 缺失时回退 text（含原始输出），检查仍可对原始输出匹配。
+		const known2 = new Set(store.list("local:u:a").map((r) => r.id));
+		await runner.run("local:u:a", {
+			goal: "巡检3", kind: "mutation",
+			steps: [{ id: "s1", script: "exit 3", check: { kind: "output-contains", text: "boom" } }],
+		});
+		const thirdId = store.list("local:u:a").find((r) => !known2.has(r.id))!.id;
+		assert.ok(scriptTest);
+		await scriptTest({ status: "failed", exitCode: 3, text: "脚本执行失败（退出码 3）：\nboom\nat line 1", output: "boom\nat line 1" });
+		assert.equal(store.get(thirdId, "local:u:a")!.steps[0]!.checkResult, "pass");
+	})();
+});

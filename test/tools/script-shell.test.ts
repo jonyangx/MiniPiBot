@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, MAX_SCRIPT_CHARS, runShellScript, solidifiedWrapperHint } from "../../tools/script-shell.ts";
+import { classifyScript, createRunAdoptedSkillTool, createScriptRepair, createScriptShellTool, executeShellScript, MAX_SCRIPT_CHARS, runShellScript, solidifiedWrapperHint } from "../../tools/script-shell.ts";
 import { platformId } from "../../src/infra/platform.ts";
 
 /** 测试用宽松 execute 签名（同 e2e.test.ts 的 cast 模式）。 */
@@ -804,7 +804,7 @@ test("solidifiedWrapperHint: Python 短参数/env -u/2>&1/VAR+cd/drift/cliResolv
 
 	// 5) drift 态给出 --refresh 引导（不误报未固化）。
 	const driftHint = solidifiedWrapperHint("python3 skills/ease-cli/scripts/cli.py status", () => ({ state: "drift", issue: "package-drift" }));
-	assert.equal(driftHint?.kind, "hint");
+	assert.equal(driftHint?.kind, "blocked");
 	assert.match(driftHint!.text, /--refresh/);
 
 	// 6) cliResolve 裸命令名仅返回 hint（避免误拦变更类审批）。
@@ -856,4 +856,60 @@ test("createScriptShellTool readonlyAuto 受 readonlyRoots 约束（越界路径
 		assert.equal(res.content[0]?.type === "text" ? res.content[0].text : "", "APPROVAL_CARD", script);
 	}
 	assert.equal(approvals, 3);
+});
+
+test("BRD-055 R1: 失败/超时路径带结构化 output（验收输入=纯进程输出，前缀回执不入 output）", async (t) => {
+	const dir = tmp();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const failed = await executeShellScript(shellOpts(dir), "echo marker-out && exit 3");
+	assert.equal(failed.status, "failed");
+	assert.equal(failed.exitCode, 3);
+	assert.match(failed.output ?? "", /marker-out/, "失败路径 output=原始进程输出");
+	assert.doesNotMatch(failed.output ?? "", /脚本执行失败/, "宿主回执前缀不入 output");
+	assert.match(failed.text, /脚本执行失败/, "text 仍面向人（回执前缀保留）");
+	const slow = platformId() === "win32" ? "ping -n 6 127.0.0.1 >nul" : "sleep 5";
+	const timedOut = await executeShellScript({ ...shellOpts(dir), timeoutMs: 150 }, slow);
+	assert.equal(timedOut.status, "timeout");
+	assert.ok(timedOut.output !== undefined && timedOut.output.length > 0, "超时路径同样带 output");
+	assert.doesNotMatch(timedOut.output!, /脚本执行超时/);
+	// rejected 路径无进程输出，output 保持 undefined。
+	const rejected = await executeShellScript({ ...shellOpts(dir), sensitivePatterns: [".env"] }, "cat ~/.env");
+	assert.equal(rejected.status, "rejected");
+	assert.equal(rejected.output, undefined);
+});
+
+test("BRD-055 R2: \\$VAR 转义引用不展开（bash 字面量语义）——必死脚本不再误发 redirect", () => {
+	const resolve = (name: string) => (name === "weoa-todo" ? "solidified" as const : null);
+	// 未转义 "$VAR"（bash 会展开）→ redirect 保持。
+	const expanded = solidifiedWrapperHint('P="skills/weoa-todo"\npython3 "$P/scripts/cli.py" list', resolve);
+	assert.equal(expanded?.kind, "redirect");
+	assert.match(expanded!.text, /args=\["list"\]/);
+	// 转义 "\$VAR"（bash 字面量，脚本运行时必然找不到文件）→ 不展开、不误发 redirect（fail-closed 落回审批链）。
+	const escaped = solidifiedWrapperHint('P="skills/weoa-todo"\npython3 "\\$P/scripts/cli.py" list', resolve);
+	assert.equal(escaped, null);
+});
+
+test("BRD-055 R4: ease 位置参数形态（SKILL.md 命令参考表）直达免审批；无 id / repo find 位置形态仍落卡", () => {
+	const resolve = (name: string) => (name === "ease-cli"
+		? { state: "solidified" as const, entry: { relative: "scripts/cli.py", kind: "python" as const } }
+		: null);
+	const cli = (bin: string) => (bin === "ease-cli" ? "ease-cli" : null);
+	const id = "550e8400-e29b-41d4-a716-446655440000";
+	// 位置形态（SKILL.md 80/81/93 行文档化）。
+	const get = solidifiedWrapperHint(`ease-cli session get ${id}`, resolve, cli);
+	assert.equal(get?.kind, "redirect");
+	assert.deepEqual(get?.kind === "redirect" ? get.args : undefined, ["session-get", id]);
+	const msgs = solidifiedWrapperHint(`ease-cli session messages ${id} --limit 20`, resolve, cli);
+	assert.deepEqual(msgs?.kind === "redirect" ? msgs.args : undefined, ["session-messages", id, "--limit", "20"]);
+	const taskMsgs = solidifiedWrapperHint(`ease-cli task messages ${id}`, resolve, cli);
+	assert.deepEqual(taskMsgs?.kind === "redirect" ? taskMsgs.args : undefined, ["task-messages", id]);
+	// 旗标形态保留（回归）。
+	const flagged = solidifiedWrapperHint(`ease-cli session get --session-id ${id}`, resolve, cli);
+	assert.deepEqual(flagged?.kind === "redirect" ? flagged.args : undefined, ["session-get", id]);
+	// 无 id → 仍落 hint（审批链，fail-closed）。
+	assert.equal(solidifiedWrapperHint("ease-cli session get", resolve, cli)?.kind, "hint");
+	// repo find 文档化 bash 形态是 --system 旗标；位置形态不收（两层口径不混淆）。
+	assert.equal(solidifiedWrapperHint("ease-cli repo find omnisight", resolve, cli)?.kind, "hint");
+	const repoFlagged = solidifiedWrapperHint("ease-cli repo find --system omnisight", resolve, cli);
+	assert.deepEqual(repoFlagged?.kind === "redirect" ? repoFlagged.args : undefined, ["repo-find", "omnisight"]);
 });

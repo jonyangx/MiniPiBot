@@ -7,6 +7,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { classifierPlatform, describeHardDenyHit, describeSensitiveHit, findDisallowedReadOnlyPath, hasTildePath, matchesHardDeny, matchesReadOnly, matchesSensitive, type ClassifierPlatform } from "./bash.ts";
 import { isReadonlyScript, scriptTouchesGateCarrier } from "./risk.ts";
 import type { SkillAuthorizationIssue } from "../src/chat/skill-script-trust.ts";
+import type { SkillScriptFile } from "../src/chat/skill-reflection.ts";
 import { log } from "../src/infra/logger.ts";
 import { checkShellReady, decodeConsoleOutput, hostShellEnv, mergeEnv, normalizeScriptNewlines, safeOpenNoFollow, scriptFileContent, scriptFileExt, spawnSpec, shellScriptSpec } from "../src/infra/platform.ts";
 
@@ -87,6 +88,8 @@ export type ShellScriptOptions = {
 export type ShellScriptResult = {
 	status: "ok" | "failed" | "timeout" | "cancelled" | "rejected";
 	text: string;
+	/** 验收只匹配进程输出，排除宿主回执和运行编号。 */
+	output?: string;
 	/** BRD-028 R3：结构化退出码（number=正常结束；null=被信号终止；undefined=未知/未启动）。缺失退出码保留未知，禁止从回执文案推测。 */
 	exitCode?: number | null;
 	/** 输出是否被截断（截断可能导致关键字段缺失——验收判定须保留未验证项）。 */
@@ -220,11 +223,12 @@ export async function executeShellScript(
 		// BRD-013 R3.6：Windows 原生命令输出按活动代码页解码（POSIX 恒 utf8）。
 		const stdoutText = decodeConsoleOutput(stdout as Buffer);
 		const stderrText = decodeConsoleOutput(stderr as Buffer);
-		const output = [stdoutText, stderrText].filter(Boolean).join("\n") || "(no output)";
+		const output = [stdoutText, stderrText].filter(Boolean).join("\n");
 		return {
 			status: "ok", exitCode: 0,
+			output: output.slice(0, maxOutputChars),
 			truncated: output.length > maxOutputChars,
-			text: `脚本已执行完成：\n${truncate(output, maxOutputChars)}`,
+			text: `脚本已执行完成：\n${truncate(output || "(no output)", maxOutputChars)}`,
 		};
 	} catch (err) {
 		const e = err as { stdout?: unknown; stderr?: unknown; killed?: boolean; code?: string | number; message?: string };
@@ -235,13 +239,14 @@ export async function executeShellScript(
 			decodeConsoleOutput(Buffer.isBuffer(chunk) ? chunk : Buffer.from(typeof chunk === "string" ? chunk : "", "utf8"));
 		const raw = [decode(e.stderr), decode(e.stdout), !Buffer.isBuffer(e.stderr) && !Buffer.isBuffer(e.stdout) ? e.message : undefined]
 			.filter(Boolean).join("\n") || "(no output)";
-		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
+		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, output: truncate(raw, maxOutputChars), text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
 		// 失败回执折叠连续重复行（同错误多命令重复输出时防刷屏）。
 		const output = truncate(collapseRepeats(raw), maxOutputChars);
-		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
+		// BRD-055 R1：失败/超时路径同样带结构化 output（验收只匹配进程输出，前缀回执不入 output）。
+		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, output, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
 		// execFile 非 shell 下 code 为 number；字符串 code = 启动失败（未知退出码）。
-		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
-		return { status: "failed", exitCode: undefined, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
+		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, output, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
+		return { status: "failed", exitCode: undefined, output, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
 	} finally {
 		try { fs.rmSync(file, { force: true }); } catch { /* 清理失败不影响结果 */ }
 	}
@@ -315,6 +320,7 @@ export async function executePythonSkillScript(
 		const argText = argv.join("\n");
 		const argVerdict = classifyScript(argText, opts);
 		// 行号 = 参数序位（1 基，join("\n") 每参数一行）——判据披露与脚本路径同口径。
+		if (argText.length > MAX_SCRIPT_CHARS) return { status: "rejected", text: `REJECTED: 固定脚本参数总长度超过 ${MAX_SCRIPT_CHARS} 字符。` };
 		if (argVerdict === "reject-harddeny") {
 			logHardDenyRejected("args", argText, opts);
 			return { status: "rejected", text: rejectHardDenyText(argText, opts, "固定脚本参数") };
@@ -371,11 +377,12 @@ export async function executePythonSkillScript(
 		});
 		const stdoutText = decodeConsoleOutput(stdout as Buffer);
 		const stderrText = decodeConsoleOutput(stderr as Buffer);
-		const output = [stdoutText, stderrText].filter(Boolean).join("\n") || "(no output)";
+		const output = [stdoutText, stderrText].filter(Boolean).join("\n");
 		return {
 			status: "ok", exitCode: 0,
+			output: output.slice(0, maxOutputChars),
 			truncated: output.length > maxOutputChars,
-			text: `脚本已执行完成：\n${truncate(output, maxOutputChars)}`,
+			text: `脚本已执行完成：\n${truncate(output || "(no output)", maxOutputChars)}`,
 		};
 	} catch (err) {
 		const e = err as { stdout?: unknown; stderr?: unknown; killed?: boolean; code?: string | number; message?: string };
@@ -383,11 +390,41 @@ export async function executePythonSkillScript(
 			decodeConsoleOutput(Buffer.isBuffer(chunk) ? chunk : Buffer.from(typeof chunk === "string" ? chunk : "", "utf8"));
 		const raw = [decode(e.stderr), decode(e.stdout), !Buffer.isBuffer(e.stderr) && !Buffer.isBuffer(e.stdout) ? e.message : undefined]
 			.filter(Boolean).join("\n") || "(no output)";
-		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
+		if (signal?.aborted) return { status: "cancelled", exitCode: undefined, output: truncate(raw, maxOutputChars), text: `脚本执行已中止。\n${truncate(raw, maxOutputChars)}` };
 		const output = truncate(collapseRepeats(raw), maxOutputChars);
-		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
-		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
-		return { status: "failed", exitCode: undefined, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
+		// BRD-055 R1：失败/超时路径同样带结构化 output（验收只匹配进程输出，前缀回执不入 output）。
+		if (e.killed) return { status: "timeout", exitCode: null, truncated: raw.length > maxOutputChars, output, text: `脚本执行超时（${timeoutMs}ms）已强制终止。\n${output}` };
+		if (typeof e.code === "number") return { status: "failed", exitCode: e.code, truncated: raw.length > maxOutputChars, output, text: `脚本执行失败（退出码 ${e.code}）：\n${output}` };
+		return { status: "failed", exitCode: undefined, output, text: `脚本执行失败（${e.message ? e.message.slice(0, 200) : "未知错误"}）：\n${output}` };
+	}
+}
+
+/** 私有版本从已校验的快照恢复入口和同级模块，每次调用使用独立目录。 */
+export async function executeVersionPython(
+	opts: ShellScriptOptions, files: readonly SkillScriptFile[], argv: readonly string[], signal?: AbortSignal,
+): Promise<ShellScriptResult> {
+	const entry = files.find((file) => file.name === "cli.py") ?? (files.length === 1 ? files[0] : undefined);
+	if (!entry) return { status: "rejected", text: "REJECTED: 私有版本缺少唯一 Python 入口。" };
+	for (const file of files) {
+		if (!/^[a-z0-9][a-z0-9._-]{0,39}\.py$/.test(file.name) || scriptTouchesGateCarrier(file.content)) {
+			return { status: "rejected", text: "REJECTED: 私有版本文件名无效或涉及门禁载体写入。" };
+		}
+		const verdict = classifyScript(file.content, opts);
+		if (verdict === "reject-harddeny") return { status: "rejected", text: rejectHardDenyText(file.content, opts, file.name) };
+		if (verdict === "reject-sensitive") return { status: "rejected", text: rejectSensitiveText(file.content, opts, file.name) };
+		if (verdict !== "run") return { status: "rejected", text: "REJECTED: 私有版本脚本为空或超长。" };
+	}
+	const scripts = path.join(opts.tmpDir, "scripts");
+	fs.mkdirSync(scripts, { recursive: true, mode: 0o700 });
+	const dir = fs.mkdtempSync(path.join(scripts, "skill-"));
+	try {
+		for (const file of files) fs.writeFileSync(path.join(dir, file.name), file.content, { mode: 0o600, flag: "wx" });
+		return await executePythonSkillScript(opts, {
+			script: entry.content, source: path.join(dir, entry.name), skillRoot: dir,
+			entry: { kind: "python", relative: "scripts/" + entry.name },
+		}, signal, argv);
+	} finally {
+		try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* tmp-cleanup 兜底 */ }
 	}
 }
 
@@ -404,7 +441,7 @@ const COMMENT_LINE_RE = /^\s*#/;
 const ENV_LINE_RE = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"$`\\]*"|'[^']*'|[^\s"'$`;&|<>()]*)\s*$/;
 const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const INTERPRETER_BASENAME_RE = /^(?:python(?:\d+(?:\.\d+)*)?|bash|sh|zsh|dash)$/;
-const UNSAFE_CLAUSE_RE = /[|&<>`]|(\$\()/;
+const UNSAFE_CLAUSE_RE = /[|&<>`()]|\$\(/;
 
 /** 剥除未加引号的行内 `# ...` 注释（保留 `#` 前空白外正文）。 */
 function stripInlineComment(line: string): string {
@@ -440,7 +477,7 @@ function hasUnquotedCompositeSyntax(clause: string): boolean {
 		if (ch === '"' || ch === "'") { quote = ch; continue; }
 		if (UNSAFE_CLAUSE_RE.test(clause.slice(i, i + 2))) return true;
 	}
-	return false;
+	return quote !== null || escaped;
 }
 
 /** 将一行脚本按顶层 `&&` / `;` 切段（引号内不切），保留 `|`/`||`/`&` 在段内供复合判定。 */
@@ -485,7 +522,7 @@ function tokenizeShellClause(clause: string): string[] {
 	let hasToken = false;
 	for (let i = 0; i < clause.length; i++) {
 		const ch = clause[i]!;
-		if (escaped) { cur += ch; escaped = false; hasToken = true; continue; }
+		if (escaped) { cur += quote === '"' && !/[$`"\\]/.test(ch) ? "\\" + ch : ch; escaped = false; hasToken = true; continue; }
 		if (ch === "\\" && quote !== "'") { escaped = true; hasToken = true; continue; }
 		if (quote) {
 			if (ch === quote) quote = null;
@@ -493,7 +530,7 @@ function tokenizeShellClause(clause: string): string[] {
 			continue;
 		}
 		if (ch === '"' || ch === "'") { quote = ch; hasToken = true; continue; }
-		if (/\s/.test(ch)) {
+		if (ch === " " || ch === "\t") {
 			if (hasToken) { tokens.push(cur); cur = ""; hasToken = false; }
 			continue;
 		}
@@ -528,7 +565,7 @@ function stripHarmlessFdMerge(clause: string): string {
 		}
 		out += ch;
 	}
-	return out.replace(/\s+/g, " ").trim();
+	return out.trim();
 }
 
 /** 从复合段提取主调用前缀（切掉管道/重定向及紧邻重定向前的裸 fd 数字如 `2>/tmp/out`）。 */
@@ -545,6 +582,9 @@ function parseSimpleEnvAssignment(clause: string): { key: string; value: string 
 	if (!m) return undefined;
 	const key = m[1]!;
 	let value = m[2]!;
+	// 只接受宿主约定的状态目录前缀，不展开用户输入的任意变量。
+	const rooted = /^("?)\$(?:HOME|MINIPIBOT_STATE_DIR|\{HOME\}|\{MINIPIBOT_STATE_DIR\})\/skills\/[a-z0-9-]+(?:\/scripts)?\/?\1$/.test(value);
+	if (rooted) return { key, value: value.replace(/^"|"$/g, "") };
 	if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
 		if (value.startsWith('"') && /[$`\\]/.test(value)) return undefined;
 		value = value.slice(1, -1);
@@ -554,17 +594,19 @@ function parseSimpleEnvAssignment(clause: string): { key: string; value: string 
 	return { key, value };
 }
 
-/** 仅展开单个 `$VAR` 或 `${VAR}` 的已知常量引用，供 `VAR=... && cd "$VAR"` 识别。 */
+/** 仅展开单个 `$VAR` 或 `${VAR}` 的已知常量引用，供 `VAR=... && cd "$VAR"` 识别。
+ * BRD-055 R2：跳过反斜杠转义的 `\$VAR`（bash 双引号内为字面量，不展开）——
+ * 作用于原始条款文本时保持 bash 语义；`\\$VAR`（双反斜杠）极 corner 从简不区分（见 BRD-055 §4）。 */
 function expandKnownVars(clause: string, vars: ReadonlyMap<string, string>): string {
 	if (!vars.size || !clause.includes("$")) return clause;
-	return clause.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced?: string, bare?: string) => {
+	return clause.replace(/(?<!\\)\$\{([A-Za-z_][A-Za-z0-9_]*)\}|(?<!\\)\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced?: string, bare?: string) => {
 		const key = braced ?? bare ?? "";
 		return vars.get(key) ?? full;
 	});
 }
 
 /** 判断某段是否是「真正执行该入口」的调用（跳过可选 env [-u KEY]/exec/VAR=VAL 前缀与解释器无害 flag；拒绝 cat/rm/cp/-c/-m 等）。 */
-function parseEntryInvocation(clause: string, match: string): { isCall: true; args: string[] } | { isCall: false } {
+function parseEntryInvocation(clause: string, match: string, vars: ReadonlyMap<string, string>): { isCall: true; args: string[]; path: string; prefix: string[] } | { isCall: false } {
 	const tokens = tokenizeShellClause(stripHarmlessFdMerge(clause));
 	let i = 0;
 	while (i < tokens.length) {
@@ -590,19 +632,62 @@ function parseEntryInvocation(clause: string, match: string): { isCall: true; ar
 	}
 	const entryTok = tokens[i];
 	if (!entryTok) return { isCall: false };
-	const normalizedTok = entryTok.replace(/^\.\//, "");
+	const normalizedTok = expandKnownVars(entryTok, vars).replace(/^\.\//, "");
 	const matchesExact = normalizedTok === match || normalizedTok.endsWith(`/${match}`);
 	if (!matchesExact) return { isCall: false };
-	return { isCall: true, args: tokens.slice(i + 1) };
+	return { isCall: true, args: tokens.slice(i + 1), path: normalizedTok, prefix: tokens.slice(0, i) };
+}
+
+/** 路径只能指向当前状态目录，不能用另一个目录下的同名技能替换固定入口。 */
+function matchesSkillPath(value: string, skillRoot: string, relative: string): boolean {
+	const root = skillRoot.replaceAll("\\", "/");
+	const state = path.posix.dirname(path.posix.dirname(root));
+	const literal = value.replace(/^\.\//, "").replace(/\/$/, "");
+	const normalized = literal.replace(/^\$(?:HOME|MINIPIBOT_STATE_DIR|\{HOME\}|\{MINIPIBOT_STATE_DIR\})(?=\/)/, () => state);
+	const expected = relative ? root + "/" + relative : root;
+	return normalized === expected || normalized === path.posix.relative(state, expected);
+}
+
+/** 只映射 ease-cli 固定入口已声明的只读查询，参数仍由 cli.py 的 BUILDERS 校验。 */
+function easeQueryArgs(tokens: string[]): string[] | undefined {
+	const [group, sub, ...rest] = tokens;
+	if (group === "status" || group === "whoami" || group === "dpms") return tokens;
+	if (group === "chat" && sub === "status") return ["chat-status", ...rest];
+	if (group === "chat" && sub === "agent" && (rest[0] === "list" || rest[0] === "connectors")) {
+		return ["chat-agent-" + rest[0], ...rest.slice(1)];
+	}
+	if (group === "project" && (sub === "members" || sub === "sessions")) return ["project-" + sub, ...rest];
+	if (group === "task" && (sub === "summary" || sub === "tree")) return ["task-" + sub, ...rest];
+	if (group === "task" && (sub === "detail" || sub === "progress" || sub === "watch") && rest[0] && !rest[0].startsWith("-")) {
+		return ["task-" + sub, ...rest];
+	}
+	if (group === "task" && sub === "list") {
+		return ["task-list", ...rest.map((arg) => arg === "--json" ? "--full" : arg)];
+	}
+	if ((group === "project" || group === "session") && sub === "list") return [group + "-list", ...rest];
+	if (group === "issue" && sub === "recent") return ["issue-recent", ...rest];
+	const idQuery = (group === "session" && (sub === "get" || sub === "messages"))
+		|| (group === "task" && sub === "messages");
+	const flag = idQuery ? "--session-id" : group === "repo" && sub === "find" ? "--system" : undefined;
+	// BRD-055 R4：位置形态（SKILL.md 命令参考表文档化的 `session get <id>` / `session messages <id>` /
+	// `task messages <id>`）——首个非 flag 参数即 id，其余原样透传（与 cli.py _build_id_query 一致）。
+	// repo find 文档化 bash 形态是 `--system <名>` 旗标，位置形态不收（两层口径不混淆）。
+	if (idQuery && rest[0] && !rest[0].startsWith("-")) return [group + "-" + sub, rest[0], ...rest.slice(1)];
+	if (!flag || !rest.includes(flag)) return undefined;
+	const index = rest.indexOf(flag);
+	const id = rest[index + 1];
+	if (!id || id.startsWith("-")) return undefined;
+	return [group + "-" + sub, id, ...rest.slice(0, index), ...rest.slice(index + 2)];
 }
 
 export type SolidifiedWrapperTarget =
-	| { state: "solidified"; entry?: { relative: string; kind: "shell" | "python" } }
+	| { state: "solidified"; entry?: { relative: string; kind: "shell" | "python" }; skillRoot?: string }
 	| { state: "drift"; issue: "package-drift" | "entry-drift" }
 	| { state: "installed" };
 
 export type SolidifiedWrapperHint =
 	| { kind: "redirect"; skill: string; args?: string[]; text: string }
+	| { kind: "blocked"; text: string }
 	| { kind: "hint"; text: string };
 
 /**
@@ -611,7 +696,7 @@ export type SolidifiedWrapperHint =
  * - 命中非入口 sibling、shell 入口带参、多段调用或任意复合语法（`|`, `||`, `&`, `<`, `>`, `$(`, `` ` ``）→ hint；
  * - drift（曾固化但指纹漂移）→ hint 引导 `--refresh` 恢复（不误报未固化）；
  * - installed（有入口未固化）→ hint 引导 /skill solidify。
- * - cliResolve（可选）：裸 CLI 命令名（如 `ease-cli status`）命中已固化技能时只给 hint（避免误拦变更类审批）。
+ * - cliResolve（可选）：仅明确映射的只读查询改道。其他 CLI 命令只提示。
  */
 export function solidifiedWrapperHint(
 	script: string,
@@ -633,17 +718,16 @@ export function solidifiedWrapperHint(
 			if (assign) envVars.set(assign.key, assign.value);
 		}
 	}
-	const candidates: Array<{ name: string; match: string; relPath: string; state: "solidified" | "installed" | "drift"; issue?: "package-drift" | "entry-drift"; entry?: { relative: string; kind: "shell" | "python" } }> = [];
+	const candidates: Array<{ name: string; match: string; relPath: string } & SolidifiedWrapperTarget> = [];
 	const pushCandidate = (name: string, match: string, relPath: string): void => {
 		if (!name || candidates.some((c) => c.name === name)) return;
 		const resolved = resolve(name);
 		if (resolved === null) return;
 		if (typeof resolved === "string") candidates.push({ name, match, relPath, state: resolved });
-		else if (resolved.state === "drift") candidates.push({ name, match, relPath, state: "drift", issue: resolved.issue });
-		else candidates.push({ name, match, relPath, state: resolved.state, ...(resolved.state === "solidified" && resolved.entry ? { entry: resolved.entry } : {}) });
+		else candidates.push({ name, match, relPath, ...resolved });
 	};
 	for (const clause of clauses) {
-		for (const m of clause.matchAll(SKILL_ENTRY_PATH_RE)) {
+		for (const m of expandKnownVars(clause, envVars).matchAll(SKILL_ENTRY_PATH_RE)) {
 			pushCandidate(m[1] ?? "", m[0] ?? "", m[2] ?? "");
 		}
 	}
@@ -686,6 +770,14 @@ export function solidifiedWrapperHint(
 				const binTok = tokens[i];
 				if (!binTok) continue;
 				const bin = (binTok.split(/[\\/]/).pop() ?? "").toLowerCase();
+				if (binTok === "ease-cli" && clauses.length === 1 && i === 0 && !hasUnquotedCompositeSyntax(stripHarmlessFdMerge(clause))) {
+					const args = easeQueryArgs(tokens.slice(1));
+					const target = args ? resolve(binTok) : null;
+					if (args && typeof target === "object" && target?.state === "solidified" && target.entry?.relative === "scripts/cli.py") {
+						return { kind: "redirect", skill: binTok, args, text: `请用 run_adopted_skill(skillName="ease-cli", args=${JSON.stringify(args)})。` };
+					}
+					if (target && typeof target === "object" && target.state === "drift") return driftHint(binTok, target.issue, true);
+				}
 				const matchedSkill = bin ? cliResolve(bin) : null;
 				if (matchedSkill) {
 					return {
@@ -699,41 +791,64 @@ export function solidifiedWrapperHint(
 	}
 	const invocations: string[][] = [];
 	let composite = false;
+	let directory = "";
+	let blocked = "";
 	for (const clause of clauses) {
 		const cleaned = stripHarmlessFdMerge(clause);
 		if (hasUnquotedCompositeSyntax(cleaned)) {
 			composite = true;
-			const invoked = parseEntryInvocation(leadingCommandSegment(cleaned), first.match);
+			const invoked = parseEntryInvocation(leadingCommandSegment(cleaned), first.match, envVars);
 			if (invoked.isCall) invocations.push(invoked.args);
 			continue;
 		}
 		if (SHELL_BOILERPLATE_RE.test(cleaned)) continue;
-		const invoked = parseEntryInvocation(cleaned, first.match);
+		const invoked = parseEntryInvocation(cleaned, first.match, envVars);
 		if (invoked.isCall) {
 			invocations.push(invoked.args);
+			if (first.state === "solidified" && first.skillRoot) {
+				const entryPath = directory && !invoked.path.startsWith("/") ? directory + "/" + invoked.path : invoked.path;
+				if (!matchesSkillPath(entryPath, first.skillRoot, first.relPath)) {
+					blocked = "入口路径与固化目录不一致，请使用 skills/<name> 下的固定入口。";
+				}
+				if (invoked.prefix.some((token) => ENV_ASSIGN_TOKEN_RE.test(token)) ||
+					(invoked.prefix.includes("env") && invoked.prefix.includes("-u"))) {
+					blocked = "固定入口使用服务环境，请移除临时环境设置并通过 <stateDir>/.env 配置所需变量。";
+				}
+			}
 			continue;
 		}
 		const expanded = expandKnownVars(cleaned, envVars);
 		const cd = SKILL_CD_RE.exec(expanded);
-		if (cd && cd[1] === first.name) continue;
-		if (ENV_LINE_RE.test(cleaned)) continue;
+		if (cd && cd[1] === first.name) {
+			directory = tokenizeShellClause(expanded)[1]?.replace(/\/$/, "") ?? "";
+			continue;
+		}
+		const assignment = parseSimpleEnvAssignment(cleaned);
+		if (assignment || ENV_LINE_RE.test(cleaned)) {
+			if (first.state === "solidified" && first.skillRoot &&
+				(!assignment || (process.env[assignment.key] !== assignment.value &&
+					!(assignment.key.endsWith("_DIR") && (matchesSkillPath(assignment.value, first.skillRoot, "") ||
+						matchesSkillPath(assignment.value, first.skillRoot, "scripts")))))) {
+				blocked = "固定入口使用服务环境，请移除临时环境设置并通过 <stateDir>/.env 配置所需变量。";
+			}
+			continue;
+		}
 		composite = true;
 	}
 	const args = invocations[0] ?? [];
 	if (first.state === "drift") {
-		const reason = first.issue === "package-drift"
-			? `整包指纹漂移（sibling 非文档文件已变化）——请用 /skill solidify ${first.name} <SHA-256> --refresh 重钉授权`
-			: `入口哈希漂移——请重新预览 /skill solidify ${first.name} 并确认新哈希`;
-		return {
-			kind: "hint",
-			text: `此脚本调用了已固化技能 ${first.name}，但当前授权已失效：${reason}。`,
-		};
+		return driftHint(first.name, first.issue, !composite && invocations.length === 1);
 	}
 	if (first.state === "solidified") {
-		const isExactEntry = !first.entry || first.relPath === first.entry.relative;
+		// orca 的三个只读 sibling 经固定派发器执行，其他 sibling 仍走审批。
+		const orcaSub = first.name === "orca" && first.entry?.relative === "scripts/cli.py"
+			? /^scripts\/orca-(tasks|status|help)$/.exec(first.relPath)?.[1] : undefined;
+		if (orcaSub) args.unshift(orcaSub);
+		const isExactEntry = !first.entry || first.relPath === first.entry.relative || Boolean(orcaSub);
 		const isShell = first.entry?.kind === "shell";
 		const shellArgsUnsupported = isShell && args.length > 0;
 		if (!composite && invocations.length === 1 && isExactEntry && !shellArgsUnsupported) {
+			if (blocked) return { kind: "blocked", text: `REJECTED: ${blocked}` };
 			const callSpec = isShell
 				? `skillName="${first.name}"（shell 入口无参调用）`
 				: `skillName="${first.name}", args=${JSON.stringify(args)}`;
@@ -768,6 +883,13 @@ export function solidifiedWrapperHint(
 		kind: "hint",
 		text: `此脚本调用了已安装技能 ${first.name} 的脚本——/skill solidify ${first.name} 审阅确认指纹后，同类操作可经 run_adopted_skill 免审批执行。`,
 	};
+}
+
+function driftHint(name: string, issue: "package-drift" | "entry-drift", direct: boolean): SolidifiedWrapperHint {
+	const reason = issue === "package-drift"
+		? `整包指纹漂移（sibling 非文档文件已变化）——请用 /skill solidify ${name} <SHA-256> --refresh 重钉授权`
+		: `入口哈希漂移——请重新预览 /skill solidify ${name} 并确认新哈希`;
+	return { kind: direct ? "blocked" : "hint", text: `此脚本调用了已固化技能 ${name}，但当前授权已失效：${reason}。` };
 }
 
 /**
@@ -808,7 +930,7 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 	return {
 		name: "run_shell_script",
 		label: "Run shell script (requires user approval)",
-		description: "Submit a complete shell script for a complex multi-step task. The user must approve it via /approve (or /deny); once approved the script is created and executed automatically and the output is returned. Instead of pasting script code into your reply and asking the user to run it manually, always use this tool for script-sized tasks.",
+		description: "Submit a complete shell script for a complex multi-step task. A single authorized fixed skill call runs directly. Other scripts follow the approval policy. Use run_adopted_skill for fixed entries and pass Python arguments as an array.",
 		promptGuidelines: [
 			"需要 shell 脚本完成复杂任务时，用 run_shell_script 提交完整脚本和可验证的预期结果 goal（用户审批后自动执行）。为关键步骤检查退出状态和最终产物。",
 			"脚本中 `$HOME` 与 `MINIPIBOT_STATE_DIR` 均已直接指向 bot 状态目录（如 `/home/pi/.minipibot`），访问子目录请直接写 `$HOME/<子目录>` 或 `$MINIPIBOT_STATE_DIR/<子目录>`——不要写 `~/.minipibot` 或 `$HOME/.minipibot`（会展开成双层路径），也不要盲目探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录。",
@@ -839,12 +961,13 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 			}
 			// #568 改道在敏感/硬拒/长度判定之后、审批之前——敏感/硬拒仍不可经改道绕过。
 			const hint = opts.wrapperHint?.(script);
+			if (hint?.kind === "blocked") return textResult(hint.text);
 			if (hint?.kind === "redirect") {
 				// R6 埋点（reflect-digest 采集契约，字符串固定勿改）：固化纯包装被改道免审批。
 				log.warn("[script] wrapper-redirected", { skill: hint.skill });
 				if (opts.executeRedirect) {
 					const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
-					if (direct !== null) return textResult(direct);
+					if (direct !== null) return { ...textResult(direct), details: { adoptedSkill: hint.skill } };
 				}
 				return textResult(hint.text);
 			}
@@ -907,16 +1030,107 @@ export interface ResolvedSkillScript {
  *   （固化 shell 入口/版本化围栏脚本）带参即拒——内容经平台 shell 执行，参数拼接即注入面。
  * - 注入范围与 run_shell_script 相同（管理员单聊 + 审批模式）；群聊/普通用户不注入。
  */
-export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & {
+export type AdoptedSkillOptions<T> = ShellScriptOptions & {
 	authorize?: () => boolean;
 	/** 读取已采纳 skill 脚本（含哈希校验）；返回 null = 未采纳/无脚本/内容已漂移。 */
 	resolveScript: (name: string) => string | ResolvedSkillScript | null;
-	resolveVersion?: (name: string) => Promise<{ script: string | null; version?: T } | undefined>;
+	resolveVersion?: (name: string) => Promise<{ script: string | null; scripts?: readonly SkillScriptFile[]; version?: T } | undefined>;
 	/** 解析失败的原因分类（仅失败文案；缺省回落通用文案）。2026-12-23 orca 实发锚点：
 	 * 整包指纹漂移解析失效但文案笼统，模型/运营者不知「--refresh 可恢复」→ 回落审批路径。 */
 	diagnose?: (name: string) => SkillAuthorizationIssue;
 	onOutcome?: (name: string, script: string, result: ShellScriptResult, started: number, version?: T) => Promise<ShellScriptResult>;
-}): ToolDefinition {
+};
+
+export async function executeAdoptedSkill<T>(
+	opts: AdoptedSkillOptions<T>, params: { skillName?: unknown; args?: unknown }, signal?: AbortSignal, solidifiedOnly = false,
+): Promise<ShellScriptResult> {
+	const rejected = (text: string): ShellScriptResult => ({ status: "rejected", text });
+	if (signal?.aborted || opts.authorize?.() === false) return rejected("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
+	const name = String(params.skillName ?? "").trim();
+	if (!name) return rejected("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
+	const argShape = validateSkillArgShape(params.args);
+	if (!argShape.ok) return rejected(argShape.text);
+	const argv = argShape.argv;
+	const resolved = await opts.resolveVersion?.(name);
+	if (signal?.aborted || opts.authorize?.() === false) return rejected("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
+	// 私有版本可带 Python 文件快照或 shell 围栏，已固化的安装入口仍优先。
+	// 仅当版本库显式归档（script=null 且无 active version）时屏蔽已固化入口；
+	// 若已显式固化（/skill solidify），优先使用固化入口，避免旧 chat 级围栏草稿覆盖新固化的 scripts/cli.py；
+	// 若活跃版本本身无脚本（如纯文档/prompt 版本），同样回落到已固化的 scripts/cli.py。
+	const versionArchived = resolved !== undefined && resolved.script === null && resolved.version === undefined;
+	const candidateRecord = !versionArchived ? opts.resolveScript(name) : undefined;
+	const isSolidified = Boolean(candidateRecord && typeof candidateRecord !== "string" && candidateRecord.authorization === "solidified");
+	// 包装识别与异步版本查询之间可能发生撤权或漂移，不能回退到旧版本或 legacy。
+	if (solidifiedOnly && !isSolidified && !versionArchived) {
+		return rejected(`REJECTED: 技能「${name}」的固化授权已变化，请用 /skill list 核对后重试。`);
+	}
+	if (!isSolidified && !versionArchived && resolved?.scripts?.length) {
+		const started = performance.now();
+		const result = await executeVersionPython(opts, resolved.scripts, argv, signal);
+		const source = resolved.scripts.map((file) => file.content).join("\n");
+		return await opts.onOutcome?.(name, source, result, started, resolved.version) ?? result;
+	}
+	const versioned = !isSolidified && resolved?.script !== undefined && resolved.script !== null ? resolved.script : undefined;
+	const record = versioned === undefined && !versionArchived ? candidateRecord : undefined;
+	const script = typeof versioned === "string" ? versioned
+		: typeof record === "string" ? record
+			: record?.script;
+	if (script == null) {
+		// 失败文案按原因分类（诊断 fail-open：未知/异常回落通用文案）。
+		const issue = opts.diagnose?.(name);
+		if (issue === "package-drift") {
+			return rejected(
+				`REJECTED: 已授权脚本「${name}」整包指纹漂移——sibling 代码（import/shell-out 目标）被修改，已授权代码包与实际不符。恢复原文件即恢复授权；若变更是有意的，重新授权：/skill solidify ${name} <SHA-256> --refresh（文档类 SKILL.md/references 更新不触发此拒绝）。`,
+			);
+		}
+		if (issue === "entry-drift") {
+			return rejected(
+				`REJECTED: 已授权脚本「${name}」入口与授权哈希不符（内容被修改或入口移动），拒绝执行。恢复原内容即恢复授权；或 /skill solidify ${name} 重新预览并确认新哈希。`,
+			);
+		}
+		if (issue === "archived") {
+			return rejected(`REJECTED: skill「${name}」已归档，固定脚本不可执行。`);
+		}
+		if (issue === "not-solidified" || issue === "no-entry") {
+			return rejected(
+				`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本）。请用 /skill list 查看；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
+			);
+		}
+		return rejected(
+			`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本 / 内容已被修改）。请用 /skill list 查看，或让反思重新生成；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
+		);
+	}
+	// BRD-035 R4：免审批（采纳即审批）不覆盖门禁自改写——写门禁载体的脚本必须走显式审批卡。
+	if (scriptTouchesGateCarrier(script)) {
+		return rejected(
+			`REJECTED: 已采纳脚本「${name}」写入门禁载体（config/pairings/approvals-pending/sandbox-grants/channels 等）——免审批执行不覆盖门禁自改写。如确需修改，请用 run_shell_script 提交修订版走显式审批。`,
+		);
+	}
+	const started = performance.now();
+	// python 入口（scripts/cli.py 形态）：按真实文件执行 + 执行前字节复核；其余走 shell 方言路径。
+	const pythonTarget = record && typeof record !== "string" && record.entry?.kind === "python" && record.source
+		? record as ResolvedSkillScript & { source: string }
+		: undefined;
+	// shell 方言内容（固化 shell 入口/版本化围栏脚本）不接受参数透传：内容写 tmp 经平台
+	// shell 执行，参数拼接即注入面——fail-closed 拒并给出路径；仅 python 入口 argv 直传。
+	if (argv.length && !pythonTarget) {
+		return rejected(
+			"REJECTED: 该 skill 的固定脚本是 shell 方言内容，不支持参数透传（拼接注入面拒绝）。CLI 型 skill 请迁移为 scripts/ python 入口形态；确需带参 shell 命令用 run_shell_script 走显式审批。",
+		);
+	}
+	// BRD-042 R1：shell 入口与 python 入口同口径校验固化声明的 requires-env 键。
+	const shellEnvKeys = !pythonTarget && record && typeof record !== "string" ? (record.envKeys ?? []) : [];
+	const missingShellEnv = shellEnvKeys.filter((key) => process.env[key] === undefined);
+	if (missingShellEnv.length) {
+		return rejected(`DENIED: 固化技能声明所需 env 键 ${missingShellEnv.join("、")} 未配置——运营者将值写入 <stateDir>/.env 后重启服务生效；或 /skill solidify --refresh 重新登记。`);
+	}
+	const result = pythonTarget
+		? await executePythonSkillScript(opts, pythonTarget, signal, argv)
+		: await executeShellScript(opts, script, signal, record && typeof record !== "string" ? record.authorization : undefined);
+	return await opts.onOutcome?.(name, script, result, started, resolved?.version) ?? result;
+}
+
+export function createRunAdoptedSkillTool<T = never>(opts: AdoptedSkillOptions<T>): ToolDefinition {
 	const parameters = {
 		type: "object",
 		properties: {
@@ -939,79 +1153,8 @@ export function createRunAdoptedSkillTool<T = never>(opts: ShellScriptOptions & 
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal?: AbortSignal) => {
-			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
-			const name = String((params as { skillName?: unknown }).skillName ?? "").trim();
-			if (!name) return textResult("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
-			const argShape = validateSkillArgShape((params as { args?: unknown }).args);
-			if (!argShape.ok) return textResult(argShape.text);
-			const argv = argShape.argv;
-			const resolved = await opts.resolveVersion?.(name);
-			if (signal?.aborted || opts.authorize?.() === false) return textResult("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
-			// 版本化脚本恒为 shell 方言内容（反思围栏提取）；对象形态仅来自 resolveScript（固化/采纳解析）。
-			// 仅当版本库显式归档（script=null 且无 active version）时屏蔽已固化入口；
-			// 若已显式固化（/skill solidify），优先使用固化入口，避免旧 chat 级围栏草稿覆盖新固化的 scripts/cli.py；
-			// 若活跃版本本身无脚本（如纯文档/prompt 版本），同样回落到已固化的 scripts/cli.py。
-			const versionArchived = resolved !== undefined && resolved.script === null && resolved.version === undefined;
-			const candidateRecord = !versionArchived ? opts.resolveScript(name) : undefined;
-			const isSolidified = Boolean(candidateRecord && typeof candidateRecord !== "string" && candidateRecord.authorization === "solidified");
-			const versioned = !isSolidified && resolved?.script !== undefined && resolved.script !== null ? resolved.script : undefined;
-			const record = versioned === undefined && !versionArchived ? candidateRecord : undefined;
-			const script = typeof versioned === "string" ? versioned
-				: typeof record === "string" ? record
-					: record?.script;
-			if (script == null) {
-				// 失败文案按原因分类（诊断 fail-open：未知/异常回落通用文案）。
-				const issue = opts.diagnose?.(name);
-				if (issue === "package-drift") {
-					return textResult(
-						`REJECTED: 已授权脚本「${name}」整包指纹漂移——sibling 代码（import/shell-out 目标）被修改，已授权代码包与实际不符。恢复原文件即恢复授权；若变更是有意的，重新授权：/skill solidify ${name} <SHA-256> --refresh（文档类 SKILL.md/references 更新不触发此拒绝）。`,
-					);
-				}
-				if (issue === "entry-drift") {
-					return textResult(
-						`REJECTED: 已授权脚本「${name}」入口与授权哈希不符（内容被修改或入口移动），拒绝执行。恢复原内容即恢复授权；或 /skill solidify ${name} 重新预览并确认新哈希。`,
-					);
-				}
-				if (issue === "archived") {
-					return textResult(`REJECTED: skill「${name}」已归档，固定脚本不可执行。`);
-				}
-				if (issue === "not-solidified" || issue === "no-entry") {
-					return textResult(
-						`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本）。请用 /skill list 查看；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
-					);
-				}
-				return textResult(
-					`未找到可执行的已采纳脚本「${name}」（未采纳/未固化 / 无固定脚本 / 内容已被修改）。请用 /skill list 查看，或让反思重新生成；已安装且带固定脚本的 skill 可用 /skill solidify ${name} 登记。`,
-				);
-			}
-			// BRD-035 R4：免审批（采纳即审批）不覆盖门禁自改写——写门禁载体的脚本必须走显式审批卡。
-			if (scriptTouchesGateCarrier(script)) {
-				return textResult(
-					`REJECTED: 已采纳脚本「${name}」写入门禁载体（config/pairings/approvals-pending/sandbox-grants/channels 等）——免审批执行不覆盖门禁自改写。如确需修改，请用 run_shell_script 提交修订版走显式审批。`,
-				);
-			}
-			const started = performance.now();
-			// python 入口（scripts/cli.py 形态）：按真实文件执行 + 执行前字节复核；其余走 shell 方言路径。
-			const pythonTarget = record && typeof record !== "string" && record.entry?.kind === "python" && record.source
-				? record as ResolvedSkillScript & { source: string }
-				: undefined;
-			// shell 方言内容（固化 shell 入口/版本化围栏脚本）不接受参数透传：内容写 tmp 经平台
-			// shell 执行，参数拼接即注入面——fail-closed 拒并给出路径；仅 python 入口 argv 直传。
-			if (argv.length && !pythonTarget) {
-				return textResult(
-					"REJECTED: 该 skill 的固定脚本是 shell 方言内容，不支持参数透传（拼接注入面拒绝）。CLI 型 skill 请迁移为 scripts/ python 入口形态；确需带参 shell 命令用 run_shell_script 走显式审批。",
-				);
-			}
-			// BRD-042 R1：shell 入口与 python 入口同口径校验固化声明的 requires-env 键。
-			const shellEnvKeys = !pythonTarget && record && typeof record !== "string" ? (record.envKeys ?? []) : [];
-			const missingShellEnv = shellEnvKeys.filter((key) => process.env[key] === undefined);
-			if (missingShellEnv.length) {
-				return textResult(`DENIED: 固化技能声明所需 env 键 ${missingShellEnv.join("、")} 未配置——运营者将值写入 <stateDir>/.env 后重启服务生效；或 /skill solidify --refresh 重新登记。`);
-			}
-			const result = pythonTarget
-				? await executePythonSkillScript(opts, pythonTarget, signal, argv)
-				: await executeShellScript(opts, script, signal, record && typeof record !== "string" ? record.authorization : undefined);
-			return textResult((await opts.onOutcome?.(name, script, result, started, resolved?.version) ?? result).text);
+			const result = await executeAdoptedSkill(opts, params as { skillName?: unknown; args?: unknown }, signal);
+			return textResult(result.text);
 		},
 		// SAFETY: 工具对象为字面量，结构与 SDK ToolDefinition 契约一致。
 	} satisfies ToolDefinition;

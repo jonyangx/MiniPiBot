@@ -4,7 +4,7 @@
  * 与 orca-cli-resolve（BRD-043 R1）同款能力、同款语义——ease-cli 未抽象出通用
  * resolve 层前按仓先例各持一份（候选清单不同，强行泛化属过早抽象）：
  *
- * 候选序列（与 skills/ease-cli/scripts/cli.py 的 resolve_binary 同口径对齐）：
+ * 候选序列（与 skills/ease/scripts/cli.py 的 resolve_binary 同口径对齐）：
  * 1. env 显式（MINIPIBOT_EASE_BIN / EASE_CLI_BIN——skill 侧 cli.py 认 EASE_CLI_BIN）；
  * 2. config.ease.bin（PATH 名或绝对路径；缺省 ease-cli）；
  * 3. 常见安装位置（与 cli.py DEFAULT_FALLBACKS 同清单）。
@@ -22,7 +22,7 @@ export interface EaseBinResolution {
 	source?: "env-bin" | "config" | "fallback" | "cache";
 }
 
-/** 常见安装位置（与 skills/ease-cli/scripts/cli.py DEFAULT_FALLBACKS 同清单对齐）。 */
+/** 常见安装位置（与 skills/ease/scripts/cli.py DEFAULT_FALLBACKS 同清单对齐）。 */
 export const EASE_FALLBACK_BINS = [
 	"/usr/local/bin/ease-cli",
 	"/opt/ease-lynes/resources/ease-cli/ease-linux-arm64",

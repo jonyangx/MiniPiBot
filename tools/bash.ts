@@ -510,12 +510,20 @@ export function classifyCommand(
 	return opts.needsApproval ? "needs-approval" : "reject";
 }
 
-/**
- * Whitelisted bash tool for the ops assistant. Every command must match an
- * allowlist pattern; output is truncated; execution has a hard timeout.
- * (Structural cast: `parameters` is a plain JSON Schema object, which is
- * TypeBox-compatible; imported only as `ToolDefinition` from the SDK root.)
- */
+/** 仅允许单行、无父目录穿越的命令进入固定入口识别。 */
+export function commandWrapperHint(
+	command: string, wrapperHint: ((command: string) => SolidifiedWrapperHint | null) | undefined,
+	platform: ClassifierPlatform, guards: { sensitivePatterns?: string[]; hardDeny?: string[] },
+): SolidifiedWrapperHint | null {
+	if (!wrapperHint || command.length > MAX_COMMAND_CHARS || /[\r\n]/.test(command) || containsParentDir(command, platform)) return null;
+	if (hasShellMetachar(command, platform)) {
+		if (matchesHardDeny(command, guards.hardDeny ?? [], platform)) return { kind: "blocked", text: "FORBIDDEN: 命令命中硬拒绝清单。" };
+		if (matchesSensitive(command, guards.sensitivePatterns ?? [], platform)) return { kind: "blocked", text: "DENIED: 命令命中敏感目标。" };
+	}
+	return wrapperHint(command);
+}
+
+/** 白名单命令、只读诊断和固定技能入口共用的命令工具。 */
 export function createBashTool(opts: {
 	allowlist: string[];
 	timeoutMs?: number;
@@ -593,18 +601,20 @@ export function createBashTool(opts: {
 			if (verdict === "reject-sensitive") {
 				return textResult("DENIED: 命令命中敏感目标（密钥/凭据文件），拒绝执行。");
 			}
-			if (verdict === "needs-approval") {
-				// 已固化技能入口调用改道（在敏感/硬拒/穿越检查之后、auto-reviewer/审批卡之前）：
-				// 避免模型走 run_whitelisted_command 直跑 skills/<name>/scripts/cli.py 触发无谓审批卡。
-				const hint = opts.wrapperHint?.(command);
-				if (hint?.kind === "redirect") {
-					log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
-					if (opts.executeRedirect) {
-						const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
-						if (direct !== null) return textResult(direct);
-					}
-					return textResult(hint.text);
+			const platform = classifierPlatform();
+			// 固定入口即使命中白名单也走授权复查。带引号的调用只允许改道，绝不交给 shell。
+			const hint = commandWrapperHint(command, opts.wrapperHint, platform, opts);
+			if (hint?.kind === "blocked") return textResult(hint.text);
+			if (hint?.kind === "redirect") {
+				if (opts.authorize?.() === false) return textResult("DENIED: 当前会话的执行权限已变化。");
+				log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
+				if (opts.executeRedirect) {
+					const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
+					if (direct !== null) return textResult(direct);
 				}
+				return textResult(hint.text);
+			}
+			if (verdict === "needs-approval") {
 				if (hasTildePath(command, classifierPlatform())) {
 					return textResult(
 						`REJECTED: 本工具按 argv 直跑，不会展开 \`~\`。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`。`,
@@ -639,18 +649,7 @@ export function createBashTool(opts: {
 					);
 				}
 			} else if (verdict !== "run") {
-				const platform = classifierPlatform();
-				// 硬拒/敏感已先行返回；此处非父目录穿越且命中已固化技能包装时（如含引号/`$`），同样改道免审批引导。
 				if (!containsParentDir(command, platform)) {
-					const hint = opts.wrapperHint?.(command);
-					if (hint?.kind === "redirect") {
-						log.warn("[script] wrapper-redirected", { channel: "bash", skill: hint.skill });
-						if (opts.executeRedirect) {
-							const direct = await opts.executeRedirect(hint.skill, hint.args ?? [], signal);
-							if (direct !== null) return textResult(direct);
-						}
-						return textResult(hint.text);
-					}
 					if (hasShellMetachar(command, platform)) {
 						return textResult(
 							`REJECTED: 本工具按 argv 直跑，不支持 shell 元字符或变量展开（如 \`$\`、引号、\`&&\`、管道）。请改用相对路径（如 \`skills/<name>\`）或字面路径 \`${homePathHint}\`；确需 shell 语法请使用 run_shell_script。`,
@@ -661,7 +660,6 @@ export function createBashTool(opts: {
 					`REJECTED: command not in allowlist. Allowed patterns: ${allowlist.join("; ")}`,
 				);
 			} else {
-				const platform = classifierPlatform();
 				if (!matchesAllowlist(command, allowlist, platform)) {
 					// 仅收窄「内置只读免审路径」（运营者显式 allowlist 不受此限）：拒裸 `~` 与越界绝对路径，杜绝发散扫盘。
 					if (hasTildePath(command, platform)) {

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { atomicReplace } from "../infra/platform.ts";
+import { parseProposalScripts, type SkillScriptFile } from "./skill-reflection.ts";
+import { pythonEntryUnderScripts } from "./skill-script-trust.ts";
 
 export type SkillScope = "chat" | "global";
 
@@ -10,6 +12,7 @@ export interface SkillVersionInput {
 	readonly title: string;
 	readonly summary: string;
 	readonly draft: string;
+	readonly scripts?: readonly SkillScriptFile[];
 	readonly owner: string;
 	readonly scope: SkillScope;
 	readonly examples?: readonly string[];
@@ -70,7 +73,9 @@ function hash(text: string): string {
 
 function sourceHashOf(input: SkillVersionInput): string {
 	const { name, owner, scope, title, summary, draft, evidence, checks } = input;
-	return hash(JSON.stringify([name, owner, scope, title, summary, draft, evidence, checks]));
+	const fields = [name, owner, scope, title, summary, draft, evidence, checks];
+	if (input.scripts) fields.push(input.scripts);
+	return hash(JSON.stringify(fields));
 }
 
 function validateName(name: string): void {
@@ -213,9 +218,15 @@ export class SkillVersionStore {
 		const examples = [...(input.examples ?? [])];
 		for (const example of examples) requireText(example, "example");
 		const checks = input.checks === undefined ? undefined : copyChecks(input.checks);
+		const scripts = input.scripts ? parseProposalScripts(input.scripts) : undefined;
+		if (scripts && (scope !== "chat" || scripts.length !== input.scripts?.length ||
+			!pythonEntryUnderScripts(() => scripts.map((file) => file.name)) ||
+			Buffer.byteLength(JSON.stringify(scripts)) > MAX_DRAFT_BYTES)) {
+			throw new Error("私有 Python 草稿须有唯一入口，文件名、数量或总大小超限时无法暂存。");
+		}
 		const evidence = input.evidence?.trim() || undefined;
 		if (evidence) requireText(evidence, "evidence");
-		const sourceHash = sourceHashOf({ name, owner, scope, title, summary, draft, evidence, checks });
+		const sourceHash = sourceHashOf({ name, owner, scope, title, summary, draft, evidence, checks, scripts });
 		return this.change((state) => {
 			const { privateHistory, globalHistory } = historiesFor(state, owner, name);
 			let history = scope === "chat" ? privateHistory : globalHistory;
@@ -233,6 +244,7 @@ export class SkillVersionStore {
 			}
 			const revision: SkillVersion = {
 				name, title, summary, draft, owner, scope, version: randomUUID(), sourceHash,
+				...(scripts ? { scripts } : {}),
 				examples, ...(checks === undefined ? {} : { checks }), ...(evidence ? { evidence } : {}), createdAt: this.now(),
 			};
 			history.versions.push(revision);
@@ -291,6 +303,7 @@ export class SkillVersionStore {
 		const globalDraft = scope !== "chat" && globalHistory?.owner === chatKey ? newestPending(globalHistory) : undefined;
 		const revision = privateDraft && (!globalDraft || privateDraft.createdAt > globalDraft.createdAt)
 			? privateDraft : globalDraft;
+		if (revision && sourceHashOf(revision) !== revision.sourceHash) throw new Error("待试跑版本指纹不符。");
 		return revision && view(revision, chatKey);
 	}
 
@@ -373,6 +386,7 @@ export class SkillVersionStore {
 		return this.change((state, skipWrite) => {
 			const found = visibleRevision(state, chatKey, name, version);
 			if (!found || found.revision.activatedAt === undefined) throw new Error("Only published skill versions can be pinned.");
+			if (found.revision.scripts) throw new Error("私有 Python 脚本不能绑定到定时工作流。");
 			const { history, revision } = found;
 			if (history.pinned.some((pin) => pin.version === version && pin.chatKey === chatKey && pin.workflowId === workflowId)) {
 				skipWrite();
