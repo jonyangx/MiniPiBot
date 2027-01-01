@@ -372,7 +372,7 @@ elif sys.argv[3] == 'A:0000':
     print('尚未登录')
     sys.exit(1)
 else:
-    print('状态：进行中')
+    print(json.dumps({'title': '示例任务', 'status': '进行中'}))
 `, { mode: 0o700 });
 	const previous = process.env.EASE_CLI_BIN;
 	process.env.EASE_CLI_BIN = bin;
@@ -382,6 +382,8 @@ else:
 		stateDir: dir, run: async () => "unexpected", ask: async () => "unexpected",
 		notify: async (_key, text) => { notifications.push(text); },
 	});
+	const reflection = new SkillReflection({ config, ask: async () => "unexpected", notify: async () => {} });
+	evolution.setQueryContext({ config, reflection, isAdmin: (chatKey) => chatKey === key });
 	const gate = new ApprovalGate({ stateDir: dir, isAllowed: () => true, execute: async () => "unexpected" });
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const resource = await createChatResource(config, runtime, {
@@ -396,6 +398,7 @@ else:
 		assert.equal(gate.pendingCount(key), 0);
 		assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["status --json", "task progress A:1234", "status --json", "task progress A:0000"]);
 		const stats = await evolution.performance.report(key);
+		assert.match(stats, /query-v1:[a-f0-9]{12}/);
 		assert.match(stats, /task-progress/);
 		assert.match(stats, /参数/);
 		assert.match(stats, /登录/);
@@ -412,6 +415,63 @@ else:
 		writeFileSync(path.join(root, "scripts", "changed.py"), "print('changed')");
 		assert.match(await router.handle(key, "查 Ease 任务列表", meta), /--refresh/);
 		assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, 4);
+		const session = { ...meta, chatKey: key, canPublish: true };
+		const runs = await evolution.handle(session, "stats runs");
+		const first = runs?.match(/task-progress 成功 · ([a-f0-9-]{36})/)?.[1];
+		assert.ok(first);
+		assert.doesNotMatch(runs!, /A:1234|A:0000/);
+		assert.doesNotMatch((await evolution.handle({ ...session, chatKey: "bot:u:other" }, "stats runs"))!, new RegExp(first));
+		assert.match((await evolution.handle(session, `feedback 需要修正 ${first} 精简输出`))!, /指定运行/);
+		assert.doesNotMatch((await evolution.handle(session, "stats runs"))!, new RegExp(first));
+		solidifyInstalledSkill(config, "ease-cli", { expectedHash: preview.scriptHash, authorizedBy: key, refresh: true });
+		assert.match(await router.handle(key, "查 Ease 任务 A:1234 的进度", meta), /进行中/);
+		const updated = await evolution.performance.report(key);
+		assert.equal(new Set(updated.match(/query-v1:[a-f0-9]{12}/g)).size, 2);
+		assert.doesNotMatch(updated, /新旧对比/);
+		const query = "查 Ease 任务 A:1234 的进度";
+		const rule = "ease-cli --query task-progress";
+		const command = (input: string) => evolution.handle(session, input, gate);
+		assert.match((await command("feedback 需要修正 精简输出"))!, /已记录/);
+		assert.equal(await router.handle(key, query, meta), "A:1234 · 示例任务 · 进行中");
+		assert.match((await command("feedback 需要修正 缩短输出"))!, /已记录/);
+		await evolution.reviewDaily(0, "Asia/Shanghai", Date.now() + 2 * 86_400_000);
+		assert.match(notifications[1]!, /私有草稿/);
+		const draft = await command(`draft ${rule}`);
+		const version = draft?.match(/[a-f0-9-]{36}/)?.[0];
+		assert.ok(version);
+		assert.match(draft!, /原答复.*示例任务/);
+		assert.match((await command(`enable ${rule} ${version}`))!, /先通过/);
+		assert.match((await command(`trial ${rule} A:1234 并取消`))!, /任务ID/);
+		assert.equal(gate.pendingCount(key), 0);
+		const card = await command(`trial ${rule} A:1234`);
+		const approval = card?.match(/\/approve ([a-f0-9-]{36})/)?.[1];
+		assert.ok(approval);
+		assert.match((await gate.handleText(session, "/approve"))!, /审批 ID|编号|\/approve/);
+		assert.match((await gate.handleText(session, `/approve ${approval}`))!, /试跑通过/);
+		assert.equal(await router.handle(key, query, meta), "A:1234 · 示例任务 · 进行中");
+		assert.match((await command(`enable ${rule} ${version}`))!, /已启用/);
+		assert.equal(await router.handle(key, query, meta), "A:1234 · 进行中");
+		assert.equal(await router.handle(key, "查 Ease 任务 A:1234 的详情", meta), "A:1234 · 示例任务 · 进行中");
+		assert.equal((await new SkillEvolution({ stateDir: dir, run: async () => "", ask: async () => "", notify: async () => {} }).versions.progressRule(key))?.status, "active");
+		assert.equal(await evolution.versions.progressRule("bot:u:other"), undefined);
+		assert.match((await command(`rollback ${rule}`))!, /恢复默认/);
+		assert.equal(await router.handle(key, query, meta), "A:1234 · 示例任务 · 进行中");
+		assert.equal(await evolution.versions.get(key, "ease-cli"), undefined);
+		assert.match((await command("stats"))!, /证据不足，默认 4 次，精简 1 次/);
+		await command("feedback 需要修正 精简输出");
+		await router.handle(key, query, meta);
+		await command("feedback 需要修正 精简输出");
+		await evolution.reviewDaily(0, "Asia/Shanghai", Date.now() + 3 * 86_400_000);
+		const staleCard = await command(`trial ${rule} A:1234`);
+		const staleApproval = staleCard?.match(/\/approve ([a-f0-9-]{36})/)?.[1];
+		assert.ok(staleApproval);
+		const before = readFileSync(calls, "utf8");
+		writeFileSync(path.join(root, "scripts", "changed.py"), "print('new')");
+		assert.match((await gate.handleText(session, `/approve ${staleApproval}`))!, /授权已变化/);
+		assert.equal(readFileSync(calls, "utf8"), before);
+		assert.match((await command(`skip ${rule}`))!, /已拒绝/);
+		await evolution.reviewDaily(0, "Asia/Shanghai", Date.now() + 4 * 86_400_000);
+		assert.equal(await evolution.versions.progressRule(key), undefined);
 	} finally { await router.disposeAll(); }
 });
 

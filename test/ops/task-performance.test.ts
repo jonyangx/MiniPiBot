@@ -120,6 +120,80 @@ test("reviewing an offered candidate persists its cutoff without erasing new evi
 	assert.ok(await reopened.candidate(alice));
 });
 
+test("BRD-057：查询纠正与参数错误独立复核，重启后只消费已确认的证据", async (t) => {
+	const dir = await setup(t);
+	const store = new TaskPerformance(dir);
+	const subject: TaskSubject = { kind: "skill", name: "ease-cli", owner: alice, version: "query-v1:" + "a".repeat(64) };
+	const parameter = { success: false, failure: "denied", skillCall: { action: "session-get", issue: "参数" } } as const;
+	const progress = { retries: 0, skillCall: { action: "task-progress" } };
+	await store.record(run(subject, alice, parameter));
+	const first = await store.record(run(subject, alice, progress));
+	await store.record(run(subject, alice, parameter));
+	await store.record(run(subject, alice, parameter));
+	const second = await store.record(run(subject, alice, progress));
+	assert.ok(await store.feedback(alice, false, "精简输出", first));
+	assert.equal(await store.feedback(alice, false, "精简输出", first), false);
+	assert.equal(await store.feedback(bob, false, "精简输出", second), false);
+	assert.ok(await store.feedback(alice, false, "精简输出", second));
+	assert.match(await store.report(alice), /task-progress 首次通过 2\/2.*需改进 2/);
+	const candidate = await store.candidate(alice);
+	assert.equal(candidate?.skillCall?.action, "task-progress");
+	assert.equal(candidate?.correction, "精简输出");
+	await store.reviewed(alice, subject, candidate?.queryReview);
+	const reopened = new TaskPerformance(dir);
+	const remaining = await reopened.candidate(alice);
+	assert.match(remaining?.reason ?? "", /session-get 连续 3 次出现参数问题/);
+	await reopened.reviewed(alice, subject, remaining?.queryReview);
+	assert.equal(await new TaskPerformance(dir).candidate(alice), undefined);
+});
+
+test("BRD-057：查询反馈按动作和版本隔离，取消、授权拒绝和旧版记录不触发修订", async (t) => {
+	const store = new TaskPerformance(await setup(t));
+	const subject: TaskSubject = { kind: "skill", name: "ease-cli", owner: alice, version: "query-v1:" + "a".repeat(64) };
+	const progress = { retries: 0, skillCall: { action: "task-progress" } };
+	for (const [version, action] of [[subject.version, "task-progress"], [subject.version, "task-detail"], ["query-v1:" + "b".repeat(64), "task-progress"]]) {
+		await store.record(run({ ...subject, version: version! }, alice, { skillCall: { action: action! } }));
+		await store.feedback(alice, false, "精简输出");
+	}
+	for (let i = 0; i < 3; i++) {
+		await store.record(run(subject, alice, { ...progress, success: false, failure: "cancelled" }));
+		await store.feedback(alice, false, "精简输出");
+		await store.record(run(subject, alice, { success: false, failure: "denied", skillCall: { action: "task-progress", issue: "授权" } }));
+		await store.feedback(alice, false, "精简输出");
+		await store.record(run({ ...subject, version: "0123456789ab" }, alice, { success: false, failure: "output-missing", skillCall: { action: "task-progress", issue: "验收" } }));
+	}
+	assert.equal(await store.candidate(alice), undefined);
+	assert.match(await store.report(alice), /0123456789ab/);
+	assert.doesNotMatch(await store.report(alice), /新旧对比/);
+});
+
+test("BRD-057：新旧查询按整包、动作和正式样本对照，试跑与取消出分母", async (t) => {
+	const store = new TaskPerformance(await setup(t));
+	const old: TaskSubject = { kind: "skill", name: "ease-cli", owner: alice, version: "query-v1:" + "a".repeat(64) };
+	const next = { ...old, version: old.version.replace(":", "-compact:") };
+	const progress = { phase: "manual", skillCall: { action: "task-progress" }, retries: 0 } as const;
+	for (let i = 0; i < 5; i++) {
+		await store.record(run(old, alice, progress));
+		if (i < 2) await store.feedback(alice, false, "精简输出");
+	}
+	await store.record(run(next, alice, { ...progress, phase: "trial" }));
+	await store.record(run(next, alice, { ...progress, success: false, failure: "cancelled" }));
+	await store.record(run(next, alice, { ...progress, skillCall: { action: "task-detail" } }));
+	await store.record(run({ ...next, version: "query-v1-compact:" + "b".repeat(64) }, alice, progress));
+	for (let i = 0; i < 4; i++) await store.record(run(next, alice, progress));
+	const insufficient = await store.report(alice);
+	assert.match(insufficient, /证据不足，默认 5 次，精简 4 次/);
+	assert.doesNotMatch(insufficient, /\/skill rollback/);
+	await store.record(run(next, alice, { ...progress, retries: 1 }));
+	const comparison = await store.report(alice);
+	assert.match(comparison, /默认 首次通过 5\/5.*精简输出纠正 2 次/);
+	assert.match(comparison, /精简 首次通过 4\/5，最终成功 5\/5，反馈效果未知.*重试 1 次/);
+	assert.doesNotMatch(comparison, /\/skill rollback/);
+	await store.record(run(next, alice, { ...progress, success: false, failure: "output-missing", skillCall: { action: "task-progress", issue: "验收" } }));
+	assert.match(await store.report(alice), /验收失败比例上升.*\/skill rollback ease-cli --query task-progress/);
+	assert.doesNotMatch(await store.report(bob), /查询对照/);
+});
+
 test("retains bounded recent records and aggregate counters after restart", async (t) => {
 	const dir = await setup(t);
 	const store = new TaskPerformance(dir);

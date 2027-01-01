@@ -112,6 +112,30 @@ async function seedFailures(f: Fixture, name: string) {
 	return active;
 }
 
+test("BRD-057：每日复核只通知脱敏纠正，取消的查询不计首次通过", async (t) => {
+	const f = await setup(t);
+	const version = "query-v1:" + "a".repeat(64);
+	const query = parseSkillQuery("查看 Orca 全景")!;
+	const cancelled = await runSkillQuery(query, async () => ({ status: "cancelled", text: "中止" }), new AbortController().signal);
+	await f.evolution.queryOutcome(alice, "orca", version, "status", cancelled, performance.now(), false);
+	for (const correction of ["精简输出", "缩短输出"]) {
+		await f.evolution.queryOutcome(alice, "orca", version, "status", { text: "原始查询结果", retries: 0 }, performance.now(), false);
+		await f.evolution.handle(adminMeta(), `feedback 需要修正 ${correction}`);
+	}
+	const stats = await f.evolution.handle(adminMeta(), "stats");
+	assert.match(stats!, /status 首次通过 2\/2/);
+	assert.doesNotMatch(stats!, /原始查询结果/);
+	await f.evolution.reviewDaily(0, "Asia/Shanghai");
+	await f.evolution.reviewDaily(0, "Asia/Shanghai", Date.now() + 86_400_000);
+	assert.equal(f.notify.length, 1);
+	assert.match(f.notify[0]!, /query-v1:aaaaaaaaaaaa/);
+	assert.match(f.notify[0]!, /status 同类纠正.*2 次/);
+	assert.match(f.notify[0]!, /精简输出/);
+	assert.doesNotMatch(f.notify[0]!, /原始查询结果/);
+	assert.deepEqual(f.asks, []);
+	assert.deepEqual(f.runCalls, []);
+});
+
 test("只读查询只重试一次临时连接故障，摘要过滤原始内容，复合请求留给会话", async () => {
 	const signal = new AbortController().signal;
 	const orca = parseSkillQuery("查看 Orca 全景")!;

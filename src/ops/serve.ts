@@ -247,6 +247,13 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		},
 	});
 
+	skillEvolution.setQueryContext({
+		config, reflection: skillReflection,
+		isAdmin: (chatKey) => {
+			const fromUserid = chatKey.split(":u:")[1];
+			return !!fromUserid && config.approvalMode === "admin" && trustFor({ isGroup: false, fromUserid }, config) === "admin";
+		},
+	});
 	const adminBroadcast = async (text: string) => {
 		const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
 		if (client && admins.length) {

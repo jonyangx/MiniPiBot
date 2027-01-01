@@ -998,6 +998,8 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 /** resolveScript 对象形态：带入口信息的固定脚本（python 入口按真实文件执行，见 executePythonSkillScript）。 */
 export interface ResolvedSkillScript {
 	script: string;
+	/** 固化入口经复查的整包指纹，供一次查询的多次调用对账。 */
+	packageHash?: string;
 	/** 相对 skill 根的入口路径（如 "scripts/cli.py"）。 */
 	entry?: { relative: string; kind: "shell" | "python" };
 	/** 真实脚本文件绝对路径（python 入口执行对象与复查对象）。 */

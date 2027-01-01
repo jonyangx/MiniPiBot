@@ -524,6 +524,8 @@ export interface ExecutableSkillScript {
 	/** 授权来源（BRD-042 R2）：solidified = solidify 账本（运营者全文审阅 + 哈希/整包指纹钉）；
 	 * legacy = 历史采纳记录回落。执行端据此精确化正文敏感扫描（见 tools/script-shell.ts）。 */
 	authorization: "solidified" | "legacy";
+	/** 仅返回已通过整包复查的指纹。老账本和超限回落只有入口校验。 */
+	packageHash?: string;
 	/** BRD-042 R1：固化时登记的 env 声明键（SKILL.md requires-env；无声明省略键）——
 	 * python 入口 spawn 前逐键校验（见 executePythonSkillScript）。 */
 	envKeys?: string[];
@@ -559,6 +561,7 @@ export function resolveExecutableSkillScriptEntry(config: AppConfig, name: strin
 			source: current.source,
 			entry: current.entry,
 			skillRoot,
+			...(authorization.packageHash ? { packageHash: authorization.packageHash } : {}),
 			authorization: "solidified",
 			...(envKeys.length ? { envKeys } : {}),
 		};

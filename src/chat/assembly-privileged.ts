@@ -22,7 +22,7 @@ import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-card
 import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { SkillVersion } from "./skill-versions.ts";
-import { parseSkillQuery, runSkillQuery } from "./skill-query.ts";
+import { executeFixedQuery, parseSkillQuery, PROGRESS_CHECK, queryVersion } from "./skill-query.ts";
 import type { ChatResource } from "./router-resource.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
@@ -434,23 +434,30 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				skillQuery = async (input, signal) => {
 					const query = parseSkillQuery(input);
 					if (!query) return;
-					if (opts.authorize?.() === false) return "当前会话的工具权限已变化。";
-					const target = resolveExecutableSkillScriptEntry(config, query.skill);
 					const started = performance.now();
+					const rejectQuery = async (text: string) => {
+						await opts.evolution?.queryOutcome(opts.key, query.skill, undefined, query.action,
+							{ issue: "授权", text, retries: 0 }, started, signal.aborted);
+						return text;
+					};
+					if (opts.authorize?.() === false) return rejectQuery("当前会话的工具权限已变化。");
+					const target = resolveExecutableSkillScriptEntry(config, query.skill);
 					if (target?.authorization !== "solidified" || target.entry.relative !== "scripts/cli.py") {
 						const issue = skillAuthorizationIssue(config, query.skill);
 						if (issue !== "entry-drift" && issue !== "package-drift" && issue !== "archived") return;
 						const text = issue === "archived" ? "技能已归档。" : issue === "package-drift"
 							? `整包指纹漂移，请复核后用 /skill solidify ${query.skill} <SHA-256> --refresh 重新授权。`
 							: `入口指纹漂移，请重新预览 /skill solidify ${query.skill}。`;
-						await opts.evolution?.queryOutcome(opts.key, query.skill, undefined, query.action,
-							{ issue: "授权", text, retries: 0 }, started, signal.aborted);
-						return text;
+						return rejectQuery(text);
 					}
 					// 一次用户查询只记一条记录，健康探针和重试不单独计为成功。
-					const result = await runSkillQuery(query, (args) =>
-						executeAdoptedSkill({ ...skillOptions, onOutcome: undefined, onRejected: undefined }, { skillName: query.skill, args }, signal, true), signal);
-					await opts.evolution?.queryOutcome(opts.key, query.skill, target.script, query.action, result, started, signal.aborted);
+					const base = queryVersion(target.packageHash);
+					const rule = query.action === "task-progress" && target.packageHash
+						? await opts.evolution?.versions.progressRule(opts.key) : undefined;
+					const compact = rule?.status === "active" && rule.base === base && rule.check === PROGRESS_CHECK;
+					const version = compact ? queryVersion(target.packageHash, true) : base;
+					const result = await executeFixedQuery(query, target, skillOptions, signal, compact);
+					await opts.evolution?.queryOutcome(opts.key, query.skill, version, query.action, result, started, signal.aborted);
 					return result.text;
 				};
 			}
