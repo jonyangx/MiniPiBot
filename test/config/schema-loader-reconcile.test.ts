@@ -71,8 +71,9 @@ test("P0-3 守卫：对账段内 schema 声明的键必须被 loadConfig 读取�
 		"update.preserveDevDependencies",
 		// models（review 为 P1-8 修复：此前 loader 读但 schema 不声明，schema 补声明后入对账）
 		"models.vision", "models.imageGen", "models.fallback", "models.review",
-		// memory
+		// memory（BRD-054 守卫四键：loadConfig layeredBool/layeredIntInRange 分层读取，需重启）
 		"memory.router", "memory.routerModel",
+		"memory.guardEnabled", "memory.warnMib", "memory.maxMib", "memory.shedCoding",
 		// gateway（a2a 三键 loadConfig 现读：config.ts a2aServerPort/a2aServerBind/a2aPublicUrl 均fromJson 分层）
 		"gateway.mcpServerPort", "gateway.mcpServerBind", "gateway.maxConcurrency",
 		"gateway.rateLimit", "gateway.requestTimeoutMs", "gateway.skills",

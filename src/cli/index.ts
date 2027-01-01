@@ -7,7 +7,8 @@ import { readableError } from "../infra/error-message.ts";
  * 中。分发表使用**字面量箭头函数**（D5）——bun build 可静态分析打包，运行时才加载模块体。
  *
  * `self-repair` 命令在配置加载前拦截（BRD-012：坏配置不能堵死回滚通道，零 SDK 依赖）。
- * `gateway mcp-stdio` 由 bin/minipibot.js 最早分派直跑薄壳（D3），不进入本入口。
+ * `gateway mcp-stdio` 由 dist/minipibot 入口（bin-entry.ts）最早分派直跑薄壳（D3）；
+ * 源码形态（dev/`--experimental-strip-types` 直拉本入口）走 gateway 命令的懒加载分支兜底。
  */
 import fs from "node:fs";
 import os from "node:os";

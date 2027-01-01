@@ -29,12 +29,14 @@ import { startOrcaBridge } from "../ops/orca-bridge.ts";
 import { startEaseBridge, readEaseNotifyChatid } from "../ops/ease-bridge.ts";
 // BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；纯出站、零新依赖）。
 import { startSwarmBridge } from "../ops/swarm-bridge.ts";
+import { createSwarmAgentAsk } from "../ops/swarm-agent.ts";
 import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "../chat/coding-tracker.ts";
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
 import { pairedAdmins } from "../config/pairing.ts";
 import type { GatewayHandle } from "../gateway/index.ts";
+import { cgroupCurrentSampler } from "../infra/cgroup.ts";
 import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
 import { log, type LogLevel } from "../infra/logger.ts";
 import { LruMap } from "../infra/lru-map.ts";
@@ -54,6 +56,7 @@ import { buildShutdown } from "./serve-shutdown.ts";
 import { buildBackgroundServices, startSweeper } from "./serve-background.ts";
 import { startInboundChannel } from "./serve-inbound.ts";
 import { HealthMonitor } from "./health.ts";
+import { MemoryGuard, activeMemoryGuard, memoryGuardStatusLine, setActiveMemoryGuard } from "./memory-guard.ts";
 import { TaskNotify, terminalBadge } from "./task-notify.ts";
 import type { TasksStatusDeps } from "./tasks-status.ts";
 import { settleLinkedExecTasks } from "../chat/task-panel.ts";
@@ -216,6 +219,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const { SkillEvolution } = await import("../chat/skill-evolution.ts");
 	const skillEvolution = new SkillEvolution({
 		stateDir: config.stateDir,
+		scriptOptions: { ...scriptGuards, cwd: config.stateDir, tmpDir: config.tmpDir, timeoutMs: config.turnTimeoutMs },
 		run: createWorkflowRunner(config, runtime),
 		ask: createOneShotAsk(config, runtime),
 		notify: notifyChat,
@@ -420,12 +424,16 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 
 	// BRD-053：bot-swarm-dsh 出站 WSS 协同桥（默认关；独立于企微通道，受限执行上下文无工具无记忆）。
 	// M2：local-admin-approval 模式下经本地企微审批门控（authorizationOnly），绝不接收 hub 远程代批。
+	// 2026-12-28：trustMode=agent-session 档注入 Claude Agent SDK 会话执行器（权限按
+	// ~/.claude/settings.json，见 src/ops/swarm-agent.ts；每任务一次性 query 即用即弃，
+	// 草稿 cwd 在 tmp，无 memory/无管理员面）。
 	const swarmApprovalUser = config.wecom.notifyChatid.trim();
 	const swarmBridge = startSwarmBridge({
 		config,
 		appVersion,
 		scriptGuards,
 		oneShot: createOneShotAsk(config, runtime, { timeoutMs: config.gatewayRequestTimeoutMs, workload: "background" }),
+		runAgentTask: createSwarmAgentAsk(config, { timeoutMs: config.gatewayRequestTimeoutMs }),
 		requestApproval: config.swarm.trustMode === "local-admin-approval" && client && approvalGate && swarmApprovalUser && config.wecom.botId
 			? async (req) => {
 				const chatKey = `${config.wecom.botId}:u:${swarmApprovalUser}`;
@@ -594,6 +602,31 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	};
 
 	const health = new HealthMonitor({ stateDir: config.stateDir });
+	// BRD-054：内存预算守卫（L1 告警 / L2 空闲降载缺省开；L3 编码委派限流缺省关）。
+	// 挂 60s sweeper（memoryGuard.tick）；diag 采集点走 recordDiagnostic；推送回落
+	// WECOM_NOTIFY_CHATID（orca/ease/task 桥同先例），离线模式或无目标 → 仅日志。
+	// setDiagnosticSink 同款进程内单例缝：装配点注入，工具面（pi_code_agent）零穿透读取。
+	if (config.memory.guardEnabled) {
+		const notifyChatid = config.wecom.notifyChatid;
+		const memoryGuard = new MemoryGuard({
+			warnMib: config.memory.warnMib,
+			maxMib: config.memory.maxMib,
+			shedCoding: config.memory.shedCoding,
+			// BRD-056：执法量优先采样（cgroup current 与 systemd MemoryHigh/Max 同口径；读不到回退 RSS）。
+			cgroupCurrentBytes: cgroupCurrentSampler(),
+			...(client && notifyChatid ? { notify: (text: string) => client.pushMarkdown(notifyChatid, text) } : {}),
+			retireIdle: () => router.retireAllIdle(),
+			onTransition: (s, measureMib) => recordDiagnostic(config, {
+				kind: "memory-pressure",
+				summary: `内存${s.pressure === "critical" ? "临界" : "高压"}：${s.source === "cgroup-current" ? "cgroup current" : "RSS"} ${measureMib.toFixed(0)} MiB（RSS ${s.rssMib.toFixed(0)} MiB；告警 ${s.warnMib} / 上限 ${s.maxMib} MiB）`,
+				detail: `disposals=${s.disposals} shed=${s.shedActive}`,
+			}),
+		});
+		setActiveMemoryGuard(memoryGuard);
+	} else {
+		// 重启复用进程（Node 重启器路径）时摘除旧守卫——关闭态不残留水位判定与 L3 拒绝面。
+		setActiveMemoryGuard(undefined);
+	}
 	const changeWatch = client ? new ChangeWatch({
 		stateDir: config.stateDir, botId,
 		isAdmin: fromUserid => trustFor({ isGroup: false, fromUserid }, config) === "admin",
@@ -604,7 +637,12 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		changeWatch,
 		orcaBridge,
 		inboxStatus: (chatKey) => inboxStatus({ config, chatKey, approvalGate, clarify, memoryCandidates, skillEvolution, router }),
-		healthReport: () => health.render(client?.statusLabel() ?? "离线模式", router.activeKeys().length, codingTracker.listAll().length),
+		healthReport: () => {
+			const base = health.render(client?.statusLabel() ?? "离线模式", router.activeKeys().length, codingTracker.listAll().length);
+			// BRD-054：守卫启用时追加内存水位行（无守卫/关闭 → 输出与现状一致）。
+			const memoryLine = memoryGuardStatusLine();
+			return memoryLine ? `${base}\n${memoryLine}` : base;
+		},
 		config, runtime, client, router, approvalGate, approvalEnvelopes,
 		workflows, workOrders, selfRepair, memoryCandidates, memoryHistory,
 		sessionIndex,
@@ -639,6 +677,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	const sweeper = startSweeper({
 		changeWatch,
 		health,
+		// BRD-054：内存预算守卫（config.memory.guardEnabled 关闭时不注入——零 tick 零开销）。
+		...(config.memory.guardEnabled ? { memoryGuard: activeMemoryGuard() } : {}),
 		config, router, client, inbox, approvalGate,
 		memoryCandidates, commitments, postmortem, workflows, selfRepair, selfReflection, workflowManager,
 		sessionIndex,
@@ -655,7 +695,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	}
 	// pid 文件自写（BRD-013 R2 同语义）：`run` 被外部直接后台拉起（不经 start/restart 的
 	// daemonize 层）时无人写 pid 文件，后续 stop/restart 误判“未在运行”、新实例与活实例
-	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接 spawn `node bin/minipibot run`）。
+	// 冲突 exit 1（2026-12 两次实发：另一 Claude 会话直接后台 spawn CLI 入口跑 `run`）。
 	// 控制通道绑定成功即单例凭据，此处补写自己的条目（与 daemonize 层写入同值幂等）；
 	// 关停最后一刻仅当条目仍是自己的才摘除（见 shutdown 内 removeOwnPidEntry）。
 	if (controlChannel) writePidFile(config, process.pid);
@@ -666,7 +706,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		changeWatch,
 		config,
 		isStopping: () => stopping,
-		beginStopping: () => { stopping = true; health.flush(); },
+		beginStopping: () => { stopping = true; health.flush(); setActiveMemoryGuard(undefined); },
 		resolveChannelReady,
 		scheduler, sweeper, orcaBridge, easeBridge, swarmBridge, codingWatcher, codingTracker, controlChannel,
 		approvalGate, approvalStats, workOrders,

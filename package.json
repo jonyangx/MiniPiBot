@@ -4,7 +4,7 @@
   "description": "Low-resource Raspberry Pi bot on the pi coding agent SDK: WeCom AI bot channel (WebSocket), scheduled jobs, ops assistant",
   "type": "module",
   "bin": {
-    "minipibot": "bin/minipibot.js"
+    "minipibot": "dist/minipibot"
   },
   "engines": {
     "node": ">=22.19.0"

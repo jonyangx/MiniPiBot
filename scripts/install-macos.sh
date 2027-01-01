@@ -76,11 +76,11 @@ fi
 cd "$DIR"
 log "安装依赖（npm ci --omit=dev）"
 npm ci --omit=dev --no-audit --no-fund
-node bin/minipibot.js pi update --extensions
+node --experimental-strip-types src/cli/index.ts pi update --extensions
 
 # --- 3. launchd 常驻 ---
 log "注册 LaunchAgent（minipibot service install）"
-node bin/minipibot.js service install
+node --experimental-strip-types src/cli/index.ts service install
 
 cat <<EOF
 

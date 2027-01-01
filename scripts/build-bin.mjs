@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // 构建独立可执行产物：bun build 打包应用（src/cli/bin-entry.ts，define 注入 fetch-url skill 正文，
 // claude-agent-sdk 外置——BRD-022 D6 平台原生二进制绝不内联）→ 前置 node shebang + 0755。
-// 产物是可直接执行的 JS 文件（POSIX `dist/minipibot` / win32 `dist/minipibot.mjs`），
-// 由系统 Node（>=22.19）运行；不再使用 bun --compile 包装（旧 58MB 产物 95% 是作为
-// 自解压外壳的 bun 运行时，而 Node 本就是必备前置）。全平台单一产物，无交叉编译。
+// 产物是可直接执行的 JS 文件（全平台统一 `dist/minipibot`——npm bin 与服务部署统一指向
+// 它，win32 经 node/npm shim 解释执行，扩展名无意义），由系统 Node（>=22.19）运行；
+// 不再使用 bun --compile 包装（旧 58MB 产物 95% 是作为自解压外壳的 bun 运行时，而 Node
+// 本就是必备前置）。全平台单一产物，无交叉编译。
 // 用法: npm run build:bin [-- --outfile=dist/minipibot]（需 bun >=1.2 作打包器）
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -92,7 +93,7 @@ const runBun = (args, step) => {
 };
 
 // 解析构建参数（构建脚本入口 src/cli/bin-entry.ts 使用无守卫的 main()）。
-let out = path.join("dist", win32 ? "minipibot.mjs" : "minipibot");
+let out = path.join("dist", "minipibot");
 for (const arg of process.argv.slice(2)) {
 	if (arg.startsWith("--outfile=")) out = arg.slice("--outfile=".length);
 	else if (arg.startsWith("--target=") || arg.startsWith("--compile-executable-path=")) {

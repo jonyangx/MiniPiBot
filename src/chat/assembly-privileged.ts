@@ -16,16 +16,18 @@ import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createOneShotAsk, suspendTurnTimeouts, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
+import { codingShedReason } from "../ops/memory-guard.ts";
 import type { ApprovalGate } from "./approval.ts";
 import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-cards.ts";
 import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
+import type { SkillVersion } from "./skill-versions.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createOrcaExecTool } from "../../tools/orca-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
-import { createRunAdoptedSkillTool, createScriptShellTool, solidifiedWrapperHint } from "../../tools/script-shell.ts";
+import { createRunAdoptedSkillTool, createScriptShellTool, executeAdoptedSkill, solidifiedWrapperHint, type AdoptedSkillOptions } from "../../tools/script-shell.ts";
 import { createShellTaskTool, ShellTaskRunner, type ShellTaskStore } from "./shell-task.ts";
 import { type CodingBashGate, type PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { type ExecutionSnapshot, codingEntryGate } from "../../tools/coding-backend.ts";
@@ -244,6 +246,7 @@ export function createProposeOrcaPlanTool(opts: {
 	} satisfies ToolDefinition;
 }
 
+
 /**
  * BRD-014 R4：propose_plan 工具——模型在多步任务开始前提出计划（目标/步骤/预计命令/路径范围），
  * 宿主确定性校验后转计划卡；批准后注册任务信封（executePlan 由 serve 接线 ApprovalEnvelopes.register）。
@@ -391,7 +394,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				script,
 				(name) => {
 					const resolved = resolveExecutableSkillScriptEntry(config, name);
-					if (resolved) return { state: "solidified", entry: resolved.entry };
+					if (resolved?.authorization === "solidified") return { state: "solidified", entry: resolved.entry, skillRoot: resolved.skillRoot };
 					const issue = skillAuthorizationIssue(config, name);
 					if (issue === "package-drift" || issue === "entry-drift") return { state: "drift", issue };
 					return hasInstalledScriptEntry(config, name) ? "installed" : null;
@@ -403,10 +406,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					return target ? target.name : null;
 				},
 			);
-			// 已采纳 / 显式授权的固定脚本在启动前复查会话权限及内容绑定。
-			// 敏感/硬拒扫描仍生效（不免除），注入范围与 run_shell_script 相同。
-			// 先构造以便 bash/run_shell_script 纯包装 redirect 透明委派同一执行链（tools 数组顺序不变）。
-			const runAdoptedSkillTool = createRunAdoptedSkillTool({
+			// 固定入口及三个 shell 工具共用授权复查、参数校验、执行和验收。
+			const skillOptions: AdoptedSkillOptions<SkillVersion> = {
 				tmpDir: config.tmpDir,
 				cwd: config.stateDir,
 				timeoutMs: config.turnTimeoutMs,
@@ -421,21 +422,11 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
-			});
-			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal): Promise<string | null> => {
-				const resolved = resolveExecutableSkillScriptEntry(config, skill);
-				if (!resolved || resolved.authorization !== "solidified") return null;
-				if (resolved.entry.kind === "shell" && args.length > 0) return null;
-				const result = await runAdoptedSkillTool.execute(
-					`redirect-${skill}`,
-					resolved.entry.kind === "python" ? { skillName: skill, args: [...args] } : { skillName: skill },
-					signal,
-					undefined,
-					undefined as never,
-				);
-				const first = result.content[0];
-				return first?.type === "text" ? first.text : null;
 			};
+			const runSkill = (skillName: string, args: readonly string[], signal?: AbortSignal) =>
+				executeAdoptedSkill(skillOptions, { skillName, args }, signal, true);
+			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal) =>
+				(await runSkill(skill, args, signal)).text;
 			if (index >= 0) tools[index] = createBashTool({
 				get allowlist() { return config.bashAllowlist; },
 				cwd: config.stateDir,
@@ -477,11 +468,13 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					{ kind: "script", goal, why: [why, scriptApprovalUpgradeHint(config.stateDir, script)].filter(Boolean).join("\n") || undefined },
 				),
 			}));
-			tools.push(runAdoptedSkillTool);
+			tools.push(createRunAdoptedSkillTool(skillOptions));
 			// BRD-028：Shell 任务执行与验收（结构化多步提交 + 任务 ID 关联事实 + 检查验收）。
 			// 注入面与 run_shell_script 相同（审批模式管理员单聊）；审批对账全局单点在 serve-approval。
 			if (opts.shellTaskStore) {
 				const runner = new ShellTaskRunner({
+					wrapperHint: skillWrapperHint,
+					runSkill,
 					gate: {
 						requestAndWaitCommand: (command, why, signal) => {
 							let resumeTimeouts: (() => void) | undefined;
@@ -564,6 +557,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			// 委派（inMemory 子会话、workspace 锁内即用即弃）——编码过程不进主 transcript。
 			// BRD-014 R4：委派结束即信封失效（任务结束或 30 分钟取先到——避免信封滞留误放行）。
 			// BRD-026 R4：委派验证成功后按 review.afterCoding 自动追加评审（缺省关，与编码串行）。
+			// BRD-054 L3：内存临界限流缝（memory-guard 进程内单例；守卫关闭/未临界恒 undefined = 现状一致）。
 			tools.push(createPiCodeAgentTool(async (task, signal) => {
 				const tracker = opts.codingTracker;
 				const controller = new AbortController();
@@ -597,7 +591,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					if (tracker && trackedId) tracker.end(trackedId);
 					opts.envelopes?.end(opts.key);
 				}
-			}, { orcaEnabled: config.orca.bridgeEnabled }));
+			}, { orcaEnabled: config.orca.bridgeEnabled, guard: codingShedReason }));
 			// BRD-026 R1：code_review 受管工具（只读子会话；无文件副作用，与 pi_code_agent 同注入面免审批）。
 			tools.push(createCodeReviewTool((target, signal) =>
 				runCodeReview(codingDeps, target, { signal, createSession: opts.codingSessionFactory })));

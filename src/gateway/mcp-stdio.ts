@@ -44,7 +44,7 @@ function readEnvFileAt(p: string): Record<string, string> {
 	return out;
 }
 
-/** 桥接配置：真实环境变量 > <stateDir>/.env > <stateDir>/env > config.json gateway 段。 */
+/** 桥接配置：真实环境变量 > <stateDir>/.env > config.json gateway 段。 */
 export function resolveBridgeConfig(argv: string[]): BridgeConfig {
 	const env = (name: string): string | undefined => {
 		const v = process.env[name];
@@ -52,8 +52,7 @@ export function resolveBridgeConfig(argv: string[]): BridgeConfig {
 	};
 	const stateDir = path.resolve(env("MINIPIBOT_STATE_DIR") ?? path.join(os.homedir(), ".minipibot"));
 	const dotenv = readEnvFileAt(path.join(stateDir, ".env"));
-	const fileEnv = readEnvFileAt(path.join(stateDir, "env"));
-	const lookup = (name: string): string | undefined => env(name) ?? dotenv[name] ?? fileEnv[name];
+	const lookup = (name: string): string | undefined => env(name) ?? dotenv[name];
 	// --port 显式参数优先（测试/高级用法），否则走分层配置。
 	const portArg = argv.includes("--port") ? Number(argv[argv.indexOf("--port") + 1]) : NaN;
 	let port = Number.isSafeInteger(portArg) && portArg > 0 && portArg <= 65535 ? portArg : 0;
@@ -171,9 +170,13 @@ export async function runMcpStdioBridge(argv: string[]): Promise<number> {
 	}
 }
 
-// 直接以 node --experimental-strip-types src/gateway/mcp-stdio.ts 运行（bin/minipibot.js
-// 对 `gateway mcp-stdio` 子命令同样直接拉起本文件——绕过 cli.ts 的完整进程装配）。
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// 直接以 node --experimental-strip-types src/gateway/mcp-stdio.ts 运行（dist/minipibot
+// 入口 bin-entry.ts 对 `gateway mcp-stdio` 子命令同样直接拉起本文件——绕过 CLI 的完整进程装配）。
+// bundle 上下文必须跳过：bun 打包后 import.meta.url === argv[1]（包文件本身）恒成立，
+// 守卫若触发会与 bin-entry 的显式分派叠加成两个桥实例（每条 stdin 行处理两次——2026-12-28
+// mcp-stdio e2e 切换 dist 入口实发）；bin-entry bootstrap 先设 MINIPIBOT_COMPILED_EXECUTABLE，
+// 以此区分「bundle 内被入口驱动」与「本文件被直接当入口运行」。
+if (!process.env.MINIPIBOT_COMPILED_EXECUTABLE && process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
 	runMcpStdioBridge(process.argv.slice(2))
 		.then((code) => process.exit(code))
 		.catch((err: unknown) => {

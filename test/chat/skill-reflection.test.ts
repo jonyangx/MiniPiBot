@@ -629,6 +629,9 @@ test("adHocScripts 追踪：单轮 ≥2 次 run_shell_script 即触发反思；�
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const trace = lastTurnTrace(toolTurnMessages([{ name: "run_shell_script" }, { name: "run_shell_script" }]))!;
 	assert.equal(trace.adHocScripts, 2);
+	const redirected = toolTurnMessages([{ name: "run_shell_script" }, { name: "run_shell_script" }]);
+	Object.assign(redirected[1]!, { details: { adoptedSkill: "log-summary" } });
+	assert.equal(lastTurnTrace(redirected)?.adHocScripts, 1);
 	const { session, fire } = fakeSession(toolTurnMessages([{ name: "run_shell_script" }, { name: "run_shell_script" }]));
 	const detach = reflection.attach(session, "k", memory);
 	fire();

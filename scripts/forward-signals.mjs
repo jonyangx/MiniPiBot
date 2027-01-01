@@ -1,20 +1,15 @@
 /**
- * 信号转发共用件（F10，BRD-048 单一逻辑源）：bin/minipibot.js shim 与 scripts/dev.mjs
- * 的终止类信号转发 + 退出码映射收敛于此。
+ * 信号转发共用件（F10，BRD-048 单一逻辑源）：scripts/dev.mjs 的终止类信号转发 +
+ * 退出码映射收敛于此（历史调用方 bin/minipibot.js shim 已移除——产品入口统一
+ * dist/minipibot，由系统 Node 直接解释、无 wrapper 层）。
  *
- * 语法纪律：bin shim 须在旧 Node 可解析（F5/BRD-047 版本守卫的 friendly 报错不得因
- * 依赖模块语法在守卫前炸掉）——本模块只用 ES2015 基础语法（const/函数声明/for-of/
- * 默认参数/三元），禁 ??、?.、class fields 等新语法。
+ * 语法纪律：本模块只用 ES2015 基础语法（const/函数声明/for-of/默认参数/三元），
+ * 禁 ??、?.、class fields 等新语法（历史 shim 旧 Node 可解析约束的延续，保持零成本）。
  *
- * 两面语义差异（有意保留，勿"统一"）：
- *   - bin shim：child 被信号杀死 → 先摘除转发处理器再对自身 re-raise 同一信号——shim
- *     生命周期复刻 CLI（父进程/shell 见 WIFSIGNALED 的信号死法）；re-raise 被吞时按
- *     signalExitCode 兜底退出。
- *   - dev.mjs：child 被信号杀死 → 以 signalExitCode 的 128+n 码正常退出——dev 是开发
- *     便利 wrapper，父进程见普通退出码即可，不 re-raise。
- * 两面共用的部分：FORWARDED_SIGNALS 信号集、child.kill(sig) 转发注册/摘除、128+n
- * 退出码全表（此前 shim 130/129/149/143、dev 仅 130/143 两类——dev 对齐全表是
- * F10 的行为修正）。
+ * dev.mjs 语义：child 被信号杀死 → 以 signalExitCode 的 128+n 码正常退出——dev 是
+ * 开发便利 wrapper，父进程见普通退出码即可，不 re-raise（历史 shim 曾 re-raise 复刻
+ * 信号死法，随 shim 移除不再存在）。FORWARDED_SIGNALS 信号集、child.kill(sig) 转发
+ * 注册/摘除、128+n 退出码全表（此前 dev 仅 130/143 两类——对齐全表是 F10 的行为修正）。
  */
 const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGBREAK", "SIGHUP"];
 

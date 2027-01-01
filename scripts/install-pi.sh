@@ -104,7 +104,7 @@ service_command sh -c 'cd "$1" && npm ci --omit=dev' minipibot-install "$DIR"
 
 # --- 4. 安装服务用户的私有 Pi 运行时 ---
 service_command env MINIPIBOT_STATE_DIR=/home/minipibot/.minipibot MINIPIBOT_REPO_DIR="$DIR" \
-  "$NODE_BIN" "$DIR/bin/minipibot.js" pi update --extensions
+  "$NODE_BIN" --experimental-strip-types "$DIR/src/cli/index.ts" pi update --extensions
 
 # --- 5. systemd 服务 ---
 log "安装 systemd unit"

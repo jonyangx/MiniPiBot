@@ -336,7 +336,16 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 	// 角色化模型键（多模型自适应切换）：vision = 图片理解视觉模型、imageGen = 图片生成模型，
 	// 值 "provider/id" 指向 pi 原生 models.json 目录里的条目；需重启生效（models.* 口径）。
 	models: { enabled: STR_ARRAY, vision: ROLE_KEY, imageGen: ROLE_KEY, fallback: ROLE_KEY, review: ROLE_KEY },
-	memory: { router: BOOL, routerModel: ROLE_KEY },
+	memory: {
+		router: BOOL,
+		routerModel: ROLE_KEY,
+		// BRD-054：内存预算守卫水位（与 memory.router 同段；钳位与 loadConfig 同口径——
+		// max ≥ warn+16 的跨键关系由 loadConfig fail-closed 校验，schema 只做单键钳位）。
+		guardEnabled: BOOL,
+		warnMib: INT_IN(128, 4096),
+		maxMib: INT_IN(128, 4096),
+		shedCoding: BOOL,
+	},
 	pairing: { admins: STR_ARRAY, pending: Array.isArray },
 	sandbox: { grants: Array.isArray },
 	// BRD-015：Gateway 治理与监听段（端口/绑定/对外 URL/并发/限流/暴露名单/Origin/Prompts 投影）。
@@ -466,7 +475,7 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		namespaces: STR_ARRAY,
 		tlsPinFile: (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !v.includes(".."),
 		caFile: (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !v.includes(".."),
-		trustMode: (v) => v === "solidified-only" || v === "readonly-plus-solidified" || v === "local-admin-approval",
+		trustMode: (v) => v === "solidified-only" || v === "readonly-plus-solidified" || v === "local-admin-approval" || v === "agent-session",
 		maxConcurrent: INT_IN(1, 8),
 		skills: STR_ARRAY,
 		heartbeatMs: INT_IN(5_000, 60_000),

@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | MiniPiBot |
-| 状态 | **流面重构交付（2027-01-01，§8）**：monitor＋stream 两平面（`watch-stream --card` 账号级事件流，CLI 预渲染卡直达）；chat 只读零审批面收口 bash 只读族；vendored `skills/ease` 删除（上游 `omnisight/ease-cli` skill 包承接知识面）。§7 所述 P1（ease_exec/答复信封/doctor-ease//tasks 域）**未落码**（文档超前于代码，2027-01-01 核实）且被 §8 迁移整体取代——不排期 |
-| 日期 | 2026-12-27（提出）；2027-01-01（流面重构） |
+| 状态 | **流面重构交付（2027-01-01，§8）**：monitor＋stream 两平面（`watch-stream --card` 账号级事件流，CLI 预渲染卡直达）；chat 只读零审批面收口 bash 只读族；vendored `skills/ease` 删除（上游 `omnisight/ease-cli` skill 包承接知识面）。§7 P1 曾于并行工作流落码（2026-12-31，events 档架构）——2027-01-01 架构合并拍板「**流面为准，R6-R8 弃置**」随 events 档整体回退（git 5bd0e9e9 可溯）：账号级全量流已覆盖 R6 跟踪面，R7/R8 如需按流面架构另行立项——不排期 |
+| 日期 | 2026-12-27（提出）；2027-01-01（流面重构＋架构合并裁决） |
 | 来源 | 用户反思（2026-12-27）：「ease-cli要实现类似orca cli反向通知bot能力要加强或新增哪些特性」；拍板口径：「根据上述要求澄清并整理成双仓 BRD，只完善 P0 和 P1」——本档为 bot 消费侧，与 ease-mono EM-084（ease-cli 事件面使能）姊妹档 |
 | 目标用户 | 管理员企微单聊（经 ease-cli 派发 OmniSight 任务的用户）；无新增模型工具面（只读查询已由 skills/ease-cli 固化入口覆盖） |
 | 需求一句话 | 仿 BRD-037 orca 桥：宿主 tick 差量轮询 ease-cli 会话事件流（问题卡/终态/停滞/登录态）→ 确定性判定 → 企微推送；问题卡答复经审批/信封回注 ease-cli——发现判定零模型参与，答复恒由人驱动。 |
@@ -72,7 +72,7 @@
   - 遗留：R6 跟踪通道自动注记待 `ease_exec`（P1）；R7 答复信封未做（现答复走既有 task answer 审批链）；推送目标配置 `ease.bridgeNotifyChatid` 本机未配（diag.lastPushError＝「缺少推送目标」有实证，配置后推送面即生效）。
 - 配套：`ease-cli-resolve.ts`（orca-cli-resolve 同款三路回退）、channelTag `ease` 徽章、serve 装配与关停接线、`npm test` 脚本按 AGENTS.md 既有契约修回 glob 形态（Node 26 目录 import 报 ERR_UNSUPPORTED_DIR_IMPORT，package.json 漂移修复）；测试 `test/ops/ease-bridge.test.ts` 4 用例（off 门控/monitor 分类与复位跨重启/推送降级与防毒丸/状态落盘）。
 
-## 7. P1 交付（2026-12-31，R6/R7/R8）
+## 7. P1 交付（2026-12-31，R6/R7/R8）——已弃置（2027-01-01 架构合并拍板「流面为准」，本节实现随 events 档整体回退，裁决见状态行）
 
 - **R6 任务跟踪通道**：受管工具 `ease_exec`（`tools/ease-cli.ts`，orca_exec 同款：args 数组直传免引号、只读白名单直跑、变更类经审批卡由宿主执行、敏感/硬拒先行不可经审批放行、`task watch --timeout` 拒收 >96 有界纪律、未登录类错误附 /login 指引〔勿 export HOME 互踢〕）。变更注记双通道挂审批提交前（`onMutation`）：
   - `task create` → 开 30min 发现窗口（`pendingDiscoveries` 持久化）并 burst 即时核查拍——窗口内 tick `session list --json` 差分注册新会话（seenSessions 空拍=基线只入账不注册）；fresh 注册 cursor=0（自会话创建起全量推送）。
@@ -83,6 +83,7 @@
 - **既有缺陷修复（实现中发现）**：`readEaseBridgeState` 返回对象漏 `cursors`/`seenEvents` 两字段——events 档「重启续读/跨重启去重」声称在重启后实际丢失（游标回退基线重放、seenEvents 清空重推）。已修复并入返回。
 - 装配接线：serve-router `easeMutationNote`（桥在位才注入）→ assembly-privileged 审批版 ease_exec（onMutation + envelopeHit）；privileged 恒注入只读版（无桥/无门禁 fail-closed 只读）。
 - 测试证据：`test/tools/ease-cli.test.ts` 9 用例（白名单直跑/审批卡/敏感硬拒先行/watch 超限/双注记/信封命中与钉面/体量护栏/未登录指引/族键）；`test/ops/doctor-ease.test.ts` 3 用例（off 单行/CLI 缺失 error/服务分型）；`test/ops/ease-bridge.test.ts` 9 用例（含 R6 发现窗口全流程/session-note 直登与过期/停滞三态）；`test/chat/approval-brd050-r3r4.test.ts` +2（ease 信封钉面/上限/TTL/void）；`test/ops/tasks-status.test.ts` +3（ease 域渲染）；**e2e 装配级断言** `test/e2e-ease.test.ts` 4 用例（审批模式管理员 ease_exec+propose_ease_answer 注入/无门禁只读版恒注入且信封工具不注入/未配对与群聊不可见〔含 getAllTools deferred 面〕/「状态先查」+有界盯守纪律进系统提示）——沿 AGENTS.md 集成判断方法纪律。
+<<<<<<< HEAD
 
 ## 8. 流面迁移（2027-01-01，owner 拍板：只保留必要代码）
 

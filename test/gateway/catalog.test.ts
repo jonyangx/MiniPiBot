@@ -129,6 +129,11 @@ test("BRD-053 R1：catalog 对齐 solidified 信任源、漂移返回 drift_dete
 	assert.deepEqual(snap.skills[0]?.cliBins, ["ease-cli"]);
 	assert.ok(snap.skills[0]?.packageHash);
 
+	// BRD-053（2026-12-28）：agent-session 信任档透传 + readonly-diag 模式恒开放。
+	const agentSnap = exportSwarmCapabilities(config, { skills: ["ease-cli"], agentVersion: "1.1.5", trustMode: "agent-session" });
+	assert.equal(agentSnap.trustMode, "agent-session");
+	assert.ok(agentSnap.modes.includes("readonly-diag"));
+
 	// 名单外返回 rejected_policy；sibling 漂移返回 drift_detected 且绝不降级 prompt。
 	assert.equal(resolveCapabilityOutcome(config, [], "ease-cli").ok, false);
 	const denied = resolveCapabilityOutcome(config, [], "ease-cli");

@@ -162,7 +162,7 @@ function upsertModelInput(
 /**
  * 设置默认模型（provider + modelId）：
  * 1) 校验组合存在于目标 models.json；provider 不存在且给了 baseUrl 时创建 openai-completions 兼容条目并注册该模型；
- * 2) 把 MINIPIBOT_MODEL_PROVIDER / MINIPIBOT_MODEL_ID 写入 envFile（<stateDir>/env），重启/下次运行生效。
+ * 2) 把 MINIPIBOT_MODEL_PROVIDER / MINIPIBOT_MODEL_ID 写入 envFile（<stateDir>/.env），重启/下次运行生效。
  */
 export function setModel(
 	modelsPath: string,

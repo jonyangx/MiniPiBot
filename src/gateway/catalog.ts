@@ -10,10 +10,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { platformId } from "../infra/platform.ts";
 import { hasAdoptedScriptPin, parseSkillCliBins, readAdoptedScript, resolveExecutableSkillScriptEntry, skillAuthorizationIssue, skillPackageFingerprint, stripFrontmatter } from "../chat/skill-reflection.ts";
 import type { SkillScriptEntry } from "../chat/skill-script-trust.ts";
 import type { AppConfig } from "../config/config.ts";
+import { platformArchKey } from "../infra/platform.ts";
 
 /** A2A/MCP/Swarm skill 名约定（与 skill-reflection 的 SKILL_NAME_RE 一致）。 */
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -159,7 +159,7 @@ export interface SwarmNodeCapabilities {
 	agentVersion: string;
 	platform: string;
 	maxConcurrent: number;
-	trustMode: "solidified-only" | "readonly-plus-solidified" | "local-admin-approval";
+	trustMode: "solidified-only" | "readonly-plus-solidified" | "local-admin-approval" | "agent-session";
 	modes: Array<"skill-exec" | "prompt" | "readonly-diag">;
 	skills: SwarmSkillCapability[];
 }
@@ -217,8 +217,7 @@ export function exportSwarmCapabilities(
 	return {
 		agentKind: "minipibot",
 		agentVersion: opts.agentVersion,
-		// 平台标识走平台层唯一来源（platform-guard；arch 非受限面，拼装在本层完成）。
-		platform: opts.platform ?? `${platformId()}-${process.arch}`,
+		platform: opts.platform ?? platformArchKey(),
 		maxConcurrent: Math.max(1, Math.floor(opts.maxConcurrent ?? 1)),
 		trustMode,
 		modes,

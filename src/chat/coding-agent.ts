@@ -411,7 +411,15 @@ function textResult(text: string) {
  * 委派工具（privileged 会话唯一编码入口）：主会话模型识别编码任务后调用，
  * abort 信号随工具调用贯通（/stop 或轮超时中止在途编码轮）。
  */
-export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) => Promise<string | DeliveryResult>, opts?: { orcaEnabled?: boolean }): ToolDefinition {
+export function createPiCodeAgentTool(
+	run: (task: string, signal?: AbortSignal) => Promise<string | DeliveryResult>,
+	opts?: {
+		orcaEnabled?: boolean;
+		/** BRD-054 L3：内存临界限流缝（serve 经 memory-guard 单例注入 codingShedReason）。
+		 * 返回拒绝文本时直达工具结果——run 回调零调用、零任务记录、零工作区锁；未注入/undefined = 行为与现状逐字节一致。 */
+		guard?: () => string | undefined;
+	},
+): ToolDefinition {
 	const parameters = {
 		type: "object",
 		properties: {
@@ -431,6 +439,9 @@ export function createPiCodeAgentTool(run: (task: string, signal?: AbortSignal) 
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown, signal: AbortSignal | undefined) {
+			// BRD-054 L3：内存临界限流先行于任务解析——容量拒绝与输入合法性无关。
+			const shed = opts?.guard?.();
+			if (shed) return textResult(`${ICON.warn} ${shed}`);
 			const task = String((params as { task?: unknown }).task ?? "").trim();
 			if (!task) return textResult("REJECTED: 请在 task 中写明编码任务与验证方式。");
 			try {

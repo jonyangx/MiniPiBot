@@ -108,6 +108,13 @@ const { session } = await createAgentSession();
 
 **上机待办三点实测**：import 后 RSS、10 轮会话后 RSS、峰值 RSS（含 QuickJS worker / MCP SDK 懒加载增量）。实测前上述数字不得对外表述为实测结论。
 
+### 内存预算守卫（BRD-054，`src/ops/memory-guard.ts`，缺省开）
+
+- **定位**：systemd MemoryHigh/MemoryMax 是进程外唯一防线（超限直接 cgroup OOM kill，进程无感知无自救）——本守卫在超水位**前**给进程留出自救窗口，纯保护性护栏缺省开（与工具熔断/轮超时同列；`memory.guardEnabled=0` = 现状逐字节一致）。
+- **水位判定**：挂 60s sweeper（`MemoryGuard.tick()` 与 `health.sample()` 同采样周期）。`memory.warnMib`（缺省 300）/ `memory.maxMib`（缺省 400，按 systemd 建议值 −50 推导；≥ warn+16 fail-closed 拒启）。滞回：进 high 需连续 3 tick ≥ warn（3 分钟），回落需连续 5 tick < warn−16（5 分钟），进 critical 立即（安全优先）。**度量源对齐（BRD-056）**：判定值优先 cgroup 执法量（v2 `memory.current` / v1 `usage_in_bytes`，与 systemd MemoryHigh/Max 同口径，含 page cache——RSS 自报正常而 cache 顶高执法量时内核先动手，守卫自救窗口不能落空），读不到回退 RSS（fail-open，行为与 BRD-054 一致）；cgroup 读取单源 `src/infra/cgroup.ts`（doctor 限值对照共用）；`/status` 水位行/提醒卡/L3 文本/diag/doctor 标注度量源，`rssMib` 恒报真实 RSS 同屏对照。
+- **动作阶梯**：L1 告警 = log + diag `memory-pressure` 采集点 + 推送提醒卡（回落 `WECOM_NOTIFY_CHATID`，orca/ease/task 桥同先例；同水位期同档位一次，失败重试封顶 3 次，回落不推恢复卡）；L2 降载 = `router.retireAllIdle()` 回收全部空闲会话（在途会话不受影响——router 既有语义；JSONL 持久化重开自动恢复；升级 critical 再卸一轮）；L3 限流 = critical 且 `memory.shedCoding` 显式开（缺省关）时 `pi_code_agent` 工具入口返回可读拒绝文本（进程内单例缝 `codingShedReason()`，`createPiCodeAgentTool` opts.guard 注入——未注入/undefined 行为与现状逐字节一致）。**边界**：管理员显式 `/code` 与外部引擎不受 L3（人是最终决策者，告警卡已提醒）；不做 GC 提示/杀在途轮/降 compaction（BRD-049 红线与装配不变量）。
+- **可观测**：`/status` 健康报告尾行内存水位（正常/高压/临界三态，守卫关闭或缺席时与现状一致）；doctor `memory` 体检组（off 单行 info；on 水位展示 + serve 在跑时实时压力 + cgroup MemoryMax 对照——`maxMib ≥ cgroup 限值` error、余量 <10% warn、非 cgroup 环境跳过不误报）。
+
 ### 通道：企业微信·智能机器人（`src/channel/wecom.ts`）
 
 - 收信：`message.text` 事件 → 归一化（单聊 key=`from.userid`、群聊 key=`chatid`，统一加 botId 前缀）。msgid 去重：进程内 LRU（512）。
@@ -153,6 +160,14 @@ const { session } = await createAgentSession();
   - **B3 worker-start 重复派发检测**（确定性零模型，fail-open）：出卡前只读查 worker-list 在途行 → task-list 富化任务文本（worker-list 行本身无 objective/spec，schema 实测）→ 规范化比对（首 80 字符互为子串且双方 ≥40 字符，或公共前缀 ≥60 字符）→ 相似回确认提示不静默双开（模型向用户确认后重提交走原审批链，复用既有问句形态不新增卡型）。
   - **B4 有界等待模板**（`skills/orca/SKILL.md`「有界等待」节单点 + promptGuidelines 纪律）：等待任务结果一律用有界模板——窗口 ≤96s（120s 预算减余量）+ 每 ~15s 心跳输出 + 到期未达终态即退出报告现状与续查指引；勿自写无界轮询（#114 被 120s 强杀）；playbook 终端闭环节互链一行。
   - **C1/C2 派发 spec 约定**（`skills/orca/references/playbook.md`「派发 spec 约定」节单点 + SKILL.md 互链）：同步/批量任务 spec 开头固定两步——①网络可达性预检（浅探测带超时上限，不可达标注 unreachable 跳过不中途提问，产出汇总可达结论；**环境类降级标注、决策类才升级提问**）②换行符噪音判别（脏仓库先 `git diff --ignore-all-space --stat` 区分噪音与真实冲突再定同步策略）。
+
+### 通道·bot-swarm-dsh 出站桥（BRD-053，`src/ops/swarm-bridge.ts`，默认关）
+
+- **用途**：接入 `bot-swarm-dsh` 中心网关（多 MiniPiBot 协同编排）——纯出站 WSS（Node 内置 `WebSocket`/`fetch` 零新依赖，**不引入 swarm SDK**，hub 侧改兼容）、hello 能力注册、任务执行回执、断线 resume burst 幂等恢复（账本 `(namespace, messageId, attemptId)` 持久化 `<stateDir>/swarm-bridge.json` 0600 原子写；重启后在途任务报 `interrupted` 不重放）、大输出 artifact 上传（sha256）+ `redactText` 脱敏、`usage` 回传。
+- **配置**：`swarm.enabled/url/botName/tokenEnv/namespaces/tlsPinFile/caFile/trustMode/maxConcurrent(1..8)/skills/heartbeatMs/reconnectMaxMs`（env `MINIPIBOT_SWARM_*` 同义，见 env 表；token **仅 env** 明文入 config.json 即拒；TOFU 指纹库/CA 强制落 `<stateDir>`；skills 空名单 fail-closed 全拒）；`swarm.*` 需重启。
+- **信任档 `swarm.trustMode`（默认 `solidified-only`）**：`solidified-only`（固化技能 + 无工具 prompt）/ `readonly-plus-solidified`（+ 只读诊断）/ `local-admin-approval`（变更类经企微审批桥）/ `agent-session`（完整 agent 会话）。**信任红线不回退**：远端消息永不写 memory_*、永不触发 skill-reflection、永不继承管理员会话；coding 模式恒 `rejected_policy`（D3）；远端「代批」指令绝不接受；`approvalPolicy: "local-admin-only"` 仅 local-admin-approval 档生效。
+- **agent-session 档（2026-12-28 用户拍板）**：prompt/`readonly-diag`/legacy 纯文本任务交 **Claude Agent SDK 会话**执行（`src/ops/swarm-agent.ts` `createSwarmAgentAsk` 复用 `tools/claude-sdk.ts`：懒加载、超时/中止贯通）；**配置参考 `~/.claude/settings.json`**——`settingSources` 显式 `["user","project","local"]`（R3 单源），用户 settings 的 env（模型端点/凭据）、`permissions`（allow/deny/defaultMode，危险命令防线）与 model 全部继承 claude code 原生语义，不另建 canUseTool 门禁；能力边界声明经 preset `systemPrompt append`（`SWARM_AGENT_BOUNDARY_PROMPT`：无 MiniPiBot 管理员工具/不可信数据围栏/不虚报执行，e2e 装配级断言钉死）；每任务一次性 query，草稿 cwd `<stateDir>/tmp/swarm-agent/`（用后即删，tmp 总账 ❌ 登记）；**未装配执行器 → `rejected_policy` fail-closed，绝不静默降级 one-shot**。
+- **可观测**：`/tasks` swarm 域（连接态/在途/待审批，未启用明示）；doctor swarm 组（url/TLS/tokenEnv/hub 连通/skills 漂移核查）；CLI `minipibot swarm status|test`。
 
 ### 通道·附件与图片（`src/channel/attachments.ts` + `attachment-service.ts`）
 
@@ -256,13 +271,14 @@ const { session } = await createAgentSession();
 
 **脚本与技能**
 
-- `run_shell_script`（审批模式管理员单聊）：模型提交完整 shell 脚本（≤16KB；**win32 按 cmd/PowerShell 方言编写**）→ 审批卡 → 0600 临时脚本按平台方言落盘执行（POSIX `.sh` / win32 `.cmd`，`@echo off` 静默；超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行（`classifyScript` 按平台分类器）。**拒绝判据披露（2026-12-22 6ceab423）**：敏感/硬拒拒绝文案披露首个命中 pattern+1 基行号 / argv 全词（`describeSensitiveHit`/`describeHardDenyHit` 与 matches* 同一判定语义）；**固化包装改道（同日 #568 实发）**：提交已固化技能入口的**纯包装**（空行/注释/env 导出/入口调用行之外无实质行）不出卡不执行，直接返回可照抄的 `run_adopted_skill` 调用（argv 从调用行提取），复合脚本/未固化 hint 经审批请求 `why` 落卡「标记原因」——`solidifiedWrapperHint` 纯函数 + `assembly.ts` 接线（solidified=executable 解析，installed=`hasInstalledScriptEntry`）。
+- `run_shell_script`（审批模式管理员单聊）：模型提交完整 shell 脚本（≤16KB；**win32 按 cmd/PowerShell 方言编写**）→ 审批卡 → 0600 临时脚本按平台方言落盘执行（POSIX `.sh` / win32 `.cmd`，`@echo off` 静默；超时 SIGKILL/截断/执行后删除）；敏感/硬拒扫描不可经审批放行（`classifyScript` 按平台分类器）。**拒绝判据披露（2026-12-22 6ceab423）**：敏感/硬拒拒绝文案披露首个命中 pattern+1 基行号 / argv 全词（`describeSensitiveHit`/`describeHardDenyHit` 与 matches* 同一判定语义）；**固化包装改道**：`run_whitelisted_command`、`run_shell_script`、`shell_task` 变更步骤共用 `solidifiedWrapperHint` 与 `executeAdoptedSkill`。唯一固定入口调用按 argv 免审批执行，支持状态目录下的相对路径、绝对路径、`$HOME` 和 `$MINIPIBOT_STATE_DIR` 前缀。已固化 `ease-cli` 的已知只读查询、`orca` 的 tasks/status/help 脚本映射至各自 `scripts/cli.py`；裸命令名和 cli-bin 声明本身不授予执行权限。漂移、错误目录和临时环境覆盖拒绝改道并返回处理指引。复合脚本、未固化入口与未映射的操作走原门禁，提示经 `why` 落卡。任务步骤以真实进程输出、退出码和截断标记验收，诊断任务仍限内置只读命令。
 - `run_adopted_skill`：反思采纳时提取脚本围栏（POSIX ```bash/```sh；win32 优先 ```cmd/```powershell、回退 bash）落盘 `script.<sh|cmd|ps1>`（按当前平台）+ sha256 pin；执行前验哈希（漂移即拒）→ 免审批（采纳即审批）；敏感/硬拒仍生效。**参数透传（2026-12-21 实发）**：python 入口支持 `args` 数组 argv 直传（≤16 个、单参 ≤4096 字符、敏感/硬拒对参数同口径先行）——CLI 型固化 skill（`cli.py list` 等）免审批直达；shell 方言内容（固化 shell 入口/版本化围栏脚本）带参即拒（内容经平台 shell 执行，参数拼接即注入面）。**固化 env 声明契约（BRD-042 R1）**：SKILL.md frontmatter `requires-env: KEY[,KEY]`（≤8 键）→ solidify 一并入账并在预览披露配置状态 → python 入口执行前缺键即拒（列全部缺失键 + `<stateDir>/.env` 指引；env 继承维持全量进程环境，R1 是声明+校验层非注入收窄）。**固化正文敏感扫描精确化（BRD-042 R2）**：solidified 授权的脚本正文不再过敏感扫描（授权绑定已审内容，漂移由哈希+整包指纹拒绝兜底）——args 扫描、正文硬拒、门禁载体（BRD-035 R4）、legacy 采纳/版本化/任意脚本全扫语义不变。接入版本库（BRD-030）后经 `resolveVersion` 解析该 chatKey 生效版本的固化脚本（按版本内容哈希 pin），结果经 `scriptOutcome` 记录验收（subject=skill 版本）。
 - **skill 反思**（`skill-reflection.ts`）：轮数节奏（默认 20 轮）+ 复杂轮轨迹复盘（≥15 工具调用）双车道 → 提案推送 → `/skill adopt|skip|never`；提频三道闸（轨迹冷却 120min/每日 2 提案上限/skip 冷却 24h，全部热键）。反思提示注入已安装 skills（name+description），与已有 skill 同名/近名的提案跳过（换名/拆子步骤也不重复提案）。`/skill install <目录|git URL>`：宿主固定动作（clone/复制、frontmatter 校验、同名冲突拒、SHA-256 指纹报告；**SKILL.md 引用包内非固定入口脚本时装时即警**——聊天内无免审批通道，2026-12-22 orca 断头路实发）；仅 admin/operator。**已安装 skill 固化（solidify）**：`/skill solidify <name>` 展示固定脚本，管理员用 `/skill solidify <name> <SHA-256> [--refresh]` 确认来源路径、脚本哈希与**整包指纹**（`skillPackageFingerprint`：钉的是「已授权代码包」——入口 + import/shell-out 的 sibling；**跳过 cache//__pycache__ 运行时生成数据与 `.md` 文档类**（SKILL.md/references 编辑不撤销执行授权——2026-12-23 orca「模型与档位」节文档更新实发缺口：旧规则计入 SKILL.md，一次文档更新即静默撤销授权 → run_adopted_skill 失效、模型回落审批路径）；sibling 代码漂移执行前复查即拒、还原即恢复；2026-12-22 weoa-todo api_client.py 实发缺口；旧账本无指纹记录按入口哈希单点旧语义；`--refresh` 显式重钉账本（重算整包指纹，规则升级/合法更新后的恢复路径——入口哈希/来源未变也重写，旧逻辑短路返回 already 导致账本永不重写、漂移后无法恢复，同批修复））；旧自动固化记录需要重新确认。**授权成功时自动改写 SKILL.md 追加「执行通道（免审批）」段落**（幂等锚点 `<!-- minipibot-solidify:adopted-exec-channel -->`，重复固化不重复插入；实现随 solidify 单点在 `skill-script-trust.ts`；SKILL.md 属整包指纹排除项，改写不撤销 packageHash pin）：固定脚本经宿主工具 `run_adopted_skill` 执行（子命令与参数放 `args` 数组逐项直传），明确禁止 `run_shell_script` 包装执行（固化入口带参即可免审批直达，包装会重新触发审批卡）。解析失败文案经 `skillAuthorizationIssue` 分类（package-drift/entry-drift/not-solidified 等），run_adopted_skill 拒绝信息直接引导 `--refresh` 恢复。固定脚本入口判定单点 `resolveSkillScriptEntry`：根目录约定入口（平台方言 `script.<ext>` → legacy `script.sh`，既有优先级不变）→ `scripts/cli.py` → `scripts/` 下唯一 `.py`（多 `.py` 无 cli.py 歧义不认）；prompt 型/无入口 skill 不适用 solidify；**orca 为混合形态**（2026-12-22 em065 手写 worker-show 诊断脚本弹审批卡事故后补 `scripts/cli.py` 只读查询派发入口：`tasks`→orca-tasks / `help`→orca-help，python 链 argv 直传、ORCA_USER_DATA_PATH 缺省自动补 `<stateDir>/.config/orca`；**刻意不透传 orca-ide 命令面**——变更类仍走 `orca_exec` 只读白名单/审批卡，开放透传即绕过 BRD-037 审批语义）——固化后聊天内任务进度查询走 `run_adopted_skill` 免审批，手写 cli.py 包装脚本经 #568 改道自动引导；python 入口执行 = `python3 <真实文件>`（sibling import 依赖真实路径，不复制 tmp；cwd=skill 根；env 继承 bot 进程环境承接 SKILL.md 运行约定；执行前按真实文件字节复核解析层验证内容，漂移即拒）；shell 入口维持内容写 tmp 经平台 shell 执行。受管安装绑定可见来源、具体目录和完整包指纹，发布同一份已核对快照。固定脚本执行前复查权限和哈希，归档版本禁止回退到同名安装脚本；Gateway 固定脚本仅认历史采纳记录。
 - **Skill 版本生命周期与效果评估**（BRD-030，`skill-evolution.ts` + `skill-versions.ts`，serve/cli 双入口接线）：版本库 `<stateDir>/skill-versions.json`（单文件 ≤4MiB，128 skills × 8 版本，工作流版本 pin 绑定 ≤32）。
   - 生命周期 draft→trial→enable：`/skill adopt` 经 `stage` 钩子**暂存私有草稿版本**（不再直接发布；`skill-staged` 入账本）；`/skill draft <名>` 展示与生效版差异（LCS 行级 diff）/证据来源/验收规则/撤销方式；`/skill trial <名> <样例>` 试跑——提示型=一次性无工具会话按草稿执行+验收检查；**固定脚本=管理员单聊单独审批**（`requestScriptTrial` 展示脚本全文、版本和验收条件，只接受凭卡片 ID 单次批准；执行前复核待试跑版本；无审批通道拒绝）；**无有效验收规则试跑被拒**（fail-closed，不标已验证）；`/skill enable <名> <版本>` 显式启用已试跑版本（activate 只放行 tested；脚本启用时明示授权范围：按内容哈希免审批、不全局分享、不进定时工作流、硬拒/敏感仍生效）。
+  - 反思提案的 Python 文件随私有版本暂存（最多 6 个单层 .py 文件，序列化总量 ≤16 KiB，入口为 cli.py 或唯一 .py），文件内容和验收规则纳入版本指纹。`/skill draft` 展示完整文件，`/skill trial <名> ["子命令","参数"]` 在管理员单聊发单次审批卡，执行前复查待试跑版本与指纹。试跑和启用后的 `run_adopted_skill` 从版本快照还原到 `tmp/scripts/` 独立目录，执行后清理。所有模块与参数均过门禁，试跑验收只看真实输出，截断不通过。私有脚本禁止全局分享和工作流绑定。固定入口改道在工具结果标记 `details.adoptedSkill`，反思统计排除该次临时脚本计数。
   - 修订与下线：`/skill checks <JSON>` 定义验收规则（变化→新版本、旧试跑失效）；`/skill rollback` 回退上一生效版（只切指针，不撤历史外部影响）；无旧版 `/skill archive` 归档（工作流绑定保留、会话调用禁止）；`/skill share` 全局候选（admin/operator、脚本禁全局）；`/skill versions|draft|stats|feedback|review` 版本列表/草稿/按版本统计（BRD-030 §4 口径：正式达成率=已验证/已启动、取消/拒绝出分母单列、trial 单列、retry 顶替同任务 scheduled、中位耗时/首次即过辅助指标、同主体多版本新旧对比——各取最近 10 次正式运行、任一 <5 次证据不足、新版达成率低于旧版随行给回退建议）/反馈（绑定运行 ID，一运行一份）/复核提示（30 天闲置或 reviewDue）。
-  - 运行记录与修订分析：`/skill run` 与工作流运行经 `runWorkflow` 按绑定版本执行（无绑定语义不变）并记录 TaskPerformance（subject kind=skill/workflow，owner 绑定 chatKey；跨主体零数据）；每日低峰 `maybeDailyReview` 按 TaskPerformance 复核信号（连续 2 次失败/同类纠正，游标先行防重放）——**skill 主体先走回退建议车道**（存在更早版本且其正式达成率严格更高（双方各 ≥5 次正式运行，§4 口径）→ 确定性推送回退建议，零模型调用、不自动回退，环境变化提示先行），无对照数据再走一次性无工具 LLM 最小修订 → 暂存新版本 notify（**不自动启用**）；workflow 主体推复核建议卡（零自动变更）。账本事件 skill-staged/enabled/rolled-back/archived（R8：`/evolution forget` 只删记录不撤销对象）。关停 `close()` 中止在途分析并等待结算。
+  - 运行记录与修订分析：`/skill run` 与工作流运行经 `runWorkflow` 按绑定版本执行（无绑定语义不变）并记录 TaskPerformance（subject kind=skill/workflow，owner 绑定 chatKey；跨主体零数据）；每日低峰 `maybeDailyReview` 按 TaskPerformance 复核信号（连续 2 次失败/同类纠正，游标先行防重放）——**skill 主体先走回退建议车道**（存在更早版本且其正式达成率严格更高（双方各 ≥5 次正式运行，§4 口径）→ 确定性推送回退建议，零模型调用、不自动回退，环境变化提示先行），无对照数据再走一次性无工具 LLM 最小修订 → 暂存新版本 notify（**不自动启用**；修订只针对 Markdown 正文——脚本型版本 scripts 冻结，prompt 与通知双向披露（BRD-055 R3），脚本变更走显式审批通道）；workflow 主体推复核建议卡（零自动变更）。账本事件 skill-staged/enabled/rolled-back/archived（R8：`/evolution forget` 只删记录不撤销对象）。关停 `close()` 中止在途分析并等待结算。
 - **自我进化**：SOUL 人格（SOUL.md 注入）+ 纠错学习（每 N 轮自动提取 + `/correct`）+ 能力自述（实际注入工具×技能×记忆）+ 承诺跟踪（到期主动推送）+ 失败复盘（每日低峰）+ 进化账本（evolution.jsonl 可回滚）。**摩擦信号回流（BRD-042 R6）**：脚本拒绝/硬拒/包装改道经固定契约日志（`[script] sensitive-rejected` 等）由 `reflect-digest.sh` 按本地日聚合计数回流 `<stateDir>/lessons.md` 当日节（幂等、零噪声）。宪法约束：进化产物全部是提示层/数据层，不可触碰工具/审批/配置；自动学习 notify 用户。
 
 **能力说明与输出规范**
@@ -355,7 +371,7 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 ```
 
 - 跑单个：`node --experimental-strip-types --test test/wecom.test.ts`
-- **服务重启一律 `dist/minipibot restart`**：stop→start 由 CLI 统一编排（控制通道优雅停机、pid 文件、干净环境）。构建产物统一在 `dist/minipibot`（`npm run build:bin` 默认输出；不使用 `bin/minipibot` 自定义产物路径——`bin/` 只放 npm bin shim `minipibot.js`）。改代码后先 `npm run build:bin` 再 restart。不要直接后台拉 `node dist/minipibot run`——会继承当前 shell/会话的环境变量进 bot 进程，旧实例也未经控制通道停机（2026-12 两次实发：直接 spawn 导致 pid 文件缺失、后续 restart 实例冲突 exit 1；serve 已改为控制通道就绪后自写 pid 文件兜底）。
+- **服务重启一律 `dist/minipibot restart`**：stop→start 由 CLI 统一编排（控制通道优雅停机、pid 文件、干净环境）。**统一入口 `dist/minipibot`**（`npm run build:bin` 产物，全平台单一文件；npm bin 同指此路径——**`bin/minipibot.js` shim 已移除**，不再有任何 wrapper 层；dist 是 gitignore 的构建产物，fresh clone 先跑 `npm run build:bin`）。dev 面跑源码（`scripts/dev.mjs` 直拉 `src/cli/index.ts`，绝不跑 dist 防陈旧 bundle）。改代码后先 `npm run build:bin` 再 restart。不要直接后台拉 `node dist/minipibot run`——会继承当前 shell/会话的环境变量进 bot 进程，旧实例也未经控制通道停机（2026-12 两次实发：直接 spawn 导致 pid 文件缺失、后续 restart 实例冲突 exit 1；serve 已改为控制通道就绪后自写 pid 文件兜底）。
 - 会话内命令：`/models` `/model <p>/<id>` `/thinking <档位>` `/status` `/stop` `/new`；CLI 模型配置 `minipibot model [list|set|add-provider|add-model|import|remove]`（生效列表 `models.enabled.json`）。
 - 配置文件统一 JSON（channels/jobs/models/hooks）；`.env` 保持 dotenv；`<stateDir>/config.json` 为运营参数 + 状态段单一载体（BRD-006：优先级 env > .env > config.json > 默认；schema fail-closed；运行段写入 `updateRuntimeSection` 不丢运营者键；热键 bash.allowlist/tmp.*/limits.*/reflection.* 60s 重读，approval/models/凭据/session.* 需重启）。
 
@@ -405,6 +421,9 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_CODEMODE` | `1` | `0`=关 codemode 编排（config.json `tools.codemode` 同义） |
 | `MINIPIBOT_COMPACTION_RESERVE_TOKENS` | `16384` | compaction 水位（2048..131072；需重启） |
 | `MINIPIBOT_MEMORY_CANDIDATES` / `_HISTORY` | `0` | 记忆候选/历史检索（均默认关） |
+| `MINIPIBOT_MEMORY_GUARD` | `1` | BRD-054 内存预算守卫开关（config.json `memory.guardEnabled` 同义；`0`=现状逐字节一致，systemd 为唯一防线） |
+| `MINIPIBOT_MEMORY_WARN_MIB` / `_MAX_MIB` | `300` / `400` | 守卫告警线/临界线（MiB；128..4096，max ≥ warn+16 fail-closed；config.json `memory.warnMib`/`maxMib` 同义，需重启） |
+| `MINIPIBOT_MEMORY_SHED_CODING` | `0` | L3 临界拒新编码委派开关（config.json `memory.shedCoding` 同义，缺省关） |
 | `MINIPIBOT_THINKING_LEVEL` | `medium` | 默认思考档位；`/thinking` 即时切换按 chatKey 记忆 |
 | `MINIPIBOT_TOOL_CALL_LIMIT` / `_TOOL_RESULT_MAX_CHARS` | `20` / `100000` | 单轮同工具熔断阈值 / 溢出落盘阈值 |
 | `MINIPIBOT_EXEC_REVIEWER_SIDE_EFFECTS` | 空 | reviewer allow 副作用后置校验追加清单（union） |
@@ -446,6 +465,15 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_TASK_NOTIFY_CHATID` | 空 | R2 推送目标（config.json `task.notifyChatid` 同义；缺省回落 `WECOM_NOTIFY_CHATID`，仿 orca 桥先例） |
 | `MINIPIBOT_TASK_HEARTBEAT_MINUTES` | `2` | R3 pi 编码委派进度心跳间隔（分钟，1..60；config.json `task.heartbeatMinutes` 同义，需重启） |
 | `MINIPIBOT_TASK_STALL_MINUTES` | `10` | R4 本机长任务无进展检测阈值（分钟，1..1440；config.json `task.stallMinutes` 同义，需重启） |
+| `MINIPIBOT_SWARM_ENABLED` | `0` | BRD-053 bot-swarm-dsh 出站桥开关（config.json `swarm.enabled` 同义；需重启；off=零启动零推送） |
+| `MINIPIBOT_SWARM_URL` / `_BOT_NAME` | 空 / 空 | Hub WSS 地址（非 loopback 禁明文 `ws://`）/ 节点注册名（config.json `swarm.url`/`swarm.botName` 同义） |
+| `MINIPIBOT_SWARM_TOKEN` / `_TOKEN_ENV` | 空 / `MINIPIBOT_SWARM_TOKEN` | 配对凭据（**仅 env，禁入 config.json**）/ 凭据 env 键名改写（config.json `swarm.tokenEnv` 同义） |
+| `MINIPIBOT_SWARM_NAMESPACES` | 空 | 订阅命名空间（逗号分隔；空=全部） |
+| `MINIPIBOT_SWARM_TLS_PIN_FILE` / `_CA_FILE` | 空 | TOFU 指纹库 / CA 证书（必须位于 stateDir 内，禁 `..` 穿越；config.json `swarm.tlsPinFile`/`swarm.caFile` 同义） |
+| `MINIPIBOT_SWARM_TRUST_MODE` | `solidified-only` | 信任档：`solidified-only` / `readonly-plus-solidified` / `local-admin-approval` / `agent-session`（config.json `swarm.trustMode` 同义，需重启） |
+| `MINIPIBOT_SWARM_MAX_CONCURRENT` | `1` | 桥内并发任务上限（1..8；超限回 `busy_deferred`） |
+| `MINIPIBOT_SWARM_SKILLS` | 空 | 暴露技能白名单（逗号分隔；空名单 fail-closed 全拒） |
+| `MINIPIBOT_SWARM_HEARTBEAT_MS` / `_RECONNECT_MAX_MS` | `15000` / `60000` | 心跳间隔（5000..60000）/ 重连退避上限（5000..300000） |
 
 ## 目录布局
 

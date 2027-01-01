@@ -6,7 +6,7 @@
  * - 数据根不可写 → error。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, chmodSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -14,6 +14,22 @@ import { orcaDoctorChecks } from "../../src/ops/doctor-orca.ts";
 import { fakeConfig } from "../helpers.ts";
 
 type CliRunner = (opts: { bin: string; userDataPath?: string; timeoutMs?: number }, args: string[]) => Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string }>;
+
+/** 机器无关确定性：PATH 隔离 + stub 可执行注入（2026-12-28 实发——写测试的机器 /usr/local/bin/orca-ide 在场，无 orca 的机器 resolveOrcaBin 早退致 serve/数据根检查项缺失）。 */
+function stubBinDir(): string {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-orca-stub-"));
+	mkdirSync(path.join(dir, "bin"), { recursive: true });
+	const stub = path.join(dir, "bin", "orca-ide");
+	writeFileSync(stub, "#!/bin/sh\nexit 0\n");
+	chmodSync(stub, 0o755);
+	return path.join(dir, "bin");
+}
+
+function withIsolatedPath<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+	const saved = process.env.PATH;
+	process.env.PATH = dir;
+	return fn().finally(() => { process.env.PATH = saved; });
+}
 
 test("R1: 未启用桥 → info 单行零打扰", async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-doc-orca-"));
@@ -64,11 +80,18 @@ test("R1: CLI 命中（PATH 回退）+ version ok + serve ok + 数据根可写",
 			if (args[0] === "status") return { ok: true, exitCode: 0, stdout: "{\"ok\":true}", stderr: "" };
 			return { ok: true, exitCode: 0, stdout: "", stderr: "" };
 		};
-		const checks = await orcaDoctorChecks(config, { cliRunner: fakeRunner });
-		assert.ok(checks.some((c) => c.id === "orca-cli" && c.status === "ok"), "CLI ok（本机 PATH 或回退命中）");
-		assert.ok(checks.some((c) => c.id === "orca-cli-version" && c.status === "ok" && /orca 1\.4\.316/.test(c.detail)), "version ok");
-		assert.ok(checks.some((c) => c.id === "orca-serve" && c.status === "ok"), "serve ok");
-		assert.ok(checks.some((c) => c.id === "orca-data-root" && c.status === "ok"), "数据根 ok");
+		const binDir = stubBinDir();
+		try {
+			await withIsolatedPath(binDir, async () => {
+				const checks = await orcaDoctorChecks(config, { cliRunner: fakeRunner, fallbackBins: [path.join(binDir, "orca"), path.join(binDir, "orca-ide")] });
+				assert.ok(checks.some((c) => c.id === "orca-cli" && c.status === "ok"), "CLI ok（stub 注入命中）");
+				assert.ok(checks.some((c) => c.id === "orca-cli-version" && c.status === "ok" && /orca 1\.4\.316/.test(c.detail)), "version ok");
+				assert.ok(checks.some((c) => c.id === "orca-serve" && c.status === "ok"), "serve ok");
+				assert.ok(checks.some((c) => c.id === "orca-data-root" && c.status === "ok"), "数据根 ok");
+			});
+		} finally {
+			rmSync(path.dirname(binDir), { recursive: true, force: true });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -83,11 +106,18 @@ test("R1: serve 不可达 → warn（不 error——常态静默口径）", asyn
 			if (args[0] === "status") return { ok: false, exitCode: 0, stdout: "", stderr: "error: runtime_unavailable: orcad not reachable" };
 			return { ok: true, exitCode: 0, stdout: "", stderr: "" };
 		};
-		const checks = await orcaDoctorChecks(config, { cliRunner: fakeRunner });
-		const serve = checks.find((c) => c.id === "orca-serve");
-		assert.ok(serve);
-		assert.equal(serve!.status, "warn");
-		assert.match(serve!.detail, /runtime_unavailable/);
+		const binDir = stubBinDir();
+		try {
+			await withIsolatedPath(binDir, async () => {
+				const checks = await orcaDoctorChecks(config, { cliRunner: fakeRunner, fallbackBins: [path.join(binDir, "orca"), path.join(binDir, "orca-ide")] });
+				const serve = checks.find((c) => c.id === "orca-serve");
+				assert.ok(serve);
+				assert.equal(serve!.status, "warn");
+				assert.match(serve!.detail, /runtime_unavailable/);
+			});
+		} finally {
+			rmSync(path.dirname(binDir), { recursive: true, force: true });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -101,12 +131,19 @@ test("R1: 数据根不可写 → error", async () => {
 		chmodSync(dataRoot, 0o500); // 只读目录（r-x）
 		const config = { ...fakeConfig(dir), orca: { ...fakeConfig(dir).orca, bridgeEnabled: true, bin: "orca-ide", userDataPath: dataRoot } };
 		const fakeRunner: CliRunner = async (opts, args) => ({ ok: true, exitCode: 0, stdout: "x", stderr: "" });
-		const checks = await orcaDoctorChecks(config, { cliRunner: fakeRunner });
-		const root = checks.find((c) => c.id === "orca-data-root");
-		assert.ok(root);
-		assert.equal(root!.status, "error");
+		const binDir = stubBinDir();
+		try {
+			await withIsolatedPath(binDir, async () => {
+				const checks = await orcaDoctorChecks(config, { cliRunner: fakeRunner, fallbackBins: [path.join(binDir, "orca"), path.join(binDir, "orca-ide")] });
+				const root = checks.find((c) => c.id === "orca-data-root");
+				assert.ok(root);
+				assert.equal(root!.status, "error");
+			});
+		} finally {
+			chmodSync(path.join(dir, "orca-ro"), 0o700);
+			rmSync(path.dirname(binDir), { recursive: true, force: true });
+		}
 	} finally {
-		chmodSync(path.join(dir, "orca-ro"), 0o700);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
