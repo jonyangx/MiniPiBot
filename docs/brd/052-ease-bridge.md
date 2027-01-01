@@ -83,7 +83,6 @@
 - **既有缺陷修复（实现中发现）**：`readEaseBridgeState` 返回对象漏 `cursors`/`seenEvents` 两字段——events 档「重启续读/跨重启去重」声称在重启后实际丢失（游标回退基线重放、seenEvents 清空重推）。已修复并入返回。
 - 装配接线：serve-router `easeMutationNote`（桥在位才注入）→ assembly-privileged 审批版 ease_exec（onMutation + envelopeHit）；privileged 恒注入只读版（无桥/无门禁 fail-closed 只读）。
 - 测试证据：`test/tools/ease-cli.test.ts` 9 用例（白名单直跑/审批卡/敏感硬拒先行/watch 超限/双注记/信封命中与钉面/体量护栏/未登录指引/族键）；`test/ops/doctor-ease.test.ts` 3 用例（off 单行/CLI 缺失 error/服务分型）；`test/ops/ease-bridge.test.ts` 9 用例（含 R6 发现窗口全流程/session-note 直登与过期/停滞三态）；`test/chat/approval-brd050-r3r4.test.ts` +2（ease 信封钉面/上限/TTL/void）；`test/ops/tasks-status.test.ts` +3（ease 域渲染）；**e2e 装配级断言** `test/e2e-ease.test.ts` 4 用例（审批模式管理员 ease_exec+propose_ease_answer 注入/无门禁只读版恒注入且信封工具不注入/未配对与群聊不可见〔含 getAllTools deferred 面〕/「状态先查」+有界盯守纪律进系统提示）——沿 AGENTS.md 集成判断方法纪律。
-<<<<<<< HEAD
 
 ## 8. 流面迁移（2027-01-01，owner 拍板：只保留必要代码）
 
