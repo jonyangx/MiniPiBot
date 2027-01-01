@@ -104,4 +104,4 @@
 
 - 2027-01-01 01:35 上线（develop a9f4aab 之上，`dist/minipibot restart`）：01:36:26 能力探针 `{"schemaVersion":5,"streamMode":true}`（一次命中，无需重启自动武装）；流子进程 `ease-cli task watch-stream --json --card --timeout 96` 长驻（服务端 SSE 心跳保活——长订阅模式与退窗-重订模式两态均已覆盖，无 churn）；monitor healthy；watchdog 首拍「执行中（N 个在途任务）」重启摘要卡送达（wecom push ack errcode=0）；wecom authenticated。
 - 设备侧变更：`~/.minipibot/skills/ease`（vendored 派发表）删除 → 上游 `omnisight/ease-cli` 包安装（`/opt/ease-lynes/resources/skills/omnisight/ease-cli` 拷贝，CLI `skill list` 可见 prompt skill）；`skill-proposals.json solidified.ease` 陈旧账目清除（prompt skill 无固化面，orca 保留）；`ease-bridge.json` 旧字段（sessions/cursors/seenEvents）首写即以新形态覆写。
-- 待观察（非验收阻塞）：真实事件帧的端到端推送（当前账号无在途活跃任务，静默窗零帧＝行为正确；下个任务事件自然验证）。
+- **真实事件帧端到端验证（01:40:32，部署后 4 分钟自然发生）**：流帧到达→预渲染卡推送（wecom push ack errcode=0，时间戳与 diag.stream.lastFrameAt 逐毫秒一致）→游标持久化 2107→2117→frames=1——spawn/推卡/游标链路全链实证，原「待观察」项关闭。
