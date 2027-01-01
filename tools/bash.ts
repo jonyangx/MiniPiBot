@@ -350,6 +350,44 @@ const READ_ONLY_SUBCOMMANDS = new Map<string, Set<string>>([
 	["systemctl", new Set(["status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files", "list-timers", "list-dependencies", "show", "cat"])],
 ]);
 
+/**
+ * [BRD-052 流面迁移 2027-01-01] ease-cli 只读族（子命令级白名单，fail-closed）：
+ * 上游 omnisight skill（/opt/ease-lynes/resources/skills/omnisight/ease-cli，COMMANDS.md
+ * 0.9.2 只读面）同源口径——聊天内只读查询经 bash 内置只读免审直达（替代已删除的
+ * vendored skills/ease Python 派发表：命令词钉死、值位只填值）。
+ * 刻意不收录（变更面一律走审批链）：task create/answer/choose/pause/resume/cancel/
+ * retry/terminate、task delegation cancel/digest、cleanup run、team/project/issue create、
+ * init、/login、/logout。全局 flag（-o/--output＋值、--json、-h/-V）先行剥离再判族。
+ */
+const EASE_CLI_READONLY_TOP = new Set(["status", "whoami", "agent-context", "guide", "help"]);
+const EASE_CLI_READONLY_GROUPS = new Map<string, Set<string>>([
+	["task", new Set(["list", "detail", "progress", "summary", "pending", "messages", "tree", "watch", "watch-stream", "locate", "diagnose"])],
+	["project", new Set(["list", "members", "sessions"])],
+	["team", new Set(["list", "get", "sessions"])],
+	["repo", new Set(["find"])],
+	["issue", new Set(["recent"])],
+	["self-heal", new Set(["audit"])],
+	["cleanup", new Set(["preview", "report"])],
+]);
+
+function isEaseCliReadonly(tokens: string[]): boolean {
+	// 剥离全局 flag（commander 全局项只能出现在子命令前）：-o/--output 吃值，--json/-h/-V 单体。
+	let i = 0;
+	for (; i < tokens.length; i++) {
+		const tok = tokens[i]!;
+		if (tok === "-o" || tok === "--output") { i += 1; continue; }
+		if (tok === "--json" || tok === "-h" || tok === "--help" || tok === "-V" || tok === "--version") continue;
+		break;
+	}
+	const group = (tokens[i] ?? "").toLowerCase();
+	const sub = (tokens[i + 1] ?? "").toLowerCase();
+	if (EASE_CLI_READONLY_TOP.has(group)) return true;
+	const subs = EASE_CLI_READONLY_GROUPS.get(group);
+	if (subs === undefined) return false;
+	if (group === "task" && sub === "delegation") return (tokens[i + 2] ?? "").toLowerCase() === "status"; // 三层：仅 delegation status 只读
+	return subs.has(sub);
+}
+
 /** token 守卫：返回 true 表示本次调用的参数全部只读。 */
 const READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
 	// journalctl 清理/信号类变异：--rotate/--flush/--vacuum-*/--relinquish-var/--sync/--signal
@@ -359,6 +397,9 @@ const READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean>([
 	["dmesg", (tokens) => !tokens.some((tok) => tok === "-c" || tok === "--read-clear" || tok.startsWith("--console-level"))],
 	// rg --pre / --pre-glob 可拉起外部预处理器执行任意命令，命中即非只读
 	["rg", (tokens) => !tokens.some((tok) => tok === "--pre" || tok.startsWith("--pre=") || tok === "--pre-glob" || tok.startsWith("--pre-glob="))],
+	// [BRD-052 流面迁移] ease-cli 只读族（task/project/team/repo/issue/self-heal/cleanup 查询面；
+	// 变更类 create/answer/choose/terminate 等不在族内 → 走审批链）
+	["ease-cli", isEaseCliReadonly],
 ]);
 
 /* BRD-013 R3：Windows 平台专属只读清单（∪ 通用清单，只增不减）。 */

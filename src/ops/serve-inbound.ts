@@ -354,9 +354,9 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count, panelBoardSummary(config.stateDir, m.chatKey));
 				}
 			}
-			// BRD-052 盯守登记面＋排障面（2026-12-31 补齐）：/ease 宿主直答（仅单聊管理员——
-			// /tasks 同款 env ∪ pairing 门禁）。watch 经 task list --json 确定性解析 sessionId
-			// 登记桥盯守（终态即停）；status 渲染桥活内存态（事件档/跟踪表/推送目标缺失明示）。
+			// BRD-052 排障面（2027-01-01 流面重构收窄）：/ease 宿主直答（仅单聊管理员——
+			// /tasks 同款 env ∪ pairing 门禁）。事件推送全自动（账号级事件流，无需登记）；
+			// status 渲染桥活内存态（事件档/流面/推送目标缺失明示）。
 			// 零模型零队列；桥未启用或通道不可用时如实回执。
 			{
 				const easeCommand = parseEaseCommand(m.text);
@@ -365,7 +365,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					const easeAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
 					if (!easeAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可使用 /ease。`;
 					if (!easeBridge) return `${ICON.warn} ease 桥未启用（ease.bridgeEnabled）或企微通道不可用——见 logs 与 doctor。`;
-					return handleEaseCommand(easeCommand, { config, bridge: easeBridge }, m.chatKey);
+					return handleEaseCommand(easeCommand, { config, bridge: easeBridge });
 				}
 			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。

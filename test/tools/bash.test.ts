@@ -366,6 +366,79 @@ test("matchesReadOnly：简单只读/子命令白名单/token 守卫 三层", ()
 	}
 });
 
+test("matchesReadOnly：ease-cli 只读族（[BRD-052 流面迁移] 替代 Python 派发表的零审批查询面）", () => {
+	// 顶层只读 + 全局 flag 剥离（-o/--output 吃值、--json/-h/-V 单体）
+	for (const cmd of [
+		"ease-cli status --json",
+		"ease-cli whoami",
+		"ease-cli agent-context --json",
+		"ease-cli guide --json",
+		"ease-cli -o json task list",
+		"ease-cli --output json task list",
+	]) {
+		assert.equal(matchesReadOnly(cmd), true, cmd);
+	}
+	// 只读子命令族（task/project/team/repo/issue/self-heal/cleanup）
+	for (const cmd of [
+		"ease-cli task list --json",
+		"ease-cli task detail A:4f9a05",
+		"ease-cli task progress T-2c76d3cf",
+		"ease-cli task summary --full",
+		"ease-cli task pending --json",
+		"ease-cli task messages --session-id 09479b03 --since 2103 --limit 20",
+		"ease-cli task tree --session-id S",
+		"ease-cli task watch A:4f9a05 --timeout 96",
+		"ease-cli task watch-stream --json --card --timeout 96 --cursor 2103",
+		"ease-cli task locate task_123 --domain remote",
+		"ease-cli task diagnose T-x",
+		"ease-cli task delegation status dlg-1",
+		"ease-cli project list",
+		"ease-cli project members --project 支付(研发)",
+		"ease-cli project sessions --project x",
+		"ease-cli team list --json",
+		"ease-cli team get --team-id 5",
+		"ease-cli team sessions --team-id 5 --include-archived",
+		"ease-cli repo find --system omnisight",
+		"ease-cli issue recent --assignee jon --days 14",
+		"ease-cli self-heal audit --limit 50",
+		"ease-cli cleanup preview --json",
+		"ease-cli cleanup report",
+	]) {
+		assert.equal(matchesReadOnly(cmd), true, cmd);
+	}
+	// 变更面 fail-closed：不在族内 → 走审批链（绝不因只读层放行）
+	for (const cmd of [
+		"ease-cli task create 帮我修复登录超时",
+		"ease-cli task answer --session-id S --key K --digest D --answer a",
+		"ease-cli task choose UUID.UUID",
+		"ease-cli task pause --task-id A",
+		"ease-cli task resume --task-id A --revision 2",
+		"ease-cli task cancel --task-id A",
+		"ease-cli task retry --task-id A",
+		"ease-cli task terminate --task-id A --yes",
+		"ease-cli task delegation cancel dlg-1",
+		"ease-cli task delegation digest dlg-1",
+		"ease-cli cleanup run --yes",
+		"ease-cli team create --name 研发",
+		"ease-cli project create --name x --team 研发",
+		"ease-cli issue create --project x --title t",
+		"ease-cli init --server http://x",
+		"ease-cli /login --reuse-only",
+		"ease-cli /logout",
+		"ease-cli task",
+		"ease-cli unknown-group list",
+	]) {
+		assert.equal(matchesReadOnly(cmd), false, cmd);
+	}
+	// 路径形态归一（/usr/local/bin/ease-cli ≡ ease-cli）
+	assert.equal(matchesReadOnly("/usr/local/bin/ease-cli task list --json"), true);
+	assert.equal(matchesReadOnly("/usr/local/bin/ease-cli task create x"), false);
+	// 审批链集成：只读免审免卡、变更走 needs-approval
+	const approval = { allowlist: [], needsApproval: true };
+	assert.equal(classifyCommand("ease-cli task list --json", approval), "run");
+	assert.equal(classifyCommand("ease-cli task create 帮我修复", approval), "needs-approval");
+});
+
 test("classifyCommand：只读命令免审免卡（R5），敏感/硬拒/穿越仍先行拒绝", () => {
 	// 空白名单 + 审批模式：只读命令直接 run，不出 needs-approval
 	const approval = { allowlist: [], sensitivePatterns: [".env"], hardDeny: ["shutdown"], needsApproval: true };
