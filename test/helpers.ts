@@ -63,7 +63,7 @@ export function fakeConfig(stateDir: string): AppConfig {
 		wecom: { enabled: false, botId: "", secret: "", notifyChatid: "" },
 		orca: { bridgeEnabled: false, bridgePollMs: 60_000, bridgeActivePollMs: 15_000, bin: "orca-ide", },
 		// BRD-052：ease 桥（默认关）。
-		ease: { bridgeEnabled: false, bridgePollMs: 60_000, bridgeActivePollMs: 15_000, bin: "ease-cli", },
+		ease: { bridgeEnabled: false, bridgePollMs: 60_000, bin: "ease-cli", },
 		// BRD-049：任务生命周期监控（R2 推送默认关——off 与现状逐字节一致；R3/R4 节奏缺省 2/10 分钟）。
 		task: { notifyEnabled: false, notifyChatid: "", heartbeatMinutes: 2, stallMinutes: 10 },
 		// BRD-054：守卫缺省关（测试夹具——单测按需显式构造 MemoryGuard，不靠全局单例）。

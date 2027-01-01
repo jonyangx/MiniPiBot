@@ -80,7 +80,90 @@ export function runCliProcess(
 	});
 }
 
-/** 判定推送错误是否因 markdown 格式引起（收窄匹配，避免限流/鉴权/参数错误触发重复推送）。 */
+/** 流式 CLI 子进程句柄（runCliStream 产物）。stdout 不聚合——行已实时回调。 */
+export interface CliStreamHandle {
+	/** 结束态（exitCode/错误；stdout 恒空串——帧已逐行回调，聚合无意义）。 */
+	done: Promise<CliRunResult>;
+	/** 立即终止（SIGKILL；幂等）。 */
+	kill(): void;
+}
+
+/** 单行缓冲上限（防御无换行巨帧撑爆内存；超出截断并标记）。 */
+const STREAM_LINE_CAP_BYTES = 64 * 1024;
+
+/**
+ * 流式 CLI 子进程（SSE 逐帧消费）：stdout 按行实时回调（runCliProcess 的流式对应物——
+ * 长驻订阅面不能等进程退出才吐帧，问题卡会延迟到窗口结束）。stderr 截断聚合；无超时
+ * 杀钟（静默预算由调用方经 CLI 自身参数控制，如 watch-stream --timeout；宿主不猜）。
+ * 域无关原语（bin 解析/env 注入由调用方先行完成，同 runCliProcess 分工）。
+ */
+export function runCliStream(
+	program: string,
+	args: string[],
+	opts: { onLine: (line: string) => void; env?: Record<string, string>; errorLabel?: string },
+): CliStreamHandle {
+	const label = opts.errorLabel ?? "CLI";
+	let spec;
+	try {
+		spec = spawnSpec(program, args);
+	} catch (err) {
+		return { done: Promise.resolve({ ok: false, exitCode: null, stdout: "", stderr: "", error: `${label} 解析失败: ${(err as Error).message}` }), kill(): void {} };
+	}
+	const child = spawn(spec.program, spec.args, {
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+		env: opts.env ? { ...process.env, ...opts.env } : process.env,
+	});
+	let pending: Buffer = Buffer.alloc(0);
+	let pendingDropped = 0;
+	let errOut: Buffer = Buffer.alloc(0);
+	const stderrState = { received: 0 };
+	let spawnError: Error | undefined;
+	let settled = false;
+	child.on("error", (e) => { spawnError = e; });
+	child.stdout?.on("data", (d: Buffer) => {
+		// 行切分按字节找 0x0A（多字节 UTF-8 字符不会被切错——换行符单字节且行整体解码）。
+		pending = Buffer.concat([pending, d]);
+		for (;;) {
+			const nl = pending.indexOf(0x0a);
+			if (nl < 0) break;
+			const line = pending.subarray(0, nl);
+			pending = pending.subarray(nl + 1);
+			const text = line.toString("utf8").replace(/\r$/, "");
+			if (text.trim()) opts.onLine(text);
+		}
+		// 单行缓冲护栏：无换行巨帧截断（标记丢弃字节数，续帧续收）。
+		if (pending.length > STREAM_LINE_CAP_BYTES) {
+			pendingDropped += pending.length - STREAM_LINE_CAP_BYTES;
+			pending = pending.subarray(pending.length - STREAM_LINE_CAP_BYTES);
+		}
+	});
+	child.stderr?.on("data", (d: Buffer) => { stderrState.received += d.length; errOut = cappedCapture(errOut, d, CLI_OUTPUT_CAPTURE_LIMIT); });
+	const done = new Promise<CliRunResult>((resolve) => {
+		child.once("close", (code) => {
+			if (settled) return;
+			settled = true;
+			// 尾行（无换行结束）也回调——流式契约不丢最后一帧。
+			if (pending.length) {
+				const text = pending.toString("utf8").replace(/\r$/, "");
+				if (text.trim()) opts.onLine(text);
+			}
+			if (spawnError) {
+				const errno = (spawnError as NodeJS.ErrnoException).code;
+				resolve({ ok: false, exitCode: null, stdout: "", stderr: decodeCaptured(errOut, stderrState), error: errno === "ENOENT" ? `未找到 ${label}（${program}）` : spawnError.message });
+				return;
+			}
+			resolve({ ok: code === 0, exitCode: code, stdout: "", stderr: pendingDropped > 0 ? `${decodeCaptured(errOut, stderrState)}\n…[stream line dropped ${pendingDropped} bytes]` : decodeCaptured(errOut, stderrState) });
+		});
+	});
+	return {
+		done,
+		kill(): void {
+			if (!settled) child.kill("SIGKILL");
+		},
+	};
+}
+
 export function isFormatOrSizeError(msg: string): boolean {
 	return /markdown|bad format|invalid format|unsupported format|content format/i.test(msg);
 }

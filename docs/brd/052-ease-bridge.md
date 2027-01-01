@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | MiniPiBot |
-| 状态 | **monitor＋events 双档交付**（2026-12-29 events 档实施：R2 差量拉取＋R3 确定性分类推送＋终态即停；上游 EM-084 P0/EM-094 事件面 0.9.2 已实测就绪——capability 探针自动升级无需重启）；R6-R9 待后续期次（ease_exec 注记/信封/体检/过渡路径未做）；R9 过渡路径零开发即用（定时任务+白名单 bash） |
-| 日期 | 2026-12-27（提出） |
+| 状态 | **流面重构交付（2027-01-01，§8）**：monitor＋stream 两平面（`watch-stream --card` 账号级事件流，CLI 预渲染卡直达）；chat 只读零审批面收口 bash 只读族；vendored `skills/ease` 删除（上游 `omnisight/ease-cli` skill 包承接知识面）。§7 P1 曾于并行工作流落码（2026-12-31，events 档架构）——2027-01-01 架构合并拍板「**流面为准，R6-R8 弃置**」随 events 档整体回退（git 5bd0e9e9 可溯）：账号级全量流已覆盖 R6 跟踪面，R7/R8 如需按流面架构另行立项——不排期 |
+| 日期 | 2026-12-27（提出）；2027-01-01（流面重构＋架构合并裁决） |
 | 来源 | 用户反思（2026-12-27）：「ease-cli要实现类似orca cli反向通知bot能力要加强或新增哪些特性」；拍板口径：「根据上述要求澄清并整理成双仓 BRD，只完善 P0 和 P1」——本档为 bot 消费侧，与 ease-mono EM-084（ease-cli 事件面使能）姊妹档 |
 | 目标用户 | 管理员企微单聊（经 ease-cli 派发 OmniSight 任务的用户）；无新增模型工具面（只读查询已由 skills/ease-cli 固化入口覆盖） |
 | 需求一句话 | 仿 BRD-037 orca 桥：宿主 tick 差量轮询 ease-cli 会话事件流（问题卡/终态/停滞/登录态）→ 确定性判定 → 企微推送；问题卡答复经审批/信封回注 ease-cli——发现判定零模型参与，答复恒由人驱动。 |
@@ -71,3 +71,37 @@
   - 测试证据：`test/ops/ease-bridge.test.ts` 6/6 绿——新增分类器纯函数用例（12 断言）＋差量行为用例（基线不回放/差分推卡/终态注销/重启去重/零增量不重推）；测试口径说明：fake runner 语义化按 `--since` 过滤（seq > since 才返回，0.9.2 游标契约同构），故零增量场景为真过滤空批次而非 mock 强制空。上游就绪实证：0.9.2 `session messages --since` 游标实测在位（`agent-context` schema v2 cursorMode 探针命中）。
   - 遗留：R6 跟踪通道自动注记待 `ease_exec`（P1）；R7 答复信封未做（现答复走既有 task answer 审批链）；推送目标配置 `ease.bridgeNotifyChatid` 本机未配（diag.lastPushError＝「缺少推送目标」有实证，配置后推送面即生效）。
 - 配套：`ease-cli-resolve.ts`（orca-cli-resolve 同款三路回退）、channelTag `ease` 徽章、serve 装配与关停接线、`npm test` 脚本按 AGENTS.md 既有契约修回 glob 形态（Node 26 目录 import 报 ERR_UNSUPPORTED_DIR_IMPORT，package.json 漂移修复）；测试 `test/ops/ease-bridge.test.ts` 4 用例（off 门控/monitor 分类与复位跨重启/推送降级与防毒丸/状态落盘）。
+
+## 7. P1 交付（2026-12-31，R6/R7/R8）——已弃置（2027-01-01 架构合并拍板「流面为准」，本节实现随 events 档整体回退，裁决见状态行）
+
+- **R6 任务跟踪通道**：受管工具 `ease_exec`（`tools/ease-cli.ts`，orca_exec 同款：args 数组直传免引号、只读白名单直跑、变更类经审批卡由宿主执行、敏感/硬拒先行不可经审批放行、`task watch --timeout` 拒收 >96 有界纪律、未登录类错误附 /login 指引〔勿 export HOME 互踢〕）。变更注记双通道挂审批提交前（`onMutation`）：
+  - `task create` → 开 30min 发现窗口（`pendingDiscoveries` 持久化）并 burst 即时核查拍——窗口内 tick `session list --json` 差分注册新会话（seenSessions 空拍=基线只入账不注册）；fresh 注册 cursor=0（自会话创建起全量推送）。
+  - `session send/answer --session-id <id>` → 直接登记跟踪该会话（免等窗口）。
+  - **停滞探测**：cursorMode 前置（monitor 档无消息面不判停滞不猜）——跟踪会话 ≥6h 无新消息推僵尸卡（每会话一次、`zombieNotified` 持久化、新消息即复位 `lastEventAt`）；不自动代答不自动取消。
+- **R7 答复信封**：`propose_ease_answer` 受管工具（与 propose_plan/propose_orca_plan 同注入面：审批模式管理员 + approvalGate + envelopes）→ `ApprovalEnvelopes.registerEase`——族 = `task answer`/`session answer`（`EASE_ENVELOPE_FAMILIES`，task create/pause/cancel、issue create、/login 结构性排除），钉单一 sessionId（族+sessionId 严格相等才命中）；命中上限 50（`MAX_ENVELOPE_HITS` 同护栏）、TTL 30min；`/stop` voidAll 即刻作废。ease_exec 变更路径先查 `allowsEase` 命中直接执行，否则走审批卡。**绝不自动代答**——每条答复内容仍经用户可见的执行完成。
+- **R8 可观测**：① doctor ease 体检组（`src/ops/doctor-ease.ts`：off→info 单行；CLI 解析全失败→error 短路；`-V` 自检 fail-open warn；`status --json` 分型 healthy ok/recovering warn〔+/login 指引〕/unreachable warn 常态静默）；② `/tasks` 增 ease 域（通道行 mode/服务态/发现窗口在途 + 跟踪会话行「已跟踪 N 分钟·停滞提醒中·数据截至」，空态明示注册入口，monitor/事件档均明示）。
+- **既有缺陷修复（实现中发现）**：`readEaseBridgeState` 返回对象漏 `cursors`/`seenEvents` 两字段——events 档「重启续读/跨重启去重」声称在重启后实际丢失（游标回退基线重放、seenEvents 清空重推）。已修复并入返回。
+- 装配接线：serve-router `easeMutationNote`（桥在位才注入）→ assembly-privileged 审批版 ease_exec（onMutation + envelopeHit）；privileged 恒注入只读版（无桥/无门禁 fail-closed 只读）。
+- 测试证据：`test/tools/ease-cli.test.ts` 9 用例（白名单直跑/审批卡/敏感硬拒先行/watch 超限/双注记/信封命中与钉面/体量护栏/未登录指引/族键）；`test/ops/doctor-ease.test.ts` 3 用例（off 单行/CLI 缺失 error/服务分型）；`test/ops/ease-bridge.test.ts` 9 用例（含 R6 发现窗口全流程/session-note 直登与过期/停滞三态）；`test/chat/approval-brd050-r3r4.test.ts` +2（ease 信封钉面/上限/TTL/void）；`test/ops/tasks-status.test.ts` +3（ease 域渲染）；**e2e 装配级断言** `test/e2e-ease.test.ts` 4 用例（审批模式管理员 ease_exec+propose_ease_answer 注入/无门禁只读版恒注入且信封工具不注入/未配对与群聊不可见〔含 getAllTools deferred 面〕/「状态先查」+有界盯守纪律进系统提示）——沿 AGENTS.md 集成判断方法纪律。
+
+## 8. 流面迁移（2027-01-01，owner 拍板：只保留必要代码）
+
+**触发**：上游 ease-cli 0.9.2（Lynes 1.1.12，agent-context schema 5）把本桥手搓的整个适配面下沉进 CLI——`task watch-stream --json --card`＝账号级 SSE 事件流（阶段/终态/问卡/健康四型帧，EM-121/122），逐帧自带**渲染完成的通知卡文本**（bot 零呈现逻辑）、全局单调游标（断线 `--cursor` 续订、静默超时自退 exit 3＋游标回显）、明确设计为「外部 bot 接入宿主桥数据面」。实测证据（2027-01-01 本机）：帧行 `{type,card,cursor,questionKey?}`（raw 帧另带 `taskId/ref/code/project/seq/status`）、退出行 `{"timeout":true,"frames":0,"cursor":N}`、未登录退窗 `{"status":401,"layer":"auth",…}` exit 1、静默 96s exit 3。
+
+**新架构（两平面）**：
+- monitor 面（60s poller，逐字节保留旧实现）：status 三态探针＋登录分型提醒＋**执行中平安卡 watchdog**（10min 无成功推送且在途任务非空时聚合播报 `task list` 摘要——替代旧逐会话心跳记账；流静默窗实测零帧，无此面用户零感知）；
+- stream 面（探针门控 schema ≥5；≤4 明示 legacy 每 10 tick 复探自动升级）：长驻 watch-stream 子进程**逐行流式消费**（`bridge-runtime.runCliStream` 新原语——缓冲式 runCliProcess 会把问题卡延迟到窗口结束）——卡文本原样直达；**游标＝最近一次推送成功的帧游标**（推送失败＝窗口冻结〔后续成功帧照推不推进〕＋首帧行回填「失败帧游标−1」〔防高水位重订丢帧〕——下窗重放即重试，少量重复换不丢帧）；退窗 exit 0/3 秒级重订（短命退窗 <10s 降频 30s 防 EOF 循环）；错误退窗退避 pollMs 交 monitor 分型（流面不重复建登录提醒面）。
+
+**删除面**（上游已原生覆盖，`git show` 可溯）：会话登记表/自动登记/auto-prune（`/ease watch/unwatch` 登记面退役——账号级流全量覆盖等价于既有 auto-register-全部活跃行为）、逐会话 `task messages` 差量拉取、文案正则分类（classify/render/fingerprint）、心跳聚合记账、受理去重（acceptedLabel）、seenEvents 账本、变频轮询（`ease.bridgeActivePollMs` 配置键移除）；vendored `skills/ease`（1014 行：SKILL.md＋cli.py/ease_commands.py/ease_support.py Python 派发表＋其两测试文件）。
+
+**零审批只读查询迁移**：Python 派发表 → `tools/bash.ts` 内置只读族（`EASE_CLI_READONLY_*`：task/project/team/repo/issue/self-heal/cleanup 查询子命令白名单＋`task delegation status` 三层判定＋全局 flag 剥离；变更面 fail-closed 走审批链）——与派发表同安全语义（命令词钉死宿主侧、值位只填值），少一层自研运行时。skill 知识面改用 deb 自带 `omnisight/ease-cli` 包（与装机 CLI 版本同源；deb 升级后重装一次）。EASE_DIR 登录态单源不变（桥注入＋bash 卡 HOME 钉状态目录）。
+
+**语义变化（用户可见）**：①任务事件推送全自动（无需 /ease watch；受理/问题/进展/终态四型帧直达）；②问题卡答复仍走聊天内 bash 审批链（task answer，上游卡面自带答复回环指引）——答复信封（§7 R7）不做；③执行中平安卡从「逐会话心跳聚合」改为「账号级 10min 在途聚合」。
+
+**验收**：`test/ops/ease-bridge.test.ts` 13 用例（monitor 语义逐字节保留锚＋流面：spawn 契约/卡直达/游标持久化/重启续订去重/推送失败冻结+回填+重放/错误退避/stop 杀子进程/watchdog 三态/旧字段退役）＋`test/ops/ease-watch.test.ts` 3＋`test/tools/bash.test.ts` ease-cli 只读族（正/负/路径归一/审批链集成）全绿；tsc 0。真机验证见 §9。
+
+## 9. 真机验证（2027-01-01 上线）
+
+- 2027-01-01 01:35 上线（develop a9f4aab 之上，`dist/minipibot restart`）：01:36:26 能力探针 `{"schemaVersion":5,"streamMode":true}`（一次命中，无需重启自动武装）；流子进程 `ease-cli task watch-stream --json --card --timeout 96` 长驻（服务端 SSE 心跳保活——长订阅模式与退窗-重订模式两态均已覆盖，无 churn）；monitor healthy；watchdog 首拍「执行中（N 个在途任务）」重启摘要卡送达（wecom push ack errcode=0）；wecom authenticated。
+- 设备侧变更：`~/.minipibot/skills/ease`（vendored 派发表）删除 → 上游 `omnisight/ease-cli` 包安装（`/opt/ease-lynes/resources/skills/omnisight/ease-cli` 拷贝，CLI `skill list` 可见 prompt skill）；`skill-proposals.json solidified.ease` 陈旧账目清除（prompt skill 无固化面，orca 保留）；`ease-bridge.json` 旧字段（sessions/cursors/seenEvents）首写即以新形态覆写。
+- **真实事件帧端到端验证（01:40:32，部署后 4 分钟自然发生）**：流帧到达→预渲染卡推送（wecom push ack errcode=0，时间戳与 diag.stream.lastFrameAt 逐毫秒一致）→游标持久化 2107→2117→frames=1——spawn/推卡/游标链路全链实证，原「待观察」项关闭。

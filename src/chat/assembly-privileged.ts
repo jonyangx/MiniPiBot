@@ -246,6 +246,7 @@ export function createProposeOrcaPlanTool(opts: {
 	} satisfies ToolDefinition;
 }
 
+
 /**
  * BRD-014 R4：propose_plan 工具——模型在多步任务开始前提出计划（目标/步骤/预计命令/路径范围），
  * 宿主确定性校验后转计划卡；批准后注册任务信封（executePlan 由 serve 接线 ApprovalEnvelopes.register）。

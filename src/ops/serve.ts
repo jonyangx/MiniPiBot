@@ -405,8 +405,9 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 	if (config.orca.bridgeEnabled && !orcaBridge) log.warn("[orca-bridge] 已开启但企微通道不可用，桥未启动");
 	else if (config.orca.bridgeEnabled && !orcaNotifyChatid) log.warn("[orca-bridge] 未配置默认推送目标（orca.bridgeNotifyChatid / WECOM_NOTIFY_CHATID）；仅可回推发起任务的单聊");
 
-	// BRD-052：ease 桥（ease-cli/OmniSight 反向通知——monitor 档 status 探针 + 登录分型提醒；
-	// 事件档由能力探针门控，EM-084 P0 落地后自动升级）。ease.* 需重启。
+	// BRD-052：ease 桥（ease-cli/OmniSight 反向通知——monitor 面 status 探针＋登录分型提醒；
+	// stream 面 watch-stream --card 事件流由能力探针门控〔schema ≥5〕，CLI 升级自动跟进）。
+	// ease.* 需重启（bridgeActivePollMs 已随流面重构移除）。
 	const easeNotifyChatid = readEaseNotifyChatid(config);
 	const easeBridge = client
 		? startEaseBridge({
@@ -654,6 +655,8 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		codingTracker,
 		// BRD-049 R1：/tasks 宿主直答数据源（五域只读聚合）。
 		tasksStatus,
+		// BRD-052 盯守登记面：/ease watch|unwatch|status 宿主直答。
+		easeBridge,
 		restart, opsInFlight,
 		isStopping: () => stopping,
 		isCandidateBoot: () => candidateStateDir !== undefined,

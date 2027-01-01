@@ -1,4 +1,5 @@
 import { readableError } from "../infra/error-message.ts";
+import { isPosix } from "../infra/platform.ts";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createBotSession, openChatSessionManager, persistNewChatSession, runTurn, type BotModel } from "../agent/session.ts";
 import type { AppConfig } from "../config/config.ts";
@@ -11,7 +12,6 @@ import { type CorrectionLearning, correctionsPrompt } from "./correction-learnin
 import { type CommitmentTracker } from "./commitments.ts";
 import { soulPrompt } from "./soul.ts";
 import { log } from "../infra/logger.ts";
-import { platformId } from "../infra/platform.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { pairedAdmins } from "../config/pairing.ts";
@@ -271,7 +271,8 @@ export function safeWorkspaceRoots(stateDir: string): string[] {
  * 因此必须引导模型在 bash 工具用相对路径或字面绝对路径，而在 run_shell_script 用 $HOME/…。
  */
 export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolean; workspaceRoots?: readonly string[] } = {}): string {
-	const shellLabel = platformId() === "win32" ? "cmd/PowerShell" : "bash";
+	// 平台判定走平台层唯一来源（platform-guard 纪律：平台字面量只在 platform.ts）。
+	const shellLabel = isPosix() ? "bash" : "cmd/PowerShell";
 	const scriptClause = opts.hasScriptShell === false
 		? ""
 		: `；\`run_shell_script\`（${shellLabel}）中 \`$HOME\` 与 \`MINIPIBOT_STATE_DIR\` **均直接等于** \`${stateDir}\`，请写 \`$HOME/<指定目录>\`（**勿写** \`~/.minipibot\` 或 \`$HOME/.minipibot\`，会展开成双层路径）`;

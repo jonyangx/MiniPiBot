@@ -4,10 +4,11 @@
  * 与 orca-cli-resolve（BRD-043 R1）同款能力、同款语义——ease-cli 未抽象出通用
  * resolve 层前按仓先例各持一份（候选清单不同，强行泛化属过早抽象）：
  *
- * 候选序列（与 skills/ease/scripts/cli.py 的 resolve_binary 同口径对齐）：
- * 1. env 显式（MINIPIBOT_EASE_BIN / EASE_CLI_BIN——skill 侧 cli.py 认 EASE_CLI_BIN）；
+ * 候选序列（2027-01-01 前与 vendored skills/ease Python 派发表对齐——skill 层已删，本清单
+ * 即单源；EASE_CLI_BIN 保留兼容既有 env 习惯）：
+ * 1. env 显式（MINIPIBOT_EASE_BIN / EASE_CLI_BIN）；
  * 2. config.ease.bin（PATH 名或绝对路径；缺省 ease-cli）；
- * 3. 常见安装位置（与 cli.py DEFAULT_FALLBACKS 同清单）。
+ * 3. 常见安装位置（deb ease-lynes 布局：/usr/local/bin 软链 + /opt 资源目录二进制）。
  *
  * 候选死链（ENOENT/EACCES）逐个跳过，全部失败返回 undefined 并保留探测详情；
  * 解析结果进程内短缓存（失败不缓存——修复后无需重启即恢复）。
@@ -22,7 +23,7 @@ export interface EaseBinResolution {
 	source?: "env-bin" | "config" | "fallback" | "cache";
 }
 
-/** 常见安装位置（与 skills/ease/scripts/cli.py DEFAULT_FALLBACKS 同清单对齐）。 */
+/** 常见安装位置（deb ease-lynes 安装布局：软链 + /opt 资源目录真实二进制）。 */
 export const EASE_FALLBACK_BINS = [
 	"/usr/local/bin/ease-cli",
 	"/opt/ease-lynes/resources/ease-cli/ease-linux-arm64",
@@ -74,8 +75,7 @@ export function resolveEaseBin(opts: {
 	noCache?: boolean;
 	/** 常见安装位置注入缝（测试用）。 */
 	fallbackBins?: readonly string[];
-}): EaseBinResolution {
-	if (!opts.noCache && cached) return { bin: cached, probed: [], source: "cache" };
+}): EaseBinResolution {	if (!opts.noCache && cached) return { bin: cached, probed: [], source: "cache" };
 	const env = opts.env ?? process.env;
 	const bin = opts.bin ?? "ease-cli";
 	const probed: Array<{ candidate: string; error?: string }> = [];
@@ -88,7 +88,7 @@ export function resolveEaseBin(opts: {
 		probed.push({ candidate, error: r.error });
 		return undefined;
 	};
-	// ① env 显式（MINIPIBOT_EASE_BIN / EASE_CLI_BIN——后者与 skill 侧 cli.py 同名优先级）。
+	// ① env 显式（MINIPIBOT_EASE_BIN / EASE_CLI_BIN——后者为历史 env 兼容名）。
 	for (const name of ["MINIPIBOT_EASE_BIN", "EASE_CLI_BIN"]) {
 		const v = env[name];
 		if (v && v.trim()) {
@@ -114,14 +114,4 @@ export function resolveEaseBin(opts: {
 		if (hit) return { bin: hit, probed, source: "fallback" };
 	}
 	return { probed };
-}
-
-/** 失败详情的修复指引文案（桥状态卡与 doctor 共用）。 */
-export function easeBinRepairHint(probed: Array<{ candidate: string; error?: string }>): string[] {
-	const lines = [`修复指引：`];
-	const shown = probed.slice(0, 6);
-	for (const p of shown) lines.push(`  - ${p.candidate}：${p.error ?? "未探测"}`);
-	if (probed.length > shown.length) lines.push(`  …（共 ${probed.length} 个候选）`);
-	lines.push(`  常见修复：sudo ln -sf <真实 ease-cli 二进制路径> /usr/local/bin/ease-cli；或设置 env MINIPIBOT_EASE_BIN=<路径> 后重启服务。`);
-	return lines;
 }

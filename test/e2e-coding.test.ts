@@ -1189,7 +1189,7 @@ test("BRD-051 R2③: external engine receipt offers host verification; /code ver
 	const state = path.join(dir, "state");
 	mkdirSync(state);
 	const config = fakeConfig(state);
-	config.verify.checks = [{ cmd: "node --version" }];
+	config.verify.checks = [{ cmd: `${process.execPath} --version` }];
 	const fakeBin = (engine: string) => {
 		const bin = path.join(dir, engine);
 		writeFileSync(bin, `#!/bin/sh\nprintf '{"result":"${engine} result"}\\n'\n`, { mode: 0o700 });
@@ -1199,6 +1199,10 @@ test("BRD-051 R2③: external engine receipt offers host verification; /code ver
 	const runtime = await createBotRuntime(config, "test-key-no-network");
 	const key = "local:u:coder";
 	const meta = { fromUserid: "coder", isGroup: false };
+	// 检查命令用测试进程自身的 node 绝对路径（自含——编码执行 env 是固定白名单 PATH，
+	// 裸 `node` 依赖宿主安装位：标准位（/usr/bin、/opt/homebrew/bin）可解析，非标准位
+	// （如本机 /data/VDB1/soft/…）找不到命令——2026-12-31 本机环境性失败根因）。
+	const checkCmd = `${process.execPath} --version`;
 	const resource = await createChatResource(config, runtime, { key, meta, trust: "operator", toolset: buildChatToolset(config) });
 	t.after(async () => { try { await resource.session.dispose(); } finally { resource.shutdown?.(); } });
 	const router = new ChatRouter({ ttlMs: 1000, maxActiveSessions: 1, timeoutMs: 1000, create: async () => resource });
@@ -1207,16 +1211,17 @@ test("BRD-051 R2③: external engine receipt offers host verification; /code ver
 	assert.ok(taskId, "外部引擎回执附任务号");
 	assert.match(reply, /外部引擎已结束，宿主未验证。/);
 	// BRD-051 R2③：回执尾部确认卡——范围（来源+条数+命令）+ 基线 + /code verify 指引。
-	assert.match(reply, /宿主验证（可选）· 建议范围（config）1 项：node --version/);
+	assert.match(reply, new RegExp(`宿主验证（可选）· 建议范围（config）1 项：${checkCmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 	assert.match(reply, new RegExp(`/code verify ${taskId} 执行宿主验证`));
 	// /code verify：执行前声明范围（所见即所跑），通过后交付验收 + 记录入档。
 	const verifyOut = await router.handle(key, `/code verify ${taskId}`, meta);
-	assert.match(verifyOut, /宿主验证范围（config，共 1 项）：`node --version`/);
+	assert.match(verifyOut, new RegExp(`宿主验证范围（config，共 1 项）：\`${checkCmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\``));
 	assert.match(verifyOut, /交付验收：已验证/);
 	const statusOut = await router.handle(key, `/code status ${taskId}`, meta);
 	assert.match(statusOut, /已验证/, "验收结论入档（/code status 可见）");
 	// 范围变化 fail-closed：首次 verify 已绑定 setDigest，改检查集后重 verify 需 --confirm。
-	config.verify.checks = [{ cmd: "node --version" }, { cmd: "git --version" }];
+	// （node 同样用 execPath 绝对路径——裸 `node` 在非标准安装位主机的编码执行白名单 PATH 下找不到。）
+	config.verify.checks = [{ cmd: `${process.execPath} --version` }, { cmd: "git --version" }];
 	const denied = await router.handle(key, `/code verify ${taskId}`, meta);
 	assert.match(denied, /验收命令集已变化.*--confirm/s);
 	const confirmed = await router.handle(key, `/code verify ${taskId} --confirm`, meta);

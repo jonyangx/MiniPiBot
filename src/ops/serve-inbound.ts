@@ -32,6 +32,7 @@ import { parseSystemCommand, parseTrashCommand, renderTrashListReply, renderTras
 import { listEntries, restoreEntry } from "../infra/trash.ts";
 import type { WorkflowScheduler } from "./workflow-scheduler.ts";
 import { parseTasksCommand, panelBoardSummary, renderTasksDomain, renderTasksOverview, TASKS_USAGE, type TasksStatusDeps } from "./tasks-status.ts";
+import { handleEaseCommand, parseEaseCommand } from "./ease-watch.ts";
 import { parseTodoCommand, renderTodoReply, TaskPanelStore } from "../chat/task-panel.ts";
 import { managedScopeRef } from "../chat/tool-assembly.ts";
 
@@ -54,6 +55,8 @@ export interface InboundDeps {
 	codingTracker?: ActiveCodingTracker;
 	/** BRD-049 R1：/tasks 宿主直答的五域只读聚合数据源。 */
 	tasksStatus?: TasksStatusDeps;
+	/** BRD-052 盯守登记面：/ease watch|unwatch|status（仅单聊管理员，stage-0 宿主直答）。 */
+	easeBridge?: import("./ease-bridge.ts").EaseBridgeHandle | null;
 	workflows?: WorkflowScheduler;
 	workOrders?: TaskWorkOrders;
 	selfRepair?: SelfRepairManager;
@@ -85,7 +88,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		config, runtime, client, router, approvalGate, approvalEnvelopes, clarify, codingTracker,
 		tasksStatus, workflows, workOrders, selfRepair, memoryCandidates, memoryHistory, sessionIndex,
 		memoryAdmins, lastTrust, opsDeps, restart, opsInFlight, isStopping, isCandidateBoot, emitHook,
-		steerBuffer,
+		steerBuffer, easeBridge,
 	} = deps;
 
 	const refreshTrust = (m: { chatKey: string; isGroup: boolean; fromUserid: string }) => {
@@ -349,6 +352,20 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 					await deps.orcaBridge?.readSync().catch(() => {});
 					// BRD-051 R4：底部附本会话看板摘要行（空看板零噪音——panelBoardSummary 返回 undefined）。
 					return renderTasksOverview(tasksStatus, Date.now(), deps.inboxStatus?.(m.chatKey).count, panelBoardSummary(config.stateDir, m.chatKey));
+				}
+			}
+			// BRD-052 排障面（2027-01-01 流面重构收窄）：/ease 宿主直答（仅单聊管理员——
+			// /tasks 同款 env ∪ pairing 门禁）。事件推送全自动（账号级事件流，无需登记）；
+			// status 渲染桥活内存态（事件档/流面/推送目标缺失明示）。
+			// 零模型零队列；桥未启用或通道不可用时如实回执。
+			{
+				const easeCommand = parseEaseCommand(m.text);
+				if (easeCommand) {
+					if (m.isGroup) return `${ICON.warn} /ease 仅单聊管理员可用。`;
+					const easeAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					if (!easeAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可使用 /ease。`;
+					if (!easeBridge) return `${ICON.warn} ease 桥未启用（ease.bridgeEnabled）或企微通道不可用——见 logs 与 doctor。`;
+					return handleEaseCommand(easeCommand, { config, bridge: easeBridge });
 				}
 			}
 			// 系统 slash 命令门禁：命中（单聊管理员）即宿主直答，不进 LLM 路由。
