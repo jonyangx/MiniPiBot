@@ -5,6 +5,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { ApprovalGate, type ApprovalMessage } from "../../src/chat/approval.ts";
 import { SkillEvolution } from "../../src/chat/skill-evolution.ts";
+import { parseSkillQuery, runSkillQuery } from "../../src/chat/skill-query.ts";
 import { executeAdoptedSkill, type ShellScriptResult } from "../../tools/script-shell.ts";
 import { execFileSync } from "node:child_process";
 
@@ -110,6 +111,28 @@ async function seedFailures(f: Fixture, name: string) {
 	}
 	return active;
 }
+
+test("只读查询只重试一次临时连接故障，摘要过滤原始内容，复合请求留给会话", async () => {
+	const signal = new AbortController().signal;
+	const orca = parseSkillQuery("查看 Orca 全景")!;
+	let calls = 0;
+	const result = await runSkillQuery(orca, async (args) => {
+		assert.deepEqual(args, ["status", "--json"]);
+		calls++;
+		if (calls === 1) return { status: "failed", text: "ECONNRESET" };
+		return { status: "ok", text: "ok", output: JSON.stringify({ activeWorkers: 2, tasks: [{ spec: "private" }] }) };
+	}, signal);
+	assert.equal(result.retries, 1);
+	assert.match(result.text, /活跃 worker 2 个/);
+	assert.doesNotMatch(result.text, /private/);
+	assert.equal(parseSkillQuery("查看 Orca 全景并停止任务"), undefined);
+	assert.equal(parseSkillQuery("查 Ease 任务列表，再创建一个"), undefined);
+	assert.equal((await runSkillQuery(orca, async () => ({ status: "ok", text: "ok", output: "{}" }), signal)).issue, "验收");
+	const ease = parseSkillQuery("查看 Ease 任务列表")!;
+	const login = await runSkillQuery(ease, async () => ({ status: "failed", text: "尚未登录 ECONNRESET" }), signal);
+	assert.equal(login.issue, "登录");
+	assert.equal(login.retries, 0);
+});
 
 test("R2 暂存私有草稿：draft 展示证据、验收规则与撤销方式；未试跑不能启用；账本记录提案", async (t) => {
 	const f = await setup(t);

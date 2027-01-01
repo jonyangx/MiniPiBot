@@ -327,7 +327,7 @@ export async function createChatResource(
 		const approvalGate = opts.approvalGate;
 		// privileged 管理面工具族装配切出至 assembly-privileged.ts（tools 数组按引用原地变更，
 		// 注入顺序与切出前逐字节一致）；trustFor/chatToolsFor 档位判断单点仍在本文件。
-		const { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions } = assemblePrivilegedTools({ config, runtime, opts, privileged, approvalGate, tools, workspace });
+		const { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions, skillQuery } = assemblePrivilegedTools({ config, runtime, opts, privileged, approvalGate, tools, workspace });
 		const externalApproval = {
 			approval: opts.trust === "operator" && opts.externalApprovalGate
 				? { gate: opts.externalApprovalGate, chatKey: opts.key, fromUserid: opts.meta.fromUserid }
@@ -380,6 +380,7 @@ export async function createChatResource(
 			if (opts.fresh) persistNewChatSession(sessionManager);
 			return {
 				session,
+				skillQuery,
 				key: opts.key,
 				trust: opts.trust,
 				web: privileged && opts.toolset.readPublicPage ? {

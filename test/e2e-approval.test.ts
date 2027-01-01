@@ -20,6 +20,7 @@ import type { CommandContext } from "../src/chat/commands.ts";
 import { createScriptRepair, executeShellScript } from "../tools/script-shell.ts";
 import { ChatRouter } from "../src/chat/router.ts";
 import { ShellTaskStore } from "../src/chat/shell-task.ts";
+import { SkillEvolution } from "../src/chat/skill-evolution.ts";
 import { defaultCommands, skillCommand } from "../src/chat/commands.ts";
 import { readAdoptedScript, resolveExecutableSkillScriptEntry, SkillReflection, solidifyInstalledSkill } from "../src/chat/skill-reflection.ts";
 import { platformId, scriptFileExt } from "../src/infra/platform.ts";
@@ -312,6 +313,105 @@ test("e2e: 复杂轮轨迹反思——真实 agent 循环工具调用 ≥ 阈值
 		assert.equal(notified.length, 1, "提案经同一管线推送");
 		assert.match(notified[0]!.text, /trace-review-skill/);
 		assert.match(notified[0]!.text, /\/skill adopt/);
+	} finally { await router.disposeAll(); }
+});
+
+test("e2e: 管理员自然语言查询经固化技能直达，参数错误和登录失效进入复盘", async (t) => {
+	if (platformId() === "win32" || !(await promisify(execFile)("python3", ["--version"]).then(() => true, () => false))) return t.skip("需要 POSIX 和 python3");
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-query-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["admin"];
+	const key = "bot:u:admin";
+	const meta = { isGroup: false, fromUserid: "admin" };
+	const root = path.join(dir, "skills", "ease-cli");
+	// 夹具：最小固化技能（仓库 vendored skills/ease 已随 BRD-052 流面迁移删除——夹具自带
+	// SKILL.md + scripts/cli.py 只读派发层，语义与固化入口契约一致：子命令直映 ease-cli，不依赖已删目录）。
+	mkdirSync(path.join(root, "scripts"), { recursive: true });
+	writeFileSync(path.join(root, "SKILL.md"), "---\nname: ease-cli\ndescription: ease-cli 只读查询夹具\n---\n\n只读查询派发（测试夹具）。\n");
+	writeFileSync(path.join(root, "scripts", "cli.py"), `#!/usr/bin/env python3
+"""ease-cli 只读查询夹具：子命令直映 ease-cli 只读面（测试用，无 sibling 模块）。"""
+import os
+import subprocess
+import sys
+
+BUILDERS = {
+    "status": lambda rest: ["status"] + (["--json"] if "--json" in rest else []),
+    "task-list": lambda rest: ["task", "list"],
+    "task-progress": lambda rest: ["task", "progress", rest[0]],
+    "task-detail": lambda rest: ["task", "detail", rest[0], "--json"],
+    "session-get": lambda rest: ["session", "get", "--session-id", rest[0], "--json"],
+}
+
+def main(argv):
+    builder = BUILDERS.get(argv[0] if argv else "")
+    if builder is None:
+        print("未知子命令：%s" % " ".join(argv), file=sys.stderr)
+        return 2
+    binary = os.environ.get("EASE_CLI_BIN") or "ease-cli"
+    try:
+        return subprocess.run([binary] + builder(argv[1:])).returncode
+    except OSError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+`, { mode: 0o700 });
+	const preview = solidifyInstalledSkill(config, "ease-cli");
+	solidifyInstalledSkill(config, "ease-cli", { expectedHash: preview.scriptHash, authorizedBy: key });
+	const bin = path.join(dir, "fake-ease");
+	const calls = path.join(dir, "calls");
+	writeFileSync(bin, `#!/usr/bin/env python3
+import json, sys
+with open(${JSON.stringify(calls)}, 'a') as f:
+    print(*sys.argv[1:], file=f)
+if sys.argv[1] == 'status':
+    print(json.dumps({'state': 'healthy'}))
+elif sys.argv[3] == 'A:0000':
+    print('尚未登录')
+    sys.exit(1)
+else:
+    print('状态：进行中')
+`, { mode: 0o700 });
+	const previous = process.env.EASE_CLI_BIN;
+	process.env.EASE_CLI_BIN = bin;
+	t.after(() => { if (previous === undefined) delete process.env.EASE_CLI_BIN; else process.env.EASE_CLI_BIN = previous; });
+	const notifications: string[] = [];
+	const evolution = new SkillEvolution({
+		stateDir: dir, run: async () => "unexpected", ask: async () => "unexpected",
+		notify: async (_key, text) => { notifications.push(text); },
+	});
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: () => true, execute: async () => "unexpected" });
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const resource = await createChatResource(config, runtime, {
+		key, meta, trust: "admin", toolset: buildChatToolset(config), approvalGate: gate, evolution,
+	});
+	const router = new ChatRouter({ ttlMs: 60_000, maxActiveSessions: 1, timeoutMs: 5000, create: async () => resource });
+	try {
+		(resource.session as AgentSession).agent.streamFunction = () => { throw new Error("查询不应调用模型"); };
+		assert.match(await router.handle(key, "查一下 Ease 任务 A:1234 的进度", meta), /进行中/);
+		assert.match(await router.handle(key, "查询 Ease 会话 42 详情", meta), /sessionId/);
+		assert.match(await router.handle(key, "查 Ease 任务 A:0000 进度", meta), /登录/);
+		assert.equal(gate.pendingCount(key), 0);
+		assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["status --json", "task progress A:1234", "status --json", "task progress A:0000"]);
+		const stats = await evolution.performance.report(key);
+		assert.match(stats, /task-progress/);
+		assert.match(stats, /参数/);
+		assert.match(stats, /登录/);
+		assert.doesNotMatch(stats, /A:1234|A:0000/);
+		assert.equal(await resource.skillQuery?.("查 Ease 任务 A:1234 的进度并取消", new AbortController().signal), undefined);
+		assert.match(await router.handle(key, "查询 Ease 会话 43 详情", meta), /sessionId/);
+		assert.match(await router.handle(key, "查询 Ease 会话 44 详情", meta), /sessionId/);
+		await evolution.reviewDaily(0, "Asia/Shanghai");
+		assert.equal(notifications.length, 1);
+		assert.match(notifications[0]!, /session-get 连续 3 次出现参数问题/);
+		assert.doesNotMatch(notifications[0]!, /42|43|44/);
+		await evolution.reviewDaily(0, "Asia/Shanghai", Date.now() + 86_400_000);
+		assert.equal(notifications.length, 1);
+		writeFileSync(path.join(root, "scripts", "changed.py"), "print('changed')");
+		assert.match(await router.handle(key, "查 Ease 任务列表", meta), /--refresh/);
+		assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, 4);
 	} finally { await router.disposeAll(); }
 });
 

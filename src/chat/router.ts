@@ -589,6 +589,10 @@ export class ChatRouter {
 					clearHistory: () => this.clearChatHistory(key, slot, resource),
 				}, input);
 			}
+			if (resource.skillQuery && !slot.meta.isGroup && !images?.length && inputLabel === undefined && !this.notes.has(key)) {
+				const answer = await resource.skillQuery(input, abort.signal);
+				if (answer !== undefined) return abort.signal.aborted ? CANCELLED_MESSAGE : answer;
+			}
 			const memoryQuery = !slot.meta.isGroup && inputLabel === undefined && !input.startsWith("/") ? input : undefined;
 			if (memoryQuery !== undefined && resource.memoryAdmin?.()) {
 				const report = this.opts.onTurnAnswer ? (answer: string) => this.opts.onTurnAnswer?.(key, input, answer) : undefined;

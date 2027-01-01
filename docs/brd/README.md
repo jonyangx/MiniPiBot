@@ -72,6 +72,7 @@
 | [054](054-memory-guard.md) | 运行时内存预算守卫（Memory Guard——水位告警、空闲降载与编码委派限流） | 已实现（2026-12-30） | L1 告警/L2 空闲降载缺省开、L3 编码委派限流缺省关（`memory.shedCoding`）；水位 `memory.warnMib/maxMib`（缺省 300/400，≥ warn+16 fail-closed）；挂 60s sweeper + `retireAllIdle` 既有语义；diag `memory-pressure` 采集点 + `/status` 水位行 + doctor `memory` 体检组（cgroup MemoryMax 对照）；L1/L2 = 纯保护性护栏缺省开（与熔断/超时同列），L3 = 用户可见行为改变显式 opt-in；边界：`/code` 直答与外部引擎不受 L3、不杀在途轮、不降 compaction |
 | [055](055-script-chain-consistency.md) | 固化脚本执行链一致性收口（BRD-054 收尾对抗性评审 4 条缺陷） | 已实现（2026-12-31） | R1 验收输入口径统一（ShellScriptResult 失败/超时/中止路径补结构化 output，验收只匹配进程输出全路径成立）；R2 expandKnownVars 跳过 `\$VAR` 转义（bash 字面量语义，必死脚本不再误发 redirect）；R3 反思修订脚本冻结双向披露（prompt+通知；自动修订回路不获得脚本写权限——宪法红线）；R4 ease 免审批快车道补位置参数形态（session get/messages、task messages；repo find 保持旗标形态）；无新配置键，行为恒收紧或对齐文档 |
 | [056](056-memory-measure-alignment.md) | 内存守卫度量对齐（cgroup 执法量主判定——page cache 度量缺口收口） | 已实现（2026-12-31） | R1 守卫采样抽象：判定值优先 cgroup 执法量（v2 memory.current / v1 usage_in_bytes，与 systemd MemoryHigh/Max 同口径），读不到回退 RSS（fail-open）；cgroup 读取单源化 `src/infra/cgroup.ts`（doctor 限值对照共用，候选序同源）；R2 可观测口径标注（status/提醒卡/L3/diag/doctor 全链路 source + measureMib，rssMib 恒报真实 RSS）；不做 PSI/anon 细分（记边界待上机观测）；无新配置键，守卫关闭行为逐字节一致 |
+| [057](057-skill-execution-evolution.md) | 固化技能自动执行与版本迭代 | 第一阶段已实现 | Ease、Orca 查询直达和失败复核。后续补齐可试跑的规则修订与新旧版本对照。**编号注记：原拟 055，与并行会话档（055/056 均被占用）碰撞，按顺延纪律取 057** |
 
 ## 编号与文件约定
 
@@ -79,5 +80,5 @@
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
 - **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
-- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **057**。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **058**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。

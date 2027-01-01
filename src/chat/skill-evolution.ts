@@ -6,7 +6,8 @@ import path from "node:path";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { log } from "../infra/logger.ts";
 import { TaskResultError, checkTaskResult, validateResultChecks, type ResultCheck } from "../ops/task-acceptance.ts";
-import { TaskPerformance, type TaskSubject } from "../ops/task-performance.ts";
+import { TaskPerformance, type TaskFailure, type TaskRun, type TaskSubject } from "../ops/task-performance.ts";
+import type { SkillQueryResult } from "./skill-query.ts";
 import type { createWorkflowRunner } from "../ops/workflow-runner.ts";
 import type { WorkflowContext } from "../ops/workflow-scheduler.ts";
 import { executeVersionPython, validateSkillArgShape, type ShellScriptOptions, type ShellScriptResult } from "../../tools/script-shell.ts";
@@ -357,15 +358,30 @@ export class SkillEvolution {
 		return { script: version.scope === "chat" && version.owner === chatKey ? extractSkillScript(version.draft) : null, version };
 	}
 
+	async queryOutcome(chatKey: string, name: string, script: string | undefined, action: string, result: SkillQueryResult, started: number, cancelled: boolean): Promise<void> {
+		if (!NAME.test(name)) return;
+		const version = script ? createHash("sha256").update(script).digest("hex").slice(0, 12) : "执行前检查";
+		const subject: TaskSubject = { kind: "skill", name, version, owner: chatKey };
+		const issue = result.issue;
+		const failure: TaskFailure | undefined = cancelled ? "cancelled" : !issue ? undefined
+			: issue === "验收" ? "output-missing" : issue === "执行" ? "execution-error"
+				: issue === "登录" || issue === "环境" ? "source-unavailable" : "denied";
+		await this.record(chatKey, subject, started, { retries: result.retries }, failure, undefined, {
+			phase: "manual", skillCall: { action, issue: cancelled ? undefined : issue },
+		});
+	}
+
 	async scriptOutcome(chatKey: string, name: string, script: string, result: ShellScriptResult, startedAt: number, version?: SkillVersion): Promise<ShellScriptResult> {
 		const subject = version ? this.subject(version) : { kind: "skill" as const, name, version: createHash("sha256").update(script).digest("hex").slice(0, 12) };
 		const missing = version && result.status === "ok" ? checkTaskResult(result.output ?? result.text, validateResultChecks(version.checks)) : [];
 		if (version && result.status === "ok" && result.truncated) missing.push("输出被截断，无法验收");
 		let output = result;
 		if (missing.length) output = { status: "failed", text: `${result.text}\n验收未通过：${missing.join("；")}` };
-		const failure = output.status === "ok" ? undefined : missing.length ? "output-missing" : output.status === "timeout" ? "timeout" : "execution-error";
+		const failure = output.status === "ok" ? undefined : missing.length ? "output-missing" : output.status === "timeout" ? "timeout"
+			: output.status === "rejected" ? "denied" : output.status === "cancelled" ? "cancelled" : "execution-error";
 		const id = await this.record(chatKey, subject, startedAt, { retries: 0, cost: 0 }, failure,
-			missing.length ? { output: missing.join("；") } : undefined, { phase: "manual", missingChecks: missing });
+			missing.length ? { output: missing.join("；") } : undefined, { phase: "manual", missingChecks: missing,
+				...(failure === "denied" ? { skillCall: { action: "固定入口", issue: output.text.includes("env 键") ? "环境" : "授权" } } : {}) });
 		return { ...output, text: withRunId(output.text, id) };
 	}
 
@@ -393,10 +409,10 @@ export class SkillEvolution {
 		}
 	}
 
-	async record(chatKey: string, subject: TaskSubject, startedAt: number, usage: { retries: number; cost?: number }, failure?: ReturnType<typeof failureOf>, sample?: { input?: string; output?: string }, meta: { phase?: "trial" | "scheduled" | "retry" | "manual"; relatedRunId?: string; missingChecks?: readonly string[] } = {}): Promise<string | undefined> {
+	async record(chatKey: string, subject: TaskSubject, startedAt: number, usage: { retries: number; cost?: number }, failure?: TaskFailure, sample?: { input?: string; output?: string }, meta: Pick<TaskRun, "phase" | "relatedRunId" | "missingChecks" | "skillCall"> = {}): Promise<string | undefined> {
 		try {
 			const id = await this.performance.record({ subject, chatKey, success: !failure, failure, elapsedMs: Math.round(performance.now() - startedAt), ...usage, sample, ...meta });
-			if (subject.kind === "skill" && meta.phase !== "trial") await this.versions.recordUse(chatKey, subject.name, subject.version).catch(() => {});
+			if (subject.kind === "skill" && meta.phase !== "trial" && !meta.skillCall) await this.versions.recordUse(chatKey, subject.name, subject.version).catch(() => {});
 			return id;
 		} catch (error) { log.warn("[skill-evolution] 记录执行结果失败", error); }
 	}
@@ -435,6 +451,19 @@ export class SkillEvolution {
 		const candidate = await this.performance.candidate(chatKey);
 		if (!candidate || this.controller.signal.aborted) return;
 		const { subject, reason, samples } = candidate;
+		if (candidate.skillCall?.issue) {
+			const advice = {
+				参数: "核对调用规则和 ID 类型，在技能说明中补充有效参数示例。",
+				登录: "先核对登录状态，确认失效后按审批流程重新登录。",
+				环境: "先检查服务可达性和已声明的环境变量。",
+				授权: "核对固定入口和整包指纹。",
+				验收: "核对固定入口的实际输出格式和验收条件，再提交修订试跑。",
+				执行: "检查 CLI 和服务状态，复现后再修订技能。",
+			};
+			await this.options.notify(chatKey, `技能「${subject.name}」复核建议\n${reason}\n${advice[candidate.skillCall.issue]}`);
+			await this.performance.reviewed(chatKey, subject);
+			return;
+		}
 		if (subject.kind === "workflow") {
 			if (await this.reviewWorkflow?.(chatKey, candidate)) await this.performance.reviewed(chatKey, subject);
 			return;

@@ -77,6 +77,8 @@ export interface OrcaCommandAccess {
 }
 export interface ChatResource {
 	session: TurnSession;
+	/** 已固化的单一只读查询，未匹配时返回 undefined 交给模型。 */
+	skillQuery?: (input: string, signal: AbortSignal) => Promise<string | undefined>;
 	/** 会话 key（资源自描述：失败采集等按 key 归属）。 */
 	key?: string;
 	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */

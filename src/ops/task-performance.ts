@@ -38,6 +38,8 @@ export interface TaskRun {
 	relatedRunId?: string;
 	/** BRD-029：Shell 任务类型（诊断/变更）——只读流程提案的分组依据之一。 */
 	taskType?: "diagnosis" | "mutation";
+	/** 固定查询只留宿主定义的动作和原因，禁止记录调用参数或命令输出。 */
+	skillCall?: { action: string; issue?: "参数" | "登录" | "环境" | "授权" | "验收" | "执行" };
 }
 
 export interface TaskCandidate {
@@ -45,6 +47,7 @@ export interface TaskCandidate {
 	reason: string;
 	samples: readonly TaskSample[];
 	correction?: string;
+	skillCall?: TaskRun["skillCall"];
 }
 
 /** BRD-029：Shell 任务脱敏证据投影（复盘引擎输入；无命令原文/输出样本）。 */
@@ -82,6 +85,7 @@ interface Run {
 	phase?: TaskRun["phase"];
 	relatedRunId?: string;
 	taskType?: TaskRun["taskType"];
+	skillCall?: TaskRun["skillCall"];
 	feedback?: Feedback;
 }
 
@@ -171,6 +175,7 @@ function isRun(value: unknown): value is Run {
 		|| (value.sampleConfirmed !== undefined && typeof value.sampleConfirmed !== "boolean")
 		|| (value.taskType !== undefined && value.taskType !== "diagnosis" && value.taskType !== "mutation")
 		|| (value.relatedRunId !== undefined && !validRunId(value.relatedRunId))) return false;
+	if (value.skillCall !== undefined && !validSkillCall(value.skillCall)) return false;
 	const { sample, feedback, missingChecks, phase } = value;
 	return (phase === undefined || phase === "trial" || phase === "scheduled" || phase === "retry" || phase === "manual")
 		&& (missingChecks === undefined || (Array.isArray(missingChecks) && missingChecks.length <= 8
@@ -369,6 +374,23 @@ function medianMs(runs: Run[]): number {
 	return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
+function validSkillCall(value: unknown): value is NonNullable<TaskRun["skillCall"]> {
+	return object(value) && typeof value.action === "string"
+		&& ["status", "task-list", "task-progress", "task-detail", "session-get", "固定入口"].includes(value.action)
+		&& (value.issue === undefined || (typeof value.issue === "string" && ["参数", "登录", "环境", "授权", "验收", "执行"].includes(value.issue)));
+}
+
+function skillActions(runs: Run[]): Map<string, Run[]> {
+	const actions = new Map<string, Run[]>();
+	for (const run of runs) {
+		if (!run.skillCall || run.failure === "cancelled") continue;
+		const list = actions.get(run.skillCall.action) ?? [];
+		list.push(run);
+		actions.set(run.skillCall.action, list);
+	}
+	return actions;
+}
+
 function reportRow(track: Track, runs: Run[], total: number, now: number): string {
 	const { subject } = track;
 	const kind = subject.kind === "skill" ? "Skill" : subject.kind === "workflow" ? "工作流" : "Shell 任务";
@@ -381,9 +403,18 @@ function reportRow(track: Track, runs: Run[], total: number, now: number): strin
 	const cost = runs.some((run) => run.cost !== undefined)
 		? `，已记录成本 ${Number(runs.reduce((sum, run) => sum + (run.cost ?? 0), 0).toPrecision(6))}` : "";
 	const labels = (Object.keys(FAILURE_LABELS) as TaskFailure[]).flatMap((failure) => {
-		const count = failures.filter((run) => run.failure === failure).length;
+		const count = failures.filter((run) => run.failure === failure && !run.skillCall?.issue).length;
 		return count ? [`${FAILURE_LABELS[failure]} ${count} 次`] : [];
 	});
+	for (const [action, calls] of skillActions(runs)) {
+		const passed = calls.filter((run) => !run.failure && run.retries === 0).length;
+		const issues = new Map<string, number>();
+		for (const run of calls) {
+			const issue = run.skillCall?.issue;
+			if (issue) issues.set(issue, (issues.get(issue) ?? 0) + 1);
+		}
+		labels.push(`${action} 首次通过 ${passed}/${calls.length}`, ...[...issues].map(([issue, count]) => `${issue} ${count} 次`));
+	}
 	const failureSummary = labels.length ? `（${labels.join("、")}）` : "";
 	// BRD-030 §4：达成率=已验证/已启动（正式运行）；cancelled/denied 出分母单列；trial 单列。
 	const official = officialRuns(runs);
@@ -423,10 +454,21 @@ interface CandidateSignal {
 	evidence: Run[];
 	reason: string;
 	correction?: string;
+	skillCall?: TaskRun["skillCall"];
 }
 
 function signals(runs: Run[]): CandidateSignal[] {
 	const results: CandidateSignal[] = [];
+	for (const list of skillActions(runs).values()) {
+		const call = list[0]?.skillCall;
+		if (!call?.issue || call.issue === "授权") continue;
+		const end = list.findIndex((item) => item.skillCall?.issue !== call.issue);
+		const evidence = end < 0 ? list : list.slice(0, end);
+		if (evidence.length >= FAILURE_THRESHOLD) {
+			results.push({ evidence, skillCall: call, reason: `${call.action} 连续 ${evidence.length} 次出现${call.issue}问题。` });
+		}
+	}
+	runs = runs.filter((run) => !run.skillCall && run.failure !== "denied" && run.failure !== "cancelled");
 	const firstSuccess = runs.findIndex((run) => run.failure === undefined);
 	const failures = firstSuccess < 0 ? runs : runs.slice(0, firstSuccess);
 	if (failures.length >= FAILURE_THRESHOLD) {
@@ -476,6 +518,7 @@ function sanitizeRun(run: TaskRun): TaskRun {
 	});
 	const phase = run.phase === "trial" || run.phase === "scheduled" || run.phase === "retry" || run.phase === "manual" ? run.phase : undefined;
 	return { subject, chatKey: run.chatKey, success: run.success, elapsedMs: run.elapsedMs, retries: run.retries,
+		skillCall: validSkillCall(run.skillCall) ? { action: run.skillCall.action, issue: run.skillCall.issue } : undefined,
 		cost: run.cost, failure, sample, sampleConfirmed: sample && run.sampleConfirmed === true ? true : undefined,
 		missingChecks: missingChecks.length ? missingChecks : undefined, phase,
 		taskType: run.taskType === "diagnosis" || run.taskType === "mutation" ? run.taskType : undefined,
@@ -497,7 +540,7 @@ function recordRun(ledger: Ledger, traceId: string, at: number, run: TaskRun): v
 	};
 	scope.tracks = [track, ...scope.tracks.filter((item) => item !== previousTrack)].slice(0, MAX_TRACKS);
 	const liveKeys = new Set(scope.tracks.map((item) => taskKey(item.subject)));
-	scope.runs = [{ id, traceId, at, key, elapsedMs, retries, cost, failure, sample, sampleConfirmed, missingChecks, phase, taskType, relatedRunId },
+	scope.runs = [{ id, traceId, at, key, elapsedMs, retries, cost, failure, sample, sampleConfirmed, missingChecks, phase, taskType, relatedRunId, skillCall: run.skillCall },
 		...scope.runs.filter((item) => liveKeys.has(item.key))].slice(0, MAX_RUNS);
 	ledger.scopes = [scope, ...ledger.scopes.filter((item) => item !== scope)].slice(0, MAX_SCOPES);
 }
@@ -665,7 +708,7 @@ export class TaskPerformance {
 			// BRD-030 §4：同主体多版本 → 新旧对比行（达成率口径 + 证据不足规则；回退建议随对比行给出）。
 			const groups = new Map<string, Array<{ track: Track; runs: Run[] }>>();
 			for (const row of ordered) {
-				if (row.track.subject.kind === "shell") continue;
+			if (row.track.subject.kind === "shell" || row.track.subject.version === "执行前检查") continue;
 				const groupKey = `${row.track.subject.kind}|${row.track.subject.name}`;
 				const list = groups.get(groupKey) ?? [];
 				list.push(row);
@@ -694,7 +737,8 @@ export class TaskPerformance {
 			if (changed) track.offeredThrough = through;
 			const samples = evidence.flatMap((run) => run.sample ? [run.sample] : []).slice(0, 3).toReversed();
 			const correction = candidate.correction;
-			return { result: { subject: track.subject, reason, samples, ...(correction ? { correction } : {}) }, changed };
+			return { result: { subject: track.subject, reason, samples, ...(correction ? { correction } : {}),
+				...(candidate.skillCall ? { skillCall: candidate.skillCall } : {}) }, changed };
 		});
 	}
 
