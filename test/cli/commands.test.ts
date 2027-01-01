@@ -497,6 +497,102 @@ test("config：set/get/show 运营键，未知键返回非 0", async (t) => {
 	assert.equal(badKey.code, EXIT.error);
 });
 
+test("config check：预检多键组合，脱敏展示覆盖与未知键，跳过启动写盘和旧配置迁移", async (t) => {
+	const { stateDir, run, runJson } = createHarness(t);
+	const file = path.join(stateDir, "config.json");
+	const fixture = JSON.stringify({ memory: { warnMib: 300, maxMib: 400, typo: "private-check-value" }, extra: { value: "hidden" } });
+	fs.writeFileSync(file, fixture);
+	fs.writeFileSync(path.join(stateDir, ".env"), "MINIPIBOT_EASE_BRIDGE=0\nMINIPIBOT_MEMORY_WARN_MIB=300\n");
+	fs.writeFileSync(path.join(stateDir, "pairings.json"), '{"admins":["admin"]}');
+	const files = fs.readdirSync(stateDir);
+	const preview = await runJson(["config", "check", "--set", "memory.warnMib", "410", "--set", "memory.maxMib", "450", "--set", "ease.bridgeEnabled", "1"]);
+	assert.equal(preview.code, EXIT.ok);
+	assert.match(preview.stdout, /memory\.warnMib/);
+	assert.match(preview.stdout, /MINIPIBOT_EASE_BRIDGE/);
+	assert.match(preview.stdout, /MINIPIBOT_MEMORY_WARN_MIB/);
+	assert.match(preview.stdout, /memory\.typo/);
+	assert.match(preview.stdout, /pairings\.json/);
+	assert.doesNotMatch(preview.stdout, /private-check-value|hidden/);
+	assert.equal(fs.readFileSync(file, "utf8"), fixture);
+	assert.deepEqual(fs.readdirSync(stateDir), files);
+	assert.equal(process.env.MINIPIBOT_EASE_BRIDGE, undefined);
+	const conflict = await run(["config", "check", "--set", "memory.maxMib", "310"]);
+	assert.equal(conflict.code, EXIT.error);
+	assert.match(conflict.stderr, /memory.maxMib/);
+	const unset = await run(["config", "check", "--unset", "memory.warnMib"]);
+	assert.match(unset.stdout, /memory.warnMib.*未设置/);
+	assert.match(unset.stdout, /MINIPIBOT_MEMORY_WARN_MIB/);
+	const trailing = await run(["config", "check", "--json"]);
+	assert.equal(JSON.parse(trailing.stdout).ok, true);
+	assert.equal((await run(["config", "check", "--set", "pairing.admins", "[]"])).code, EXIT.error);
+	fs.writeFileSync(file, '{"memory":{"guardEnabled":"private-check-value"}');
+	const invalid = await runJson(["config", "check"]);
+	assert.equal(invalid.code, EXIT.error);
+	assert.match(invalid.stdout, /config\.json/);
+	assert.doesNotMatch(invalid.stdout, /private-check-value/);
+	assert.deepEqual(fs.readdirSync(stateDir), files);
+});
+
+test("config check --jobs：只读迁移预演保留原任务和运营参数，阻断重名和目标冲突", async (t) => {
+	const { stateDir, run } = createHarness(t);
+	const jobs = path.join(stateDir, "jobs.json");
+	const config = path.join(stateDir, "config.json");
+	const task = { name: "daily", intervalMs: 60_000, prompt: "private-job-prompt" };
+	const original = JSON.stringify({ jobs: { maxActive: 2 } });
+	fs.writeFileSync(config, original);
+	fs.writeFileSync(jobs, JSON.stringify({ jobs: [task] }));
+	const result = await run(["config", "check", "--jobs"]);
+	assert.equal(result.code, EXIT.ok);
+	assert.match(result.stdout, /jobs\.list/);
+	assert.doesNotMatch(result.stdout, /private-job-prompt/);
+	assert.equal((await run(["config", "check", "--jobs"])).stdout, result.stdout);
+	assert.equal(fs.readFileSync(config, "utf8"), original);
+	assert.equal(fs.readFileSync(jobs, "utf8"), JSON.stringify({ jobs: [task] }));
+	fs.writeFileSync(jobs, JSON.stringify({ jobs: [task, task] }));
+	assert.match((await run(["config", "check", "--jobs"])).stderr, /重名/);
+	fs.writeFileSync(jobs, JSON.stringify({ jobs: [task] }));
+	fs.writeFileSync(config, JSON.stringify({ jobs: { list: [{ ...task, intervalMs: 90_000 }] } }));
+	assert.match((await run(["config", "check", "--jobs"])).stderr, /冲突/);
+});
+
+test("配置清单与开关：来源、跨文件覆盖、密钥隐藏和写入校验", async (t) => {
+	const { stateDir, run } = createHarness(t);
+	const envKey = "MINIPIBOT_MEMORY_GUARD";
+	const old = process.env[envKey];
+	t.after(() => { if (old === undefined) delete process.env[envKey]; else process.env[envKey] = old; });
+	delete process.env[envKey];
+	fs.writeFileSync(path.join(stateDir, ".env"), `${envKey}=0\nWECOM_BOT_SECRET=private-test-secret\n`);
+	fs.writeFileSync(path.join(stateDir, "channels.json"), JSON.stringify({ channels: { wecom: { secret: "other-secret" } } }));
+	fs.writeFileSync(path.join(stateDir, "config.json"), JSON.stringify({ memory: { guardEnabled: true }, pairing: { admins: ["admin"] } }));
+	const files = await run(["config", "files"]);
+	assert.equal(files.code, EXIT.ok);
+	assert.match(files.stdout, /channels\.json/);
+	assert.match(files.stdout, /WECOM_BOT_SECRET/);
+	assert.doesNotMatch(files.stdout, /private-test-secret|other-secret/);
+	const switches = await run(["config", "switches", "memory.guardEnabled"]);
+	assert.equal(switches.code, EXIT.ok);
+	assert.match(switches.stdout, /memory.guardEnabled.*false.*\.env.*MINIPIBOT_MEMORY_GUARD/);
+	const channel = await run(["channel", "wecom"]);
+	assert.match(channel.stdout, /priv\*\*\*/);
+	assert.doesNotMatch(channel.stdout, /othe\*\*\*|private-test-secret/);
+	assert.equal((await run(["config", "set", "ease.bridgeEnabled", "true"])).code, EXIT.ok);
+	assert.equal((await run(["config", "set", "memory.shedCoding", "1"])).code, EXIT.ok);
+	assert.equal((await run(["config", "set", "swarm.enabled", "true"])).code, EXIT.error);
+	assert.equal((await run(["config", "set", "ease.bridgePollMs", "1"])).code, EXIT.error);
+	assert.equal((await run(["config", "set", "memory.candidates", "true"])).code, EXIT.error);
+	assert.equal((await run(["config", "set", "pairing.admins", "[]"])).code, EXIT.error);
+	assert.match((await run(["config", "switches", "MINIPIBOT_EASE_BRIDGE"])).stdout, /ease.bridgeEnabled.*true.*config\.json/);
+	const doc = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8"));
+	assert.equal(doc.ease.bridgeEnabled, true);
+	assert.equal(doc.memory.shedCoding, true);
+	assert.deepEqual(doc.pairing.admins, ["admin"]);
+	assert.equal(doc.swarm, undefined);
+	delete process.env[envKey];
+	fs.writeFileSync(path.join(stateDir, ".env"), "");
+	assert.equal((await run(["config", "set", "memory.warnMib", "395"])).code, EXIT.error);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8")).memory.warnMib, undefined);
+});
+
 test("config set media.*：生图计费门与额度键可经 CLI 设置（多模型自适应切换）", async (t) => {
 	const { stateDir, run } = createHarness(t);
 

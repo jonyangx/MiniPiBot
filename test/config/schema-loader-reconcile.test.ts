@@ -22,7 +22,7 @@ import { OPERATOR_SCHEMA } from "../../src/config/runtime-config.ts";
  */
 const RECONCILED_SECTIONS = [
 	"approval", "bash", "session", "claude", "tools", "tmp", "limits", "reflection",
-	"selfRepair", "verify", "update", "models", "memory", "gateway", "orca", "web",
+	"selfRepair", "verify", "update", "models", "memory", "gateway", "orca", "ease", "web",
 	"jobs", "checkpoints", "codingTasks", "codingExperience", "panel", "agents",
 	// 001-trash-mechanism：delete.trash 门禁面四键 loadConfig 深化读取（嵌套段，loadConfig 内联读取器）
 	"delete",
@@ -83,6 +83,7 @@ test("P0-3 守卫：对账段内 schema 声明的键必须被 loadConfig 读取�
 		"orca.bridgeEnabled", "orca.bridgePollMs", "orca.bridgeTerminalHandle",
 		"orca.bridgeNotifyChatid", "orca.bin", "orca.userDataPath",
 		"orca.bridgeActivePollMs",
+		"ease.bridgeEnabled", "ease.bridgePollMs", "ease.bridgeNotifyChatid", "ease.bin",
 		// web
 		"web.searchProvider", "web.searchBaseUrl", "web.searchApiKeyEnv",
 		"web.searchMaxResults", "web.extractMaxUrls",

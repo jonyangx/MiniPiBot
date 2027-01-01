@@ -94,5 +94,6 @@ test("cold-start: dist/minipibot --version inherits guard via NODE_OPTIONS", (t)
 		},
 	);
 	assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-	assert.match(res.stdout, /minipibot/);
+	const { version } = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+	assert.ok(res.stdout.startsWith(`minipibot ${version} ·`), res.stdout);
 });

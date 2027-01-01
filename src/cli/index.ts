@@ -79,7 +79,7 @@ export const COMMANDS: CliCommand[] = [
 	lazy("config", { name: "channel", summary: "通道配置（企微智能机器人凭据/开关/配对）", usage: "<wecom> [pair <配对码> | --bot-id ID | --secret SECRET | --notify-chatid ID | --enable | --disable]" }),
 	lazy("config", { name: "job", summary: "定时任务管理（run 手动试跑会加载模型运行时）", usage: "[list | add <name> --every <间隔> --prompt <文本> | remove <name> | run <name> [--notify]]" }),
 	lazy("config", { name: "hook", summary: "钩子管理（hooks.json；改完即生效）", usage: "[list | add <id> --event <事件> (--cmd <程序> | --url <https://…>) | remove <id>]" }),
-	lazy("config", { name: "config", summary: "config.json 运营配置（热加载键见 show）", usage: "[show | get <k> | set <k> <v> | unset <k>]" }),
+	lazy("config", { name: "config", summary: "配置文件、开关与 config.json 运营参数", usage: "[files | switches [<k>] | check [--set <k> <v> | --unset <k>]... [--jobs] | show | get <k> | set <k> <v> | unset <k>]" }),
 	lazy("config", { name: "project", summary: "自修项目注册表管理（BRD-012）", usage: "[list | add | show | remove]" }),
 	lazy("config", { name: "workspace", summary: "编码工作区管理（workspaces.json；全量安全校验）", usage: "[list | add <别名> <绝对路径> | remove <别名>]" }),
 	lazy("config", { name: "sandbox", summary: "编码沙箱查看与永久授权撤销（BRD-004）", usage: "[status | mounts | revoke <路径>]" }),
@@ -174,6 +174,11 @@ export async function main(argv: string[], io: CliIo = defaultIo()): Promise<num
 		io.stdout.write(`${renderHelp(matched.command, matched.trail.slice(0, -1))}\n`);
 		return EXIT.ok;
 	}
+	// 预检必须在 loadConfig 前运行，避免坏配置阻断诊断，也避免初始化和迁移写盘。
+	if (matched.command.name === "config" && commandArgs[0] === "check") {
+		const { runConfigCheck } = await import("./commands/config-check.ts");
+		return runConfigCheck(commandArgs.slice(1), new Out(io, flags));
+	}
 	let config;
 	try {
 		config = loadConfig();
@@ -204,7 +209,10 @@ function renderVersion(): string {
 	return `minipibot ${readPkgVersion()} · Node ${process.version} · ${platformId()}/${process.arch}`;
 }
 
+declare const MINIPIBOT_PACKAGE_VERSION: string | undefined;
+
 function readPkgVersion(): string {
+	if (typeof MINIPIBOT_PACKAGE_VERSION === "string") return MINIPIBOT_PACKAGE_VERSION;
 	try {
 		const pkgPath = new URL("../../package.json", import.meta.url);
 		return (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string }).version ?? "unknown";

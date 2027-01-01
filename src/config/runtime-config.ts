@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { configuredSwitch, switchSpecs, type SwitchKey } from "./switches.ts";
 import { writeJsonAtomic } from "./config-files.ts";
 import { isRecoveryRecord, MAX_RECOVERY_RECORDS, RECOVERY_FILE } from "../ops/recovery.ts";
 import { log } from "../infra/logger.ts";
@@ -156,7 +157,7 @@ export function migrateLegacyConfig(stateDir: string): string[] {
 	return migrated;
 }
 
-function importLegacySections(stateDir: string, doc: Record<string, unknown>): string[] {
+export function importLegacySections(stateDir: string, doc: Record<string, unknown>): string[] {
 	const migrated: string[] = [];
 	const importIf = (section: string, name: string, extract: (raw: unknown) => unknown): void => {
 		if (doc[section] !== undefined) return; // 已迁移或已手工配置
@@ -458,6 +459,12 @@ export const OPERATOR_SCHEMA: Record<string, SectionSpec> = {
 		preflight: BOOL,
 		userDataPath: (v) => typeof v === "string" && v.length > 0 && v.length <= 1024 && !v.includes(".."),
 	},
+	ease: {
+		bridgeEnabled: BOOL,
+		bridgePollMs: INT_IN(15_000, 3_600_000),
+		bridgeNotifyChatid: (v) => typeof v === "string" && v.length > 0 && v.length <= 128,
+		bin: (v) => typeof v === "string" && v.length > 0 && v.length <= 256,
+	},
 	// BRD-049：统一任务生命周期监控与反馈（task.* 需重启——门禁面语义，不进热键）。
 	// R2 推送默认关（fail-closed opt-in）；heartbeat/stall 为 R3/R4 节奏键（钳位与 loadConfig 同口径）。
 	task: {
@@ -608,24 +615,19 @@ export function operatorValue(doc: Record<string, unknown>, section: string, key
 /* ---------------- 热加载（D6：bash.allowlist / tmp.* / limits.* / reflection.*） ---------------- */
 
 /** 热加载键的 env 名映射（env 优先：显式环境变量永远赢，热加载不覆盖）。 */
-const HOT_ENV: Record<string, string> = {
+export const HOT_ENV: Record<string, string> = {
+	...Object.fromEntries(Object.entries(switchSpecs).filter(([, spec]) => spec.hot).map(([key, spec]) => [key, spec.env])),
 	"bash.allowlist": "MINIPIBOT_BASH_ALLOWLIST",
-	"tmp.cleanup": "MINIPIBOT_TMP_CLEANUP",
 	"tmp.days": "MINIPIBOT_TMP_CLEANUP_DAYS",
 	"tmp.hour": "MINIPIBOT_TMP_CLEANUP_HOUR",
 	"tmp.maxTotalMiB": "MINIPIBOT_TMP_CLEANUP_MAX_MIB",
 	"limits.toolCallLimit": "MINIPIBOT_TOOL_CALL_LIMIT",
 	"limits.toolResultMaxChars": "MINIPIBOT_TOOL_RESULT_MAX_CHARS",
-	"reflection.enabled": "MINIPIBOT_SKILL_REFLECTION",
 	"reflection.turns": "MINIPIBOT_SKILL_REFLECTION_TURNS",
 	"reflection.toolCalls": "MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS",
 	"reflection.traceCooldownMin": "MINIPIBOT_SKILL_REFLECTION_TRACE_COOLDOWN_MIN",
 	"reflection.dailyProposals": "MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS",
 	"reflection.skipCooldownHours": "MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS",
-	"approval.resume": "MINIPIBOT_APPROVAL_RESUME",
-	// BRD-043：只读脚本自动放行 / orca 派发预评估（读点现读语义，env 设置时不覆盖）。
-	"approval.readonlyAuto": "MINIPIBOT_APPROVAL_READONLY_AUTO",
-	"orca.preflight": "MINIPIBOT_ORCA_PREFLIGHT",
 	// BRD-008 B：新段热键（60s sweeper + retire 重建生效；mcp 结构变更经会话 retire 重建生效——
 	// 工厂列表按会话装配，无需进程重启；OBSP-6 口径写入 mcp-assembly 与 doctor 提示）。
 	"web.searchMaxResults": "MINIPIBOT_WEB_SEARCH_MAX_RESULTS",
@@ -688,9 +690,15 @@ export function reloadHotConfig(stateDir: string, config: {
 		const v = operatorValue(doc, section, field);
 		return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 	};
-	const bool = (section: string, field: string): boolean | undefined => {
-		const v = operatorValue(doc, section, field);
-		return typeof v === "boolean" ? v : undefined;
+	const hotFlag = (key: SwitchKey, current: boolean, apply: (value: boolean) => void): void => {
+		if (envSet(key)) return;
+		const raw = configuredSwitch(key, doc);
+		if (raw !== undefined && typeof raw !== "boolean") return;
+		const value = raw ?? switchSpecs[key]!.defaultValue;
+		if (value !== current) {
+			apply(value);
+			changed.push(key);
+		}
 	};
 	// bash.allowlist
 	if (!envSet("bash.allowlist")) {
@@ -704,14 +712,10 @@ export function reloadHotConfig(stateDir: string, config: {
 		}
 	}
 	// tmp.*
-	const cleanup = bool("tmp", "cleanup");
 	const days = num("tmp", "days");
 	const hour = num("tmp", "hour");
 	const maxTotalMiB = num("tmp", "maxTotalMiB");
-	if (!envSet("tmp.cleanup") && cleanup !== undefined && cleanup !== config.tmpCleanup.enabled) {
-		config.tmpCleanup = { ...config.tmpCleanup, enabled: cleanup };
-		changed.push("tmp.cleanup");
-	}
+	hotFlag("tmp.cleanup", config.tmpCleanup.enabled, (enabled) => { config.tmpCleanup = { ...config.tmpCleanup, enabled }; });
 	if (!envSet("tmp.days") && days !== undefined && days > 0 && days !== config.tmpCleanup.olderThanDays) {
 		config.tmpCleanup = { ...config.tmpCleanup, olderThanDays: days };
 		changed.push("tmp.days");
@@ -740,11 +744,7 @@ export function reloadHotConfig(stateDir: string, config: {
 		changed.push("limits.toolResultMaxChars");
 	}
 	// reflection.*
-	const reflection = bool("reflection", "enabled");
-	if (!envSet("reflection.enabled") && reflection !== undefined && reflection !== config.skillReflection) {
-		config.skillReflection = reflection;
-		changed.push("reflection.enabled");
-	}
+	hotFlag("reflection.enabled", config.skillReflection, (value) => { config.skillReflection = value; });
 	const turns = num("reflection", "turns");
 	if (!envSet("reflection.turns") && turns !== undefined && checkField("reflection", "turns", turns) && turns !== config.skillReflectionTurns) {
 		config.skillReflectionTurns = turns;
@@ -755,24 +755,9 @@ export function reloadHotConfig(stateDir: string, config: {
 		config.skillReflectionToolCalls = toolCalls;
 		changed.push("reflection.toolCalls");
 	}
-	// approval.resume（BRD-009 R5：审批事件续跑总开关热加载——读点每次取值，无需 retire）
-	const resume = bool("approval", "resume");
-	if (!envSet("approval.resume") && resume !== undefined && resume !== config.approvalResume) {
-		config.approvalResume = resume;
-		changed.push("approval.resume");
-	}
-	// BRD-043 R5/R4：只读脚本自动放行 + orca 派发预评估（缺省关；会话工具装配经 getter 现读，
-	// 与 approval.resume 同款「读点现读」语义——开关翻转即时生效，无需重启）。
-	const readonlyAuto = bool("approval", "readonlyAuto");
-	if (!envSet("approval.readonlyAuto") && readonlyAuto !== undefined && readonlyAuto !== config.approvalReadonlyAuto) {
-		config.approvalReadonlyAuto = readonlyAuto;
-		changed.push("approval.readonlyAuto");
-	}
-	const preflight = bool("orca", "preflight");
-	if (!envSet("orca.preflight") && preflight !== undefined && preflight !== config.orcaPreflight) {
-		config.orcaPreflight = preflight;
-		changed.push("orca.preflight");
-	}
+	hotFlag("approval.resume", config.approvalResume, (value) => { config.approvalResume = value; });
+	hotFlag("approval.readonlyAuto", config.approvalReadonlyAuto, (value) => { config.approvalReadonlyAuto = value; });
+	hotFlag("orca.preflight", config.orcaPreflight, (value) => { config.orcaPreflight = value; });
 	// BRD-008 B 热键：web.* / jobs.* / checkpoints.* / panel.* / agents.* / mcp.maxInFlight（严守 OPERATOR_SCHEMA 范围校验）。
 	const hotInt = (envKey: string, section: string, field: string, current: number, mutate: (v: number) => void): void => {
 		if (envSet(envKey)) return;

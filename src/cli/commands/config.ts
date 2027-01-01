@@ -11,7 +11,10 @@ import path from "node:path";
 import { EXIT, confirmDestructive, type CliCommand, type CliContext } from "../framework.ts";
 import { Out, renderRows } from "../output.ts";
 import { ICON } from "../../chat/ui.ts";
-import type { AppConfig } from "../../config/config.ts";
+import { resolveAppConfig, type AppConfig } from "../../config/config.ts";
+import { applyOperatorChange, HOT_KEYS, operatorField, parseConfigValue } from "../../config/operator-settings.ts";
+import { switchSpecs } from "../../config/switches.ts";
+import { configFiles, configSwitches } from "../../config/inventory.ts";
 import { writeJsonAtomic } from "../../config/config-files.ts";
 import {
 	addJob,
@@ -35,7 +38,7 @@ import { loadJobs } from "../../ops/scheduler.ts";
 import { containsPath } from "../../infra/workspaces.ts";
 import { addHook, hooksPath, listHooks, removeHook, type HookEvent } from "../../ops/hooks.ts";
 import { completePairing, pairedAdmins, removePairedAdmin } from "../../config/pairing.ts";
-import { readConfigJson, updateConfigJson, updateRuntimeSection } from "../../config/runtime-config.ts";
+import { HOT_ENV, readConfigJson, updateConfigJson } from "../../config/runtime-config.ts";
 import { loadSandboxConfig, sandboxCapabilities, sandboxStatusLine } from "../../../tools/coding-sandbox.ts";
 import { setupProject } from "../../config/setup-project.ts";
 import { setupA2a } from "../../config/setup-a2a.ts";
@@ -233,7 +236,7 @@ export function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 	const fieldFlags = ["--bot-id", "--secret", "--notify-chatid", "--enable", "--disable"];
 	const unknown = args.find((a) => a.startsWith("--") && !fieldFlags.includes(a));
 	if (unknown) throw new Error(`未知 channel 参数: ${unknown}`);
-	if (!args.length) return showChannel(channelsPath, envFile, channel);
+	if (!args.length) return showChannel(channelsPath, envFile, channel, config.dotenvKeys);
 	return setChannel(channelsPath, envFile, channel, {
 		botId: flagValue(args, "--bot-id") || undefined,
 		secret: flagValue(args, "--secret") || undefined,
@@ -245,113 +248,31 @@ export function setupChannel(config: AppConfig, rest: string[]): SetupOutcome {
 
 /* ---------------- config.json 运营配置（R4.4；自 setup-cli.ts 迁入） ---------------- */
 
-/** 可设置的运营键白名单（点路径 → 段.键 / 段.子段.键）；未知键拒绝（防误写运行段）。 */
-export const SETTABLE_KEYS = new Set([
-	"approval.mode", "approval.ttlMs", "approval.reviewer", "approval.sideEffects", "approval.resume",
-	"approval.readonlyAuto", "approval.pendingMax", "approval.waitLimit", "approval.cardRatePerMin",
-	"bash.allowlist",
-	"session.idleTtlMs", "session.turnTimeoutMs", "session.codingTimeoutMs", "session.queueMax", "session.retentionDays", "session.compactionReserveTokens",
-	"tools.codemode",
-	"tmp.cleanup", "tmp.days", "tmp.hour", "tmp.maxTotalMiB",
-	"limits.toolCallLimit", "limits.toolResultMaxChars",
-	"reflection.enabled", "reflection.turns", "reflection.toolCalls", "reflection.traceCooldownMin",
-	"reflection.dailyProposals", "reflection.skipCooldownHours", "reflection.taskReflection",
-	"review.afterCoding",
-	"update.preserveDevDependencies",
-	"memory.router", "memory.routerModel",
-	"codingTasks.retentionDays", "codingTasks.maxPerChat",
-	"codingExperience.enabled", "codingExperience.retentionDays", "codingExperience.maxPerProject",
-	"orca.bridgeEnabled", "orca.bin", "orca.userDataPath", "orca.bridgePollMs",
-	"orca.bridgeActivePollMs", "orca.bridgeNotifyChatid", "orca.bridgeTerminalHandle", "orca.preflight",
-	"task.notifyEnabled", "task.notifyChatid", "task.heartbeatMinutes", "task.stallMinutes",
-	"delete.trash.enabled", "delete.trash.retentionDays", "delete.trash.maxTotalMiB", "delete.trash.roots",
-	"selfRepair.enabled", "selfRepair.timeoutMs", "selfRepair.bootTimeoutS",
-	"selfRepair.reviewTtlMs", "selfRepair.dailyQuota", "selfRepair.cooldownDays",
-	"selfRepair.maxPerFingerprint", "selfRepair.verifyTimeoutS", "selfRepair.strictProtectedDeny",
-	// media 段（多模型自适应切换 2026-12：生图计费门与额度；provider/apiKeyEnv 等同段键）
-	"media.enabled", "media.provider", "media.apiKeyEnv", "media.timeoutMs",
-	"media.maxConcurrentPerProvider", "media.maxCostPerActionUsd", "media.maxActionsPerDay",
-	"media.maxUploadBytes", "media.voiceTranscribe", "media.generateApproval",
-	// gateway 段（非凭据配置项；*token* 键由 validateConfigObject 严格拒绝写盘）
-	"gateway.a2aServerPort", "gateway.a2aServerBind", "gateway.a2aPublicUrl",
-	"gateway.mcpServerPort", "gateway.mcpServerBind",
-	"gateway.maxConcurrency", "gateway.rateLimit", "gateway.requestTimeoutMs",
-	"gateway.skills", "gateway.a2aSkills", "gateway.mcpSkills", "gateway.allowedOrigins", "gateway.exposePrompts",
-]);
-
-export const HOT_KEYS = "bash.allowlist, tmp.cleanup, tmp.days, tmp.hour, tmp.maxTotalMiB, limits.toolCallLimit, limits.toolResultMaxChars, reflection.enabled, reflection.turns, reflection.toolCalls, reflection.traceCooldownMin, reflection.dailyProposals, reflection.skipCooldownHours, approval.resume, approval.readonlyAuto, orca.preflight";
-
-export function parseConfigValue(raw: string): unknown {
-	const text = raw.trim();
-	if (text === "true" || text === "false") return text === "true";
-	if (/^-?\d+(?:\.\d+)?$/.test(text)) {
-		const n = Number(text);
-		if (Number.isFinite(n)) return n;
-	}
-	if (text.startsWith("[") || text.startsWith("{")) {
-		try { return JSON.parse(text); } catch { /* 保留原文 */ }
-	}
-	return text;
-}
+export { HOT_KEYS, parseConfigValue, SETTABLE_KEYS } from "../../config/operator-settings.ts";
 
 export function setConfigKey(config: AppConfig, dotted: string, value: unknown): SetupOutcome {
-	if (!SETTABLE_KEYS.has(dotted)) {
-		throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
-	}
-	const parts = dotted.split(".");
-	const section = parts[0];
-	const rest = parts.slice(1);
-	if (!section || !rest.length) throw new Error(`不可设置的键：${dotted}（可设：${[...SETTABLE_KEYS].join(", ")}）`);
-	updateRuntimeSection(config.stateDir, section, (current) => {
-		const base = current && typeof current === "object" && !Array.isArray(current) ? { ...(current as Record<string, unknown>) } : {};
-		if (rest.length === 1) {
-			base[rest[0]!] = value;
-			return base;
-		}
-		const subKey = rest[0]!;
-		const leafKey = rest[1]!;
-		const existingSub = base[subKey];
-		const sub = existingSub && typeof existingSub === "object" && !Array.isArray(existingSub)
-			? { ...(existingSub as Record<string, unknown>) } : {};
-		sub[leafKey] = value;
-		base[subKey] = sub;
-		return base;
+	const stored = updateConfigJson(config.stateDir, (doc, save) => {
+		applyOperatorChange(doc, dotted, value);
+		resolveAppConfig(config.stateDir, doc, config.dotenvKeys);
+		save();
+		return operatorField(doc, dotted);
 	});
-	return { summary: `已设置 ${dotted} = ${JSON.stringify(value)}（写入 config.json；热键 60s 内生效，其余需重启）。` };
+	const envName = switchSpecs[dotted]?.env ?? HOT_ENV[dotted];
+	const effect = envName && process.env[envName] ? `当前由 ${envName} 覆盖` : Object.hasOwn(HOT_ENV, dotted) ? "60s 内热加载" : "重启生效";
+	return { summary: `已设置 ${dotted} = ${JSON.stringify(stored)}（写入 config.json；${effect}）。` };
 }
 
 export function unsetConfigKey(config: AppConfig, dotted: string): SetupOutcome {
-	if (!SETTABLE_KEYS.has(dotted)) throw new Error(`不可操作的键：${dotted}`);
-	const parts = dotted.split(".");
-	const section = parts[0];
-	const rest = parts.slice(1);
-	if (!section || !rest.length) throw new Error(`不可操作的键：${dotted}`);
 	return updateConfigJson(config.stateDir, (doc, save) => {
-		const current = doc[section] as Record<string, unknown> | undefined;
-		if (rest.length === 1) {
-			if (!current || !Object.hasOwn(current, rest[0]!)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
-			delete current[rest[0]!];
-			save();
-			return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
-		}
-		const sub = current?.[rest[0]!] as Record<string, unknown> | undefined;
-		if (!sub || !Object.hasOwn(sub, rest[1]!)) return { summary: `config.json 中没有 ${dotted}（当前即默认值）。` };
-		delete sub[rest[1]!];
+		if (!applyOperatorChange(doc, dotted, undefined)) return { summary: `config.json 中没有 ${dotted}。` };
+		resolveAppConfig(config.stateDir, doc, config.dotenvKeys);
 		save();
 		return { summary: `已移除 ${dotted}（回落 env/内置默认）。` };
 	});
 }
 
 export function getConfigKey(config: AppConfig, dotted: string): unknown {
-	let node: unknown = (() => {
-		try { return readConfigJson(config.stateDir); } catch { return {}; }
-	})();
-	for (const part of dotted.split(".")) {
-		if (node && typeof node === "object" && part in (node as Record<string, unknown>)) {
-			node = (node as Record<string, unknown>)[part];
-		} else return undefined;
-	}
-	return node;
+	return operatorField(readConfigJson(config.stateDir), dotted);
 }
 
 function showRuntimeConfig(config: AppConfig): SetupOutcome {
@@ -617,10 +538,12 @@ export const commands: CliCommand[] = [
 	{ name: "hook", summary: "钩子管理（hooks.json；改完即生效）", usage: "[list | add <id> --event <事件> (--cmd <程序> | --url <https://…>) | remove <id>]", run: (ctx) => runDomain(ctx, "hook", setupHook) },
 	{
 		name: "config",
-		summary: "config.json 运营配置（热加载键见 show）",
-		usage: "[show | get <k> | set <k> <v> | unset <k>]",
+		summary: "配置文件、开关与 config.json 运营参数",
+		usage: "[files | switches [<k>] | check [--set <k> <v> | --unset <k>]... [--jobs] | show | get <k> | set <k> <v> | unset <k>]",
 		run: (ctx) => runDomain(ctx, "config", (config, args) => {
 			const [verb, key, ...valueRest] = args;
+			if (verb === "files") return { summary: configFiles(config) };
+			if (verb === "switches") return { summary: configSwitches(config, key) };
 			if (!verb || verb === "show") return setupConfig(config, ["--show"]);
 			if (verb === "get") {
 				if (!key) throw new Error("用法: minipibot config get <k>");
@@ -635,7 +558,7 @@ export const commands: CliCommand[] = [
 				if (!key) throw new Error("用法: minipibot config unset <k>");
 				return setupConfig(config, ["--unset", key]);
 			}
-			throw new Error(`未知 config 子命令: ${verb}（show | get | set | unset）`);
+			throw new Error(`未知 config 子命令: ${verb}（files | switches | show | get | set | unset）`);
 		}),
 	},
 	{ name: "project", summary: "自修项目注册表管理（BRD-012）", usage: "[list | add | show | remove]", run: (ctx) => runDomain(ctx, "project", setupProject) },

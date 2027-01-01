@@ -99,8 +99,12 @@ Bot 会回显草稿。发送 `/schedule test` 后，Bot 在后台试跑并推送
 
 ## 配置速查
 
+用 `minipibot config files` 查看配置文件、管理命令和通道覆盖项。用 `minipibot config switches` 查看本次 CLI 读取的开关值、来源和生效时机，也可指定单项，例如 `minipibot config switches memory.guardEnabled`。写入 `config.json` 前会校验候选配置。详细规则见 [配置文件与运营开关](docs/brd/058-config-inventory-and-switches.md)。
+
 | 位置或配置项 | 用途 |
 |---|---|
+| `minipibot config check` | 只读配置预检。可连续传 `--set <键> <值>`、`--unset <键>`，用 `--jobs` 预演本机任务迁移 |
+| `~/.minipibot/config.json` | 运营配置与运行状态，使用 `minipibot config set <键> <值>` 修改运营参数 |
 | `~/.minipibot/.env` | 模型密钥、企微凭据和环境变量 |
 | `~/.minipibot/models.json` | OpenAI 兼容端点、Ollama、vLLM 等模型目录 |
 | `~/.minipibot/jobs.json` | 通过本机 `setup job` 配置的间隔任务 |
