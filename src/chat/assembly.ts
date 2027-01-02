@@ -14,7 +14,7 @@ import { soulPrompt } from "./soul.ts";
 import { log } from "../infra/logger.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
-import { pairedAdmins } from "../config/pairing.ts";
+import { isAdminUserid } from "../config/pairing.ts";
 import { providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
@@ -199,7 +199,7 @@ export function trustFor(meta: ChatMeta, config: AppConfig): ChatTrust {
 	if (meta.isGroup) return "none";
 	// 管理员 = MINIPIBOT_ADMIN_USERIDS ∪ pairings.json 已配对 userid（配对动态读取：
 	// 后台执行 setup channel wecom pair 后即生效，无需重启；新会话生效，/new 立即切换）。
-	if (config.adminUserids.includes(meta.fromUserid) || pairedAdmins(config.stateDir).includes(meta.fromUserid)) return "admin";
+	if (isAdminUserid(config, meta.fromUserid)) return "admin";
 	return config.toolsForAllUsers ? "all-users" : "none";
 }
 
@@ -303,7 +303,8 @@ function capabilityPrompt(config: AppConfig, trust: ChatTrust, tools: ToolDefini
 			parts.push(`已固化技能（免审批直调 run_adopted_skill，勿走审批包装）：${items.join("、")}。`);
 		}
 	}
-	if (trust === "none") parts.push("没有执行/联网工具——不得编造实时信息，也不得把脚本交给用户执行。");
+	// trust=none 的「无工具 → 不得编造/不得交脚本」由 CAPABILITY_HINT（同一会话的 hint 段）承载，
+	// 此处不再复述（单点承载纪律；此前同一句在一条消息的上下文里出现两次）。
 	return parts.join("");
 }
 

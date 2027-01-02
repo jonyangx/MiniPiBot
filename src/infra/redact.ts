@@ -77,6 +77,12 @@ export interface RedactResult {
 	replacements: number;
 }
 
+/**
+ * 注：曾试过「单条组合正则预筛」（命中任一标记才跑 6 条模式），实测**更慢**——
+ * 交替式正则在 13.8 万字符上是 559µs，比 6 条带字面量前缀的简单正则（345µs）还贵；
+ * 小文本（~1KB）两者持平。V8 对字面量前缀已有快速预扫描，故保留现状。
+ */
+
 /** 脱敏文本：注册值优先，再套常见凭据形态。 */
 export function redact(text: string, opts?: RedactOptions): RedactResult {
 	let output = text;
@@ -107,9 +113,23 @@ export function redactText(text: string, opts?: RedactOptions): string {
 	return redact(text, opts).text;
 }
 
+/**
+ * scopeRef 记忆化：纯函数（同 stateDir + 同 parts ⇒ 同摘要），每次 ~7.7µs 的 HMAC 在工具结果
+ * 存储/编码作用域上反复计算同一键；命中 ~0.15µs。键含 stateDir 前缀，跨状态目录不会串味。
+ */
+const SCOPE_REF_CACHE = new Map<string, string>();
+const SCOPE_REF_CACHE_MAX = 256;
+
 /** 授权范围引用摘要（scopeRef）：HMAC 别名（同 stateDir 私钥稳定；不同主体/Bot 必不同）。 */
 export function scopeRefOf(stateDir: string, parts: Array<string | undefined>): string {
+	const joined = parts.map((p) => p ?? "-").join("|");
+	const cacheKey = `${stateDir}\u0000${joined}`;
+	const hit = SCOPE_REF_CACHE.get(cacheKey);
+	if (hit !== undefined) return hit;
 	const { createHmac } = cryptoModule;
 	const key = `minipibot-scope:${stateDir}`;
-	return createHmac("sha256", key).update(parts.map((p) => p ?? "-").join("|")).digest("hex").slice(0, 32);
+	const digest = createHmac("sha256", key).update(joined).digest("hex").slice(0, 32);
+	if (SCOPE_REF_CACHE.size >= SCOPE_REF_CACHE_MAX) SCOPE_REF_CACHE.clear();
+	SCOPE_REF_CACHE.set(cacheKey, digest);
+	return digest;
 }

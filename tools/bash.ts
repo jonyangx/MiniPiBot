@@ -2,7 +2,7 @@ import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { launchValidatedCommand } from "./shell-launcher.ts";
 import { containsPathFs, normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
-import { spillResult } from "../src/infra/spillover.ts";
+import { countLines, spillResult } from "../src/infra/spillover.ts";
 import { log } from "../src/infra/logger.ts";
 import type { SolidifiedWrapperHint } from "./script-shell.ts";
 
@@ -122,7 +122,7 @@ export function describeSensitiveHit(
 		}
 	}
 	if (bestPattern === undefined || bestAt < 0) return undefined;
-	return { pattern: bestPattern, line: cmd.slice(0, bestAt).split("\n").length };
+	return { pattern: bestPattern, line: countLines(cmd.slice(0, bestAt)) };
 }
 
 /** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"；

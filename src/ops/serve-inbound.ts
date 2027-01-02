@@ -23,7 +23,7 @@ import type { SessionIndexStore } from "../chat/session-index.ts";
 import type { TaskWorkOrders } from "../chat/task-workorder.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
-import { pairedAdmins } from "../config/pairing.ts";
+import { adminUserids } from "../config/pairing.ts";
 import { redactText } from "../infra/redact.ts";
 import { scrubTaskText } from "./task-notify.ts";
 import { log } from "../infra/logger.ts";
@@ -148,15 +148,19 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 		const started = Date.now();
 		try {
 			refreshTrust(m);
-			if (/^\/watch(?:\s|$)/i.test(m.text.trim())) {
+			// 归一化单点：stage-0 各门禁此前各自 m.text.trim()（同一消息最多 9 次 trim + 若干
+			// toLowerCase，每次两条字符串分配）。命令识别与门禁判定共用同一份归一文本。
+			const text = m.text.trim();
+			const lowerText = text.toLowerCase();
+			if (/^\/watch(?:\s|$)/i.test(text)) {
 				return await deps.changeWatch?.handleText(m) ?? "变化订阅未接入。";
 			}
-			if (/^\/health$/i.test(m.text.trim())) {
+			if (/^\/health$/i.test(text)) {
 				if (m.isGroup || trustFor(m, config) !== "admin") return `${ICON.warn} /health 仅单聊管理员可用。`;
 				return deps.healthReport?.() ?? "健康监控未接入。";
 			}
-			const action = /^\/orca\s+(reply|allow|deny)\b(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/i.exec(m.text.trim());
-			if (action || /^\/inbox$/i.test(m.text.trim())) {
+			const action = /^\/orca\s+(reply|allow|deny)\b(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/i.exec(text);
+			if (action || /^\/inbox$/i.test(text)) {
 				if (m.isGroup || trustFor(m, config) !== "admin") return "仅单聊管理员可用。";
 				if (!action) return deps.inboxStatus?.(m.chatKey).render() ?? "收件箱未接入。";
 				if (!action[2]) return "请从 /inbox 复制事项编号。";
@@ -172,7 +176,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			const attachmentReply = await inbox?.handleText(m, m.text);
 			if (attachmentReply != null) return attachmentReply;
 
-			if (m.text.trim().toLowerCase() === "/stop") {
+			if (lowerText === "/stop") {
 				const stoppedOrder = workOrders?.stop(m.chatKey) ?? false;
 				const stoppedRepair = selfRepair?.stop(m.chatKey) ?? false;
 				const stoppedTurn = router.stop(m.chatKey);
@@ -192,9 +196,9 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			}
 
 			// BRD-051 R3：/steer 中途转向 stage-0 宿主直答（管理员单聊；忙时入槽，编码检查点消费）。
-			if (/^\/steer(?:\s|$)/i.test(m.text.trim())) {
+			if (/^\/steer(?:\s|$)/i.test(text)) {
 				if (m.isGroup || trustFor(m, config) !== "admin") return `${ICON.warn} /steer 仅单聊管理员可用。`;
-				const steerText = m.text.trim().replace(/^\/steer\s*/i, "").trim();
+				const steerText = text.replace(/^\/steer\s*/i, "").trim();
 				if (!steerText) return `用法：/steer <补充/纠偏指令>（≤500 字；在途编码任务的工具返回/验证修复边界消费一次）`;
 				const active = codingTracker?.listByChat(m.chatKey) ?? [];
 				if (!active.length) return `${ICON.info} 当前无在途编码任务，请直接发送消息即可（转向指令不入槽，防残留污染下一轮）。`;
@@ -213,7 +217,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			if (!m.isGroup && codingTracker) {
 				const active = codingTracker.listByChat(m.chatKey);
 				if (active.length) {
-					const trimmed = m.text.trim();
+					const trimmed = text;
 					const codeStatusMatch = /^\/code\s+status(?:\s+(\S+))?$/i.exec(trimmed);
 					const isStatus = /^\/status$/i.test(trimmed) && router.isBusy(m.chatKey);
 					if (codeStatusMatch || isStatus) {
@@ -229,9 +233,9 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				}
 			}
 
-			if (m.text.trim().toLowerCase() === "/clear") {
+			if (lowerText === "/clear") {
 				if (m.isGroup) return `${ICON.warn} /clear 仅单聊管理员可用。`;
-				const admins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+				const admins = new Set(adminUserids(config));
 				if (!admins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可执行 /clear。`;
 				if (clearing) return `${ICON.warn} 正在清空会话，请稍候重试。`;
 				clearing = true;
@@ -288,7 +292,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const trashCommand = parseTrashCommand(m.text);
 				if (trashCommand) {
 					if (m.isGroup) return `${ICON.warn} /trash 仅单聊管理员可用。`;
-					const trashAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					const trashAdmins = new Set(adminUserids(config));
 					if (!trashAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看/恢复 trash 暂存。`;
 					const trashCtx = { stateDir: config.stateDir, config: config.delete.trash };
 					if (trashCommand.kind === "summary") {
@@ -318,7 +322,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const todoCommand = parseTodoCommand(m.text);
 				if (todoCommand) {
 					if (m.isGroup) return `${ICON.warn} /todo 仅单聊管理员可用。`;
-					const todoAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					const todoAdmins = new Set(adminUserids(config));
 					if (!todoAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看任务看板。`;
 					const botId = m.chatKey.includes(":") ? m.chatKey.slice(0, m.chatKey.indexOf(":")) : "minipibot";
 					const todoStore = new TaskPanelStore({
@@ -338,7 +342,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const tasksCommand = parseTasksCommand(m.text);
 				if (tasksCommand) {
 					if (m.isGroup) return `${ICON.warn} /tasks 仅单聊管理员可用。`;
-					const tasksAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					const tasksAdmins = new Set(adminUserids(config));
 					if (!tasksAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看在途任务总览。`;
 					if (!tasksStatus) return `${ICON.warn} 当前服务形态未接入任务聚合（/tasks 不可用）。`;
 					if (tasksCommand.kind === "help") return `${ICON.info} ${TASKS_USAGE}`;
@@ -362,7 +366,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const easeCommand = parseEaseCommand(m.text);
 				if (easeCommand) {
 					if (m.isGroup) return `${ICON.warn} /ease 仅单聊管理员可用。`;
-					const easeAdmins = new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)]);
+					const easeAdmins = new Set(adminUserids(config));
 					if (!easeAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可使用 /ease。`;
 					if (!easeBridge) return `${ICON.warn} ease 桥未启用（ease.bridgeEnabled）或企微通道不可用——见 logs 与 doctor。`;
 					return handleEaseCommand(easeCommand, { config, bridge: easeBridge });
@@ -376,7 +380,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			const systemCommand = parseSystemCommand(m.text);
 			if (systemCommand && !m.isGroup) {
 				if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
-				const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
+				const admins = adminUserids(config);
 				const allowed = admins.includes(m.fromUserid);
 				if (allowed && restartQueued) return `${ICON.info} 服务已安排重启，请稍后重试。`;
 				let restartRequested = false;

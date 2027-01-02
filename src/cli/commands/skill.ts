@@ -129,11 +129,16 @@ async function runSkill(ctx: CliContext): Promise<number> {
 			const trust = skillTrustStatus(config, name);
 			const executable = resolveExecutableSkillScriptEntry(config, name);
 			const scriptText = executable?.script ?? readAdoptedScript(config, name);
+			// 每个脚本只切一次行（旧实现每处 split 两次：一次取前 20 行、一次只为数总行数）。
+			const previewOf = (text: string): string => {
+				const lines = text.split("\n");
+				return `${lines.slice(0, 20).join("\n")}${lines.length > 20 ? "\n…" : ""}`;
+			};
 			const scriptNote = executable?.authorization === "solidified"
-				? `固化脚本（${executable.entry.relative}，哈希校验通过，${Buffer.byteLength(executable.script)} 字节）：\n${executable.script.split("\n").slice(0, 20).join("\n")}${executable.script.split("\n").length > 20 ? "\n…" : ""}`
+				? `固化脚本（${executable.entry.relative}，哈希校验通过，${Buffer.byteLength(executable.script)} 字节）：\n${previewOf(executable.script)}`
 				: scriptText === null
 					? `（${trust.status}）`
-					: `采纳脚本（legacy，哈希校验通过，${Buffer.byteLength(scriptText)} 字节）：\n${scriptText.split("\n").slice(0, 20).join("\n")}${scriptText.split("\n").length > 20 ? "\n…" : ""}`;
+					: `采纳脚本（legacy，哈希校验通过，${Buffer.byteLength(scriptText)} 字节）：\n${previewOf(scriptText)}`;
 			return out.json({ name, body, scriptAdopted: trust.adopted, solidified: trust.solidified, issue: trust.issue, status: trust.status }, `【${name}】 · ${trust.status}\n\n${body}\n\n${scriptNote}`);
 		}
 		if (verb === "remove") {
