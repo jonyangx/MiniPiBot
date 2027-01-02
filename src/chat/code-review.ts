@@ -441,10 +441,9 @@ export function createCodeReviewTool(run: (target: string, signal?: AbortSignal)
 	return {
 		name: "code_review",
 		label: "Independent code review (read-only sub-session)",
-		description: "Run an independent read-only code review in the MiniPiBot workspace: host collects the diff for the requested target (current changes / --staged / --base <ref> / <commit> / <file>), a read-only sub-session reviews it and returns severity-sorted findings with file:line, trigger, consequence and suggestion. Use when the user asks to review/评审 current changes, a commit, a baseline diff or a file. Applying suggested fixes is a separate coding task (pi_code_agent).",
+		description: "Independent read-only review (评审) of a host-collected workspace diff. Returns findings by severity with file:line, trigger, impact and fix. Apply fixes separately via pi_code_agent.",
 		promptGuidelines: [
-			"用户要求审查当前变更/指定提交/基线差异/单文件时调用 code_review；target 按目标填写（空=当前变更）。",
-			"评审报告只读不改代码：把发现转述给用户；落地修复需另起 pi_code_agent 编码任务。",
+			"用 code_review 只读评审当前变更（target 留空）、提交、基线差异或单文件，转述发现。修复另起 pi_code_agent 任务。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown, signal: AbortSignal | undefined) {

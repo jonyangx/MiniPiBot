@@ -932,14 +932,14 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 		label: "Run shell script (requires user approval)",
 		description: "Submit a complete shell script for a complex multi-step task. A single authorized fixed skill call runs directly. Other scripts follow the approval policy. Use run_adopted_skill for fixed entries and pass Python arguments as an array.",
 		promptGuidelines: [
-			"需要 shell 脚本完成复杂任务时，用 run_shell_script 提交完整脚本和可验证的预期结果 goal（用户审批后自动执行）。为关键步骤检查退出状态和最终产物。",
+			"复杂任务用 run_shell_script 提交完整脚本和可验证的 goal，获批后自动执行。检查关键步骤退出状态和最终产物。",
 			// `$HOME`/`MINIPIBOT_STATE_DIR` 指向与「勿写 ~/.minipibot」由宿主 homeAnchorRule 的
 			// scriptClause 单点承载（本工具仅在带工具的聊天会话注入，两段恒同屏）。
-			"若同类脚本会重复执行，应建议沉淀到对应 skill 的 `skills/<name>/scripts/`（参数化 CLI 优先 `scripts/cli.py`），固化后经 `run_adopted_skill` 免审批复用，不要每轮重写临时脚本。",
-			"信息足够时把相关步骤合并为一个脚本一次提交（少走审批轮次）；提交前先确认前置条件与目标路径，需要用户拍板的决定先问清楚。",
-			"脚本只输出关键结果与验证证据（版本、路径、退出码），不要 echo 进度分隔线或逐段转贴原始文档；异常时只保留首段错误与原因。",
-			"脚本执行异常时，结合退出码和输出定位问题，先考虑已有副作用，修正后通过 run_shell_script 重新提交。重跑后验证实际结果是否达到 goal。",
-			"工具已把审批卡展示给用户——回复只需一句话说明等待 /approve，不要重复贴脚本或卡片正文。",
+			"重复任务建议存入 skills/<name>/scripts/（参数化 CLI 优先 scripts/cli.py），固化后用 run_adopted_skill 免审复用，勿反复重写。",
+			"提交前核对前置条件和目标路径，先问清用户决策。信息足够时合并相关步骤一次提交。",
+			"只输出关键结果和证据（版本、路径、退出码），勿打印进度分隔线或原文。异常只留首段错误和原因。",
+			"脚本执行异常时先查退出码、输出和副作用，修正后用 run_shell_script 重提，重跑后核验 goal。",
+			"已出审批卡时只用一句话提示等待 /approve，勿复述脚本或卡片。",
 			// 输出只给摘要由 SHELL_OUTPUT_REPORT_RULE 单点承载（本工具仅在带工具会话注入，恒同屏）。
 		],
 		parameters,
@@ -1157,10 +1157,9 @@ export function createRunAdoptedSkillTool<T = never>(opts: AdoptedSkillOptions<T
 		label: "Run adopted skill script (pre-approved)",
 		description: "Execute a fixed script authorized through skill adoption, version activation, or explicit script approval. The stored script is hash-checked and still subject to hard-deny checks; sensitive-target checks always apply to arguments (script-body checks apply unless the skill was solidified after full review).",
 		promptGuidelines: [
-			"用户已授权的 skill 固定脚本用 run_adopted_skill 执行（复查哈希）；脚本执行权限以宿主返回为准。",
-			"CLI 型固定脚本（python 入口）用 args 数组把子命令/参数原样传给入口（如 args: [\"list\"]），免审批直达；不要为此改走 run_shell_script。shell 方言固定脚本不支持带参。",
-			"固定脚本执行异常时，读取已审核的流程，结合错误输出定位原因；需要修改时用 run_shell_script 提交修订版重新审批，并验证重跑结果。保留已采纳脚本及其哈希。",
-			"已安装 Skill 的固定脚本需管理员通过 /skill solidify 审阅并确认指纹后使用；提示型 Skill 按其 SKILL.md 流程处理。",
+			"授权脚本用 run_adopted_skill 复查哈希后执行，权限以宿主为准。Python CLI 用 args 数组原样传参（如 [\"list\"]），免审，勿改用 run_shell_script。Shell 脚本无参。",
+			"失败时对照已审流程和错误输出排查。保留原脚本及哈希，修订用 run_shell_script 重新审批并验证重跑结果。",
+			"已装脚本须管理员用 /skill solidify 审阅并确认指纹。提示型 Skill 按 SKILL.md 执行。",
 			// 输出只给摘要由 SHELL_OUTPUT_REPORT_RULE 单点承载（本工具仅在带工具会话注入，恒同屏）。
 		],
 		parameters,

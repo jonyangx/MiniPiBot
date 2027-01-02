@@ -336,16 +336,25 @@ export class SkillVersionStore {
 	}
 
 	async list(chatKey: string): Promise<SkillVersion[]> {
+		return (await this.listWithArchives(chatKey)).active;
+	}
+
+	/** 目录展示用同一份版本快照。私有归档只对所有者可见，同名生效版优先。 */
+	async listWithArchives(chatKey: string): Promise<{ active: SkillVersion[]; archived: Set<string> }> {
 		const state = await this.read();
 		const visible = new Map<string, SkillVersion>();
+		const archived = new Set<string>();
 		for (const history of state.skills) {
 			if (history.scope === "chat" && history.owner !== chatKey) continue;
 			const revision = current(history);
 			if (revision && (history.scope === "chat" || !visible.has(history.name))) {
 				visible.set(history.name, view(revision, chatKey));
 			}
+			if (!revision && history.versions.some((item) => item.activatedAt !== undefined)) archived.add(history.name);
 		}
-		return [...visible.values()].sort((a, b) => a.name.localeCompare(b.name));
+		for (const name of visible.keys()) archived.delete(name);
+		const active = [...visible.values()].sort((a, b) => a.name.localeCompare(b.name));
+		return { active, archived };
 	}
 
 	async pending(chatKey: string, name: string, scope?: SkillScope): Promise<SkillVersion | undefined> {

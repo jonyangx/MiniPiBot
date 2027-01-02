@@ -61,6 +61,7 @@ export function validatePlanNodes(raw: unknown, allowedTools?: readonly string[]
 		}
 		const tool = text(item.tool);
 		const doneCondition = text(item.done_condition);
+		const inputRef = text(item.input_ref);
 		if (tool && allowedTools && allowedTools.length > 0 && !allowedTools.includes(tool)) {
 			return { ok: false, reason: `节点 ${id} 声明的工具 ${tool} 不在本会话可用工具内（可用：${allowedTools.join("、")}）` };
 		}
@@ -72,7 +73,7 @@ export function validatePlanNodes(raw: unknown, allowedTools?: readonly string[]
 			...(dependsOn.length ? { depends_on: dependsOn } : {}),
 			...(doneCondition ? { done_condition: doneCondition } : {}),
 			...(tool ? { tool } : {}),
-			...(text(item.input_ref) ? { input_ref: text(item.input_ref) } : {}),
+			...(inputRef ? { input_ref: inputRef } : {}),
 		});
 		seen.add(id);
 	}
@@ -81,8 +82,12 @@ export function validatePlanNodes(raw: unknown, allowedTools?: readonly string[]
 
 /** 单行摘要（计划卡/回执用；不含节点正文，避免把长计划塞回上下文）。 */
 export function describePlanNodes(nodes: PlanNode[]): string {
-	const roots = nodes.filter((node) => !node.depends_on?.length).length;
-	const withTools = nodes.filter((node) => node.tool).length;
+	let roots = 0;
+	let withTools = 0;
+	for (const node of nodes) {
+		if (!node.depends_on?.length) roots++;
+		if (node.tool) withTools++;
+	}
 	return `${nodes.length} 节点（无依赖起始 ${roots} 个、落工具 ${withTools} 个，依赖仅允许指向更早节点）`;
 }
 
@@ -128,8 +133,8 @@ export function planWaves(nodes: PlanNode[], opts: PlanWaveOptions = {}): PlanWa
 			// 变更节点：必须独占，跳过已被占用的波
 			while (buckets[index]?.length) index += 1;
 		}
-		buckets[index] ??= [];
-		buckets[index].push(node.id);
+		const bucket = buckets[index] ??= [];
+		bucket.push(node.id);
 		bucketSerial[index] = bucketSerial[index] || !isReadOnly;
 		waveOf.set(node.id, index);
 	}

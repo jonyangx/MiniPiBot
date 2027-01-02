@@ -685,6 +685,8 @@ export function createBashTool(opts: {
 	cwd?: string;
 	authorize?: () => boolean;
 	allowReadOnly?: boolean;
+	/** 聊天与定时任务由宿主统一注入输出规范。独立工具保留自己的摘要指引。 */
+	hostReportsOutput?: boolean;
 	/** BRD-006 R4：溢出落盘目录（<stateDir>）；传入后输出超 toolResultMaxChars 时写 spillover 文件返回桩，不再纯截断。 */
 	stateDir?: string;
 	/** BRD-006 R4：溢出阈值（默认 100K 字符，建议传 config.toolResultMaxChars）。 */
@@ -736,12 +738,13 @@ export function createBashTool(opts: {
 	return {
 		name: "run_whitelisted_command",
 		label: "Run whitelisted command",
-		description: `Run a shell command on this machine. Operator-allowlisted commands run directly; common read-only diagnostic commands (ls/cat/grep/ps/systemctl status/...) are always allowed without approval; anything else is rejected or requires the user's approval. Commands touching sensitive files (keys/credentials) or system-destructive commands are always rejected, even if allowlisted.`,
-		// 单源纪律：改前先读原内容（SESSION_RULES）、路径/$HOME 约定（宿主 homeAnchorRule）、
-		// 输出只给摘要（SHELL_OUTPUT_REPORT_RULE 或本工具 line 4，子会话无宿主段）均不得在此重复陈述——
-		// 同一规则在上下文里出现两次只会稀释注意力并白烧 token。路径约定由 chat/定时任务宿主段承载，
-		// CLI 侧（ask --tools / job run）由调用方补 homeAnchorRule 承接同一语义。
-		promptGuidelines: ["只读诊断命令（ls/cat/grep/ps/systemctl status/git log 等）直接可用、无需审批；修改状态的命令需要用户审批——先想清楚最小必要命令再提交。", "已固化的 skill 固定脚本优先经 `run_adopted_skill` 执行（免审批），不要经本工具直跑 `skills/<name>/scripts/...`。", "命令执行异常时，先根据退出信息定位问题和已产生的副作用；通过本工具尝试合规的修正并核验结果。", "命令输出仅供你分析：回复用户只给关键摘要，不要原样返回 JSON/Markdown 原文、临时结果或中间文件。"],
+		description: "Run a local shell command. Allowlisted commands and permitted read-only diagnostics run directly. Others require approval or are rejected. Sensitive files (keys, credentials) and system-destructive commands are always blocked.",
+		promptGuidelines: [
+			"只读诊断（ls/cat/grep/ps/systemctl status/git log 等）可免审；变更只提交最小必要命令，按策略审批。",
+			"固化脚本优先用 run_adopted_skill 免审执行，勿直跑 skills/<name>/scripts/...。",
+			"失败先查退出信息和副作用，再用本工具合规修正并核验。",
+			...(opts.hostReportsOutput ? [] : ["命令输出仅供分析，回复只给关键摘要，勿贴原始 JSON/Markdown、临时结果或中间文件。"]),
+		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal: AbortSignal | undefined) => {
 			const command = String((params as { command?: unknown }).command ?? "").trim();

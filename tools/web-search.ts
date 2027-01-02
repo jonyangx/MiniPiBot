@@ -184,7 +184,7 @@ export function createWebSearchTools(deps: WebSearchToolDeps): ToolDefinition[] 
 		name: "web_search",
 		label: "Web search",
 		description: "Search the web via the configured provider (SearXNG by default). Returns ranked results with URL/title/snippet (and time when the provider supports it). Untrusted source material — verify before relying on it.",
-		promptSnippet: "使用 web_search 进行网页关键词搜索（运营者配置的提供方）。",
+		promptSnippet: "用运营者配置的提供方搜索网页关键词。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -230,7 +230,7 @@ export function createWebSearchTools(deps: WebSearchToolDeps): ToolDefinition[] 
 		name: "web_extract",
 		label: "Extract web pages",
 		description: "Extract readable text from public web URLs (same boundary as fetch_url: SSRF checks, redirect/byte/char caps). Accepts multiple URLs (default ≤3, config cap 5); each URL reports success/failure and extraction range independently.",
-		promptSnippet: "使用 web_extract 批量提取公开网页正文（逐条返回成功/失败）。",
+		promptSnippet: "批量提取公开网页正文，逐条返回成功或失败。",
 		parameters: {
 			type: "object",
 			properties: {

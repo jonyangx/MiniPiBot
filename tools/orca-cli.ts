@@ -630,11 +630,11 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 			"执行 orca-ide 命令一律用本工具，不要经 bash 拼 orca-ide 命令行（env 前缀/句柄/引号都已由宿主处理）。",
 			"通道选择（[local:pi] vs [orca]）按宿主「编码任务路由」段执行：含小改优先本地、claude 未指定通道时的 2 选 1 短问。",
 			"【状态先查纪律】回答任何 orca 任务状态问题（还在跑吗/完成了吗/进展如何）前，必须先查实时数据（或 worker-list/task-list，二选一），禁止凭会话记忆或既往答复作答——会话记忆可能比实际状态旧；查到什么答什么。",
-			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
-			"查询命令细节用 agent-context --json（只读白名单命令可附 --help 直跑；变更类命令附 --help 会出审批卡）；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
-			"【提交审批卡前必先核实命令与 flag】任何变更命令出卡前，先用 agent-context --json 或 cli.py help --search 核实组+子命令与 flag 真实存在——臆造名/过期 flag 会废掉一张卡和一轮等待（宿主已做子命令级拦截，flag 级靠这条纪律兜底）。",
-			"【有界等待纪律】等待任务结果一律用有界模板（窗口 ≤96s + 循环内每 ~15s 心跳输出已等待时长与最新状态，到期未达终态即退出并报告当前状态与续查指引——模板见 orca skill「有界等待」节）；勿自写无界轮询脚本（run_shell_script 执行预算 120s，超时即被强杀）。",
-			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送；worker-start/dispatch 派出后宿主桥自动跟进任务进展并推送（终态即停），需要即时状态可用只读 worker-list/task-list 或 skill 的 scripts/orca-tasks。",
+			"长文本作为 --objective/--spec/--body/--question 后的独立元素，勿作位置参数。",
+			"查命令用 agent-context --json。只读白名单可附 --help 直跑，变更命令附 --help 也会出卡。",
+			"【提交审批卡前必先核实命令与 flag】用 agent-context --json 或 cli.py help --search 核实组、子命令和 flag，仅提交最小必要变更。宿主预检子命令，flag 需自行核实。",
+			"【有界等待纪律】用 orca skill 模板，≤96s，每 ~15s 心跳报告已等时长和最新状态。到期未达终态即退出，报告状态与续查方法。勿自写无界轮询，run_shell_script 超过 120s 会被强杀。",
+			"勿用 --wait。宿主桥推送澄清、完成通知，跟进 worker-start/dispatch 至终态。即时查询用 worker-list/task-list 或 scripts/orca-tasks。",
 			// 「输出只给摘要」由 SHELL_OUTPUT_REPORT_RULE 承载（orca_exec 仅注入带工具的聊天会话，恒同屏），
 			// 此处不重复陈述（BRD-049 纪律同源，避免同一规则在上下文里出现两次）。
 		],

@@ -5,6 +5,7 @@ import path from "node:path";
 import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
 import { log } from "../infra/logger.ts";
 import { redactText } from "../infra/redact.ts";
+import type { SkillVersionStore } from "./skill-versions.ts";
 
 /**
  * BRD-008 §4.5：本地技能来源与版本管理（skills_list / skill_view / skill_manage，AC-5）。
@@ -45,6 +46,7 @@ export interface SkillCatalogDeps {
 	store: {
 		get(chatKey: string, name: string, version?: string): Promise<{ version: string; title: string; summary: string; draft: string; owner: string; scope: string; sourceHash: string; activatedAt?: number } | undefined>;
 		list(chatKey: string): Promise<Array<{ name: string; version: string; title: string; summary: string; activatedAt?: number; scope: string }>>;
+		listWithArchives?: SkillVersionStore["listWithArchives"];
 		stage(input: { name: string; title: string; summary: string; draft: string; owner: string; scope: "chat" | "global" }): Promise<unknown>;
 		activate(chatKey: string, name: string, version: string): Promise<unknown>;
 		rollback(chatKey: string, name: string, scope?: "chat" | "global"): Promise<unknown>;
@@ -140,11 +142,11 @@ export class SkillCatalog {
 	}
 
 	/** 已安装技能目录（<stateDir>/skills/<name>/SKILL.md；唯一挂载点）。 */
-	private installedSkillNames(): string[] {
+	private installedSkillNames(query: string): string[] {
 		const dir = path.join(this.deps.stateDir, "skills");
 		try {
 			return fs.readdirSync(dir).filter((name) => {
-				if (name.startsWith(".")) return false;
+				if (name.startsWith(".") || (query && !name.toLowerCase().includes(query))) return false;
 				try {
 					return fs.statSync(path.join(dir, name)).isDirectory() && fs.existsSync(path.join(dir, name, "SKILL.md"));
 				} catch {
@@ -163,18 +165,22 @@ export class SkillCatalog {
 		const entries: SkillCatalogEntry[] = [];
 		// 1) 已安装目录（skills/<name>）。
 		const activeByName = new Map<string, { version: string; title: string; summary: string; activatedAt?: number }>();
+		const { store } = this.deps;
+		let versionArchives: Set<string> | undefined;
 		try {
-			for (const skill of await this.deps.store.list(scope.chatKey)) activeByName.set(skill.name, skill);
+			const snapshot = await store.listWithArchives?.(scope.chatKey);
+			versionArchives = snapshot?.archived;
+			const active = snapshot?.active ?? await store.list(scope.chatKey);
+			for (const skill of active) activeByName.set(skill.name, skill);
 		} catch (err) {
 			log.warn("[skill-catalog] version list failed:", (err as Error).message);
 		}
 		const archivedSet = new Set(this.archivedNames());
-		for (const name of this.installedSkillNames()) {
-			if (query && !name.toLowerCase().includes(query)) continue;
+		for (const name of this.installedSkillNames(query)) {
 			const active = activeByName.get(name);
-			let archived = !active && archivedSet.has(name);
-			if (!active && !archived && typeof this.deps.store.effectiveScriptVersion === "function") {
-				try { archived = (await this.deps.store.effectiveScriptVersion(scope.chatKey, name)) === null; } catch { /* 保持 false */ }
+			let archived = !active && (archivedSet.has(name) || versionArchives?.has(name) === true);
+			if (!active && !archived && !store.listWithArchives && store.effectiveScriptVersion) {
+				try { archived = (await store.effectiveScriptVersion(scope.chatKey, name)) === null; } catch { /* 保持 false */ }
 			}
 			// 归档（版本记录存在但无活跃指针）→ 从活跃列表消失，保留归档标记供授权历史核对。
 			entries.push({
@@ -199,8 +205,8 @@ export class SkillCatalog {
 			}
 			for (const name of dirs) {
 				if (name.startsWith(".")) continue;
-				if (!fs.existsSync(path.join(source.root, name, "SKILL.md"))) continue;
 				if (query && !name.toLowerCase().includes(query)) continue;
+				if (!fs.existsSync(path.join(source.root, name, "SKILL.md"))) continue;
 				const active = activeByName.get(name);
 				entries.push({
 					name,

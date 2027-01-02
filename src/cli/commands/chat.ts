@@ -293,7 +293,7 @@ async function defaultAskSession(config: AppConfig, o: { inMemory: boolean; with
 	const { buildChatToolset, homeAnchorRule } = await import("../../chat/assembly.ts");
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey);
-	const toolset = o.withTools ? buildChatToolset(config) : undefined;
+	const toolset = o.withTools ? buildChatToolset(config, { standalone: true }) : undefined;
 	const customTools = toolset ? [toolset.bashTool, ...toolset.adminExtraTools] : undefined;
 	const chatKey = `local:ask:${o.sessionName ?? "oneshot"}`;
 	// inMemory（默认）即用即弃不写盘；--session 复用聊天持久层（continueRecent + 超限轮转同款）。

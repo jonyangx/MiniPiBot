@@ -172,7 +172,7 @@ async function runJobNow(config: AppConfig, name: string | undefined, notify: bo
 	const { buildChatToolset, homeAnchorRule } = await import("../../chat/assembly.ts");
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey);
-	const toolset = buildChatToolset(config);
+	const toolset = buildChatToolset(config, { standalone: true });
 	// 路径/$HOME 约定由宿主段承载（bash 工具指引不再复述）；CLI 无 chat 装配，此处补齐同一段。
 	const session = await createBotSession({
 		config, modelRuntime, model, loadExtensions: false, customTools: [toolset.bashTool],

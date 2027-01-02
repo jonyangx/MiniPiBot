@@ -54,7 +54,14 @@ function readSolidified(config: AppConfig): Record<string, SolidifiedSkill> {
 
 export function findScriptPin(config: AppConfig, name: string): string | undefined {
 	if (!SKILL_NAME_RE.test(name)) return undefined;
-	const doc = readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
+	return scriptPinFrom(readReflection(config), name);
+}
+
+function readReflection(config: AppConfig) {
+	return readRuntimeSection<{ state?: Record<string, ChatReflectionState> }>(config.stateDir, "reflection", {});
+}
+
+function scriptPinFrom(doc: ReturnType<typeof readReflection>, name: string): string | undefined {
 	for (const state of Object.values(doc?.state ?? {})) {
 		for (const entry of state?.adopted ?? []) {
 			if (typeof entry === "object" && entry?.name === name && entry.scriptHash) return entry.scriptHash;
@@ -96,18 +103,19 @@ function shouldSkipPackageFile(name: string): boolean {
 export function skillPackageFingerprint(dir: string): string | undefined {
 	try {
 		const relatives: string[] = [];
-		const walk = (rel: string): void => {
+		const walk = (rel: string): boolean => {
 			for (const item of fs.readdirSync(rel ? path.join(dir, rel) : dir, { withFileTypes: true })) {
 				const child = rel ? `${rel}/${item.name}` : item.name;
 				if (item.isDirectory()) {
-					if (!PACKAGE_SKIP_DIRS.has(item.name)) walk(child);
+					if (!PACKAGE_SKIP_DIRS.has(item.name) && !walk(child)) return false;
 				} else if (item.isFile() && !shouldSkipPackageFile(item.name)) {
+					if (relatives.length === PACKAGE_MAX_FILES) return false;
 					relatives.push(child);
 				}
 			}
+			return true;
 		};
-		walk("");
-		if (relatives.length > PACKAGE_MAX_FILES) return undefined;
+		if (!walk("")) return undefined;
 		relatives.sort();
 		const hash = createHash("sha256");
 		let total = 0;
@@ -146,9 +154,15 @@ export interface SkillScriptEntry {
 
 /** scripts/ 目录（仅一层，不递归）python 入口判定：cli.py 优先；无 cli.py 时唯一 .py 才认（多 .py 歧义不猜）。 */
 export function pythonEntryUnderScripts(listNames: () => string[]): SkillScriptEntry | undefined {
-	const pys = [...new Set(listNames().filter((name) => name.endsWith(".py")))].sort();
-	if (pys.includes("cli.py")) return { relative: "scripts/cli.py", kind: "python" };
-	return pys.length === 1 ? { relative: `scripts/${pys[0]}`, kind: "python" } : undefined;
+	let only: string | undefined;
+	let ambiguous = false;
+	for (const name of listNames()) {
+		if (name === "cli.py") return { relative: "scripts/cli.py", kind: "python" };
+		if (!name.endsWith(".py")) continue;
+		if (only !== undefined && only !== name) ambiguous = true;
+		only = name;
+	}
+	return only && !ambiguous ? { relative: `scripts/${only}`, kind: "python" } : undefined;
 }
 
 /**
@@ -218,13 +232,14 @@ function installedScript(config: AppConfig, name: string, requireManifest = true
 }
 
 /** 仅从历史采纳记录读取固定脚本（记录形态，含入口信息），供 Gateway 等采纳入口使用。 */
-function readAdoptedScriptRecord(config: AppConfig, name: string): InstalledScript | null {
+function readAdoptedScriptRecord(config: AppConfig, name: string, reflection?: ReturnType<typeof readReflection>): InstalledScript | null {
 	try {
-		const pin = findScriptPin(config, name);
+		const pin = reflection ? scriptPinFrom(reflection, name) : findScriptPin(config, name);
 		const current = pin && installedScript(config, name, false);
 		if (!current) return null;
+		if (current.scriptHash === pin) return current;
 		const raw = createHash("sha256").update(current.script).digest("hex");
-		return current.scriptHash === pin || raw === pin ? current : null;
+		return raw === pin ? current : null;
 	} catch {
 		return null;
 	}
@@ -334,9 +349,12 @@ export function listSolidifiedSkills(config: AppConfig): Array<{ name: string; e
 	const dir = path.join(config.stateDir, "skills");
 	try {
 		const out: Array<{ name: string; entry: SkillScriptEntry; cliBins?: string[] }> = [];
+		// 只在本次同步枚举内共用配置。实际执行仍独立读取并核验文件。
+		let policy: ReturnType<typeof readScriptPolicy> | undefined;
 		for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
 			if (!item.isDirectory() || !SKILL_NAME_RE.test(item.name)) continue;
-			const resolved = resolveExecutableSkillScriptEntry(config, item.name);
+			policy ??= readScriptPolicy(config);
+			const resolved = resolveScript(config, item.name, policy);
 			if (!resolved) continue;
 			let cliBins: string[] | undefined;
 			if (resolved.entry.kind === "python") {
@@ -499,15 +517,15 @@ export interface InstalledSkillInfo { name: string; description: string }
 export function installedSkillInfos(config: AppConfig): InstalledSkillInfo[] {
 	const dir = path.join(config.stateDir, "skills");
 	try {
-		return fs.readdirSync(dir, { withFileTypes: true })
-			.filter((entry) => entry.isDirectory() && SKILL_NAME_RE.test(entry.name))
-			.map((entry) => {
-				try {
-					const text = fs.readFileSync(path.join(dir, entry.name, "SKILL.md"), "utf8");
-					return { name: entry.name, description: parseSkillFrontmatter(text).description ?? "" };
-				} catch { return null; }
-			})
-			.filter((info): info is InstalledSkillInfo => info !== null);
+		const infos: InstalledSkillInfo[] = [];
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			if (!entry.isDirectory() || !SKILL_NAME_RE.test(entry.name)) continue;
+			try {
+				const text = fs.readFileSync(path.join(dir, entry.name, "SKILL.md"), "utf8");
+				infos.push({ name: entry.name, description: parseSkillFrontmatter(text).description ?? "" });
+			} catch { /* 单个技能缺少可读清单时跳过 */ }
+		}
+		return infos;
 	} catch {
 		return [];
 	}
@@ -531,6 +549,18 @@ export interface ExecutableSkillScript {
 	envKeys?: string[];
 }
 
+function readScriptPolicy(config: AppConfig) {
+	const skills = readRuntimeSection<{ archived?: unknown }>(config.stateDir, "skills", {});
+	const archived = Array.isArray(skills.archived) ? skills.archived : [];
+	let solidified: ReturnType<typeof readSolidified> | undefined;
+	let reflection: ReturnType<typeof readReflection> | undefined;
+	return {
+		archived,
+		solidified: () => solidified ??= readSolidified(config),
+		reflection: () => reflection ??= readReflection(config),
+	};
+}
+
 /**
  * 聊天固定脚本执行端解析（记录形态）：明确登记的来源和内容，或历史采纳权限。
  * 哈希 pin 与复查始终以真实脚本文件为准（source 为 skill 目录内真实路径，入口移动/内容漂移即拒）。
@@ -538,12 +568,19 @@ export interface ExecutableSkillScript {
 export function resolveExecutableSkillScriptEntry(config: AppConfig, name: string): ExecutableSkillScript | null {
 	if (!SKILL_NAME_RE.test(name)) return null;
 	try {
-		const skills = readRuntimeSection<{ archived?: unknown }>(config.stateDir, "skills", {});
-		if (Array.isArray(skills.archived) && skills.archived.includes(name)) return null;
+		return resolveScript(config, name, readScriptPolicy(config));
+	} catch {
+		return null;
+	}
+}
+
+function resolveScript(config: AppConfig, name: string, policy: ReturnType<typeof readScriptPolicy>): ExecutableSkillScript | null {
+	try {
+		if (policy.archived.includes(name)) return null;
 		const skillRoot = path.join(config.stateDir, "skills", name);
-		const authorization = readSolidified(config)[name];
+		const authorization = policy.solidified()[name];
 		if (!authorization?.authorizedBy || !Number.isFinite(authorization.authorizedAt)) {
-			const legacy = readAdoptedScriptRecord(config, name);
+			const legacy = readAdoptedScriptRecord(config, name, policy.reflection());
 			// BRD-042 R2：授权来源随记录下发——legacy 走完整敏感扫描（精确化只豁免 solidified）。
 			return legacy ? { script: legacy.script, source: legacy.source, entry: legacy.entry, skillRoot, authorization: "legacy" } : null;
 		}
