@@ -2,7 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import { textResult } from "../../tools/result.ts";
 import { escapeRegExp } from "../infra/redact.ts";
 import { RunLog } from "../ops/run-log.ts";
-import { chargeRunBudget, checkRunBudget, runBudgetLimits } from "../ops/run-budget.ts";
+import { chargeRunBudget, checkRunBudget, currentRunBudgetId, runBudgetLimits, withRunBudgetContext } from "../ops/run-budget.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import path from "node:path";
@@ -383,7 +383,10 @@ export async function runPiCodingTurn(
 			const runLog = RunLog.open({ stateDir: config.stateDir, runId: opts.trackedId ?? record?.id });
 			const runStarted = Date.now();
 			const budgetLimits = runBudgetLimits();
-			const budgetGate = checkRunBudget(runLog.id, budgetLimits);
+			// 根 run 继承：若已在某个 run 的上下文里（如委派子任务），预算与记账归到根池——
+			// 材料指出的「10 个子 Agent 各自开配额把 $5 变成 $50+」在此收口。
+			const budgetRunId = currentRunBudgetId() ?? runLog.id;
+			const budgetGate = checkRunBudget(budgetRunId, budgetLimits);
 			if (!budgetGate.allowed) {
 				runLog.append({ type: "stop", state: "budget_exhausted", detail: budgetGate.detail });
 				runLog.close();
@@ -396,7 +399,7 @@ export async function runPiCodingTurn(
 				detail: `引擎 pi${opts.readOnly ? "（只读分析）" : ""}：${trimmed.replace(/\s+/g, " ").slice(0, 160)}`,
 				payloadRef: record?.id,
 			});
-			const answer = await runTurn(session, trimmed, {
+			const answer = await withRunBudgetContext(budgetRunId, () => runTurn(session, trimmed, {
 				timeoutMs: opts.timeoutMs ?? config.codingTimeoutMs,
 				signal: opts.signal,
 				onProgress: forwardProgress,
@@ -404,8 +407,8 @@ export async function runPiCodingTurn(
 				onDelta: opts.onDelta,
 				// 工具边界（名称 + 成败，不含入参/输出原文）——RunLog 的 detail 再经脱敏与临时路径擦除。
 				onToolEnd: (toolName, isError) => runLog.append({ type: "tool_result", state: "acting", detail: `${toolName}${isError ? "（失败）" : ""}` }),
-			});
-			chargeRunBudget(runLog.id, answer.usage);
+			}));
+			chargeRunBudget(currentRunBudgetId() ?? runLog.id, answer.usage);
 			runLog.append({
 				type: "model_output",
 				state: "checking",

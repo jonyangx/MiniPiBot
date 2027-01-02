@@ -35,6 +35,25 @@ test("Run 预算：墙钟上限从首次记账起算；非法值按未配置处�
 	resetRunBudget("run-c");
 });
 
+test("Run 预算：上下文继承——嵌套保留最外层 runId（子任务并进根池）", async () => {
+	const { withRunBudgetContext, currentRunBudgetId } = await import("../../src/ops/run-budget.ts");
+	assert.equal(currentRunBudgetId(), undefined, "无上下文时为 undefined");
+	const seen: Array<string | undefined> = [];
+	await withRunBudgetContext("root-run", async () => {
+		seen.push(currentRunBudgetId());
+		await withRunBudgetContext("child-run", async () => {
+			seen.push(currentRunBudgetId());
+			await Promise.resolve();
+			seen.push(currentRunBudgetId());
+		});
+		seen.push(currentRunBudgetId());
+	});
+	assert.deepEqual(seen, ["root-run", "root-run", "root-run", "root-run"], "嵌套不得改写根 runId");
+	assert.equal(currentRunBudgetId(), undefined, "退出上下文后归位");
+	// 无 runId 时直接执行（不建上下文）
+	assert.equal(withRunBudgetContext(undefined, () => currentRunBudgetId()), undefined);
+});
+
 test("Run 预算：无 runId 或无 usage 一律放行（fail-open）", () => {
 	const limits = runBudgetLimits({ MINIPIBOT_RUN_BUDGET_USD: "0.01" } as NodeJS.ProcessEnv)!;
 	assert.deepEqual(checkRunBudget(undefined, limits), { allowed: true });
