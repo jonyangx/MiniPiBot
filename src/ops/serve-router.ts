@@ -125,7 +125,7 @@ export function buildChatRouter(deps: ChatRouterDeps): ChatRouter {
 		onCommand: (text, isGroup, key) => emitHook({ event: "command", text, chatKey: key, isGroup }),
 		onStop: (chatKey) => { approvalEnvelopes?.void(chatKey); },
 		onTurnResult: (chatKey, input, reason, errorMessage) => { if (reason !== "ok") recordTurnFailure(config, chatKey, input, reason, errorMessage); },
-		onTurnUsage: (chatKey, usage, model) => sessionIndex.recordUsage(chatKey, usage, model),
+		onTurnUsage: (chatKey, usage, model, harness) => sessionIndex.recordUsage(chatKey, usage, model, harness),
 		sessionUsage: (chatKey) => sessionIndex.peek(chatKey),
 		onTurnAnswer: (chatKey, input, answer) => {
 			// 群聊无记忆（"group"）；单聊无论工具档位（含普通单聊 trust="none"）均有私有记忆，不应被 NO_MEMORY_PERMISSIONS 拦截。

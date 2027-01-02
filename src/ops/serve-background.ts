@@ -30,6 +30,7 @@ import { loadJobs, Scheduler } from "./scheduler.ts";
 import { createCodingTaskPruner } from "../chat/coding-task-store.ts";
 import { createCodingExperiencePruner } from "../chat/coding-experience.ts";
 import { createSessionPruner } from "./session-retention.ts";
+import { pruneRuns } from "./run-log.ts";
 import { readMcpSection } from "../chat/mcp-assembly.ts";
 import { createTempCleaner } from "./tmp-cleanup.ts";
 import { createWorkflowRunner } from "./workflow-runner.ts";
@@ -250,6 +251,7 @@ export function startSweeper(opts: {
 	const sessionPruner = createSessionPruner(config, router);
 	// BRD-025 R6：编码任务记录保留期清理（与 session/tmp 同一低峰时刻，独立去重）。
 	const codingTaskPruner = createCodingTaskPruner(config);
+	let runsPrunedDay = ""; // BRD-059 R1：run 日志保留期按日去重（sweeper 每分钟都会经过这里）
 	// BRD-027 R4：编码经验保留期清理（同款节奏与去重）。
 	const experiencePruner = createCodingExperiencePruner(config);
 	// BRD-049 R4：本机长任务卡住检测（挂既有 sweeper，复用 BRD-038 心跳/僵尸提醒模式——
@@ -313,6 +315,15 @@ export function startSweeper(opts: {
 		void Promise.resolve(commitments?.sweep()).catch((err: unknown) => log.warn("[commitment] sweep failed:", err));
 		void Promise.resolve(tempCleaner.maybeRun()).catch((err: unknown) => log.warn("[tmp-cleanup] run failed:", err));
 		void Promise.resolve(sessionPruner.maybeRun()).catch((err: unknown) => log.warn("[session-retention] run failed:", err));
+		// BRD-059 R1：run 事件日志保留期（轮转只挡单 run 体积，总量靠这里收敛）。
+		try {
+			const today = new Date().toISOString().slice(0, 10);
+			if (runsPrunedDay !== today && new Date().getHours() >= config.tmpCleanup.hour) {
+				runsPrunedDay = today;
+				const pruned = pruneRuns({ stateDir: config.stateDir, olderThanDays: config.sessionRetentionDays || 30, maxRuns: 50 });
+				if (pruned.removed.length) log.info("[run-log] 保留期清理", { removed: pruned.removed.length, bytesFreed: pruned.bytesFreed });
+			}
+		} catch (err) { log.warn("[run-log] 保留期清理失败:", err); }
 		void Promise.resolve(codingTaskPruner.maybeRun()).catch((err: unknown) => log.warn("[coding-tasks] retention run failed:", err));
 		void Promise.resolve(experiencePruner.maybeRun()).catch((err: unknown) => log.warn("[experience] retention run failed:", err));
 		try { shellTaskStore?.prune(); } catch (err) { log.warn("[shell-task] retention run failed:", err); }

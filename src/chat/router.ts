@@ -80,7 +80,7 @@ export interface RouterOptions {
 	/** 轮次结果回调（供失败复盘采集：timeout/empty/error；宿主注入 postmortem 记录器）。 */
 	onTurnResult?: (chatKey: string, input: string, reason: "ok" | "timeout" | "empty" | "error", errorMessage?: string) => void;
 	/** BRD-017 R2：完成轮 usage 采集（宿主会话索引累计轮数/计费；error 抛出轮不触发）。 */
-	onTurnUsage?: (chatKey: string, usage: { tokens: number; cost: number }, model?: string) => void;
+	onTurnUsage?: (chatKey: string, usage: { tokens: number; cost: number }, model?: string, harness?: import("./harness-fingerprint.ts").HarnessFingerprint) => void;
 	/** BRD-017 R2：进程内会话累计（/status Lifetime 行合并用；宿主注入 SessionIndexStore.peek）。 */
 	sessionUsage?: (chatKey: string) => { tokens: number; cost: number } | undefined;
 	/** BRD-011 R5：成功轮回调（记忆候选 observe 挂点；失败/超时轮不触发）。 */
@@ -661,7 +661,7 @@ export class ChatRouter {
 		// runTurn 抛错路径无 usage 可采，由 catch 分支跳过）。
 		if (this.opts.onTurnUsage) {
 			try {
-				this.opts.onTurnUsage(resource.key ?? "unknown", answer.usage, baseline ? `${baseline.provider}/${baseline.id}` : undefined);
+				this.opts.onTurnUsage(resource.key ?? "unknown", answer.usage, baseline ? `${baseline.provider}/${baseline.id}` : undefined, resource.harness);
 			} catch (err) {
 				log.warn("[router] turn usage record failed:", err);
 			}

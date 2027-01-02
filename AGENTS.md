@@ -81,6 +81,23 @@ const { session } = await createAgentSession();
 - **R3 pi 委派进度心跳**（保底层，确定性）：`src/chat/coding-heartbeat.ts` 宿主 timer——编码委派在途每 `task.heartbeatMinutes`（缺省 2，钳位 1..60）分钟经 onProgress 播报「编码进行中：已 M 分钟（任务 <id>，/tasks 查看）」（复用 035 企微流式气泡形态）；纯宿主 timer 不依赖 SDK 事件流（增强层待 D4 上机评估，不可行则保底层为最终形态）；**播报绝不进主 transcript**（走推送通道不走会话轮）；无 onProgress 通道（离线/--bg）零 timer 空转；完成即停。
 - **R4 本机长任务卡住检测**（挂既有 sweeper，复用 038 心跳/僵尸提醒模式）：后台作业（process_manage）「无输出/无状态变化 ≥ `task.stallMinutes`（缺省 10，钳位 1..1440）分钟」推提醒卡（同任务一次、恢复活动即复位、**不自动终止**）；`--bg` 编码任务静默告警由 BRD-040 R6 watcher 承接（本 BRD 不重复建）；证据只存脱敏计数与时间戳（同 029 纪律，不存输出内容）。检测实现：JobRegistry.lastActivityAt（每输出 chunk 推进）+ `stalledJobs` 现读，serve-background sweeper 内 checkStalledJobs（jobId→已提醒 lastActivityAt 有界 Map，活动推进即复位）。
 
+### 运行事件日志与 harness 指纹（BRD-059 P1）
+
+- **运行事件日志**（`src/ops/run-log.ts`，编码类 run 专用，缺省开）：`<stateDir>/runs/<sanitizeId(runId)>/events.jsonl`
+  追加式记录宿主可见的决策/工具/验收边界——`seq` 严格递增、`state` 标签、`detail` **只存标签级摘要**
+  （经 `redactText` + `scrubTaskText`，绝不存命令原文/输出/脚本体）、大对象只留 `payloadRef`。
+  编码子会话仍为 `inMemory`（装配不变量不变），因此时间线精度是**工具/终态边界**，不是逐 token。
+- **有界**：单文件 ≤20MiB，保留 3 份（`.1/.2` 轮转，写入前轮转）；读取按「最老→最新」串接并标注
+  `rotated`（更早事件已按上限丢弃，不假装完整）。总量由 `pruneRuns` 每日低峰清理（按
+  `sessionRetentionDays`（缺省 30 天）/`maxRuns` 50）——**轮转只挡单 run 体积，总量靠保留期**。
+- **CLI（只读）**：`minipibot runlog <list [--limit N] | show <runId> [--from N] | replay <runId> [--from N]>`；
+  `replay` 目前只做**重放预演**（重建该步之前的骨架，不执行任何动作）——真正重跑（只读工具 + 显式确认）
+  属 P2，绝不让回放变成第二个执行面。`run` 命令名已被服务前台入口占用，故用 `runlog`。
+- **harness 四位一体指纹**（`src/chat/harness-fingerprint.ts`，纯记录，缺省开）：`model + promptHash +
+  toolsHash + rulesHash`（prompt 只哈希注入段，**不含**记忆快照/SOUL 正文等数据；rules 含信任档/审批模式/
+  白名单/敏感与硬拒/沙箱/编码后端/codemode）。随 `ChatResource.harness` 下发，经 `onTurnUsage` 落
+  `sessions/<…>/index.json` 的 `harness` 字段，**同指纹不重写**（不制造逐轮写盘）。指纹不参与任何准入判定。
+
 ### 会话派生索引与保留期（BRD-017）
 
 - **派生索引**（`src/chat/session-index.ts`）：`sessions/<…>/index.json`（0600 原子写）承载 turns/tokens/costUsd/model/lineage；`runTurn` 返回 usage → `onTurnUsage` 采集；60s 节流 flush + 关停兜底；fail-open。正本 JSONL 不动。

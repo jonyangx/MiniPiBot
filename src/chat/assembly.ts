@@ -16,6 +16,7 @@ import { log } from "../infra/logger.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { ChatMeta, ChatResource } from "./router.ts";
 import { isAdminUserid } from "../config/pairing.ts";
+import { computeHarnessFingerprint } from "./harness-fingerprint.ts";
 import { providerModelIds, readEnabledModels, readModelsJson } from "../config/setup.ts";
 import { createA2ATool } from "../../tools/agent-calls.ts";
 import { createBashTool } from "../../tools/bash.ts";
@@ -333,6 +334,15 @@ export async function createChatResource(
 			autoAllow: codingDeps?.bashGate?.autoAllow,
 		};
 		const activeSkills = !opts.meta.isGroup ? await opts.evolution?.prompt(opts.key) : undefined;
+		// 注入段单点：同一次装配里既给会话，也给 harness 指纹（BRD-059 R7：只哈希稳定面，
+		// 不含记忆快照/SOUL 正文本体——那是数据不是版本）。
+		const extraPrompt = [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined;
+		const harness = computeHarnessFingerprint({
+			config,
+			promptSections: [extraPrompt, opts.trust === "none" ? CAPABILITY_HINT : undefined],
+			tools,
+			trust: opts.trust,
+		});
 		const session = await createBotSession({
 			config,
 			modelRuntime: runtime.modelRuntime,
@@ -351,7 +361,7 @@ export async function createChatResource(
 			// 本地演化（skill-evolution）：activeSkills 注入该 chatKey 的活跃 skill 版本；已采纳 skills
 			// 正文仅普通单聊注入（群聊不注入私有技能正文）。
 			// 命令输出汇报规范：带执行工具的会话注入（tools 空 = 群聊/none，无输出可汇报）。
-			extraPrompt: [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined,
+			extraPrompt,
 			customTools: opts.authorize ? tools.map((tool): ToolDefinition => ({
 				...tool,
 				execute: (...args) => {
@@ -380,6 +390,7 @@ export async function createChatResource(
 				skillQuery,
 				key: opts.key,
 				trust: opts.trust,
+				harness,
 				web: privileged && opts.toolset.readPublicPage ? {
 					read: opts.toolset.readPublicPage,
 					summarize: (page) => summarizePage(config, runtime.modelRuntime, session.model ?? runtime.model, page),
