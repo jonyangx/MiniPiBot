@@ -1,3 +1,4 @@
+import { checkRunBudget, resetRunBudget, runBudgetLimits } from "../ops/run-budget.ts";
 import { emitDiagnostic } from "../infra/diagnostics.ts";
 import { log } from "../infra/logger.ts";
 import { codingEntryGate } from "../../tools/coding-backend.ts";
@@ -291,6 +292,8 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 		let verify: VerifyReport | undefined;
 		let fix: FixLoopReport | undefined;
 		let stopReason: RepairStopReason | undefined;
+		/** BRD-059 R3：预算拒绝文案（超限时随交付报告回给用户，说明哪条线被撞到） */
+		let budgetDetail: string | undefined;
 		let reviewBaseline: Awaited<ReturnType<typeof captureReviewBaseline>>;
 		const scope: InvocationScope = opts.scope ?? deps.coding?.()?.scope ?? {
 			botId: "local", subject: "coding-delivery", entry: "delivery", chatKey: deps.chatKey ?? "coding",
@@ -330,6 +333,10 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 			if (verify?.acceptance === "verification_failed" && maxAttempts > 0 && startedTurn.executionBlocked) {
 				stopReason = "approval_denied";
 			} else if (verify?.acceptance === "verification_failed" && maxAttempts > 0) {
+				// BRD-059 R2：卡死规则（task.stuckRule 缺省关）。开启时按轮记录「失败检查数」，
+				// 连续 3 次不下降即判卡死——与 repeat_fingerprint 互补（后者判同样失败重复，本条判
+				// 失败在变但数量不减的原地打转）。关闭时 failingHistory 恒 undefined，判定路径不变。
+				const failingHistory: number[] | undefined = config.task.stuckRule ? [failingCountOf(verify)] : undefined;
 				while (verify) {
 					const stop = nextRepairStop({
 						attempts: rounds.length,
@@ -338,11 +345,15 @@ export async function runPiCodingDelivery(deps: PiCodingAgentDeps, task: string,
 						lastChecks: verify.checks,
 						remainingBudgetMs: remaining(),
 						signalAborted: Boolean(opts.signal?.aborted),
+						failingHistory,
 					});
 					if (stop) { stopReason = stop.reason; break; }
 					if (verify.acceptance !== "verification_failed") break;
 					if (!(await checkScope())) { stopReason = "scope_tampered"; break; }
 					if (timeout() <= 0) { stopReason = "budget_exhausted"; break; }
+					// BRD-059 R3：Run 预算（缺省关）。同一 runId 跨修复轮累积，超限只拦新一步、不杀在途。
+					const budget = checkRunBudget(trackedId ?? record?.id, runBudgetLimits());
+					if (!budget.allowed) { stopReason = "budget_exhausted"; budgetDetail = budget.detail; break; }
 
 					const excerpts = verify.checks.filter((check) => check.terminal === "exec_failed").slice(0, 2)
 						.map((check) => `- [${check.scope}] \`${check.cmd}\`：${check.reason ?? check.terminal}
@@ -388,6 +399,7 @@ ${excerpts}
 					}
 
 					verify = await verifyOnce();
+					if (failingHistory) failingHistory.push(failingCountOf(verify));
 					const current = fingerprint(verify);
 					if (current) fingerprints.push(current);
 					rounds.push({ index, fingerprint: current, verdict: verify.acceptance });
@@ -412,6 +424,8 @@ ${excerpts}
 			: stopReason === "approval_denied" && fix?.rounds.at(-1)?.verdict === "blocked" ? "blocked"
 			: fallback?.acceptance ?? (stopReason === "scope_tampered" ? "verification_failed" : verify?.acceptance ?? "unverified");
 		if (trackedId && deps.tracker) deps.tracker.setPhase(trackedId, "settling", { action: "生成交付报告" });
+		// BRD-059 R3：交付结算即释放 Run 预算记账（跨修复轮累积到此为止；无预算时零影响）。
+		resetRunBudget(trackedId ?? record?.id);
 		const report = renderDeliveryReport({
 			sessionStatus, acceptance, workspaceRoot: root,
 			modelSummary, verify, fix, stopReason, skipReason: fallback?.reason,
@@ -447,6 +461,11 @@ ${excerpts}
  * 旧映射只看会话状态 sessionStatus，验证失败时会话仍 ok → 头行误报完成）。note 为头行
  * 直给原因；详细证据恒在交付报告正文（不因头行精简而丢失）。
  */
+/** 失败检查数（BRD-059 R2 进度数字口径：非 pass 的检查数）。 */
+function failingCountOf(verify: VerifyReport): number {
+	return verify.checks.filter((check) => check.terminal !== "pass").length;
+}
+
 export function piDeliveryVerdict(result: {
 	status: SessionStatus;
 	acceptance: AcceptanceStatus;

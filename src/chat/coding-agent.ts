@@ -2,6 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import { textResult } from "../../tools/result.ts";
 import { escapeRegExp } from "../infra/redact.ts";
 import { RunLog } from "../ops/run-log.ts";
+import { chargeRunBudget, checkRunBudget, runBudgetLimits } from "../ops/run-budget.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import path from "node:path";
@@ -381,6 +382,14 @@ export async function runPiCodingTurn(
 			// 工具/终态边界记录，不改变装配不变量）。
 			const runLog = RunLog.open({ stateDir: config.stateDir, runId: opts.trackedId ?? record?.id });
 			const runStarted = Date.now();
+			const budgetLimits = runBudgetLimits();
+			const budgetGate = checkRunBudget(runLog.id, budgetLimits);
+			if (!budgetGate.allowed) {
+				runLog.append({ type: "stop", state: "budget_exhausted", detail: budgetGate.detail });
+				runLog.close();
+				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被 Run 预算拒绝（run ${runLog.id}）` });
+				return { status: "failed", text: `${ICON.warn} ${budgetGate.detail}`, executionBlocked: false };
+			}
 			runLog.append({
 				type: "run_start",
 				state: opts.readOnly ? "analysis" : "acting",
@@ -396,6 +405,7 @@ export async function runPiCodingTurn(
 				// 工具边界（名称 + 成败，不含入参/输出原文）——RunLog 的 detail 再经脱敏与临时路径擦除。
 				onToolEnd: (toolName, isError) => runLog.append({ type: "tool_result", state: "acting", detail: `${toolName}${isError ? "（失败）" : ""}` }),
 			});
+			chargeRunBudget(runLog.id, answer.usage);
 			runLog.append({
 				type: "model_output",
 				state: "checking",
@@ -407,11 +417,13 @@ export async function runPiCodingTurn(
 			const header = `${ICON.agent} ${channelTag("pi")} 工作区 ${root}\n\n`;
 			if (answer.stopped) {
 				runLog.append({ type: "stop", state: "aborted", detail: "本轮被中止（/stop 或轮超时）；工作区可能留有未完成改动" });
+				runLog.close();
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被停止（任务前 120 字：${trimmed.slice(0, 120)}）` });
 				return { status: "cancelled", text: `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。` };
 			}
 			if (answer.timedOut) {
 				runLog.append({ type: "stop", state: "timed_out", detail: `超时终止（预算 ${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)}s）` });
+				runLog.close();
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)}s，任务前 120 字：${trimmed.slice(0, 120)}）` });
 				return { status: "timed_out", text: `${header}${ICON.warn} 编码任务超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。` + (answer.text ? `\n\n部分输出：\n${answer.text}` : "") };
 			}

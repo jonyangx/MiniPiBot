@@ -369,6 +369,8 @@ export interface AppConfig {
 		heartbeatMinutes: number;
 		/** R4 本机长任务无进展检测阈值（分钟，缺省 10，钳位 1..1440）。 */
 		stallMinutes: number;
+		/** BRD-059 R2：连续 3 轮失败检查数不降即判定卡死并停止修复（缺省 false） */
+		stuckRule: boolean;
 	};
 	/** BRD-054：运行时内存预算守卫（memory.* 需重启——门禁面语义，不进热键）。 */
 	memory: {
@@ -1089,6 +1091,7 @@ export function resolveAppConfig(
 			notifyChatid: layeredString("MINIPIBOT_TASK_NOTIFY_CHATID", "task", "notifyChatid"),
 			heartbeatMinutes: layeredIntInRange("MINIPIBOT_TASK_HEARTBEAT_MINUTES", "task", "heartbeatMinutes", 2, 1, 60),
 			stallMinutes: layeredIntInRange("MINIPIBOT_TASK_STALL_MINUTES", "task", "stallMinutes", 10, 1, 1440),
+			stuckRule: flag("task.stuckRule"),
 		},
 		// BRD-054：运行时内存预算守卫（memory.* 需重启）。缺省开（纯保护性护栏）；水位按
 		// systemd 建议值推导（warn = MemoryHigh 350M − 50、max = MemoryMax 450M − 50）；
