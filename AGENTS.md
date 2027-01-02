@@ -91,7 +91,10 @@ const { session } = await createAgentSession();
   `rotated`（更早事件已按上限丢弃，不假装完整）。总量由 `pruneRuns` 每日低峰清理（按
   `sessionRetentionDays`（缺省 30 天）/`maxRuns` 50）——**轮转只挡单 run 体积，总量靠保留期**。
 - **CLI（只读）**：`minipibot runlog <list [--limit N] | show <runId> [--from N] | replay <runId> [--from N]>`；
-  `replay` 目前只做**重放预演**（重建该步之前的骨架，不执行任何动作）——真正重跑（只读工具 + 显式确认）
+  `replay` 缺省做**重放预演**（重建该步之前的骨架，不执行任何动作）；`--confirm`（CLI 全局 `--yes`）
+  才做**只读重跑**——固定走编码子会话只读工具面（写/执行工具物理不在册）、提示词来源可追溯
+  （`--prompt` > 任务记录 goal > run_start 摘要）、**必须有工作区身份**（无记录即拒绝，绝不在未知目录只读执行）、
+  不取工作区锁（只读、可能读到在途变更的半成品状态，回执已标注）。
   属 P2，绝不让回放变成第二个执行面。`run` 命令名已被服务前台入口占用，故用 `runlog`。
 - **R2 卡死规则**（`task.stuckRule`，缺省 false = 现状逐字节一致）：开启后在定向修复循环里按轮记
   「失败检查数」（`verify.checks` 非 pass 计数），**连续 3 次不降且仍 >0** ⇒ `no_progress` 停止

@@ -8,13 +8,17 @@
  * P1 提供三条只读子命令：
  * - `list [--limit N]`：最近 runs（事件数/字节/首末时刻/末条类型）。
  * - `show <runId> [--from N]`：时间线（序号/时刻/类型/状态/摘要）。
- * - `replay <runId> [--from N]`：**重放预演**——重建「从第 N 步起」的宿主侧上下文骨架（run 目标、
- *   该步之前的事件摘要）并打印，供人工判断「换一个变量重跑是否值得」。真正的重跑是 P2
- *   （需只读子会话 + 确认为写操作模拟），本阶段明确拒绝隐式执行，避免把回放变成第二个执行面。
+ * - `replay <runId> [--from N]`：**重放预演**（缺省）——重建宿主侧上下文骨架并打印。
+ * - `replay <runId> --confirm [--from N] [--prompt <文件>]`：**只读重跑**——固定走只读工具面
+ *   （编码子会话 readOnly：写/执行工具物理移除），必须显式确认；提示词来源为 --prompt > 任务记录
+ *   goal > run_start 摘要，且必须有工作区身份（否则拒绝）。
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { EXIT, type CliCommand, type CliContext } from "../framework.ts";
 import { Out } from "../output.ts";
-import { listRuns, readRun, RUN_LOG_FILES, MAX_RUN_LOG_FILE_BYTES } from "../../ops/run-log.ts";
+import { listRuns, readRun, RunLog, RUN_LOG_FILES, MAX_RUN_LOG_FILE_BYTES } from "../../ops/run-log.ts";
+import { buildReplayPlan } from "../../ops/run-replay.ts";
 
 function fmtBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
@@ -65,6 +69,7 @@ async function runRunlog(ctx: CliContext): Promise<number> {
 		const runId = args[0];
 		if (!runId) throw new Error(`用法：runlog ${verb} <runId> [--from N]`);
 		const from = positiveInt(fromOpt, 0);
+		const promptOpt = takeOption(rest0, "prompt").value;
 		if (from === undefined) throw new Error("--from 需为正整数（从该 seq 之后开始）。");
 		const page = readRun(stateDir, runId, from > 0 ? { fromSeq: from } : {});
 		if (!page.events.length) return out.json({ runId, events: [] }, `run ${runId} 无事件（${from > 0 ? `seq > ${from} 之后为空` : "日志不存在或已轮转丢弃"}）。`);
@@ -81,6 +86,8 @@ async function runRunlog(ctx: CliContext): Promise<number> {
 			return bits.join(" ");
 		});
 		if (verb === "show") return out.json({ runId, events: page.events }, [...header, ...body].join("\n"));
+		// replay --confirm：只读重跑（写/执行工具物理移除；不取工作区锁——只读可能读到在途变更的状态）
+		if (ctx.flags.yes === true) return await replayConfirmed(ctx, out, runId, from, promptOpt);
 		// replay：只打印预演骨架，绝不隐式执行（重跑是 P2，需显式确认且只读）
 		const start = page.events.find((e) => e.type === "run_start");
 		const preview = [
@@ -96,6 +103,76 @@ async function runRunlog(ctx: CliContext): Promise<number> {
 	}
 
 	return out.error("用法：runlog <list [--limit N] | show <runId> [--from N] | replay <runId> [--from N]>", EXIT.usage);
+}
+
+
+/**
+ * 只读重跑（`--confirm` 才到这里；`--yes` 是 CLI 的确认全局开关）。
+ * 三条边界：只读工具面（write/edit/bash 物理不在册）、提示词可追溯、必须有工作区身份。
+ * 注意：只读重跑**不取工作区锁**——它不写盘，但可能观察到在途变更的半成品状态（诊断可接受，
+ * 已在回执里标注）。
+ */
+async function replayConfirmed(
+	ctx: CliContext,
+	out: Out,
+	runId: string,
+	fromSeq: number,
+	promptPath: string | undefined,
+): Promise<number> {
+	let explicitPrompt: string | undefined;
+	if (promptPath) {
+		try {
+			explicitPrompt = readFileSync(promptPath, "utf8");
+		} catch (err) {
+			return out.error(`读取 --prompt 失败：${(err as Error).message}`, EXIT.usage);
+		}
+	}
+	// 宿主侧直读任务记录（operator CLI；模型无此入口）：仅取 goal/workspaceRoot 供重放定位。
+	const { sanitizeId } = await import("../../config/config.ts");
+	const verdict = buildReplayPlan({
+		stateDir: ctx.config.stateDir,
+		runId,
+		fromSeq,
+		explicitPrompt,
+		readTask: (id) => {
+			try {
+				const file = path.join(ctx.config.stateDir, "coding-tasks", `${sanitizeId(id)}.json`);
+				const doc = JSON.parse(readFileSync(file, "utf8")) as { id?: unknown; goal?: unknown; workspaceRoot?: unknown };
+				if (typeof doc.goal !== "string" || typeof doc.workspaceRoot !== "string") return undefined;
+				return { id: typeof doc.id === "string" ? doc.id : id, goal: doc.goal, workspaceRoot: doc.workspaceRoot };
+			} catch {
+				return undefined;
+			}
+		},
+	});
+	if (!verdict.ok) return out.error(`无法重放：${verdict.reason}`);
+	const plan = verdict.plan;
+	out.line(`只读重放 run ${plan.runId}（提示词来源 ${plan.promptSource}${plan.taskId ? `，任务 ${plan.taskId}` : ""}）…`);
+	const { createBotRuntime } = await import("../../agent/session.ts");
+	const { runPiCodingTurn } = await import("../../chat/coding-agent.ts");
+	const apiKey = process.env[`${ctx.config.modelProvider.toUpperCase()}_API_KEY`];
+	const runtime = await createBotRuntime(ctx.config, apiKey);
+	// 只读适配器：固定到记录里的工作区根；不取锁（详见函数头注释）。
+	const workspace = {
+		root: () => plan.workspaceRoot,
+		run: async (fn: (root: string) => Promise<unknown>) => fn(plan.workspaceRoot),
+	} as unknown as Parameters<typeof runPiCodingTurn>[0]["workspace"];
+	const result = await runPiCodingTurn(
+		{ config: ctx.config, runtime, workspace, authorize: () => true },
+		plan.prompt,
+		{ readOnly: true, timeoutMs: ctx.config.codingTimeoutMs },
+	);
+	const log = RunLog.open({ stateDir: ctx.config.stateDir, runId: plan.runId });
+	log.append({
+		type: "replay",
+		state: result.status,
+		detail: `只读重放 from seq ${plan.fromSeq}（提示词来源 ${plan.promptSource}；不取工作区锁）`,
+	});
+	log.close();
+	return out.json(
+		{ runId: plan.runId, status: result.status, promptSource: plan.promptSource, text: result.text },
+		[`只读重放完成（${result.status}）：`, result.text, "", "（只读重放不写盘、不取工作区锁；结论仅供归因）"].join("\n"),
+	);
 }
 
 export const command: CliCommand = {
