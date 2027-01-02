@@ -1,4 +1,5 @@
 import path from "node:path";
+import { textResult } from "./result.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { launchValidatedCommand } from "./shell-launcher.ts";
 import { containsPathFs, normalizeScriptNewlines, platformId } from "../src/infra/platform.ts";
@@ -753,6 +754,3 @@ export function createBashTool(opts: {
 	} satisfies ToolDefinition;
 }
 
-function textResult(text: string) {
-	return { content: [{ type: "text" as const, text }], details: undefined };
-}

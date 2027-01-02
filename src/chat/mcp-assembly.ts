@@ -1,5 +1,6 @@
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { readConfigJson } from "../config/runtime-config.ts";
+import { clipJson } from "../infra/format.ts";
 import { digestOf, ManagedInvocation, type ActionPlan, type ApprovalBinding, type InvocationReceipt, type InvocationScope } from "../agent/tool-invocation.ts";
 import { breakerReply, TurnToolBreaker } from "../agent/tool-breaker.ts";
 import { TOOL_GROUPS, type ToolCatalog, type ToolGroup } from "../agent/tool-catalog.ts";
@@ -72,21 +73,21 @@ function interpolateEnv(value: string): string {
 }
 
 /** 读 mcp 段级开关（sseAdapter/oauthEntry——缺省 false 保留 B 拒绝语义）。 */
-function sectionFlag(doc: Record<string, unknown>, key: string): boolean {
-	const raw = doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp) ? (doc.mcp as Record<string, unknown>)[key] : undefined;
-	return raw === true;
+/** mcp 段开关读取（入参就是 mcp 段本身——此前传整份 config doc，迫使读点全量解析）。 */
+function sectionFlag(section: Record<string, unknown>, key: string): boolean {
+	return section[key] === true;
 }
 
-function parseServerSpec(name: string, raw: unknown, doc: Record<string, unknown> = {}): { spec: McpServerSpec } | { error: string } {
+function parseServerSpec(name: string, raw: unknown, section: Record<string, unknown> = {}): { spec: McpServerSpec } | { error: string } {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: `server ${name} 配置必须是对象` };
 	const entry = raw as Record<string, unknown>;
 	// C 批边界（TC-21/22）：旧 SSE / OAuth / codemode 明确拒绝，不静默降级。
 	// C 批受控放宽（NFR-5 只紧不松）：oauth/sse 由 mcp.oauthEntry/mcp.sseAdapter 条件接受——
 	// 两开关缺省 false 时保留 B 拒绝语义逐字一致（TC-52 回归钉）。
-	if ("oauth" in entry && !sectionFlag(doc, "oauthEntry")) {
+	if ("oauth" in entry && !sectionFlag(section, "oauthEntry")) {
 		return { error: `server ${name}：oauth 授权入口未启用（mcp.oauthEntry=false，缺省）——保持 B 拒绝语义，0 连接` };
 	}
-	if (entry.type === "sse" && !sectionFlag(doc, "sseAdapter")) {
+	if (entry.type === "sse" && !sectionFlag(section, "sseAdapter")) {
 		return { error: `server ${name}：SSE 兼容适配器未启用（mcp.sseAdapter=false，缺省）——保持 B 拒绝语义，0 连接` };
 	}
 	if (entry.exposure === "codemode") return { error: `server ${name}：exposure=codemode 被 B 批配置层显式禁止（OBS-1；缺省 deferred）` };
@@ -150,47 +151,44 @@ function parseServerSpec(name: string, raw: unknown, doc: Record<string, unknown
 	return { error: `server ${name}：需要 command+args（stdio）或 url（Streamable HTTP）` };
 }
 
-/** 现读 mcp 段（热键：enabled/servers.<n>.enabled 守卫热读；结构变更经会话 retire 重建生效——OBSP-6）。 */
-export function readMcpSection(stateDir: string): McpSection {
+/**
+ * 一次解析同时产出「段视图 + 逐 server 错误」：buildLoadedMcpConfig 此前 readMcpSection 与
+ * mcpServerErrors 各读一遍 config.json（同一次调用里两份全量解析）；这里共享同一次解析结果。
+ * 不做跨调用缓存——配置热生效必须精确（就地同尺寸重写落在同一时钟 tick 时 stat 键不变）。
+ */
+function parseMcpState(stateDir: string): { section: McpSection; errors: Array<{ server: string; error: string }> } {
+	const fallback: McpSection = { enabled: false, maxInFlight: 4, servers: {} };
 	let doc: Record<string, unknown>;
 	try {
 		doc = readConfigJson(stateDir);
 	} catch {
-		return { enabled: false, maxInFlight: 4, servers: {} };
+		return { section: fallback, errors: [] };
 	}
 	const section = doc.mcp;
-	const fallback: McpSection = { enabled: false, maxInFlight: 4, servers: {} };
-	if (!section || typeof section !== "object" || Array.isArray(section)) return fallback;
+	if (!section || typeof section !== "object" || Array.isArray(section)) return { section: fallback, errors: [] };
 	const raw = section as Record<string, unknown>;
 	const maxInFlight = typeof raw.maxInFlight === "number" && Number.isInteger(raw.maxInFlight) && raw.maxInFlight >= 1 && raw.maxInFlight <= 8 ? raw.maxInFlight : 4;
 	const servers: Record<string, McpServerSpec> = {};
+	const errors: Array<{ server: string; error: string }> = [];
 	if (raw.servers && typeof raw.servers === "object" && !Array.isArray(raw.servers)) {
 		for (const [name, entry] of Object.entries(raw.servers as Record<string, unknown>)) {
-			const parsed = parseServerSpec(name, entry, doc);
+			const parsed = parseServerSpec(name, entry, raw);
 			if ("spec" in parsed) servers[name] = parsed.spec;
-			// 非法 server 不进 servers（0 连接）——诊断原因见 buildLoadedMcpConfig 的 errors。
+			else errors.push({ server: name, error: parsed.error });
+			// 非法 server 不进 servers（0 连接）——诊断原因见 errors。
 		}
 	}
-	return { enabled: raw.enabled !== false, maxInFlight, servers };
+	return { section: { enabled: raw.enabled !== false, maxInFlight, servers }, errors };
+}
+
+/** 现读 mcp 段（热键：enabled/servers.<n>.enabled 守卫热读；结构变更经会话 retire 重建生效——OBSP-6）。 */
+export function readMcpSection(stateDir: string): McpSection {
+	return parseMcpState(stateDir).section;
 }
 
 /** 逐 server 语义校验（与 readMcpSection 同规则；供诊断与 errors 明细）。 */
 export function mcpServerErrors(stateDir: string): Array<{ server: string; error: string }> {
-	const errors: Array<{ server: string; error: string }> = [];
-	let doc: Record<string, unknown>;
-	try {
-		doc = readConfigJson(stateDir);
-	} catch {
-		return errors;
-	}
-	const raw = (doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp) ? doc.mcp : {}) as Record<string, unknown>;
-	if (raw.servers && typeof raw.servers === "object" && !Array.isArray(raw.servers)) {
-		for (const [name, entry] of Object.entries(raw.servers as Record<string, unknown>)) {
-			const parsed = parseServerSpec(name, entry, doc);
-			if ("error" in parsed) errors.push({ server: name, error: parsed.error });
-		}
-	}
-	return errors;
+	return parseMcpState(stateDir).errors;
 }
 
 /** SDK LoadedMcpConfig 形状（duck-typed：避免 SDK 类型对测试的强耦合）。 */
@@ -426,7 +424,10 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 			const input = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
 			const plan = planFor(toolName, server, tool, spec, input);
 			const effect = plan.effect;
-			const armedKey = `${toolName}\u0000${digestOf(deps.stateDir, [canonicalArgs(input)])}\u0000${scopeRef}`;
+			// 同一输入的 canonicalArgs + digest 只算一次（armedKey 与下面的 argsDigest 同源；
+			// 大参数下 canonicalArgs 的序列化成本不低）。
+			const inputDigest = digestOf(deps.stateDir, [canonicalArgs(input)]);
+			const armedKey = `${toolName}\u0000${inputDigest}\u0000${scopeRef}`;
 			// 过期重发优先判（保留「批准已超时失效」明示语义；命中条目单独删除后重扫其余）。
 			const stale = armed.get(armedKey);
 			if (stale && stale.expires < now()) {
@@ -446,8 +447,8 @@ export function createMcpGuard(deps: McpGuardDeps): McpGuardHandle {
 				if (!begun.ok) return { block: true, reason: `${begun.receipt.reasonCode ?? begun.receipt.status}：${begun.receipt.summary}` };
 				const binding = deps.invocation.recordApprovalRequested(begun.callId, plan, deps.scope, { allowedScopes: ["once"] });
 				if (!binding) return { block: true, reason: "audit_unavailable：审批申请持久化失败，操作未执行。" };
-				const display = redactText(`${toolName} ${JSON.stringify(input).slice(0, 240)}`);
-				const argsDigest = digestOf(deps.stateDir, [canonicalArgs(input)]);
+				const display = redactText(`${toolName} ${clipJson(input, 240)}`.slice(0, 240));
+				const argsDigest = inputDigest;
 				const ack = await deps.requestApproval({
 					binding,
 					display,

@@ -101,6 +101,10 @@ export function updateConfigJson<T>(
 /**
  * 运行段读取（只读、容错）：段名 → 值；缺失/类型不符返回 fallback。
  * 供配对/放行/skill 提案/模型启用/崩溃遥测的读点使用。
+ *
+ * 注：曾试过按 config.json ino/size/mtimeNs 做段快照缓存（读放大约省 10µs/次），实测在
+ * 「就地同尺寸重写落在同一时钟 tick」时 stat 键不变会读到旧段（mcp 守卫热停用用例实发），
+ * 属正确性倒退，已回退——配置热生效必须精确。
  */
 export function readRuntimeSection<T>(stateDir: string, section: string, fallback: T): T {
 	try {

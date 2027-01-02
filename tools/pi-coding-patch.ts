@@ -21,12 +21,9 @@ export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 /** 统一 diff 上限（02 §4.1）。 */
 export const MAX_PATCH_BYTES = 256 * 1024;
 export type NativeTool = ReturnType<PiSdk["createCodingTools"]>[number];
-/** 工具结果（SDK AgentToolResult 兼容形状：details 必填）。 */
-export type ToolResult = { content: Array<{ type: "text"; text: string }>; details: unknown; isError?: boolean };
-
-export function textResult(text: string, isError = false, details?: unknown): ToolResult {
-	return { content: [{ type: "text" as const, text }], details: details ?? undefined, ...(isError ? { isError: true } : {}) };
-}
+/** 工具结果形状与 textResult 单点在 tools/result.ts（此处 re-export 供既有导入路径使用）。 */
+import { textResult, type ToolResult } from "./result.ts";
+export { textResult, type ToolResult } from "./result.ts";
 
 export function checkedPath(root: string, name: string, allowMissing = false, readRoots: string[] = []): string {
 	if (name.includes("\0") || name.startsWith("~")) throw new Error("请使用工作区内的路径。");

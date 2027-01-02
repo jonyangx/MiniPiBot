@@ -107,7 +107,12 @@ export function adminUserids(config: { stateDir: string; adminUserids: string[] 
  * 一次的判断只关心「是否在里面」，不必构造整表（旧写法每次分配 Set+数组）。
  */
 export function isAdminUserid(config: { stateDir: string; adminUserids: string[] }, userid: string): boolean {
-	return config.adminUserids.includes(userid) || pairedAdmins(config.stateDir).includes(userid);
+	return config.adminUserids.includes(userid) || isPairedAdmin(config.stateDir, userid);
+}
+
+/** 已配对判定（走快照缓存，不复制 admins 数组——每消息/每工具执行都要问一次）。 */
+export function isPairedAdmin(stateDir: string, userid: string): boolean {
+	return pairingsSnapshot(stateDir).admins.includes(userid);
 }
 
 function parsePairings(value: unknown, now: number): Pairings {

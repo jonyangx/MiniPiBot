@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { textResult } from "../../tools/result.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -424,9 +425,6 @@ export async function withPostCodingReview(deps: CodeReviewDeps, result: { statu
 /** /review 与 code_review 共用的用法文案。 */
 export const REVIEW_USAGE = "用法：/review [目标]（空=当前变更；--staged=仅暂存；--base <分支|提交>=差异基线；<提交引用>=指定提交；<文件>=单文件）";
 
-function textResult(text: string) {
-	return { content: [{ type: "text" as const, text }], details: undefined };
-}
 /**
  * code_review 受管工具（BRD-026 R1，privileged 编码面）：主会话模型识别到「评审」意图时调用。
  * 评审本身无文件副作用（只读子会话 + 宿主采集差异），免审批——与 pi_code_agent 同注入面。
