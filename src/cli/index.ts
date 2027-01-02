@@ -29,6 +29,7 @@ const LOADERS = {
 	tmp: (): Promise<LoadedModule> => import("./commands/tmp.ts"),
 	backup: (): Promise<LoadedModule> => import("./commands/backup.ts"),
 	runlog: (): Promise<LoadedModule> => import("./commands/runlog.ts"),
+	review: (): Promise<LoadedModule> => import("./commands/review.ts"),
 	// [修改] LOADERS 增加 trash 加载器（./commands/trash.ts，懒加载不变量同款——轻命令
 	// 零重模块加载）；COMMANDS 表 tmp 域之后注册 trash。purge 默认演练，--yes 才实删
 	// （BR-018）；restore 仅消费 trash.ts 模块（BR-016/017 由模块侧零覆盖语义保证）。
@@ -93,6 +94,7 @@ export const COMMANDS: CliCommand[] = [
 	lazy("ops-state", { name: "approval", summary: "持久审批管理（approval.always + approval.rules）", usage: "approval <list | revoke <序号|rule-id> | clear [--yes]>" }),
 	lazy("ops-state", { name: "task", summary: "工作单查看与离线取消（BRD-005）", usage: "task <list | status [id] | cancel <id>>" }),
 	lazy("tmp", { name: "tmp", summary: "tmp/ 临时目录占用查看与手动清理（BRD-018 F2；clean 与每日 sweeper 同语义）", usage: "tmp <status | clean [--days N] [--yes]>" }),
+	lazy("review", { name: "review", summary: "评审器校准：历史评审回执的契约合规体检（BRD-059 R5，只读）", usage: "review audit [--limit N]" }),
 	lazy("runlog", { name: "runlog", summary: "编码类 run 的事件时间线与重放预演（BRD-059 R1，只读）", usage: "runlog <list [--limit N] | show <runId> [--from N] | replay <runId> [--from N]>" }),
 	lazy("backup", { name: "backup", summary: "备份状态、校验完整性并恢复到新目录", usage: "backup <create [--sessions] [--include-credentials] | list | verify ID | restore ID [--dry-run | --to DIR --yes]> [--dir DIR]" }),
 	lazy("trash", { name: "trash", summary: "删除暂存条目查看/恢复/清除（trash 未启用时提示未启用）", usage: "trash <list [N] | restore <entryId> | purge [--yes]>" }),
