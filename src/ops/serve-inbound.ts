@@ -152,6 +152,8 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			// toLowerCase，每次两条字符串分配）。命令识别与门禁判定共用同一份归一文本。
 			const text = m.text.trim();
 			const lowerText = text.toLowerCase();
+			// 五个宿主命令解析器都只接受 `/` 开头的文本：普通消息一次前缀判定即可全部跳过。
+			const slashCommand = text.startsWith("/");
 			if (/^\/watch(?:\s|$)/i.test(text)) {
 				return await deps.changeWatch?.handleText(m) ?? "变化订阅未接入。";
 			}
@@ -288,7 +290,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			// 关闭态恒等回执「未启用」（BR-005）；恢复冲突零覆盖并逐项明细（BR-017）。
 			// 用例文档：docs/domains/002-reversible-deletion/usecases/003-restore-observability/usecase.md
 			{
-				const trashCommand = parseTrashCommand(m.text);
+				const trashCommand = text.startsWith("/") ? parseTrashCommand(m.text) : null;
 				if (trashCommand) {
 					if (m.isGroup) return `${ICON.warn} /trash 仅单聊管理员可用。`;
 					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可查看/恢复 trash 暂存。`;
@@ -317,7 +319,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			// 看板查看与快捷销项；store 与模型侧 task_panel 同 ownerScope 同一状态机（非法流转
 			// 诚实回执）；忙时同样直答（看板正是要看的东西）。
 			{
-				const todoCommand = parseTodoCommand(m.text);
+				const todoCommand = text.startsWith("/") ? parseTodoCommand(m.text) : undefined;
 				if (todoCommand) {
 					if (m.isGroup) return `${ICON.warn} /todo 仅单聊管理员可用。`;
 					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可查看任务看板。`;
@@ -336,7 +338,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			// （parseTasksCommand / renderTasksOverview / renderTasksDomain）——服务忙时
 			// 同样直答（在途任务正是要看的东西）。
 			{
-				const tasksCommand = parseTasksCommand(m.text);
+				const tasksCommand = text.startsWith("/") ? parseTasksCommand(m.text) : null;
 				if (tasksCommand) {
 					if (m.isGroup) return `${ICON.warn} /tasks 仅单聊管理员可用。`;
 					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可查看在途任务总览。`;
@@ -359,7 +361,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			// status 渲染桥活内存态（事件档/流面/推送目标缺失明示）。
 			// 零模型零队列；桥未启用或通道不可用时如实回执。
 			{
-				const easeCommand = parseEaseCommand(m.text);
+				const easeCommand = text.startsWith("/") ? parseEaseCommand(m.text) : undefined;
 				if (easeCommand) {
 					if (m.isGroup) return `${ICON.warn} /ease 仅单聊管理员可用。`;
 					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可使用 /ease。`;
@@ -372,7 +374,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			// 答复送达后由 afterReply 触发（/update 事务化收口——restart(update=true) 拉起的新
 			// 实例经启动验证才提交事务，重启器失败即回滚）。管理员 = env ∪ pairings.json 并集，
 			// 仅命中系统命令才读配对文件。
-			const systemCommand = parseSystemCommand(m.text);
+			const systemCommand = slashCommand ? parseSystemCommand(m.text) : null;
 			if (systemCommand && !m.isGroup) {
 				if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
 				const admins = adminUserids(config); // 下游 systemCommandReply 需要整表

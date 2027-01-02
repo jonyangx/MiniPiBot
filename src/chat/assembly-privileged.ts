@@ -31,7 +31,7 @@ import { sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createOrcaExecTool } from "../../tools/orca-cli.ts";
 import { createBashTool } from "../../tools/bash.ts";
 import { createCachedExecReviewer, createExecReviewer } from "../../tools/exec-reviewer.ts";
-import { createRunAdoptedSkillTool, createScriptShellTool, executeAdoptedSkill, solidifiedWrapperHint, type AdoptedSkillOptions } from "../../tools/script-shell.ts";
+import { createRunAdoptedSkillTool, createScriptShellTool, executeAdoptedSkill, solidifiedWrapperHint, type AdoptedSkillOptions, type SolidifiedWrapperTarget } from "../../tools/script-shell.ts";
 import { createShellTaskTool, ShellTaskRunner, type ShellTaskStore } from "./shell-task.ts";
 import { type CodingBashGate, type PiCodingInvocation } from "../../tools/pi-coding.ts";
 import { type ExecutionSnapshot, codingEntryGate } from "../../tools/coding-backend.ts";
@@ -388,14 +388,25 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			else tools.push(gated);
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
-			const skillWrapperHint = (script: string) => solidifiedWrapperHint(
+			// 固化解析（每条命令/每个脚本子句都会问一次）：先做技能目录存在性预筛——目录不在时
+			// 下面三条判定必为 null（账本条目缺 installedScript 也返回 null），等价且省掉整份
+			// config 与账本解析（单次实测 ~108µs → 存在性检查）；并在单次 wrapper-hint 内按名去重。
+			const resolveWrapperSkill = (name: string): SolidifiedWrapperTarget | "solidified" | "installed" | null => {
+				if (!fs.existsSync(path.join(config.stateDir, "skills", name))) return null;
+				const resolved = resolveExecutableSkillScriptEntry(config, name);
+				if (resolved?.authorization === "solidified") return { state: "solidified", entry: resolved.entry, skillRoot: resolved.skillRoot };
+				const issue = skillAuthorizationIssue(config, name);
+				if (issue === "package-drift" || issue === "entry-drift") return { state: "drift", issue };
+				return hasInstalledScriptEntry(config, name) ? "installed" : null;
+			};
+			const skillWrapperHint = (script: string) => {
+				const memo = new Map<string, ReturnType<typeof resolveWrapperSkill>>();
+				return solidifiedWrapperHint(
 				script,
 				(name) => {
-					const resolved = resolveExecutableSkillScriptEntry(config, name);
-					if (resolved?.authorization === "solidified") return { state: "solidified", entry: resolved.entry, skillRoot: resolved.skillRoot };
-					const issue = skillAuthorizationIssue(config, name);
-					if (issue === "package-drift" || issue === "entry-drift") return { state: "drift", issue };
-					return hasInstalledScriptEntry(config, name) ? "installed" : null;
+					let hit = memo.get(name);
+					if (hit === undefined) { hit = resolveWrapperSkill(name); memo.set(name, hit); }
+					return hit;
 				},
 				(bin) => {
 					const target = listSolidifiedSkills(config).find(
@@ -403,7 +414,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					);
 					return target ? target.name : null;
 				},
-			);
+				);
+			};
 			// 固定入口及三个 shell 工具共用授权复查、参数校验、执行和验收。
 			const skillOptions: AdoptedSkillOptions<SkillVersion> = {
 				tmpDir: config.tmpDir,

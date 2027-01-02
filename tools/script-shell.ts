@@ -49,8 +49,10 @@ export function classifyScript(
 ): ScriptVerdict {
 	const text = normalizeScriptNewlines(script).trim();
 	if (!text || text.length > MAX_SCRIPT_CHARS) return "reject";
-	if (matchesHardDeny(text, opts.hardDeny ?? [], platform)) return "reject-harddeny";
-	if (matchesSensitive(text, opts.sensitivePatterns ?? [], platform)) return "reject-sensitive";
+	// 小写只算一次：硬拒候选与敏感匹配共用（脚本上限 16KB，此前各算一遍）。
+	const lowered = text.toLowerCase();
+	if (matchesHardDeny(text, opts.hardDeny ?? [], platform, lowered)) return "reject-harddeny";
+	if (matchesSensitive(text, opts.sensitivePatterns ?? [], platform, lowered)) return "reject-sensitive";
 	return "run";
 }
 
