@@ -151,14 +151,24 @@ export function matchesSensitive(command: string, patterns: string[], platform: 
 function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<string> {
 	const candidates = new Set<string>();
 	// 按空白与 shell 分隔符/子 shell 符切词（防脚本/编码通道中 `echo;reboot`、`$(shutdown)` 等粘连绕过）。
-	for (const w of command.trim().split(/[\s;|&()$`]+/)) {
+	// 整串小写一次，替代逐词 toLowerCase（长脚本上是数千次重复分配；小写化不会引入分隔符，
+	// 故「先整串小写再切」与「先切再逐词小写」结果逐字一致）。
+	for (const w of command.trim().toLowerCase().split(/[\s;|&()$`]+/)) {
 		// 2026-12-26 实发缺口修复：shell 引号是语法不是词的一部分——剥首尾引号，使
 		// `bash -c "mkfs.ext4 …"` 的硬拒词与裸词同口径（此前带引号候选从全文扫描逃逸，可经审批放行）。
-		const word = w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "");
+		// 仅在含引号时走 replace（绝大多数词不含）。
+		const word = w.includes('"') || w.includes("'") ? w.replace(/^["']+/, "").replace(/["']+$/, "") : w;
 		if (!word) continue;
 		candidates.add(word);
-		const base = platform === "windows" ? win32Basename(word) : word.split("/").pop();
-		if (base) candidates.add(base);
+		// basename 取最后一段：免去 split("/") 的数组分配（"a/" → "" 语义与 split.pop() 一致）。
+		if (platform === "windows") {
+			const base = win32Basename(word);
+			if (base) candidates.add(base);
+		} else {
+			const slash = word.lastIndexOf("/");
+			const base = slash >= 0 ? word.slice(slash + 1) : word;
+			if (base) candidates.add(base);
+		}
 	}
 	return candidates;
 }
@@ -168,17 +178,34 @@ function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<
  * 按命令段切分并规整 token（剥引号 + 首词取 basename），在每段任意起始位置滑动窗口匹配多词序列
  * （支持 `sudo /usr/sbin/diskutil eraseDisk …` 等包装前缀；末尾 `*` 为末词前缀通配）。
  */
-function matchMultiWordHardDeny(command: string, pat: string, platform: ClassifierPlatform): string | undefined {
+/** 多词硬拒的分段视图（命令分段 + 段内 token 归一化）——按调用构造一次，供所有多词模式共享。 */
+interface HardDenySegments {
+	segments: Array<{ raw: string[]; norm: string[] }>;
+}
+
+function hardDenySegments(command: string, platform: ClassifierPlatform): HardDenySegments {
+	const segments: Array<{ raw: string[]; norm: string[] }> = [];
+	for (const seg of command.split(/[;\n|&()`]+/)) {
+		const raw = seg.trim().split(/\s+/).map((w) => w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "")).filter(Boolean);
+		if (!raw.length) continue;
+		const norm = raw.map((tok) => (platform === "windows" ? win32Basename(tok) : tok.split("/").pop()) || tok);
+		segments.push({ raw, norm });
+	}
+	return { segments };
+}
+
+/**
+ * 多词硬拒模式匹配。`view` 为同一次 describeHardDenyHit 调用内共享的分段视图——旧实现对每个
+ * 多词模式都重切整个命令并逐词归一化（O(模式数 × 命令长度)），长脚本上按模式数成倍放大。
+ */
+function matchMultiWordHardDeny(view: HardDenySegments, pat: string): string | undefined {
 	const patWords = pat.split(/\s+/).filter(Boolean);
 	if (patWords.length < 2) return undefined;
 	const lastPat = patWords[patWords.length - 1]!;
 	const wildcard = lastPat.endsWith("*");
 	const lastPrefix = wildcard ? lastPat.slice(0, -1) : lastPat;
-	const segments = command.split(/[;\n|&()`]+/);
-	for (const seg of segments) {
-		const rawTokens = seg.trim().split(/\s+/).map((w) => w.toLowerCase().replace(/^["']+/, "").replace(/["']+$/, "")).filter(Boolean);
+	for (const { raw: rawTokens, norm: normTokens } of view.segments) {
 		if (rawTokens.length < patWords.length) continue;
-		const normTokens = rawTokens.map((tok) => (platform === "windows" ? win32Basename(tok) : tok.split("/").pop()) || tok);
 		for (let i = 0; i <= normTokens.length - patWords.length; i++) {
 			let ok = true;
 			for (let j = 0; j < patWords.length - 1; j++) {
@@ -207,34 +234,76 @@ export function matchesHardDeny(command: string, patterns: string[], platform: C
 export function describeHardDenyHit(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): { word: string } | undefined {
 	const candidates = hardDenyCandidates(command, platform);
 	if (candidates.size === 0) return undefined;
+	let view: HardDenySegments | undefined; // 多词模式共享的分段视图（仅在有此类模式时才构造）
 	for (const p of patterns) {
 		const pat = p.trim().toLowerCase();
 		if (!pat) continue;
 		if (/\s/.test(pat)) {
-			const hit = matchMultiWordHardDeny(command, pat, platform);
+			view ??= hardDenySegments(command, platform);
+			const hit = matchMultiWordHardDeny(view, pat);
 			if (hit) return { word: hit };
 			continue;
 		}
-		for (const c of candidates) {
-			if (pat.endsWith("*") ? c.startsWith(pat.slice(0, -1)) : c === pat) return { word: c };
+		if (pat.endsWith("*")) {
+			// 通配前缀在模式级算一次（旧实现在候选循环内每词重算 pat.slice）
+			const prefix = pat.slice(0, -1);
+			for (const c of candidates) if (c.startsWith(prefix)) return { word: c };
+			continue;
 		}
+		// 精确匹配走 Set 查找（旧实现线性扫全部候选）：命中值与「首个等值候选」逐字相同
+		if (candidates.has(pat)) return { word: pat };
 	}
 	return undefined;
 }
 
 /** 相对路径穿越：任一 token 的路径段含 ".."（a..b 不算）。白名单内也不放行。
  * windows：按 `\` `/` 双分隔符切段；驱动器前缀/UNC 属绝对路径 token，段内 `..` 同样拒。 */
+/** JS `\s` 等价的字符判定（与 split(/\s+/) 同口径）：逐字符扫描时使用，避免逐字符正则。 */
+function isJsSpaceCode(c: number): boolean {
+	return c === 32 || (c >= 9 && c <= 13) || c === 0x00a0 || c === 0x1680
+		|| (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f
+		|| c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
 export function containsParentDir(command: string, platform: ClassifierPlatform = "posix"): boolean {
-	return command.trim().split(/\s+/).some((tok) =>
-		platform === "windows" ? tok.split(/[\\/]/).includes("..") : tok.split("/").includes(".."),
-	);
+	// 逐字符扫描替代「split 全串 + 逐 token split 路径段」：命令 ≤4KB 时省下数千个临时字符串，
+	// 语义与 `token.split(sep).includes("..")` 逐位一致（段边界 = 空白 ∪ 路径分隔符；段恰为 ".."）。
+	const windows = platform === "windows";
+	const len = command.length;
+	let start = 0;
+	for (let i = 0; i <= len; i++) {
+		const atEnd = i === len;
+		const c = atEnd ? 32 : command.charCodeAt(i);
+		const boundary = atEnd || isJsSpaceCode(c) || c === 0x2f /* / */ || (windows && c === 0x5c) /* \ */;
+		if (!boundary) continue;
+		if (i - start === 2 && command.charCodeAt(start) === 0x2e && command.charCodeAt(start + 1) === 0x2e) return true;
+		start = i + 1;
+	}
+	return false;
 }
 
 /** 裸 `~` / `~/...`（win32 含 `~\...`）token 检测：argv 直跑工具不会展开波浪号。 */
 export function hasTildePath(command: string, platform: ClassifierPlatform = "posix"): boolean {
-	return command.trim().split(/\s+/).some((tok) =>
-		tok === "~" || tok.startsWith("~/") || (platform === "windows" && tok.startsWith("~\\")),
-	);
+	// 同款免分配扫描：token 边界 = 空白；判定 tok === "~" 或 tok 以 "~/"（win32 另含 "~\\"）开头。
+	const windows = platform === "windows";
+	const len = command.length;
+	let start = -1;
+	for (let i = 0; i <= len; i++) {
+		const atEnd = i === len;
+		const c = atEnd ? 32 : command.charCodeAt(i);
+		const space = atEnd || isJsSpaceCode(c);
+		if (!space) {
+			if (start < 0) start = i;
+			continue;
+		}
+		if (start >= 0) {
+			const size = i - start;
+			if (size === 1 && command.charCodeAt(start) === 0x7e /* ~ */) return true;
+			if (size >= 2 && command.charCodeAt(start) === 0x7e && (command.charCodeAt(start + 1) === 0x2f || (windows && command.charCodeAt(start + 1) === 0x5c))) return true;
+			start = -1;
+		}
+	}
+	return false;
 }
 
 /** 接受文件路径参数的只读命令（用于绝对路径目录边界校验；ps/df/systemctl 等系统信息命令不在内）。 */

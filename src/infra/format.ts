@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+
 /**
  * 展示/摘要层的共用小工具单点。
  *
@@ -28,4 +29,15 @@ export function sha256Of(data: Buffer | string): string {
 export function clipJson(value: unknown, maxStringChars = 300): string {
 	return JSON.stringify(value, (_key, v: unknown) =>
 		typeof v === "string" && v.length > maxStringChars ? `${v.slice(0, maxStringChars)}…` : v);
+}
+
+/**
+ * 回退到 buf 第 end 字节之前的完整 UTF-8 码点边界，避免截出残缺多字节序列。
+ * 此前 logger（每条日志截断）与 tool-results（产物预览截断）各存一份同码实现。
+ */
+export function snapToCodePointStart(buf: Buffer, end: number): number {
+	let p = Math.min(end, buf.length);
+	// 不变量：p 恒在 [0, buf.length] 内，buf[p] 不可能 undefined；?? 0 与原位运算对 undefined 的 JS 求值（undefined→NaN→0）逐位一致。
+	while (p > 0 && ((buf[p] ?? 0) & 0xc0) === 0x80) p--;
+	return p;
 }

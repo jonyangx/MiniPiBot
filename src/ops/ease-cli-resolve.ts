@@ -15,6 +15,7 @@
  * 只读探测（accessSync X_OK），绝不执行候选二进制。
  */
 import fs from "node:fs";
+import { probeExecutable } from "../infra/platform.ts";
 import path from "node:path";
 
 export interface EaseBinResolution {
@@ -36,20 +37,6 @@ export function resetEaseBinCache(): void {
 	cached = undefined;
 }
 
-function probeExecutable(candidate: string): { ok: true } | { ok: false; error: string } {
-	try {
-		const stat = fs.lstatSync(candidate);
-		if (stat.isSymbolicLink()) {
-			try { fs.statSync(candidate); }
-			catch (err) { return { ok: false, error: `死链（目标不存在：${(err as Error).message.split(" ")[0] ?? "ENOENT"}）` }; }
-		}
-		fs.accessSync(candidate, fs.constants.X_OK);
-		return { ok: true };
-	} catch (err) {
-		const e = err as NodeJS.ErrnoException;
-		return { ok: false, error: e.code === "ENOENT" ? "不存在" : e.code === "EACCES" ? "无执行权限" : (e.message ?? "不可用").slice(0, 60) };
-	}
-}
 
 /** PATH 扫描（裸名候选；无目录成分才扫 PATH）。 */
 function probePathNames(nm: string): Array<{ candidate: string; error?: string }> {

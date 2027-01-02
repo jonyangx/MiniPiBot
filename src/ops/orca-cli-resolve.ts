@@ -20,7 +20,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { platformId } from "../infra/platform.ts";
+import { platformId, probeExecutable } from "../infra/platform.ts";
 
 /** 探测结果：命中候选（供 spawn 的 bin 形态）或失败详情（供修复指引）。 */
 export interface OrcaBinResolution {
@@ -47,21 +47,6 @@ export function resetOrcaBinCache(): void {
 	cached = undefined;
 }
 
-function probeExecutable(candidate: string): { ok: true } | { ok: false; error: string } {
-	try {
-		// 死链 symlink：existsSync 跟随链接（ENOENT → 不存在）；lstat 识别断链本体。
-		const stat = fs.lstatSync(candidate);
-		if (stat.isSymbolicLink()) {
-			try { fs.statSync(candidate); }
-			catch (err) { return { ok: false, error: `死链（目标不存在：${(err as Error).message.split(" ")[0] ?? "ENOENT"}）` }; }
-		}
-		fs.accessSync(candidate, fs.constants.X_OK);
-		return { ok: true };
-	} catch (err) {
-		const e = err as NodeJS.ErrnoException;
-		return { ok: false, error: e.code === "ENOENT" ? "不存在" : e.code === "EACCES" ? "无执行权限" : (e.message ?? "不可用").slice(0, 60) };
-	}
-}
 
 /** PATH 扫描（裸名候选；无目录成分才扫 PATH）。 */
 function probePathNames(nm: string, pathEnvRaw: string | undefined): Array<{ candidate: string; error?: string }> {

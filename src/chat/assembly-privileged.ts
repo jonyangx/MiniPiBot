@@ -10,6 +10,7 @@
  * 经 assembly.ts 转口 re-export。依赖单向：assembly → 本文件；信任档位判断
  * （trustFor/chatToolsFor）单点仍在 assembly.ts，本文件只消费档位结果，不复制判断逻辑。
  */
+import { safeWorkspaceRoots } from "../infra/workspaces.ts";
 import { readableError } from "../infra/error-message.ts";
 import { textResult } from "../../tools/result.ts";
 import fs from "node:fs";
@@ -59,12 +60,7 @@ import { mediaReadiness, effectiveMediaConfig, resolveImagesMediaProvider, defau
 import { connectorsReadiness, readConnectorsSection } from "../../tools/connectors.ts";
 import { MessageAgentRegistry, createMessageAgentTool, readPlatformConfig } from "./platform.ts";
 import { createReadDocumentTool, createPackArchiveTool, type DocToolOptions } from "../../tools/doc-read.ts";
-import { workspaceRoots, type CodingWorkspace } from "../infra/workspaces.ts";
-
-function safeWorkspaceRoots(stateDir: string): string[] {
-	try { return workspaceRoots(stateDir); }
-	catch { return []; }
-}
+import type { CodingWorkspace } from "../infra/workspaces.ts";
 
 /**
  * privileged 注入块实际引用的 opts 字段结构子集（createChatResource 完整 opts 结构兼容传入；
