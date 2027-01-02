@@ -7,15 +7,25 @@
  *   连接  = readiness/readXxx 缺省 false（零连接零凭据加载）；
  *   进程  = 适配器无进程创建面（browser/desktop/远端为远端承载——Pi 侧零进程；T1 离线启动进程观测佐证）；
  *   投递  = delivery ledger 空 + panel 无到期 + cron provider 无注册（缺省无投递源）。
- * 同时如实登记：**启用态正向声明断言缺失**（chatToolsFor/admin 投影未含 C 族——BUG-TAF-4，
+ * 同时如实登记：**启用态正向断言缺失**（chatToolsFor/admin 投影未含 C 族——BUG-TAF-4，
  * 见 04 报告 §13；生产模型可见性由 createChatResource 接线承载，e2e 确认为 TA-F 兜底）。
+ *
+ * BUG-TAF-4 收口（GATE3 放行条件 RC-1 第二路线「装配级正向断言」，测试 3）：原红测断言
+ * 「启用态 chatToolsFor/admin 投影含 C 族」，合并定案维持投影不动（C 族可见性由
+ * createChatResource 装配承载）；其后 P2 token 效率设计进一步把六族定为 deferred
+ * （注册不声明、tool_search 检索激活——AGENTS.md 现行契约），直接声明契约被 P2 取代。
+ * 故测试 3 改为真 SDK 装配正向断言：启用 C 族 → 六族注册进 privileged 会话
+ * （exposure=deferred）＋默认不声明（P2）＋检索激活路径真实可达（tool_search 命中 →
+ * activeNames 收录）。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { buildChatToolset, chatToolsFor } from "../../src/chat/assembly.ts";
+import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { buildChatToolset, chatToolsFor, createChatResource } from "../../src/chat/assembly.ts";
+import { createBotRuntime } from "../../src/agent/session.ts";
 import { readBrowserConfig, browserReadiness } from "../../tools/browser-adapter.ts";
 import { readDesktopConfig, desktopReadiness } from "../../tools/desktop-adapter.ts";
 import { readRemoteConfig, remoteReadiness } from "../../tools/remote-backend.ts";
@@ -73,28 +83,64 @@ test("QA-1 缺省进程维度：六族适配器无进程创建面（装配 readi
 	}
 });
 
-/** 启用态正向断言（QA-1 现状核实——BUG-TAF-4 证据）：chatToolsFor/admin 投影在启用态仍不含 C 族
- * （生产模型可见性由 createChatResource 接线承载——装配级正向断言缺失，列 GATE3 关注）。
- * 【合并处置 2026-12】此为 feature 分支终提交刻意保留的红测（BUG-TAF-4 证据）：合并定案维持
- * chatToolsFor 投影不动（C 族可见性由 createChatResource 装配承载，改投影需给 chatToolsFor
- * 引入 config/readiness 依赖，属架构级改动），故 skip 留证、不删——修复时移除 skip 即验收。 */
-test("QA-1 现状核实（BUG-TAF-4 证据）：启用态 chatToolsFor/admin 投影不含 C 族工具", { skip: "BUG-TAF-4 已知不一致（红测保留自 feature 分支）：chatToolsFor 投影不含 C 族工具，生产可见性由 createChatResource 承载" }, () => {
+/** 启用态正向断言（BUG-TAF-4 收口——RC-1 第二路线「装配级正向断言」）：真 SDK 装配下启用 C 族 →
+ * 六族工具注册进 privileged 会话（exposure=deferred——P2 低频宽化：默认不声明、tool_search 检索
+ * 激活后同会话可用），检索激活路径真实可达（tool_search 命中 → activeNames 收录）。
+ * 越权方向（群聊/普通单聊/缺省态）由本文件测试 1/2 与 batch-assembly C 矩阵钉死；
+ * 未启用 media 的 readiness 门 0 注册由 e2e.test.ts 角色键用例钉死。 */
+test("QA-1 启用态正向断言（BUG-TAF-4 收口）：启用 C 族 → 真 SDK 会话注册六族（deferred）+ tool_search 激活可达", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-taf3-enable-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(path.join(dir, "models.json"), JSON.stringify({
+		providers: { minimax: { baseUrl: "https://api.minimaxi.com/v1", api: "openai-completions", apiKey: "$MINIMAX_API_KEY", models: [
+			{ id: "MiniMax-H3-Image", input: ["text", "image"] },
+		] } },
+	}));
+	// 六族 readiness/能力门全开：browser（browser+browser_vault 两工具）、desktop、media（计费门
+	// media.enabled + imageGen 角色键）、connectors、message_agent（a2aAgents 非空——a2a_call 同源边界）。
+	writeConfigJson(dir, {
+		browser: { enabled: true, endpoint: "wss://browser.internal", allowOrigins: ["example.com"] },
+		desktop: { enabled: true, endpoint: "http://desktop.internal" },
+		media: { enabled: true },
+		connectors: { servers: { crm: { url: "https://crm.internal", auth: "header", grantPolicy: "user" } } },
+	});
+	const config = fakeConfig(dir);
+	config.imageGenModel = "minimax/MiniMax-H3-Image";
+	config.a2aAgents = [{ name: "ops", baseUrl: "https://ops.internal" }];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const resource = await createChatResource(config, runtime, {
+		key: "taf3:u:admin", meta: { fromUserid: "admin", isGroup: false }, trust: "admin", toolset,
+	});
 	try {
-		writeConfigJson(dir, {
-			browser: { enabled: true, endpoint: "wss://browser.internal" },
-			media: { enabled: true },
-			connectors: { servers: { crm: { url: "https://crm.internal", auth: "header", grantPolicy: "user" } } },
-		});
-		const config = fakeConfig(dir);
-		const admin = chatToolsFor({ isGroup: false, fromUserid: "u1" }, buildChatToolset(config), "admin").map((tool) => tool.name);
-		const cDeclared = admin.filter((name) => C_TOOL_NAMES.includes(name));
-		assert.deepEqual(
-			cDeclared,
-			C_TOOL_NAMES,
-			"BUG-TAF-4 修复验收：启用态 chatToolsFor/admin 投影应含 C 族工具（当前实现未接线——生产可见性由 createChatResource 承载，投影面不一致）",
-		);
+		const session = resource.session as AgentSession;
+		const all = session.getAllTools();
+		// 正向①：六族工具注册进真会话（exposure=deferred——P2 注册不声明）。
+		for (const name of C_TOOL_NAMES) {
+			const tool = all.find((candidate) => candidate.name === name);
+			assert.ok(tool, `启用态应注册 ${name}: ${all.map((x) => x.name).join(",")}`);
+			assert.equal(tool!.exposure, "deferred", `${name} 应为 deferred（P2 低频宽化）`);
+		}
+		// 正向②：默认声明集合不含六族（P2 deferred 语义——重 schema 不占默认声明面）。
+		const active = session.getActiveToolNames();
+		for (const name of C_TOOL_NAMES) {
+			assert.ok(!active.includes(name), `${name} 默认不声明（deferred 语义）`);
+		}
+		// 正向③：检索激活路径真实可达——tool_search 命中后 activeNames 收录（模型可见、可调用）。
+		type StubTool = { name: string; execute: (toolCallId: string, params: unknown) => Promise<unknown> };
+		const tools = (): StubTool[] => (session.agent.state.tools as ToolDefinition[]).map((tool) => ({ name: tool.name, execute: tool.execute.bind(tool) as StubTool["execute"] }));
+		const search = tools().find((tool) => tool.name === "tool_search");
+		assert.ok(search, "privileged 会话应挂载 tool_search");
+		for (const query of ["browser", "desktop", "media", "connectors", "message_agent"]) {
+			await search!.execute("search", { query, limit: 6 });
+		}
+		const activated = session.getActiveToolNames();
+		for (const name of C_TOOL_NAMES) {
+			assert.ok(activated.includes(name), `tool_search 激活后 ${name} 应可见: ${activated.join(",")}`);
+		}
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		resource.detach?.();
+		await resource.session.dispose();
+		resource.shutdown?.();
 	}
 });
