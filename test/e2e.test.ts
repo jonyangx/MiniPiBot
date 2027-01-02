@@ -463,7 +463,8 @@ test("e2e: 自我进化注入——SOUL+时间+纠错规则+能力自述进系�
 		assert.ok(prompt.includes("回复用中文"), "纠错规则注入");
 		assert.ok(prompt.includes("能力自述"), "能力自述注入");
 		assert.ok(prompt.includes("memory_read"), "能力自述列出实际工具");
-		assert.ok(prompt.includes("没有执行/联网工具"), "能力自述含边界声明");
+		// 无工具会话的边界声明由 CAPABILITY_HINT 单点承载（能力自述不再复述同一句）。
+		assert.ok(prompt.includes("没有联网与执行工具"), "无工具会话应含能力边界声明（CAPABILITY_HINT 载体）");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 	// 4) attach 自动提取（fake session + cadence=1）
 	config.correctionTurns = 1;

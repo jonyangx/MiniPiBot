@@ -62,7 +62,7 @@ export function spillResult(opts: { stateDir: string; tool: string; output: stri
  * 溢出路径上输出动辄 100K+ 字符，split 只为取长度会实例化上万个字符串；
  * 这里对不可变原串 indexOf 递进扫描，不分配中间数组。
  */
-function countLines(text: string): number {
+export function countLines(text: string): number {
 	let lines = 1;
 	let idx = text.indexOf("\n");
 	while (idx !== -1) {

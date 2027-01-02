@@ -2,7 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import type { BotModel } from "../agent/session.ts";
 import { channelTag, ICON } from "./ui.ts";
 import { THINKING_LEVELS, type AppConfig, type ThinkingLevelValue } from "../config/config.ts";
-import { createPendingPairing, pairedAdmins } from "../config/pairing.ts";
+import { createPendingPairing, isAdminUserid } from "../config/pairing.ts";
 import type { SkillReflection } from "./skill-reflection.ts";
 import { diagnoseNoScriptEntry, solidifyInstalledSkill } from "./skill-reflection.ts";
 import { installSkill } from "./skill-install.ts";
@@ -358,7 +358,7 @@ export function pairingCommand(config: AppConfig): BotCommand {
 			const userid = ctx.fromUserid;
 			if (!userid) return `${ICON.warn} 无法识别发送者，请稍后重试。`;
 			// 已是管理员（env ∪ 已配对）直接告知，不生成新码。
-			if (config.adminUserids.includes(userid) || pairedAdmins(config.stateDir).includes(userid)) {
+			if (isAdminUserid(config, userid)) {
 				return `${ICON.ok} 你已是管理员，无需配对。`;
 			}
 			const { code, expiresAt } = createPendingPairing(config.stateDir, userid);

@@ -34,7 +34,7 @@ import { ActiveCodingTracker, formatCodingElapsed, startCodingWatcher } from "..
 import { ensureSoul } from "../chat/soul.ts";
 import { toolAssemblyFor } from "../chat/tool-assembly.ts";
 import { loadConfig, type AppConfig } from "../config/config.ts";
-import { pairedAdmins } from "../config/pairing.ts";
+import { adminUserids } from "../config/pairing.ts";
 import type { GatewayHandle } from "../gateway/index.ts";
 import { cgroupCurrentSampler } from "../infra/cgroup.ts";
 import { recordDiagnostic, setDiagnosticSink } from "../infra/diagnostics.ts";
@@ -255,7 +255,7 @@ export async function serveMain(updateStateDir?: string): Promise<void> {
 		},
 	});
 	const adminBroadcast = async (text: string) => {
-		const admins = [...new Set([...config.adminUserids, ...pairedAdmins(config.stateDir)])];
+		const admins = adminUserids(config);
 		if (client && admins.length) {
 			for (const userid of admins) await client.pushMarkdown(userid, text).catch(() => undefined);
 		} else {
