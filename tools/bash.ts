@@ -42,8 +42,21 @@ function win32Basename(word: string): string {
  * O(段数×长度) 时间（评审实测：旧 "*"→".*" 翻译在 2 通配 × 4KB 不匹配输入上阻塞
  * 事件循环 ~36s）。语义与旧翻译一致：* 匹配任意字符序列（含空），其余按字面匹配。
  */
-export function globMatch(pattern: string, text: string): boolean {
+const GLOB_SEG_CACHE = new Map<string, string[]>();
+const GLOB_SEG_CACHE_MAX = 128;
+
+/** 允许清单模式的段切分（纯函数、模式集合很小）：每命令 4 个模式不再各切一次。 */
+function globSegments(pattern: string): string[] {
+	const hit = GLOB_SEG_CACHE.get(pattern);
+	if (hit) return hit;
 	const segs = pattern.split("*");
+	if (GLOB_SEG_CACHE.size >= GLOB_SEG_CACHE_MAX) GLOB_SEG_CACHE.clear();
+	GLOB_SEG_CACHE.set(pattern, segs);
+	return segs;
+}
+
+export function globMatch(pattern: string, text: string): boolean {
+	const segs = globSegments(pattern);
 	if (segs.length === 1) return text === segs[0];
 	let pos = 0;
 	const first = segs[0] ?? "";
@@ -69,10 +82,17 @@ export function globMatch(pattern: string, text: string): boolean {
  * Allowlist pattern → anchored match. "*" matches any run of characters,
  * everything else is matched literally after whitespace collapsing.
  */
-export function matchesAllowlist(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
-	const cmd = command.trim().replace(/\s+/g, " ");
+export function matchesAllowlist(
+	command: string,
+	patterns: string[],
+	platform: ClassifierPlatform = "posix",
+	/** classifyCommand 已算好的归一串（省略则自行归一——对外语义不变）。 */
+	normalized?: string,
+): boolean {
+	const cmd = normalized ?? command.trim().replace(/\s+/g, " ");
 	// 禁止 shell 控制字符，即使模式含通配符也不能放行链式/替换命令（按平台元字符集）。
-	if (cmd === "" || hasShellMetachar(command, platform)) return false;
+	// 调用方已判定过元字符时（normalized 由 classifyCommand 传入，其前置分支已 reject）可跳过重扫。
+	if (cmd === "" || (normalized === undefined && hasShellMetachar(command, platform))) return false;
 	return patterns.some((p) => globMatch(p.trim().replace(/\s+/g, " "), cmd));
 }
 
@@ -128,8 +148,14 @@ export function describeSensitiveHit(
 
 /** 敏感目标子串命中（大小写不敏感）。fail-closed：".env" 也命中 ".env.example"；
  * dotfile 模式不命中嵌在标识符里的 API 子串（os.environ），见 sensitiveHit。 */
-export function matchesSensitive(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
-	const cmd = command.toLowerCase();
+export function matchesSensitive(
+	command: string,
+	patterns: string[],
+	platform: ClassifierPlatform = "posix",
+	/** 调用方已小写的命令（省略则自行小写；结果逐字节一致）。 */
+	lowered?: string,
+): boolean {
+	const cmd = lowered ?? command.toLowerCase();
 	if (platform !== "windows") return patterns.some((p) => p !== "" && sensitiveHit(cmd, p.toLowerCase()));
 	// windows：`/` 与 `\` 等效——原串 ∪ 分隔符归一串双查，模式同步归一
 	const normalized = cmd.replace(/\//g, "\\");
@@ -148,12 +174,12 @@ export function matchesSensitive(command: string, patterns: string[], platform: 
  * 多调用二进制（busybox mkfs.ext4 → mkfs.ext4 本身就是 argv 词）。
  */
 /** 硬拒候选集（argv 全词 + basename）单点构造——matchesHardDeny 与 describeHardDenyHit 共用，勿复制。 */
-function hardDenyCandidates(command: string, platform: ClassifierPlatform): Set<string> {
+function hardDenyCandidates(command: string, platform: ClassifierPlatform, lowered?: string): Set<string> {
 	const candidates = new Set<string>();
 	// 按空白与 shell 分隔符/子 shell 符切词（防脚本/编码通道中 `echo;reboot`、`$(shutdown)` 等粘连绕过）。
 	// 整串小写一次，替代逐词 toLowerCase（长脚本上是数千次重复分配；小写化不会引入分隔符，
 	// 故「先整串小写再切」与「先切再逐词小写」结果逐字一致）。
-	for (const w of command.trim().toLowerCase().split(/[\s;|&()$`]+/)) {
+	for (const w of (lowered ?? command.toLowerCase()).trim().split(/[\s;|&()$`]+/)) {
 		// 2026-12-26 实发缺口修复：shell 引号是语法不是词的一部分——剥首尾引号，使
 		// `bash -c "mkfs.ext4 …"` 的硬拒词与裸词同口径（此前带引号候选从全文扫描逃逸，可经审批放行）。
 		// 仅在含引号时走 replace（绝大多数词不含）。
@@ -223,16 +249,28 @@ function matchMultiWordHardDeny(view: HardDenySegments, pat: string): string | u
 	return undefined;
 }
 
-export function matchesHardDeny(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): boolean {
-	return describeHardDenyHit(command, patterns, platform) !== undefined;
+export function matchesHardDeny(
+	command: string,
+	patterns: string[],
+	platform: ClassifierPlatform = "posix",
+	/** 调用方已小写的命令（省略则自行小写；结果逐字节一致）。 */
+	lowered?: string,
+): boolean {
+	return describeHardDenyHit(command, patterns, platform, lowered) !== undefined;
 }
 
 /**
  * B2（2026-12-22 运行编号 6ceab423 实发）：硬拒命中的判据披露——首个命中 pattern 命中的
  * argv 全词/basename 或多词短语。候选集构造与 matchesHardDeny 完全同源：返回非 undefined ⟺ matchesHardDeny 为 true。
  */
-export function describeHardDenyHit(command: string, patterns: string[], platform: ClassifierPlatform = "posix"): { word: string } | undefined {
-	const candidates = hardDenyCandidates(command, platform);
+export function describeHardDenyHit(
+	command: string,
+	patterns: string[],
+	platform: ClassifierPlatform = "posix",
+	lowered?: string,
+): { word: string } | undefined {
+	if (patterns.length === 0) return undefined; // 空清单：不建候选集（长脚本上白扫一遍）
+	const candidates = hardDenyCandidates(command, platform, lowered);
 	if (candidates.size === 0) return undefined;
 	let view: HardDenySegments | undefined; // 多词模式共享的分段视图（仅在有此类模式时才构造）
 	for (const p of patterns) {
@@ -488,8 +526,13 @@ const WIN_READ_ONLY_TOKEN_GUARDS = new Map<string, (tokens: string[]) => boolean
 
 /** 内置只读判定：head 取 basename（/bin/ls ≡ ls）；大小写不敏感。
  * BRD-013 R3：windows 在通用清单之上 ∪ 平台专属清单（清单只增不减），head 同样剥路径与可执行后缀。 */
-export function matchesReadOnly(command: string, platform: ClassifierPlatform = "posix"): boolean {
-	const argv = command.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+export function matchesReadOnly(
+	command: string,
+	platform: ClassifierPlatform = "posix",
+	/** classifyCommand 已算好的归一串（省略则自行归一——对外语义不变）。 */
+	normalized?: string,
+): boolean {
+	const argv = (normalized ?? command.trim().replace(/\s+/g, " ")).split(" ").filter(Boolean);
 	let head = (argv[0] ?? "").split(platform === "windows" ? /[\\/]/ : "/").pop()?.toLowerCase() ?? "";
 	if (platform === "windows" && WIN_EXE_SUFFIX.test(head)) head = head.slice(0, -4);
 	if (!head) return false;
@@ -613,10 +656,10 @@ export function classifyCommand(
 	if (matchesHardDeny(cmd, opts.hardDeny ?? [], platform)) return "reject-harddeny";
 	if (matchesSensitive(cmd, opts.sensitivePatterns ?? [], platform)) return "reject-sensitive";
 	if (containsParentDir(cmd, platform)) return "reject";
-	if (matchesAllowlist(platform === "windows" ? cmd : command, opts.allowlist, platform)) return "run";
+	if (matchesAllowlist(platform === "windows" ? cmd : command, opts.allowlist, platform, platform === "windows" ? undefined : cmd)) return "run";
 	// R5 内置只读放行（BRD-001）：ls/cat/grep 等无副作用诊断命令免审免卡，
 	// 在白名单与 reviewer/审批之前直接放行；敏感/硬拒/穿越已在上方先行拦截。
-	if (opts.allowReadOnly !== false && matchesReadOnly(cmd, platform)) return "run";
+	if (opts.allowReadOnly !== false && matchesReadOnly(cmd, platform, cmd)) return "run";
 	// 审批模式：白名单外命令不直接拒绝，转交审批层（敏感/硬拒/元字符已在上方先行拦截，不可批）。
 	return opts.needsApproval ? "needs-approval" : "reject";
 }
