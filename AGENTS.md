@@ -113,7 +113,9 @@ const { session } = await createAgentSession();
   （id/goal/depends_on/done_condition/tool/input_ref），宿主侧 fail-closed 校验（`src/chat/plan-nodes.ts`
   纯函数）——id 唯一且小写、**depends_on 只允许引用更早节点**（一条约束同时排除环与引用后文）、
   声明 `tool` 的节点必须在会话可用工具内且**必须有 done_condition**、节点 ≤10。不合法直接拒绝出卡
-  （零副作用）；未给 `nodes` 时行为与历史逐字节一致。P3-2 并行扇出仍未启用（缺省关，留后续）。
+  （零副作用）；未给 `nodes` 时行为与历史逐字节一致。**波次披露**（P3-2 的静态子集）：`planWaves` 由依赖推出执行波次——
+无依赖且只读的节点同波**可并行**、**声明变更工具的节点恒独占一波**（不引入任何新写协调，One Writer 原样保留）；
+缺省不给只读集时一律按变更节点处理（fail-safe，不谎报可并行）。当前**仍串行执行**，波次只作披露与后续接线输入。
 - **预算池跨子任务继承**（R3 继承面）：`withRunBudgetContext`（AsyncLocalStorage，嵌套保留**最外层**
   runId）——编码委派的 `runTurn` 整体在根 run 上下文里执行，`delegate_task` 的 spawn 开新子任务前
   先查根预算（超限拒绝新 spawn，不打断在途），子任务记账并入根池。

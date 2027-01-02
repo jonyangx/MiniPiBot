@@ -10,7 +10,8 @@
  * 经 assembly.ts 转口 re-export。依赖单向：assembly → 本文件；信任档位判断
  * （trustFor/chatToolsFor）单点仍在 assembly.ts，本文件只消费档位结果，不复制判断逻辑。
  */
-import { describePlanNodes, validatePlanNodes } from "./plan-nodes.ts";
+import { describePlanNodes, describeWaves, planWaves, validatePlanNodes } from "./plan-nodes.ts";
+import { READ_ONLY_TOOL_NAMES } from "./coding-agent.ts";
 import { safeWorkspaceRoots } from "../infra/workspaces.ts";
 import { readableError } from "../infra/error-message.ts";
 import { textResult } from "../../tools/result.ts";
@@ -260,6 +261,8 @@ export function createProposePlanTool(opts: {
 	requestWorkOrder?: (plan: { goal: string; stages: Array<{ instruction: string; humanCheckpoint?: boolean }> }) => Promise<string>;
 	/** BRD-059 R4：本会话可用工具名（plan 节点 tool 声明按此校验；缺省不校验）。 */
 	allowedTools?: () => string[];
+	/** BRD-059 R4：只读工具集（波次计算用；缺省空集 ⇒ 声明 tool 的节点一律按变更节点独占一波）。 */
+	readOnlyTools?: () => string[];
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -314,7 +317,7 @@ export function createProposePlanTool(opts: {
 			if (p.nodes !== undefined) {
 				const verdict = validatePlanNodes(p.nodes, opts.allowedTools?.());
 				if (!verdict.ok) return textResult(`REJECTED：计划节点校验失败——${verdict.reason}。请修正后重新提交（本次未出卡、未执行）。`);
-				nodesLine = `\nDAG：${describePlanNodes(verdict.nodes)}。`;
+				nodesLine = `\nDAG：${describePlanNodes(verdict.nodes)}；执行序 ${describeWaves(planWaves(verdict.nodes, { readOnlyTools: opts.readOnlyTools?.() }))}（当前仍串行执行，波次仅作披露）。`;
 			}
 			// BRD-051 R4：workorder 模式——宿主校验 fail-closed（阶段 ≤10、检查点序号界内），出整单审批卡。
 			if (mode === "workorder") {
@@ -678,6 +681,9 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 						: undefined,
 					// BRD-059 R4：节点声明的工具必须在本会话可用工具内（fail-closed）。
 					allowedTools: () => tools.map((tool) => tool.name),
+					// 波次披露：只读工具名取自工具目录的只读族（含 read/grep/find/ls/project_inspect 等；
+					// 只用于「能不能并行」的展示，不参与任何准入判定）。
+					readOnlyTools: () => tools.filter((tool) => READ_ONLY_TOOL_NAMES.has(tool.name)).map((tool) => tool.name),
 				}));
 				// BRD-043 R6：orca 派发计划信封入口（worker-start/reply/gate-resolve 族一张卡覆盖计划内派发）。
 				if (opts.envelopes) {

@@ -181,7 +181,8 @@ export function skillWorkflowPrompt(config: AppConfig, task: string): string | u
 	].join("\n\n");
 }
 
-const READ_ONLY_TOOL_NAMES = new Set(["read", "ls", "find", "grep", ...PROJECT_TOOL_NAMES]);
+/** 只读工具名（编码子会话 readOnly 工具面 + BRD-059 计划波次披露共用单点）。 */
+export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "ls", "find", "grep", ...PROJECT_TOOL_NAMES]);
 const READ_ONLY_PROMPT_NOTICE = "当前为只读分析模式：仅开放只读检索工具，严禁尝试修改文件。";
 
 export type CodingSessionFactory = (opts: Parameters<typeof createBotSession>[0]) => Promise<TurnSession>;

@@ -85,3 +85,59 @@ export function describePlanNodes(nodes: PlanNode[]): string {
 	const withTools = nodes.filter((node) => node.tool).length;
 	return `${nodes.length} 节点（无依赖起始 ${roots} 个、落工具 ${withTools} 个，依赖仅允许指向更早节点）`;
 }
+
+/**
+ * BRD-059 R4（P3-2 的静态子集）：把已校验的节点算成**执行波次**。
+ *
+ * 目的与边界：
+ * - 只读节点（无 tool，或 tool 属只读集）在同一波里**可并行**——它们不写盘，One Writer 自然成立；
+ * - **声明了变更工具的节点恒独占一波**（该波 `parallel: false`）——不引入任何新的写协调机制，
+ *   「多路并行读、写收口单路」的既有约定原样保留；
+ * - 依赖只允许指向更早节点（校验期已保证），因此波次可直接由「依赖的最大波次 + 1」推出，无需图遍历。
+ *
+ * 当前**不驱动并行执行**：执行拓扑仍是串行，本函数只用于在计划回执里披露「哪几步可以并行」，
+ * 为后续接线（delegate_task 并行 + 结果按节点归并）提供确定性输入。
+ */
+export interface PlanWave {
+	/** 本波节点 id（顺序 = 计划声明序） */
+	nodes: string[];
+	/** 本波是否可并行执行（全为只读节点时才 true） */
+	parallel: boolean;
+}
+
+export interface PlanWaveOptions {
+	/** 只读工具集（缺省为空集 ⇒ 声明了 tool 的节点一律视为变更节点，独占一波：fail-safe） */
+	readOnlyTools?: readonly string[];
+}
+
+export function planWaves(nodes: PlanNode[], opts: PlanWaveOptions = {}): PlanWave[] {
+	const readOnly = new Set(opts.readOnlyTools ?? []);
+	const waveOf = new Map<string, number>();
+	const buckets: string[][] = [];
+	const bucketSerial: boolean[] = [];
+	for (const node of nodes) {
+		const deps = node.depends_on ?? [];
+		const start = deps.reduce((max, dep) => Math.max(max, (waveOf.get(dep) ?? -1) + 1), 0);
+		const isReadOnly = !node.tool || readOnly.has(node.tool);
+		// 变更节点独占一波：找到本节点可用的最小「空且非串行占用」波
+		let index = start;
+		if (isReadOnly) {
+			// 只读节点可与同波只读节点合并；若该波已被变更节点独占则顺延
+			while (bucketSerial[index]) index += 1;
+		} else {
+			// 变更节点：必须独占，跳过已被占用的波
+			while (buckets[index]?.length) index += 1;
+		}
+		buckets[index] ??= [];
+		buckets[index].push(node.id);
+		bucketSerial[index] = bucketSerial[index] || !isReadOnly;
+		waveOf.set(node.id, index);
+	}
+	return buckets.map((ids, index) => ({ nodes: ids, parallel: ids.length > 1 && !bucketSerial[index] }));
+}
+
+/** 波次摘要（回执用）：`3 波（可并行 1 波）`。 */
+export function describeWaves(waves: PlanWave[]): string {
+	const parallel = waves.filter((wave) => wave.parallel).length;
+	return `${waves.length} 波（可并行 ${parallel} 波）`;
+}
