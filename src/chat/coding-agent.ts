@@ -432,10 +432,10 @@ export function createPiCodeAgentTool(
 		name: "pi_code_agent",
 		label: "Run coding task in workspace (pi coding agent)",
 		description: "Delegate a coding task (create/modify files, run and verify code, build a project) to a dedicated pi coding agent working in the MiniPiBot workspace with file tools and a gated shell. Returns the workspace path, produced artifacts and verification result. Use this for any task that needs files written or code executed; never paste runnable code for the user to run manually. Pure code Q&A/explanations do not need this tool.",
+		// 本工具与 buildCodingRoutingRules 同条件注入（workspace && codingAllowed）：路由/转述/纯问答
+		// 边界/存疑先问四条规则由宿主路由段承载，此处只留工具特有的「task 怎么写」。
 		promptGuidelines: [
-			"编码任务（写文件/跑代码验证/改项目）用 pi_code_agent 委派（[local:pi]，当前工作区同步快改）：task 写清目标、相关上下文与验证方式；结果含工作区路径，向用户转述路径、产物清单与验证结果。",
-			"若用户明确要求后台并行、隔离 worktree、独立分支或点名 orca（且本会话可用 orca_exec），改走 Orca 编排，不要抢跑本地工作区。",
-			"纯代码问答、解释、评审（无文件副作用）直接文字回答，不调用本工具。判定存疑先反问用户。",
+			"编码任务用 pi_code_agent 委派（[local:pi]，当前工作区同步快改）：task 写清目标、相关上下文与验证方式。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown, signal: AbortSignal | undefined) {

@@ -38,6 +38,17 @@ export function readEnvFile(p: string): Map<string, string> {
 	return map;
 }
 
+/** 启动和诊断共用解析。编辑时保留原始引号，读取有效值时解开成对引号。 */
+export function readDotenv(p: string): Record<string, string> {
+	const values = readEnvFile(p);
+	for (const [key, value] of values) {
+		if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+			values.set(key, value.slice(1, -1));
+		}
+	}
+	return Object.fromEntries(values);
+}
+
 /** 写 env 文件（拒绝键值中的换行符防注入，0600 原子写盘）。 */
 export function writeEnvFile(p: string, map: Map<string, string>): void {
 	const lines: string[] = [];

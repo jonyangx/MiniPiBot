@@ -52,6 +52,18 @@ interface SkillHistory {
 interface SkillState {
 	format: 1;
 	skills: SkillHistory[];
+	/** 查询展示规则独立于同名技能、脚本和工作流绑定。 */
+	progressRules?: ProgressRule[];
+}
+
+export interface ProgressRule {
+	owner: string;
+	version: string;
+	base: string;
+	check: string;
+	evidence: string;
+	through: number;
+	status: "draft" | "tested" | "active" | "rejected" | "rolled-back";
 }
 
 const MAX_SKILLS = 128;
@@ -204,6 +216,45 @@ export class SkillVersionStore {
 		this.now = now;
 	}
 
+	async progressRule(owner: string): Promise<ProgressRule | undefined> {
+		return (await this.read()).progressRules?.findLast((rule) => rule.owner === owner
+			&& (rule.status === "draft" || rule.status === "tested" || rule.status === "active"));
+	}
+
+	async stageProgress(owner: string, base: string, check: string, evidence: string, through: number): Promise<ProgressRule | undefined> {
+		return this.change((state, skipWrite) => {
+			const rules = state.progressRules ??= [];
+			const history = rules.filter((item) => item.owner === owner);
+			const existing = history.findLast((item) => item.status === "draft" || item.status === "tested" || item.status === "active");
+			if (existing || history.some((item) => item.through >= through)) {
+				skipWrite();
+				return existing?.through === through && existing.base === base && existing.check === check ? existing : undefined;
+			}
+			if (history.length >= MAX_VERSIONS) rules.splice(rules.indexOf(history[0]!), 1);
+			else if (rules.length >= MAX_SKILLS) throw new Error("查询规则版本库已满。");
+			const revision: ProgressRule = { owner, base, check, evidence, through, version: randomUUID(), status: "draft" };
+			rules.push(revision);
+			return revision;
+		});
+	}
+
+	/** 在同一个写队列中校验版本、证据和验收状态，过期审批不能恢复已拒绝的草稿。 */
+	async changeProgress(rule: ProgressRule, status: "tested" | "active" | "rejected" | "rolled-back"): Promise<boolean> {
+		return this.change((state, skipWrite) => {
+			const current = state.progressRules?.find((item) => item.owner === rule.owner && item.version === rule.version);
+			if (!current || current.base !== rule.base || current.check !== rule.check || current.through !== rule.through || current.status !== rule.status
+				|| (status === "active" && current.status !== "tested")
+				|| (status === "rolled-back" && current.status !== "active")
+				|| (status === "rejected" && current.status === "active")
+				|| (status === "tested" && current.status !== "draft")) {
+				skipWrite();
+				return false;
+			}
+			current.status = status;
+			return true;
+		});
+	}
+
 	async stage(input: SkillVersionInput): Promise<SkillVersion> {
 		const { name, title, summary, draft, owner, scope } = input;
 		validateName(name);
@@ -276,7 +327,8 @@ export class SkillVersionStore {
 
 	async reviewCount(chatKey: string, staleBefore: number): Promise<number> {
 		const state = await this.read();
-		return state.skills.filter(h => {
+		const pending = state.progressRules?.filter((rule) => rule.owner === chatKey && (rule.status === "draft" || rule.status === "tested")).length ?? 0;
+		return pending + state.skills.filter(h => {
 			if (h.owner !== chatKey) return false;
 			const active = current(h);
 			return newestPending(h) || (active && (active.lastUsedAt ?? active.verifiedAt ?? active.createdAt) <= staleBefore);

@@ -443,6 +443,22 @@ export interface ImpactDeps {
 const IMPACT_SAMPLE = 10;
 const IMPACT_MAX_ENTRIES = 500;
 
+/**
+ * 单段 glob → 正则的编译缓存：walk 对同一段在每个候选目录上重复编译同一正则
+ *（星号段通配那种删除模式在宽目录树上会编译上百次）。模式串空间很小，有界 Map 即可。
+ */
+const GLOB_SEGMENT_CACHE = new Map<string, RegExp>();
+const GLOB_SEGMENT_CACHE_MAX = 256;
+
+function globSegmentRegex(part: string): RegExp {
+	const hit = GLOB_SEGMENT_CACHE.get(part);
+	if (hit) return hit;
+	const rx = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, ".*").replace(/\*/g, "[^/]*").replace(/\?/g, ".")}$`);
+	if (GLOB_SEGMENT_CACHE.size >= GLOB_SEGMENT_CACHE_MAX) GLOB_SEGMENT_CACHE.clear();
+	GLOB_SEGMENT_CACHE.set(part, rx);
+	return rx;
+}
+
 /** 有限 glob（* ? ** 字符级展开，结果数封顶 500）——不依赖实验性 fs.glob。 */
 export function expandGlob(pattern: string, cwd: string): string[] {
 	if (!/[*?]/.test(pattern)) return fs.existsSync(path.resolve(cwd, pattern)) ? [pattern] : [];
@@ -490,7 +506,7 @@ export function expandGlob(pattern: string, cwd: string): string[] {
 		}
 		let entries: fs.Dirent[] = [];
 		try { entries = fs.readdirSync(path.resolve(anchor, dir || "."), { withFileTypes: true }); } catch { return; }
-		const rx = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, ".*").replace(/\*/g, "[^/]*").replace(/\?/g, ".")}$`);
+		const rx = globSegmentRegex(part);
 		const last = idx + 1 >= parts.length;
 		for (const e of entries) {
 			if (results.length >= IMPACT_MAX_ENTRIES) return;

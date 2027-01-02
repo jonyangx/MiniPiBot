@@ -8,24 +8,25 @@ export interface JobDef {
 	prompt: string;
 }
 
+/** 预演和调度共用文件优先级与过滤规则，预演另行核对被过滤的条目。 */
+export function readJobDefinitions(jobsPath: string) {
+	let p = jobsPath;
+	if (!fs.existsSync(p) && p.endsWith(".json")) {
+		const legacy = p.replace(/\.json$/, ".yaml");
+		if (fs.existsSync(legacy)) p = legacy;
+	}
+	const raw = fs.readFileSync(p, "utf8");
+	const parsed = (p.endsWith(".yaml") ? parseLegacyYamlObject(raw) : JSON.parse(raw)) as { jobs?: JobDef[] };
+	const entries = parsed.jobs ?? [];
+	const jobs = entries.filter((j) => typeof j.name === "string" && typeof j.prompt === "string"
+		&& typeof j.intervalMs === "number" && j.intervalMs > 0);
+	return { path: p, parsed, jobs, ignored: entries.length - jobs.length };
+}
+
 /** Load jobs from <stateDir>/jobs.json; falls back to legacy jobs.yaml. */
 export function loadJobs(jobsPath: string): JobDef[] {
 	try {
-		let p = jobsPath;
-		if (!fs.existsSync(p) && p.endsWith(".json")) {
-			const legacy = p.replace(/\.json$/, ".yaml");
-			if (fs.existsSync(legacy)) p = legacy;
-		}
-		const raw = fs.readFileSync(p, "utf8");
-		// 迁移期兼容：旧 jobs.yaml 仅在 jobs.json 缺失时读取；解析复用极简 YAML 规则（见 src/config-files.ts）。
-		const parsed = (p.endsWith(".yaml") ? parseLegacyYamlObject(raw) : JSON.parse(raw)) as { jobs?: JobDef[] };
-		return (parsed.jobs ?? []).filter(
-			(j) =>
-				typeof j.name === "string" &&
-				typeof j.prompt === "string" &&
-				typeof j.intervalMs === "number" &&
-				j.intervalMs > 0,
-		);
+		return readJobDefinitions(jobsPath).jobs;
 	} catch (err) {
 		// F16（BRD-047）：读取/解析失败不再静默空吞——此前一个 JSON 语法错误即静默禁用
 		// 全部定时任务且零日志，运营者只看到「任务再不触发」。fail-open 语义保持（仍返回

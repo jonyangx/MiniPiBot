@@ -15,6 +15,7 @@ import {
 	updateConfigJson,
 	updateRuntimeSection,
 	validateConfigJson,
+	writeConfigJson,
 } from "../../src/config/runtime-config.ts";
 import { loadConfig, type AppConfig } from "../../src/config/config.ts";
 import { runSetupCommand } from "../../src/cli/commands/setup-compat.ts";
@@ -414,6 +415,24 @@ test("runSetupCommand: setup config --set/--unset/--show 往返；未知键拒�
 });
 
 /* ---------------- BRD-009 R5：approval.resume 热加载与分层 ---------------- */
+
+test("热开关 unset 后恢复默认值，非法配置保留最后有效值", (t) => {
+	const dir = tmp(t);
+	const config = fakeConfig(dir);
+	withEnv(t, { MINIPIBOT_ORCA_PREFLIGHT: "", MINIPIBOT_APPROVAL_READONLY_AUTO: "" }, () => {
+		writeConfigJson(dir, { orca: { preflight: true }, approval: { readonlyAuto: true } });
+		reloadHotConfig(dir, config);
+		assert.equal(config.orcaPreflight, true);
+		assert.equal(config.approvalReadonlyAuto, true);
+		writeConfigJson(dir, { orca: { preflight: "false" }, approval: {} });
+		reloadHotConfig(dir, config);
+		assert.equal(config.orcaPreflight, true);
+		assert.equal(config.approvalReadonlyAuto, false);
+		writeConfigJson(dir, {});
+		reloadHotConfig(dir, config);
+		assert.equal(config.orcaPreflight, false);
+	});
+});
 
 test("reloadHotConfig approval.resume：config.json 变更原地更新（返回变更键）；重跑无变更；env 显式设置不覆盖", (t) => {
 	const dir = tmp(t);

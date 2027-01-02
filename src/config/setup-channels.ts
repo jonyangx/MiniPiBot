@@ -3,7 +3,7 @@ import {
 	removeLegacyYaml,
 	writeJsonAtomic,
 } from "./config-files.ts";
-import { readEnvFile, writeEnvFile } from "./env-file.ts";
+import { readDotenv, readEnvFile, writeEnvFile } from "./env-file.ts";
 import type { SetupResult } from "./setup.ts";
 import { STATE } from "../chat/ui.ts";
 
@@ -58,14 +58,14 @@ function writeChannelsJson(p: string, _raw: string | null, channels: Record<stri
 }
 
 /** 展开 secret 中的 $ENV 引用（与 models.json 的 apiKey 插值约定一致）；无 $ 前缀原样返回。 */
-export function expandEnvRef(value: string | undefined): string {
+export function expandEnvRef(value: string | undefined, environment: NodeJS.ProcessEnv = process.env): string {
 	if (!value || !value.startsWith("$")) return value ?? "";
 	const name = value.slice(1);
-	return process.env[name] ?? "";
+	return environment[name] ?? "";
 }
 
 /** 把 channels.json 的 wecom 条目解析为 config 可用的键值（已插值）；兼容读旧 channels.yaml。 */
-export function resolveChannelEnv(channelsPath: string, channel: string): Record<string, string> {
+export function resolveChannelEnv(channelsPath: string, channel: string, environment: NodeJS.ProcessEnv = process.env): Record<string, string> {
 	const out: Record<string, string> = {};
 	const doc = readChannelsJson(channelsPath);
 	const entry = doc?.channels[channel];
@@ -73,7 +73,7 @@ export function resolveChannelEnv(channelsPath: string, channel: string): Record
 	if (typeof entry.enabled === "boolean") out.MINIPIBOT_WECOM_ENABLED = entry.enabled ? "1" : "0";
 	if (entry.botId) out.WECOM_BOT_ID = String(entry.botId);
 	if (entry.secret) {
-		const v = expandEnvRef(String(entry.secret));
+		const v = expandEnvRef(String(entry.secret), environment);
 		if (v) out.WECOM_BOT_SECRET = v;
 	}
 	if (entry.notifyChatid) out.WECOM_NOTIFY_CHATID = String(entry.notifyChatid);
@@ -128,39 +128,29 @@ export function setChannel(
 }
 
 /** 通道配置概览（掩码显示 secret，标注来源：channels.json / env / 环境变量）。 */
-export function showChannel(channelsPath: string, envFile: string, channel: string): SetupResult {
+export function showChannel(channelsPath: string, envFile: string, channel: string, dotenvKeys?: ReadonlySet<string>): SetupResult {
 	if (!(SUPPORTED_CHANNELS as readonly string[]).includes(channel)) {
 		throw new Error(`不支持的通道 "${channel}"（可用: ${SUPPORTED_CHANNELS.join("、")}）`);
 	}
-	const entry = readChannelsJson(channelsPath)?.channels[channel];
-	const env = readEnvFile(envFile);
-	const envGet = (k: string): string => env.get(k) ?? "";
-	const processGet = (k: string): string => process.env[k] ?? "";
+	const fromJson = resolveChannelEnv(channelsPath, channel);
+	const dotenv = readDotenv(envFile);
+	const value = (key: string) => process.env[key] || dotenv[key] || fromJson[key] || "";
 	const mask = (v: string): string => (v ? `${v.slice(0, 4)}***（len=${v.length}）` : "（未设置）");
-	const src = (fromJson: unknown, envKey: string): string => {
-		if (processGet(envKey)) return `${envKey}（环境变量）`;
-		if (fromJson !== undefined) return `channels.json`;
-		if (envGet(envKey)) return ".env";
-		return "（未设置）";
+	const src = (key: string): string => {
+		if (process.env[key] && !dotenvKeys?.has(key)) return `${key}（环境变量）`;
+		if (dotenv[key]) return fromJson[key] === dotenv[key] ? ".env（同步来源: channels.json）" : ".env";
+		return fromJson[key] ? "channels.json" : "（未设置）";
 	};
-	const enabledJson = entry?.enabled;
-	let enabled: boolean;
-	if (processGet("MINIPIBOT_WECOM_ENABLED")) {
-		enabled = processGet("MINIPIBOT_WECOM_ENABLED") !== "0";
-	} else if (enabledJson !== undefined) {
-		enabled = enabledJson;
-	} else {
-		enabled = envGet("MINIPIBOT_WECOM_ENABLED") !== "0";
-	}
-	const botId = entry?.botId ?? envGet("WECOM_BOT_ID");
-	const notify = entry?.notifyChatid ?? envGet("WECOM_NOTIFY_CHATID");
-	const secretShown = entry?.secret ? expandEnvRef(entry.secret) : envGet("WECOM_BOT_SECRET");
+	const enabled = (value("MINIPIBOT_WECOM_ENABLED") || "1") === "1";
+	const botId = value("WECOM_BOT_ID");
+	const notify = value("WECOM_NOTIFY_CHATID");
+	const secretShown = value("WECOM_BOT_SECRET");
 	const lines = [
 		`通道 ${channel}:`,
-		`  enabled: ${enabled ? "true" : "false"}（来源: ${src(enabledJson, "MINIPIBOT_WECOM_ENABLED")}）`,
-		`  botId:   ${botId || "（未设置）"}（来源: ${src(entry?.botId, "WECOM_BOT_ID")}）`,
-		`  secret:  ${mask(secretShown)}（来源: ${src(entry?.secret, "WECOM_BOT_SECRET")}）`,
-		`  notifyChatid: ${notify || "（未设置）"}（来源: ${src(entry?.notifyChatid, "WECOM_NOTIFY_CHATID")}）`,
+		`  enabled: ${enabled ? "true" : "false"}（来源: ${src("MINIPIBOT_WECOM_ENABLED")}）`,
+		`  botId:   ${botId || "（未设置）"}（来源: ${src("WECOM_BOT_ID")}）`,
+		`  secret:  ${mask(secretShown)}（来源: ${src("WECOM_BOT_SECRET")}）`,
+		`  notifyChatid: ${notify || "（未设置）"}（来源: ${src("WECOM_NOTIFY_CHATID")}）`,
 		`  配置文件: ${channelsPath}${readChannelsJson(channelsPath) ? "" : "（不存在 — set 时创建）"}`,
 	];
 	if (enabled && !botId) {

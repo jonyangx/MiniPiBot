@@ -22,6 +22,8 @@ import { managedApprovalReply, scriptApprovalUpgradeHint } from "./approval-card
 import { hasInstalledScriptEntry, listSolidifiedSkills, resolveExecutableSkillScriptEntry, skillAuthorizationIssue } from "./skill-reflection.ts";
 import type { SkillEvolution } from "./skill-evolution.ts";
 import type { SkillVersion } from "./skill-versions.ts";
+import { executeFixedQuery, parseSkillQuery, PROGRESS_CHECK, queryVersion } from "./skill-query.ts";
+import type { ChatResource } from "./router-resource.ts";
 import { log } from "../infra/logger.ts";
 import { sendA2aMessage } from "../../tools/agent-calls.ts";
 import { createOrcaExecTool } from "../../tools/orca-cli.ts";
@@ -361,6 +363,7 @@ export function createProposePlanTool(opts: {
  */
 export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 	const { config, runtime, opts, privileged, approvalGate, tools, workspace } = deps;
+	let skillQuery: ChatResource["skillQuery"];
 	{
 		const gateMeta = { chatKey: opts.key, fromUserid: opts.meta.fromUserid, isGroup: opts.meta.isGroup };
 		// BRD-037 根治层：orca_exec 会话级注入——privileged 恒得只读版（变更类 fail-closed）；
@@ -420,11 +423,44 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				// 解析失败的原因分类（失败文案用——整包指纹漂移时引导 --refresh 恢复）。
 				diagnose: (name) => skillAuthorizationIssue(config, name),
 				resolveVersion: opts.evolution ? (name) => opts.evolution!.script(opts.key, name) : undefined,
+				onRejected: opts.evolution ? (name, issue, started) =>
+					opts.evolution!.queryOutcome(opts.key, name, undefined, "固定入口", { issue, retries: 0, text: "" }, started, false) : undefined,
 				onOutcome: opts.evolution ? (name, script, result, started, version) =>
 					opts.evolution!.scriptOutcome(opts.key, name, script, result, started, version) : undefined,
 			};
 			const runSkill = (skillName: string, args: readonly string[], signal?: AbortSignal) =>
 				executeAdoptedSkill(skillOptions, { skillName, args }, signal, true);
+			if (opts.trust === "admin") {
+				skillQuery = async (input, signal) => {
+					const query = parseSkillQuery(input);
+					if (!query) return;
+					const started = performance.now();
+					const rejectQuery = async (text: string) => {
+						await opts.evolution?.queryOutcome(opts.key, query.skill, undefined, query.action,
+							{ issue: "授权", text, retries: 0 }, started, signal.aborted);
+						return text;
+					};
+					if (opts.authorize?.() === false) return rejectQuery("当前会话的工具权限已变化。");
+					const target = resolveExecutableSkillScriptEntry(config, query.skill);
+					if (target?.authorization !== "solidified" || target.entry.relative !== "scripts/cli.py") {
+						const issue = skillAuthorizationIssue(config, query.skill);
+						if (issue !== "entry-drift" && issue !== "package-drift" && issue !== "archived") return;
+						const text = issue === "archived" ? "技能已归档。" : issue === "package-drift"
+							? `整包指纹漂移，请复核后用 /skill solidify ${query.skill} <SHA-256> --refresh 重新授权。`
+							: `入口指纹漂移，请重新预览 /skill solidify ${query.skill}。`;
+						return rejectQuery(text);
+					}
+					// 一次用户查询只记一条记录，健康探针和重试不单独计为成功。
+					const base = queryVersion(target.packageHash);
+					const rule = query.action === "task-progress" && target.packageHash
+						? await opts.evolution?.versions.progressRule(opts.key) : undefined;
+					const compact = rule?.status === "active" && rule.base === base && rule.check === PROGRESS_CHECK;
+					const version = compact ? queryVersion(target.packageHash, true) : base;
+					const result = await executeFixedQuery(query, target, skillOptions, signal, compact);
+					await opts.evolution?.queryOutcome(opts.key, query.skill, version, query.action, result, started, signal.aborted);
+					return result.text;
+				};
+			}
 			const executeRedirect = async (skill: string, args: readonly string[], signal?: AbortSignal) =>
 				(await runSkill(skill, args, signal)).text;
 			if (index >= 0) tools[index] = createBashTool({
@@ -875,6 +911,6 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),
 			}
 			: undefined;
-		return { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions };
+		return { docOptions, codingAllowed, approvedChecksFor, codingDeps, codingTaskStore, delegateRegistry, experienceCoordinator, experienceStore, mcpHandle, discoveryOptions, skillQuery };
 	}
 }

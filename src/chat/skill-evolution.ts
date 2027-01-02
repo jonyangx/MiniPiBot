@@ -1,20 +1,23 @@
 import { readableError } from "../infra/error-message.ts";
 import { computeLineDiff } from "./line-diff.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { writeJsonAtomic } from "../config/config-files.ts";
 import { log } from "../infra/logger.ts";
 import { TaskResultError, checkTaskResult, validateResultChecks, type ResultCheck } from "../ops/task-acceptance.ts";
-import { TaskPerformance, type TaskSubject } from "../ops/task-performance.ts";
+import { TaskPerformance, versionLabel, type TaskFailure, type TaskRun, type TaskSubject } from "../ops/task-performance.ts";
+import type { AppConfig } from "../config/config.ts";
+import { executeFixedQuery, parseSkillQuery, PROGRESS_CHECK, PROGRESS_RULE, queryParameterError, queryVersion, verifyProgressRules, type SkillQueryResult } from "./skill-query.ts";
+import { resolveExecutableSkillScriptEntry } from "./skill-script-trust.ts";
 import type { createWorkflowRunner } from "../ops/workflow-runner.ts";
 import type { WorkflowContext } from "../ops/workflow-scheduler.ts";
 import { executeVersionPython, validateSkillArgShape, type ShellScriptOptions, type ShellScriptResult } from "../../tools/script-shell.ts";
 import type { ApprovalGate, ApprovalMessage } from "./approval.ts";
 import { MAX_COMMAND_DISPLAY } from "./approval-cards.ts";
 import { logEvolution } from "./evolution.ts";
-import { extractSkillScript, type SkillProposal } from "./skill-reflection.ts";
-import { SkillVersionStore, type SkillVersion } from "./skill-versions.ts";
+import { extractSkillScript, type SkillProposal, type SkillReflection } from "./skill-reflection.ts";
+import { SkillVersionStore, type ProgressRule, type SkillVersion } from "./skill-versions.ts";
 import { ICON } from "./ui.ts";
 
 type Run = ReturnType<typeof createWorkflowRunner>;
@@ -49,6 +52,7 @@ export class SkillEvolution {
 		notify: (chatKey: string, text: string) => Promise<void>;
 	};
 	private readonly controller = new AbortController();
+	private queryContext?: { config: AppConfig; reflection: SkillReflection; isAdmin: (chatKey: string) => boolean };
 	private reviewWorkflow?: (chatKey: string, candidate: NonNullable<Awaited<ReturnType<TaskPerformance["candidate"]>>>) => Promise<boolean>;
 	private reviewDay?: string;
 	private reviewing = false;
@@ -61,6 +65,8 @@ export class SkillEvolution {
 	}
 
 	setWorkflowReviewer(reviewer: NonNullable<SkillEvolution["reviewWorkflow"]>): void { this.reviewWorkflow = reviewer; }
+
+	setQueryContext(context: NonNullable<SkillEvolution["queryContext"]>): void { this.queryContext = context; }
 
 	async stageProposal(chatKey: string, proposal: SkillProposal): Promise<string> {
 		const staged = await this.versions.stage({ name: proposal.skillName, title: proposal.title, owner: chatKey,
@@ -92,10 +98,17 @@ export class SkillEvolution {
 		// 捕获组 (command) 非可选 ⇒ 匹配成功必为 string；正则不匹配时 match 为 null，= "" 与旧 undefined 一样
 		// 落不进下方命令白名单（includes false → return null），可达行为逐字一致。
 		const [, command = "", name = "", text = ""] = match ?? [];
+		if (["draft", "trial", "enable", "rollback", "skip"].includes(command) && /^--query(?:\s|$)/.test(text)) {
+			if (meta.isGroup || !meta.canPublish || !this.queryContext?.isAdmin(meta.chatKey)) return `${ICON.deny} 查询规则仅限管理员单聊。`;
+			if (name !== "ease-cli" || !/^--query\s+task-progress(?:\s|$)/.test(text)) return `请指定 ${PROGRESS_RULE}。`;
+			try {
+				return await this.progressCommand(meta, command, text.replace(/^--query\s+task-progress/, "").trim(), gate);
+			} catch (error) { return `${ICON.warn} ${readableError(error)}`; }
+		}
 		if (!["stats", "feedback", "versions", "draft", "trial", "enable", "rollback", "share", "checks", "run", "review", "archive"].includes(command)) return null;
 		if (meta.isGroup) return `${ICON.deny} 请在单聊中使用 Skill 管理命令。`;
 		try {
-			if (command === "stats") return this.performance.report(meta.chatKey);
+			if (command === "stats") return this.performance.report(meta.chatKey, name === "runs");
 			if (command === "feedback") return this.feedback(meta.chatKey, name, text);
 			if (command === "versions") return this.list(meta.chatKey);
 			if (command === "review") return this.review(meta.chatKey);
@@ -112,7 +125,8 @@ export class SkillEvolution {
 		const [first, ...rest] = correction.trim().split(/\s+/u);
 		const explicit = /^[a-f\d-]{36}$/i.test(first ?? "");
 		const accepted = await this.performance.feedback(chatKey, positive, explicit ? rest.join(" ") : correction, explicit ? first : undefined);
-		return accepted ? `${ICON.ok} 已记录最近一次任务的反馈。` : `${ICON.info} 当前没有可反馈的执行，或该次执行已提交反馈。`;
+		if (!accepted) return `${ICON.info} 当前没有可反馈的执行，或该次执行已提交反馈。`;
+		return explicit ? `${ICON.ok} 已记录指定运行的反馈。` : `${ICON.ok} 已记录最近一次任务的反馈。`;
 	}
 
 	reviewCount(chatKey: string) {
@@ -125,10 +139,110 @@ export class SkillEvolution {
 	}
 
 	private async review(chatKey: string): Promise<string> {
+		const progress = await this.versions.progressRule(chatKey);
 		const stale = (await this.versions.list(chatKey)).filter((v) => v.owner === chatKey && Date.now() - (v.lastUsedAt ?? v.verifiedAt ?? v.createdAt) >= REVIEW_AFTER);
 		const due = await this.performance.reviewDue(chatKey);
 		const names = new Set([...stale.map((v) => v.name), ...due.map((task) => task.name)]);
-		return names.size ? `${ICON.note} 建议复核：${[...names].join("、")}。可重新试跑，或用 /skill archive <名称> 归档自己的 Skill。` : `${ICON.info} 暂无长期闲置或需要复核的 Skill。`;
+		const lines = [];
+		if (progress && progress.status !== "active") lines.push(`待复核查询规则 /skill draft ${PROGRESS_RULE}`);
+		if (names.size) lines.push(`${ICON.note} 建议复核：${[...names].join("、")}。可重新试跑，或用 /skill archive <名称> 归档自己的 Skill。`);
+		return lines.join("\n") || `${ICON.info} 暂无长期闲置或需要复核的 Skill。`;
+	}
+
+	private progressTarget(chatKey: string) {
+		const context = this.queryContext;
+		if (!context?.isAdmin(chatKey) || this.controller.signal.aborted) return;
+		const target = resolveExecutableSkillScriptEntry(context.config, "ease-cli");
+		if (target?.authorization === "solidified" && target.entry.relative === "scripts/cli.py" && target.packageHash) return target;
+	}
+
+	private async proposeProgress(chatKey: string, base: string, reason: string, through: number): Promise<boolean> {
+		const context = this.queryContext!;
+		const target = this.progressTarget(chatKey);
+		if (!target || queryVersion(target.packageHash) !== base) return false;
+		const existing = await this.versions.progressRule(chatKey);
+		if (existing && existing.through !== through) return false;
+		if (!existing && !context.reflection.canPropose(chatKey, "ease-cli")) return false;
+		const rule = await this.versions.stageProgress(chatKey, base, PROGRESS_CHECK, reason, through);
+		if (!rule) return false;
+		if (!existing) {
+			context.reflection.recordProposal(chatKey);
+			logEvolution(this.ledger(), "skill-staged", `Ease 任务进度私有查询规则 ${rule.version} 待试跑。`, chatKey);
+		}
+		await this.options.notify(chatKey, [
+			`Ease 任务进度 · 私有草稿 ${rule.version}`, reason, "反馈「精简输出」", PROGRESS_CHECK,
+			`查看 /skill draft ${PROGRESS_RULE}`, `拒绝 /skill skip ${PROGRESS_RULE}`,
+		].join("\n"));
+		return true;
+	}
+
+	private async progressCommand(meta: Session, command: string, input: string, gate?: ApprovalGate): Promise<string> {
+		const rule = await this.versions.progressRule(meta.chatKey);
+		if (!rule) return "当前没有 Ease 任务进度的私有规则。";
+		if (command === "draft") {
+			return [
+				`Ease 任务进度 · 本单聊 ${rule.version} · ${versionLabel(rule.base)}`,
+				`依据 ${rule.evidence} 反馈「精简输出」`,
+				"原答复 A:1234 · 示例任务 · 进行中", "新答复 A:1234 · 进行中",
+				`验收 ${rule.check}`,
+				rule.status === "active" ? "已启用" : rule.status === "tested" ? "试跑通过，待启用" : "待试跑",
+				`试跑 /skill trial ${PROGRESS_RULE} <任务ID>`, `启用 /skill enable ${PROGRESS_RULE} ${rule.version}`,
+				`拒绝 /skill skip ${PROGRESS_RULE}`, `回退 /skill rollback ${PROGRESS_RULE}`,
+			].join("\n");
+		}
+		if (command === "rollback" || command === "skip") {
+			if (input) return `请使用 /skill ${command} ${PROGRESS_RULE}。`;
+			const rollback = command === "rollback";
+			if (!await this.versions.changeProgress(rule, rollback ? "rolled-back" : "rejected")) return "当前规则状态不支持该操作。";
+			logEvolution(this.ledger(), rollback ? "skill-rolled-back" : "skill-archived", `Ease 任务进度规则 ${rule.version} ${rollback ? "已回退" : "已拒绝"}。`, meta.chatKey);
+			return rollback ? "已恢复默认任务进度答复。" : "已拒绝本次草稿。";
+		}
+		const target = this.progressTarget(meta.chatKey);
+		if (!target || queryVersion(target.packageHash) !== rule.base || rule.check !== PROGRESS_CHECK) return "授权、整包指纹或验收条件已变化，请重新复核。";
+		if (command === "trial") return this.progressTrial(meta, rule, input, gate);
+		if (input !== rule.version) return `请指定草稿版本 /skill enable ${PROGRESS_RULE} ${rule.version}。`;
+		if (rule.status !== "tested") return "请先通过单次审批试跑。";
+		if (!await this.versions.changeProgress(rule, "active")) return "规则已变化，请重新核对。";
+		logEvolution(this.ledger(), "skill-enabled", `Ease 任务进度私有规则 ${rule.version} 已启用。`, meta.chatKey);
+		return `本单聊已启用精简答复。回退 /skill rollback ${PROGRESS_RULE}`;
+	}
+
+	private async progressTrial(meta: Session, rule: ProgressRule, input: string, gate?: ApprovalGate): Promise<string> {
+		if (!gate || !this.queryContext) return "当前没有单次审批通道。";
+		if (rule.status !== "draft") return "当前草稿已试跑，请核对版本。";
+		const query = parseSkillQuery(`查 Ease 任务 ${input} 进度`);
+		if (!input || !query || query.id !== input || query.action !== "task-progress") return `请使用 /skill trial ${PROGRESS_RULE} <任务ID>。`;
+		const signal = this.controller.signal;
+		const invalid = queryParameterError(query);
+		if (invalid) return invalid;
+		if (!await verifyProgressRules(signal)) return "固定样例未通过，试跑已停止。";
+		const { config, isAdmin } = this.queryContext;
+		return await gate.request(meta, `Ease 任务进度 · 单次试跑 ${rule.version}\nstatus --json\ntask-progress ${input}`, {
+			kind: "managed", allowedScopes: ["once"], approvalId: randomUUID(),
+			why: `固定样例已通过。整包指纹 ${rule.base}。验收要求 ${PROGRESS_CHECK}。`,
+			executeManaged: async () => {
+				const current = await this.versions.progressRule(meta.chatKey);
+				const target = this.progressTarget(meta.chatKey);
+				if (current?.version !== rule.version || current.status !== "draft" || current.check !== PROGRESS_CHECK || !target || queryVersion(target.packageHash) !== rule.base) {
+					return { reply: "草稿或授权已变化，请重新确认。", exitCode: 1 };
+				}
+				const started = performance.now();
+				const result = await executeFixedQuery(query, target, {
+					...this.options.scriptOptions,
+					cwd: config.stateDir, tmpDir: config.tmpDir, timeoutMs: config.turnTimeoutMs,
+					sensitivePatterns: config.sensitivePatterns, hardDeny: config.shellHardDeny,
+					authorize: () => isAdmin(meta.chatKey),
+					resolveScript: (name) => resolveExecutableSkillScriptEntry(config, name),
+					resolveVersion: (name) => this.script(meta.chatKey, name),
+				}, signal, true);
+				await this.queryOutcome(meta.chatKey, query.skill, queryVersion(target.packageHash, true), query.action, result, started, signal.aborted, "trial");
+				if (result.issue || result.cancelled) return { reply: `试跑未通过。 ${result.text}`, exitCode: 1 };
+				const after = this.progressTarget(meta.chatKey);
+				if (!after || queryVersion(after.packageHash) !== rule.base
+					|| !await this.versions.changeProgress(rule, "tested")) return { reply: "授权或规则已变化，试跑结果已失效。", exitCode: 1 };
+				return { reply: `试跑通过。\n${result.text}\n确认后发送 /skill enable ${PROGRESS_RULE} ${rule.version}`, exitCode: 0 };
+			},
+		}) ?? "请重新提交试跑。";
 	}
 
 	private async change(meta: Session, command: string, name: string, text: string, gate?: ApprovalGate): Promise<string> {
@@ -357,15 +471,30 @@ export class SkillEvolution {
 		return { script: version.scope === "chat" && version.owner === chatKey ? extractSkillScript(version.draft) : null, version };
 	}
 
+	async queryOutcome(chatKey: string, name: string, version: string | undefined, action: string, result: SkillQueryResult, started: number, cancelled: boolean, phase: "manual" | "trial" = "manual"): Promise<void> {
+		if (!NAME.test(name)) return;
+		const subject: TaskSubject = { kind: "skill", name, version: version ?? "执行前检查", owner: chatKey };
+		cancelled ||= result.cancelled === true;
+		const issue = result.issue;
+		const failure: TaskFailure | undefined = cancelled ? "cancelled" : !issue ? undefined
+			: issue === "验收" ? "output-missing" : issue === "执行" ? "execution-error"
+				: issue === "登录" || issue === "环境" ? "source-unavailable" : "denied";
+		await this.record(chatKey, subject, started, { retries: result.retries }, failure, undefined, {
+			phase, skillCall: { action, issue: cancelled ? undefined : issue },
+		});
+	}
+
 	async scriptOutcome(chatKey: string, name: string, script: string, result: ShellScriptResult, startedAt: number, version?: SkillVersion): Promise<ShellScriptResult> {
 		const subject = version ? this.subject(version) : { kind: "skill" as const, name, version: createHash("sha256").update(script).digest("hex").slice(0, 12) };
 		const missing = version && result.status === "ok" ? checkTaskResult(result.output ?? result.text, validateResultChecks(version.checks)) : [];
 		if (version && result.status === "ok" && result.truncated) missing.push("输出被截断，无法验收");
 		let output = result;
 		if (missing.length) output = { status: "failed", text: `${result.text}\n验收未通过：${missing.join("；")}` };
-		const failure = output.status === "ok" ? undefined : missing.length ? "output-missing" : output.status === "timeout" ? "timeout" : "execution-error";
+		const failure = output.status === "ok" ? undefined : missing.length ? "output-missing" : output.status === "timeout" ? "timeout"
+			: output.status === "rejected" ? "denied" : output.status === "cancelled" ? "cancelled" : "execution-error";
 		const id = await this.record(chatKey, subject, startedAt, { retries: 0, cost: 0 }, failure,
-			missing.length ? { output: missing.join("；") } : undefined, { phase: "manual", missingChecks: missing });
+			missing.length ? { output: missing.join("；") } : undefined, { phase: "manual", missingChecks: missing,
+				...(failure === "denied" ? { skillCall: { action: "固定入口", issue: output.text.includes("env 键") ? "环境" : "授权" } } : {}) });
 		return { ...output, text: withRunId(output.text, id) };
 	}
 
@@ -393,10 +522,10 @@ export class SkillEvolution {
 		}
 	}
 
-	async record(chatKey: string, subject: TaskSubject, startedAt: number, usage: { retries: number; cost?: number }, failure?: ReturnType<typeof failureOf>, sample?: { input?: string; output?: string }, meta: { phase?: "trial" | "scheduled" | "retry" | "manual"; relatedRunId?: string; missingChecks?: readonly string[] } = {}): Promise<string | undefined> {
+	async record(chatKey: string, subject: TaskSubject, startedAt: number, usage: { retries: number; cost?: number }, failure?: TaskFailure, sample?: { input?: string; output?: string }, meta: Pick<TaskRun, "phase" | "relatedRunId" | "missingChecks" | "skillCall"> = {}): Promise<string | undefined> {
 		try {
 			const id = await this.performance.record({ subject, chatKey, success: !failure, failure, elapsedMs: Math.round(performance.now() - startedAt), ...usage, sample, ...meta });
-			if (subject.kind === "skill" && meta.phase !== "trial") await this.versions.recordUse(chatKey, subject.name, subject.version).catch(() => {});
+			if (subject.kind === "skill" && meta.phase !== "trial" && !meta.skillCall) await this.versions.recordUse(chatKey, subject.name, subject.version).catch(() => {});
 			return id;
 		} catch (error) { log.warn("[skill-evolution] 记录执行结果失败", error); }
 	}
@@ -435,6 +564,32 @@ export class SkillEvolution {
 		const candidate = await this.performance.candidate(chatKey);
 		if (!candidate || this.controller.signal.aborted) return;
 		const { subject, reason, samples } = candidate;
+		if (candidate.skillCall) {
+			if (subject.name === "ease-cli" && candidate.skillCall.action === "task-progress" && candidate.correction === "精简输出"
+				&& candidate.queryReview && this.queryContext?.isAdmin(chatKey)) {
+				const staged = await this.proposeProgress(chatKey, subject.version, reason, Math.max(...candidate.queryReview.ids));
+				if (staged) {
+					await this.performance.reviewed(chatKey, subject, candidate.queryReview);
+					return;
+				}
+			}
+			const advice = {
+				参数: "核对调用规则和 ID 类型，在技能说明中补充有效参数示例。",
+				登录: "先核对登录状态，确认失效后按审批流程重新登录。",
+				环境: "先检查服务可达性和已声明的环境变量。",
+				授权: "核对固定入口和整包指纹。",
+				验收: "核对固定入口的实际输出格式和验收条件，再提交修订试跑。",
+				执行: "检查 CLI 和服务状态，复现后再修订技能。",
+			};
+			const issue = candidate.skillCall.issue;
+			const suggestion = issue ? advice[issue] : candidate.correction
+				? `反馈「${candidate.correction}」，请核对该动作的答复规则。`
+				: "请核对该动作的答复是否符合预期。";
+			const version = candidate.queryReview ? ` · ${versionLabel(subject.version)}` : "";
+			await this.options.notify(chatKey, `技能「${subject.name}」复核建议${version}\n${reason}\n${suggestion}`);
+			await this.performance.reviewed(chatKey, subject, candidate.queryReview);
+			return;
+		}
 		if (subject.kind === "workflow") {
 			if (await this.reviewWorkflow?.(chatKey, candidate)) await this.performance.reviewed(chatKey, subject);
 			return;

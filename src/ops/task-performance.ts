@@ -38,6 +38,8 @@ export interface TaskRun {
 	relatedRunId?: string;
 	/** BRD-029：Shell 任务类型（诊断/变更）——只读流程提案的分组依据之一。 */
 	taskType?: "diagnosis" | "mutation";
+	/** 固定查询只留宿主定义的动作和原因，禁止记录调用参数或命令输出。 */
+	skillCall?: { action: string; issue?: "参数" | "登录" | "环境" | "授权" | "验收" | "执行" };
 }
 
 export interface TaskCandidate {
@@ -45,6 +47,9 @@ export interface TaskCandidate {
 	reason: string;
 	samples: readonly TaskSample[];
 	correction?: string;
+	skillCall?: TaskRun["skillCall"];
+	/** 只确认本次通知覆盖的运行，避免同版本的其他动作或迟到反馈被一起消费。 */
+	queryReview?: { kind: "issue" | "correction"; ids: readonly number[] };
 }
 
 /** BRD-029：Shell 任务脱敏证据投影（复盘引擎输入；无命令原文/输出样本）。 */
@@ -82,7 +87,10 @@ interface Run {
 	phase?: TaskRun["phase"];
 	relatedRunId?: string;
 	taskType?: TaskRun["taskType"];
+	skillCall?: TaskRun["skillCall"];
 	feedback?: Feedback;
+	reviewedIssue?: true;
+	reviewedCorrection?: true;
 }
 
 interface Track {
@@ -171,6 +179,9 @@ function isRun(value: unknown): value is Run {
 		|| (value.sampleConfirmed !== undefined && typeof value.sampleConfirmed !== "boolean")
 		|| (value.taskType !== undefined && value.taskType !== "diagnosis" && value.taskType !== "mutation")
 		|| (value.relatedRunId !== undefined && !validRunId(value.relatedRunId))) return false;
+	if (value.skillCall !== undefined && !validSkillCall(value.skillCall)) return false;
+	if (value.reviewedIssue !== undefined && value.reviewedIssue !== true) return false;
+	if (value.reviewedCorrection !== undefined && value.reviewedCorrection !== true) return false;
 	const { sample, feedback, missingChecks, phase } = value;
 	return (phase === undefined || phase === "trial" || phase === "scheduled" || phase === "retry" || phase === "manual")
 		&& (missingChecks === undefined || (Array.isArray(missingChecks) && missingChecks.length <= 8
@@ -369,10 +380,88 @@ function medianMs(runs: Run[]): number {
 	return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
+function validSkillCall(value: unknown): value is NonNullable<TaskRun["skillCall"]> {
+	return object(value) && typeof value.action === "string"
+		&& ["status", "task-list", "task-progress", "task-detail", "session-get", "固定入口"].includes(value.action)
+		&& (value.issue === undefined || (typeof value.issue === "string" && ["参数", "登录", "环境", "授权", "验收", "执行"].includes(value.issue)));
+}
+
+function skillActions(runs: Run[]): Map<string, Run[]> {
+	const actions = new Map<string, Run[]>();
+	for (const run of runs) {
+		if (!run.skillCall || run.failure === "cancelled" || run.phase === "trial") continue;
+		const list = actions.get(run.skillCall.action) ?? [];
+		list.push(run);
+		actions.set(run.skillCall.action, list);
+	}
+	return actions;
+}
+
+/** BRD-057：整包指纹与宿主规则共同标识查询版本，旧入口哈希只供历史查看。 */
+function verifiedQueryVersion(version: string): boolean {
+	return /^query-v\d+(?:-compact)?:[a-f0-9]{64}$/.test(version);
+}
+
+function queryRun(run: Run): boolean {
+	return run.skillCall !== undefined && run.skillCall.action !== "固定入口";
+}
+
+/** 只比较同一套验收规则、同一个包内的展示变体。试跑与取消不计入正式查询。 */
+function progressComparison(scope: Scope): string[] {
+	const lines: string[] = [];
+	for (const { subject } of scope.tracks) {
+		if (subject.name !== "ease-cli" || subject.owner !== scope.chatKey || !verifiedQueryVersion(subject.version)
+			|| !subject.version.includes("-compact:")) continue;
+		const base = { ...subject, version: subject.version.replace("-compact:", ":") };
+		const window = (version: TaskSubject) => {
+			const key = taskKey(version);
+			return scope.runs.filter((run) => run.key === key && run.skillCall?.action === "task-progress"
+				&& run.phase === "manual" && run.failure !== "cancelled").slice(0, COMPARISON_MAX_RUNS);
+		};
+		const old = window(base);
+		const next = window(subject);
+		if (!next.length) continue;
+		const describe = (calls: Run[]) => {
+			const passed = calls.filter((run) => !run.failure && !run.retries).length;
+			const success = calls.filter((run) => !run.failure).length;
+			const rated = calls.filter((run) => run.feedback);
+			const corrections = rated.filter((run) => run.feedback?.summary === "精简输出" && !run.feedback.useful).length;
+			const feedback = rated.length ? `已反馈 ${rated.length} 次，精简输出纠正 ${corrections} 次` : "反馈效果未知";
+			const issues = new Map<string, number>();
+			for (const call of calls) {
+				const issue = call.skillCall?.issue;
+				if (issue) issues.set(issue, (issues.get(issue) ?? 0) + 1);
+			}
+			const failures = [...issues].map(([issue, n]) => `${issue} ${n} 次`).join("、");
+			return `首次通过 ${passed}/${calls.length}，最终成功 ${success}/${calls.length}`
+				+ (failures ? `，${failures}` : "") + `，${feedback}，未反馈 ${calls.length - rated.length} 次`
+				+ `，中位耗时 ${calls.length ? medianMs(calls) + " ms" : "未知"}，重试 ${calls.reduce((n, run) => n + run.retries, 0)} 次，额外审批未知`;
+		};
+		lines.push(`Ease task-progress 查询对照 · ${versionLabel(base.version)}（各取最近 ${COMPARISON_MAX_RUNS} 次正式查询）`,
+			`默认 ${describe(old)}`, `精简 ${describe(next)}`);
+		if (old.length < COMPARISON_MIN_RUNS || next.length < COMPARISON_MIN_RUNS) {
+			lines.push(`证据不足，默认 ${old.length} 次，精简 ${next.length} 次，各需至少 ${COMPARISON_MIN_RUNS} 次。`);
+			continue;
+		}
+		const count = (calls: Run[], issue: string) => calls.filter((run) => run.skillCall?.issue === issue).length;
+		if (next.some((run) => run.skillCall?.issue === "登录" || run.skillCall?.issue === "环境")) {
+			lines.push("请先核对登录状态和服务环境。");
+		} else if (count(next, "验收") / next.length > count(old, "验收") / old.length) {
+			lines.push(`验收失败比例上升，可用 /skill rollback ease-cli --query task-progress 恢复默认答复。`);
+		}
+	}
+	return lines;
+}
+
+export function versionLabel(version: string): string {
+	return verifiedQueryVersion(version) ? version.slice(0, version.indexOf(":") + 13) : version;
+}
+
 function reportRow(track: Track, runs: Run[], total: number, now: number): string {
 	const { subject } = track;
 	const kind = subject.kind === "skill" ? "Skill" : subject.kind === "workflow" ? "工作流" : "Shell 任务";
-	const head = `- ${kind} ${reportLabel(subject.name)}（${reportLabel(subject.version)}）｜最近 ${runs.length} 次`;
+	const version = versionLabel(subject.version);
+	const head = `- ${kind} ${reportLabel(subject.name)}（${reportLabel(version)}）｜最近 ${runs.length} 次`;
 	const ageDays = Math.floor(Math.max(0, now - track.lastAt) / DAY);
 	const summary = `，累计 ${total} 次，距最近运行 ${ageDays} 天`;
 	if (!runs.length) return head + summary;
@@ -381,9 +470,20 @@ function reportRow(track: Track, runs: Run[], total: number, now: number): strin
 	const cost = runs.some((run) => run.cost !== undefined)
 		? `，已记录成本 ${Number(runs.reduce((sum, run) => sum + (run.cost ?? 0), 0).toPrecision(6))}` : "";
 	const labels = (Object.keys(FAILURE_LABELS) as TaskFailure[]).flatMap((failure) => {
-		const count = failures.filter((run) => run.failure === failure).length;
+		const count = failures.filter((run) => run.failure === failure && !run.skillCall?.issue).length;
 		return count ? [`${FAILURE_LABELS[failure]} ${count} 次`] : [];
 	});
+	for (const [action, calls] of skillActions(runs)) {
+		const passed = calls.filter((run) => !run.failure && run.retries === 0).length;
+		const issues = new Map<string, number>();
+		for (const run of calls) {
+			const issue = run.skillCall?.issue;
+			if (issue) issues.set(issue, (issues.get(issue) ?? 0) + 1);
+		}
+		labels.push(`${action} 首次通过 ${passed}/${calls.length}`, ...[...issues].map(([issue, count]) => `${issue} ${count} 次`));
+		const corrections = calls.filter((run) => run.feedback?.useful === false && run.skillCall?.issue !== "授权");
+		if (corrections.length) labels.push(`需改进 ${corrections.length} 次`);
+	}
 	const failureSummary = labels.length ? `（${labels.join("、")}）` : "";
 	// BRD-030 §4：达成率=已验证/已启动（正式运行）；cancelled/denied 出分母单列；trial 单列。
 	const official = officialRuns(runs);
@@ -423,30 +523,53 @@ interface CandidateSignal {
 	evidence: Run[];
 	reason: string;
 	correction?: string;
+	skillCall?: TaskRun["skillCall"];
 }
 
-function signals(runs: Run[]): CandidateSignal[] {
+function correctionSignals(runs: Run[], action?: string): CandidateSignal[] {
+	const corrections = new Map<string, Run[]>();
+	for (const run of runs) {
+		// 查询反馈按白名单摘要合并同义说法，其他内容只按不可逆指纹分组。
+		const key = (action && run.feedback?.summary) || run.feedback?.correction;
+		if (!key) continue;
+		const matches = corrections.get(key) ?? [];
+		matches.push(run);
+		corrections.set(key, matches);
+	}
 	const results: CandidateSignal[] = [];
+	for (const matches of corrections.values()) {
+		if (matches.length < CORRECTION_THRESHOLD) continue;
+		const prefix = action ? `${action} ` : "";
+		results.push({ evidence: matches, reason: `${prefix}同类纠正在 ${matches.length} 次独立执行中出现。`,
+			skillCall: action ? { action } : undefined,
+			correction: matches.find((run) => run.feedback?.summary)?.feedback?.summary });
+	}
+	return results;
+}
+
+function signals(runs: Run[], query: boolean): CandidateSignal[] {
+	const results: CandidateSignal[] = [];
+	for (const [action, calls] of skillActions(runs)) {
+		if (!query && action !== "固定入口") continue;
+		const list = calls.filter((run) => run.skillCall?.issue !== "授权");
+		if (query) {
+			results.push(...correctionSignals(list.filter((run) => !run.reviewedCorrection && run.feedback?.useful === false), action));
+		}
+		const call = list[0]?.skillCall;
+		if (!call?.issue) continue;
+		const end = list.findIndex((item) => item.reviewedIssue || item.skillCall?.issue !== call.issue);
+		const evidence = end < 0 ? list : list.slice(0, end);
+		if (evidence.length >= FAILURE_THRESHOLD) {
+			results.push({ evidence, skillCall: call, reason: `${call.action} 连续 ${evidence.length} 次出现${call.issue}问题。` });
+		}
+	}
+	runs = runs.filter((run) => !run.skillCall && run.failure !== "denied" && run.failure !== "cancelled");
 	const firstSuccess = runs.findIndex((run) => run.failure === undefined);
 	const failures = firstSuccess < 0 ? runs : runs.slice(0, firstSuccess);
 	if (failures.length >= FAILURE_THRESHOLD) {
 		results.push({ evidence: failures, reason: `连续 ${failures.length} 次执行失败。` });
 	}
-	const corrections = new Map<string, Run[]>();
-	for (const run of runs) {
-		const fingerprint = run.feedback?.correction;
-		if (!fingerprint) continue;
-		const matches = corrections.get(fingerprint) ?? [];
-		matches.push(run);
-		corrections.set(fingerprint, matches);
-	}
-	for (const matches of corrections.values()) {
-		if (matches.length >= CORRECTION_THRESHOLD) {
-			results.push({ evidence: matches, reason: `同类纠正在 ${matches.length} 次独立执行中出现。`,
-				correction: matches.find((run) => run.feedback?.summary)?.feedback?.summary });
-		}
-	}
-	return results;
+	return [...results, ...correctionSignals(runs)];
 }
 
 function validRunId(value: unknown): value is string {
@@ -476,6 +599,7 @@ function sanitizeRun(run: TaskRun): TaskRun {
 	});
 	const phase = run.phase === "trial" || run.phase === "scheduled" || run.phase === "retry" || run.phase === "manual" ? run.phase : undefined;
 	return { subject, chatKey: run.chatKey, success: run.success, elapsedMs: run.elapsedMs, retries: run.retries,
+		skillCall: validSkillCall(run.skillCall) ? { action: run.skillCall.action, issue: run.skillCall.issue } : undefined,
 		cost: run.cost, failure, sample, sampleConfirmed: sample && run.sampleConfirmed === true ? true : undefined,
 		missingChecks: missingChecks.length ? missingChecks : undefined, phase,
 		taskType: run.taskType === "diagnosis" || run.taskType === "mutation" ? run.taskType : undefined,
@@ -497,7 +621,7 @@ function recordRun(ledger: Ledger, traceId: string, at: number, run: TaskRun): v
 	};
 	scope.tracks = [track, ...scope.tracks.filter((item) => item !== previousTrack)].slice(0, MAX_TRACKS);
 	const liveKeys = new Set(scope.tracks.map((item) => taskKey(item.subject)));
-	scope.runs = [{ id, traceId, at, key, elapsedMs, retries, cost, failure, sample, sampleConfirmed, missingChecks, phase, taskType, relatedRunId },
+	scope.runs = [{ id, traceId, at, key, elapsedMs, retries, cost, failure, sample, sampleConfirmed, missingChecks, phase, taskType, relatedRunId, skillCall: run.skillCall },
 		...scope.runs.filter((item) => liveKeys.has(item.key))].slice(0, MAX_RUNS);
 	ledger.scopes = [scope, ...ledger.scopes.filter((item) => item !== scope)].slice(0, MAX_SCOPES);
 }
@@ -515,11 +639,14 @@ function applyEvent(ledger: Ledger, event: TaskTraceEvent, now: number): void {
 
 function scopeCandidate(scope: Scope) {
 	// BRD-029：shell 主体不进 skill-evolution 候选流——同类信号由独立复盘引擎按不同阈值处理。
-	const candidates = latestVersions(scope.tracks.filter((track) => track.subject.kind !== "shell"
-		&& visible(track.subject, scope.chatKey))).flatMap((track) => {
+	const tracks = scope.tracks.filter((track) => track.subject.kind !== "shell" && visible(track.subject, scope.chatKey));
+	const queryKeys = new Set(scope.runs.filter(queryRun).map((run) => run.key));
+	const queries = tracks.filter((track) => queryKeys.has(taskKey(track.subject)) && verifiedQueryVersion(track.subject.version));
+	const ordinary = latestVersions(tracks.filter((track) => !queryKeys.has(taskKey(track.subject))));
+	const candidates = [...queries, ...ordinary].flatMap((track) => {
 		const key = taskKey(track.subject);
 		const eligible = scope.runs.filter((run) => run.key === key && run.id > track.reviewedThrough);
-		return signals(eligible).map((signal) => ({ ...signal, track }));
+		return signals(eligible, verifiedQueryVersion(track.subject.version)).map((signal) => ({ ...signal, track }));
 	});
 	// 不变量：signals() 仅在 evidence ≥ 阈值（≥2 条）时入列，evidence[0] 不可能 undefined；?? 0 仅 satisfy noUncheckedIndexedAccess（原式在该分支会 throw，不可达）。
 	return candidates.sort((a, b) => (b.evidence[0]?.id ?? 0) - (a.evidence[0]?.id ?? 0))[0];
@@ -630,11 +757,13 @@ export class TaskPerformance {
 			const perVersion = new Map<string, Run[]>();
 			for (const scope of ledger.scopes) {
 				for (const track of scope.tracks) {
-					if (track.subject.kind === "shell" || track.subject.name !== name) continue;
+					if (track.subject.kind === "shell" || track.subject.name !== name || verifiedQueryVersion(track.subject.version)) continue;
 					if (!visible(track.subject, chatKey)) continue;
 					const key = taskKey(track.subject);
+					const runs = scope.runs.filter((run) => run.key === key);
+					if (runs.some(queryRun)) continue;
 					const list = perVersion.get(track.subject.version) ?? [];
-					list.push(...scope.runs.filter((run) => run.key === key));
+					list.push(...runs);
 					perVersion.set(track.subject.version, list);
 				}
 			}
@@ -645,7 +774,7 @@ export class TaskPerformance {
 		});
 	}
 
-	report(chatKey: string): Promise<string> {
+	report(chatKey: string, showRuns = false): Promise<string> {
 		return this.transaction((ledger, now) => {
 			const rows = new Map<string, { track: Track; runs: Run[]; count: number }>();
 			for (const scope of ledger.scopes) {
@@ -665,7 +794,8 @@ export class TaskPerformance {
 			// BRD-030 §4：同主体多版本 → 新旧对比行（达成率口径 + 证据不足规则；回退建议随对比行给出）。
 			const groups = new Map<string, Array<{ track: Track; runs: Run[] }>>();
 			for (const row of ordered) {
-				if (row.track.subject.kind === "shell") continue;
+				if (row.track.subject.kind === "shell" || row.track.subject.version === "执行前检查"
+					|| verifiedQueryVersion(row.track.subject.version) || row.runs.some(queryRun)) continue;
 				const groupKey = `${row.track.subject.kind}|${row.track.subject.name}`;
 				const list = groups.get(groupKey) ?? [];
 				list.push(row);
@@ -675,7 +805,20 @@ export class TaskPerformance {
 				const line = comparisonLine(comparison);
 				if (line) lines.push(line);
 			}
-			if (rows.size > lines.length) lines.push(`另有 ${rows.size - lines.length} 个任务版本。`);
+			if (rows.size > ordered.length) lines.push(`另有 ${rows.size - ordered.length} 个任务版本。`);
+			const scope = ledger.scopes.find((item) => item.chatKey === chatKey);
+			if (scope) lines.push(...progressComparison(scope));
+			const pending = scope?.runs.filter((run) => queryRun(run) && run.phase !== "trial" && run.traceId && !run.feedback
+				&& run.failure !== "cancelled" && run.skillCall?.issue !== "授权") ?? [];
+			if (pending.length && !showRuns) lines.push("查看可反馈的查询运行 ID 请用 /skill stats runs。");
+			if (pending.length && showRuns) {
+				lines.push("可反馈的查询（最近在前）");
+				for (const run of pending) {
+					const call = run.skillCall!;
+					const subject = rows.get(run.key)?.track.subject;
+					if (subject) lines.push(`- ${reportLabel(subject.name)} ${versionLabel(subject.version)} · ${call.action} ${call.issue ?? "成功"} · ${run.traceId}`);
+				}
+			}
 			return { result: ["最近 30 天的任务表现（每个会话最多保留 24 条明细，闲置 180 天后清理累计计数）", ...lines].join("\n") };
 		});
 	}
@@ -690,19 +833,33 @@ export class TaskPerformance {
 			const firstEvidence = evidence[0];
 			if (firstEvidence === undefined) return { result: undefined };
 			const through = firstEvidence.id;
-			const changed = through > track.offeredThrough;
+			const queryReview: TaskCandidate["queryReview"] = verifiedQueryVersion(track.subject.version)
+				? { kind: candidate.skillCall?.issue ? "issue" : "correction", ids: evidence.map((run) => run.id) }
+				: undefined;
+			const changed = !queryReview && through > track.offeredThrough;
 			if (changed) track.offeredThrough = through;
 			const samples = evidence.flatMap((run) => run.sample ? [run.sample] : []).slice(0, 3).toReversed();
 			const correction = candidate.correction;
-			return { result: { subject: track.subject, reason, samples, ...(correction ? { correction } : {}) }, changed };
+			return { result: { subject: track.subject, reason, samples, ...(correction ? { correction } : {}),
+				...(candidate.skillCall ? { skillCall: candidate.skillCall } : {}), ...(queryReview ? { queryReview } : {}) }, changed };
 		});
 	}
 
-	reviewed(chatKey: string, subject: TaskSubject): Promise<void> {
+	reviewed(chatKey: string, subject: TaskSubject, queryReview?: TaskCandidate["queryReview"]): Promise<void> {
 		return this.transaction((ledger) => {
 			const key = taskKey(subject);
-			const track = ledger.scopes.find((scope) => scope.chatKey === chatKey)?.tracks
-				.find((item) => taskKey(item.subject) === key && visible(item.subject, chatKey));
+			const scope = ledger.scopes.find((item) => item.chatKey === chatKey);
+			const track = scope?.tracks.find((item) => taskKey(item.subject) === key && visible(item.subject, chatKey));
+			if (scope && track && queryReview && verifiedQueryVersion(subject.version)) {
+				const field = queryReview.kind === "issue" ? "reviewedIssue" : "reviewedCorrection";
+				let changed = false;
+				for (const run of scope.runs) {
+					if (run.key !== key || !queryReview.ids.includes(run.id) || run[field]) continue;
+					run[field] = true;
+					changed = true;
+				}
+				return { result: undefined, changed };
+			}
 			if (!track || track.offeredThrough <= track.reviewedThrough) return { result: undefined };
 			track.reviewedThrough = track.offeredThrough;
 			return { result: undefined, changed: true };

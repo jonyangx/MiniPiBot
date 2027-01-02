@@ -6,6 +6,8 @@ import { MAX_LOG_BYTES, MAX_LOG_FILES } from "../infra/logger.ts";
 import { platformId, restrictToOwner } from "../infra/platform.ts";
 import type { TrashConfig } from "../infra/trash.ts";
 import { defaultAllowlist, defaultHardDeny, defaultSensitive } from "../../tools/guard-defaults.ts";
+import { switchValue, type SwitchKey } from "./switches.ts";
+import { readDotenv } from "./env-file.ts";
 import { resolveChannelEnv } from "./setup.ts";
 import type { AcpEngineConfig } from "../../tools/acp-client.ts";
 import { migrateLegacyConfig, migrateRunStateOut, operatorValue, readConfigJson, validateConfigObject } from "./runtime-config.ts";
@@ -86,6 +88,8 @@ export interface VerifyConfig {
 }
 
 export interface AppConfig {
+	/** 只记录启动时由 .env 补入的键名，供 CLI 诊断来源。 */
+	dotenvKeys?: ReadonlySet<string>;
 	stateDir: string;
 	agentDir: string;
 	/** 用户临时文件目录（stateDir/tmp）；用于生成文件和传输中转 */
@@ -422,32 +426,6 @@ function env(name: string, fallback = ""): string {
 }
 
 /**
- * 读取 dotenv 文件（KEY=VALUE，支持引号与行内注释）。
- * 用于 <stateDir>/.env（用户全局密钥/运营参数唯一 env 载体）。
- */
-function readEnvFileAt(p: string): Record<string, string> {
-	const out: Record<string, string> = {};
-	try {
-		if (!fs.existsSync(p)) return out;
-		for (const line of fs.readFileSync(p, "utf8").split("\n")) {
-			const trimmed = line.trim();
-			if (!trimmed || trimmed.startsWith("#")) continue;
-			const eq = trimmed.indexOf("=");
-			if (eq <= 0) continue;
-			const key = trimmed.slice(0, eq).trim();
-			let value = trimmed.slice(eq + 1).trim();
-			if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-				value = value.slice(1, -1);
-			}
-			out[key] = value;
-		}
-	} catch {
-		/* 读取失败按空处理 */
-	}
-	return out;
-}
-
-/**
  * 全局 HOME 目录：默认 ~/.minipibot（可用 MINIPIBOT_STATE_DIR 显式覆盖）。
  * 启动时创建 skills/commands/logs/memories/tmp 子目录并初始化 .env 模板（已存在不覆盖）。
  */
@@ -481,10 +459,10 @@ export function ensureGlobalHome(stateDir: string): void {
 }
 
 /** env 查找：真实环境变量 > <stateDir>/.env > fallback。 */
-function makeEnvLookup(stateDir: string) {
-	const dotenv = readEnvFileAt(path.join(stateDir, ".env"));
+function makeEnvLookup(stateDir: string, environment: NodeJS.ProcessEnv) {
+	const dotenv = readDotenv(path.join(stateDir, ".env"));
 	return (name: string, fallback = ""): string => {
-		const v = process.env[name];
+		const v = environment[name];
 		if (v !== undefined && v !== "") return v;
 		const dv = dotenv[name];
 		if (dv !== undefined && dv !== "") return dv;
@@ -500,9 +478,9 @@ function makeEnvLookup(stateDir: string) {
 function migrateLegacyEnvFile(stateDir: string): void {
 	const legacyPath = path.join(stateDir, "env");
 	if (!fs.existsSync(legacyPath)) return;
-	const legacy = readEnvFileAt(legacyPath);
+	const legacy = readDotenv(legacyPath);
 	const dotenvPath = path.join(stateDir, ".env");
-	const dotenv = readEnvFileAt(dotenvPath);
+	const dotenv = readDotenv(dotenvPath);
 	const additions = Object.entries(legacy).filter(([k, v]) => dotenv[k] === undefined || dotenv[k] === "");
 	if (additions.length) {
 		try {
@@ -611,6 +589,9 @@ export function configuredStateDir(): string {
 	return path.resolve(env("MINIPIBOT_STATE_DIR", path.join(os.homedir(), ".minipibot")));
 }
 
+// CLI 和测试可能在同一进程内多次载入同一目录。只记来源目录，避免重复载入把 .env 误报为外部环境。
+const dotenvOrigins = new Map<string, string>();
+
 export function loadConfig(): AppConfig {
 	const stateDir = configuredStateDir();
 	ensureGlobalHome(stateDir);
@@ -621,13 +602,14 @@ export function loadConfig(): AppConfig {
 	// process.env——不并入则按模板写在 .env 的密钥永远读不到（启动 no model available / 运行期 401）。
 	// 优先级：真实环境变量 > .env > channels.json > 默认（.env 位于 channels.json 之上，
 	// wecom pick 同口径；setChannel 双写两处保持值一致）。
-	const mergeEnvFile = (p: string): void => {
-		for (const [k, v] of Object.entries(readEnvFileAt(p))) {
-			if (process.env[k] === undefined || process.env[k] === "") process.env[k] = v;
+	const dotenvKeys = new Set<string>();
+	for (const [key, value] of Object.entries(readDotenv(path.join(stateDir, ".env")))) {
+		if (!process.env[key] && value) {
+			process.env[key] = value;
+			dotenvOrigins.set(key, stateDir);
 		}
-	};
-	mergeEnvFile(path.join(stateDir, ".env"));
-	const envf = makeEnvLookup(stateDir);
+		if (dotenvOrigins.get(key) === stateDir && process.env[key] === value) dotenvKeys.add(key);
+	}
 	// BRD-006 R6：旧文件一次性迁入 config.json（幂等；旧文件保留作回滚副本），
 	// schema 校验 fail-closed（非法键/类型拒启，不静默忽略）。
 	migrateLegacyConfig(stateDir);
@@ -635,28 +617,36 @@ export function loadConfig(): AppConfig {
 	// 失败不阻塞启动——config 段残留无害，下次启动重试）。
 	migrateRunStateOut(stateDir);
 	const configDoc = readConfigJson(stateDir);
+	fs.mkdirSync(path.join(stateDir, ".pi"), { recursive: true });
+	return resolveAppConfig(stateDir, configDoc, dotenvKeys);
+}
+
+/** CLI 在配置锁内预检候选配置，复用启动校验，避免写入无法启动的跨键组合。 */
+export function resolveAppConfig(
+	stateDir: string, configDoc: Record<string, unknown>, dotenvKeys?: ReadonlySet<string>, environment: NodeJS.ProcessEnv = process.env,
+	overrides?: Map<string, string>,
+): AppConfig {
+	const envf = makeEnvLookup(stateDir, environment);
 	const schemaErrors = validateConfigObject(configDoc);
 	if (schemaErrors.length) throw new Error(`config.json 校验失败：${schemaErrors.join("；")}`);
 	// 分层取值：真实环境变量 > .env > config.json > 内置默认（envf 只查前两者；
 	// config.json 段存在对应键时作为无 env 的取值源——env 语义不变，显式 env 永远赢）。
 	const fromJson = (section: string, key: string): import("./runtime-config.ts").OperatorKeyValue | undefined => operatorValue(configDoc, section, key);
-	const envKey = (name: string): string | undefined => {
-		const v = process.env[name];
+	const envKey = (name: string, field?: string): string | undefined => {
+		const v = environment[name];
+		if (v && field) overrides?.set(field, name);
 		return v === undefined || v === "" ? undefined : v;
 	};
 	/** 数值型分层：env > .env（envf 逐 key 检测需显式传 fallback）> config.json > 默认。 */
 	const layeredInt = (envName: string, section: string, key: string, fallback: number): number => {
-		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
+		const raw = envKey(envName, `${section}.${key}`) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
 		const value = Number(raw ?? String(fallback));
 		if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${envName}/${section}.${key} must be a positive integer`);
 		return value;
 	};
-	const layeredBool = (envName: string, section: string, key: string, fallback: boolean): boolean => {
-		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "boolean" ? String(fromJson(section, key)) : undefined) ?? String(fallback);
-		return raw === "1" || raw === "true";
-	};
+	const flag = (key: SwitchKey): boolean => switchValue(key, configDoc, environment);
 	const layeredIntInRange = (envName: string, section: string, key: string, fallback: number, min: number, max: number): number => {
-		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
+		const raw = envKey(envName, `${section}.${key}`) ?? (typeof fromJson(section, key) === "number" ? String(fromJson(section, key)) : undefined);
 		const value = Number(raw ?? String(fallback));
 		if (!Number.isInteger(value) || value < min || value > max) {
 			throw new Error(`${envName}/${section}.${key} must be an integer in [${min}, ${max}]`);
@@ -673,7 +663,7 @@ export function loadConfig(): AppConfig {
 		return value;
 	};
 	const layeredList = (envName: string, section: string, key: string, fallback: string[]): string[] => {
-		const raw = envKey(envName);
+		const raw = envKey(envName, `${section}.${key}`);
 		if (raw !== undefined) return splitList(raw);
 		const fromConfig = fromJson(section, key);
 		return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? fromConfig as string[] : fallback;
@@ -689,12 +679,12 @@ export function loadConfig(): AppConfig {
 	};
 	/** 字符串型分层：env > config.json > undefined（空串视为未配置）。 */
 	const layeredString = (envName: string, section: string, key: string): string | undefined => {
-		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
+		const raw = envKey(envName, `${section}.${key}`) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
 		return raw === undefined || raw === "" ? undefined : raw;
 	};
 	/** 角色化模型键分层（env > config.json > 未配置；格式非法 fail-closed 拒启）。 */
 	const layeredRoleKey = (envName: string, section: string, key: string): string | undefined => {
-		const raw = envKey(envName) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
+		const raw = envKey(envName, `${section}.${key}`) ?? (typeof fromJson(section, key) === "string" ? String(fromJson(section, key)) : undefined);
 		if (raw === undefined) return undefined;
 		if (!/^[^/\s]+\/\S+$/.test(raw)) throw new Error(`${envName}/${section}.${key} 必须是 "provider/id" 形式：${raw}`);
 		return raw;
@@ -703,8 +693,8 @@ export function loadConfig(): AppConfig {
 	try { new Intl.DateTimeFormat("en", { timeZone: workflowTimezone }); }
 	catch { throw new Error("MINIPIBOT_WORKFLOW_TIMEZONE must be a valid time zone (e.g. Asia/Shanghai)"); }
 	const agentDir = path.join(stateDir, ".pi");
-	fs.mkdirSync(agentDir, { recursive: true });
 	const config: AppConfig = {
+		dotenvKeys,
 		stateDir,
 		agentDir,
 		tmpDir: path.join(stateDir, "tmp"),
@@ -731,7 +721,7 @@ export function loadConfig(): AppConfig {
 			if (raw === "auto" || raw === "on" || raw === "off") return raw;
 			throw new Error(`MINIPIBOT_SANDBOX must be "auto", "on" or "off": ${raw}`);
 		})(),
-		sandboxNet: envf("MINIPIBOT_SANDBOX_NET", "1") !== "0",
+		sandboxNet: flag("sandbox.net"),
 		maxActiveSessions: positiveInt("MINIPIBOT_MAX_ACTIVE_SESSIONS", 16, envf),
 		queueMax: layeredInt("MINIPIBOT_QUEUE_MAX", "session", "queueMax", 8),
 		sessionMaxBytes: positiveInt("MINIPIBOT_SESSION_MAX_BYTES", 2000000, envf),
@@ -740,14 +730,14 @@ export function loadConfig(): AppConfig {
 		// P3：compaction 触发水位（session.* 需重启；等于 SDK 缺省 16384 时 settings 不下发该键）。
 		compactionReserveTokens: layeredIntInRange("MINIPIBOT_COMPACTION_RESERVE_TOKENS", "session", "compactionReserveTokens", 16384, 2048, 131072),
 		// P1：codemode 编排工具（privileged/编码子会话；tools.codemode / MINIPIBOT_CODEMODE kill-switch）。
-		codemodeEnabled: layeredBool("MINIPIBOT_CODEMODE", "tools", "codemode", true),
+		codemodeEnabled: flag("tools.codemode"),
 		// BRD-026 R4：编码验证成功后自动评审当前变更（review.afterCoding / MINIPIBOT_REVIEW_AFTER_CODING，计费面缺省关）。
-		reviewAfterCoding: layeredBool("MINIPIBOT_REVIEW_AFTER_CODING", "review", "afterCoding", false),
-		memoryCandidates: envf("MINIPIBOT_MEMORY_CANDIDATES", "0") === "1",
-		memoryHistory: envf("MINIPIBOT_MEMORY_HISTORY", "0") === "1",
-		memoryRouter: layeredBool("MINIPIBOT_MEMORY_ROUTER", "memory", "router", false),
+		reviewAfterCoding: flag("review.afterCoding"),
+		memoryCandidates: flag("memory.candidates"),
+		memoryHistory: flag("memory.history"),
+		memoryRouter: flag("memory.router"),
 		memoryRouterModel: layeredRoleKey("MINIPIBOT_MEMORY_ROUTER_MODEL", "memory", "routerModel"),
-		skillReflection: layeredBool("MINIPIBOT_SKILL_REFLECTION", "reflection", "enabled", true),
+		skillReflection: flag("reflection.enabled"),
 		// 2026-12 提频治理：轮数节奏 10→20、复杂轮阈值 10→15；新增三道门槛（轨迹冷却/每日提案上限/skip 冷却）。
 		skillReflectionTurns: layeredInt("MINIPIBOT_SKILL_REFLECTION_TURNS", "reflection", "turns", 20),
 		skillReflectionToolCalls: layeredInt("MINIPIBOT_SKILL_REFLECTION_TOOL_CALLS", "reflection", "toolCalls", 15),
@@ -755,8 +745,8 @@ export function loadConfig(): AppConfig {
 		skillReflectionDailyProposals: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_DAILY_PROPOSALS", "reflection", "dailyProposals", 2, 0, 50),
 		skillReflectionSkipCooldownHours: layeredIntInRange("MINIPIBOT_SKILL_REFLECTION_SKIP_COOLDOWN_HOURS", "reflection", "skipCooldownHours", 24, 0, 720),
 		// BRD-029：Shell 任务复盘（证据驱动建议分流；reflection.taskReflection / MINIPIBOT_TASK_REFLECTION，默认关）。
-		taskReflection: layeredBool("MINIPIBOT_TASK_REFLECTION", "reflection", "taskReflection", false),
-		execReviewer: layeredBool("MINIPIBOT_EXEC_REVIEWER", "approval", "reviewer", true),
+		taskReflection: flag("reflection.taskReflection"),
+		execReviewer: flag("approval.reviewer"),
 		// BRD-006 R2：副作用模式 union（默认 ∪ config.json ∪ env，只增不减；同 DENY 类语义）。
 		// 2026-12 对抗审查对账守卫发现：approval.sideEffects 曾 schema 声明可写但 loader 只读
 		// env——同 P0-3 型裂缝，现并入 config.json 路径（jsonStringList）。
@@ -764,12 +754,12 @@ export function loadConfig(): AppConfig {
 			jsonStringList("approval", "sideEffects").join(",")),
 		attachmentMaxMiB: Math.min(100, positiveInt("MINIPIBOT_ATTACHMENT_MAX_MIB", 100, envf)),
 		attachmentMaxChars: positiveInt("MINIPIBOT_ATTACHMENT_MAX_CHARS", 200_000, envf),
-		correctionLearning: envf("MINIPIBOT_CORRECTION_LEARNING", "1") === "1",
+		correctionLearning: flag("correctionLearning"),
 		correctionTurns: positiveInt("MINIPIBOT_CORRECTION_TURNS", 5, envf),
-		commitmentTracking: envf("MINIPIBOT_COMMITMENT_TRACKING", "1") === "1",
+		commitmentTracking: flag("commitmentTracking"),
 		postmortemHour: positiveInt("MINIPIBOT_POSTMORTEM_HOUR", 4, envf),
 		selfRepair: {
-			enabled: layeredBool("MINIPIBOT_SELF_REPAIR", "selfRepair", "enabled", false),
+			enabled: flag("selfRepair.enabled"),
 			timeoutMs: layeredInt("MINIPIBOT_REPAIR_TIMEOUT_MS", "selfRepair", "timeoutMs", 1_200_000),
 			bootTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_BOOT_TIMEOUT_S", "selfRepair", "bootTimeoutS", 30, 10, 300),
 			reviewTtlMs: layeredInt("MINIPIBOT_REPAIR_REVIEW_TTL_MS", "selfRepair", "reviewTtlMs", 900_000),
@@ -777,7 +767,7 @@ export function loadConfig(): AppConfig {
 			cooldownDays: layeredInt("MINIPIBOT_REPAIR_COOLDOWN_DAYS", "selfRepair", "cooldownDays", 7),
 			maxPerFingerprint: layeredInt("MINIPIBOT_REPAIR_MAX_PER_FINGERPRINT", "selfRepair", "maxPerFingerprint", 2),
 			verifyTimeoutS: layeredIntInRange("MINIPIBOT_REPAIR_VERIFY_TIMEOUT_S", "selfRepair", "verifyTimeoutS", 60, 10, 600),
-			strictProtectedDeny: layeredBool("MINIPIBOT_REPAIR_STRICT_PROTECTED_DENY", "selfRepair", "strictProtectedDeny", false),
+			strictProtectedDeny: flag("selfRepair.strictProtectedDeny"),
 			selfApplyMode: (() => {
 				const raw = envKey("MINIPIBOT_REPAIR_SELF_APPLY_MODE")
 					?? (typeof fromJson("selfRepair", "selfApplyMode") === "string" ? String(fromJson("selfRepair", "selfApplyMode")) : undefined)
@@ -790,7 +780,7 @@ export function loadConfig(): AppConfig {
 		logMaxBytes: Math.min(MAX_LOG_BYTES, positiveInt("MINIPIBOT_LOG_MAX_BYTES", MAX_LOG_BYTES, envf)),
 		logFiles: intInRange("MINIPIBOT_LOG_FILES", 3, 1, MAX_LOG_FILES, envf),
 		tmpCleanup: {
-			enabled: layeredBool("MINIPIBOT_TMP_CLEANUP", "tmp", "cleanup", true),
+			enabled: flag("tmp.cleanup"),
 			olderThanDays: layeredInt("MINIPIBOT_TMP_CLEANUP_DAYS", "tmp", "days", 3),
 			hour: layeredIntInRange("MINIPIBOT_TMP_CLEANUP_HOUR", "tmp", "hour", 4, 0, 23),
 			// BRD-018 F1 容量护栏：tmp 总量上限（MiB），0 = 关闭（默认；最后手段阀门）。
@@ -807,12 +797,8 @@ export function loadConfig(): AppConfig {
 				const t = (sec as Record<string, unknown>).trash;
 				return t && typeof t === "object" && !Array.isArray(t) ? (t as Record<string, unknown>) : undefined;
 			})();
-			const bool = (envName: string, key: string, fallback: boolean): boolean => {
-				const raw = envKey(envName) ?? (typeof trashDoc?.[key] === "boolean" ? String(trashDoc![key]) : undefined) ?? String(fallback);
-				return raw === "1" || raw === "true";
-			};
 			const intIn = (envName: string, key: string, fallback: number, min: number, max: number): number => {
-				const raw = envKey(envName) ?? (typeof trashDoc?.[key] === "number" ? String(trashDoc![key]) : undefined);
+				const raw = envKey(envName, `delete.trash.${key}`) ?? (typeof trashDoc?.[key] === "number" ? String(trashDoc![key]) : undefined);
 				const value = Number(raw ?? String(fallback));
 				if (!Number.isInteger(value) || value < min || value > max) {
 					throw new Error(`${envName}/delete.trash.${key} must be an integer in [${min}, ${max}]`);
@@ -820,7 +806,7 @@ export function loadConfig(): AppConfig {
 				return value;
 			};
 			const roots = ((): string[] => {
-				const raw = envKey("MINIPIBOT_TRASH_ROOTS");
+				const raw = envKey("MINIPIBOT_TRASH_ROOTS", "delete.trash.roots");
 				if (raw !== undefined) return splitList(raw);
 				const fromConfig = trashDoc?.["roots"];
 				return Array.isArray(fromConfig) && fromConfig.every((s) => typeof s === "string") ? (fromConfig as string[]) : [];
@@ -831,7 +817,7 @@ export function loadConfig(): AppConfig {
 			}
 			return {
 				trash: {
-					enabled: bool("MINIPIBOT_TRASH_ENABLED", "enabled", false),
+					enabled: flag("delete.trash.enabled"),
 					retentionDays: intIn("MINIPIBOT_TRASH_RETENTION_DAYS", "retentionDays", 7, 0, 365),
 					maxTotalMiB: intIn("MINIPIBOT_TRASH_MAX_TOTAL_MIB", "maxTotalMiB", 0, 0, 1048576),
 					roots,
@@ -865,7 +851,7 @@ export function loadConfig(): AppConfig {
 		toolCallLimit: layeredInt("MINIPIBOT_TOOL_CALL_LIMIT", "limits", "toolCallLimit", 20),
 		// BRD-006 R4：溢出落盘阈值（对齐 Hermes 100K；env 可调；config.json limits.toolResultMaxChars 分层）。
 		toolResultMaxChars: layeredInt("MINIPIBOT_TOOL_RESULT_MAX_CHARS", "limits", "toolResultMaxChars", 100_000),
-		toolsForAllUsers: envf("MINIPIBOT_TOOLS_FOR_ALL_USERS", "0") === "1",
+		toolsForAllUsers: flag("tools.forAllUsers"),
 		// DENY 类配置 union 语义（默认 ∪ config.json ∪ env，env/config 只增不减）：运营者以「追加」
 		// 意图配置不会静默缩小默认保护（零风险原则）；空值回落默认。ALLOW 类（bashAllowlist）保持
 		// replace——白名单本就是运营者自定义集。
@@ -883,13 +869,13 @@ export function loadConfig(): AppConfig {
 		updateRef: envf("MINIPIBOT_UPDATE_REF", "main"),
 		// BRD-042 R5：/update dev 依赖保留形态开关（env > .env > config.json > 默认 false；
 		// 仅读本键——与 selfRepair.enabled 的并集在 sourceUpdateDeps 单点合成）。
-		updatePreserveDevDependencies: layeredBool("MINIPIBOT_UPDATE_PRESERVE_DEV", "update", "preserveDevDependencies", false),
+		updatePreserveDevDependencies: flag("update.preserveDevDependencies"),
 		adminUserids: envf("MINIPIBOT_ADMIN_USERIDS", "")
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean),
 		approvalMode: (() => {
-			const raw = envKey("MINIPIBOT_APPROVAL_MODE")
+			const raw = envKey("MINIPIBOT_APPROVAL_MODE", "approval.mode")
 				?? (fromJson("approval", "mode") === "admin" || fromJson("approval", "mode") === "off" ? String(fromJson("approval", "mode")) : undefined)
 				?? "admin";
 			if (raw === "admin" || raw === "off") return raw;
@@ -901,11 +887,11 @@ export function loadConfig(): AppConfig {
 		approvalWaitLimit: layeredInt("MINIPIBOT_APPROVAL_WAIT_LIMIT", "approval", "waitLimit", 1),
 		approvalCardRatePerMin: layeredInt("MINIPIBOT_APPROVAL_CARD_RATE", "approval", "cardRatePerMin", 6),
 		// BRD-009 R5：审批事件续跑总开关（默认开；热加载键 approval.resume——60s sweeper 重读，关唤醒不需重启）。
-		approvalResume: layeredBool("MINIPIBOT_APPROVAL_RESUME", "approval", "resume", true),
+		approvalResume: flag("approval.resume"),
 		// BRD-043 R5：只读脚本确定性自动放行（缺省关；热键——审批工具装配经会话级 getter 现读）。
-		approvalReadonlyAuto: layeredBool("MINIPIBOT_APPROVAL_READONLY_AUTO", "approval", "readonlyAuto", false),
+		approvalReadonlyAuto: flag("approval.readonlyAuto"),
 		// BRD-043 R4：orca 派发预评估（缺省关；热键——orca_exec 装配经会话级 getter 现读）。
-		orcaPreflight: layeredBool("MINIPIBOT_ORCA_PREFLIGHT", "orca", "preflight", false),
+		orcaPreflight: flag("orca.preflight"),
 		bashAllowlist: layeredList("MINIPIBOT_BASH_ALLOWLIST", "bash", "allowlist",
 			defaultAllowlist(platformId())), // BRD-013 R3：Linux 四条原文不变；darwin/windows 平台默认
 		a2aAgents: (() => {
@@ -924,19 +910,19 @@ export function loadConfig(): AppConfig {
 			});
 		})(),
 		a2aServerPort: (() => {
-			const rawEnv = envf("MINIPIBOT_A2A_SERVER_PORT", "").trim();
+			const rawEnv = (envKey("MINIPIBOT_A2A_SERVER_PORT", "gateway.a2aServerPort") ?? "").trim();
 			if (rawEnv) return intInRange("MINIPIBOT_A2A_SERVER_PORT", 0, 0, 65535, envf);
 			const cfgPort = fromJson("gateway", "a2aServerPort");
 			return typeof cfgPort === "number" ? cfgPort : 0;
 		})(),
 		a2aServerBind: (() => {
-			const rawEnv = envf("MINIPIBOT_A2A_SERVER_BIND", "").trim();
+			const rawEnv = (envKey("MINIPIBOT_A2A_SERVER_BIND", "gateway.a2aServerBind") ?? "").trim();
 			if (rawEnv) return rawEnv;
 			const cfgBind = fromJson("gateway", "a2aServerBind");
 			return typeof cfgBind === "string" && cfgBind.trim() ? cfgBind.trim() : "127.0.0.1";
 		})(),
 		a2aPublicUrl: (() => {
-			const raw = envf("MINIPIBOT_A2A_PUBLIC_URL", "").trim()
+			const raw = (envKey("MINIPIBOT_A2A_PUBLIC_URL", "gateway.a2aPublicUrl") ?? "").trim()
 				|| (typeof fromJson("gateway", "a2aPublicUrl") === "string" ? String(fromJson("gateway", "a2aPublicUrl")).trim() : "");
 			if (!raw) return undefined;
 			if (!/^https?:\/\/\S+$/.test(raw) || raw.includes("@")) {
@@ -953,19 +939,19 @@ export function loadConfig(): AppConfig {
 		gatewayRequestTimeoutMs: layeredInt("MINIPIBOT_GATEWAY_REQUEST_TIMEOUT_MS", "gateway", "requestTimeoutMs", 600000),
 		gatewayAllowedOrigins: layeredList("MINIPIBOT_MCP_ALLOWED_ORIGINS", "gateway", "allowedOrigins", []),
 		mcpServerPort: (() => {
-			const rawEnv = envf("MINIPIBOT_MCP_SERVER_PORT", "").trim();
+			const rawEnv = (envKey("MINIPIBOT_MCP_SERVER_PORT", "gateway.mcpServerPort") ?? "").trim();
 			if (rawEnv) return intInRange("MINIPIBOT_MCP_SERVER_PORT", 0, 0, 65535, envf);
 			const cfgPort = fromJson("gateway", "mcpServerPort");
 			return typeof cfgPort === "number" ? cfgPort : 0;
 		})(),
 		mcpServerBind: (() => {
-			const rawEnv = envf("MINIPIBOT_MCP_SERVER_BIND", "").trim();
+			const rawEnv = (envKey("MINIPIBOT_MCP_SERVER_BIND", "gateway.mcpServerBind") ?? "").trim();
 			if (rawEnv) return rawEnv;
 			const cfgBind = fromJson("gateway", "mcpServerBind");
 			return typeof cfgBind === "string" && cfgBind.trim() ? cfgBind.trim() : "127.0.0.1";
 		})(),
 		mcpServerToken: envf("MINIPIBOT_MCP_SERVER_TOKEN", "").trim(),
-		mcpExposePrompts: layeredBool("MINIPIBOT_MCP_EXPOSE_PROMPTS", "gateway", "exposePrompts", false),
+		mcpExposePrompts: flag("gateway.exposePrompts"),
 		gatewaySkills: normalizeSkillNames(layeredList("MINIPIBOT_GATEWAY_SKILLS", "gateway", "skills", [])),
 		// skill 名单分层（BRD-015 R6）：协议显式名单（env > config.json）→ 全局 gatewaySkills 回落。
 		a2aSkills: normalizeSkillNames(layeredList("MINIPIBOT_A2A_SKILLS", "gateway", "a2aSkills",
@@ -1027,9 +1013,9 @@ export function loadConfig(): AppConfig {
 		jobsMaxActive: layeredIntInRange("MINIPIBOT_JOBS_MAX_ACTIVE", "jobs", "maxActive", 4, 1, 16),
 		jobsTimeoutMs: layeredIntInRange("MINIPIBOT_JOBS_TIMEOUT_MS", "jobs", "timeoutMs", 600_000, 1000, 7_200_000),
 		jobsRingBufferBytes: layeredIntInRange("MINIPIBOT_JOBS_RING_BYTES", "jobs", "ringBufferBytes", 512 * 1024, 64 * 1024, 2 * 1024 * 1024),
-		jobsSpillEnabled: layeredBool("MINIPIBOT_JOBS_SPILL", "jobs", "spillEnabled", true),
+		jobsSpillEnabled: flag("jobs.spillEnabled"),
 		// R03 FR-1 检查点（Q-8 裁决初值：20 份/64MiB，可逆）。
-		checkpointEnabled: layeredBool("MINIPIBOT_CHECKPOINTS", "checkpoints", "enabled", true),
+		checkpointEnabled: flag("checkpoints.enabled"),
 		checkpointMaxFiles: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_FILES", "checkpoints", "maxFiles", 20, 1, 100),
 		checkpointMaxTotalBytes: layeredIntInRange("MINIPIBOT_CHECKPOINT_MAX_BYTES", "checkpoints", "maxTotalBytes", 64 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
 		// BRD-025 R6：编码任务记录保留期与每主体限额（复用每日低峰清理；记录本身 <256KiB 有界）。
@@ -1039,22 +1025,22 @@ export function loadConfig(): AppConfig {
 		},
 		// BRD-027：编码经验学习（默认关，与记忆候选同款开关语义；记录按 项目×主体 隔离，保留期约束）。
 		codingExperience: {
-			enabled: layeredBool("MINIPIBOT_CODING_EXPERIENCE", "codingExperience", "enabled", false),
+			enabled: flag("codingExperience.enabled"),
 			retentionDays: layeredIntInRange("MINIPIBOT_CODING_EXPERIENCE_RETENTION_DAYS", "codingExperience", "retentionDays", 90, 0, 3650),
 			maxPerProject: layeredIntInRange("MINIPIBOT_CODING_EXPERIENCE_MAX_PER_PROJECT", "codingExperience", "maxPerProject", 64, 1, 500),
 		},
 		// R07 FR-7 任务面板。
 		panelMaxActiveTasks: layeredIntInRange("MINIPIBOT_PANEL_MAX_ACTIVE", "panel", "maxActiveTasks", 100, 1, 500),
 		panelRetentionDays: layeredIntInRange("MINIPIBOT_PANEL_RETENTION_DAYS", "panel", "retentionDays", 30, 1, 365),
-		panelDueActions: layeredBool("MINIPIBOT_PANEL_DUE_ACTIONS", "panel", "dueActions", true),
+		panelDueActions: flag("panel.dueActions"),
 		// R07 FR-6 委派并行度。
 		maxParallelSubtasks: layeredIntInRange("MINIPIBOT_MAX_PARALLEL_SUBTASKS", "agents", "maxParallelSubtasks", 2, 1, 4),
 		// R06 FR-5 MCP 在途并发（server 级）。
 		wecom: (() => {
-			// 优先级：真实环境变量 > channels.json（$ENV 插值） > .env（启动已并入进程环境） > 默认
-			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom");
+			// 优先级：真实环境变量 > .env（启动已并入进程环境） > channels.json（$ENV 插值） > 默认
+			const fromJson = resolveChannelEnv(path.join(stateDir, "channels.json"), "wecom", environment);
 			const pick = (k: string, fallback = ""): string => {
-				if (process.env[k]) return process.env[k];
+				if (environment[k]) return environment[k];
 				if (fromJson[k]) return fromJson[k];
 				return envf(k, fallback);
 			};
@@ -1068,7 +1054,7 @@ export function loadConfig(): AppConfig {
 		// BRD-037：Orca 编排桥（orca.* 需重启；userDataPath/bin 供桥与 skill 的
 		// env 前缀共用单一数据根口径）。
 		orca: {
-			bridgeEnabled: layeredBool("MINIPIBOT_ORCA_BRIDGE", "orca", "bridgeEnabled", false),
+			bridgeEnabled: flag("orca.bridgeEnabled"),
 			bridgePollMs: layeredIntInRange("MINIPIBOT_ORCA_BRIDGE_POLL_MS", "orca", "bridgePollMs", 60_000, 15_000, 3_600_000),
 			bridgeTerminalHandle: layeredString("MINIPIBOT_ORCA_BRIDGE_TERMINAL", "orca", "bridgeTerminalHandle"),
 			bridgeNotifyChatid: layeredString("MINIPIBOT_ORCA_BRIDGE_NOTIFY", "orca", "bridgeNotifyChatid"),
@@ -1079,7 +1065,7 @@ export function loadConfig(): AppConfig {
 		},
 		// BRD-052：ease 桥（ease.* 需重启——monitor 面轮询 status 探针＋stream 面事件流〔schema ≥5 探针门控〕）。
 		ease: {
-			bridgeEnabled: layeredBool("MINIPIBOT_EASE_BRIDGE", "ease", "bridgeEnabled", false),
+			bridgeEnabled: flag("ease.bridgeEnabled"),
 			bridgePollMs: layeredIntInRange("MINIPIBOT_EASE_BRIDGE_POLL_MS", "ease", "bridgePollMs", 60_000, 15_000, 3_600_000),
 			bridgeNotifyChatid: layeredString("MINIPIBOT_EASE_BRIDGE_NOTIFY", "ease", "bridgeNotifyChatid"),
 			bin: layeredString("MINIPIBOT_EASE_BIN", "ease", "bin") || "ease-cli",
@@ -1087,7 +1073,7 @@ export function loadConfig(): AppConfig {
 		// BRD-049：统一任务生命周期监控与反馈（task.* 需重启——门禁面语义，不进热键）。
 		// R2 推送默认关（fail-closed opt-in）；heartbeat/stall 为 R3/R4 节奏键。
 		task: {
-			notifyEnabled: layeredBool("MINIPIBOT_TASK_NOTIFY_ENABLED", "task", "notifyEnabled", false),
+			notifyEnabled: flag("task.notifyEnabled"),
 			notifyChatid: layeredString("MINIPIBOT_TASK_NOTIFY_CHATID", "task", "notifyChatid"),
 			heartbeatMinutes: layeredIntInRange("MINIPIBOT_TASK_HEARTBEAT_MINUTES", "task", "heartbeatMinutes", 2, 1, 60),
 			stallMinutes: layeredIntInRange("MINIPIBOT_TASK_STALL_MINUTES", "task", "stallMinutes", 10, 1, 1440),
@@ -1097,7 +1083,7 @@ export function loadConfig(): AppConfig {
 		// max ≥ warn + 16（滞回带）fail-closed 拒启——护栏自相矛盾的配置活不到运行期。
 		// 校验只约束启用态：guardEnabled=false = 现状逐字节一致（矛盾值原样保留不拒启）。
 		memory: (() => {
-			const guardEnabled = layeredBool("MINIPIBOT_MEMORY_GUARD", "memory", "guardEnabled", true);
+			const guardEnabled = flag("memory.guardEnabled");
 			const warnMib = layeredIntInRange("MINIPIBOT_MEMORY_WARN_MIB", "memory", "warnMib", 300, 128, 4096);
 			const maxMib = layeredIntInRange("MINIPIBOT_MEMORY_MAX_MIB", "memory", "maxMib", 400, 128, 4096);
 			if (guardEnabled && maxMib < warnMib + 16) {
@@ -1107,12 +1093,12 @@ export function loadConfig(): AppConfig {
 				guardEnabled,
 				warnMib,
 				maxMib,
-				shedCoding: layeredBool("MINIPIBOT_MEMORY_SHED_CODING", "memory", "shedCoding", false),
+				shedCoding: flag("memory.shedCoding"),
 			};
 		})(),
 		// BRD-053：bot-swarm-dsh 出站 WSS 桥（默认关；token 仅从 env 读取）。
 		swarm: (() => {
-			const enabled = layeredBool("MINIPIBOT_SWARM_ENABLED", "swarm", "enabled", false);
+			const enabled = flag("swarm.enabled");
 			const url = (layeredString("MINIPIBOT_SWARM_URL", "swarm", "url") ?? "").trim();
 			const botName = (layeredString("MINIPIBOT_SWARM_BOT_NAME", "swarm", "botName") ?? "").trim();
 			const tokenEnv = (layeredString("MINIPIBOT_SWARM_TOKEN_ENV", "swarm", "tokenEnv") ?? "MINIPIBOT_SWARM_TOKEN").trim();

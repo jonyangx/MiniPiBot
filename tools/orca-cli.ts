@@ -635,7 +635,8 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 			"【提交审批卡前必先核实命令与 flag】任何变更命令出卡前，先用 agent-context --json 或 cli.py help --search 核实组+子命令与 flag 真实存在——臆造名/过期 flag 会废掉一张卡和一轮等待（宿主已做子命令级拦截，flag 级靠这条纪律兜底）。",
 			"【有界等待纪律】等待任务结果一律用有界模板（窗口 ≤96s + 循环内每 ~15s 心跳输出已等待时长与最新状态，到期未达终态即退出并报告当前状态与续查指引——模板见 orca skill「有界等待」节）；勿自写无界轮询脚本（run_shell_script 执行预算 120s，超时即被强杀）。",
 			"勿用 --wait 等待答复或完成：澄清与完成通知由宿主桥推送；worker-start/dispatch 派出后宿主桥自动跟进任务进展并推送（终态即停），需要即时状态可用只读 worker-list/task-list 或 skill 的 scripts/orca-tasks。",
-			"输出仅供你分析：回复用户只给关键摘要与结论（SHELL_OUTPUT_REPORT_RULE 同纪律）。",
+			// 「输出只给摘要」由 SHELL_OUTPUT_REPORT_RULE 承载（orca_exec 仅注入带工具的聊天会话，恒同屏），
+			// 此处不重复陈述（BRD-049 纪律同源，避免同一规则在上下文里出现两次）。
 		],
 		async execute(_id: string, input: unknown) {
 			const params = input as { args?: unknown; from?: unknown; timeoutMs?: unknown };

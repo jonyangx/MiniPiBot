@@ -67,13 +67,9 @@ export function redactText(text: string, sensitivePatterns: string[] = []): stri
 	for (const pattern of sensitivePatterns) {
 		const p = pattern.trim();
 		if (p.length < 3) continue; // 过短模式误伤面大，跳过
-		const lower = out.toLowerCase();
-		let idx = lower.indexOf(p.toLowerCase());
-		while (idx !== -1) {
-			out = out.slice(0, idx) + out.slice(idx).replace(new RegExp(escapeRegExp(out.slice(idx, idx + p.length)), "i"), (m) => `${m.slice(0, 2)}***`);
-			const next = out.toLowerCase().indexOf(p.toLowerCase(), idx + 5);
-			idx = next;
-		}
+		// 单遍：模式级预编译一次 + 全局大小写不敏感替换（逐个命中重建切片与 RegExp 的旧实现
+		// 在验证输出这种长文本上是 O(命中数 × 文本长度) 的拷贝，且每次命中都重编译正则）。
+		out = out.replace(new RegExp(escapeRegExp(p), "gi"), (m) => `${m.slice(0, 2)}***`);
 	}
 	return out.slice(0, 4000);
 }

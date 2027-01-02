@@ -24,6 +24,12 @@ const RUN_COUNTS_MAX = 256;
 /** 问题 ID 前缀匹配的最短长度（防过短前缀多义）。 */
 const ID_PREFIX_MIN = 4;
 const ID_TOKEN = `[0-9a-f-]{${ID_PREFIX_MIN},36}`;
+/** /clarify 直答族解析式（ID_TOKEN 是编译期常量 → 模块级编译一次，不在每次改字时重编译）。 */
+const CLARIFY_CANCEL_RE = new RegExp(`^cancel\\s+(${ID_TOKEN})$`, "i");
+const CLARIFY_REPLY_RE = new RegExp(`^reply\\s+(${ID_TOKEN})\\s+([\\s\\S]+)$`, "i");
+const CLARIFY_INDEX_RE = new RegExp(`^(${ID_TOKEN})\\s+(\\d+)$`);
+const CLARIFY_FREE_RE = new RegExp(`^(${ID_TOKEN})\\s+(?:其他|other)[：:]\\s*([\\s\\S]+)$`, "i");
+const CLARIFY_ID_ONLY_RE = new RegExp(`^${ID_TOKEN}$`, "i");
 
 export interface ClarifyAskContext {
 	chatKey: string;
@@ -231,31 +237,31 @@ export class ClarifyService {
 				return `${clarifyShortId(c.id)} 已延期 ${minutes} 分钟。`;
 			}).join("\n");
 		}
-		const cancelMatch = new RegExp(`^cancel\\s+(${ID_TOKEN})$`, "i").exec(body);
+		const cancelMatch = CLARIFY_CANCEL_RE.exec(body);
 		if (cancelMatch) {
 			const resolved = this.resolveId(chatKey, cancelMatch[1]!);
 			if (!resolved) return `${ICON.warn} 未找到匹配的挂起问题（/clarify 查看列表）。`;
 			return this.settleAnswer(chatKey, resolved, { kind: "cancel" });
 		}
-		const replyMatch = new RegExp(`^reply\\s+(${ID_TOKEN})\\s+([\\s\\S]+)$`, "i").exec(body);
+		const replyMatch = CLARIFY_REPLY_RE.exec(body);
 		if (replyMatch) {
 			const resolved = this.resolveId(chatKey, replyMatch[1]!);
 			if (!resolved) return `${ICON.warn} 未找到匹配的挂起问题（/clarify 查看列表）。`;
 			return this.answerByText(chatKey, resolved, replyMatch[2]!.trim());
 		}
-		const numMatch = new RegExp(`^(${ID_TOKEN})\\s+(\\d+)$`).exec(body);
+		const numMatch = CLARIFY_INDEX_RE.exec(body);
 		if (numMatch) {
 			const resolved = this.resolveId(chatKey, numMatch[1]!);
 			if (!resolved) return `${ICON.warn} 未找到匹配的挂起问题（/clarify 查看列表）。`;
 			return this.answerByIndex(chatKey, resolved, Number(numMatch[2]));
 		}
-		const freeMatch = new RegExp(`^(${ID_TOKEN})\\s+(?:其他|other)[：:]\\s*([\\s\\S]+)$`, "i").exec(body);
+		const freeMatch = CLARIFY_FREE_RE.exec(body);
 		if (freeMatch) {
 			const resolved = this.resolveId(chatKey, freeMatch[1]!);
 			if (!resolved) return `${ICON.warn} 未找到匹配的挂起问题（/clarify 查看列表）。`;
 			return this.answerByText(chatKey, resolved, freeMatch[2]!.trim());
 		}
-		if (new RegExp(`^${ID_TOKEN}$`, "i").test(body)) {
+		if (CLARIFY_ID_ONLY_RE.test(body)) {
 			const resolved = this.resolveId(chatKey, body);
 			if (!resolved) return `${ICON.warn} 未找到匹配的挂起问题（/clarify 查看列表）。`;
 			if (resolved.phase !== "pending") {

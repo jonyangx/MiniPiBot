@@ -998,6 +998,8 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 /** resolveScript 对象形态：带入口信息的固定脚本（python 入口按真实文件执行，见 executePythonSkillScript）。 */
 export interface ResolvedSkillScript {
 	script: string;
+	/** 固化入口经复查的整包指纹，供一次查询的多次调用对账。 */
+	packageHash?: string;
 	/** 相对 skill 根的入口路径（如 "scripts/cli.py"）。 */
 	entry?: { relative: string; kind: "shell" | "python" };
 	/** 真实脚本文件绝对路径（python 入口执行对象与复查对象）。 */
@@ -1038,6 +1040,8 @@ export type AdoptedSkillOptions<T> = ShellScriptOptions & {
 	/** 解析失败的原因分类（仅失败文案；缺省回落通用文案）。2026-12-23 orca 实发锚点：
 	 * 整包指纹漂移解析失效但文案笼统，模型/运营者不知「--refresh 可恢复」→ 回落审批路径。 */
 	diagnose?: (name: string) => SkillAuthorizationIssue;
+	/** 启动前的拒绝只传技能名和原因类别，不传原始参数或脚本。 */
+	onRejected?: (name: string, issue: "参数" | "授权" | "环境", started: number) => Promise<void>;
 	onOutcome?: (name: string, script: string, result: ShellScriptResult, started: number, version?: T) => Promise<ShellScriptResult>;
 };
 
@@ -1045,11 +1049,15 @@ export async function executeAdoptedSkill<T>(
 	opts: AdoptedSkillOptions<T>, params: { skillName?: unknown; args?: unknown }, signal?: AbortSignal, solidifiedOnly = false,
 ): Promise<ShellScriptResult> {
 	const rejected = (text: string): ShellScriptResult => ({ status: "rejected", text });
+	const started = performance.now();
 	if (signal?.aborted || opts.authorize?.() === false) return rejected("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
 	const name = String(params.skillName ?? "").trim();
 	if (!name) return rejected("REJECTED: 请提供 skillName（已采纳/已安装 skill 名字，/skill 可查看）。");
 	const argShape = validateSkillArgShape(params.args);
-	if (!argShape.ok) return rejected(argShape.text);
+	if (!argShape.ok) {
+		await opts.onRejected?.(name, "参数", started);
+		return rejected(argShape.text);
+	}
 	const argv = argShape.argv;
 	const resolved = await opts.resolveVersion?.(name);
 	if (signal?.aborted || opts.authorize?.() === false) return rejected("REJECTED: 操作已取消或当前会话无权执行固定脚本。");
@@ -1062,10 +1070,10 @@ export async function executeAdoptedSkill<T>(
 	const isSolidified = Boolean(candidateRecord && typeof candidateRecord !== "string" && candidateRecord.authorization === "solidified");
 	// 包装识别与异步版本查询之间可能发生撤权或漂移，不能回退到旧版本或 legacy。
 	if (solidifiedOnly && !isSolidified && !versionArchived) {
+		await opts.onRejected?.(name, "授权", started);
 		return rejected(`REJECTED: 技能「${name}」的固化授权已变化，请用 /skill list 核对后重试。`);
 	}
 	if (!isSolidified && !versionArchived && resolved?.scripts?.length) {
-		const started = performance.now();
 		const result = await executeVersionPython(opts, resolved.scripts, argv, signal);
 		const source = resolved.scripts.map((file) => file.content).join("\n");
 		return await opts.onOutcome?.(name, source, result, started, resolved.version) ?? result;
@@ -1076,6 +1084,7 @@ export async function executeAdoptedSkill<T>(
 		: typeof record === "string" ? record
 			: record?.script;
 	if (script == null) {
+		await opts.onRejected?.(name, "授权", started);
 		// 失败文案按原因分类（诊断 fail-open：未知/异常回落通用文案）。
 		const issue = opts.diagnose?.(name);
 		if (issue === "package-drift") {
@@ -1102,11 +1111,11 @@ export async function executeAdoptedSkill<T>(
 	}
 	// BRD-035 R4：免审批（采纳即审批）不覆盖门禁自改写——写门禁载体的脚本必须走显式审批卡。
 	if (scriptTouchesGateCarrier(script)) {
+		await opts.onRejected?.(name, "授权", started);
 		return rejected(
 			`REJECTED: 已采纳脚本「${name}」写入门禁载体（config/pairings/approvals-pending/sandbox-grants/channels 等）——免审批执行不覆盖门禁自改写。如确需修改，请用 run_shell_script 提交修订版走显式审批。`,
 		);
 	}
-	const started = performance.now();
 	// python 入口（scripts/cli.py 形态）：按真实文件执行 + 执行前字节复核；其余走 shell 方言路径。
 	const pythonTarget = record && typeof record !== "string" && record.entry?.kind === "python" && record.source
 		? record as ResolvedSkillScript & { source: string }
@@ -1114,6 +1123,7 @@ export async function executeAdoptedSkill<T>(
 	// shell 方言内容（固化 shell 入口/版本化围栏脚本）不接受参数透传：内容写 tmp 经平台
 	// shell 执行，参数拼接即注入面——fail-closed 拒并给出路径；仅 python 入口 argv 直传。
 	if (argv.length && !pythonTarget) {
+		await opts.onRejected?.(name, "参数", started);
 		return rejected(
 			"REJECTED: 该 skill 的固定脚本是 shell 方言内容，不支持参数透传（拼接注入面拒绝）。CLI 型 skill 请迁移为 scripts/ python 入口形态；确需带参 shell 命令用 run_shell_script 走显式审批。",
 		);
@@ -1122,6 +1132,7 @@ export async function executeAdoptedSkill<T>(
 	const shellEnvKeys = !pythonTarget && record && typeof record !== "string" ? (record.envKeys ?? []) : [];
 	const missingShellEnv = shellEnvKeys.filter((key) => process.env[key] === undefined);
 	if (missingShellEnv.length) {
+		await opts.onRejected?.(name, "环境", started);
 		return rejected(`DENIED: 固化技能声明所需 env 键 ${missingShellEnv.join("、")} 未配置——运营者将值写入 <stateDir>/.env 后重启服务生效；或 /skill solidify --refresh 重新登记。`);
 	}
 	const result = pythonTarget

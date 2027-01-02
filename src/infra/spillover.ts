@@ -46,7 +46,7 @@ export function spillResult(opts: { stateDir: string; tool: string; output: stri
 	return { stub: [
 		`<persisted-output>`,
 		`完整输出已保存到：${file}`,
-		`（共 ${output.length} 字符 / ${output.split("\n").length} 行，超内联上限 ${maxChars}；${hint}——文件不会重算，内容与原始输出逐字节一致。）`,
+		`（共 ${output.length} 字符 / ${countLines(output)} 行，超内联上限 ${maxChars}；${hint}——文件不会重算，内容与原始输出逐字节一致。）`,
 		``,
 		`—— 首部预览 ——`,
 		output.slice(0, previewChars),
@@ -55,6 +55,21 @@ export function spillResult(opts: { stateDir: string; tool: string; output: stri
 		output.slice(-previewChars),
 		`</persisted-output>`,
 	].join("\n"), file };
+}
+
+/**
+ * 行数（与 `split("\n").length` 同口径：无换行 = 1 行，结尾换行多算 1）。
+ * 溢出路径上输出动辄 100K+ 字符，split 只为取长度会实例化上万个字符串；
+ * 这里对不可变原串 indexOf 递进扫描，不分配中间数组。
+ */
+function countLines(text: string): number {
+	let lines = 1;
+	let idx = text.indexOf("\n");
+	while (idx !== -1) {
+		lines += 1;
+		idx = text.indexOf("\n", idx + 1);
+	}
+	return lines;
 }
 
 /** 确定性落盘路径：<stateDir>/tmp/spillover/<tool>-<UTC戳>-<hash8>.txt。 */

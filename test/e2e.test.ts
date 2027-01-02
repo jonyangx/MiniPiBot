@@ -335,6 +335,32 @@ test("e2e: 配对管理员即时生效（pairings.json 并集）；run_shell_scr
 	} finally { noGate.detach?.(); await noGate.session.dispose(); noGate.shutdown?.(); }
 });
 
+test("e2e: 提示词单点承载——同一纪律不在工具指引里重复陈述（token 去重）", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "mpb-prompt-dedupe-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const config = fakeConfig(dir);
+	config.adminUserids = ["dedupe-admin"];
+	const runtime = await createBotRuntime(config, "test-key-no-network");
+	const toolset = buildChatToolset(config);
+	const meta = { isGroup: false, fromUserid: "dedupe-admin" };
+	const gate = new ApprovalGate({ stateDir: dir, isAllowed: (m) => trustFor(m, config) === "admin", execute: async (c) => `ran:${c}` });
+	const { ShellTaskStore } = await import("../src/chat/shell-task.ts");
+	// 全量管理员工具面（审批门禁 + shell 任务存储）：工具指引最多、重复面最易复发的形态。
+	const resource = await createChatResource(config, runtime, {
+		key: "bot:u:dedupe-admin", meta, trust: "admin", toolset, approvalGate: gate, shellTaskStore: new ShellTaskStore(dir),
+	});
+	try {
+		const prompt = (resource.session as AgentSession).systemPrompt;
+		const occurrences = (needle: string): number => prompt.split(needle).length - 1;
+		// 每条纪律在整份系统提示里只出现一次：承载方 = SESSION_RULES / SHELL_OUTPUT_REPORT_RULE /
+		// 编码任务路由段；工具 promptGuidelines 不得再复述（重复陈述稀释注意力并白烧 token）。
+		assert.equal(occurrences("修改文件或启动器前先读取原内容确认结构"), 1, "改前先读原内容应由 SESSION_RULES 单点承载");
+		assert.equal(occurrences("纯代码问答"), 1, "纯问答边界应由编码任务路由段单点承载");
+		assert.equal(occurrences("命令输出汇报规范"), 1, "输出汇报规范应由 SHELL_OUTPUT_REPORT_RULE 单点承载");
+		assert.equal(occurrences("SHELL_OUTPUT_REPORT_RULE 同纪律"), 0, "工具指引不得引用/复述输出汇报规范");
+	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
+});
+
 test("e2e: BRD-030 装配面——版本化 skill 系统提示注入（evolution 接线）与版本解析（run_adopted_skill resolveVersion）", async (t) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "mpb-e2e-skill-evolution-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

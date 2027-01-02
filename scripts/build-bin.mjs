@@ -109,11 +109,13 @@ const targetDir = path.dirname(path.resolve(out));
 const buildDir = fs.mkdtempSync(path.join(targetDir, ".minipibot-build-"));
 try {
 	const fetchUrlSkillJson = JSON.stringify(fs.readFileSync(path.join(root, "skills", "fetch-url", "SKILL.md"), "utf8"));
+	const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 	const staged = path.join(buildDir, "app.mjs");
 	runBun([
 		"build", path.join(root, "src", "cli", "bin-entry.ts"),
 		"--target=node", "--format=esm", `--outfile=${staged}`,
 		`--define=MINIPIBOT_FETCH_URL_SKILL=${fetchUrlSkillJson}`,
+		`--define=MINIPIBOT_PACKAGE_VERSION=${JSON.stringify(version)}`,
 		// BRD-022 D6：Claude Agent SDK 外置不进 bundle——平台原生二进制 optionalDependencies
 		// 绝不内联；二进制部署经私有运行时目录文件路径 import。
 		"--external=@anthropic-ai/claude-agent-sdk",
