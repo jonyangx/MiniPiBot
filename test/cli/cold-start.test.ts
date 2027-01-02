@@ -58,6 +58,17 @@ test("cold-start: --json job list exits 0 without loading heavy modules", (t) =>
 	assert.equal(parsed.ok, true);
 });
 
+test("cold-start: BRD-059 只读入口（runlog/review）不加载 Pi SDK 等重模块", (t) => {
+	const stateDir = makeTmpDir(t);
+	// runlog：无事件时的空态路径（纯读 runs/ 目录）；review audit：无回执的空报告路径。
+	const runlog = runCliWithGuard(["runlog", "list"], stateDir);
+	assert.equal(runlog.status, 0, `stderr: ${runlog.stderr}`);
+	assert.match(runlog.stdout, /暂无 run 事件日志|run 事件日志/);
+	const review = runCliWithGuard(["review", "audit"], stateDir);
+	assert.equal(review.status, 0, `stderr: ${review.stderr}`);
+	assert.match(review.stdout, /暂无评审回执|评审回执体检/);
+});
+
 test("cold-start: positive control rejects forbidden heavy module import", (t) => {
 	const tmpDir = makeTmpDir(t, "mpb-cold-start-probe-");
 	const probePath = path.join(tmpDir, "probe.mjs");
