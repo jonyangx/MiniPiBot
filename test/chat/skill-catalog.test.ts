@@ -44,6 +44,26 @@ test("skills_list：已装 + 运营者来源（operator 限本机）；查询过
 	void sourceRoot;
 });
 
+test("skills_list：私有归档只对所有者可见，同名全局生效版本优先展示", async (t) => {
+	const { catalog, dir, store } = fixture();
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const name = "installed-one";
+	const input = { name, title: "巡检", summary: "摘要", draft: "正文", owner: SCOPE.chatKey };
+	const local = await store.stage({ ...input, scope: "chat" });
+	await store.markTested(SCOPE.chatKey, name, local.version, "通过");
+	await store.activate(SCOPE.chatKey, name, local.version);
+	await store.archive(SCOPE.chatKey, name);
+	const other = { subject: "bot1:u:bob", chatKey: "bot1:u:bob" };
+	assert.equal((await catalog.list(SCOPE)).entries?.[0]?.archived, true);
+	assert.equal((await catalog.list(other)).entries?.[0]?.archived, false);
+	const shared = await store.stage({ ...input, scope: "global" });
+	await store.markTested(SCOPE.chatKey, name, shared.version, "通过");
+	await store.activate(SCOPE.chatKey, name, shared.version);
+	const entry = (await catalog.list(SCOPE)).entries?.[0];
+	assert.equal(entry?.activeVersion, shared.version);
+	assert.equal(entry?.archived, false);
+});
+
 test("skill_view：来源文件 8KiB 分页 + 指纹；路径穿越/敏感目标拒绝（TC-20/AC-5）", async (t) => {
 	const { catalog, dir, sourceRoot } = fixture();
 	t.after(() => rmSync(dir, { recursive: true, force: true }));

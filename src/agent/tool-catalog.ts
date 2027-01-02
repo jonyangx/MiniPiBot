@@ -112,12 +112,10 @@ export class ToolCatalog {
 	project(scope: ToolScope): CatalogEntryStatus[] {
 		const groups = this.readGroups();
 		const nameCounts = new Map<string, number>();
-		for (const entry of this.entries.values()) {
-			if (entry.source !== "host") nameCounts.set(entry.name, (nameCounts.get(entry.name) ?? 0) + 1);
-		}
 		const hostOwns = new Set<string>();
 		for (const entry of this.entries.values()) {
 			if (entry.source === "host") hostOwns.add(entry.name);
+			else nameCounts.set(entry.name, (nameCounts.get(entry.name) ?? 0) + 1);
 		}
 		const out: CatalogEntryStatus[] = [];
 		for (const entry of this.entries.values()) {

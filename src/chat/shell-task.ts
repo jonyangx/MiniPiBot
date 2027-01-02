@@ -750,10 +750,10 @@ export function createShellTaskTool(opts: { runner: ShellTaskRunner; chatKey: st
 	return {
 		name: "shell_task",
 		label: "Run shell task with verification",
-		description: "Submit a structured multi-step shell task with a goal, dependency-ordered steps and pre-declared acceptance checks. Read-only diagnosis steps and authorized fixed skill calls run directly. Other mutation commands and scripts follow the approval policy. The host records every attempt (exit codes, termination reasons, checks) under a task ID and reports a conclusion — never claim success from output text alone.",
+		description: "Run dependent shell steps with predefined checks. Read-only diagnostics and authorized skill calls run directly. Other mutations follow approval policy. Host records each attempt (exit code, termination, checks) by task ID and reports the verdict. Output alone cannot prove success.",
 		promptGuidelines: [
 			"简单查询直接用 run_whitelisted_command 的最小只读检查；诊断请求止于结论——后续变更必须有用户明确请求。",
-			"多步任务用 shell_task：goal 写清目标与验收口径；步骤声明 dependsOn 与 check（变更步配 verifyCommand 只读复核）。诊断任务（kind=diagnosis）只接受内置只读命令。",
+			"多步用 shell_task，goal 含验收标准，步骤列 dependsOn、check，变更用只读 verifyCommand 复核。diagnosis 限内置只读命令。",
 			"被审批拒绝、硬拒或敏感命中的请求禁止换工具、拆段或改写重试；有副作用的尝试失败或中断后先核对现场，未确认前不要重放写操作。",
 			// 输出只给摘要由 SHELL_OUTPUT_REPORT_RULE 单点承载（本工具仅在带工具会话注入，恒同屏）。
 		],

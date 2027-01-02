@@ -138,7 +138,8 @@ const FAILURE_LABELS: Record<TaskFailure, string> = {
 	timeout: "超时", "source-unavailable": "来源不可用", "output-missing": "缺少输出", "execution-error": "执行错误",
 	// BRD-029：Shell 终态类别（denied/cancelled 单列——安全拦截与用户中止不是待消除失败）。
 	"goal-unmet": "目标未达成", unverified: "未验证", denied: "审批拒绝", cancelled: "已中止", "launch-failed": "启动失败",
-};const queues = new Map<string, Promise<void>>();
+};
+const queues = new Map<string, Promise<void>>();
 
 function object(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -289,6 +290,17 @@ function taskKey(subject: TaskSubject, includeVersion = true): string {
 	return JSON.stringify([subject.kind, subject.owner, subject.name, includeVersion ? subject.version : null]);
 }
 
+/** 每次读取仅按当前会话建索引，保留明细原有顺序及主体隔离。 */
+function runsByKey(scope: Scope): Map<string, Run[]> {
+	const byKey = new Map<string, Run[]>();
+	for (const run of scope.runs) {
+		const runs = byKey.get(run.key);
+		if (runs) runs.push(run);
+		else byKey.set(run.key, [run]);
+	}
+	return byKey;
+}
+
 function latestVersions(tracks: Track[]): Track[] {
 	const byName = new Map<string, Track>();
 	for (const track of tracks) {
@@ -348,18 +360,17 @@ const COMPARISON_MIN_RUNS = 5;
 
 /** BRD-030 §4 口径：正式运行集——phase=trial 单列不计入；retry 顶替其前最近的 scheduled（每任务按最终结果计一次）；重复回调由记录层去重。 */
 function officialRuns(runs: Run[]): Run[] {
-	const official = runs.filter((run) => run.phase !== "trial").slice().sort((a, b) => a.id - b.id);
+	const official = runs.filter((run) => run.phase !== "trial").sort((a, b) => a.id - b.id);
 	const superseded = new Set<number>();
+	const scheduled: number[] = [];
 	for (const run of official) {
-		if (run.phase !== "retry") continue;
-		for (let index = official.length - 1; index >= 0; index--) {
-			const prev = official[index]!;
-			if (prev.id >= run.id || prev.phase !== "scheduled" || superseded.has(prev.id)) continue;
-			superseded.add(prev.id);
-			break;
+		if (run.phase === "scheduled") scheduled.push(run.id);
+		if (run.phase === "retry") {
+			const previous = scheduled.pop();
+			if (previous !== undefined) superseded.add(previous);
 		}
 	}
-	return official.filter((run) => !superseded.has(run.id));
+	return superseded.size ? official.filter((run) => !superseded.has(run.id)) : official;
 }
 
 /** BRD-030 §4 口径：达成率 = 已验证 / 已启动（正式）；主动取消与审批拒绝单列并从分母排除（安全拦截不是待消除失败）。 */
@@ -465,12 +476,25 @@ function reportRow(track: Track, runs: Run[], total: number, now: number): strin
 	const ageDays = Math.floor(Math.max(0, now - track.lastAt) / DAY);
 	const summary = `，累计 ${total} 次，距最近运行 ${ageDays} 天`;
 	if (!runs.length) return head + summary;
-	const failures = runs.filter((run) => run.failure !== undefined);
-	const retries = runs.reduce((sum, run) => sum + run.retries, 0);
-	const cost = runs.some((run) => run.cost !== undefined)
-		? `，已记录成本 ${Number(runs.reduce((sum, run) => sum + (run.cost ?? 0), 0).toPrecision(6))}` : "";
+	let successes = 0;
+	let retries = 0;
+	let totalCost: number | undefined;
+	let trialCount = 0;
+	let useful = 0;
+	let corrections = 0;
+	const failureCounts = new Map<TaskFailure, number>();
+	for (const run of runs) {
+		if (!run.failure) successes++;
+		else if (!run.skillCall?.issue) failureCounts.set(run.failure, (failureCounts.get(run.failure) ?? 0) + 1);
+		retries += run.retries;
+		if (run.cost !== undefined) totalCost = (totalCost ?? 0) + run.cost;
+		if (run.phase === "trial") trialCount++;
+		if (run.feedback?.useful === true) useful++;
+		if (run.feedback?.useful === false) corrections++;
+	}
+	const cost = totalCost === undefined ? "" : `，已记录成本 ${Number(totalCost.toPrecision(6))}`;
 	const labels = (Object.keys(FAILURE_LABELS) as TaskFailure[]).flatMap((failure) => {
-		const count = failures.filter((run) => run.failure === failure && !run.skillCall?.issue).length;
+		const count = failureCounts.get(failure);
 		return count ? [`${FAILURE_LABELS[failure]} ${count} 次`] : [];
 	});
 	for (const [action, calls] of skillActions(runs)) {
@@ -488,24 +512,36 @@ function reportRow(track: Track, runs: Run[], total: number, now: number): strin
 	// BRD-030 §4：达成率=已验证/已启动（正式运行）；cancelled/denied 出分母单列；trial 单列。
 	const official = officialRuns(runs);
 	const rate = acceptanceRate(official);
-	const trialCount = runs.filter((run) => run.phase === "trial").length;
 	const rateNote = rate.denominator
 		? `，正式达成率 ${rate.verified}/${rate.denominator}${rate.excluded ? `（取消/拒绝 ${rate.excluded} 次出分母单列）` : ""}`
 		: trialCount ? "，暂无正式运行" : "";
 	const trialNote = trialCount ? `，试跑 ${trialCount} 次` : "";
 	const firstTry = rate.denominator
 		? `，首次即过 ${official.filter((run) => run.failure === undefined && run.retries === 0).length} 次` : "";
-	return `${head}，成功 ${runs.length - failures.length} 次${failureSummary}${rateNote}${trialNote}，中位耗时 ${medianMs(runs)} ms，重试 ${retries} 次${firstTry}${cost}`
-		+ `，反馈有用 ${runs.filter((run) => run.feedback?.useful === true).length}`
-		+ `，需改进 ${runs.filter((run) => run.feedback?.useful === false).length}${summary}`;
+	return `${head}，成功 ${successes} 次${failureSummary}${rateNote}${trialNote}，中位耗时 ${medianMs(runs)} ms，重试 ${retries} 次${firstTry}${cost}`
+		+ `，反馈有用 ${useful}，需改进 ${corrections}${summary}`;
 }
 
 /** BRD-030 §4：同主体跨版本对比（各取最近 10 次正式运行；任一不足 5 次 → 证据不足仍列实际数量；口径一致性无法由存储数据判定，明示）。 */
 function comparisonLine(rows: Array<{ track: Track; runs: Run[] }>): string | undefined {
 	if (rows.length < 2) return undefined;
-	const ordered = rows.slice().sort((a, b) => Math.min(...a.runs.map((run) => run.id)) - Math.min(...b.runs.map((run) => run.id)));
-	const oldRow = ordered[0]!;
-	const newRow = ordered[ordered.length - 1]!;
+	// 保留稳定排序的首尾选择：最早同分取首行，最晚同分取末行。
+	let oldRow = rows[0]!;
+	let newRow = oldRow;
+	let earliest = Infinity;
+	let latest = -Infinity;
+	for (const row of rows) {
+		let first = Infinity;
+		for (const run of row.runs) first = Math.min(first, run.id);
+		if (first < earliest) {
+			earliest = first;
+			oldRow = row;
+		}
+		if (first >= latest) {
+			latest = first;
+			newRow = row;
+		}
+	}
 	if (oldRow.track.subject.version === newRow.track.subject.version) return undefined;
 	const rateOf = (runs: Run[]) => acceptanceRate(officialRuns(runs).slice(-COMPARISON_MAX_RUNS));
 	const oldRate = rateOf(oldRow.runs);
@@ -640,16 +676,25 @@ function applyEvent(ledger: Ledger, event: TaskTraceEvent, now: number): void {
 function scopeCandidate(scope: Scope) {
 	// BRD-029：shell 主体不进 skill-evolution 候选流——同类信号由独立复盘引擎按不同阈值处理。
 	const tracks = scope.tracks.filter((track) => track.subject.kind !== "shell" && visible(track.subject, scope.chatKey));
-	const queryKeys = new Set(scope.runs.filter(queryRun).map((run) => run.key));
-	const queries = tracks.filter((track) => queryKeys.has(taskKey(track.subject)) && verifiedQueryVersion(track.subject.version));
-	const ordinary = latestVersions(tracks.filter((track) => !queryKeys.has(taskKey(track.subject))));
-	const candidates = [...queries, ...ordinary].flatMap((track) => {
-		const key = taskKey(track.subject);
-		const eligible = scope.runs.filter((run) => run.key === key && run.id > track.reviewedThrough);
-		return signals(eligible, verifiedQueryVersion(track.subject.version)).map((signal) => ({ ...signal, track }));
-	});
-	// 不变量：signals() 仅在 evidence ≥ 阈值（≥2 条）时入列，evidence[0] 不可能 undefined；?? 0 仅 satisfy noUncheckedIndexedAccess（原式在该分支会 throw，不可达）。
-	return candidates.sort((a, b) => (b.evidence[0]?.id ?? 0) - (a.evidence[0]?.id ?? 0))[0];
+	const byKey = runsByKey(scope);
+	const queries: Track[] = [];
+	const ordinary: Track[] = [];
+	for (const track of tracks) {
+		const runs = byKey.get(taskKey(track.subject));
+		// 只有累计计数的最新版本也必须遮蔽旧版，避免重复提案。
+		if (!runs?.some(queryRun)) ordinary.push(track);
+		else if (verifiedQueryVersion(track.subject.version)) queries.push(track);
+	}
+	let best: (CandidateSignal & { track: Track }) | undefined;
+	for (const track of [...queries, ...latestVersions(ordinary)]) {
+		const runs = byKey.get(taskKey(track.subject));
+		if (!runs) continue;
+		const eligible = runs.filter((run) => run.id > track.reviewedThrough);
+		for (const signal of signals(eligible, verifiedQueryVersion(track.subject.version))) {
+			if (!best || (signal.evidence[0]?.id ?? 0) > (best.evidence[0]?.id ?? 0)) best = { ...signal, track };
+		}
+	}
+	return best;
 }
 
 export class TaskPerformance {
@@ -756,6 +801,7 @@ export class TaskPerformance {
 		return this.transaction((ledger) => {
 			const perVersion = new Map<string, Run[]>();
 			for (const scope of ledger.scopes) {
+				// 单名查询只读匹配版本，避免为无关任务建立索引。
 				for (const track of scope.tracks) {
 					if (track.subject.kind === "shell" || track.subject.name !== name || verifiedQueryVersion(track.subject.version)) continue;
 					if (!visible(track.subject, chatKey)) continue;
@@ -778,12 +824,14 @@ export class TaskPerformance {
 		return this.transaction((ledger, now) => {
 			const rows = new Map<string, { track: Track; runs: Run[]; count: number }>();
 			for (const scope of ledger.scopes) {
+				const byKey = runsByKey(scope);
 				for (const track of scope.tracks) {
 					if (!visible(track.subject, chatKey)) continue;
 					const key = taskKey(track.subject);
 					const row = rows.get(key) ?? { track, runs: [], count: 0 };
 					row.count += track.count;
-					row.runs.push(...scope.runs.filter((run) => run.key === key));
+					const runs = byKey.get(key);
+					if (runs) row.runs.push(...runs);
 					if (track.lastId > row.track.lastId) row.track = track;
 					rows.set(key, row);
 				}

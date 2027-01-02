@@ -15,6 +15,7 @@
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { ICON } from "../../chat/ui.ts";
 import { EXIT, type CliCommand, type CliContext } from "../framework.ts";
 import { Out } from "../output.ts";
 import { listRuns, readRun, RunLog, RUN_LOG_FILES, MAX_RUN_LOG_FILE_BYTES } from "../../ops/run-log.ts";
@@ -74,7 +75,7 @@ async function runRunlog(ctx: CliContext): Promise<number> {
 		const page = readRun(stateDir, runId, from > 0 ? { fromSeq: from } : {});
 		if (!page.events.length) return out.json({ runId, events: [] }, `run ${runId} 无事件（${from > 0 ? `seq > ${from} 之后为空` : "日志不存在或已轮转丢弃"}）。`);
 		const header = [
-			`run ${runId}｜${page.events.length} 条事件｜${fmtBytes(page.bytes)}${page.rotated ? "｜⚠ 更早事件已按轮转上限删除（时间线不完整）" : ""}`,
+			`run ${runId}｜${page.events.length} 条事件｜${fmtBytes(page.bytes)}${page.rotated ? `｜${ICON.warn} 更早事件已按轮转上限删除（时间线不完整）` : ""}`,
 		];
 		const body = page.events.map((e) => {
 			const bits = [`#${String(e.seq).padStart(3, " ")}`, e.at.slice(11, 19), e.type];

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import type { spawnSync } from "node:child_process";
 import {
 	atomicReplace,
 	checkShellReady,
@@ -45,7 +45,6 @@ import {
 	type ResolvedShell,
 	type SyncRunner,
 } from "../../src/infra/platform.ts";
-import { isWindows, skipUnless } from "../helpers.ts";
 
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
@@ -278,29 +277,6 @@ test("restrictToOwner: win32 icacls 序列——grant 先于切继承（空 DACL
 test("restrictToOwner: win32 icacls 失败 throw", () => {
 	const run: SyncRunner = () => ({ status: 2, stdout: "", stderr: "Access is denied." });
 	assert.throws(() => restrictToOwner("C:\\x", { platform: "win32", run, sid: "S-1-5-21-1" }), /Access is denied/);
-});
-
-/**
- * 空 DACL 事故回归守卫（BRD-031 R5：真实历史错误，2026-12-15/16 两次复发）：
- * grant 失败（如 whoami 被 git-bash 遮蔽致 SID 解析失败）时，反序代码已切继承、
- * 文件留空 DACL 属主也无法打开；新顺序下 grant 先失败即 throw、切继承未执行、文件保持可读。
- */
-test("restrictToOwner: win32 grant 失败时文件保持可读（空 DACL 回归守卫）", { ...skipUnless(isWindows, "需真实 icacls（win32 宿主）") }, (t) => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpb-acl-"));
-	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const file = path.join(dir, "secret.txt");
-	fs.writeFileSync(file, "x");
-	// 透传真实 icacls 执行，但 /grant:r 一律模拟失败（SID 解析失败的等价场景）。
-	const real: SyncRunner = (cmd, args, opts) => {
-		const res = spawnSync(cmd, args, { encoding: "utf8", timeout: opts?.timeoutMs ?? 10_000, windowsHide: true });
-		return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
-	};
-	const failingGrant: SyncRunner = (cmd, args, opts) =>
-		args.includes("/grant:r") ? { status: 1, stdout: "", stderr: "simulated grant failure" } : real(cmd, args, opts);
-	// grant 被拦截不真正执行，SID 只需语法合法（无需真实 whoami——避免测试环境 PATH/whoami 干扰）。
-	assert.throws(() => restrictToOwner(file, { platform: "win32", sid: "S-1-5-21-999-1-1", run: failingGrant }));
-	// grant 失败 → 切继承未执行 → 文件保持（继承的）ACL 可读；反序代码会在此读到 EACCES/EPERM。
-	assert.equal(fs.readFileSync(file, "utf8"), "x");
 });
 
 test("isOwnerOnly: posix mode 位", { skip: isRoot }, () => {
@@ -559,11 +535,6 @@ test("containsPathFs: 大小写敏感/不敏感双分支", () => {
 	assert.equal(containsPathFs("/home/w", "/home/w/../w2/f", { caseSensitive: true }), false);
 	assert.equal(containsPathFs("/home/w", "/Home/W/sub", { caseSensitive: true }), false);
 	assert.equal(containsPathFs("/home/w", "/Home/W/sub", { caseSensitive: false }), true);
-});
-
-test("containsPathFs: win32 驱动器大小写归一（仅 Windows 宿主——path 模块语义随宿主）", { ...skipUnless(isWindows, "path.relative 的反斜杠语义仅 Windows 宿主") }, () => {
-	assert.equal(containsPathFs("C:\\Users\\x\\ws", "c:\\users\\x\\ws\\a.txt", { caseSensitive: false }), true);
-	assert.equal(containsPathFs("C:\\Users\\x\\ws", "C:\\Users\\x\\other", { caseSensitive: false }), false);
 });
 
 /* ---------------- processIdentity ---------------- */

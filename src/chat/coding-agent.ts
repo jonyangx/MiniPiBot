@@ -44,10 +44,10 @@ import { codingEntryGate } from "../../tools/coding-backend.ts";
 /** R1 路由规则（privileged 会话系统提示注入，宿主单点）：编码任务 → 委派，问答 → 直答。 */
 export const CODING_ROUTING_RULES = [
 	"## 编码任务路由",
-	"- 涉及创建/修改文件、运行代码验证、构建项目的请求是编码任务：调用 pi_code_agent 在工作区完成，不得只在回复里贴代码；完成后向用户转述工作区路径、产物清单与验证结果（pi_code_agent 结果已含工作区路径）。",
+	"- 创建/修改文件、运行代码验证或构建项目时，用 pi_code_agent 在工作区执行，不能只贴代码。转述其返回的工作区路径、产物清单和验证结果。",
 	"- 如实转述宿主给出的交付验收状态；需要独立核对时通过 tool_search 找 project_verify。模型回复属于变更自述。",
 	"- 纯代码问答/解释/评审（不产生文件副作用）直接文字回答，不写文件。",
-	"- 编码意图存疑时先反问澄清（宁可漏判不误判——误进编码路径会产生文件副作用）。",
+	"- 编码意图存疑先问，避免误改文件。",
 ].join("\n");
 
 /**
@@ -63,7 +63,7 @@ export function buildCodingRoutingRules(opts: { orcaAvailable?: boolean } = {}):
 		"- 用户只说「用 claude 写/改代码」且未指定通道时：不得静默二选一——先按任务大小与是否需隔离/并行给出推荐项，再附 2 选 1 短问（1. [local:claude] 当前工作区 /code --engine claude [--spec]；2. [orca] 后台隔离 worktree worker-start --agent claude），等用户确认后再动。",
 		"- 如实转述宿主给出的交付验收状态；需要独立核对时通过 tool_search 找 project_verify。模型回复属于变更自述。",
 		"- 纯代码问答/解释/评审（不产生文件副作用）直接文字回答，不写文件。",
-		"- 编码意图存疑时先反问澄清（宁可漏判不误判——误进编码路径会产生文件副作用）。",
+		"- 编码意图存疑先问，避免误改文件。",
 	].join("\n");
 }
 
@@ -471,11 +471,11 @@ export function createPiCodeAgentTool(
 	return {
 		name: "pi_code_agent",
 		label: "Run coding task in workspace (pi coding agent)",
-		description: "Delegate a coding task (create/modify files, run and verify code, build a project) to a dedicated pi coding agent working in the MiniPiBot workspace with file tools and a gated shell. Returns the workspace path, produced artifacts and verification result. Use this for any task that needs files written or code executed; never paste runnable code for the user to run manually. Pure code Q&A/explanations do not need this tool.",
+		description: "Delegate file changes, code execution, verification or builds to a pi agent with workspace tools and a gated shell. Returns workspace path, artifacts and verification. Never hand off runnable code. Answer pure code questions directly.",
 		// 本工具与 buildCodingRoutingRules 同条件注入（workspace && codingAllowed）：路由/转述/纯问答
 		// 边界/存疑先问四条规则由宿主路由段承载，此处只留工具特有的「task 怎么写」。
 		promptGuidelines: [
-			"编码任务用 pi_code_agent 委派（[local:pi]，当前工作区同步快改）：task 写清目标、相关上下文与验证方式。",
+			"pi_code_agent（[local:pi]，当前工作区同步快改）的 task 写明目标、上下文与验证方式。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown, signal: AbortSignal | undefined) {
@@ -797,10 +797,9 @@ export function createCodingResumeTool(deps: PiCodingAgentDeps): ToolDefinition 
 	return {
 		name: "coding_resume",
 		label: "Resume a persisted coding task",
-		description: "Resume a persisted coding task from its last confirmed boundary (BRD-025). The host re-verifies identity, permissions, workspace and file digests first; blocked resumes return a readable reason and next steps. Never call without the user asking to continue a task; pass confirm=true only after the user explicitly acknowledged the stated conflict.",
+		description: "Resume a saved coding task at its last confirmed boundary only on request. Host checks identity, permissions, workspace and file hashes. If blocked, it returns why and next steps. Set confirm=true only after explicit user acknowledgment of the conflict.",
 		promptGuidelines: [
-			"用户要求继续/续跑编码任务时用 coding_resume：无 taskId 默认最近一个可续跑任务。",
-			"返回受阻原因时向用户转述原因与下一步；confirm 仅在用户明确确认冲突后才传。",
+			"用户要求续跑时用 coding_resume，默认最近可续跑任务。受阻时转述原因和下一步，用户明确确认冲突后才传 confirm=true。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown, signal: AbortSignal | undefined) {

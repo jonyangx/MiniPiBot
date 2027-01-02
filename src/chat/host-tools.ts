@@ -127,7 +127,7 @@ export function createSkillViewTools(deps: { catalog: SkillCatalog; scope: Skill
 		name: "skills_list",
 		label: "List skills",
 		description: "List operator-configured local skill sources, installed skills and verified versions (with fingerprints). Query narrows by name; results are paged.",
-		promptGuidelines: ["需要了解可用技能时使用；安装/修改类操作用 skill_manage 并等待用户确认。"],
+		promptGuidelines: ["查可用技能用 skills_list，安装或修改用 skill_manage。"],
 		parameters: paramSchema({
 			query: { type: "string" },
 			sourceId: { type: "string" },
@@ -207,7 +207,7 @@ export function createSkillManageTool(deps: ManagedToolDeps & {
 		name: "skill_manage",
 		label: "Manage skill",
 		description: "Request a skill change (install/update/archive/rollback). Requires explicit user approval with the approval ID; without an approval channel the request is refused with zero writes.",
-		promptGuidelines: ["变更类操作必须等待用户确认；无人审通道时不要重试，把宿主续办入口告诉用户。"],
+		promptGuidelines: ["变更须等用户确认；无审批通道时告知续办入口，勿重试。"],
 		parameters: paramSchema({
 			op: { type: "string", description: "install | update | archive | rollback" },
 			sourceId: { type: "string" },
@@ -262,7 +262,7 @@ export function createInteractionTools(deps: { interactions: TaskInteractionStor
 		name: "clarify",
 		label: "Ask clarifying question",
 		description: "Ask the user a clarifying question with optional choices. Returns a clarification ID; the answer arrives in a bound follow-up turn (/clarify reply). Do not guess when key input is missing.",
-		promptGuidelines: ["缺少必要输入时先澄清（最多 8 个候选项）；等待答复期间不要重复提问。"],
+		promptGuidelines: ["缺必要输入先澄清（最多 8 项），等待时勿重复提问。"],
 		parameters: paramSchema({
 			question: { type: "string", description: "max 2000 chars" },
 			choices: { type: "array", items: { type: "string" }, description: "up to 8 options" },

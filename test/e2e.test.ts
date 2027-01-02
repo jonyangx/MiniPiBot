@@ -361,6 +361,8 @@ test("e2e: 提示词单点承载——同一纪律不在工具指引里重复陈
 		assert.equal(occurrences("本机 bot 的 `$HOME` 固定为"), 1, "路径/$HOME 约定应由 homeAnchorRule 单点承载");
 		assert.equal(occurrences("工作目录固定为 bot"), 0, "bash 工具指引不得再复述 homeAnchorRule 的路径约定");
 		assert.equal(occurrences("不要原样返回 JSON/Markdown 原文"), 1, "命令输出只给摘要应单点承载（工具侧 output-rule bullet 已删）");
+		assert.equal(occurrences("回复只给关键摘要"), 1, "Bash 与宿主汇报规范只保留一处摘要要求");
+		assert.equal(occurrences("命令输出仅供你分析"), 0, "聊天会话由宿主承载输出规范");
 		// BRD-059 R7：harness 四位一体指纹随资源下发（纯记录，供 session-index 归因/灰度）。
 		const harness = resource.harness;
 		assert.ok(harness, "会话资源应携带 harness 指纹");

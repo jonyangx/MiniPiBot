@@ -44,7 +44,7 @@ export function computeHarnessFingerprint(input: HarnessFingerprintInput): Harne
 	try {
 		const { config } = input;
 		const prompt = input.promptSections.filter((s): s is string => typeof s === "string" && s.length > 0).join("\n\n");
-		const tools = [...input.tools]
+		const tools = input.tools
 			.map((tool) => `${tool.name}:${JSON.stringify(tool.parameters ?? {})}`)
 			.sort()
 			.join("\n");

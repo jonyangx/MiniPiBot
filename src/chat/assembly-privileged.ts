@@ -190,6 +190,18 @@ export function createCodingBashGate(
 	};
 }
 
+/** 计划卡只取前 N 个非空字符串，保留原始文本供展示和审批。 */
+function planStrings(value: unknown, limit: number): string[] {
+	const result: string[] = [];
+	if (!Array.isArray(value)) return result;
+	for (const item of value) {
+		if (typeof item !== "string" || !item.trim()) continue;
+		result.push(item);
+		if (result.length === limit) break;
+	}
+	return result;
+}
+
 /**
  * BRD-043 R6：propose_orca_plan 工具——模型在多次 orca 派发前提出计划（目标 + 派发序列），
  * 一张计划卡批准后注册 orca 信封（worker-start/reply/gate-resolve 族窗口内免逐条出卡）。
@@ -222,14 +234,20 @@ export function createProposeOrcaPlanTool(opts: {
 		async execute(_toolCallId: string, params: unknown) {
 			const p = (params && typeof params === "object" ? params : {}) as { goal?: unknown; steps?: unknown; expectedCommands?: unknown };
 			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
-			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
-			const expected = Array.isArray(p.expectedCommands) ? p.expectedCommands.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10) : [];
+			const steps = planStrings(p.steps, 10);
+			const expected = planStrings(p.expectedCommands, 10);
 			if (!goal || !expected.length) {
 				return textResult("REJECTED: 计划需要 goal（目标）与 expectedCommands（预计 orchestration 子命令族）。",
 				);
 			}
-			const families = [...new Set(expected.map((c) => c.trim().toLowerCase()).filter((c) => ALLOWED.includes(c)))];
-			const rejected = expected.filter((c) => !ALLOWED.includes(c.trim().toLowerCase()));
+			const allowed = new Set<string>();
+			const rejected: string[] = [];
+			for (const command of expected) {
+				const family = command.trim().toLowerCase();
+				if (ALLOWED.includes(family)) allowed.add(family);
+				else rejected.push(command);
+			}
+			const families = [...allowed];
 			if (!families.length) {
 				return textResult(`REJECTED: 计划无可入信封的族（可入：${ALLOWED.join("、")}）——高危族（deny/computer/terminal send 等）永不自动放行，届时它们仍会逐条请求审批。`,
 				);
@@ -274,7 +292,7 @@ export function createProposePlanTool(opts: {
 			paths: { type: "array", items: { type: "string" }, description: "Path prefixes the task will write to (workspace-relative, e.g. 'src/', 'tests/')." },
 			nodes: {
 				type: "array", maxItems: 10,
-				description: "BRD-059 R4（可选）：把计划数据化成 DAG 节点。每个落工具的节点必须有 done_condition；depends_on 只允许引用更早的节点（天然无环）。给出 nodes 时会做静态校验，不合法直接拒绝出卡。",
+				description: "可选 DAG 节点。出卡前静态校验，非法即拒绝。",
 				items: {
 					type: "object",
 					properties: {
@@ -297,11 +315,11 @@ export function createProposePlanTool(opts: {
 	return {
 		name: "propose_plan",
 		label: "Propose a task plan or staged work order for approval",
-		description: "Two modes. mode='plan' (default): propose a multi-step task plan (goal, steps, expected command families, path scope) for user approval; commands inside the plan envelope run without per-command approval cards; delete/network commands are never auto-approved. mode='workorder': propose a staged work order (goal + steps, optional humanCheckpoints) — the host orchestrates phase-by-phase without any installed SKILL.md; phases marked as human checkpoints pause after completion for user confirmation. Use workorder mode when the user wants step-by-step execution with pauses, or for ad-hoc multi-phase tasks.",
+		description: "Request approval for a multi-step plan (default, scoped commands except delete/network) or a host-run workorder with optional confirmation pauses, no SKILL.md required.",
 		promptGuidelines: [
 			"多步编码任务开始前（预计会执行多条有副作用的命令）先调用 propose_plan 提出计划：goal 一句话、steps 有序步骤、expectedCommands 列命令族（如 npm test / npm run build / git commit）、paths 列写入路径范围。",
-			"用户要求「分步执行、每步停下让我确认」或即兴多阶段任务（无已装 skill）时用 mode=\"workorder\"：steps 即阶段清单（≤10），humanCheckpoints 列需要人工确认的阶段序号（1-based）；批准后宿主逐阶段编排，检查点阶段完成后自动暂停推送结论。",
-			"计划获批后，信封内的命令自动放行；信封外或删除/网络类命令仍会逐条出审批卡。工作单获批后宿主自主逐阶段执行。计划被拒时直接询问用户意见，不要重复提交相同计划。",
+			"分步确认或临时多阶段任务用 mode=\"workorder\"。获批后宿主按 steps 执行，完成 humanCheckpoints 指定阶段后暂停并推送结论。",
+			"计划获批后信封内自动放行，信封外和删除/网络命令逐条审批。被拒时询问用户，勿重复提交。",
 		],
 		parameters,
 		async execute(_toolCallId: string, params: unknown) {
@@ -310,7 +328,7 @@ export function createProposePlanTool(opts: {
 				mode?: unknown; humanCheckpoints?: unknown; nodes?: unknown;
 			};
 			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
-			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
+			const steps = planStrings(p.steps, 10);
 			const mode = p.mode === "workorder" ? "workorder" : "plan";
 			// BRD-059 R4（P3-1）：计划 DAG 静态校验（fail-closed，零副作用）。未给 nodes 时行为与历史一致。
 			let nodesLine = "";
@@ -348,14 +366,14 @@ export function createProposePlanTool(opts: {
 					return textResult(`工作单提交失败：${readableError(error).slice(0, 160)}`);
 				}
 			}
-			const expectedCommands = Array.isArray(p.expectedCommands) ? p.expectedCommands.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10) : [];
+			const expectedCommands = planStrings(p.expectedCommands, 10);
 			const checks = p.verificationCommands;
 			if (checks !== undefined && (!Array.isArray(checks) || !checks.length || checks.length > 8
 				|| checks.some((cmd) => typeof cmd !== "string" || !cmd.trim() || cmd.length > 240 || /[\p{Cc}\p{Cf}]/u.test(cmd)))) {
 				return textResult("验证命令应为 1 到 8 条可完整显示的单行命令，每条最多 240 字。");
 			}
 			const verificationCommands = Array.isArray(checks) ? checks as string[] : undefined;
-			const paths = Array.isArray(p.paths) ? p.paths.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 8) : [];
+			const paths = planStrings(p.paths, 8);
 			if (!goal || !expectedCommands.length) {
 				return textResult("REJECTED: 计划需要 goal（目标）与 expectedCommands（预计命令族）。");
 			}
@@ -393,10 +411,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		// BRD-037 根治层：orca_exec 会话级注入——privileged 恒得只读版（变更类 fail-closed）；
 		// 审批模式管理员升级为审批版（变更类提交审批卡，宿主生成完整命令行，批准后由既有
 		// 审批执行链执行、结局回注续跑——不是工具直跑，passthrough 旁路已封死）。
-		if (privileged) tools.push(createOrcaExecTool({ config }));
 		if (privileged && approvalGate && config.approvalMode === "admin") {
-			const roIdx = tools.findIndex((t) => t.name === "orca_exec");
-			const gated = createOrcaExecTool({
+			tools.push(createOrcaExecTool({
 				config,
 				// 变更类经 script 通道执行（bash 脚本文件、真 shell 引号语义）——command 通道的
 				// 审批执行闭包是 launchValidatedCommand（argv 直跑、空格切分不解析引号），
@@ -412,9 +428,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					const hit = opts.envelopes!.allowsOrca(opts.key, sub);
 					return hit ? { goal: hit.goal, hits: hit.hits } : undefined;
 				} : undefined,
-			});
-			if (roIdx >= 0) tools[roIdx] = gated;
-			else tools.push(gated);
+			}));
 			const shared = opts.toolset.bashTool;
 			const index = tools.indexOf(shared);
 			// 固化解析（每条命令/每个脚本子句都会问一次）：先做技能目录存在性预筛——目录不在时
@@ -508,6 +522,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				resultMaxChars: config.toolResultMaxChars,
 				readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
 				needsApprovalVerdict: true,
+				hostReportsOutput: true,
 				authorize: opts.authorize,
 				wrapperHint: skillWrapperHint,
 				executeRedirect,
@@ -564,6 +579,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				}, opts.shellTaskStore);
 				tools.push(createShellTaskTool({ runner, chatKey: opts.key }));
 			}
+		} else if (privileged) {
+			tools.push(createOrcaExecTool({ config }));
 		}
 		const docOptions: DocToolOptions | undefined = workspace && { ...config, workspaceRoot: () => workspace.root() };
 		if (docOptions) tools.push(createReadDocumentTool(docOptions), createPackArchiveTool(docOptions));
@@ -896,10 +913,11 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 		const mcpApprovalChannel = Boolean(approvalGate) && config.approvalMode === "admin";
 		let mcpHandle: ReturnType<typeof createMcpGuard> | undefined;
 		if (privileged && mcpEnabled) {
+			const assembly = toolAssemblyFor(config);
 			const mcpInvocation = new ManagedInvocation({
 				config: { stateDir: config.stateDir },
-				audit: toolAssemblyFor(config).audit,
-				results: toolAssemblyFor(config).results,
+				audit: assembly.audit,
+				results: assembly.results,
 				authorize: () => opts.authorize?.() === false ? { ok: false, reasonCode: "authorization_revoked" } : { ok: true },
 				// 守卫走分段原语（begin/record/mark/settle）——invoke 的审批分支不触发；
 				// 出卡单点在守卫 deps.requestApproval（managed 卡宿主直推/覆盖/结局同 A，BRD-001）。
@@ -909,7 +927,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				stateDir: config.stateDir,
 				scope: { botId, subject: opts.meta.fromUserid, entry: opts.trust === "operator" ? "terminal" : "wecom", chatKey: opts.key },
 				invocation: mcpInvocation,
-				catalog: toolAssemblyFor(config).catalog,
+				catalog: assembly.catalog,
 				requestApproval: mcpApprovalChannel
 					? (req) => approvalGate!.request(gateMeta, req.display, {
 						kind: "managed",
@@ -932,12 +950,12 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 			botId,
 			trust: opts.trust,
 		};
-		const capabilityVisible = (name: string): boolean => {
-			if (opts.authorize?.() === false) return false;
+		const visibleCapabilities = (): string[] => {
+			if (!deferredCapabilityNames.length || opts.authorize?.() === false) return [];
 			const catalog = toolAssemblyFor(config).catalog;
-			const entry = catalog.get(`minipibot/${name}`);
-			if (!entry) return true;
-			return catalog.visible(discoveryScope).some((candidate) => candidate.name === name);
+			// 每次激活重新投影一次，各候选共享本次结果。执行时的授权守卫独立复查。
+			const visible = new Set(catalog.visible(discoveryScope).map((entry) => entry.name));
+			return deferredCapabilityNames.filter((name) => !catalog.get(`minipibot/${name}`) || visible.has(name));
 		};
 		const discoveryOptions = managed?.discovery
 			? {
@@ -946,7 +964,7 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 				// P2：六族 deferred 名单按实时资格并入激活白名单（browser/desktop/media/connectors/message_agent 检索激活放行）。
 				deferredNames: () => [
 					...managed.discovery!.deferredNames(),
-					...deferredCapabilityNames.filter((name) => capabilityVisible(name)),
+					...visibleCapabilities(),
 					...(mcpHandle?.deferredToolNames() ?? []),
 				],
 				...(mcpHandle ? { activationAllowed: (name: string) => mcpHandle.canActivate(name) } : {}),

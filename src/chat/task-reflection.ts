@@ -365,8 +365,9 @@ export class ShellTaskReflection {
 		if (now - last < ADVICE_COOLDOWN_DAYS * 86_400_000) return;
 		const failureCounts = new Map<string, number>();
 		for (const item of items) failureCounts.set(item.failure!, (failureCounts.get(item.failure!) ?? 0) + 1);
-		const common = [...items.flatMap((e) => e.missingChecks ?? [])]
-			.filter((label, index, all) => all.indexOf(label) === index && items.every((e) => e.missingChecks?.includes(label)))
+		// 共同项必在首条记录中，保留其原有次序。
+		const common = [...new Set(items[0]?.missingChecks)]
+			.filter((label) => items.every((e) => e.missingChecks?.includes(label)))
 			.slice(0, 3);
 		const parts = [
 			`${ICON.warn} 任务复盘：目标「${goal}」近 ${FAILURE_WINDOW_DAYS} 天未达成 ${items.length} 次（${[...failureCounts.entries()].map(([k, v]) => `${k} ×${v}`).join("、")}）。`,

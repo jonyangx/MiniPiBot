@@ -143,10 +143,10 @@ export function adoptedSkillNames(config: AppConfig): string[] {
 			if (!state || !Array.isArray(state.adopted)) continue;
 			for (const entry of state.adopted) {
 				const name = typeof entry === "string" ? entry : entry?.name;
-				if (typeof name === "string") names.add(name);
+				if (typeof name === "string" && SKILL_NAME_RE.test(name)) names.add(name);
 			}
 		}
-		return [...names].filter((n) => SKILL_NAME_RE.test(n));
+		return [...names];
 	} catch {
 		return [];
 	}
@@ -163,16 +163,18 @@ export function hasAdoptedScriptPin(config: AppConfig, name: string): boolean {
 }
 
 /** 名称相似（避免改名变体重提同一类 skill）：相同、token 子集包含，或共享 ≥2 个词。 */
-function skillNamesSimilar(a: string, b: string): boolean {
+function skillNamesSimilar(a: string, tb: string[]): boolean {
 	const ta = a.toLowerCase().split("-").filter(Boolean);
-	const tb = b.toLowerCase().split("-").filter(Boolean);
 	if (ta.join("-") === tb.join("-")) return true;
 	const [shorter, longer] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
 	if (shorter.length > 0 && shorter.join("-").length >= 4 && shorter.every((token) => longer.includes(token))) return true;
-	const setB = new Set(tb);
 	let shared = 0;
-	for (const token of ta) if (setB.has(token)) shared += 1;
-	return shared >= 2;
+	for (const token of ta) {
+		if (!tb.includes(token)) continue;
+		shared++;
+		if (shared === 2) return true;
+	}
+	return false;
 }
 
 /**
@@ -510,8 +512,7 @@ export class SkillReflection {
 		const dir = path.join(this.opts.config.stateDir, "skills");
 		try {
 			return fs.readdirSync(dir)
-				.filter((name) => fs.existsSync(path.join(dir, name, "SKILL.md")))
-				.filter((name) => SKILL_NAME_RE.test(name));
+				.filter((name) => SKILL_NAME_RE.test(name) && fs.existsSync(path.join(dir, name, "SKILL.md")));
 		} catch {
 			return [];
 		}
@@ -647,7 +648,8 @@ export class SkillReflection {
 			const skillName = typeof p.skillName === "string" ? p.skillName.trim().toLowerCase() : "";
 			if (!SKILL_NAME_RE.test(skillName) || existing.has(skillName)) continue;
 			// 已有 skill（含用户主动安装的）同主题换名/拆分子步骤也不重复提案——反思是补缺口，不是复制已有能力。
-			if ([...existing].some((name) => skillNamesSimilar(name, skillName))) {
+			const tokens = skillName.split("-").filter(Boolean);
+			if ([...existing].some((name) => skillNamesSimilar(name, tokens))) {
 				log.info("[skill-reflection] 跳过与已有 skill 相似的提案", { proposed: skillName });
 				continue;
 			}

@@ -78,7 +78,7 @@ export interface ChatToolset {
 	readPublicPage?: (url: string) => Promise<string>;
 }
 
-export function buildChatToolset(config: AppConfig): ChatToolset {
+export function buildChatToolset(config: AppConfig, options: { standalone?: boolean } = {}): ChatToolset {
 	// BRD-008 §4.1：宿主受管工具的目录元数据注册一次（进程级目录；投影按入口/主体实时过滤）。
 	try {
 		registerCatalogEntries(toolAssemblyFor(config).catalog, [
@@ -117,21 +117,31 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 			{ id: "minipibot/task_panel", name: "task_panel", group: "interaction", exposure: "direct", summary: "私有任务面板（生命周期/评审/附件/周期到期动作）" },
 			// ---- BRD-008 C 批（readiness 门缺省 disabled → 目录 missing_dependency 缺省面；P2 统一 deferred）----
 			{ id: "minipibot/browser", name: "browser", group: "coding", exposure: "deferred", summary: "远端浏览器（导航/交互/截图/上传下载）",
-				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: browserReadiness(readBrowserConfig(config.stateDir)).reason, missingDependency: "browser.enabled=true + endpoint" } },
+				check: () => {
+					const readiness = browserReadiness(readBrowserConfig(config.stateDir));
+					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: "browser.enabled=true + endpoint" };
+				} },
 			{ id: "minipibot/browser_vault", name: "browser_vault", group: "coding", exposure: "deferred", summary: "浏览器凭据按引用管理",
 				check: () => browserReadiness(readBrowserConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: "browser 未启用" } },
 			{ id: "minipibot/desktop", name: "desktop", group: "operations", exposure: "deferred", summary: "远端桌面（截图/输入/预览——Pi 零 GUI 进程）",
-				check: () => desktopReadiness(readDesktopConfig(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: desktopReadiness(readDesktopConfig(config.stateDir)).reason, missingDependency: "desktop.enabled=true + endpoint" } },
+				check: () => {
+					const readiness = desktopReadiness(readDesktopConfig(config.stateDir));
+					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: "desktop.enabled=true + endpoint" };
+				} },
 			{ id: "minipibot/media", name: "media", group: "operations", exposure: "deferred", summary: "媒体（图片生成/编辑/换背景/视觉/语音——计费缺省 disabled 三 0）",
 				check: () => {
 					const providers: Record<string, MediaProvider> = { ...defaultMediaProviders(config.stateDir) };
 					const images = resolveImagesMediaProvider(config);
 					if (images) providers[images.id] = images;
 					const cfg = effectiveMediaConfig(config);
-					return mediaReadiness(cfg, providers).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: mediaReadiness(cfg, providers).reason, missingDependency: "media.enabled=true" };
+					const readiness = mediaReadiness(cfg, providers);
+					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: "media.enabled=true" };
 				} },
 			{ id: "minipibot/connectors", name: "connectors", group: "agents", exposure: "deferred", summary: "连接器（服务目录+主体授权层—— grants 分账）",
-				check: () => connectorsReadiness(readConnectorsSection(config.stateDir)).ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: connectorsReadiness(readConnectorsSection(config.stateDir)).reason, missingDependency: "connectors.servers 非空" } },
+				check: () => {
+					const readiness = connectorsReadiness(readConnectorsSection(config.stateDir));
+					return readiness.ready ? { status: "available" as const } : { status: "missing_dependency" as const, reason: readiness.reason, missingDependency: "connectors.servers 非空" };
+				} },
 			{ id: "minipibot/message_agent", name: "message_agent", group: "agents", exposure: "deferred", summary: "跨代理消息（send/wait/cancel/status——a2aAgents 白名单边界）" },
 			// BRD-037 根治层：orca-ide CLI 受管入口（数据根/桥句柄/引号宿主化；--wait 拒收）。
 			{ id: "minipibot/orca_exec", name: "orca_exec", group: "agents", exposure: "direct", summary: "Orca 编排 CLI（自动注入数据根与桥句柄；查询直跑/编排变更 privileged）" },
@@ -150,6 +160,7 @@ export function buildChatToolset(config: AppConfig): ChatToolset {
 		stateDir: config.stateDir, resultMaxChars: config.toolResultMaxChars,
 		readonlyRoots: () => [config.stateDir, config.tmpDir, ...safeWorkspaceRoots(config.stateDir)],
 		allowReadOnly,
+		hostReportsOutput: !options.standalone,
 	});
 	return {
 		bashTool: sharedBashTool(true),
@@ -241,10 +252,9 @@ const CAPABILITY_HINT = [
  */
 export const SHELL_OUTPUT_REPORT_RULE = [
 	"## 命令输出汇报规范",
-	"- skill / CLI / shell 的执行结果（stdout/stderr、JSON、Markdown 文档、临时结果与中间产物）仅供你分析，默认不要原样转发给用户。",
-	"- 回复只给关键摘要（是否成功、关键数字、变化、异常摘要），不要返回原始 JSON 或完整 Markdown 原文；确需细节时引用少量关键行，不要整段粘贴输出或日志。",
-	"- 不要向用户展示临时文件、中间结果文件、临时路径或探查过程的输出（如 /tmp、tmp/ 下的文件清单）；需要落盘时静默完成并在必要时只说明用途。",
-	"- 仅当用户明确要求查看原始输出时才原样呈现；超长输出给摘要，并说明完整输出已存档（附路径）。",
+	"- skill / CLI / shell 输出仅供分析。回复只给关键摘要（成败、数字、变化、异常），不要原样返回 JSON/Markdown 原文；必要时只引少量关键行。",
+	"- 隐去临时文件、中间结果、临时路径和探查输出（如 /tmp、tmp/ 清单）。静默落盘，必要时只说明用途。",
+	"- 仅用户明确要求时展示原始输出；超长时给摘要及完整存档路径。",
 ].join("\n");
 
 async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, model: BotModel, page: string): Promise<string> {
@@ -272,7 +282,7 @@ export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolea
 	const shellLabel = isPosix() ? "bash" : "cmd/PowerShell";
 	const scriptClause = opts.hasScriptShell === false
 		? ""
-		: `；\`run_shell_script\`（${shellLabel}）中 \`$HOME\` 与 \`MINIPIBOT_STATE_DIR\` **均直接等于** \`${stateDir}\`，请写 \`$HOME/<指定目录>\`（**勿写** \`~/.minipibot\` 或 \`$HOME/.minipibot\`，会展开成双层路径）`;
+		: `；\`run_shell_script\`（${shellLabel}）中 \`MINIPIBOT_STATE_DIR\` 等于 \`$HOME\`，用 \`$HOME/<指定目录>\`，勿写 \`~/.minipibot\` 或 \`$HOME/.minipibot\`（重复一层）`;
 	const wsRoots = opts.workspaceRoots?.filter(Boolean) ?? [];
 	const wsLine = wsRoots.length
 		? [`- 已配置的工作区目录（免审只读允许范围）：${wsRoots.join("、")}。`]
@@ -282,13 +292,12 @@ export function homeAnchorRule(stateDir: string, opts: { hasScriptShell?: boolea
 		`- 本机 bot 的 \`$HOME\` 固定为 \`${stateDir}\`（默认 \`~/.minipibot\`），命令默认工作目录就是 \`$HOME\`。`,
 		"- 任何文件/目录操作一律基于 `$HOME/<指定目录>`（常用：`skills/`、`tmp/`、`logs/`、`sessions/`、`bin/`），不要尝试探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录或全盘 `find /`；目标路径不存在时直接说明或询问用户。",
 		...wsLine,
-		`- 工具路径写法：\`run_whitelisted_command\` 无 shell 展开、拦截 \`$\` 与 \`~\`，且只读免审路径限定在允许根目录内；请用相对路径（如 \`skills/<name>\`）或字面路径 \`${stateDir}/<指定目录>\`（不要写 \`$HOME\` 或 \`~\`）${scriptClause}。`,
+		`- \`run_whitelisted_command\` 无 shell 展开，拦截 \`$\` 和 \`~\`；用相对路径（如 \`skills/<name>\`）或上述绝对路径，不要写 \`$HOME\` 或 \`~\`。只读免审限允许根目录${scriptClause}。`,
 	].join("\n");
 }
 
 /** 能力自述（自我模型）：本会话实际注入的工具名×已装技能×已固化免审批入口——认知与真实能力一致。 */
-function capabilityPrompt(config: AppConfig, trust: ChatTrust, tools: ToolDefinition[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
-	const names = tools.map((t) => t.name);
+function capabilityPrompt(config: AppConfig, names: string[], hasMemory: boolean, recall: boolean, reflection?: SkillReflection): string {
 	const memory = hasMemory ? (recall ? "；宿主按问题召回私有记忆（用 /memory 管理）" : "；跨会话记忆（memory_read）") : "";
 	const parts = [`能力自述：本会话实际可用：${names.length ? `工具 ${names.join("、")}` : "无执行/联网工具"}${memory}。`];
 	const skills = reflection?.listSkills() ?? [];
@@ -342,7 +351,22 @@ export async function createChatResource(
 		const memoryDegraded = memoryUnavailable && !opts.meta.isGroup
 			? "## 宿主提示 · 记忆不可用（降级运行）\n- 本会话的记忆库本次加载失败，当前为**无记忆运行**；回答前不要假设你知道历史偏好或既往结论。\n- 本轮回复末尾必须用一行如实告知用户这一点（例如「注：本次记忆未加载，短期结论不受影响」），不要隐瞒也不要夸大。"
 			: undefined;
-		const extraPrompt = [memoryDegraded, soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined;
+		const names = tools.map((tool) => tool.name);
+		const orcaAvailable = Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && names.includes("orca_exec"));
+		const extraPrompt = [
+			memoryDegraded,
+			soulPrompt(config),
+			correctionsPrompt(config, opts.key),
+			capabilityPrompt(config, names, Boolean(memory), config.memoryRouter, opts.skillReflection),
+			workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable }) : CODING_BOUNDARY_RULES,
+			tools.length ? homeAnchorRule(config.stateDir, {
+				hasScriptShell: names.includes("run_shell_script"),
+				workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined,
+			}) : "",
+			tools.length ? SHELL_OUTPUT_REPORT_RULE : "",
+			!privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "",
+			activeSkills,
+		].filter(Boolean).join("\n\n") || undefined;
 		const harness = computeHarnessFingerprint({
 			config,
 			promptSections: [extraPrompt, opts.trust === "none" ? CAPABILITY_HINT : undefined],
