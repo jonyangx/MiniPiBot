@@ -1,3 +1,4 @@
+import { checkRunBudget, currentRunBudgetId, runBudgetLimits } from "../ops/run-budget.ts";
 import { readableError } from "../infra/error-message.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -342,6 +343,11 @@ export function createDelegateTaskTool(options: DelegateTaskToolOptions): ToolDe
 			const op = typeof input.op === "string" ? input.op : "";
 			try {
 				if (op === "spawn") {
+					// BRD-059 R3：子任务共享根 run 预算池——超限即拒绝新 spawn（不打断在途子任务）。
+					const budgetGate = checkRunBudget(currentRunBudgetId(), runBudgetLimits());
+					if (!budgetGate.allowed) {
+						return { content: [{ type: "text", text: `REJECTED：${budgetGate.detail}（未启动新子任务；在途子任务不受影响）` }], details: undefined };
+					}
 					const task = typeof input.task === "string" ? input.task.trim() : "";
 					if (!task) return { content: [{ type: "text", text: "参数无效：spawn 需要 task（任务描述与验证方式）。" }], details: undefined };
 					const { taskId, queued, ahead } = options.registry.spawn({ task, chatKey: options.chatKey, subject: options.subject, signal: signal ?? options.parentSignal });

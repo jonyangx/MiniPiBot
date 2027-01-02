@@ -100,6 +100,14 @@ const { session } = await createAgentSession();
 - **R3 Run 预算池**（env-only，缺省关）：`MINIPIBOT_RUN_BUDGET_USD/TOKENS/MS`——同一 runId 跨步骤
   **累加**（子步骤不另开配额，修复轮同池），超限只在「进入下一步」时给可读拒绝文案，**不杀在途**；
   未配置时 `runBudgetLimits()` 返回 undefined，全链路零行为变化；记账失败 fail-open。
+- **R4 计划 DAG 静态校验**（P3-1，纯收紧，缺省生效于「给了 nodes 时」）：`propose_plan` 可选 `nodes[]`
+  （id/goal/depends_on/done_condition/tool/input_ref），宿主侧 fail-closed 校验（`src/chat/plan-nodes.ts`
+  纯函数）——id 唯一且小写、**depends_on 只允许引用更早节点**（一条约束同时排除环与引用后文）、
+  声明 `tool` 的节点必须在会话可用工具内且**必须有 done_condition**、节点 ≤10。不合法直接拒绝出卡
+  （零副作用）；未给 `nodes` 时行为与历史逐字节一致。P3-2 并行扇出仍未启用（缺省关，留后续）。
+- **预算池跨子任务继承**（R3 继承面）：`withRunBudgetContext`（AsyncLocalStorage，嵌套保留**最外层**
+  runId）——编码委派的 `runTurn` 整体在根 run 上下文里执行，`delegate_task` 的 spawn 开新子任务前
+  先查根预算（超限拒绝新 spawn，不打断在途），子任务记账并入根池。
 - **harness 四位一体指纹**（`src/chat/harness-fingerprint.ts`，纯记录，缺省开）：`model + promptHash +
   toolsHash + rulesHash`（prompt 只哈希注入段，**不含**记忆快照/SOUL 正文等数据；rules 含信任档/审批模式/
   白名单/敏感与硬拒/沙箱/编码后端/codemode）。随 `ChatResource.harness` 下发，经 `onTurnUsage` 落

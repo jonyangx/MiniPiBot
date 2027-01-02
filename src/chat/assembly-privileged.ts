@@ -10,6 +10,7 @@
  * 经 assembly.ts 转口 re-export。依赖单向：assembly → 本文件；信任档位判断
  * （trustFor/chatToolsFor）单点仍在 assembly.ts，本文件只消费档位结果，不复制判断逻辑。
  */
+import { describePlanNodes, validatePlanNodes } from "./plan-nodes.ts";
 import { safeWorkspaceRoots } from "../infra/workspaces.ts";
 import { readableError } from "../infra/error-message.ts";
 import { textResult } from "../../tools/result.ts";
@@ -235,7 +236,7 @@ export function createProposeOrcaPlanTool(opts: {
 			try {
 				const receipt = await opts.registerApproval({ goal, steps, families });
 				if (receipt === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
-				return textResult(`Orca 派发计划卡已发送给用户等待批准。批准后窗口内命中族（${families.join("、")}）的变更命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的派发。${rejected.length ? `\n注意：${rejected.join("、")} 不在可入族清单内——届时逐条请求审批。` : ""}`);
+				return textResult(`Orca 派发计划卡已发送给用户等待批准。批准后窗口内命中族（${families.join("、")}）的变更命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的派发。${rejected.length ? ` + nodesLine\n注意：${rejected.join("、")} 不在可入族清单内——届时逐条请求审批。` : ""}`);
 			} catch (error) {
 				return textResult(`计划提交失败：${readableError(error).slice(0, 160)}`);
 			}
@@ -257,6 +258,8 @@ export function createProposePlanTool(opts: {
 	/** BRD-051 R4：动态检查点工作单入口（mode=workorder）——宿主 TaskWorkOrders 生成整单审批卡；
 	 *  未注入（未启用工作单/审批模式）时 workorder 请求诚实回执不可用。 */
 	requestWorkOrder?: (plan: { goal: string; stages: Array<{ instruction: string; humanCheckpoint?: boolean }> }) => Promise<string>;
+	/** BRD-059 R4：本会话可用工具名（plan 节点 tool 声明按此校验；缺省不校验）。 */
+	allowedTools?: () => string[];
 }): ToolDefinition {
 	const parameters = {
 		type: "object",
@@ -266,6 +269,22 @@ export function createProposePlanTool(opts: {
 			expectedCommands: { type: "array", items: { type: "string" }, description: "Command families expected to run (e.g. 'npm test', 'npm run build', 'git commit'). Delete/network commands are rejected." },
 			verificationCommands: { type: "array", maxItems: 8, items: { type: "string", maxLength: 240 }, description: "Exact checks the host will run for delivery after approval. Omit to keep configured checks." },
 			paths: { type: "array", items: { type: "string" }, description: "Path prefixes the task will write to (workspace-relative, e.g. 'src/', 'tests/')." },
+			nodes: {
+				type: "array", maxItems: 10,
+				description: "BRD-059 R4（可选）：把计划数据化成 DAG 节点。每个落工具的节点必须有 done_condition；depends_on 只允许引用更早的节点（天然无环）。给出 nodes 时会做静态校验，不合法直接拒绝出卡。",
+				items: {
+					type: "object",
+					properties: {
+						id: { type: "string", description: "小写 id（字母/数字/下划线/连字符，≤40）" },
+						goal: { type: "string", description: "这一步要达成什么（≤200 字符，必须可判完成）" },
+						depends_on: { type: "array", items: { type: "string" }, description: "只允许引用更早的节点 id" },
+						done_condition: { type: "string", description: "完成判据（如 pytest tests/x.py exit_code == 0）；落工具的节点必填" },
+						tool: { type: "string", description: "本节点使用的工具名（须在会话可用工具内）" },
+						input_ref: { type: "string", description: "输入引用（前序产物/文件句柄）" },
+					},
+					required: ["id", "goal"],
+				},
+			},
 			mode: { type: "string", enum: ["plan", "workorder"], description: "'plan' (default): command-family envelope. 'workorder': staged work order — each step becomes a host-orchestrated phase (no SKILL.md install needed); use when the user wants step-by-step execution with pauses for confirmation." },
 			humanCheckpoints: { type: "array", items: { type: "integer", minimum: 1 }, description: "workorder mode only: 1-based step numbers that pause after completion for user confirmation (e.g. [1] pauses after step 1)." },
 		},
@@ -285,11 +304,18 @@ export function createProposePlanTool(opts: {
 		async execute(_toolCallId: string, params: unknown) {
 			const p = (params && typeof params === "object" ? params : {}) as {
 				goal?: unknown; steps?: unknown; expectedCommands?: unknown; verificationCommands?: unknown; paths?: unknown;
-				mode?: unknown; humanCheckpoints?: unknown;
+				mode?: unknown; humanCheckpoints?: unknown; nodes?: unknown;
 			};
 			const goal = typeof p.goal === "string" ? p.goal.trim() : "";
 			const steps = Array.isArray(p.steps) ? p.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 10) : [];
 			const mode = p.mode === "workorder" ? "workorder" : "plan";
+			// BRD-059 R4（P3-1）：计划 DAG 静态校验（fail-closed，零副作用）。未给 nodes 时行为与历史一致。
+			let nodesLine = "";
+			if (p.nodes !== undefined) {
+				const verdict = validatePlanNodes(p.nodes, opts.allowedTools?.());
+				if (!verdict.ok) return textResult(`REJECTED：计划节点校验失败——${verdict.reason}。请修正后重新提交（本次未出卡、未执行）。`);
+				nodesLine = `\nDAG：${describePlanNodes(verdict.nodes)}。`;
+			}
 			// BRD-051 R4：workorder 模式——宿主校验 fail-closed（阶段 ≤10、检查点序号界内），出整单审批卡。
 			if (mode === "workorder") {
 				if (!goal) return textResult("REJECTED: 动态工作单需要 goal（目标）。");
@@ -341,8 +367,8 @@ export function createProposePlanTool(opts: {
 			}
 			try {
 				const card = await opts.requestApproval({ goal, steps, expectedCommands, verificationCommands, paths, workspaceRoot: fs.realpathSync(opts.workspaceRoot()) });
-				if (card === null) return textResult("计划已在作用域内放行（无需审批），直接开始执行。");
-				return textResult(`任务计划卡已直接发送给用户等待批准。批准后信封内命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的有副作用命令。`);
+				if (card === null) return textResult(`计划已在作用域内放行（无需审批），直接开始执行。${nodesLine}`);
+				return textResult(`任务计划卡已直接发送给用户等待批准。批准后信封内命令自动放行；等待期间不要重复提交计划，也不要开始执行计划内的有副作用命令。${nodesLine}`);
 			} catch (error) {
 				return textResult(`计划提交失败：${readableError(error).slice(0, 160)}`);
 			}
@@ -650,6 +676,8 @@ export function assemblePrivilegedTools(deps: PrivilegedAssemblyDeps) {
 					requestWorkOrder: opts.workOrders
 						? (plan) => opts.workOrders!.startPlanRequest(opts.key, opts.meta.fromUserid, plan)
 						: undefined,
+					// BRD-059 R4：节点声明的工具必须在本会话可用工具内（fail-closed）。
+					allowedTools: () => tools.map((tool) => tool.name),
 				}));
 				// BRD-043 R6：orca 派发计划信封入口（worker-start/reply/gate-resolve 族一张卡覆盖计划内派发）。
 				if (opts.envelopes) {

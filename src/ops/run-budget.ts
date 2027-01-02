@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { log } from "../infra/logger.ts";
 
 /**
@@ -28,6 +29,21 @@ interface RunLedger {
 	tokens: number;
 	costUsd: number;
 	startedAt: number;
+}
+
+/** 根 run 上下文（BRD-059 R3 继承面）：子任务/委派在根 run 的上下文里执行，记账归到同一池。 */
+const runContext = new AsyncLocalStorage<string>();
+
+/** 在指定 run 的预算上下文里执行（嵌套时**保留最外层** runId——子步骤不另开配额）。 */
+export function withRunBudgetContext<T>(runId: string | undefined, fn: () => T): T {
+	const inherited = runContext.getStore();
+	const id = inherited ?? runId;
+	return id ? runContext.run(id, fn) : fn();
+}
+
+/** 当前上下文的根 runId（无上下文 = undefined：调用方回退到自己的 id）。 */
+export function currentRunBudgetId(): string | undefined {
+	return runContext.getStore();
 }
 
 /** 记账表（有界：run 结束后调用 reset；溢出整体清空，绝不无界增长）。 */

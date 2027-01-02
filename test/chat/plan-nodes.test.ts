@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { PLAN_NODES_MAX, describePlanNodes, validatePlanNodes } from "../../src/chat/plan-nodes.ts";
+
+const TOOLS = ["read", "edit", "bash", "pi_code_agent"];
+
+test("计划节点：合法 DAG 通过，保留依赖/判据/工具/输入引用", () => {
+	const verdict = validatePlanNodes([
+		{ id: "scan", goal: "找出所有 charge() 调用点", tool: "read", done_condition: "grep 结果含 checkout.py" },
+		{ id: "edit", goal: "替换 checkout.py 的旧 charge 调用", tool: "edit", done_condition: "pytest tests/test_checkout.py exit_code == 0", depends_on: ["scan"], input_ref: "scan.json" },
+	], TOOLS);
+	assert.equal(verdict.ok, true);
+	if (!verdict.ok) return;
+	assert.equal(verdict.nodes.length, 2);
+	assert.deepEqual(verdict.nodes[1]!.depends_on, ["scan"]);
+	assert.match(describePlanNodes(verdict.nodes), /2 节点（无依赖起始 1 个、落工具 2 个/);
+});
+
+test("计划节点：fail-closed 四类——重复 id / 引用后文 / 工具不在白名单 / 落工具缺判据", () => {
+	const dup = validatePlanNodes([{ id: "a", goal: "x" }, { id: "a", goal: "y" }], TOOLS);
+	assert.equal(dup.ok, false);
+	if (!dup.ok) assert.match(dup.reason, /重复/);
+
+	const forward = validatePlanNodes([{ id: "b", goal: "y", depends_on: ["a"] }, { id: "a", goal: "x" }], TOOLS);
+	assert.equal(forward.ok, false, "只允许引用更早节点（同时排除环与引用后文）");
+	if (!forward.ok) assert.match(forward.reason, /更早/);
+
+	const unknownTool = validatePlanNodes([{ id: "a", goal: "x", tool: "rm_rf", done_condition: "ok" }], TOOLS);
+	assert.equal(unknownTool.ok, false);
+	if (!unknownTool.ok) assert.match(unknownTool.reason, /不在本会话可用工具内/);
+
+	const noCondition = validatePlanNodes([{ id: "a", goal: "x", tool: "edit" }], TOOLS);
+	assert.equal(noCondition.ok, false, "落工具的节点没有完成判据 ⇒ 只能靠感觉收工");
+	if (!noCondition.ok) assert.match(noCondition.reason, /done_condition/);
+});
+
+test("计划节点：边界——空/超上限/坏形态都被拒；未给工具白名单时不校验工具名", () => {
+	assert.equal(validatePlanNodes([]).ok, false);
+	assert.equal(validatePlanNodes(undefined).ok, false);
+	const tooMany = Array.from({ length: PLAN_NODES_MAX + 1 }, (_, i) => ({ id: `n${i}`, goal: "x" }));
+	assert.equal(validatePlanNodes(tooMany).ok, false);
+	assert.equal(validatePlanNodes([{ id: "A", goal: "x" }]).ok, false, "id 必须小写");
+	assert.equal(validatePlanNodes([{ id: "a", goal: "" }]).ok, false);
+	// 无白名单（未注入 allowedTools）→ 只校验结构，不校验工具名（既有调用方零改动）
+	assert.equal(validatePlanNodes([{ id: "a", goal: "x", tool: "any_tool", done_condition: "ok" }]).ok, true);
+});
