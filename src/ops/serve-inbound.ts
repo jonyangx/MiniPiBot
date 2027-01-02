@@ -23,7 +23,7 @@ import type { SessionIndexStore } from "../chat/session-index.ts";
 import type { TaskWorkOrders } from "../chat/task-workorder.ts";
 import { ICON } from "../chat/ui.ts";
 import type { AppConfig } from "../config/config.ts";
-import { adminUserids } from "../config/pairing.ts";
+import { adminUserids, isAdminUserid } from "../config/pairing.ts";
 import { redactText } from "../infra/redact.ts";
 import { scrubTaskText } from "./task-notify.ts";
 import { log } from "../infra/logger.ts";
@@ -235,8 +235,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 
 			if (lowerText === "/clear") {
 				if (m.isGroup) return `${ICON.warn} /clear 仅单聊管理员可用。`;
-				const admins = new Set(adminUserids(config));
-				if (!admins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可执行 /clear。`;
+				if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可执行 /clear。`;
 				if (clearing) return `${ICON.warn} 正在清空会话，请稍候重试。`;
 				clearing = true;
 				try {
@@ -292,8 +291,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const trashCommand = parseTrashCommand(m.text);
 				if (trashCommand) {
 					if (m.isGroup) return `${ICON.warn} /trash 仅单聊管理员可用。`;
-					const trashAdmins = new Set(adminUserids(config));
-					if (!trashAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看/恢复 trash 暂存。`;
+					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可查看/恢复 trash 暂存。`;
 					const trashCtx = { stateDir: config.stateDir, config: config.delete.trash };
 					if (trashCommand.kind === "summary") {
 						const entries = await listEntries(trashCtx, { limit: 200 });
@@ -322,8 +320,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const todoCommand = parseTodoCommand(m.text);
 				if (todoCommand) {
 					if (m.isGroup) return `${ICON.warn} /todo 仅单聊管理员可用。`;
-					const todoAdmins = new Set(adminUserids(config));
-					if (!todoAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看任务看板。`;
+					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可查看任务看板。`;
 					const botId = m.chatKey.includes(":") ? m.chatKey.slice(0, m.chatKey.indexOf(":")) : "minipibot";
 					const todoStore = new TaskPanelStore({
 						config,
@@ -342,8 +339,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const tasksCommand = parseTasksCommand(m.text);
 				if (tasksCommand) {
 					if (m.isGroup) return `${ICON.warn} /tasks 仅单聊管理员可用。`;
-					const tasksAdmins = new Set(adminUserids(config));
-					if (!tasksAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可查看在途任务总览。`;
+					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可查看在途任务总览。`;
 					if (!tasksStatus) return `${ICON.warn} 当前服务形态未接入任务聚合（/tasks 不可用）。`;
 					if (tasksCommand.kind === "help") return `${ICON.info} ${TASKS_USAGE}`;
 					if (tasksCommand.kind === "domain") {
@@ -366,8 +362,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 				const easeCommand = parseEaseCommand(m.text);
 				if (easeCommand) {
 					if (m.isGroup) return `${ICON.warn} /ease 仅单聊管理员可用。`;
-					const easeAdmins = new Set(adminUserids(config));
-					if (!easeAdmins.has(m.fromUserid)) return `${ICON.warn} 仅管理员可使用 /ease。`;
+					if (!isAdminUserid(config, m.fromUserid)) return `${ICON.warn} 仅管理员可使用 /ease。`;
 					if (!easeBridge) return `${ICON.warn} ease 桥未启用（ease.bridgeEnabled）或企微通道不可用——见 logs 与 doctor。`;
 					return handleEaseCommand(easeCommand, { config, bridge: easeBridge });
 				}
@@ -380,7 +375,7 @@ export async function startInboundChannel(deps: InboundDeps): Promise<{
 			const systemCommand = parseSystemCommand(m.text);
 			if (systemCommand && !m.isGroup) {
 				if (isStopping()) return `${ICON.warn} 服务正在关闭，请稍后重试。`;
-				const admins = adminUserids(config);
+				const admins = adminUserids(config); // 下游 systemCommandReply 需要整表
 				const allowed = admins.includes(m.fromUserid);
 				if (allowed && restartQueued) return `${ICON.info} 服务已安排重启，请稍后重试。`;
 				let restartRequested = false;

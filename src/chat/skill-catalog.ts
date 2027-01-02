@@ -1,5 +1,5 @@
 import { readableError } from "../infra/error-message.ts";
-import { createHash } from "node:crypto";
+import { sha256Of } from "../infra/format.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { readRuntimeSection, updateRuntimeSection } from "../config/runtime-config.ts";
@@ -57,10 +57,6 @@ export interface SkillCatalogDeps {
 
 export interface SkillCatalogScope extends SkillSourceScope {
 	chatKey: string;
-}
-
-function sha256Of(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 /** 运营者来源声明（config.json skills.sources；缺省空 = 只用已安装+已验收版本）。 */

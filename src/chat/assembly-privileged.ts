@@ -11,6 +11,7 @@
  * （trustFor/chatToolsFor）单点仍在 assembly.ts，本文件只消费档位结果，不复制判断逻辑。
  */
 import { readableError } from "../infra/error-message.ts";
+import { textResult } from "../../tools/result.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -211,7 +212,6 @@ export function createProposeOrcaPlanTool(opts: {
 		required: ["goal", "steps", "expectedCommands"],
 		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
 	} as never;
-	const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
 	return {
 		name: "propose_orca_plan",
 		label: "Propose an orca dispatch plan for approval",
@@ -276,7 +276,6 @@ export function createProposePlanTool(opts: {
 		required: ["goal", "steps"],
 		// SAFETY: 纯 JSON Schema 对象，SDK 工具适配器按原样校验参数。
 	} as never;
-	const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
 	return {
 		name: "propose_plan",
 		label: "Propose a task plan or staged work order for approval",

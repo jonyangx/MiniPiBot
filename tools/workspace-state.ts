@@ -1,5 +1,5 @@
 import { readableError } from "../src/infra/error-message.ts";
-import { createHash } from "node:crypto";
+import { sha256Of } from "../src/infra/format.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { sanitizeId, type AppConfig } from "../src/config/config.ts";
@@ -44,10 +44,6 @@ export function isSensitivePath(inputPath: string, patterns: readonly string[]):
 	if (!patterns.length) return false;
 	const lowered = inputPath.toLowerCase();
 	return patterns.some((pattern) => pattern && lowered.includes(pattern.toLowerCase()));
-}
-
-function sha256Of(data: Buffer | string): string {
-	return createHash("sha256").update(data).digest("hex");
 }
 
 export interface RollbackOutcome {

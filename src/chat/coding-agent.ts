@@ -1,4 +1,5 @@
 import { readableError } from "../infra/error-message.ts";
+import { textResult } from "../../tools/result.ts";
 import { escapeRegExp } from "../infra/redact.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
@@ -400,9 +401,6 @@ export async function runPiCodingTurn(
 	});
 }
 
-function textResult(text: string) {
-	return { content: [{ type: "text" as const, text }], details: undefined };
-}
 
 /**
  * 委派工具（privileged 会话唯一编码入口）：主会话模型识别编码任务后调用，

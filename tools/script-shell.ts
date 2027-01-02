@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { textResult } from "./result.ts";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -252,9 +253,6 @@ export async function executeShellScript(
 	}
 }
 
-function textResult(text: string) {
-	return { content: [{ type: "text" as const, text }], details: undefined };
-}
 
 /** 固定入口参数透传上限（python 入口 argv 直传；单参长度对齐 bash.ts 4096 纪律）。 */
 const MAX_SKILL_ARGS = 16;

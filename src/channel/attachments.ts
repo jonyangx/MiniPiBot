@@ -1,4 +1,5 @@
 import { readableError } from "../infra/error-message.ts";
+import { formatBytes } from "../infra/format.ts";
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -165,12 +166,6 @@ function safeDirName(input: string): string {
 	const cleaned = input.trim().normalize("NFC").replace(/[^\p{L}\p{N}._ -]/gu, "_").trim();
 	if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.length > 64) throw new Error(`目录名不合法：${input}`);
 	return cleaned;
-}
-
-function formatBytes(size: number): string {
-	if (size < 1024) return `${size} B`;
-	if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-	return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function normalizeIntent(text: string): string {

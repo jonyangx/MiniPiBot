@@ -2,6 +2,7 @@ import { readableError } from "../infra/error-message.ts";
 import { randomUUID } from "node:crypto";
 import { log } from "../infra/logger.ts";
 import { redactText, scopeRefOf } from "../infra/redact.ts";
+import { clipJson } from "../infra/format.ts";
 import { auditEventId, type AuditEvent, type AuditWriteResult } from "../infra/tool-audit.ts";
 import { CheckpointStore } from "./invocation-checkpoint.ts";
 import {
@@ -352,7 +353,7 @@ export class ManagedInvocation {
 			return this.auditUnavailable(callId, plan, null, "审批申请持久化失败，操作未提交审批（未执行）。");
 		}
 		const { approvalId } = binding;
-		const display = redactText(`${plan.toolId} ${plan.verb} ${plan.target ?? JSON.stringify(plan.effectiveArgs)}`.slice(0, 300));
+		const display = redactText(`${plan.toolId} ${plan.verb} ${plan.target ?? clipJson(plan.effectiveArgs)}`.slice(0, 300));
 		let ack: string | null | undefined;
 		try {
 			ack = await this.deps.requestApproval!({

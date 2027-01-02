@@ -1,4 +1,5 @@
 import { readableError } from "../src/infra/error-message.ts";
+import { formatBytes } from "../src/infra/format.ts";
 import fsp from "node:fs/promises";
 import type { Stats } from "node:fs";
 import path from "node:path";
@@ -73,12 +74,6 @@ async function checkedPath(input: string, opts: DocToolOptions, newFile = false)
 function charCap(text: string, limit: number): string {
 	if (text.length <= limit) return text;
 	return `${text.slice(0, limit)}\n\n[已截断：显示前 ${limit} / 共 ${text.length} 字符。]`;
-}
-
-function formatBytes(size: number): string {
-	if (size < 1024) return `${size} B`;
-	if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-	return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function looksBinary(buffer: Buffer): boolean {
