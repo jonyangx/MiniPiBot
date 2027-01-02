@@ -16,6 +16,11 @@ const cryptoModule = { createHmac: hmacOf };
 
 const SENSITIVE_KEY_RE = /(secret|apikey|api_key|token|password|passwd|credential|privatekey)/i;
 
+/** 正则字面量转义（拼模式串前的单点实现；此前 diagnostics 与 coding-agent 各存一份同码副本）。 */
+export function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** 值掩码：短值全掩码，长值保尾 2 字符。 */
 export function maskSecretValue(value: string): string {
 	if (value.length <= 4) return "••••";

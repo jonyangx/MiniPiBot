@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config/config.ts";
 import { log } from "./logger.ts";
+import { escapeRegExp } from "./redact.ts";
 
 /**
  * BRD-012 R1：统一诊断事件流（多源运行证据的有界采集）。
@@ -72,10 +73,6 @@ export function redactText(text: string, sensitivePatterns: string[] = []): stri
 		out = out.replace(new RegExp(escapeRegExp(p), "gi"), (m) => `${m.slice(0, 2)}***`);
 	}
 	return out.slice(0, 4000);
-}
-
-function escapeRegExp(s: string): string {
-	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /* ---------------- 写入 ---------------- */

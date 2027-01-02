@@ -358,6 +358,9 @@ test("e2e: 提示词单点承载——同一纪律不在工具指引里重复陈
 		assert.equal(occurrences("纯代码问答"), 1, "纯问答边界应由编码任务路由段单点承载");
 		assert.equal(occurrences("命令输出汇报规范"), 1, "输出汇报规范应由 SHELL_OUTPUT_REPORT_RULE 单点承载");
 		assert.equal(occurrences("SHELL_OUTPUT_REPORT_RULE 同纪律"), 0, "工具指引不得引用/复述输出汇报规范");
+		assert.equal(occurrences("本机 bot 的 `$HOME` 固定为"), 1, "路径/$HOME 约定应由 homeAnchorRule 单点承载");
+		assert.equal(occurrences("工作目录固定为 bot"), 0, "bash 工具指引不得再复述 homeAnchorRule 的路径约定");
+		assert.equal(occurrences("不要原样返回 JSON/Markdown 原文"), 1, "命令输出只给摘要应单点承载（工具侧 output-rule bullet 已删）");
 	} finally { resource.detach?.(); await resource.session.dispose(); resource.shutdown?.(); }
 });
 

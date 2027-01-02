@@ -628,7 +628,7 @@ export function createOrcaExecTool(opts: OrcaExecOptions): ToolDefinition {
 		},
 		promptGuidelines: [
 			"执行 orca-ide 命令一律用本工具，不要经 bash 拼 orca-ide 命令行（env 前缀/句柄/引号都已由宿主处理）。",
-			"适用边界：[orca] 适用于后台异步、隔离 worktree、独立分支、多任务并行；当前工作区小改请优先 pi_code_agent（[local:pi]）。用户只说「用 claude 改代码」未指定通道时，先给推荐项并附 2 选 1 短问（1 [local:claude] vs 2 [orca]），勿静默二选一。",
+			"通道选择（[local:pi] vs [orca]）按宿主「编码任务路由」段执行：含小改优先本地、claude 未指定通道时的 2 选 1 短问。",
 			"【状态先查纪律】回答任何 orca 任务状态问题（还在跑吗/完成了吗/进展如何）前，必须先查实时数据（或 worker-list/task-list，二选一），禁止凭会话记忆或既往答复作答——会话记忆可能比实际状态旧；查到什么答什么。",
 			"长文本（任务目标/正文/答复）必须跟在对应 flag 后作为独立元素传入：--objective/--spec/--body/--question——不要作位置参数（会报 Unknown command: orchestration run-create <正文>）。",
 			"查询命令细节用 agent-context --json（只读白名单命令可附 --help 直跑；变更类命令附 --help 会出审批卡）；只读查询直接执行；变更命令会出审批卡——先想清楚最小必要动作再提交。",
