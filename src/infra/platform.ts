@@ -1166,3 +1166,22 @@ export function wslToWindowsPath(wsl: string, opts?: { distro?: string }): strin
 	return `\\\\wsl.localhost\\${distro}\\${rest}`;
 }
 
+
+/**
+ * 可执行文件探测（显式路径候选）：死链 symlink 用 lstat 识别（existsSync 会跟随链接判不存在）。
+ * 此前 orca-cli-resolve 与 ease-cli-resolve 各存一份逐字相同的实现，收敛到平台层单点。
+ */
+export function probeExecutable(candidate: string): { ok: true } | { ok: false; error: string } {
+	try {
+		const stat = fs.lstatSync(candidate);
+		if (stat.isSymbolicLink()) {
+			try { fs.statSync(candidate); }
+			catch (err) { return { ok: false, error: `死链（目标不存在：${(err as Error).message.split(" ")[0] ?? "ENOENT"}）` }; }
+		}
+		fs.accessSync(candidate, fs.constants.X_OK);
+		return { ok: true };
+	} catch (err) {
+		const e = err as NodeJS.ErrnoException;
+		return { ok: false, error: e.code === "ENOENT" ? "不存在" : e.code === "EACCES" ? "无执行权限" : (e.message ?? "不可用").slice(0, 60) };
+	}
+}

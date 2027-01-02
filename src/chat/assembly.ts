@@ -1,3 +1,4 @@
+import { safeWorkspaceRoots } from "../infra/workspaces.ts";
 import { readableError } from "../infra/error-message.ts";
 import { isPosix } from "../infra/platform.ts";
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -256,11 +257,6 @@ async function summarizePage(config: AppConfig, modelRuntime: ModelRuntime, mode
 		if (!answer.text) throw new Error(answer.timedOut ? "总结超时。" : "模型未返回摘要。");
 		return answer.text;
 	} finally { await session.dispose(); }
-}
-
-export function safeWorkspaceRoots(stateDir: string): string[] {
-	try { return workspaceRoots(stateDir); }
-	catch { return []; }
 }
 
 /**

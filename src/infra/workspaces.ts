@@ -218,3 +218,15 @@ export function worktreeWorkspace(root: string, stateDir: string): WorkspaceLike
 		run: <T>(action: (r: string) => Promise<T>) => withWorkspaceRootLock(stateDir, root, action),
 	};
 }
+
+/**
+ * 工作区根列表（容错空数组）：此前 src/chat/assembly.ts 与 assembly-privileged.ts 各存一份
+ * 逐字相同的 try/catch 包装。放在 workspaces 模块，避免两 assembly 互 import 形成环。
+ */
+export function safeWorkspaceRoots(stateDir: string): string[] {
+	try {
+		return workspaceRoots(stateDir);
+	} catch {
+		return [];
+	}
+}

@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { snapToCodePointStart } from "./format.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { log } from "./logger.ts";
@@ -59,12 +60,6 @@ function base64url(input: Buffer | string): string {
 	return Buffer.from(input).toString("base64url");
 }
 
-function snapToCodePointStart(buf: Buffer, end: number): number {
-	let p = Math.min(end, buf.length);
-	// 不变量：p 恒在 [0, buf.length] 内，buf[p] 不可能 undefined；?? 0 与原位运算对 undefined 的 JS 求值（undefined→NaN→0）逐位一致。
-	while (p > 0 && ((buf[p] ?? 0) & 0xc0) === 0x80) p--;
-	return p;
-}
 
 export interface ToolResultStoreOptions {
 	stateDir: string;
