@@ -37,6 +37,7 @@ const TERMINAL_LABEL: Record<CheckTerminal, string> = {
 
 const STOP_MITIGATION: Record<RepairStopReason, string> = {
 	repeat_fingerprint: "相同失败指纹连续两轮出现，已停止修复（避免循环）；建议人工排查该失败的根因",
+	no_progress: "连续 3 轮修复后失败检查数没有下降，判定为原地打转已停止（避免烧预算）；请人工判断是否需要拆分任务或补环境",
 	approval_denied: "验证命令未获批准，已停止（不重试同一被拒命令）；批准后可重新委派",
 	cancelled: "已被 /stop 中止；工作区保留现场，可重新委派继续",
 	env_blocked: "环境阻塞（依赖缺失/启动失败），已停止；建议检查工作区依赖安装后重新委派",

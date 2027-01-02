@@ -93,6 +93,13 @@ const { session } = await createAgentSession();
 - **CLI（只读）**：`minipibot runlog <list [--limit N] | show <runId> [--from N] | replay <runId> [--from N]>`；
   `replay` 目前只做**重放预演**（重建该步之前的骨架，不执行任何动作）——真正重跑（只读工具 + 显式确认）
   属 P2，绝不让回放变成第二个执行面。`run` 命令名已被服务前台入口占用，故用 `runlog`。
+- **R2 卡死规则**（`task.stuckRule`，缺省 false = 现状逐字节一致）：开启后在定向修复循环里按轮记
+  「失败检查数」（`verify.checks` 非 pass 计数），**连续 3 次不降且仍 >0** ⇒ `no_progress` 停止
+  （与 `repeat_fingerprint` 互补：后者判同样失败重复，本条判失败在变但数量不减的原地打转）；
+  数据不足（<4 个采样）一律不判（fail-open，绝不把无法测量误判成卡死）。
+- **R3 Run 预算池**（env-only，缺省关）：`MINIPIBOT_RUN_BUDGET_USD/TOKENS/MS`——同一 runId 跨步骤
+  **累加**（子步骤不另开配额，修复轮同池），超限只在「进入下一步」时给可读拒绝文案，**不杀在途**；
+  未配置时 `runBudgetLimits()` 返回 undefined，全链路零行为变化；记账失败 fail-open。
 - **harness 四位一体指纹**（`src/chat/harness-fingerprint.ts`，纯记录，缺省开）：`model + promptHash +
   toolsHash + rulesHash`（prompt 只哈希注入段，**不含**记忆快照/SOUL 正文等数据；rules 含信任档/审批模式/
   白名单/敏感与硬拒/沙箱/编码后端/codemode）。随 `ChatResource.harness` 下发，经 `onTurnUsage` 落
@@ -494,6 +501,8 @@ npm start          # 本地运行；MINIPIBOT_WECOM_ENABLED=0 离线跑调度器
 | `MINIPIBOT_SWARM_MAX_CONCURRENT` | `1` | 桥内并发任务上限（1..8；超限回 `busy_deferred`） |
 | `MINIPIBOT_SWARM_SKILLS` | 空 | 暴露技能白名单（逗号分隔；空名单 fail-closed 全拒） |
 | `MINIPIBOT_SWARM_HEARTBEAT_MS` / `_RECONNECT_MAX_MS` | `15000` / `60000` | 心跳间隔（5000..60000）/ 重连退避上限（5000..300000） |
+| `MINIPIBOT_TASK_STUCK_RULE` | `0` | BRD-059 R2 卡死规则（config.json `task.stuckRule` 同义，开关注册于 `src/config/switches.ts`）：连续 3 轮失败检查数不降 ⇒ 停修复（`no_progress`） |
+| `MINIPIBOT_RUN_BUDGET_USD` / `_TOKENS` / `_MS` | 空 | BRD-059 R3 Run 预算池（env-only 不进 config.json）：同一 runId 跨步骤累加，超限只拦新一步、不杀在途；三者皆空 = 关闭 |
 
 ## 目录布局
 

@@ -31,6 +31,7 @@ export const SWITCHES = {
 	"orca.preflight": { env: "MINIPIBOT_ORCA_PREFLIGHT", defaultValue: false, hot: true },
 	"ease.bridgeEnabled": { env: "MINIPIBOT_EASE_BRIDGE", defaultValue: false },
 	"task.notifyEnabled": { env: "MINIPIBOT_TASK_NOTIFY_ENABLED", defaultValue: false },
+	"task.stuckRule": { env: "MINIPIBOT_TASK_STUCK_RULE", defaultValue: false },
 	"swarm.enabled": { env: "MINIPIBOT_SWARM_ENABLED", defaultValue: false },
 	"memory.candidates": { env: "MINIPIBOT_MEMORY_CANDIDATES", defaultValue: false, envOnly: "one" },
 	"memory.history": { env: "MINIPIBOT_MEMORY_HISTORY", defaultValue: false, envOnly: "one" },

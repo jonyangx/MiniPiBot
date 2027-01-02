@@ -144,7 +144,9 @@ export function failureFingerprint(p: {
 
 export type RepairStopReason =
 	| "repeat_fingerprint" | "approval_denied" | "cancelled" | "env_blocked"
-	| "budget_exhausted" | "attempts_exhausted" | "scope_tampered" | "verification_timed_out";
+	| "budget_exhausted" | "attempts_exhausted" | "scope_tampered" | "verification_timed_out"
+	/** BRD-059 R2：连续 3 轮「失败检查数」未下降（task.stuckRule 开启时才可能产生） */
+	| "no_progress";
 
 export interface RepairLoopState {
 	/** 已完成修复轮数。 */
@@ -152,6 +154,11 @@ export interface RepairLoopState {
 	maxAttempts: number;
 	/** 每轮重验后的失败指纹序列（时间序）。 */
 	fingerprints: string[];
+	/**
+	 * BRD-059 R2：每轮「失败检查数」时间序（仅 task.stuckRule 开启时填充）。
+	 * 缺省 undefined = 不判（fail-open：无法测量时绝不把正常长任务误判成卡死）。
+	 */
+	failingHistory?: number[];
 	/** 上一轮检查证据（env_blocked/approval_denied 精确判定的输入）。 */
 	lastChecks: readonly CheckEvidence[];
 	remainingBudgetMs: number;
@@ -171,6 +178,13 @@ export function nextRepairStop(state: RepairLoopState): { stop: true; reason: Re
 	const n = state.fingerprints.length;
 	if (n >= 2 && state.fingerprints[n - 1] === state.fingerprints[n - 2]) return { stop: true, reason: "repeat_fingerprint" };
 	if (state.remainingBudgetMs <= 0) return { stop: true, reason: "budget_exhausted" };
+	// BRD-059 R2 卡死规则：连续 3 次重验「失败检查数」都不下降（且仍 >0）⇒ 换汤不换药，停止烧预算。
+	// 与 repeat_fingerprint 互补：指纹判「同样失败重复」，本条判「失败在变但数量不减」（churn）。
+	if (state.failingHistory && state.failingHistory.length >= 4) {
+		const tail = state.failingHistory.slice(-4);
+		const nonDecreasing = tail.slice(1).every((value, i) => value >= tail[i]!);
+		if (nonDecreasing && tail[tail.length - 1]! > 0) return { stop: true, reason: "no_progress" };
+	}
 	if (state.attempts >= state.maxAttempts) return { stop: true, reason: "attempts_exhausted" };
 	return undefined;
 }
