@@ -74,6 +74,7 @@
 | [056](056-memory-measure-alignment.md) | 内存守卫度量对齐（cgroup 执法量主判定——page cache 度量缺口收口） | 已实现（2026-12-31） | R1 守卫采样抽象：判定值优先 cgroup 执法量（v2 memory.current / v1 usage_in_bytes，与 systemd MemoryHigh/Max 同口径），读不到回退 RSS（fail-open）；cgroup 读取单源化 `src/infra/cgroup.ts`（doctor 限值对照共用，候选序同源）；R2 可观测口径标注（status/提醒卡/L3/diag/doctor 全链路 source + measureMib，rssMib 恒报真实 RSS）；不做 PSI/anon 细分（记边界待上机观测）；无新配置键，守卫关闭行为逐字节一致 |
 | [057](057-skill-execution-evolution.md) | 固化技能自动执行与版本迭代 | 1.1.6 首期，1.5.0 后续迭代 | 按包指纹、规则版本和动作复核失败与纠正。私有查询规则试跑、启用、回退和新旧版本对照。首个场景为 Ease 任务进度精简输出。**编号注记：原拟 055，与并行会话档（055/056 均被占用）碰撞，按顺延纪律取 057** |
 | [058](058-config-inventory-and-switches.md) | 配置文件与运营开关整合 | 1.5.0 已实现 | 文件清单、开关与覆盖来源、热加载回落、配置差异预览及本机任务迁移预演。 |
+| [059](059-agent-harness-production-hardening.md) | Agent Harness 生产化收敛（控制循环/规划/执行/反思/记忆 五层对照与缺口补齐） | 草案存档（2027-01-02 立项，待 D1–D8 拍板；P1 可先落） | 对照外部架构材料的五层职责逐条体检本仓：L3/L4/L5 的安全与执行面已达标（审批链/沙箱/单写者/证据等级/降档），缺口集中在**事件日志与按步回放**（编码子会话 inMemory 无逐步 context）、**进度数/卡死规则**（现有熔断/超时/心跳只有广度没有进度）、**Run 级预算池**、**计划 DAG 静态校验**、**评审器校准（check-the-checker）**、**memory 元数据与过期**、**harness 四位一体指纹**、**降级矩阵对用户可见**。八条需求全部缺省关或纯只读；不改 pi SDK 装配、不改审批/沙箱/白名单语义、不新增多 Agent。含澄清记录：续跑已达标而回放才是缺口、沙箱状态外置与密钥零落地本仓天然满足、材料基准数字不外推。 |
 
 ## 编号与文件约定
 
@@ -81,5 +82,5 @@
 - BRD-020 原文档未随实现落盘，`020-model-failover.md` 为 2026-12-10 依提交 c3dd4e9 说明与 AGENTS.md 补录，已标注。
 - BRD-008 的流水线工件（需求/架构/测试/验收五件套）在 [docs/specs/001..003](../specs/)，流水线终态见 `docs/specs/_pipeline-state.md`；全库文档关联见 [docs/traceability](../traceability/README.md)（Ease 生成，勿手改）。
 - **033（单聊记忆按需召回）已立项**：需求/架构/测试三件套在 [docs/specs/033-memory-router/](../specs/033-memory-router/)，BRD 正文尚未落盘本目录（实现已合并 develop：`MINIPIBOT_MEMORY_ROUTER`，见 AGENTS.md「记忆与权限策略」）。
-- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **059**。
+- **036/037 原为日期命名**（BRD-20261217-reflect-notify / BRD-20261220-orca-bridge），2026-12-20 按编号规范改名并重构头部为统一项目表格式（正文未重写）。下一个新 BRD 编号为 **060**。
 - 新增 BRD 时同步在本索引加一行；状态行变更时同步更新本表。
