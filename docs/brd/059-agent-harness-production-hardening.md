@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | MiniPiBot |
-| 状态 | 草案存档（2027-01-02 立项；R1/R7 可按只读优先落地，其余待 D1–D8 拍板） |
+| 状态 | **P1 已实现**（2027-01-02：R1 运行事件日志 + `runlog` 只读 CLI + 保留期；R7 harness 指纹）；P2–P5 待 D1–D8 拍板 |
 | 日期 | 2027-01-02 |
 | 来源 | 外部架构材料《How I Build AI Agents》（Soheib Kiani，33min）＋本项目维护者要求「对照本仓给出可执行方案」。材料的核心判据：同任务同模型、仅换外围规划方式，延迟 5.0s→1.4s、Token 28,500→9,100；以及「症状与病因永远错位」——弱记忆在日志里像坏计划，坏计划在现象上像坏执行。 |
 | 目标用户 | 运营者（可观测与降级告知）；管理员（卡死回执、预算拦截文案）；维护者（归因与回放） |
@@ -166,6 +166,20 @@
 | P5 | R8 降级矩阵文档化 + doctor 断言 | 仅可观测与告知 |
 
 ---
+
+## 7.1 P1 落地记录（2027-01-02）
+
+- **R1**：`src/ops/run-log.ts`（append-only、`seq` 递增、脱敏 + 临时路径擦除、单文件 20MiB × 3 份轮转、
+  读取跨轮转串接并标 `rotated`、`pruneRuns` 每日保留期清理）＋ 接线 `coding-agent.ts`（run_start /
+  tool_result / model_output / stop 四类事件，含 token/成本/耗时）＋ `minipibot runlog list|show|replay`
+  （只读；`replay` 仅预演，真重跑留 P2 —— 不让回放成为第二个执行面）。
+- **R7**：`src/chat/harness-fingerprint.ts`（prompt 只哈希注入段、rules 含信任档/审批/白名单/敏感硬拒/
+  沙箱/后端/codemode）→ `ChatResource.harness` → `onTurnUsage` → `sessions/<…>/index.json`；
+  同指纹不重写。
+- **守则兑现**：detail 不含命令原文/输出（测试断言凭据与 stateDir 路径不落盘）；写盘失败 fail-open；
+  轮转/保留期均有单测（含「超过 3 份不存在」与「rotated 标记」）。
+- **命令命名澄清**：CLI 顶层 `run` 已被服务前台入口占用，故命令名为 `runlog`（首次实现时命名冲突，
+  实测 `dist/minipibot run list` 会起服务，已改名并冒烟验证）。
 
 ## 8. 澄清记录（2027-01-02，逐条核对代码后落档）
 

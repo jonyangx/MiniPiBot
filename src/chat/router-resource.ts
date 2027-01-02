@@ -83,6 +83,8 @@ export interface ChatResource {
 	key?: string;
 	/** 本会话创建时的信任档位（admin/operator/all-users/none；/status 展示 + 配对升级诊断）。 */
 	trust?: string;
+	/** BRD-059 R7：本会话的 harness 四位一体指纹（纯记录；供 session-index 归因与灰度判定）。 */
+	harness?: import("./harness-fingerprint.ts").HarnessFingerprint;
 	web?: WebAccess;
 	coding?: CodingAccess;
 	docs?: DocsAccess;

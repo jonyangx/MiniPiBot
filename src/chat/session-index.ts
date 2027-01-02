@@ -16,6 +16,7 @@ import path from "node:path";
 import { sanitizeId } from "../config/config.ts";
 import { atomicReplace } from "../infra/platform.ts";
 import { log } from "../infra/logger.ts";
+import { sameFingerprint, type HarnessFingerprint } from "./harness-fingerprint.ts";
 
 export interface SessionUsage {
 	/** 累计 tokens（input+output+cache 等模型口径总和） */
@@ -45,6 +46,8 @@ export interface SessionIndexData {
 	lastActiveAt: number;
 	/** 轮转血缘（时间序，上限 20 条防无界） */
 	lineage?: SessionLineageEvent[];
+	/** BRD-059 R7：最近一轮的 harness 四位一体指纹（模型+prompt+工具 Schema+业务规则；仅变更时更新） */
+	harness?: HarnessFingerprint & { at: number };
 }
 
 const LINEAGE_CAP = 20;
@@ -107,13 +110,15 @@ export class SessionIndexStore {
 	}
 
 	/** 记一轮完成（usage 采集点：router prompt settle 后调用；error 抛出轮不调用）。 */
-	recordUsage(chatKey: string, usage: SessionUsage, model?: string): void {
+	recordUsage(chatKey: string, usage: SessionUsage, model?: string, harness?: HarnessFingerprint): void {
 		try {
 			const entry = this.#entry(chatKey);
 			entry.turns += 1;
 			entry.tokens += Math.max(0, usage.tokens);
 			entry.costUsd += Math.max(0, usage.cost);
 			if (model) entry.model = model;
+			// 指纹只记版本面：同指纹不重写（避免每轮都标 dirty 白白写盘）。
+			if (harness && !sameFingerprint(entry.harness, harness)) entry.harness = { ...harness, at: this.#now() };
 			entry.lastActiveAt = this.#now();
 			this.#dirty.add(chatKey);
 		} catch (err) {

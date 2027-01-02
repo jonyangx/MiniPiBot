@@ -1,6 +1,7 @@
 import { readableError } from "../infra/error-message.ts";
 import { textResult } from "../../tools/result.ts";
 import { escapeRegExp } from "../infra/redact.ts";
+import { RunLog } from "../ops/run-log.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import path from "node:path";
@@ -376,23 +377,51 @@ export async function runPiCodingTurn(
 					opts.onProgress?.(hint);
 				}
 				: undefined;
+			// BRD-059 R1：运行事件日志（宿主侧时间线；编码子会话保持 inMemory——事件由宿主在
+			// 工具/终态边界记录，不改变装配不变量）。
+			const runLog = RunLog.open({ stateDir: config.stateDir, runId: opts.trackedId ?? record?.id });
+			const runStarted = Date.now();
+			runLog.append({
+				type: "run_start",
+				state: opts.readOnly ? "analysis" : "acting",
+				detail: `引擎 pi${opts.readOnly ? "（只读分析）" : ""}：${trimmed.replace(/\s+/g, " ").slice(0, 160)}`,
+				payloadRef: record?.id,
+			});
 			const answer = await runTurn(session, trimmed, {
 				timeoutMs: opts.timeoutMs ?? config.codingTimeoutMs,
 				signal: opts.signal,
 				onProgress: forwardProgress,
 				progressOptions: { delayMs: opts.onProgress ? 1_200 : 0, minIntervalMs: 3_000, includeCount: true },
 				onDelta: opts.onDelta,
+				// 工具边界（名称 + 成败，不含入参/输出原文）——RunLog 的 detail 再经脱敏与临时路径擦除。
+				onToolEnd: (toolName, isError) => runLog.append({ type: "tool_result", state: "acting", detail: `${toolName}${isError ? "（失败）" : ""}` }),
+			});
+			runLog.append({
+				type: "model_output",
+				state: "checking",
+				tokens: answer.usage?.tokens,
+				costUsd: answer.usage?.cost,
+				latencyMs: Date.now() - runStarted,
+				detail: `本轮结束：${answer.stopped ? "已停止" : answer.timedOut ? "超时" : "正常"}`,
 			});
 			const header = `${ICON.agent} ${channelTag("pi")} 工作区 ${root}\n\n`;
 			if (answer.stopped) {
+				runLog.append({ type: "stop", state: "aborted", detail: "本轮被中止（/stop 或轮超时）；工作区可能留有未完成改动" });
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派被停止（任务前 120 字：${trimmed.slice(0, 120)}）` });
 				return { status: "cancelled", text: `${header}${ICON.stop} 编码任务已停止；工作区中可能存在未完成的改动。` };
 			}
 			if (answer.timedOut) {
+				runLog.append({ type: "stop", state: "timed_out", detail: `超时终止（预算 ${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)}s）` });
 				emitDiagnostic({ kind: "coding-failure", summary: `编码委派超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)}s，任务前 120 字：${trimmed.slice(0, 120)}）` });
 				return { status: "timed_out", text: `${header}${ICON.warn} 编码任务超时（${Math.round((opts.timeoutMs ?? config.codingTimeoutMs) / 1000)} 秒）已中止；工作区中可能存在未完成的改动，请检查后重新委派。` + (answer.text ? `\n\n部分输出：\n${answer.text}` : "") };
 			}
-			if (answer.text) return { status: "ok", text: header + answer.text, executionBlocked };
+			if (answer.text) {
+				runLog.append({ type: "stop", state: "settled", detail: "本轮结束，交宿主验收" });
+				runLog.close();
+				return { status: "ok", text: header + answer.text, executionBlocked };
+			}
+			runLog.append({ type: "stop", state: "failed", detail: "未返回有效结果" });
+			runLog.close();
 			emitDiagnostic({ kind: "coding-failure", summary: `编码委派未返回有效结果（任务前 120 字：${trimmed.slice(0, 120)}）` });
 			return { status: "failed", text: `${header}${ICON.warn} 编码任务未返回有效结果，请重新委派并补充任务细节。` };
 		} finally {
