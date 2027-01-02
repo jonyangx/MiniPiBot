@@ -58,6 +58,7 @@ const { session } = await createAgentSession();
 - **P1 codemode 编排**：privileged 会话与编码子会话挂 SDK 原厂 `createCodemodeExtension({mode:"on"})`——模型写 QuickJS 沙盒 JS 并发调工具，只回传输出。关键装配事实：**激活不走 defaultTools**（`noTools` 传参时被 SDK 忽略），须在 discovery 收窄**之后** `setActiveToolsByName` 按名追加；沙盒 worker 首次调用才加载；沙盒无 Node API，`tools.<name>()` 经会话执行链（门禁/审批/熔断全继承）。群聊/普通单聊/定时任务恒关。开关：`MINIPIBOT_CODEMODE=0` / config.json `tools.codemode: false`。
 - **P2 deferred 宽化**：低频重 schema 工具（`tool_result_read`/`cronjob_manage` + 六族 browser/browser_vault/desktop/media/connectors/message_agent）缺省 exposure=deferred——注册但不声明，tool_search（BM25）检索激活后同会话持续可用。高频/管理工具保持 direct。
 - **P3 compaction 水位**：`session.compactionReserveTokens`（默认 16384，2048..131072）——触发线 = contextWindow − reserve；等于缺省时 settings 不下发该键（`createSessionSettings` 单源）。
+- **P0 提示词单点承载**：一条纪律只在它的宿主段陈述一次——`SESSION_RULES`（回复纪律）、`SHELL_OUTPUT_REPORT_RULE`（输出只给摘要）、编码任务路由段（纯问答边界/转述交付）各自拥有其规则，**工具 `promptGuidelines` 不得复述**（重复陈述白烧 token 且稀释注意力）。判断标准是"渲染后的系统提示"：同一句话只出现一次。执行者 = `test/e2e.test.ts`「提示词单点承载」断言（按子串计数，重复即失败）。
 
 ### 会话策略
 

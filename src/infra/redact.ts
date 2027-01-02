@@ -28,8 +28,9 @@ export function maskObject<T>(value: T): T {
 	if (value && typeof value === "object") {
 		const out: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			if (SENSITIVE_KEY_RE.test(k) && typeof v === "string" && v) out[k] = maskSecretValue(v);
-			else if (SENSITIVE_KEY_RE.test(k) && v && typeof v === "object") out[k] = "••••••••";
+			const sensitive = SENSITIVE_KEY_RE.test(k); // 同一键只判一次（旧实现两个分支各测一次）
+			if (sensitive && typeof v === "string" && v) out[k] = maskSecretValue(v);
+			else if (sensitive && v && typeof v === "object") out[k] = "••••••••";
 			else out[k] = maskObject(v);
 		}
 		return out as unknown as T;
@@ -47,6 +48,10 @@ export function maskSecretsInText(text: string): string {
 
 /* ---------------- BRD-008 §4.3：语义脱敏与 scopeRef ---------------- */
 
+/**
+ * 语义脱敏模式表。字符串 replacement 走原生 replace（快路径）：实测改成回调逐命中计数
+ * 反而更慢（rest 参数每次命中都分配数组），计数零消费者，故保留两次扫描的写法。
+ */
 const SEMANTIC_PATTERNS: Array<{ name: string; re: RegExp; replacement: string }> = [
 	{ name: "api-key-sk", re: /\bsk-[A-Za-z0-9_-]{8,}\b/g, replacement: "[REDACTED:key]" },
 	{ name: "bearer", re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, replacement: "Bearer [REDACTED]" },
