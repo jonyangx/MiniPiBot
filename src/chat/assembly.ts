@@ -313,8 +313,11 @@ export async function createChatResource(
 	const privileged = !opts.meta.isGroup && (opts.trust === "admin" || opts.trust === "operator");
 	const workspace = privileged ? opts.workspace ?? new CodingWorkspace(config, opts.key) : undefined;
 	// 群聊不加载任何私有记忆或运维权限。R2 降级：提供方初始化失败时聊天继续（无记忆工具、无快照注入）。
+	// BRD-059 R8：memory 初始化失败是**降级**，不是静默——继续无记忆运行，但要让用户知道
+	//（材料「降级矩阵」要求：记忆库挂了 → 无记忆降级运行，且必须在输出里显式告知用户）。
+	let memoryUnavailable = false;
 	const memory = opts.meta.isGroup ? undefined : await createMemoryScope(config, runtime.modelRuntime, opts.key)
-		.catch(() => { log.warn("[memory] provider unavailable"); return undefined; });
+		.catch(() => { memoryUnavailable = true; log.warn("[memory] provider unavailable"); return undefined; });
 	const memoryRouter = opts.meta.isGroup ? undefined : createMemoryRouter(config, runtime, memory);
 	const retryMemoryAt = Date.now() + 60_000;
 	{
@@ -336,7 +339,10 @@ export async function createChatResource(
 		const activeSkills = !opts.meta.isGroup ? await opts.evolution?.prompt(opts.key) : undefined;
 		// 注入段单点：同一次装配里既给会话，也给 harness 指纹（BRD-059 R7：只哈希稳定面，
 		// 不含记忆快照/SOUL 正文本体——那是数据不是版本）。
-		const extraPrompt = [soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined;
+		const memoryDegraded = memoryUnavailable && !opts.meta.isGroup
+			? "## 宿主提示 · 记忆不可用（降级运行）\n- 本会话的记忆库本次加载失败，当前为**无记忆运行**；回答前不要假设你知道历史偏好或既往结论。\n- 本轮回复末尾必须用一行如实告知用户这一点（例如「注：本次记忆未加载，短期结论不受影响」），不要隐瞒也不要夸大。"
+			: undefined;
+		const extraPrompt = [memoryDegraded, soulPrompt(config), correctionsPrompt(config, opts.key), capabilityPrompt(config, opts.trust, tools, Boolean(memory), config.memoryRouter, opts.skillReflection), workspace && codingAllowed ? buildCodingRoutingRules({ orcaAvailable: Boolean(config.orca.bridgeEnabled && approvalGate && config.approvalMode === "admin" && tools.some((t) => t.name === "orca_exec")) }) : CODING_BOUNDARY_RULES, tools.length ? homeAnchorRule(config.stateDir, { hasScriptShell: tools.some((t) => t.name === "run_shell_script"), workspaceRoots: privileged ? safeWorkspaceRoots(config.stateDir) : undefined }) : "", tools.length ? SHELL_OUTPUT_REPORT_RULE : "", !privileged && !opts.meta.isGroup ? adoptedSkillsPrompt(config) : "", activeSkills].filter(Boolean).join("\n\n") || undefined;
 		const harness = computeHarnessFingerprint({
 			config,
 			promptSections: [extraPrompt, opts.trust === "none" ? CAPABILITY_HINT : undefined],

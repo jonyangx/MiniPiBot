@@ -100,6 +100,12 @@ const { session } = await createAgentSession();
 - **R3 Run 预算池**（env-only，缺省关）：`MINIPIBOT_RUN_BUDGET_USD/TOKENS/MS`——同一 runId 跨步骤
   **累加**（子步骤不另开配额，修复轮同池），超限只在「进入下一步」时给可读拒绝文案，**不杀在途**；
   未配置时 `runBudgetLimits()` 返回 undefined，全链路零行为变化；记账失败 fail-open。
+- **R5 评审器校准**（check-the-checker，只读、零模型调用）：`minipibot review audit [--limit N]` 扫
+  `<stateDir>/tmp/reviews/*.md`（BRD-026 回执），按评审契约统计**报告缺陷**——缺首行三值结论、
+  缺证据等级标注、缺 `文件:行号` 指认、缺 Dropped 清单、首末结论不一致；输出合规率/结论分布/最值得
+  人工复核的 5 份。「拿已知正确结果跑漏报率」需重放历史变更 + 模型调用，属人工触发面，本命令不做。
+- **R8 降级可见化**：memory 初始化失败不再只留日志——会话注入段加「记忆不可用（降级运行）」，
+  要求模型在回复末尾**如实告知用户**（不隐瞒不夸大）；恢复后该段自动消失（无记忆/群聊不受影响）。
 - **R4 计划 DAG 静态校验**（P3-1，纯收紧，缺省生效于「给了 nodes 时」）：`propose_plan` 可选 `nodes[]`
   （id/goal/depends_on/done_condition/tool/input_ref），宿主侧 fail-closed 校验（`src/chat/plan-nodes.ts`
   纯函数）——id 唯一且小写、**depends_on 只允许引用更早节点**（一条约束同时排除环与引用后文）、
