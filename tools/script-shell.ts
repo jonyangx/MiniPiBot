@@ -933,13 +933,14 @@ export function createScriptShellTool(opts: ShellScriptOptions & {
 		description: "Submit a complete shell script for a complex multi-step task. A single authorized fixed skill call runs directly. Other scripts follow the approval policy. Use run_adopted_skill for fixed entries and pass Python arguments as an array.",
 		promptGuidelines: [
 			"需要 shell 脚本完成复杂任务时，用 run_shell_script 提交完整脚本和可验证的预期结果 goal（用户审批后自动执行）。为关键步骤检查退出状态和最终产物。",
-			"脚本中 `$HOME` 与 `MINIPIBOT_STATE_DIR` 均已直接指向 bot 状态目录（如 `/home/pi/.minipibot`），访问子目录请直接写 `$HOME/<子目录>` 或 `$MINIPIBOT_STATE_DIR/<子目录>`——不要写 `~/.minipibot` 或 `$HOME/.minipibot`（会展开成双层路径），也不要盲目探测 `/root`、`/opt`、`/srv`、`/data` 等无关目录。",
+			// `$HOME`/`MINIPIBOT_STATE_DIR` 指向与「勿写 ~/.minipibot」由宿主 homeAnchorRule 的
+			// scriptClause 单点承载（本工具仅在带工具的聊天会话注入，两段恒同屏）。
 			"若同类脚本会重复执行，应建议沉淀到对应 skill 的 `skills/<name>/scripts/`（参数化 CLI 优先 `scripts/cli.py`），固化后经 `run_adopted_skill` 免审批复用，不要每轮重写临时脚本。",
 			"信息足够时把相关步骤合并为一个脚本一次提交（少走审批轮次）；提交前先确认前置条件与目标路径，需要用户拍板的决定先问清楚。",
 			"脚本只输出关键结果与验证证据（版本、路径、退出码），不要 echo 进度分隔线或逐段转贴原始文档；异常时只保留首段错误与原因。",
 			"脚本执行异常时，结合退出码和输出定位问题，先考虑已有副作用，修正后通过 run_shell_script 重新提交。重跑后验证实际结果是否达到 goal。",
 			"工具已把审批卡展示给用户——回复只需一句话说明等待 /approve，不要重复贴脚本或卡片正文。",
-			"脚本输出仅供你分析：回复用户只给关键摘要（成败、关键数值、异常），不要原样返回 JSON/Markdown 原文或中间/临时文件内容。",
+			// 输出只给摘要由 SHELL_OUTPUT_REPORT_RULE 单点承载（本工具仅在带工具会话注入，恒同屏）。
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal?: AbortSignal) => {
@@ -1160,7 +1161,7 @@ export function createRunAdoptedSkillTool<T = never>(opts: AdoptedSkillOptions<T
 			"CLI 型固定脚本（python 入口）用 args 数组把子命令/参数原样传给入口（如 args: [\"list\"]），免审批直达；不要为此改走 run_shell_script。shell 方言固定脚本不支持带参。",
 			"固定脚本执行异常时，读取已审核的流程，结合错误输出定位原因；需要修改时用 run_shell_script 提交修订版重新审批，并验证重跑结果。保留已采纳脚本及其哈希。",
 			"已安装 Skill 的固定脚本需管理员通过 /skill solidify 审阅并确认指纹后使用；提示型 Skill 按其 SKILL.md 流程处理。",
-			"skill 脚本输出仅供你分析：回复用户只给关键摘要，不要返回原始 JSON/Markdown 原文，也不要展示临时结果或中间文件。",
+			// 输出只给摘要由 SHELL_OUTPUT_REPORT_RULE 单点承载（本工具仅在带工具会话注入，恒同屏）。
 		],
 		parameters,
 		execute: async (_toolCallId: string, params: unknown, signal?: AbortSignal) => {

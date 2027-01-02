@@ -1,4 +1,5 @@
 import { readableError } from "../infra/error-message.ts";
+import { escapeRegExp } from "../infra/redact.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import path from "node:path";
@@ -133,10 +134,6 @@ export function listInstalledSkills(skillsDir: string): string[] {
 			.filter((entry) => entry.isDirectory() && fs.existsSync(path.join(skillsDir, entry.name, "SKILL.md")))
 			.map((entry) => entry.name);
 	} catch { return []; }
-}
-
-function escapeRegExp(text: string): string {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

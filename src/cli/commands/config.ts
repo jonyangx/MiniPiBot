@@ -169,11 +169,15 @@ async function runJobNow(config: AppConfig, name: string | undefined, notify: bo
 	const job = jobs.find((j) => j.name === name);
 	if (!job) throw new Error(`未知任务: ${name}（可用: ${jobs.map((j) => j.name).join("、") || "（无）"}——minipibot job list 查看）`);
 	const { createBotRuntime, createBotSession, runTurn } = await import("../../agent/session.ts");
-	const { buildChatToolset } = await import("../../chat/assembly.ts");
+	const { buildChatToolset, homeAnchorRule } = await import("../../chat/assembly.ts");
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey);
 	const toolset = buildChatToolset(config);
-	const session = await createBotSession({ config, modelRuntime, model, loadExtensions: false, customTools: [toolset.bashTool] });
+	// 路径/$HOME 约定由宿主段承载（bash 工具指引不再复述）；CLI 无 chat 装配，此处补齐同一段。
+	const session = await createBotSession({
+		config, modelRuntime, model, loadExtensions: false, customTools: [toolset.bashTool],
+		extraPrompt: homeAnchorRule(config.stateDir, { hasScriptShell: false }),
+	});
 	try {
 		const result = await runTurn(session, job.prompt, { timeoutMs: config.turnTimeoutMs });
 		const text = result.text || (result.timedOut ? "任务超时" : "未得到有效回复");

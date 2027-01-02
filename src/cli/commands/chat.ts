@@ -290,7 +290,7 @@ export async function runAskCore(config: AppConfig, opts: {
 /** 默认会话工厂：真实 SDK 装配（inMemory 单轮即用即弃 / 命名持久会话）。 */
 async function defaultAskSession(config: AppConfig, o: { inMemory: boolean; withTools: boolean; sessionName?: string; timeoutS?: number }): Promise<{ run: (text: string) => Promise<AskOutcome>; dispose: () => Promise<void> }> {
 	const { createBotRuntime, createBotSession, runTurn, openChatSessionManager } = await import("../../agent/session.ts");
-	const { buildChatToolset } = await import("../../chat/assembly.ts");
+	const { buildChatToolset, homeAnchorRule } = await import("../../chat/assembly.ts");
 	const apiKey = process.env[`${config.modelProvider.toUpperCase()}_API_KEY`];
 	const { modelRuntime, model } = await createBotRuntime(config, apiKey);
 	const toolset = o.withTools ? buildChatToolset(config) : undefined;
@@ -306,6 +306,8 @@ async function defaultAskSession(config: AppConfig, o: { inMemory: boolean; with
 		customTools,
 		sessionManager,
 		hint: o.withTools ? undefined : "纯问答模式：本会话没有任何工具，直接用文字回答。",
+		// 路径/$HOME 约定由宿主段承载（bash 工具指引不再复述）；CLI 无 chat 装配，此处补齐同一段。
+		extraPrompt: customTools ? homeAnchorRule(config.stateDir, { hasScriptShell: false }) : undefined,
 	});
 	const started = Date.now();
 	return {
